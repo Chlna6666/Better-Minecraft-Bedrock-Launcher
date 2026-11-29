@@ -398,7 +398,6 @@ impl ManagePageView {
             "manage selected instance snapshot changed; invalidating dependent requests"
         );
         self.last_selected_instance_revision = selected_instance_revision;
-        self.snapshot_observation = None;
         self.reset_asset_list_view();
         self.reset_screenshot_list_view();
         self.reset_server_list_view();
@@ -450,6 +449,8 @@ impl ManagePageView {
     }
 
     pub(super) fn invalidate_version_dependent_data(&mut self, cx: &mut Context<Self>) {
+        // 业务变更（安装、删除、配置保存、手动刷新）是唯一的缓存失效来源。
+        snapshots::invalidate();
         self.last_version_config_signature = None;
         self.last_gdk_users_signature = None;
         self.last_assets_signature = None;
@@ -501,16 +502,6 @@ impl ManagePageView {
     /// actually needs an owned snapshot. The previous implementation cloned the
     /// selected version on every Manage frame.
     pub(super) fn sync_data_requests(&mut self, cx: &mut Context<Self>) {
-        let state = cx.global::<ManagePageState>();
-        let reading = state.version_config_loading
-            || state.gdk_users_loading
-            || state.assets_loading
-            || state.screenshots_loading
-            || state.servers_loading;
-        if self.snapshot_refresh_pending && !reading {
-            self.snapshot_refresh_pending = false;
-            self.refresh_changed_snapshots(cx);
-        }
         let Some(snapshot) = self.version_request_snapshot(cx) else {
             return;
         };
@@ -728,12 +719,8 @@ impl ManagePageView {
         cx.spawn(async move |handle, cx| {
             let version_for_load = version.clone();
             let result = gpui_tokio::Tokio::spawn_result(cx, async move {
-                let observation = snapshots::Observation::new(&version_for_load).await;
-                if let Err(error) = &observation {
-                    tracing::debug!(%error, "Manage change observation unavailable");
-                }
                 let config = data::load_version_config(&version_for_load).await;
-                Ok::<_, anyhow::Error>((config, observation.ok()))
+                Ok::<_, anyhow::Error>(config)
             })
             .await;
             let applied = cx.update_global(|state: &mut ManagePageState, _cx| {
@@ -744,11 +731,11 @@ impl ManagePageView {
                 }
                 state.version_config_loading = false;
                 match result {
-                    Ok((Ok(ref config), _)) => {
+                    Ok(Ok(ref config)) => {
                         state.version_config = config.clone();
                         state.version_config_error = None;
                     }
-                    Ok((Err(ref error), _)) => {
+                    Ok(Err(ref error)) => {
                         state.version_config_error = Some(SharedString::from(error.to_string()));
                     }
                     Err(ref error) => {
@@ -759,9 +746,6 @@ impl ManagePageView {
             })?;
             if applied
                 && let Err(error) = handle.update(cx, |this, cx| {
-                    if let Ok((_, observation)) = result {
-                        this.snapshot_observation = observation;
-                    }
                     this.sync_data_requests(cx);
                 })
             {

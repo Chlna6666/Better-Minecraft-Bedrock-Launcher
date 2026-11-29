@@ -80,12 +80,13 @@ impl Request<'_> {
 
     pub(super) async fn validate(&self, expected: &Key) -> Result<(), String> {
         // The resolver reloads instance redirection settings. A configuration change
-        // between lookup and parsing must not store data under the former root.
+        // between key resolution and parsing must not publish data under the former root.
         if self.root().await? != expected.root {
-            let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-            if let Some(cached) = cache.entries.get(expected) {
-                cached.entry.root.invalidate();
-            }
+            CACHE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .entries
+                .remove(expected);
         }
         Ok(())
     }

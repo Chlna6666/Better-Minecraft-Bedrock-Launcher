@@ -302,6 +302,7 @@ pub(super) fn watch_asset_mutation(task_id: String, success_message: SharedStrin
 
             let _ = cx.update(|cx| {
                 let _i18n = cx.global::<I18n>();
+                snapshots::invalidate();
                 cx.update_global(|state: &mut ManagePageState, _cx| {
                     state.selected_asset_keys.clear();
                     state.assets_loaded = false;
@@ -374,6 +375,7 @@ pub(super) fn watch_screenshot_mutation_task(
 
             let _ = cx.update(|cx| {
                 let _i18n = cx.global::<I18n>();
+                snapshots::invalidate();
                 let _ = view_handle.update(cx, |this, cx| {
                     this.last_screenshots_signature = None;
                     cx.notify();
@@ -449,6 +451,7 @@ pub(super) fn watch_server_mutation_task(
 
             let _ = cx.update(|cx| {
                 let _i18n = cx.global::<I18n>();
+                snapshots::invalidate();
                 let _ = view_handle.update(cx, |this, cx| {
                     this.last_servers_signature = None;
                     cx.notify();

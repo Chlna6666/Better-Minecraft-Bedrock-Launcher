@@ -1,5 +1,9 @@
-//! Shared, bounded display snapshots for startup warmup and Manage requests.
-use std::collections::{HashMap, HashSet};
+//! 管理页按需加载的有界显示快照。
+//!
+//! 只有页面真正请求列表时才扫描磁盘；缓存由明确的业务失效或刷新动作丢弃。
+//! 这里没有文件监听、没有启动预热，也没有后台轮询：外部程序造成的变化在下次
+//! 刷新时体现，而不是持续跟踪。
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -15,20 +19,14 @@ use super::state::{
 };
 
 mod memory;
-mod observation;
 mod request;
-mod warmup;
-mod watch;
-pub(super) use observation::Observation;
+
 use request::Request;
-pub(crate) use warmup::prewarm;
-pub(super) use watch::Debounce;
 
 const MAX_ENTRIES: usize = 48;
-const MAX_ROOTS: usize = 12;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::default()));
-// Background warmup uses at most one slot, leaving room for an interactive miss.
+// 只服务交互请求：最多两个扫描并行，缓存未命中也不会排在更多扫描之后。
 static SCANS: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| tokio::sync::Semaphore::new(2));
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -51,15 +49,6 @@ enum Kind {
     Screenshot,
     Server,
     Statistics,
-    Config,
-    Users,
-}
-
-impl Kind {
-    const COUNT: usize = 11;
-    fn bit(self) -> u64 {
-        1 << self as usize
-    }
 }
 
 #[derive(Clone)]
@@ -69,20 +58,18 @@ enum Snapshot {
     Servers(Arc<[ManageServerEntry]>),
 }
 
+/// 一个列表的缓存槽：`gate` 保证同一列表同时只有一次扫描。
 struct Entry {
-    root: Arc<watch::Root>,
-    kind: Kind,
     gate: tokio::sync::Mutex<()>,
-    value: Mutex<Option<(u64, Snapshot)>>,
+    value: Mutex<Option<Snapshot>>,
 }
 
 impl Entry {
     fn snapshot(&self) -> Option<Snapshot> {
-        let state = self.value.lock().unwrap_or_else(|error| error.into_inner());
-        state.as_ref().and_then(|(generation, value)| {
-            (self.root.is_healthy() && *generation == self.root.generation(self.kind))
-                .then(|| value.clone())
-        })
+        self.value
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 }
 
@@ -95,23 +82,15 @@ struct CachedEntry {
 #[derive(Default)]
 struct Cache {
     entries: HashMap<Key, CachedEntry>,
-    roots: HashMap<PathBuf, std::sync::Weak<watch::Root>>,
 }
 
 impl Cache {
-    fn entry(&mut self, key: &Key) -> (Arc<Entry>, Vec<CachedEntry>) {
-        if let Some(cached) = self.entries.get_mut(key)
-            && cached.entry.root.is_healthy()
-        {
+    fn entry(&mut self, key: &Key) -> Arc<Entry> {
+        if let Some(cached) = self.entries.get_mut(key) {
             cached.accessed = Instant::now();
-            return (cached.entry.clone(), Vec::new());
+            return cached.entry.clone();
         }
-        let mut retired = self.entries.remove(key).into_iter().collect::<Vec<_>>();
-        self.roots.retain(|_, root| root.strong_count() != 0);
-        let root = self.root(&key.root, key.kind == Kind::Mod);
         let entry = Arc::new(Entry {
-            root,
-            kind: key.kind,
             gate: tokio::sync::Mutex::new(()),
             value: Mutex::new(None),
         });
@@ -123,31 +102,17 @@ impl Cache {
                 bytes: 0,
             },
         );
-        retired.extend(self.trim());
-        (entry, retired)
+        self.trim();
+        entry
     }
 
-    fn root(&mut self, path: &std::path::Path, mods: bool) -> Arc<watch::Root> {
-        self.roots.retain(|_, root| root.strong_count() != 0);
-        let root = self
-            .roots
-            .get(path)
-            .and_then(std::sync::Weak::upgrade)
-            .filter(|root| root.is_healthy())
-            .unwrap_or_else(|| Arc::new(watch::Root::new(path, mods)));
-        self.roots.insert(path.to_path_buf(), Arc::downgrade(&root));
-        root
-    }
-
-    fn trim(&mut self) -> Vec<CachedEntry> {
-        let mut retired = Vec::new();
+    fn trim(&mut self) {
         let mut bytes = self
             .entries
             .values()
             .map(|entry| entry.bytes)
             .sum::<usize>();
-        while self.entries.len() > MAX_ENTRIES || bytes > MAX_BYTES || self.root_count() > MAX_ROOTS
-        {
+        while self.entries.len() > MAX_ENTRIES || bytes > MAX_BYTES {
             let Some(oldest) = self
                 .entries
                 .iter()
@@ -158,18 +123,8 @@ impl Cache {
             };
             if let Some(entry) = self.entries.remove(&oldest) {
                 bytes = bytes.saturating_sub(entry.bytes);
-                retired.push(entry);
             }
         }
-        retired
-    }
-
-    fn root_count(&self) -> usize {
-        self.entries
-            .keys()
-            .map(|key| &key.root)
-            .collect::<HashSet<_>>()
-            .len()
     }
 }
 
@@ -177,65 +132,39 @@ async fn load(
     key: Key,
     scan: impl Future<Output = Result<Snapshot, String>>,
 ) -> Result<Snapshot, String> {
-    let entry = lookup(key.clone()).await?;
+    let entry = {
+        let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+        cache.entry(&key)
+    };
+    // 同一列表只跑一次扫描：第二个请求等待第一个结果，不会重复读取磁盘。
     let _gate = entry.gate.lock().await;
     if let Some(value) = entry.snapshot() {
         return Ok(value);
     }
     let _slot = SCANS.acquire().await.map_err(|error| error.to_string())?;
-    let watched = entry.root.clone();
-    run_io(move || watched.refresh()).await?;
-    let generation = entry.root.begin_scan(entry.kind);
     let started = Instant::now();
     let value = scan.await?;
     let bytes = value.estimated_bytes();
     tracing::debug!(kind = ?key.kind, root = %key.root.display(), bytes,
         elapsed_ms = started.elapsed().as_millis(), "Manage snapshot scanned");
-    publish(key, entry.clone(), generation, value.clone(), bytes).await?;
+    publish(key, &entry, value.clone(), bytes);
     Ok(value)
 }
 
-async fn lookup(key: Key) -> Result<Arc<Entry>, String> {
-    run_io(move || {
-        let (entry, retired) = CACHE
+fn publish(key: Key, entry: &Arc<Entry>, value: Snapshot, bytes: usize) {
+    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if bytes <= MAX_BYTES
+        && let Some(cached) = cache.entries.get_mut(&key)
+        && Arc::ptr_eq(&cached.entry, entry)
+    {
+        *entry
+            .value
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .entry(&key);
-        // Native watcher teardown must happen outside the registry lock on an I/O worker.
-        drop(retired);
-        entry
-    })
-    .await
-}
-
-async fn publish(
-    key: Key,
-    entry: Arc<Entry>,
-    generation: u64,
-    value: Snapshot,
-    bytes: usize,
-) -> Result<(), String> {
-    run_io(move || {
-        let retired = {
-            let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-            if entry.root.is_healthy()
-                && generation == entry.root.generation(entry.kind)
-                && bytes <= MAX_BYTES
-                && let Some(cached) = cache.entries.get_mut(&key)
-                && Arc::ptr_eq(&cached.entry, &entry)
-            {
-                *entry
-                    .value
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = Some((generation, value));
-                cached.bytes = bytes;
-                cached.accessed = Instant::now();
-            }
-            cache.trim()
-        };
-        drop(retired);
-    })
-    .await
+            .unwrap_or_else(|error| error.into_inner()) = Some(value);
+        cached.bytes = bytes;
+        cached.accessed = Instant::now();
+    }
+    cache.trim();
 }
 
 pub async fn load_assets(
@@ -328,15 +257,13 @@ pub async fn load_external_servers(
     }
 }
 
-pub(super) fn subscribe() -> tokio::sync::watch::Receiver<u64> {
-    watch::subscribe()
-}
-
+/// 丢弃全部已加载列表；下一次请求重新扫描。
 pub(super) fn invalidate() {
-    let cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-    for entry in cache.entries.values() {
-        entry.entry.root.invalidate();
-    }
+    CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entries
+        .clear();
 }
 
 #[cfg(test)]

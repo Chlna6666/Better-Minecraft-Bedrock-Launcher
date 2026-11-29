@@ -5,9 +5,6 @@ use crate::ui::animation::{
 };
 
 pub struct ManagePageView {
-    _snapshot_watch_task: Task<()>,
-    pub(super) snapshot_refresh_pending: bool,
-    pub(super) snapshot_observation: Option<snapshots::Observation>,
     pub(super) _subscriptions: Vec<Subscription>,
     pub(super) active: bool,
     pub(super) tab_body_view: Entity<ManageTabBodyView>,
@@ -46,7 +43,6 @@ pub struct ManagePageView {
 
 impl ManagePageView {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let snapshot_watch_task = Self::observe_snapshots(cx);
         cx.update_global(|state: &mut ManagePageState, _cx| {
             state.reset_transient_requests();
         });
@@ -86,6 +82,7 @@ impl ManagePageView {
                         .is_some_and(|selected| selected == &folder)
                 });
                 if is_selected {
+                    snapshots::invalidate();
                     cx.update_global(|state: &mut ManagePageState, _cx| {
                         state.selected_asset_keys.clear();
                         state.assets_loaded = false;
@@ -102,9 +99,6 @@ impl ManagePageView {
         ];
 
         Self {
-            _snapshot_watch_task: snapshot_watch_task,
-            snapshot_refresh_pending: false,
-            snapshot_observation: None,
             _subscriptions: subscriptions,
             active: false,
             tab_body_view,

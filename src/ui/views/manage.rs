@@ -61,7 +61,6 @@ mod servers_tab;
 mod shared;
 mod skin_pack_data;
 pub(crate) mod snapshots;
-mod snapshot_events;
 pub mod state;
 mod statistics_tab;
 mod tab_body;

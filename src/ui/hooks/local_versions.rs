@@ -216,10 +216,6 @@ pub fn seed(versions: &[LaunchVersionEntry], cx: &mut App) {
 
     let versions_for_cache = versions.clone();
     let prime_generation = NEXT_LOCAL_VERSION_REFRESH_ID.fetch_add(1, Ordering::Relaxed);
-    crate::ui::views::manage::snapshots::prewarm(
-        versions.clone(),
-        cx.global::<I18n>().locale().code().to_string(),
-    );
     cx.update_global(|state: &mut LocalVersionsState, _cx| {
         if state.loaded || state.loading || !state.versions.is_empty() {
             return;
@@ -308,14 +304,10 @@ fn take_pending_local_versions_refresh(state: &mut LocalVersionsState) -> bool {
 pub fn ensure_loaded(refresh: VersionRefresh, cx: &mut App) {
     let force_refresh = refresh == VersionRefresh::Force;
     let catalog_generation = crate::core::version::catalog_events::local_version_generation();
-    let (skip_without_mutation, initial_load) =
-        cx.read_global(|state: &LocalVersionsState, _cx| {
-            let effective_force = force_refresh || state.catalog_generation < catalog_generation;
-            (
-                !effective_force && (state.loading || state.loaded),
-                !state.loaded,
-            )
-        });
+    let skip_without_mutation = cx.read_global(|state: &LocalVersionsState, _cx| {
+        let effective_force = force_refresh || state.catalog_generation < catalog_generation;
+        !effective_force && (state.loading || state.loaded)
+    });
     if skip_without_mutation {
         return;
     }
@@ -334,7 +326,6 @@ pub fn ensure_loaded(refresh: VersionRefresh, cx: &mut App) {
         force_refresh, catalog_generation, "local version refresh started"
     );
     sync_manage_page_state(cx);
-    let locale = cx.global::<I18n>().locale().code().to_string();
     let load_task = gpui_tokio::Tokio::spawn_result(cx, async move {
         let mut versions = crate::core::version::api::list().await?;
         launch_versions::sort(&mut versions);
@@ -348,10 +339,6 @@ pub fn ensure_loaded(refresh: VersionRefresh, cx: &mut App) {
         .await
         {
             warn!(%error, "local-version isolation cache prime failed");
-        }
-
-        if initial_load {
-            crate::ui::views::manage::snapshots::prewarm(versions.clone(), locale);
         }
 
         Ok::<_, anyhow::Error>(versions)
@@ -552,66 +539,6 @@ fn prime_version_runtime_cache(versions: &[LaunchVersionEntry], generation: u64)
     cache.entries = entries;
 }
 
-/// 只更新一个版本，保留同一快照里其他版本的条目。
-fn publish_version_runtime(
-    version: &LaunchVersionEntry,
-    runtime: VersionRuntime,
-    generation: u64,
-) -> bool {
-    let cache = VERSION_RUNTIME_CACHE.get_or_init(|| Mutex::new(VersionRuntimeCache::default()));
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if generation <= cache.generation {
-        debug!(
-            generation,
-            applied = cache.generation,
-            folder = %version.folder,
-            "stale local-version runtime update ignored"
-        );
-        return false;
-    }
-    cache.generation = generation;
-    cache.entries.insert(version.path.clone(), runtime);
-    true
-}
-
-/// 单个版本的实例配置变化后重建它的运行时快照。
-///
-/// 由管理页已有的按版本变更观察（带防抖）触发：不监听整个版本目录，也不做定时轮询。
-/// 发布成功后递增快照序号，使用版本列表的页面会自动重新渲染。
-pub fn refresh_version_runtime(folder: &str, cx: &mut App) {
-    let version = snapshot(cx)
-        .versions
-        .iter()
-        .find(|version| version.folder.as_ref() == folder)
-        .cloned();
-    let Some(version) = version else {
-        return;
-    };
-
-    let generation = NEXT_LOCAL_VERSION_REFRESH_ID.fetch_add(1, Ordering::Relaxed);
-    let load_task = gpui_tokio::Tokio::spawn_result(cx, async move {
-        let entry = crate::tasks::runtime::blocking::run_io(move || {
-            let runtime = build_version_runtime(&version);
-            (version, runtime, generation)
-        })
-        .await
-        .map_err(anyhow::Error::msg)?;
-        Ok::<_, anyhow::Error>(entry)
-    });
-    cx.spawn(async move |cx| {
-        let (version, runtime, generation) = load_task.await?;
-        if publish_version_runtime(&version, runtime, generation) {
-            cx.update_global(|state: &mut LocalVersionsState, _cx| {
-                state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
-            })?;
-        }
-        Ok::<(), anyhow::Error>(())
-    })
-    .detach_logged(cx);
-}
-
 /// 缓存中的隔离标记，用于展示和请求提示。
 ///
 /// 未预热时返回 `false`；落盘目标由核心层重新读取实例配置决定，不要把它当作业务依据。
@@ -713,9 +640,8 @@ pub fn detail_label(version: &LaunchVersionEntry) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::{
-        LaunchVersionIcon, build_version_runtime, enable_isolation, icon,
-        prime_version_runtime_cache, publish_version_runtime, request_local_versions_refresh,
-        take_pending_local_versions_refresh, target_root_path,
+        LaunchVersionIcon, enable_isolation, icon, prime_version_runtime_cache,
+        request_local_versions_refresh, take_pending_local_versions_refresh, target_root_path,
     };
     use crate::ui::state::local_versions::LocalVersionsState;
     use gpui::SharedString;
@@ -832,18 +758,6 @@ mod tests {
         prime_version_runtime_cache(std::slice::from_ref(&newest_version), 3);
         assert!(target_root_path(&versions[0]).is_none());
         assert!(target_root_path(&newest_version).is_some());
-
-        // 单版本定向更新只重建该版本，不清空同一快照里的其他条目。
-        write_instance_config(&newest_instance, r#"{"enable_redirection": true}"#);
-        let rebuilt = build_version_runtime(&newest_version);
-        assert!(publish_version_runtime(&newest_version, rebuilt, 4));
-        assert!(enable_isolation(&newest_version));
-
-        // 与已发布序号相同或更旧的定向更新被丢弃。
-        write_instance_config(&newest_instance, r#"{"enable_redirection": false}"#);
-        let stale_rebuild = build_version_runtime(&newest_version);
-        assert!(!publish_version_runtime(&newest_version, stale_rebuild, 4));
-        assert!(enable_isolation(&newest_version));
 
         for directory in [
             &isolated_instance,

@@ -131,7 +131,6 @@ impl ManagePageView {
         .detach();
     }
     pub(super) fn refresh_versions(&mut self, cx: &mut Context<Self>) {
-        snapshots::invalidate();
         if let Err(error) = crate::tasks::manage_service::invalidate_gdk_users() {
             tracing::warn!(%error, "failed to invalidate GDK user cache for refresh");
         }
