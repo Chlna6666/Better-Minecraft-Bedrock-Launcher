@@ -101,10 +101,26 @@ pub(super) struct PackageScripts {
     pub post_uninstall: Vec<String>,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq)]
 pub(super) struct PackageId {
     pub path: String,
     pub variant: String,
+}
+
+impl PartialEq for PackageId {
+    fn eq(&self, other: &Self) -> bool {
+        self.path.eq_ignore_ascii_case(&other.path) && self.variant == other.variant
+    }
+}
+
+impl std::hash::Hash for PackageId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(self.path.len());
+        for byte in self.path.bytes() {
+            state.write_u8(byte.to_ascii_lowercase());
+        }
+        std::hash::Hash::hash(&self.variant, state);
+    }
 }
 
 impl PackageId {

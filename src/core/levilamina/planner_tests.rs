@@ -12,18 +12,15 @@ fn github_tag_feed_provides_lip_versions() -> Result<(), String> {
     Ok(())
 }
 
-#[tokio::test]
-async fn exact_dependency_version_does_not_request_version_list() -> Result<(), String> {
+#[test]
+fn exact_dependency_version_does_not_need_version_enumeration() -> Result<(), String> {
     let package = PendingPackage {
         id: PackageId::parse("github.com/LiteLDev/bedrock-runtime-data#client")?,
         requirement: "26.20.4-client.7".to_string(),
         explicit_version: None,
         explicit: false,
     };
-    assert_eq!(
-        select_package_version(&package, "1.26.20.4", &support_database()).await?,
-        "26.20.4-client.7"
-    );
+    assert_eq!(exact_version(&package), Some("26.20.4-client.7"));
     Ok(())
 }
 
@@ -34,44 +31,64 @@ fn support_database() -> super::super::support::Database {
     }
 }
 
-fn levilamina_package(explicit: bool) -> Result<PendingPackage, String> {
-    Ok(PendingPackage {
-        id: PackageId::parse("github.com/LiteLDev/LeviLamina#client")?,
-        requirement: ">=26.20.0 <26.30.0".to_string(),
+fn request(path: &str, requirement: &str) -> PendingPackage {
+    PendingPackage {
+        id: PackageId::parse(path).unwrap(),
+        requirement: requirement.to_owned(),
         explicit_version: None,
-        explicit,
-    })
+        explicit: false,
+    }
 }
 
-fn installed_levilamina() -> Result<InstalledPackage, String> {
-    Ok(InstalledPackage {
-        id: PackageId::parse("github.com/LiteLDev/LeviLamina#client")?,
-        version: "26.20.7".to_string(),
-    })
+fn manifest(path: &str, version: &str, deps: &[(&str, &str)]) -> PackageManifest {
+    PackageManifest {
+        format_version: 4,
+        format_uuid: String::new(),
+        tooth: path.to_owned(),
+        version: version.to_owned(),
+        info: Default::default(),
+        variants: vec![PackageVariant {
+            platform: "win-x64".into(),
+            dependencies: deps.iter().map(|(id, range)| (id.to_string(), range.to_string())).collect(),
+            ..Default::default()
+        }],
+    }
 }
 
-#[test]
-fn compatible_installed_dependency_is_reused() -> Result<(), String> {
-    let package = levilamina_package(false)?;
-    let installed = [installed_levilamina()?];
+#[tokio::test]
+async fn solver_backtracks_to_shared_compatible_dependency() -> Result<(), String> {
+    let root = "github.com/Test/Root";
+    let a = "github.com/Test/A";
+    let b = "github.com/Test/B";
+    let shared = "github.com/Test/Shared";
     let support = support_database();
-
-    assert_eq!(
-        reusable_package_version(&package, &installed, "1.26.20.4", &support),
-        Some("26.20.7")
-    );
+    let mut solver = Solver {
+        game_version: "1.26.20.4",
+        installed: &[],
+        support: &support,
+        manifests: [
+            manifest(root, "1.0.0", &[(a, "1.0.0"), (b, "1.0.0")]),
+            manifest(a, "1.0.0", &[(shared, "<2.0.0")]),
+            manifest(b, "1.0.0", &[(shared, ">=1.0.0 <3.0.0")]),
+            manifest(shared, "2.0.0", &[]),
+            manifest(shared, "1.0.0", &[]),
+        ].into_iter().map(|manifest| ((manifest.tooth.to_ascii_lowercase(), manifest.version.clone()), manifest)).collect(),
+        tags: HashMap::from([(shared.to_ascii_lowercase(), vec!["2.0.0".into(), "1.0.0".into()])]),
+        proxy_versions: HashMap::from([(shared.to_ascii_lowercase(), Vec::new())]),
+        attempts: 0,
+        conflict: String::new(),
+    };
+    let result = solver.search(vec![request(root, "1.0.0")], Vec::new()).await?
+        .ok_or("expected solution")?;
+    assert_eq!(result.iter().find(|package| package.id.path == shared).unwrap().manifest.version, "1.0.0");
+    assert!(solver.attempts > result.len());
     Ok(())
 }
 
 #[test]
-fn explicit_install_does_not_reuse_installed_package() -> Result<(), String> {
-    let package = levilamina_package(true)?;
-    let installed = [installed_levilamina()?];
-    let support = support_database();
-
-    assert_eq!(
-        reusable_package_version(&package, &installed, "1.26.20.4", &support),
-        None
-    );
-    Ok(())
+fn package_identity_is_case_insensitive() {
+    let a = PackageId::parse("github.com/Test/Mod#client").unwrap();
+    let b = PackageId::parse("github.com/test/mod#client").unwrap();
+    assert_eq!(a, b);
+    assert!(HashSet::from([a]).contains(&b));
 }

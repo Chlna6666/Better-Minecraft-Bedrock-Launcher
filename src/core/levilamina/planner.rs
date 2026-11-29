@@ -1,4 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+use futures::future::BoxFuture;
 
 use crate::http::proxy::clients::client;
 
@@ -33,102 +35,235 @@ pub(super) enum PackageDisposition {
     Reuse,
 }
 
+const MAX_RESOLUTION_ATTEMPTS: usize = 512;
+const MAX_PENDING_REQUIREMENTS: usize = 4096;
+
 pub(super) async fn resolve_packages(
     root: PendingPackage,
     game_version: &str,
     installed_packages: &[InstalledPackage],
 ) -> Result<Vec<ResolvedPackage>, String> {
     let support = super::support::database().await?;
-    let mut pending = vec![root];
-    let mut resolved = Vec::<ResolvedPackage>::new();
-    while let Some(mut package) = pending.pop() {
-        normalize_loader_id(&mut package.id);
-        if is_ignored_dependency(&package.id.path) {
-            continue;
-        }
-        if resolved.len() >= MAX_RESOLVED_PACKAGES {
-            return Err("Lip 依赖数量超过安全上限".to_string());
-        }
-        if let Some(existing) = resolved.iter_mut().find(|item| item.id == package.id) {
-            if !version_matches(&existing.manifest.version, &package.requirement) {
-                return Err(format!(
-                    "Lip 依赖版本冲突: {} {} 与 {}",
-                    package.id.display(),
-                    existing.manifest.version,
-                    package.requirement
-                ));
-            }
-            existing.explicit |= package.explicit;
-            if package.explicit {
-                existing.disposition = PackageDisposition::Install;
-            }
-            continue;
-        }
+    let mut solver = Solver {
+        game_version,
+        installed: installed_packages,
+        support: &support,
+        manifests: HashMap::new(),
+        tags: HashMap::new(),
+        proxy_versions: HashMap::new(),
+        attempts: 0,
+        conflict: String::new(),
+    };
+    solver.search(vec![root], Vec::new()).await?
+        .ok_or_else(|| format!("Lip 依赖无法求解: {}", solver.conflict))
+}
 
-        let reusable_version =
-            reusable_package_version(&package, installed_packages, game_version, &support);
-        let (version, disposition) = if let Some(version) = reusable_version {
-            (version.to_owned(), PackageDisposition::Reuse)
-        } else {
-            (
-                select_package_version(&package, game_version, &support).await?,
-                PackageDisposition::Install,
-            )
-        };
-        let manifest = fetch_manifest(&package.id.path, &version).await?;
-        manifest.validate()?;
-        if !manifest.tooth.eq_ignore_ascii_case(&package.id.path) || manifest.version != version {
-            return Err(format!("Lip 清单身份或版本不匹配: {}@{version}", package.id.display()));
-        }
-        let label = if manifest.format_version == 4
-            && package.id.path.eq_ignore_ascii_case(LEVILAMINA_PACKAGE)
-        {
-            ""
-        } else {
-            &package.id.variant
-        };
-        let mut variant = manifest
-            .select_variant(label)
-            .or_else(|error| {
-                if manifest.format_version == 3
-                    && package.explicit
-                    && package.id.variant == "client"
-                    && !package.id.path.eq_ignore_ascii_case(LEVILAMINA_PACKAGE)
-                {
-                    manifest.select_variant("")
-                } else {
-                    Err(error)
+/// Operation-local caches are dropped when the install plan is complete.
+/// No persistent cache of mutable Git tags and no list-page request fanout.
+struct Solver<'a> {
+    game_version: &'a str,
+    installed: &'a [InstalledPackage],
+    support: &'a super::support::Database,
+    manifests: HashMap<(String, String), PackageManifest>,
+    tags: HashMap<String, Vec<String>>,
+    proxy_versions: HashMap<String, Vec<String>>,
+    attempts: usize,
+    conflict: String,
+}
+
+impl Solver<'_> {
+    fn search<'a>(
+        &'a mut self,
+        mut pending: Vec<PendingPackage>,
+        mut resolved: Vec<ResolvedPackage>,
+    ) -> BoxFuture<'a, Result<Option<Vec<ResolvedPackage>>, String>> {
+        Box::pin(async move {
+            // Consume already assigned requirements iteratively, avoiding a
+            // recursive frame for every edge in a diamond dependency graph.
+            let package = loop {
+                let Some(mut package) = pending.pop() else {
+                    return Ok(Some(resolved));
+                };
+                normalize_loader_id(&mut package.id);
+                if is_ignored_dependency(&package.id.path) {
+                    continue;
                 }
-            })?;
-        if package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE) {
-            redirect_preloader(&mut variant);
-        }
-        let dependencies = variant
-            .dependencies
-            .iter()
-            .filter(|(id, _)| !is_ignored_dependency(id))
-            .map(|(id, requirement)| {
-                let mut id = PackageId::parse(id)?;
-                normalize_loader_id(&mut id);
-                pending.push(PendingPackage {
-                    id: id.clone(),
-                    requirement: requirement.clone(),
-                    explicit_version: None,
-                    explicit: false,
-                });
-                Ok(id)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        resolved.push(ResolvedPackage {
-            id: package.id,
-            manifest,
-            variant,
-            dependencies,
-            explicit: package.explicit,
-            disposition,
-        });
+                if let Some(existing) = resolved.iter_mut().find(|item| item.id == package.id) {
+                    if !accepts(&package, &existing.manifest.version) {
+                        self.conflict = format!("{}: {} 不满足 {}", package.id.display(), existing.manifest.version, package.requirement);
+                        return Ok(None);
+                    }
+                    existing.explicit |= package.explicit;
+                    if package.explicit {
+                        existing.disposition = PackageDisposition::Install;
+                    }
+                    continue;
+                }
+                break package;
+            };
+            if resolved.len() >= MAX_RESOLVED_PACKAGES || pending.len() > MAX_PENDING_REQUIREMENTS {
+                return Err("Lip 依赖图超过安全上限".to_string());
+            }
+            let mut requirements = vec![package.clone()];
+            let mut remaining = Vec::with_capacity(pending.len());
+            for mut other in pending {
+                normalize_loader_id(&mut other.id);
+                if other.id == package.id {
+                    requirements.push(other);
+                } else {
+                    remaining.push(other);
+                }
+            }
+            let matches = |version: &str| requirements.iter().all(|req| accepts(req, version));
+            let loader = package.id.path.eq_ignore_ascii_case(LEVILAMINA_PACKAGE);
+            let explicit = requirements.iter().any(|req| req.explicit);
+            let mut tried = HashSet::new();
+            let mut preferred = Vec::new();
+            if let Some(exact) = requirements.iter().find_map(exact_version) {
+                preferred.push(exact.to_owned());
+            } else if !explicit {
+                preferred.extend(self.installed.iter()
+                    .filter(|installed| installed.id == package.id && matches(&installed.version))
+                    .map(|installed| installed.version.clone()));
+            }
+            // Installed or exact candidates are attempted before any version
+            // enumeration; only backtracking requests a broader candidate list.
+            for source in 0..3 {
+                let mut candidates = match source {
+                    0 => std::mem::take(&mut preferred),
+                    _ if requirements.iter().any(|req| exact_version(req).is_some()) => break,
+                    1 if loader => self.support.loader_versions(self.game_version),
+                    2 if loader => break,
+                    1 => self.versions(&package.id.path, false).await?,
+                    _ => self.versions(&package.id.path, true).await?,
+                };
+                candidates.sort_by(|a, b| parse_version(b).cmp(&parse_version(a)).then_with(|| b.cmp(a)));
+                for version in candidates {
+                    if !tried.insert(version.clone()) || !matches(&version)
+                        || (loader && !self.support.supports_loader(self.game_version, &version))
+                    {
+                        continue;
+                    }
+                    self.attempts += 1;
+                    if self.attempts > MAX_RESOLUTION_ATTEMPTS {
+                        return Err("Lip 依赖回溯超过安全上限".to_string());
+                    }
+                    let manifest = self.manifest(&package.id.path, &version).await?;
+                    let mut variant = match select_variant(&manifest, &package) {
+                        Ok(variant) => variant,
+                        Err(error) => {
+                            self.conflict = error;
+                            continue;
+                        }
+                    };
+                    if package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE) {
+                        redirect_preloader(&mut variant);
+                    }
+                    let mut dependencies = Vec::with_capacity(variant.dependencies.len());
+                    let mut next = remaining.clone();
+                    let mut entries = variant.dependencies.iter().collect::<Vec<_>>();
+                    entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+                    for (raw, requirement) in entries {
+                        let mut id = PackageId::parse(raw)?;
+                        if is_ignored_dependency(&id.path) {
+                            continue;
+                        }
+                        normalize_loader_id(&mut id);
+                        next.push(PendingPackage {
+                            id: id.clone(),
+                            requirement: requirement.clone(),
+                            explicit_version: None,
+                            explicit: false,
+                        });
+                        dependencies.push(id);
+                    }
+                    let reused = !explicit && self.installed.iter().any(|installed| {
+                        installed.id == package.id && installed.version == version
+                    });
+                    let mut branch = resolved.clone();
+                    branch.push(ResolvedPackage {
+                        id: package.id.clone(),
+                        manifest,
+                        variant,
+                        dependencies,
+                        explicit,
+                        disposition: if reused { PackageDisposition::Reuse } else { PackageDisposition::Install },
+                    });
+                    if let Some(solution) = self.search(next, branch).await? {
+                        return Ok(Some(solution));
+                    }
+                }
+            }
+            if self.conflict.is_empty() {
+                self.conflict = format!("{}: {}", package.id.display(), requirements.iter().map(|req| req.requirement.as_str()).collect::<Vec<_>>().join(" AND "));
+            }
+            Ok(None)
+        })
     }
-    Ok(resolved)
+
+    async fn manifest(&mut self, path: &str, version: &str) -> Result<PackageManifest, String> {
+        let key = (path.to_ascii_lowercase(), version.to_owned());
+        if let Some(manifest) = self.manifests.get(&key) {
+            return Ok(manifest.clone());
+        }
+        let manifest = fetch_manifest(path, version).await?;
+        manifest.validate()?;
+        if !manifest.tooth.eq_ignore_ascii_case(path) || manifest.version != version {
+            return Err(format!("Lip 清单身份或版本不匹配: {path}@{version}"));
+        }
+        self.manifests.insert(key, manifest.clone());
+        Ok(manifest)
+    }
+
+    async fn versions(&mut self, path: &str, proxy: bool) -> Result<Vec<String>, String> {
+        let key = path.to_ascii_lowercase();
+        let cache = if proxy { &mut self.proxy_versions } else { &mut self.tags };
+        if let Some(versions) = cache.get(&key) {
+            return Ok(versions.clone());
+        }
+        let versions = if proxy {
+            fetch_proxy_versions(path).await?
+        } else {
+            let repo = github_repository(path)?;
+            match fetch_text(&format!("https://github.com/{repo}/tags.atom")).await {
+                Ok(body) => parse_github_tags(&body).unwrap_or_default(),
+                Err(_) => Vec::new(),
+            }
+        };
+        cache.insert(key, versions.clone());
+        Ok(versions)
+    }
+}
+
+fn accepts(package: &PendingPackage, version: &str) -> bool {
+    package.explicit_version.as_deref().is_none_or(|exact| exact == version)
+        && version_matches(version, &package.requirement)
+}
+
+fn exact_version(package: &PendingPackage) -> Option<&str> {
+    package.explicit_version.as_deref().or_else(|| {
+        semver::Version::parse(&package.requirement).ok().map(|_| package.requirement.as_str())
+    })
+}
+
+fn select_variant(manifest: &PackageManifest, package: &PendingPackage) -> Result<PackageVariant, String> {
+    let label = if manifest.format_version == 4
+        && package.id.path.eq_ignore_ascii_case(LEVILAMINA_PACKAGE)
+        && package.id.variant == "client"
+    {
+        ""
+    } else {
+        &package.id.variant
+    };
+    manifest.select_variant(label).or_else(|error| {
+        if manifest.format_version == 3 && package.explicit && package.id.variant == "client"
+            && !package.id.path.eq_ignore_ascii_case(LEVILAMINA_PACKAGE)
+        {
+            manifest.select_variant("")
+        } else {
+            Err(error)
+        }
+    })
 }
 
 // The BMCBL lock uses the legacy client identity for the loader across both formats.
@@ -138,87 +273,8 @@ fn normalize_loader_id(id: &mut PackageId) {
     }
 }
 
-fn reusable_package_version<'a>(
-    package: &PendingPackage,
-    installed_packages: &'a [InstalledPackage],
-    game_version: &str,
-    support: &super::support::Database,
-) -> Option<&'a str> {
-    if package.explicit {
-        return None;
-    }
-    installed_packages
-        .iter()
-        .find(|installed| {
-            installed.id.path.eq_ignore_ascii_case(&package.id.path)
-                && installed.id.variant == package.id.variant
-                && version_matches(&installed.version, &package.requirement)
-                && (!package.id.path.eq_ignore_ascii_case(LEVILAMINA_PACKAGE)
-                    || support.supports_loader(game_version, &installed.version))
-        })
-        .map(|installed| installed.version.as_str())
-}
-
-async fn select_package_version(
-    package: &PendingPackage,
-    game_version: &str,
-    support: &super::support::Database,
-) -> Result<String, String> {
-    if let Some(version) = &package.explicit_version {
-        if package.id.path.eq_ignore_ascii_case(LEVILAMINA_PACKAGE)
-            && !support.supports_loader(game_version, version)
-        {
-            return Err(format!(
-                "游戏版本 {game_version} 不支持 LeviLamina {version}"
-            ));
-        }
-        return Ok(version.clone());
-    }
-
-    if !package.id.path.eq_ignore_ascii_case(LEVILAMINA_PACKAGE)
-        && semver::Version::parse(&package.requirement).is_ok()
-    {
-        return Ok(package.requirement.clone());
-    }
-
-    let candidates = if package.id.path.eq_ignore_ascii_case(LEVILAMINA_PACKAGE) {
-        support.loader_versions(game_version)
-    } else {
-        fetch_available_versions(&package.id.path, &package.requirement).await?
-    };
-    candidates
-        .into_iter()
-        .filter(|version| version_matches(version, &package.requirement))
-        .max_by(|left, right| {
-            parse_version(left)
-                .cmp(&parse_version(right))
-                .then_with(|| left.cmp(right))
-        })
-        .ok_or_else(|| {
-            format!(
-                "找不到满足 {} 的 Lip 包版本: {}",
-                package.requirement,
-                package.id.display()
-            )
-        })
-}
-
-async fn fetch_available_versions(
-    package_path: &str,
-    requirement: &str,
-) -> Result<Vec<String>, String> {
-    let repository = github_repository(package_path)?;
-    let tags_url = format!("https://github.com/{repository}/tags.atom");
-    if let Ok(body) = fetch_text(&tags_url).await {
-        if let Ok(versions) = parse_github_tags(&body)
-            && versions
-                .iter()
-                .any(|version| version_matches(version, requirement))
-        {
-            return Ok(versions);
-        }
-    }
-
+async fn fetch_proxy_versions(package_path: &str) -> Result<Vec<String>, String> {
+    github_repository(package_path)?;
     let url = format!(
         "https://proxy.golang.org/{}/@v/list",
         go_proxy_path(package_path)
