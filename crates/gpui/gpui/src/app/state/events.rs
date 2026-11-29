@@ -231,31 +231,50 @@ impl App {
 
     /// Tell GPUI that an entity has changed and observers of it should be notified.
     pub fn notify(&mut self, entity_id: EntityId) {
-        let window_invalidators = mem::take(
-            self.window_invalidators_by_entity
-                .entry(entity_id)
-                .or_default(),
-        );
-
-        if window_invalidators.is_empty() {
-            if self.pending_notifications.insert(entity_id) {
-                self.pending_effects
-                    .push_back(Effect::Notify { emitter: entity_id });
-            }
-        } else {
+        let mut notify_observers = true;
+        if let Some(window_invalidators) = self.window_invalidators_by_entity.get(&entity_id)
+            && !window_invalidators.is_empty()
+        {
+            notify_observers = false;
             for invalidator in window_invalidators.values() {
-                invalidator.invalidate_dependency(entity_id, self);
+                notify_observers |= invalidator.invalidate_dependency(entity_id);
             }
         }
-
-        self.window_invalidators_by_entity
-            .insert(entity_id, window_invalidators);
+        if notify_observers {
+            self.push_effect(Effect::Notify { emitter: entity_id });
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{AppContext, TestAppContext};
+
+    #[gpui::test]
+    fn notify_invalidates_all_windows_and_dispatches_one_observer_effect(cx: &mut TestAppContext) {
+        use crate::{WindowId, window::WindowInvalidator};
+        use std::{cell::Cell, rc::Rc};
+
+        let observed = Rc::new(Cell::new(0));
+        let (entity, first, second, _subscription) = cx.update(|cx| {
+            let entity = cx.new(|_| ());
+            let first = WindowInvalidator::new();
+            let second = WindowInvalidator::new();
+            let reader_windows = cx.window_invalidators_by_entity.entry(entity.entity_id()).or_default();
+            reader_windows.insert(WindowId::from(1), first.clone());
+            reader_windows.insert(WindowId::from(2), second.clone());
+            let observed = Rc::clone(&observed);
+            let subscription = cx.observe(&entity, move |_, _| observed.set(observed.get() + 1));
+            (entity, first, second, subscription)
+        });
+        cx.update(|cx| {
+            cx.notify(entity.entity_id());
+            cx.notify(entity.entity_id());
+        });
+        assert!(first.take_views().contains(&entity.entity_id()));
+        assert!(second.take_views().contains(&entity.entity_id()));
+        assert_eq!(observed.get(), 1);
+    }
 
     #[gpui::test]
     fn read_log_deduplicates_each_owner_and_preserves_unscoped_reads(cx: &mut TestAppContext) {

@@ -803,6 +803,12 @@ impl DispatchTree {
 
     pub(crate) fn freeze(&mut self) {
         debug_assert_eq!(self.nodes.len(), self.parents.len());
+        // Deferred paint can leave its active ancestor path selected. The
+        // published tree routes input through its frozen topology, so discard
+        // the construction cursor before it can block a detached splice.
+        self.node_stack.clear();
+        self.context_stack.clear();
+        self.view_stack.clear();
         self.nodes.freeze();
         self.parents.freeze();
     }
