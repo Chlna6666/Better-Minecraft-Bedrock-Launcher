@@ -143,8 +143,11 @@ impl Solver<'_> {
                         return Ok(None);
                     }
                     existing.explicit |= package.explicit;
-                    if package.explicit {
-                        existing.disposition = PackageDisposition::Install;
+                    if package.explicit && existing.disposition == PackageDisposition::Reuse {
+                        // The public solver has a single explicit root, which
+                        // is resolved first. Never promote a metadata-only
+                        // candidate to an asset installation.
+                        return Err("Lip 复用依赖不能直接转换为显式安装".to_string());
                     }
                     continue;
                 }
@@ -201,16 +204,39 @@ impl Solver<'_> {
                     if self.attempts > MAX_RESOLUTION_ATTEMPTS {
                         return Err("Lip 依赖回溯超过安全上限".to_string());
                     }
-                    let Some(manifest) = self.manifest(&package.id.path, &version).await? else {
-                        self.conflict = format!("{}@{version} 不存在 Lip 清单", package.id.display());
-                        continue;
-                    };
-                    let mut variant = match select_variant(&manifest, &package) {
-                        Ok(variant) => variant,
-                        Err(error) => {
-                            self.conflict = error;
+                    let reused = !explicit && self.installed.iter().any(|installed| {
+                        installed.id == package.id && installed.version == version
+                    });
+                    // A complete lock record already contains the selected
+                    // variant's dependency graph. Do not fetch its release
+                    // manifest merely to reuse files that are present.
+                    let (manifest, mut variant) = if let Some(variant) = reused
+                        .then(|| self.recorded_variant(&package.id)).flatten()
+                    {
+                        let manifest = PackageManifest {
+                            // Internal identity only; never sent to the asset
+                            // installer or serialized as a release manifest.
+                            format_version: 0,
+                            format_uuid: String::new(),
+                            tooth: package.id.path.clone(),
+                            version: version.clone(),
+                            info: Default::default(),
+                            variants: Vec::new(),
+                        };
+                        (manifest, variant)
+                    } else {
+                        let Some(manifest) = self.manifest(&package.id.path, &version).await? else {
+                            self.conflict = format!("{}@{version} 不存在 Lip 清单", package.id.display());
                             continue;
-                        }
+                        };
+                        let variant = match select_variant(&manifest, &package) {
+                            Ok(variant) => variant,
+                            Err(error) => {
+                                self.conflict = error;
+                                continue;
+                            }
+                        };
+                        (manifest, variant)
                     };
                     if package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE) {
                         redirect_preloader(&mut variant);
@@ -233,9 +259,6 @@ impl Solver<'_> {
                         });
                         dependencies.push(id);
                     }
-                    let reused = !explicit && self.installed.iter().any(|installed| {
-                        installed.id == package.id && installed.version == version
-                    });
                     let mut branch = resolved.clone();
                     branch.push(ResolvedPackage {
                         id: package.id.clone(),
@@ -256,6 +279,18 @@ impl Solver<'_> {
                 self.conflict = format!("{}: {}", package.id.display(), requirements.iter().map(|req| req.requirement.as_str()).collect::<Vec<_>>().join(" AND "));
             }
             Ok(None)
+        })
+    }
+
+    fn recorded_variant(&self, id: &PackageId) -> Option<PackageVariant> {
+        let record = self.retained.iter().find(|record| &record.owner == id)?;
+        Some(PackageVariant {
+            label: id.variant.clone(),
+            platform: "win-x64".into(),
+            dependencies: record.requirements.iter()
+                .map(|(dependency, range)| (dependency.display(), range.clone()))
+                .collect(),
+            ..Default::default()
         })
     }
 

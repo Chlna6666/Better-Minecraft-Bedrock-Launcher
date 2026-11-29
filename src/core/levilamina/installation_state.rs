@@ -290,6 +290,12 @@ fn read_snapshot(game_directory: &Path) -> Result<InstallSnapshot, String> {
         if package.files.is_empty() {
             continue;
         }
+        if package.package_id.eq_ignore_ascii_case(LEVILAMINA_PACKAGE)
+            && read_mod_manifest_version(&game_directory.join("mods/LeviLamina"))?.as_deref()
+                != Some(package.version.as_str())
+        {
+            continue;
+        }
         if package.package_id.eq_ignore_ascii_case(PRELOADER_PACKAGE) {
             let valid_version = validated_preloader_version(game_directory)?;
             if valid_version.as_deref() != Some(package.version.as_str()) {

@@ -157,3 +157,41 @@ async fn mod_install_does_not_switch_pinned_loader_version() -> Result<(), Strin
     assert!(solver.conflict.contains("26.20.7"));
     Ok(())
 }
+
+#[tokio::test]
+async fn recorded_dependency_graph_reuses_installed_packages_without_manifests() -> Result<(), String> {
+    let a = "github.com/Test/A";
+    let b = "github.com/Test/B";
+    let a_id = PackageId::parse(a)?;
+    let b_id = PackageId::parse(b)?;
+    let installed = [
+        InstalledPackage { id: a_id.clone(), version: "1.0.0".into() },
+        InstalledPackage { id: b_id.clone(), version: "2.0.0".into() },
+    ];
+    let retained = [
+        InstalledConstraints { owner: a_id, requirements: vec![(b_id.clone(), "2.0.0".into())] },
+        InstalledConstraints { owner: b_id, requirements: Vec::new() },
+    ];
+    let support = support_database();
+    let mut solver = Solver {
+        game_version: "1.26.20.4",
+        installed: &installed,
+        retained: &retained,
+        pinned_loader: None,
+        support: &support,
+        manifests: HashMap::from([
+            ((a.to_ascii_lowercase(), "1.0.0".into()), None),
+            ((b.to_ascii_lowercase(), "2.0.0".into()), None),
+        ]),
+        tags: HashMap::new(),
+        proxy_versions: HashMap::new(),
+        attempts: 0,
+        conflict: String::new(),
+    };
+    let plan = solver.search(vec![request(a, "1.0.0")], Vec::new()).await?
+        .ok_or("expected recorded dependency graph")?;
+    assert_eq!(plan.len(), 2);
+    assert!(plan.iter().all(|package| package.disposition == PackageDisposition::Reuse));
+    assert_eq!(installation_order(&plan)?[0].id.path, b);
+    Ok(())
+}

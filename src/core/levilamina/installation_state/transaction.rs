@@ -509,6 +509,23 @@ pub(in crate::core::levilamina) fn install_packages(
     transaction.commit(root, &lock, expected_preloader)
 }
 
+fn validate_loader_removal(lock: &InstallLock) -> Result<(), String> {
+    for package in &lock.packages {
+        if is_loader_component(&package.package_id) {
+            continue;
+        }
+        let Some(dependencies) = &package.dependencies else {
+            return Err(format!("无法验证历史包 {} 的依赖，请先补全安装记录", package.package_id));
+        };
+        if dependencies.keys().any(|id| {
+            is_loader_component(id.split('#').next().unwrap_or(id))
+        }) {
+            return Err(format!("已安装包 {} 仍依赖 LeviLamina 组件", package.package_id));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn uninstall(root: &Path) -> Result<(), String> {
     if !root.exists() {
         return Ok(());
@@ -520,6 +537,7 @@ pub(super) fn uninstall(root: &Path) -> Result<(), String> {
     if !lock.packages.iter().any(|package| is_loader_component(&package.package_id)) {
         return Ok(());
     }
+    validate_loader_removal(&lock)?;
     let mut transaction = Transaction::new(root)?;
     lock.packages.retain(|package| {
         if !is_loader_component(&package.package_id) {
@@ -773,5 +791,33 @@ mod archive_transaction_tests {
         assert_eq!(fs::read(&target).map_err(|error| error.to_string())?, b"newer");
         assert_eq!(read_snapshot(root.path())?.packages[0].version, "1.0.1");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    #[test]
+    fn loader_removal_protects_retained_mods() {
+        let mut lock = InstallLock {
+            format_version: 1,
+            packages: vec![LockedPackage {
+                package_id: "github.com/Test/Mod".into(),
+                variant: String::new(),
+                version: "1.0.0".into(),
+                explicit: true,
+                files: Vec::new(),
+                preserve: Vec::new(),
+                dependencies: Some(std::collections::HashMap::from([
+                    ("github.com/LiteLDev/LeviLamina#client".into(), "26.60.*".into()),
+                ])),
+            }],
+        };
+        assert!(validate_loader_removal(&lock).is_err());
+        lock.packages[0].dependencies = None;
+        assert!(validate_loader_removal(&lock).is_err());
+        lock.packages[0].dependencies = Some(Default::default());
+        assert!(validate_loader_removal(&lock).is_ok());
     }
 }
