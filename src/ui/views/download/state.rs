@@ -254,6 +254,7 @@ pub struct DownloadPageState {
     pub levilauncher_loaded: bool,
     pub levilauncher_loading: bool,
     pub levilauncher_error: Option<SharedString>,
+    pub levilauncher_catalog_revision: u64,
     pub levilauncher_all_mods: Vec<crate::core::levilamina::LeviLaminaModEntry>,
     pub levilauncher_loaders: Vec<SharedString>,
     pub levilauncher_selected_loader: SharedString,
@@ -389,6 +390,7 @@ impl Default for DownloadPageState {
             levilauncher_loaded: false,
             levilauncher_loading: false,
             levilauncher_error: None,
+            levilauncher_catalog_revision: 0,
             levilauncher_all_mods: Vec::new(),
             levilauncher_loaders: vec![
                 SharedString::from("全部"),

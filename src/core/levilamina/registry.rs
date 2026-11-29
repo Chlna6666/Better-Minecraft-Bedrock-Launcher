@@ -1,0 +1,207 @@
+//! LeviMC v4 catalog: compact summaries first, version details on demand.
+use std::{collections::HashMap, sync::{Arc, Mutex}};
+use once_cell::sync::Lazy;
+use serde::Deserialize;
+use tokio::sync::OnceCell;
+
+use super::{ClientVariant, LeviLaminaIndexResult, LeviLaminaModEntry, compare_version_desc};
+use crate::http::proxy::clients::client;
+
+const API: &str = "https://levimc.org/api/v4/mods";
+const LOADER: &str = "github.com/LiteLDev/LeviLamina";
+type DetailCell = Arc<OnceCell<LeviLaminaModEntry>>;
+static DETAILS: Lazy<Mutex<HashMap<String, DetailCell>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Deserialize)]
+struct Index {
+    mods: Vec<Summary>,
+}
+
+#[derive(Deserialize)]
+struct Summary {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    logo: String,
+    #[serde(default)]
+    stars: u32,
+    #[serde(default)]
+    downloads: u64,
+    #[serde(default)]
+    updated: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    side: Vec<String>,
+    #[serde(default)]
+    platform: Vec<String>,
+    #[serde(default, rename = "gameVersions")]
+    game_versions: Vec<String>,
+    #[serde(default)]
+    deps: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct Detail {
+    id: String,
+    versions: Vec<Release>,
+}
+
+#[derive(Deserialize)]
+struct Release {
+    version: String,
+    #[serde(default)]
+    variants: HashMap<String, Vec<Variant>>,
+}
+
+#[derive(Deserialize)]
+struct Variant {
+    #[serde(default)]
+    side: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    deps: HashMap<String, String>,
+}
+
+fn windows_platform(platform: &str) -> bool {
+    platform.eq_ignore_ascii_case("win-x64") || platform.eq_ignore_ascii_case("win-*") || platform == "*" || platform.is_empty()
+}
+
+fn summary_entry(summary: Summary) -> Option<LeviLaminaModEntry> {
+    if summary.id.eq_ignore_ascii_case(LOADER)
+        || !summary.side.iter().any(|side| side.eq_ignore_ascii_case("client"))
+        || (!summary.platform.is_empty() && !summary.platform.iter().any(|p| windows_platform(p)))
+    {
+        return None;
+    }
+    Some(LeviLaminaModEntry {
+        package_id: summary.id,
+        name: summary.name,
+        description: summary.description,
+        avatar_url: summary.logo,
+        stargazer_count: summary.stars,
+        updated_at: summary.updated.split('T').next().unwrap_or_default().to_owned(),
+        tags: summary.tags,
+        downloads: summary.downloads,
+        game_versions: summary.game_versions,
+        index_dependencies: summary.deps,
+        ..Default::default()
+    })
+}
+
+async fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
+    let response = client().map_err(|e| e.to_string())?.get(url).send().await
+        .map_err(|e| format!("LeviMC v4 request failed: {e}"))?
+        .error_for_status().map_err(|e| format!("LeviMC v4 HTTP error: {e}"))?;
+    response.json().await.map_err(|e| format!("LeviMC v4 JSON error: {e}"))
+}
+
+pub(super) async fn fetch_index() -> Result<LeviLaminaIndexResult, String> {
+    let index: Index = get_json(&format!("{API}/index.json")).await?;
+    let mut client_mods = index.mods.into_iter().filter_map(summary_entry).collect::<Vec<_>>();
+    client_mods.sort_by(|a, b| b.stargazer_count.cmp(&a.stargazer_count).then_with(|| a.name.cmp(&b.name)));
+    Ok(LeviLaminaIndexResult {
+        // The dedicated client version database remains the authority for loader compatibility.
+        loader_versions: Vec::new(),
+        client_mods,
+    })
+}
+
+fn apply_detail(mut entry: LeviLaminaModEntry, detail: Detail) -> Result<LeviLaminaModEntry, String> {
+    if detail.id != entry.package_id {
+        return Err("LeviMC v4 detail ID mismatch".to_string());
+    }
+    for release in detail.versions {
+        let mut candidates = Vec::new();
+        for (label, assets) in release.variants {
+            // Keep dependencies scoped to the selected side and platform, never merge server assets.
+            let mut matching = assets.into_iter().filter(|asset| {
+                asset.side.eq_ignore_ascii_case("client") && windows_platform(&asset.platform)
+            }).peekable();
+            if matching.peek().is_none() {
+                continue;
+            }
+            let mut dependencies = HashMap::new();
+            let mut conflict = false;
+            for asset in matching {
+                for (id, requirement) in asset.deps {
+                    if dependencies.get(&id).is_some_and(|old| old != &requirement) {
+                        conflict = true;
+                    }
+                    dependencies.insert(id, requirement);
+                }
+            }
+            if !conflict {
+                candidates.push(ClientVariant { label, dependencies });
+            }
+        }
+        if !candidates.is_empty() {
+            candidates.sort_by(|a, b| (b.label == "client").cmp(&(a.label == "client")).then_with(|| a.label.cmp(&b.label)));
+            entry.client_versions.push(release.version.clone());
+            entry.client_variants.insert(release.version.clone(), candidates);
+        }
+        entry.all_versions.push(release.version);
+    }
+    entry.client_versions.sort_by(|a, b| compare_version_desc(a, b));
+    entry.client_versions.dedup();
+    entry.all_versions.sort_by(|a, b| compare_version_desc(a, b));
+    entry.all_versions.dedup();
+    Ok(entry)
+}
+
+fn valid_id(id: &str) -> bool {
+    let parts = id.split('/').collect::<Vec<_>>();
+    parts.len() == 3 && parts[0] == "github.com" && parts[1..].iter().all(|part| {
+        !part.is_empty() && *part != "." && *part != ".." && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    })
+}
+
+pub async fn mod_detail(entry: LeviLaminaModEntry) -> Result<LeviLaminaModEntry, String> {
+    if !valid_id(&entry.package_id) {
+        return Err("Invalid LeviMC package ID".to_string());
+    }
+    let cell = {
+        let mut cache = DETAILS.lock().unwrap_or_else(|e| e.into_inner());
+        cache.entry(entry.package_id.clone()).or_insert_with(|| Arc::new(OnceCell::new())).clone()
+    };
+    let detail = cell.get_or_try_init(|| async {
+        let detail: Detail = get_json(&format!("{API}/{}/index.json", entry.package_id)).await?;
+        apply_detail(entry, detail)
+    }).await?;
+    Ok(detail.clone())
+}
+
+pub(super) fn clear_details() {
+    DETAILS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_only_client_windows_variants_and_their_dependencies() {
+        let entry = LeviLaminaModEntry { package_id: "github.com/Test/Mod".into(), ..Default::default() };
+        let detail: Detail = serde_json::from_str(r#"{
+            "id":"github.com/Test/Mod",
+            "versions":[
+                {"version":"1.0.0","variants":{"":[{"side":"client"}]}},
+                {"version":"2.0.0","variants":{"custom":[
+                    {"side":"server","platform":"win-x64","deps":{"github.com/LiteLDev/LeviLamina":"1.0.0"}},
+                    {"side":"client","platform":"win-x64","deps":{"github.com/LiteLDev/LeviLamina":">26.60.8 <26.61.0"}},
+                    {"side":"client","platform":"linux-x64","deps":{"github.com/LiteLDev/LeviLamina":"1.0.0"}}
+                ]}},
+                {"version":"3.0.0","variants":{"server":[{"side":"server","platform":"win-x64"}]}}
+            ]
+        }"#).unwrap();
+        let entry = apply_detail(entry, detail).unwrap();
+        assert_eq!(entry.client_versions, vec!["2.0.0", "1.0.0"]);
+        let variant = super::super::client_variant_for_loader(&entry, "2.0.0", "26.60.10").unwrap();
+        assert_eq!(variant.label, "custom");
+        assert!(super::super::client_variant_for_loader(&entry, "2.0.0", "1.0.0").is_none());
+    }
+}

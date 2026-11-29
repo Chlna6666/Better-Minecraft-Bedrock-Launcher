@@ -47,9 +47,9 @@ pub(super) fn open_modal(mod_entry: LeviLaminaModEntry, cx: &mut App) {
 
     cx.spawn(async move |cx| {
         let task = gpui_tokio::Tokio::spawn_result(cx, async move {
-            discover_targets(candidates, &mod_entry)
-                .await
-                .map_err(anyhow::Error::msg)
+            let detail = crate::core::levilamina::mod_detail(mod_entry).await.map_err(anyhow::Error::msg)?;
+            let targets = discover_targets(candidates, &detail).await.map_err(anyhow::Error::msg)?;
+            Ok::<_, anyhow::Error>((detail, targets))
         });
         let result = task.await;
         cx.update_global(|state: &mut DownloadPageState, _cx| {
@@ -63,7 +63,8 @@ pub(super) fn open_modal(mod_entry: LeviLaminaModEntry, cx: &mut App) {
             }
             state.levilauncher_install_targets_loading = false;
             match result {
-                Ok(targets) => {
+                Ok((detail, targets)) => {
+                    state.levilauncher_selected_mod = Some(detail);
                     state.levilauncher_install_targets = targets;
                     if let Some(target) = state.levilauncher_install_targets.first() {
                         state.levilauncher_install_target_path = Some(target.path.clone());

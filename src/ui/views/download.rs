@@ -1003,6 +1003,7 @@ pub fn ensure_levilauncher_loaded(cx: &mut App) {
                         .map(SharedString::from)
                         .collect();
                     s.levilauncher_all_mods = data.client_mods;
+                    s.levilauncher_catalog_revision = s.levilauncher_catalog_revision.wrapping_add(1);
                     merge_support_loader_versions(s);
                 }
                 Err(err) => {
@@ -1080,6 +1081,7 @@ pub fn ensure_levilamina_support_loaded(cx: &mut App) {
                     state.levilamina_support_loaded = true;
                     state.levilamina_support = database;
                     if state.levilauncher_loaded {
+                        state.levilauncher_catalog_revision = state.levilauncher_catalog_revision.wrapping_add(1);
                         merge_support_loader_versions(state);
                     }
                 }

@@ -9,6 +9,7 @@ use crate::ui::views::download::state::DownloadPageState;
 use gpui::*;
 
 type ModPanelRenderSignature = (
+    u64,
     usize,
     String,
     String,
@@ -30,6 +31,7 @@ pub(in crate::ui::views) struct ModPanelRenderCache {
 
 fn build_mod_panel_render_signature(state: &DownloadPageState) -> ModPanelRenderSignature {
     (
+        state.levilauncher_catalog_revision,
         state.levilauncher_all_mods.len(),
         state
             .levilauncher_all_mods
@@ -79,7 +81,19 @@ fn rebuild_mod_panel_render_cache(
         {
             return false;
         }
-        mod_matches_loader_version(m, loader_type, loader_ver)
+        // Index game versions are a broad filter only; actual variant dependencies
+        // are verified when opening the detail. No per-project HTTP fan-out.
+        if !mod_matches_loader_version(m, loader_type, "") {
+            return false;
+        }
+        if loader_ver.is_empty() || matches!(loader_ver, "全部" | "全部版本" | "All") || m.game_versions.is_empty() {
+            return true;
+        }
+        let support = &state.levilamina_support;
+        if !support.versions.values().any(|versions| versions.iter().any(|v| v == loader_ver)) {
+            return true;
+        }
+        m.game_versions.iter().any(|game| support.supports_loader(game, loader_ver))
     };
 
     let total_mods = state.levilauncher_all_mods.iter().filter(matches).count();
@@ -433,12 +447,7 @@ fn render_mod_card(
             .into_any_element()
     };
 
-    let latest_ver = mod_entry
-        .client_versions
-        .first()
-        .or_else(|| mod_entry.all_versions.first())
-        .map(|s| s.as_str())
-        .unwrap_or("1.0.0");
+    let downloads = mod_entry.downloads;
 
     div()
         .id(ElementId::NamedInteger("mod-card".into(), idx as u64))
@@ -551,7 +560,7 @@ fn render_mod_card(
                                 .text_size(px(10.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(colors.accent)
-                                .child(format!("v{}", latest_ver)),
+                                .child(format!("↓ {}", downloads)),
                         )
                         .child(
                             div()
@@ -698,11 +707,10 @@ pub(super) fn render_detail_modal_content(
         .or_else(|| versions.first().cloned())
         .unwrap_or_default();
 
-    let deps = mod_entry
-        .version_dependencies
-        .get(&current_ver)
-        .cloned()
-        .unwrap_or_default();
+    let variant = selected_target.and_then(|target| {
+        crate::core::levilamina::client_variant_for_loader(mod_entry, &current_ver, target.loader_version.as_ref())
+    });
+    let deps = variant.map(|variant| variant.dependencies.clone()).unwrap_or_default();
 
     let mut version_options: Vec<DropdownOption> = Vec::with_capacity(versions.len());
     for v in &versions {
@@ -983,10 +991,10 @@ pub(super) fn render_detail_modal_content(
                 .child(render_dependencies_list(colors, &deps, i18n)),
         );
 
-    let install_mod_id = mod_id;
+    let install_mod_id = variant.map(|variant| format!("{mod_id}#{}", variant.label)).unwrap_or_default();
     let install_mod_version = current_ver.clone();
     let can_install =
-        !install_busy && !targets_loading && !targets.is_empty() && !current_ver.is_empty();
+        !install_busy && !targets_loading && variant.is_some() && !current_ver.is_empty();
     let footer = div()
         .px(px(20.))
         .py(px(14.))
@@ -1029,7 +1037,9 @@ pub(super) fn render_detail_modal_content(
                 .text_color(colors.btn_primary_text)
                 .opacity(if can_install { 1.0 } else { 0.5 })
                 .on_click(move |_ev, _window, cx| {
-                    start_mod_install(cx, install_mod_id.clone(), install_mod_version.clone());
+                    if can_install {
+                        start_mod_install(cx, install_mod_id.clone(), install_mod_version.clone());
+                    }
                 }),
         );
 
