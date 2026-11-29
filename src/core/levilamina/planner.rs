@@ -5,7 +5,7 @@ use futures::future::BoxFuture;
 use crate::http::proxy::clients::client;
 
 use super::install::{LEVILAMINA_PACKAGE, MAX_RESOLVED_PACKAGES, PRELOADER_PACKAGE};
-use super::installation_state::InstalledPackage;
+use super::installation_state::{InstalledConstraints, InstalledPackage};
 use super::lip::{
     PackageId, PackageManifest, PackageVariant, PlacementKind, go_proxy_path, parse_version,
     version_matches,
@@ -42,11 +42,13 @@ pub(super) async fn resolve_packages(
     root: PendingPackage,
     game_version: &str,
     installed_packages: &[InstalledPackage],
+    retained: &[InstalledConstraints],
 ) -> Result<Vec<ResolvedPackage>, String> {
     let support = super::support::database().await?;
     let mut solver = Solver {
         game_version,
         installed: installed_packages,
+        retained,
         support: &support,
         manifests: HashMap::new(),
         tags: HashMap::new(),
@@ -63,6 +65,7 @@ pub(super) async fn resolve_packages(
 struct Solver<'a> {
     game_version: &'a str,
     installed: &'a [InstalledPackage],
+    retained: &'a [InstalledConstraints],
     support: &'a super::support::Database,
     manifests: HashMap<(String, String), PackageManifest>,
     tags: HashMap<String, Vec<String>>,
@@ -82,6 +85,10 @@ impl Solver<'_> {
             // recursive frame for every edge in a diamond dependency graph.
             let package = loop {
                 let Some(mut package) = pending.pop() else {
+                    if let Some(conflict) = retained_conflict(self.retained, &resolved) {
+                        self.conflict = conflict;
+                        return Ok(None);
+                    }
                     return Ok(Some(resolved));
                 };
                 normalize_loader_id(&mut package.id);
@@ -233,6 +240,32 @@ impl Solver<'_> {
         cache.insert(key, versions.clone());
         Ok(versions)
     }
+}
+
+// Existing packages outside the update plan retain their known constraints.
+// A candidate that would break one is rejected, allowing the solver to try
+// another version rather than silently invalidating installed mods.
+fn retained_conflict(retained: &[InstalledConstraints], resolved: &[ResolvedPackage]) -> Option<String> {
+    for package in retained {
+        let mut owner = package.owner.clone();
+        normalize_loader_id(&mut owner);
+        if resolved.iter().any(|candidate| candidate.id == owner) {
+            continue;
+        }
+        for (dependency, requirement) in &package.requirements {
+            let mut dependency = dependency.clone();
+            normalize_loader_id(&mut dependency);
+            if let Some(candidate) = resolved.iter().find(|candidate| candidate.id == dependency)
+                && !version_matches(&candidate.manifest.version, requirement)
+            {
+                return Some(format!(
+                    "已安装包 {} 要求 {} {}，候选版本为 {}",
+                    owner.display(), dependency.display(), requirement, candidate.manifest.version
+                ));
+            }
+        }
+    }
+    None
 }
 
 fn accepts(package: &PendingPackage, version: &str) -> bool {

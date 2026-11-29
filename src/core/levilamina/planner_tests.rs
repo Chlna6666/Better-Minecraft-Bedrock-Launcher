@@ -65,6 +65,7 @@ async fn solver_backtracks_to_shared_compatible_dependency() -> Result<(), Strin
     let mut solver = Solver {
         game_version: "1.26.20.4",
         installed: &[],
+        retained: &[],
         support: &support,
         manifests: [
             manifest(root, "1.0.0", &[(a, "1.0.0"), (b, "1.0.0")]),
@@ -91,4 +92,22 @@ fn package_identity_is_case_insensitive() {
     let b = PackageId::parse("github.com/test/mod#client").unwrap();
     assert_eq!(a, b);
     assert!(HashSet::from([a]).contains(&b));
+}
+
+#[test]
+fn retained_mod_constraints_reject_incompatible_upgrade() {
+    let loader = "github.com/LiteLDev/LeviLamina";
+    let resolved = [ResolvedPackage {
+        id: PackageId::parse(&format!("{loader}#client")).unwrap(),
+        manifest: manifest(loader, "26.60.10", &[]),
+        variant: PackageVariant::default(),
+        dependencies: Vec::new(),
+        explicit: true,
+        disposition: PackageDisposition::Install,
+    }];
+    let retained = [InstalledConstraints {
+        owner: PackageId::parse("github.com/Test/InstalledMod").unwrap(),
+        requirements: vec![(PackageId::parse(loader).unwrap(), "<26.60.10".into())],
+    }];
+    assert!(retained_conflict(&retained, &resolved).is_some());
 }

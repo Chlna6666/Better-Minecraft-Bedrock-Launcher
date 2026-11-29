@@ -5,8 +5,8 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use super::{
-    InstallLock, InstalledPackage, LOCK_FILE_NAME, LockedPackage, is_loader_component, lock_workspace,
-    read_installed_packages_sync, read_lock, safe_locked_path, validated_preloader_version,
+    InstallLock, InstallSnapshot, LOCK_FILE_NAME, LockedPackage, is_loader_component, lock_workspace,
+    read_snapshot, read_lock, safe_locked_path, validated_preloader_version,
 };
 use crate::core::levilamina::archive::{
     install_uncompressed_asset, install_zip_asset, is_preserved, plan_mcmod, plan_zip,
@@ -318,19 +318,20 @@ impl Transaction {
 pub(in crate::core::levilamina) fn install_packages(
     root: &Path,
     downloaded: Vec<(ResolvedPackage, Vec<DownloadedAsset>)>,
-    expected_installed: &[InstalledPackage],
+    expected: &InstallSnapshot,
     expected_preloader: Option<&str>,
     operation_id: Option<&str>,
 ) -> Result<(), String> {
     let _guard = lock_workspace(root)?;
     recover(root)?;
-    if read_installed_packages_sync(root)?.as_slice() != expected_installed {
+    let current = read_snapshot(root)?;
+    if &current != expected {
         return Err("Lip 安装状态已变化，请重新安装".to_string());
     }
     if downloaded.is_empty() {
         return Ok(());
     }
-    let mut lock = read_lock(root)?;
+    let mut lock = current.lock;
     let mut owners = ownership(&lock)?;
     let mut transaction = Transaction::new(root)?;
     for (index, (package, assets)) in downloaded.into_iter().enumerate() {
@@ -453,6 +454,7 @@ pub(in crate::core::levilamina) fn install_packages(
             explicit,
             files: retained.into_iter().collect(),
             preserve: preserve.clone(),
+            dependencies: Some(package.variant.dependencies.clone()),
         });
     }
     lock.format_version = 1;

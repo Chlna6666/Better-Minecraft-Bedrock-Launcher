@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::fs::{self, File, OpenOptions};
 
@@ -35,14 +36,14 @@ use super::lip::PackageId;
 
 const LOCK_FILE_NAME: &str = ".bmcbl-levilamina-lock.json";
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 struct InstallLock {
     format_version: u32,
     #[serde(default)]
     packages: Vec<LockedPackage>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct LockedPackage {
     package_id: String,
     variant: String,
@@ -51,12 +52,49 @@ struct LockedPackage {
     files: Vec<String>,
     #[serde(default)]
     preserve: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dependencies: Option<HashMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct InstalledPackage {
     pub(super) id: PackageId,
     pub(super) version: String,
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(super) struct InstallSnapshot {
+    lock: InstallLock,
+    pub(super) packages: Vec<InstalledPackage>,
+}
+
+pub(super) struct InstalledConstraints {
+    pub(super) owner: PackageId,
+    pub(super) requirements: Vec<(PackageId, String)>,
+}
+
+impl InstallSnapshot {
+    /// Legacy records have no dependency metadata. Never invent constraints
+    /// or issue catalog-wide requests to populate them during inspection.
+    pub(super) fn constraints(&self) -> Result<Vec<InstalledConstraints>, String> {
+        let mut constraints = Vec::new();
+        for package in &self.lock.packages {
+            let id = PackageId {
+                path: package.package_id.clone(),
+                variant: package.variant.clone(),
+            };
+            if !self.packages.iter().any(|installed| installed.id == id) {
+                continue;
+            }
+            if let Some(deps) = &package.dependencies {
+                let requirements = deps.iter().map(|(id, range)| {
+                    Ok((PackageId::parse(id)?, range.clone()))
+                }).collect::<Result<Vec<_>, String>>()?;
+                constraints.push(InstalledConstraints { owner: id, requirements });
+            }
+        }
+        Ok(constraints)
+    }
 }
 
 pub(super) async fn inspect_installation(
@@ -66,19 +104,19 @@ pub(super) async fn inspect_installation(
         .await?
 }
 
-pub(super) async fn read_installed_packages(
+pub(super) async fn snapshot(
     game_directory: &Path,
-) -> Result<Vec<InstalledPackage>, String> {
+) -> Result<InstallSnapshot, String> {
     let game_directory = game_directory.to_path_buf();
     crate::tasks::runtime::blocking::run_io(move || {
         // A parent game download may not have created the target yet. Do not
         // create the game directory or an instance lock ahead of extraction.
         if !game_directory.exists() {
-            return Ok(Vec::new());
+            return Ok(InstallSnapshot::default());
         }
         let _guard = lock_workspace(&game_directory)?;
         transaction::recover(&game_directory)?;
-        read_installed_packages_sync(&game_directory)
+        read_snapshot(&game_directory)
     })
     .await?
 }
@@ -237,12 +275,12 @@ fn read_lock(game_directory: &Path) -> Result<InstallLock, String> {
     Ok(lock)
 }
 
-fn read_installed_packages_sync(game_directory: &Path) -> Result<Vec<InstalledPackage>, String> {
+fn read_snapshot(game_directory: &Path) -> Result<InstallSnapshot, String> {
     // This path runs only inside the explicit installer, never when launching
     // Minecraft or reading version details.
     let lock = read_lock(game_directory)?;
     let mut installed = Vec::with_capacity(lock.packages.len());
-    for package in lock.packages {
+    for package in &lock.packages {
         if package.files.is_empty() {
             continue;
         }
@@ -268,14 +306,14 @@ fn read_installed_packages_sync(game_directory: &Path) -> Result<Vec<InstalledPa
         if files_present {
             installed.push(InstalledPackage {
                 id: PackageId {
-                    path: package.package_id,
-                    variant: package.variant,
+                    path: package.package_id.clone(),
+                    variant: package.variant.clone(),
                 },
-                version: package.version,
+                version: package.version.clone(),
             });
         }
     }
-    Ok(installed)
+    Ok(InstallSnapshot { lock, packages: installed })
 }
 
 pub(super) fn safe_locked_path(game_directory: &Path, relative: &str) -> Result<PathBuf, String> {

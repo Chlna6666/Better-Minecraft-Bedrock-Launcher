@@ -11,7 +11,7 @@ use crate::tasks::task_manager::{
     self, ProgressUpdate, TaskFinishStatus, TaskOptions, TaskScope, TaskSnapshot, TaskType,
 };
 
-use super::installation_state::{install_packages, read_installed_packages, uninstall_loader};
+use super::installation_state::{install_packages, snapshot, uninstall_loader};
 use super::lip::{AssetKind, PackageId, render_template};
 use super::planner::{
     PackageDisposition, PendingPackage, ResolvedPackage, github_repository, installation_order,
@@ -240,8 +240,9 @@ async fn run_install(
         version = %game_version,
         "开始解析 LeviLamina Lip 安装依赖"
     );
-    let installed_packages = read_installed_packages(&game_directory).await?;
-    let plan = resolve_packages(root, &game_version, &installed_packages).await?;
+    let installed = snapshot(&game_directory).await?;
+    let constraints = installed.constraints()?;
+    let plan = resolve_packages(root, &game_version, &installed.packages, &constraints).await?;
     let required_preloader = if installing_levilamina {
         Some(
             plan.iter()
@@ -341,7 +342,7 @@ async fn run_install(
         install_packages(
             &game_directory,
             downloaded,
-            &installed_packages,
+            &installed,
             required_preloader.as_deref(),
             operation_id.as_deref(),
         )
