@@ -26,7 +26,7 @@ fn exact_dependency_version_does_not_need_version_enumeration() -> Result<(), St
 
 fn support_database() -> super::super::support::Database {
     super::super::support::Database {
-        format_version: 2,
+        format_version: 1,
         versions: HashMap::from([("1.26.20.04".to_string(), vec!["26.20.7".to_string()])]),
     }
 }
