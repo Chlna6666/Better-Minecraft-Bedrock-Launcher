@@ -63,6 +63,7 @@ struct Change {
 }
 
 const TRANSACTION_DIR: &str = ".bmcbl-lip-txn-active";
+const CLEANUP_DIR: &str = ".bmcbl-lip-txn-cleanup";
 const JOURNAL: &str = "journal.json";
 const COMMITTED: &str = "committed";
 
@@ -132,8 +133,36 @@ fn remove_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn cleanup(root: &Path) -> Result<(), String> {
+    let path = root.join(CLEANUP_DIR);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            fs::remove_dir_all(&path).map_err(|error| error.to_string())
+        }
+        Ok(_) => Err("Lip 清理目录不安全".to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+// Move the completed journal out of the recovery namespace before deleting
+// any backups. Interrupted recursive cleanup can never cause a second rollback.
+fn retire(root: &Path, stage: &Path) -> Result<(), String> {
+    cleanup(root)?;
+    fs::rename(stage, root.join(CLEANUP_DIR)).map_err(|error| error.to_string())?;
+    cleanup(root)
+}
+
+fn mark_completed(stage: &Path, marker: &[u8]) -> Result<(), String> {
+    let temporary = stage.join("committed.tmp");
+    remove_file(&temporary)?;
+    write_synced(&temporary, marker)?;
+    fs::rename(&temporary, stage.join(COMMITTED)).map_err(|error| error.to_string())
+}
+
 /// Only explicit install/uninstall operations call recovery. No directory scan.
 pub(super) fn recover(root: &Path) -> Result<(), String> {
+    cleanup(root)?;
     let stage = root.join(TRANSACTION_DIR);
     match fs::symlink_metadata(&stage) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -142,12 +171,16 @@ pub(super) fn recover(root: &Path) -> Result<(), String> {
         Ok(_) => {}
     }
     if exists_file(&stage.join(COMMITTED))? {
-        return fs::remove_dir_all(&stage).map_err(|error| error.to_string());
+        let marker = fs::read(stage.join(COMMITTED)).map_err(|error| error.to_string())?;
+        if marker != b"committed" && marker != b"rolled-back" {
+            return Err("Lip 提交标记损坏".to_string());
+        }
+        return retire(root, &stage);
     }
     let journal_path = stage.join(JOURNAL);
     if !exists_file(&journal_path)? {
         // No published journal means no game file has been changed.
-        return fs::remove_dir_all(&stage).map_err(|error| error.to_string());
+        return retire(root, &stage);
     }
     let entries: Vec<JournalEntry> = serde_json::from_slice(
         &fs::read(&journal_path).map_err(|error| error.to_string())?,
@@ -166,8 +199,8 @@ pub(super) fn recover(root: &Path) -> Result<(), String> {
         }
     }
     // The rollback is idempotent. Mark completion before removing backups.
-    write_synced(&stage.join(COMMITTED), b"rolled-back")?;
-    fs::remove_dir_all(&stage).map_err(|error| error.to_string())
+    mark_completed(&stage, b"rolled-back")?;
+    retire(root, &stage)
 }
 
 impl Transaction {
@@ -236,7 +269,7 @@ impl Transaction {
                         .map_err(|error| format!("提交 {} 失败: {error}", target.display()))?;
                 }
             }
-            write_synced(&stage.join(COMMITTED), b"committed")?;
+            mark_completed(&stage, b"committed")?;
             Ok::<(), String>(())
         })();
         if let Err(error) = result {
@@ -250,7 +283,7 @@ impl Transaction {
                 Err(rollback) => Err(format!("{error}; Lip 回滚失败: {rollback}; 恢复记录保留于 {}", stage.display())),
             };
         }
-        if let Err(error) = fs::remove_dir_all(&stage) {
+        if let Err(error) = retire(root, &stage) {
             tracing::warn!(%error, "Lip 安装已提交，暂存文件将在下次操作清理");
         }
         Ok(())
@@ -473,6 +506,40 @@ mod recovery_tests {
         recover(root.path())?;
         assert_eq!(fs::read(root.path().join("a.dll")).map_err(|error| error.to_string())?, b"new");
         assert!(!stage.exists());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn partial_cleanup_cannot_roll_back_committed_files() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let cleanup_dir = root.path().join(CLEANUP_DIR);
+        fs::create_dir_all(cleanup_dir.join("backup")).map_err(|error| error.to_string())?;
+        fs::write(cleanup_dir.join("backup/0"), b"old").map_err(|error| error.to_string())?;
+        fs::write(root.path().join("a.dll"), b"new").map_err(|error| error.to_string())?;
+        recover(root.path())?;
+        assert_eq!(fs::read(root.path().join("a.dll")).map_err(|error| error.to_string())?, b"new");
+        assert!(!cleanup_dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_preloader_validation_rolls_back_entire_commit() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        fs::write(root.path().join("a.dll"), b"old").map_err(|error| error.to_string())?;
+        fs::write(root.path().join(LOCK_FILE_NAME), b"old-lock").map_err(|error| error.to_string())?;
+        let mut transaction = Transaction::new(root.path())?;
+        let staged = transaction.temporary.path().join("new");
+        fs::write(&staged, b"new").map_err(|error| error.to_string())?;
+        transaction.set("a.dll".into(), Some(staged));
+        assert!(transaction.commit(root.path(), &InstallLock::default(), Some("1.0.0")).is_err());
+        assert_eq!(fs::read(root.path().join("a.dll")).map_err(|error| error.to_string())?, b"old");
+        assert_eq!(fs::read(root.path().join(LOCK_FILE_NAME)).map_err(|error| error.to_string())?, b"old-lock");
+        assert!(!root.path().join(TRANSACTION_DIR).exists());
         Ok(())
     }
 }
