@@ -59,3 +59,10 @@ fn recursive_glob_preserves_relative_directory() {
     assert_eq!(placement_destinations("bin/sub/a.dll", &[placement]).unwrap(), vec![PathBuf::from("mods/sub/a.dll")]);
     assert!(is_preserved(Path::new("mods/test/config/a.json"), &["mods/test/config/".into()]));
 }
+
+#[test]
+fn rejects_reserved_and_windows_device_paths() {
+    for path in [".lip/state.json", ".bmcbl-levilamina-lock.json", "mods/CON.dll", "mods/file:stream"] {
+        assert!(validate_relative_path(path).is_err(), "{path}");
+    }
+}

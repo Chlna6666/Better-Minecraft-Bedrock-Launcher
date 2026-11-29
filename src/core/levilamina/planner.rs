@@ -269,8 +269,12 @@ async fn fetch_manifest(package_path: &str, version: &str) -> Result<PackageMani
             }
             Ok(response) if candidate == url && response.status() == reqwest::StatusCode::NOT_FOUND => {
                 let body = fetch_text(&format!("{base}/tooth.json")).await?;
-                return serde_json::from_str(&body)
-                    .map_err(|error| format!("解析 Lip 清单失败 {package_path}@{version}: {error}"));
+                let manifest: PackageManifest = serde_json::from_str(&body)
+                    .map_err(|error| format!("解析 Lip 清单失败 {package_path}@{version}: {error}"))?;
+                if manifest.format_version != 3 {
+                    return Err("tooth.json 必须使用 Lip 格式 3".to_string());
+                }
+                return Ok(manifest);
             }
             Ok(response) => errors.push(format!("{candidate}: {}", response.status())),
             Err(error) => errors.push(format!("{candidate}: {error}")),

@@ -6,66 +6,97 @@ use zip::ZipArchive;
 
 use super::lip::{AssetPlacement, PlacementKind};
 
-pub(super) fn install_zip_asset(
+pub(super) struct ZipPlan {
+    entries: Vec<(usize, PathBuf)>,
+}
+
+pub(super) fn plan_zip(
     archive_path: &Path,
-    game_directory: &Path,
     placements: &[AssetPlacement],
     strip_archive_root: bool,
-    preserve: &[String],
     format4: bool,
-) -> Result<Vec<PathBuf>, String> {
-    let archive_file = File::open(archive_path)
-        .map_err(|error| format!("打开 Lip 资产失败 {}: {error}", archive_path.display()))?;
-    let mut archive = ZipArchive::new(BufReader::new(archive_file))
-        .map_err(|error| format!("解析 Lip ZIP 失败 {}: {error}", archive_path.display()))?;
-    let mut installed_files = Vec::new();
-    let mut matched = vec![false; placements.len()];
-
+) -> Result<ZipPlan, String> {
+    let mut archive = open_zip(archive_path)?;
+    let mut planned = vec![Vec::new(); placements.len()];
     for index in 0..archive.len() {
-        let mut entry = archive
-            .by_index(index)
+        let entry = archive.by_index(index)
             .map_err(|error| format!("读取 Lip ZIP 条目失败: {error}"))?;
         if entry.is_dir() {
             continue;
         }
+        if entry.unix_mode().is_some_and(|mode| mode & 0o170000 == 0o120000) {
+            return Err("Lip ZIP 不允许符号链接".to_string());
+        }
         let enclosed = entry.enclosed_name().ok_or_else(|| {
-            format!(
-                "Lip ZIP 包含不安全路径: {}",
-                String::from_utf8_lossy(entry.name_raw())
-            )
+            format!("Lip ZIP 包含不安全路径: {}", String::from_utf8_lossy(entry.name_raw()))
         })?;
         let package_path = normalized_archive_path(&enclosed, strip_archive_root)?;
-        if format4 && strip_archive_root && package_path == "lip.toml" {
+        if format4 && strip_archive_root && matches!(package_path.as_str(), "lip.toml" | "tooth.json") {
             continue;
         }
-        for (placement_index, placement) in placements.iter().enumerate() {
+        for (placement, destinations) in placements.iter().zip(&mut planned) {
             for destination in placement_destinations(&package_path, std::slice::from_ref(placement))? {
-            matched[placement_index] = true;
-            let destination = safe_destination(game_directory, &destination)?;
-            let relative = destination.strip_prefix(game_directory).map_err(|error| error.to_string())?;
-            if destination.exists() && is_preserved(relative, preserve) {
-                installed_files.push(destination);
-                continue;
-            }
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent).map_err(|error| {
-                    format!("创建 Lip 安装目录失败 {}: {error}", parent.display())
-                })?;
-            }
-            let target = File::create(&destination).map_err(|error| {
-                format!("创建 Lip 安装文件失败 {}: {error}", destination.display())
-            })?;
-            io::copy(&mut entry, &mut BufWriter::new(target)).map_err(|error| {
-                format!("写入 Lip 安装文件失败 {}: {error}", destination.display())
-            })?;
-            installed_files.push(destination);
+                validate_relative_path(&destination.to_string_lossy())?;
+                destinations.push((index, destination));
             }
         }
     }
-    if format4 && placements.iter().zip(matched).any(|(placement, matched)| !matched && placement.kind != PlacementKind::Glob) {
+    if format4 && placements.iter().zip(&planned).any(|(placement, entries)| {
+        entries.is_empty() && placement.kind != PlacementKind::Glob
+    }) {
         return Err("Lip 资产缺少 place 指定的源文件或目录".to_string());
     }
+    // Placement order is significant: later placements overwrite earlier ones.
+    Ok(ZipPlan { entries: planned.into_iter().flatten().collect() })
+}
 
+fn open_zip(path: &Path) -> Result<ZipArchive<BufReader<File>>, String> {
+    let file = File::open(path)
+        .map_err(|error| format!("打开 Lip 资产失败 {}: {error}", path.display()))?;
+    ZipArchive::new(BufReader::new(file))
+        .map_err(|error| format!("解析 Lip ZIP 失败 {}: {error}", path.display()))
+}
+
+impl ZipPlan {
+    pub(super) fn validate_destinations(&self, game_directory: &Path) -> Result<(), String> {
+        for (_, relative) in &self.entries {
+            safe_destination(game_directory, relative)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn install_zip_asset(
+    archive_path: &Path,
+    game_directory: &Path,
+    plan: ZipPlan,
+    preserve: &[String],
+) -> Result<Vec<PathBuf>, String> {
+    let mut archive = open_zip(archive_path)?;
+    let mut installed_files = Vec::with_capacity(plan.entries.len());
+    for (index, relative) in plan.entries {
+        let destination = safe_destination(game_directory, &relative)?;
+        if destination.exists() && is_preserved(&relative, preserve) {
+            installed_files.push(destination);
+            continue;
+        }
+        let mut entry = archive.by_index(index)
+            .map_err(|error| format!("读取 Lip ZIP 条目失败: {error}"))?;
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                format!("创建 Lip 安装目录失败 {}: {error}", parent.display())
+            })?;
+        }
+        let target = File::create(&destination).map_err(|error| {
+            format!("创建 Lip 安装文件失败 {}: {error}", destination.display())
+        })?;
+        let mut writer = BufWriter::new(target);
+        io::copy(&mut entry, &mut writer).map_err(|error| {
+            format!("写入 Lip 安装文件失败 {}: {error}", destination.display())
+        })?;
+        std::io::Write::flush(&mut writer).map_err(|error| error.to_string())?;
+        installed_files.push(destination);
+    }
     installed_files.sort();
     installed_files.dedup();
     Ok(installed_files)
@@ -196,13 +227,8 @@ fn wildcard_matches(pattern: &[u8], value: &[u8]) -> bool {
         .all(|character| *character == b'*')
 }
 
-pub(super) fn install_mcmod(
-    archive_path: &Path,
-    game_directory: &Path,
-    preserve: &[String],
-) -> Result<Vec<PathBuf>, String> {
-    let file = File::open(archive_path).map_err(|error| error.to_string())?;
-    let mut archive = ZipArchive::new(BufReader::new(file)).map_err(|error| error.to_string())?;
+pub(super) fn plan_mcmod(archive_path: &Path) -> Result<ZipPlan, String> {
+    let mut archive = open_zip(archive_path)?;
     let entry = archive.by_name("manifest.json").map_err(|error| format!("mcmod 缺少 manifest.json: {error}"))?;
     if entry.size() > 1024 * 1024 {
         return Err("mcmod manifest.json 过大".to_string());
@@ -220,7 +246,7 @@ pub(super) fn install_mcmod(
         src: String::new(),
         destination: format!("mods/{name}/"),
     };
-    install_zip_asset(archive_path, game_directory, &[placement], false, preserve, true)
+    plan_zip(archive_path, &[placement], false, true)
 }
 
 pub(super) fn is_preserved(path: &Path, patterns: &[String]) -> bool {
@@ -269,6 +295,20 @@ fn safe_destination(game_directory: &Path, relative: &Path) -> Result<PathBuf, S
 }
 
 fn validate_relative_path(path: &str) -> Result<(), String> {
+    let normalized = path.replace('\\', "/");
+    if normalized.split('/').any(|segment| {
+        let stem = segment.split('.').next().unwrap_or_default().to_ascii_uppercase();
+        segment.contains(':') || segment.ends_with(' ') || segment.ends_with('.')
+            || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+    }) || normalized.split('/').next().is_some_and(|segment| {
+        segment.eq_ignore_ascii_case(".lip")
+            || segment.eq_ignore_ascii_case(".bmcbl-levilamina-lock.json")
+            || segment.eq_ignore_ascii_case(".bmcbl-levilamina-lock.json.tmp")
+    }) {
+        return Err(format!("Lip placement 目标路径不安全: {path}"));
+    }
     let path = Path::new(path);
     if path.as_os_str().is_empty()
         || path.is_absolute()

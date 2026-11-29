@@ -11,7 +11,7 @@ use crate::tasks::task_manager::{
     self, ProgressUpdate, TaskFinishStatus, TaskOptions, TaskScope, TaskSnapshot, TaskType,
 };
 
-use super::archive::{install_uncompressed_asset, install_zip_asset};
+use super::archive::{ZipPlan, install_uncompressed_asset, install_zip_asset, plan_mcmod, plan_zip};
 use super::installation_state::{
     prepare_package_install, read_installed_packages, uninstall_loader, update_lock,
     validated_preloader_version, write_preloader_manifest,
@@ -495,6 +495,25 @@ async fn install_downloaded_package(
     package: &ResolvedPackage,
     assets: Vec<DownloadedAsset>,
 ) -> Result<(), String> {
+    // Validate all archive placements before deleting any files from this package.
+    // Keep the compact entry-index plan, not decompressed file buffers.
+    let mut prepared = Vec::with_capacity(assets.len());
+    for asset in assets {
+        let game_directory = game_directory.to_path_buf();
+        let format4 = package.manifest.format_version == 4;
+        let (asset, plan) = crate::tasks::runtime::blocking::run_archive(move || {
+            let plan: Option<ZipPlan> = match asset.kind {
+                AssetKind::Uncompressed => None,
+                AssetKind::Mcmod => Some(plan_mcmod(&asset.archive_path)?),
+                _ => Some(plan_zip(&asset.archive_path, &asset.placements, asset.strip_root, format4)?),
+            };
+            if let Some(plan) = &plan {
+                plan.validate_destinations(&game_directory)?;
+            }
+            Ok::<_, String>((asset, plan))
+        }).await??;
+        prepared.push((asset, plan));
+    }
     // Do not delete a working PreLoader before downloading its replacement:
     // a network failure previously left LeviLamina without a bootstrap DLL.
     // update_lock() replaces the old lock entry after successful installation.
@@ -511,7 +530,7 @@ async fn install_downloaded_package(
         );
     }
     let mut files = Vec::new();
-    for asset in assets {
+    for (asset, plan) in prepared {
         let game_directory = game_directory.to_path_buf();
         let placements = asset.placements;
         let preserve = package.variant.preserve_files.clone();
@@ -524,19 +543,12 @@ async fn install_downloaded_package(
                 .await??;
                 files.extend(installed);
             }
-            AssetKind::Mcmod => {
-                let archive_path = asset.archive_path;
-                files.extend(crate::tasks::runtime::blocking::run_archive(move || {
-                    super::archive::install_mcmod(&archive_path, &game_directory, &preserve)
-                }).await??);
-            }
             _ => {
                 let archive_path = asset.archive_path;
-                let strip_root = asset.strip_root;
-                let format = package.manifest.format_version;
+                let plan = plan.ok_or_else(|| "Lip ZIP 安装计划缺失".to_string())?;
                 files.extend(
                     crate::tasks::runtime::blocking::run_archive(move || {
-                        install_zip_asset(&archive_path, &game_directory, &placements, strip_root, &preserve, format == 4)
+                        install_zip_asset(&archive_path, &game_directory, plan, &preserve)
                     })
                     .await??,
                 );
