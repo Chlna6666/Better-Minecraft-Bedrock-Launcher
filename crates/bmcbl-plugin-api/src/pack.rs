@@ -520,6 +520,7 @@ fn write_package(
     }
 
     write_allowed_resource_entries(plugin_dir, &mut zip, &mut written_files, manifest_text)?;
+    write_native_entries(&mut zip, plugin_dir, &mut written_files)?;
 
     zip.finish()?;
     if package_path.exists() {
@@ -1260,23 +1261,111 @@ fn validate_package_allowlist(label: &str, paths: &[String]) -> Result<()> {
 }
 
 fn validate_package_path(path: &Path, kind: PackagePathKind) -> Result<PathBuf> {
-    if path.as_os_str().is_empty() {
+    // Path values from filesystem walks use the platform separator; zip entries
+    // always use '/' and are normalized before writing.
+    let text = path.to_string_lossy().replace('\\', "/");
+    if text.trim().is_empty() {
         bail!("plugin package path must not be empty");
+    }
+    if text.contains(':') {
+        bail!("plugin package path must not contain ':'");
     }
     if path.is_absolute() {
         bail!("plugin package path must be relative");
     }
-    if path
-        .components()
-        .any(|component| !matches!(component, std::path::Component::Normal(_)))
-    {
-        bail!("plugin package path must stay inside the plugin directory");
-    }
-    let normalized = normalize_package_path(&path.to_string_lossy());
-    if kind == PackagePathKind::File && normalized.ends_with('/') {
+    if kind == PackagePathKind::File && text.ends_with('/') {
         bail!("plugin package file path must not end with /");
     }
+    let mut normalized = String::new();
+    for segment in text.trim().trim_end_matches('/').split('/') {
+        validate_package_segment(segment)?;
+        if !normalized.is_empty() {
+            normalized.push('/');
+        }
+        normalized.push_str(segment);
+    }
+    if normalized.is_empty() {
+        bail!("plugin package path must not be empty");
+    }
     Ok(PathBuf::from(normalized))
+}
+
+fn validate_package_segment(segment: &str) -> Result<()> {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        bail!("plugin package path contains an invalid component");
+    }
+    if segment.len() > 255 {
+        bail!("plugin package path component is too long");
+    }
+    if segment.ends_with('.') || segment.ends_with(' ') {
+        bail!("plugin package path component must not end with '.' or ' '");
+    }
+    if segment.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        bail!("plugin package path contains a control character");
+    }
+    let stem = segment.split('.').next().unwrap_or(segment).to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6"
+            | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6"
+            | "LPT7" | "LPT8" | "LPT9"
+    ) {
+        bail!("plugin package path uses a reserved device name");
+    }
+    Ok(())
+}
+
+fn write_native_entries<W: Write + std::io::Seek>(
+    zip: &mut zip::ZipWriter<W>,
+    plugin_dir: &Path,
+    written_files: &mut BTreeSet<String>,
+) -> Result<()> {
+    let native_dir = plugin_dir.join("native");
+    if !native_dir.is_dir() {
+        return Ok(());
+    }
+    let library = format!(
+        "{}module{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    write_native_directory(zip, plugin_dir, &native_dir, &library, written_files)
+}
+
+fn write_native_directory<W: Write + std::io::Seek>(
+    zip: &mut zip::ZipWriter<W>,
+    plugin_dir: &Path,
+    current_dir: &Path,
+    library: &str,
+    written_files: &mut BTreeSet<String>,
+) -> Result<()> {
+    let mut entries = fs::read_dir(current_dir)
+        .with_context(|| format!("read native directory {}", current_dir.display()))?
+        .collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.path());
+    for entry in entries {
+        let path = entry.path();
+        let relative = path
+            .strip_prefix(plugin_dir)
+            .with_context(|| format!("strip plugin prefix {}", path.display()))?;
+        let normalized = normalize_package_path(&relative.to_string_lossy());
+        if normalized == "native/approved" || normalized.starts_with("native/approved/") {
+            // Approval markers are host-owned and never packaged.
+            continue;
+        }
+        if path.is_dir() {
+            write_native_directory(zip, plugin_dir, &path, library, written_files)?;
+            continue;
+        }
+        if path.file_name().and_then(|name| name.to_str()) != Some(library) {
+            continue;
+        }
+        if !written_files.insert(normalized) {
+            continue;
+        }
+        write_package_file(zip, plugin_dir, relative, relative)?;
+    }
+    Ok(())
 }
 
 fn normalize_package_path(path: &str) -> String {

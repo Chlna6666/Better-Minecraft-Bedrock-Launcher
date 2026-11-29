@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Seek, Write};
@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use toml_edit::{DocumentMut, Entry};
 use tracing::warn;
+
+use super::paths::{self, PathKind, PluginRoot};
 
 pub const CURRENT_API_VERSION: &str = bmcbl_plugin_api::API_VERSION;
 pub const PLUGIN_MANIFEST_FILE: &str = "plugin.toml";
@@ -21,8 +23,24 @@ pub const HARD_HTTP_LIMIT_BYTES: u64 = 1024 * 1024;
 pub const HARD_RESOURCE_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
 pub const HARD_STORAGE_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
 const PENDING_BACKUP_FILE: &str = ".bmcbl-plugin-backup";
+const TRANSACTION_PREFIX: &str = ".bmcbl-plugin-transaction-";
+const MAX_PACKAGE_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_GAME_MOD_BYTES: u64 = 32 * 1024 * 1024;
 const SHA256_PREFIX: &str = "sha256:";
 static PACKAGE_INSTALL: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Serialize, Deserialize)]
+struct InstallTransaction {
+    plugin_id: String,
+    staged_dir: PathBuf,
+    backup_dir: PathBuf,
+    /// SHA-256 of the new `plugin.toml`; its presence in the root is the commit point.
+    manifest_hash: String,
+    /// Relative paths whose previous file was moved into `backup_dir`.
+    replacements: Vec<String>,
+    /// Relative paths that did not exist before this update.
+    installed: Vec<String>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum PluginCapability {
@@ -283,9 +301,12 @@ impl PluginManifest {
             bail!("plugin entry must not be empty");
         }
 
-        if raw.entry.contains('\\') || raw.entry.contains('/') || raw.entry.contains("..") {
+        let entry = paths::validate_relative_path(&raw.entry, PathKind::File)
+            .context("plugin entry must be a relative file inside the plugin directory")?;
+        if entry.components().count() != 1 {
             bail!("plugin entry must be a file name inside the plugin directory");
         }
+        let entry = entry.to_string_lossy().into_owned();
         validate_optional_package_path(raw.readme.as_deref(), PackagePathKind::File)?;
         validate_optional_package_paths(
             raw.readme_locales.values().map(String::as_str),
@@ -301,10 +322,16 @@ impl PluginManifest {
         }
         for game_mod in &raw.game_mods {
             validate_plugin_id(&game_mod.id)?;
-            validate_package_path(&game_mod.path, PackagePathKind::File)?;
+            validate_package_owned_path(&game_mod.path, PackagePathKind::File)?;
             if !mod_ids.insert(game_mod.id.as_str()) || !game_mod.valid() {
                 bail!("invalid or duplicate game mod {}", game_mod.id);
             }
+        }
+        let mut game_mods = raw.game_mods;
+        for game_mod in &mut game_mods {
+            game_mod.path = validate_package_owned_path(&game_mod.path, PackagePathKind::File)?
+                .to_string_lossy()
+                .replace('\\', "/");
         }
         let permissions = plugin_permissions_from_raw(raw.permissions)?;
         let limits = plugin_limits_from_raw(raw.limits);
@@ -338,7 +365,7 @@ impl PluginManifest {
             name: raw.name,
             version: raw.version,
             api_version: raw.api_version,
-            entry: raw.entry,
+            entry,
             authors: raw.authors,
             description: raw.description,
             website: raw.website,
@@ -357,7 +384,7 @@ impl PluginManifest {
             limits,
             dependencies: raw.dependencies,
             capabilities,
-            game_mods: raw.game_mods,
+            game_mods,
             root_dir,
             pending_backup_dir,
         })
@@ -434,7 +461,7 @@ impl PluginManifest {
     }
 
     pub fn resource_path(&self, path: &str) -> Result<PathBuf> {
-        let relative_path = validate_package_path(path, PackagePathKind::File)?;
+        let relative_path = validate_package_owned_path(path, PackagePathKind::File)?;
         let normalized = relative_path.to_string_lossy().replace('\\', "/");
         if !allowlist_contains_path(&self.permissions.resource_allow, &normalized) {
             bail!(
@@ -443,7 +470,7 @@ impl PluginManifest {
                 normalized
             );
         }
-        Ok(self.root_dir.join(relative_path))
+        Ok(PluginRoot::from_manifest(self).root().join(relative_path))
     }
 }
 
@@ -512,7 +539,7 @@ fn validate_url_allowlist(label: &str, urls: &[String]) -> Result<()> {
 
 fn validate_package_allowlist(label: &str, paths: &[String]) -> Result<()> {
     for path in paths {
-        validate_package_path(path, PackagePathKind::FileOrDirectory)
+        validate_package_owned_path(path, PackagePathKind::FileOrDirectory)
             .with_context(|| format!("validate {label} entry"))?;
     }
     Ok(())
@@ -581,6 +608,7 @@ pub fn load_manifests_from_sources(
 
     install_packages_in_plugins_dir(plugins_dir)?;
 
+    let pending = super::state::pending_remove(plugins_dir);
     let mut manifests = Vec::new();
     for entry in fs::read_dir(plugins_dir)
         .with_context(|| format!("read plugins directory {}", plugins_dir.display()))?
@@ -588,6 +616,9 @@ pub fn load_manifests_from_sources(
         let entry = entry?;
         let path = entry.path();
         if path.is_dir() && !is_internal_install_dir(&path) {
+            if pending.contains(entry.file_name().to_string_lossy().as_ref()) {
+                continue;
+            }
             match PluginManifest::load_from_dir(&path).and_then(|manifest| {
                 ensure_user_config(&manifest)?;
                 Ok(manifest)
@@ -801,7 +832,17 @@ pub(super) fn install_package(package_path: &Path, plugins_dir: &Path) -> Result
     let _install = PACKAGE_INSTALL
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    recover_install_transactions(plugins_dir);
     let install_dir = plugins_dir.join(&manifest_for_metadata.id);
+    if crate::plugins::state::is_pending_remove(plugins_dir, &manifest_for_metadata.id) {
+        crate::plugins::cleanup::cleanup_plugin(plugins_dir, &manifest_for_metadata.id);
+        if install_dir.exists() {
+            bail!(
+                "previous version of plugin {} is still in use; close the game or plugin and retry",
+                manifest_for_metadata.id
+            );
+        }
+    }
     if installed_package_matches(&install_dir, &manifest_for_metadata)? {
         return PluginManifest::load_from_dir(install_dir);
     }
@@ -826,19 +867,40 @@ pub(super) fn install_package(package_path: &Path, plugins_dir: &Path) -> Result
         manifest_text.as_bytes(),
     )?;
     write_atomic(temp_dir.join(&manifest_for_metadata.entry), &wasm)?;
-    unpack_package_resources(&mut archive, &temp_dir, &manifest_for_metadata)?;
+    let game_mod_index =
+        unpack_package_resources(&mut archive, &temp_dir, &manifest_for_metadata)?;
+    if game_mod_index.modules.len() != manifest_for_metadata.game_mods.len() {
+        bail!(
+            "plugin package is missing declared game Mod payloads for {}",
+            manifest_for_metadata.id
+        );
+    }
+    if !game_mod_index.modules.is_empty() {
+        let data_dir = temp_dir.join(paths::DATA_DIR);
+        fs::create_dir_all(&data_dir)?;
+        crate::core::version::game_info::write_json_atomically(
+            &data_dir.join(paths::GAME_MOD_INDEX_FILE),
+            &game_mod_index,
+        )
+        .map_err(|error| anyhow!(error))?;
+    }
 
     let installed_manifest = PluginManifest::load_from_dir(&temp_dir)
         .with_context(|| format!("validate installed plugin {}", temp_dir.display()))?;
-    if installed_manifest.wasm_path().exists() {
-        prepare_user_config_for_install(&install_dir, &temp_dir, &installed_manifest)?;
-        replace_plugin_dir(&temp_dir, &install_dir, &backup_dir)?;
-    } else {
+    if !installed_manifest.wasm_path().exists() {
         bail!(
             "plugin package {} did not install {}",
             manifest_for_metadata.id,
             manifest_for_metadata.entry
         );
+    }
+
+    if install_dir.exists() {
+        // Keep config.toml, data/ and native/ in place; replace only package-owned files.
+        commit_update(&install_dir, &temp_dir, &backup_dir, &installed_manifest)?;
+    } else {
+        prepare_user_config_for_install(&install_dir, &temp_dir, &installed_manifest)?;
+        replace_plugin_dir(&temp_dir, &install_dir, &backup_dir)?;
     }
 
     let manifest = PluginManifest::load_from_dir(install_dir)?;
@@ -856,16 +918,26 @@ fn installed_package_matches(
 
     let installed = PluginManifest::load_from_dir(install_dir)
         .with_context(|| format!("read installed plugin {}", install_dir.display()))?;
-    Ok(installed.id == package_manifest.id
+    if !(installed.id == package_manifest.id
         && installed.version == package_manifest.version
         && installed.package_hash == package_manifest.package_hash
-        && package_manifest.package_hash.is_some()
-        // A matching manifest is not enough: an interrupted or older install
-        // may have dropped the declared game-mod payloads.
-        && package_manifest
-            .game_mods
-            .iter()
-            .all(|declaration| install_dir.join(&declaration.path).is_file()))
+        && package_manifest.package_hash.is_some())
+    {
+        return Ok(false);
+    }
+    if package_manifest.game_mods.is_empty() {
+        return Ok(true);
+    }
+    let root = PluginRoot::from_manifest(&installed);
+    let Ok(index) = super::game_mods::read_index(&root) else {
+        return Ok(false);
+    };
+    Ok(package_manifest.game_mods.iter().all(|declaration| {
+        index.modules.get(&declaration.id).is_some_and(|install| {
+            install.declaration_path == declaration.path
+                && root.root().join(&install.file).is_file()
+        })
+    }))
 }
 
 fn validate_replace_target(install_dir: &Path, plugin_id: &str) -> Result<()> {
@@ -928,6 +1000,231 @@ fn replace_plugin_dir(temp_dir: &Path, install_dir: &Path, backup_dir: &Path) ->
         )?;
     }
     Ok(())
+}
+
+/// 原位更新：只替换包拥有的文件，`config.toml`、`data/`、`native/` 保持原位。
+fn commit_update(
+    install_dir: &Path,
+    staged_dir: &Path,
+    backup_dir: &Path,
+    manifest: &PluginManifest,
+) -> Result<()> {
+    let root = PluginRoot::at(install_dir.to_path_buf(), &manifest.id)?;
+    // Content-addressed payloads are additive: existing SHA files are never
+    // overwritten, so a running game/native module keeps its mapped bytes.
+    adopt_content(&root, staged_dir, paths::NATIVE_DIR)?;
+    adopt_content(&root, staged_dir, paths::GAME_MODS_DIR)?;
+
+    let mut staged = Vec::new();
+    collect_relative_files(staged_dir, staged_dir, &mut staged)?;
+    if staged.is_empty() {
+        bail!("staged plugin {} is empty", manifest.id);
+    }
+    let manifest_bytes = fs::read(staged_dir.join(PLUGIN_MANIFEST_FILE))
+        .with_context(|| format!("read staged manifest for {}", manifest.id))?;
+    let manifest_hash = paths::sha256_bytes(&manifest_bytes);
+
+    let mut replacements = Vec::new();
+    let mut installed = Vec::new();
+    for relative in &staged {
+        if root.root().join(relative).exists() {
+            replacements.push(relative.to_string_lossy().into_owned());
+        } else {
+            installed.push(relative.to_string_lossy().into_owned());
+        }
+    }
+    let plugins_dir = install_dir
+        .parent()
+        .context("plugin install directory has no parent")?;
+    let journal = transaction_path(plugins_dir, &manifest.id);
+    let transaction = InstallTransaction {
+        plugin_id: manifest.id.clone(),
+        staged_dir: staged_dir.to_path_buf(),
+        backup_dir: backup_dir.to_path_buf(),
+        manifest_hash,
+        replacements,
+        installed,
+    };
+    crate::core::version::game_info::write_json_atomically(&journal, &transaction)
+        .map_err(|error| anyhow!(error))?;
+
+    // `plugin.toml` is the commit point and must move last.
+    staged.sort_by_key(|relative| relative == Path::new(PLUGIN_MANIFEST_FILE));
+    for relative in &staged {
+        if let Err(error) = move_staged_file(&root, staged_dir, backup_dir, relative) {
+            rollback_transaction(&root, &transaction, &journal);
+            return Err(error);
+        }
+    }
+    remove_dir_if_exists(backup_dir)?;
+    remove_file_if_exists(&journal)?;
+    Ok(())
+}
+
+fn adopt_content(root: &PluginRoot, staged_dir: &Path, directory: &str) -> Result<()> {
+    let source = staged_dir.join(directory);
+    if !source.exists() {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    collect_relative_files(&source, &source, &mut files)?;
+    for relative in files {
+        let target_relative = Path::new(directory).join(&relative);
+        let target = root.root().join(&target_relative);
+        if target.exists() {
+            // Same content-addressed path already installed: verify lazily at load.
+            continue;
+        }
+        if let Some(parent) = target_relative.parent() {
+            root.ensure_dir(parent)?;
+        }
+        fs::rename(source.join(&relative), &target)
+            .with_context(|| format!("install content {}", target.display()))?;
+    }
+    remove_dir_if_exists(&source)?;
+    Ok(())
+}
+
+fn collect_relative_files(base: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    let entries = fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)
+            .with_context(|| format!("inspect {}", path.display()))?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_relative_files(base, &path, files)?;
+        } else if metadata.is_file() {
+            files.push(
+                path.strip_prefix(base)
+                    .with_context(|| format!("relative path for {}", path.display()))?
+                    .to_path_buf(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn move_staged_file(
+    root: &PluginRoot,
+    staged_dir: &Path,
+    backup_dir: &Path,
+    relative: &Path,
+) -> Result<()> {
+    let target = root.root().join(relative);
+    if let Some(parent) = relative.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        root.ensure_dir(parent)?;
+    }
+    if target.exists() {
+        let backup = backup_dir.join(relative);
+        if let Some(parent) = backup.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create backup {}", parent.display()))?;
+        }
+        remove_path_if_exists(&backup)?;
+        fs::rename(&target, &backup)
+            .with_context(|| format!("backup {}", target.display()))?;
+    }
+    fs::rename(staged_dir.join(relative), &target)
+        .with_context(|| format!("install {}", target.display()))?;
+    Ok(())
+}
+
+fn rollback_transaction(root: &PluginRoot, transaction: &InstallTransaction, journal: &Path) {
+    for relative in &transaction.replacements {
+        let relative = Path::new(relative);
+        let backup = transaction.backup_dir.join(relative);
+        if !backup.exists() {
+            continue;
+        }
+        let target = root.root().join(relative);
+        let _ = remove_path_if_exists(&target);
+        if let Some(parent) = relative.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            let _ = root.ensure_dir(parent);
+        }
+        let _ = fs::rename(&backup, &target);
+    }
+    for relative in &transaction.installed {
+        if transaction.replacements.contains(relative) {
+            continue;
+        }
+        let _ = remove_path_if_exists(&root.root().join(relative));
+    }
+    let _ = remove_dir_if_exists(&transaction.staged_dir);
+    let _ = remove_dir_if_exists(&transaction.backup_dir);
+    let _ = remove_file_if_exists(journal);
+}
+
+fn transaction_path(plugins_dir: &Path, plugin_id: &str) -> PathBuf {
+    plugins_dir.join(format!("{TRANSACTION_PREFIX}{plugin_id}.json"))
+}
+
+pub(super) fn recover_pending_installs(plugins_dir: &Path) {
+    recover_install_transactions(plugins_dir);
+}
+
+/// 启动时只恢复持久化事务，不扫描插件目录内容。
+fn recover_install_transactions(plugins_dir: &Path) {
+    let Ok(entries) = fs::read_dir(plugins_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(TRANSACTION_PREFIX) || !name.ends_with(".json") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(transaction) = serde_json::from_slice::<InstallTransaction>(&bytes) else {
+            warn!(path = %path.display(), "ignore unreadable plugin install transaction");
+            continue;
+        };
+        let Ok(root) = PluginRoot::new(plugins_dir, &transaction.plugin_id) else {
+            continue;
+        };
+        let committed = fs::read(root.manifest_path())
+            .ok()
+            .is_some_and(|bytes| paths::sha256_bytes(&bytes) == transaction.manifest_hash);
+        if committed {
+            let staged = remove_dir_if_exists(&transaction.staged_dir).is_ok();
+            let backup = remove_dir_if_exists(&transaction.backup_dir).is_ok();
+            if staged && backup {
+                let _ = remove_file_if_exists(&path);
+            }
+        } else {
+            rollback_transaction(&root, &transaction, &path);
+        }
+        tracing::info!(
+            plugin_id = %transaction.plugin_id,
+            committed,
+            "recovered plugin install transaction"
+        );
+    }
+}
+
+fn remove_path_if_exists(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {
+            fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))
+        }
+        Ok(_) => fs::remove_file(path).with_context(|| format!("remove {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
+    }
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
+    }
 }
 
 fn remove_installed_package_file(package_path: &Path) -> Result<()> {
@@ -1074,32 +1371,113 @@ fn unpack_package_resources<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
     unpack_dir: &Path,
     manifest: &PluginManifest,
-) -> Result<()> {
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index)?;
+) -> Result<super::game_mods::GameModIndex> {
+    let declarations: BTreeMap<&str, &super::game_mods::Declaration> = manifest
+        .game_mods
+        .iter()
+        .map(|declaration| (declaration.path.as_str(), declaration))
+        .collect();
+    let mut index = super::game_mods::GameModIndex::default();
+    for index_in_archive in 0..archive.len() {
+        let mut entry = archive.by_index(index_in_archive)?;
         let name = entry.name()?.replace('\\', "/");
         if name.ends_with('/') || is_core_package_entry(&name) {
+            continue;
+        }
+        if paths::is_native_package_path(&name) {
+            unpack_native_entry(&mut entry, unpack_dir, &name)?;
+            continue;
+        }
+        if let Some(declaration) = declarations.get(name.as_str()) {
+            unpack_game_mod_entry(&mut entry, unpack_dir, declaration, &mut index)?;
+            continue;
+        }
+        if name.starts_with(&format!("{}/", paths::GAME_MODS_DIR)) {
+            // Undeclared Mod payloads are never copied into the plugin root.
             continue;
         }
         if !is_allowed_package_entry(&name, manifest) {
             continue;
         }
 
-        let kind = if name.ends_with('/') {
-            PackagePathKind::Directory
-        } else {
-            PackagePathKind::File
-        };
-        let relative_path = validate_package_path(&name, kind)?;
+        let relative_path = validate_package_owned_path(&name, PackagePathKind::File)?;
         let output_path = unpack_dir.join(relative_path);
         if let Some(parent) = output_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut bytes = Vec::with_capacity(entry.size().try_into().unwrap_or(0));
-        entry.read_to_end(&mut bytes)?;
+        let bytes = read_package_entry(&mut entry, MAX_PACKAGE_ENTRY_BYTES)?;
         write_atomic(output_path, &bytes)?;
     }
 
+    Ok(index)
+}
+
+fn read_package_entry<R: Read>(entry: &mut R, max_bytes: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    entry
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .context("read plugin package entry")?;
+    if bytes.len() as u64 > max_bytes {
+        bail!("plugin package entry exceeds {max_bytes} bytes");
+    }
+    Ok(bytes)
+}
+
+fn unpack_native_entry<R: Read>(entry: &mut R, unpack_dir: &Path, name: &str) -> Result<()> {
+    if name == paths::NATIVE_DIR
+        || name == format!("{}/{}", paths::NATIVE_DIR, paths::APPROVALS_DIR)
+        || name.starts_with(&format!("{}/{}/", paths::NATIVE_DIR, paths::APPROVALS_DIR))
+    {
+        // Approval markers are host-only; a package can never self-approve.
+        return Ok(());
+    }
+    let relative = paths::validate_relative_path(name, PathKind::File)?;
+    let library = paths::native_library_name();
+    if relative.file_name().and_then(|name| name.to_str()) != Some(library.as_str()) {
+        return Ok(());
+    }
+    let bytes = read_package_entry(entry, paths::MAX_NATIVE_MODULE_BYTES)?;
+    let sha256 = paths::sha256_bytes(&bytes);
+    let destination = unpack_dir
+        .join(paths::NATIVE_DIR)
+        .join(&sha256)
+        .join(&library);
+    if destination.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_atomic(destination, &bytes)
+}
+
+fn unpack_game_mod_entry<R: Read>(
+    entry: &mut R,
+    unpack_dir: &Path,
+    declaration: &super::game_mods::Declaration,
+    index: &mut super::game_mods::GameModIndex,
+) -> Result<()> {
+    let bytes = read_package_entry(entry, MAX_GAME_MOD_BYTES)?;
+    let sha256 = paths::sha256_bytes(&bytes);
+    let relative = Path::new(paths::GAME_MODS_DIR)
+        .join(&declaration.id)
+        .join(format!("{sha256}.dll"));
+    let destination = unpack_dir.join(&relative);
+    if !destination.exists() {
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_atomic(destination, &bytes)?;
+    }
+    index.modules.insert(
+        declaration.id.clone(),
+        super::game_mods::GameModInstall {
+            declaration_path: declaration.path.clone(),
+            sha256,
+            file: relative.to_string_lossy().replace('\\', "/"),
+        },
+    );
     Ok(())
 }
 
@@ -1125,13 +1503,6 @@ fn is_manifest_declared_resource_entry(name: &str, manifest: &PluginManifest) ->
             .lang_dir
             .as_deref()
             .is_some_and(|path| name == path || name.starts_with(&format!("{path}/")))
-        // Plugin-owned native modules declared in `[[game_mods]]` must be
-        // unpacked next to plugin.wasm; they are not regular resources and
-        // were previously dropped during installation.
-        || manifest
-            .game_mods
-            .iter()
-            .any(|declaration| declaration.path == name)
 }
 
 pub fn ensure_user_config(manifest: &PluginManifest) -> Result<()> {
@@ -1264,7 +1635,7 @@ enum PackagePathKind {
 
 fn validate_optional_package_path(path: Option<&str>, kind: PackagePathKind) -> Result<()> {
     if let Some(path) = path {
-        validate_package_path(path, kind)?;
+        validate_package_owned_path(path, kind)?;
     }
     Ok(())
 }
@@ -1274,31 +1645,36 @@ fn validate_optional_package_paths<'a>(
     kind: PackagePathKind,
 ) -> Result<()> {
     for path in paths {
-        validate_package_path(path, kind)?;
+        validate_package_owned_path(path, kind)?;
     }
     Ok(())
 }
 
 fn validate_package_path(path: &str, kind: PackagePathKind) -> Result<PathBuf> {
-    let path = path.trim();
-    if path.is_empty() {
-        bail!("plugin package path must not be empty");
-    }
-    if path.contains('\\') {
-        bail!("plugin package path must use / separators");
-    }
-    if kind == PackagePathKind::File && path.ends_with('/') {
-        bail!("plugin package file path must not end with /");
-    }
-    let relative_path = Path::new(path);
-    if relative_path.is_absolute()
-        || relative_path
-            .components()
-            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    paths::validate_relative_path(
+        path,
+        match kind {
+            PackagePathKind::File => PathKind::File,
+            PackagePathKind::Directory | PackagePathKind::FileOrDirectory => PathKind::Directory,
+        },
+    )
+    .context("plugin package path must stay inside the plugin directory")
+}
+
+/// 包内可写路径：拒绝宿主状态目录、内部事务文件和原生目录。
+fn validate_package_owned_path(path: &str, kind: PackagePathKind) -> Result<PathBuf> {
+    let relative = validate_package_path(path, kind)?;
+    if paths::is_host_owned_path(&relative)
+        || paths::is_internal_plugin_path(&relative)
+        || paths::is_native_package_path(path)
+        || relative == Path::new(PLUGIN_USER_CONFIG_FILE)
     {
-        bail!("plugin package path must stay inside the plugin directory");
+        bail!(
+            "plugin package path {} is reserved for host-managed plugin state",
+            relative.display()
+        );
     }
-    Ok(relative_path.to_path_buf())
+    Ok(relative)
 }
 
 pub fn readme_locale_candidates(locale: &str) -> Vec<String> {
@@ -1620,7 +1996,7 @@ capabilities = ["ui.page", "ui.window", "ui.hook", "event.global", "toast"]
     }
 
     #[test]
-    fn installed_package_update_preserves_user_config_and_marks_pending_backup() {
+    fn installed_package_update_preserves_user_config_and_host_owned_data() {
         let root = unique_temp_dir("bmcbl-plugin-package-update");
         let plugins_dir = root.join("plugins");
         std::fs::create_dir_all(&plugins_dir).expect("plugins dir should be created");
@@ -1641,6 +2017,19 @@ capabilities = ["ui.page", "ui.window", "ui.hook", "event.global", "toast"]
         let user_config_path = old_manifest.user_config_path();
         std::fs::write(&user_config_path, "enabled = false\n")
             .expect("user config should be customized");
+        let data_path = old_manifest.root_dir.join("data/kv/kv-hello");
+        std::fs::create_dir_all(data_path.parent().expect("data parent"))
+            .expect("data dir should be created");
+        std::fs::write(&data_path, b"keep").expect("plugin data should be written");
+        let native_sha = "a".repeat(64);
+        let native_path = old_manifest
+            .root_dir
+            .join("native")
+            .join(&native_sha)
+            .join(paths::native_library_name());
+        std::fs::create_dir_all(native_path.parent().expect("native parent"))
+            .expect("native dir should be created");
+        std::fs::write(&native_path, b"native-bytes").expect("native payload should be written");
 
         let new_wasm = b"new component";
         let new_hash = sha256_hex(new_wasm);
@@ -1660,15 +2049,16 @@ capabilities = ["ui.page", "ui.window", "ui.hook", "event.global", "toast"]
 
         assert!(config.contains("enabled = false"));
         assert!(config.contains("new_value = 7"));
-        assert!(updated_manifest.pending_backup_dir.is_some());
-        assert!(updated_manifest.root_dir.join(PENDING_BACKUP_FILE).exists());
-        commit_installed_package(&updated_manifest).expect("new install should finalize");
-        assert!(
-            updated_manifest
-                .pending_backup_dir
-                .as_ref()
-                .is_some_and(|path| !path.exists())
+        assert_eq!(std::fs::read(&data_path).expect("data should survive"), b"keep");
+        assert_eq!(
+            std::fs::read(&native_path).expect("native payload should survive"),
+            b"native-bytes"
         );
+        assert_eq!(
+            std::fs::read(updated_manifest.wasm_path()).expect("new wasm should read"),
+            new_wasm
+        );
+        assert!(!updated_manifest.pending_backup_dir.is_some());
         assert!(!updated_manifest.root_dir.join(PENDING_BACKUP_FILE).exists());
     }
 
@@ -1704,37 +2094,78 @@ capabilities = ["ui.page", "ui.window", "ui.hook", "event.global", "toast"]
     }
 
     #[test]
-    fn installed_package_update_can_roll_back_to_previous_directory() {
+    fn installed_package_update_transaction_recovers_after_a_crash() {
         let root = unique_temp_dir("bmcbl-plugin-package-rollback");
         let plugins_dir = root.join("plugins");
         std::fs::create_dir_all(&plugins_dir).expect("plugins dir should be created");
+        let plugin_dir = plugins_dir.join("bmcbl-essentials");
+        std::fs::create_dir_all(&plugin_dir).expect("plugin dir should be created");
 
-        let old_wasm = b"old component";
-        let old_hash = sha256_hex(old_wasm);
-        let old_manifest = test_manifest("0.1.0", &old_hash);
-        let old_package_path = plugins_dir.join("bmcbl-essentials-0.1.0.bmcblx");
-        write_test_package(&old_package_path, &old_manifest, old_wasm);
-        let old_manifest = install_from_package(&old_package_path, &plugins_dir)
-            .expect("old package should install");
-        commit_installed_package(&old_manifest).expect("old install should finalize");
+        let old_manifest = test_manifest("0.1.0", &sha256_hex(b"old component"));
+        let new_manifest = test_manifest("0.2.0", &sha256_hex(b"new component"));
+        std::fs::write(plugin_dir.join(PLUGIN_MANIFEST_FILE), old_manifest.as_bytes())
+            .expect("old manifest");
+        std::fs::write(plugin_dir.join(DEFAULT_ENTRY), b"new component")
+            .expect("mid-update wasm");
 
-        let new_wasm = b"new component";
-        let new_hash = sha256_hex(new_wasm);
-        let new_manifest = test_manifest("0.2.0", &new_hash);
-        let new_package_path = plugins_dir.join("bmcbl-essentials-0.2.0.bmcblx");
-        write_test_package(&new_package_path, &new_manifest, new_wasm);
-        let updated_manifest = install_from_package(&new_package_path, &plugins_dir)
-            .expect("new package should install");
+        let backup = plugins_dir.join(".bmcbl-plugin-previous-bmcbl-essentials-test");
+        let staged = plugins_dir.join(".bmcbl-plugin-install-bmcbl-essentials-test");
+        std::fs::create_dir_all(&backup).expect("backup dir");
+        std::fs::create_dir_all(&staged).expect("staged dir");
+        std::fs::write(backup.join(DEFAULT_ENTRY), b"old component").expect("backup wasm");
+        std::fs::write(staged.join(PLUGIN_MANIFEST_FILE), new_manifest.as_bytes())
+            .expect("staged manifest");
+        std::fs::create_dir_all(plugin_dir.join("assets")).expect("assets dir");
+        std::fs::write(plugin_dir.join("assets/new.txt"), b"new").expect("new asset");
 
-        rollback_installed_package(&updated_manifest).expect("rollback should succeed");
-        let restored = PluginManifest::load_from_dir(plugins_dir.join("bmcbl-essentials"))
-            .expect("restored manifest should load");
+        let journal = transaction_path(&plugins_dir, "bmcbl-essentials");
+        let transaction = InstallTransaction {
+            plugin_id: "bmcbl-essentials".to_string(),
+            staged_dir: staged.clone(),
+            backup_dir: backup.clone(),
+            manifest_hash: paths::sha256_text(&new_manifest),
+            replacements: vec![DEFAULT_ENTRY.to_string()],
+            installed: vec!["assets/new.txt".to_string()],
+        };
+        crate::core::version::game_info::write_json_atomically(&journal, &transaction)
+            .expect("write journal");
+        recover_install_transactions(&plugins_dir);
 
-        assert_eq!(restored.version, "0.1.0");
         assert_eq!(
-            std::fs::read(restored.wasm_path()).expect("restored wasm should read"),
-            old_wasm
+            std::fs::read(plugin_dir.join(DEFAULT_ENTRY)).expect("restored wasm"),
+            b"old component"
         );
+        assert!(!plugin_dir.join("assets/new.txt").exists());
+        assert!(!journal.exists());
+        assert!(!backup.exists());
+        assert!(!staged.exists());
+
+        // Committed transaction: the new manifest is already in place, so recovery
+        // only drops staging and backup.
+        std::fs::write(plugin_dir.join(PLUGIN_MANIFEST_FILE), new_manifest.as_bytes())
+            .expect("committed manifest");
+        std::fs::write(plugin_dir.join(DEFAULT_ENTRY), b"new component").expect("new wasm");
+        std::fs::create_dir_all(&backup).expect("backup dir");
+        std::fs::create_dir_all(&staged).expect("staged dir");
+        std::fs::write(backup.join(DEFAULT_ENTRY), b"old component").expect("backup wasm");
+        let transaction = InstallTransaction {
+            plugin_id: "bmcbl-essentials".to_string(),
+            staged_dir: staged.clone(),
+            backup_dir: backup.clone(),
+            manifest_hash: paths::sha256_text(&new_manifest),
+            replacements: vec![DEFAULT_ENTRY.to_string()],
+            installed: Vec::new(),
+        };
+        crate::core::version::game_info::write_json_atomically(&journal, &transaction)
+            .expect("write journal");
+        recover_install_transactions(&plugins_dir);
+        assert_eq!(
+            std::fs::read(plugin_dir.join(DEFAULT_ENTRY)).expect("new wasm"),
+            b"new component"
+        );
+        assert!(!journal.exists());
+        assert!(!backup.exists());
+        assert!(!staged.exists());
     }
 
     #[test]
@@ -1797,10 +2228,51 @@ game_versions = ["1.26.60"]
         let manifest =
             install_from_package(&package_path, &plugins_dir).expect("package should install");
 
+        let root = PluginRoot::from_manifest(&manifest);
+        let index = crate::plugins::game_mods::read_index(&root).expect("game Mod index");
+        let install = index.modules.get("test-mod").expect("indexed game Mod");
+        assert_eq!(install.declaration_path, "game-mods/test.dll");
+        assert_eq!(install.sha256, paths::sha256_bytes(b"fake-dll-bytes"));
         assert_eq!(
-            std::fs::read(manifest.root_dir.join("game-mods/test.dll"))
+            std::fs::read(manifest.root_dir.join(&install.file))
                 .expect("game mod payload should be unpacked"),
             b"fake-dll-bytes"
+        );
+        assert!(!manifest.root_dir.join("game-mods/test.dll").exists());
+    }
+
+    #[test]
+    fn package_native_libraries_are_content_addressed_without_approval() {
+        let root = unique_temp_dir("bmcbl-plugin-native-package");
+        let plugins_dir = root.join("plugins");
+        std::fs::create_dir_all(&plugins_dir).expect("plugins dir should be created");
+
+        let wasm = b"component bytes";
+        let hash = sha256_hex(wasm);
+        let manifest = test_manifest("0.1.0", &hash);
+        let package_path = plugins_dir.join("bmcbl-essentials-0.1.0.bmcblx");
+        let native = b"native-module-bytes";
+        write_test_package_with_native(&package_path, &manifest, wasm, native);
+        let manifest =
+            install_from_package(&package_path, &plugins_dir).expect("package should install");
+
+        let sha = paths::sha256_bytes(native);
+        let installed = manifest
+            .root_dir
+            .join("native")
+            .join(&sha)
+            .join(paths::native_library_name());
+        assert_eq!(
+            std::fs::read(&installed).expect("native payload should be unpacked"),
+            native
+        );
+        assert!(
+            !manifest
+                .root_dir
+                .join("data/approvals/native")
+                .join(&sha)
+                .exists(),
+            "package contents must never create native approvals"
         );
     }
 
@@ -1916,6 +2388,37 @@ game_versions = ["1.26.60"]
         zip.start_file("game-mods/test.dll", options)
             .expect("game mod entry should start");
         std::io::Write::write_all(&mut zip, game_mod).expect("game mod should be written");
+        zip.finish().expect("package should finish");
+    }
+
+    fn write_test_package_with_native(
+        package_path: &Path,
+        manifest: &str,
+        wasm: &[u8],
+        native: &[u8],
+    ) {
+        let file = std::fs::File::create(package_path).expect("package should be created");
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file(PLUGIN_MANIFEST_FILE, options)
+            .expect("manifest entry should start");
+        std::io::Write::write_all(&mut zip, manifest.as_bytes())
+            .expect("manifest should be written");
+        zip.start_file(DEFAULT_ENTRY, options)
+            .expect("wasm entry should start");
+        std::io::Write::write_all(&mut zip, wasm).expect("wasm should be written");
+        zip.start_file(
+            format!("native/test-platform/{}", paths::native_library_name()),
+            options,
+        )
+        .expect("native entry should start");
+        std::io::Write::write_all(&mut zip, native).expect("native payload should be written");
+        let sha = paths::sha256_bytes(native);
+        zip.start_file(format!("native/approved/{sha}"), options)
+            .expect("forged approval entry should start");
+        std::io::Write::write_all(&mut zip, b"self-approved")
+            .expect("forged approval should be written");
         zip.finish().expect("package should finish");
     }
 

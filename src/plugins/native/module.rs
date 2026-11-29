@@ -8,9 +8,10 @@ use std::sync::Mutex;
 
 use bmcbl_plugin_api::native::abi::{self, NativeModuleApi};
 use bmcbl_plugin_runtime::PluginError;
-use sha2::{Digest, Sha256};
 
-const MAX_MODULE_BYTES: u64 = 128 * 1024 * 1024;
+use crate::plugins::paths::{self, PathKind, PluginRoot, ReparsePolicy};
+
+const MAX_MODULE_BYTES: u64 = paths::MAX_NATIVE_MODULE_BYTES;
 const MAX_DOWNLOAD_TEXT: usize = 256 * 1024;
 static LOADED: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 
@@ -21,21 +22,20 @@ pub(super) struct Module {
 }
 
 impl Module {
-    pub(super) fn load(plugin: &str, sha256: &str) -> Result<Self, PluginError> {
+    pub(super) fn load(plugin_root: &PluginRoot, sha256: &str) -> Result<Self, PluginError> {
         validate_digest(sha256)?;
+        ensure_live(plugin_root)?;
+        let plugin = plugin_root.plugin_id();
         let mut loaded = LOADED.lock().unwrap_or_else(|error| error.into_inner());
-        let root = root(plugin);
-        if removal_marker(plugin).is_file() {
-            return Err(PluginError::denied(
-                "native component was removed with its plugin",
-            ));
-        }
-        if !root.join("approved").join(sha256).is_file() {
+        let approval = plugin_root
+            .native_approval(sha256)
+            .map_err(path_error)?;
+        if !approval.is_file() {
             return Err(PluginError::denied(
                 "native component must be approved by the user",
             ));
         }
-        let path = installed_path(plugin, sha256)?;
+        let path = installed_path(plugin_root, sha256)?;
         verify_digest(&path, sha256)?;
         // SAFETY: this platform binary was installed and approved by its exact digest.
         // It executes with the BMCBL process's authority. Only its fixed ABI is resolved.
@@ -97,7 +97,8 @@ impl Drop for Module {
             *count -= 1;
             if *count == 0 {
                 loaded.remove(&plugin);
-                clean_removed(&plugin);
+                drop(loaded);
+                crate::plugins::cleanup::on_native_released(&plugin);
             }
         }
     }
@@ -127,72 +128,40 @@ fn verify_digest(path: &Path, expected: &str) -> Result<(), PluginError> {
 }
 
 fn digest_file(path: &Path) -> Result<String, PluginError> {
-    let mut input = File::open(path)
-        .map_err(io_error)?
-        .take(MAX_MODULE_BYTES + 1);
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 32 * 1024];
-    let mut total = 0;
-    loop {
-        let read = input.read(&mut buffer).map_err(io_error)?;
-        if read == 0 {
-            break;
-        }
-        total += read as u64;
-        hash.update(&buffer[..read]);
-    }
-    if total == 0 || total > MAX_MODULE_BYTES {
-        return Err(PluginError::denied("native component size is invalid"));
-    }
-    Ok(hex::encode(hash.finalize()))
+    paths::sha256_file(path, MAX_MODULE_BYTES).map_err(|error| PluginError::app(error.to_string()))
 }
 
 fn io_error(error: std::io::Error) -> PluginError {
     PluginError::app(error.to_string())
 }
 
+fn path_error(error: anyhow::Error) -> PluginError {
+    PluginError::app(error.to_string())
+}
+
 fn validate_digest(value: &str) -> Result<(), PluginError> {
-    if value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-    {
-        Ok(())
-    } else {
-        Err(PluginError::invalid_input(
-            "expected a lowercase SHA-256 digest",
-        ))
-    }
+    paths::validate_digest(value)
+        .map_err(|_| PluginError::invalid_input("expected a lowercase SHA-256 digest"))
 }
 
-fn library_name() -> String {
-    format!(
-        "{}module{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    )
-}
-
-pub(super) fn root(plugin: &str) -> std::path::PathBuf {
-    crate::utils::file_ops::state_subdir("plugin-native").join(plugin)
+fn installed_path(plugin_root: &PluginRoot, sha: &str) -> Result<PathBuf, PluginError> {
+    let relative = Path::new(paths::NATIVE_DIR)
+        .join(sha)
+        .join(paths::native_library_name());
+    plugin_root
+        .resolve_existing(relative, PathKind::File, ReparsePolicy::Reject)
+        .map_err(|error| PluginError::denied(format!("invalid native component path: {error}")))
 }
 
 pub(super) fn stage_download(
-    plugin: &str,
-    manifest: &Path,
+    plugin_root: &PluginRoot,
     path: &Path,
     sha: &str,
 ) -> Result<(), PluginError> {
     validate_digest(sha)?;
-    let files = LOADED.lock().unwrap_or_else(|error| error.into_inner());
-    if !manifest.is_file() {
-        return Err(PluginError::denied(
-            "native component was removed with its plugin",
-        ));
-    }
+    ensure_live(plugin_root)?;
     let path = download_path(path)?;
-    prepare_install(plugin, &files)?;
-    install_file(plugin, &path, sha)
+    install_file(plugin_root, &path, sha)
 }
 
 fn download_path(path: &Path) -> Result<PathBuf, PluginError> {
@@ -221,34 +190,44 @@ pub(super) fn read_download_text(path: &Path) -> Result<String, PluginError> {
     String::from_utf8(bytes).map_err(|error| PluginError::invalid_input(error.to_string()))
 }
 
-fn installed_path(plugin: &str, sha: &str) -> Result<PathBuf, PluginError> {
-    let directory = root(plugin).canonicalize().map_err(io_error)?.join(sha);
-    let path = directory.join(library_name()).canonicalize().map_err(io_error)?;
-    if !path.starts_with(&directory) || !path.is_file() {
-        return Err(PluginError::denied("invalid native component path"));
-    }
-    Ok(path)
-}
-
-pub(super) fn approve_staged(plugin: &str, manifest: &Path, sha: &str) -> Result<(), PluginError> {
+pub(super) fn verify_installed(plugin_root: &PluginRoot, sha: &str) -> Result<(), PluginError> {
     validate_digest(sha)?;
-    let _files = LOADED.lock().unwrap_or_else(|error| error.into_inner());
-    if !manifest.is_file() || removal_marker(plugin).is_file() {
-        return Err(PluginError::denied("native component was removed with its plugin"));
-    }
-    verify_digest(&installed_path(plugin, sha)?, sha)?;
-    write_approval(plugin, sha)
+    ensure_live(plugin_root)?;
+    verify_digest(&installed_path(plugin_root, sha)?, sha)
 }
 
-fn install_file(plugin: &str, path: &Path, sha: &str) -> Result<(), PluginError> {
-    let destination = root(plugin).join(sha);
-    fs::create_dir_all(&destination).map_err(io_error)?;
-    let target = destination.join(library_name());
+pub(super) fn approve_staged(plugin_root: &PluginRoot, sha: &str) -> Result<(), PluginError> {
+    verify_installed(plugin_root, sha)?;
+    write_approval(plugin_root, sha)
+}
+
+pub(super) fn approve_installed(plugin_root: &PluginRoot, sha: &str) -> Result<(), PluginError> {
+    approve_staged(plugin_root, sha)
+}
+
+fn ensure_live(plugin_root: &PluginRoot) -> Result<(), PluginError> {
+    if !plugin_root.manifest_path().is_file()
+        || plugin_root.root().parent().is_some_and(|plugins_dir| {
+            crate::plugins::state::is_pending_remove(plugins_dir, plugin_root.plugin_id())
+        })
+    {
+        return Err(PluginError::denied(
+            "native component was removed with its plugin",
+        ));
+    }
+    Ok(())
+}
+
+fn install_file(plugin_root: &PluginRoot, path: &Path, sha: &str) -> Result<(), PluginError> {
+    let destination = plugin_root
+        .ensure_dir(Path::new(paths::NATIVE_DIR).join(sha))
+        .map_err(|error| PluginError::app(error.to_string()))?;
+    let target = destination.join(paths::native_library_name());
     if target.exists() {
         return verify_digest(&target, sha);
     }
-    let mut staged = tempfile::NamedTempFile::new_in(destination).map_err(io_error)?;
-    let mut input = File::open(&path)
+    let mut staged = tempfile::NamedTempFile::new_in(&destination).map_err(io_error)?;
+    let mut input = File::open(path)
         .map_err(io_error)?
         .take(MAX_MODULE_BYTES + 1);
     std::io::copy(&mut input, &mut staged).map_err(io_error)?;
@@ -263,7 +242,8 @@ fn install_file(plugin: &str, path: &Path, sha: &str) -> Result<(), PluginError>
     }
 }
 
-pub(super) fn approve_file(plugin: &str, path: &Path) -> Result<String, PluginError> {
+pub(super) fn approve_file(plugin_root: &PluginRoot, path: &Path) -> Result<String, PluginError> {
+    ensure_live(plugin_root)?;
     let extension = std::env::consts::DLL_EXTENSION;
     if !path.is_file()
         || !path
@@ -276,63 +256,20 @@ pub(super) fn approve_file(plugin: &str, path: &Path) -> Result<String, PluginEr
         ));
     }
     let sha = digest_file(path)?;
-    let files = LOADED.lock().unwrap_or_else(|error| error.into_inner());
-    prepare_install(plugin, &files)?;
-    install_file(plugin, path, &sha)?;
-    write_approval(plugin, &sha)?;
+    install_file(plugin_root, path, &sha)?;
+    write_approval(plugin_root, &sha)?;
     Ok(sha)
 }
 
-fn write_approval(plugin: &str, sha: &str) -> Result<(), PluginError> {
-    let approvals = root(plugin).join("approved");
-    fs::create_dir_all(&approvals).map_err(io_error)?;
+fn write_approval(plugin_root: &PluginRoot, sha: &str) -> Result<(), PluginError> {
+    let approvals = plugin_root
+        .ensure_dir(
+            Path::new(paths::DATA_DIR)
+                .join(paths::APPROVALS_DIR)
+                .join(paths::NATIVE_APPROVALS_DIR),
+        )
+        .map_err(|error| PluginError::app(error.to_string()))?;
     fs::write(approvals.join(sha), []).map_err(io_error)
-}
-
-fn removal_marker(plugin: &str) -> std::path::PathBuf {
-    crate::utils::file_ops::state_subdir("plugin-native").join(format!("{plugin}.removed"))
-}
-
-pub(super) fn mark_removed(plugin: &str) -> std::io::Result<()> {
-    let loaded = LOADED.lock().unwrap_or_else(|error| error.into_inner());
-    let path = root(plugin);
-    if path.exists() {
-        fs::write(removal_marker(plugin), [])?;
-        if !loaded.contains_key(plugin) {
-            clean_removed(plugin);
-        }
-    }
-    Ok(())
-}
-
-fn clean_removed(plugin: &str) {
-    if removal_marker(plugin).is_file()
-        && let Err(error) = remove_component_dir(plugin)
-    {
-        tracing::debug!(%plugin, %error, "native component cleanup pending");
-    }
-}
-
-fn prepare_install(plugin: &str, loaded: &BTreeMap<String, usize>) -> Result<(), PluginError> {
-    let marker = removal_marker(plugin);
-    if !marker.is_file() {
-        return Ok(());
-    }
-    if loaded.contains_key(plugin) {
-        return Err(PluginError::new(
-            "busy",
-            "previous native modules are still being released",
-        ));
-    }
-    remove_component_dir(plugin).map_err(io_error)?;
-    fs::remove_file(marker).map_err(io_error)
-}
-
-fn remove_component_dir(plugin: &str) -> std::io::Result<()> {
-    match fs::remove_dir_all(root(plugin)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
 }
 
 unsafe fn open_library(path: &Path) -> Result<libloading::Library, libloading::Error> {

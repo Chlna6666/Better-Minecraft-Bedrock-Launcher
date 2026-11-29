@@ -40,11 +40,8 @@ impl ServiceJobs {
             generation,
             state: Arc::default(),
             native: Arc::new(super::native::Bridge::new(
-                manifest.id.clone(),
+                super::paths::PluginRoot::from_manifest(manifest),
                 generation,
-                manifest
-                    .root_dir
-                    .join(super::manifest::PLUGIN_MANIFEST_FILE),
             )),
             plugin_id: manifest.id.clone(),
         }

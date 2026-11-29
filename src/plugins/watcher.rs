@@ -201,6 +201,10 @@ pub(crate) fn should_reload_for_path(plugins_dir: &Path, path: &Path) -> bool {
         return false;
     }
 
+    if crate::plugins::paths::is_stamp_excluded(relative_path) {
+        return false;
+    }
+
     if extension_eq(relative_path, PLUGIN_PACKAGE_EXTENSION) || extension_eq(relative_path, "wasm")
     {
         return true;

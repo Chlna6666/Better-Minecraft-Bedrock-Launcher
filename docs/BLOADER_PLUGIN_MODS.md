@@ -4,7 +4,7 @@
 
 ## 1. 范围、术语与职责
 
-“虚拟 Mod”是**BMCBL 插件目录里已安装的公共 DLL，由 BMCBL 按游戏版本授权后通知 BLoader 直接从原位置加载**的机制。**不复制、不创建额外 Mod 暂存目录、不写进游戏的 `mods/`**；“虚拟”指与各个游戏版本的 Mod 目录解耦，而不是内存 PE 加载或 WASM 沙箱。典型路径为 `BMCBL/plugins/<plugin_id>/game-mods/<module>.dll`，多个 Minecraft 版本可以共用同一文件，但各自独立授权。
+“虚拟 Mod”是**BMCBL 插件目录里已安装的公共 DLL，由 BMCBL 按游戏版本授权后通知 BLoader 直接从原位置加载**的机制。**不复制、不创建额外 Mod 暂存目录、不写进游戏的 `mods/`**；“虚拟”指与各个游戏版本的 Mod 目录解耦，而不是内存 PE 加载或 WASM 沙箱。安装路径为 `BMCBL/plugins/<plugin_id>/game-mods/<module_id>/<sha256>.dll`（内容寻址，新旧版本可共存），多个 Minecraft 版本可以共用同一文件，但各自独立授权。
 
 | 组件 | 唯一职责 | 明确禁止 |
 | --- | --- | --- |
@@ -124,7 +124,7 @@ Wine 对 Windows Winsock `AF_UNIX` 的支持存在不同版本/补丁集差异�
 
 #### 5.2.2 Linux 一次性启动引导
 
-1. BMCBL 先完成每个**安装目录 ID** 的授权快照及**原地** DLL 校验（`BMCBL/plugins/<plugin_id>/game-mods/`），**不创建或复制 DLL 暂存文件**，然后创建游戏会话。使用操作系统加密安全随机源产生至少 **256 bit** 的 `session_secret`、随机 `session_id` 和单实例端点；不得复用旧启动秘密。
+1. BMCBL 先完成每个**安装目录 ID** 的授权快照及**原地** DLL 校验（`plugins/<plugin_id>/game-mods/<module_id>/<sha256>.dll`），**不创建或复制 DLL 暂存文件**，然后创建游戏会话。使用操作系统加密安全随机源产生至少 **256 bit** 的 `session_secret`、随机 `session_id` 和单实例端点；不得复用旧启动秘密。
 2. 为游戏会话建立 `0700` 的私有目录，启动描述符文件权限 `0600`，以安全创建、禁用符号链接/重解析逃逸、原子写入方式存放：`session_id`、`endpoint`、`transport`、随机 `session_secret`、过期时间和允许的目标游戏/运行器身份绑定材料。BMCBL 不接受插件提供的描述符路径。描述符最长存活至本次握手完成/超时；断开和异常时清理。不能仅靠 Unix 文件权限声称防御**同 UID 已被入侵**的进程。
 3. BMCBL 通过使用**相同 WINEPREFIX/Proton 运行环境**的路径转换，将这个**描述符的 Windows 可见绝对路径**传给 BLoader。建议只把路径写进启动参数以外的私有启动环境变量 `BMCBL_VMOD_BOOTSTRAP`，绝不在环境变量/命令行中传 `session_secret`；同时验证 UMU/Proton 启动器不会清除该路径变量。若运行器隔离导致 Windows 侧无法打开此路径，则安全禁用虚拟 Mod，不扫描磁盘尝试发现其他会话。
 4. BLoader 只有在**退出 loader lock 后**才打开、限长读取并关闭描述符。检查时效、文件类型/路径、协议版本和运行器关联；成功后及时清除内存中的敏感明文并由宿主删除启动描述符。不允许 XUser Bridge 或普通 Mod 读取/重用该秘密。游戏进程内的不可信 DLL 可读到进程内数据，因此仍不构成同进程沙箱。
@@ -236,13 +236,13 @@ BMCBL → BLoader（`launch_plan` 仅允许发送一次，不接受游戏进程�
       "size_bytes": 102400,
       "platform": "windows-x86_64",
       "phase": "ready",
-      "relative_path": "game-mods/example.dll"
+      "relative_path": "game-mods/example/<sha256>.dll"
     }
   ]
 }
 ```
 
-`plugins_root` 是 BMCBL 本次启动会话**认证后交付的公共插件根目录的 Windows 绝对路径**，即安装后的 `BMCBL/plugins`；Linux 上由 BMCBL 按当前 Wine/Proton Prefix 转换。`relative_path` 必须严格取自已验证的插件清单（如 `game-mods/example.dll`），不得是任意绝对路径。BLoader 只按 `plugins_root/<plugin_id>/<relative_path>` 组成 DLL 路径，再检查目录归属、重解析点、文件 SHA-256 与架构；**不复制、不移动文件**。普通 Mod/WASM 不能直接设定 `plugins_root` 或模块路径。
+`plugins_root` 是 BMCBL 本次启动会话**认证后交付的公共插件根目录的 Windows 绝对路径**，即安装后的 `BMCBL/plugins`；Linux 上由 BMCBL 按当前 Wine/Proton Prefix 转换。`relative_path` 必须严格取自插件安装索引中已核验的内容寻址路径（如 `game-mods/example/<sha256>.dll`），不得是任意绝对路径。BLoader 只按 `plugins_root/<plugin_id>/<relative_path>` 组成 DLL 路径，再检查目录归属、重解析点、文件 SHA-256 与架构；**不复制、不移动文件**。普通 Mod/WASM 不能直接设定 `plugins_root` 或模块路径。
 
 BLoader → BMCBL（`plan_ack` 对每个条目报告是否**接受调度**，拒绝项给出确定的 `error_code`）：
 
@@ -330,9 +330,9 @@ BLoader → BMCBL（仅可对正在等待的 `request_id` 回应；失败用统�
 
 ## 7. 公共插件 DLL 的原地加载与安全要求
 
-**语义**：虚拟 Mod 不产生新的 DLL 副本，始终从 BMCBL 已安装的 `plugins/<plugin_id>/game-mods/` 文件路径装载。每个游戏版本可以有不同授权快照，但各版本引用同一 DLL；不是内存加载、独立进程隔离或 Wine 原生 `.so`。
+**语义**：虚拟 Mod 不产生新的 DLL 副本，始终从 BMCBL 已安装的 `plugins/<plugin_id>/game-mods/<module_id>/<sha256>.dll` 文件路径装载。每个游戏版本可以有不同授权快照，但各版本引用同一 SHA 文件；不是内存加载、独立进程隔离或 Wine 原生 `.so`。
 
-1. **BMCBL** 将 `plugins_root` 固定为当前插件注册表的安装根（Windows 的原生绝对路径，Linux 的真实目录需转换成当前 Wine/Proton Prefix 的 Windows 绝对路径），仅把已安装、启用且按当前版本 `SHA-256` 授权的 Mod 纳入计划；`relative_path` 来自已经核验的插件清单，禁止让 WASM 调用方传入 DLL 绝对路径。
+1. **BMCBL** 将 `plugins_root` 固定为当前插件注册表的安装根（Windows 的原生绝对路径，Linux 的真实目录需转换成当前 Wine/Proton Prefix 的 Windows 绝对路径），仅把已安装、启用且按当前版本 `SHA-256` 授权的 Mod 纳入计划；`relative_path` 来自安装索引中已经核验的内容寻址路径（`game-mods/<module_id>/<sha256>.dll`），禁止让 WASM 调用方传入 DLL 绝对路径。
 2. **路径合成**：BLoader 用 `plugins_root / plugin_id / relative_path` 合成绝对路径。要求 `relative_path` 以 `game-mods/` 开头、以 `.dll` 结尾、只含安全路径组件；禁止盘符、UNC、设备路径、`..`、`.`、反斜杠、ADS、保留设备名称和空组件。规范化后 DLL 必须仍位于**对应插件目录**；不得仅凭字符串包含 `plugins` 就认定路径可信。
 3. **原地复验**：在 `LoadLibraryExW` 前拒绝插件目录内任何重解析/符号链接逃逸，核对实际文件类型、文件大小、PE x64 DLL 头、授权的 `SHA-256`。Windows 使用不允许写入/删除共享的打开方式，在复验到装载窗口内保持文件句柄；Wine 的文件共享语义和文件替换竞态必须单独实测。若无法提供可靠的加载期字节稳定性，拒绝宣称具备 TOCTOU 防护保证。
 4. **装载**：使用校验后的完整绝对路径调用 `LoadLibraryExW`，限制依赖搜索目录（例如经过验证的 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`）；不退回当前目录或通过任意文件名搜索。查询模块实际加载位置，不匹配则失败并报告。仅核验主 DLL 不保证依赖安全；额外非系统依赖必须另有白名单/摘要校验，不应默认信任目录内的全部依赖。

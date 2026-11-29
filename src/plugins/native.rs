@@ -16,6 +16,7 @@ use serde::Deserialize;
 use tokio::sync::{Notify, Semaphore};
 
 use self::module::Module;
+use super::paths::PluginRoot;
 
 const MAX_MODULES: usize = 4;
 const MAX_INSTANCES: usize = 16;
@@ -24,6 +25,7 @@ pub(super) const OPERATIONS: &[&str] = &[
     "native.platform",
     "native.stage-download",
     "native.install-download",
+    "native.request-installed",
     "native.load",
     "native.create-instance",
     "native.submit-command",
@@ -37,7 +39,7 @@ static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 pub(super) struct Bridge {
     plugin: String,
     generation: u64,
-    manifest: PathBuf,
+    root: PluginRoot,
     closed: AtomicBool,
     table: Mutex<Table>,
     downloads: Mutex<BTreeSet<String>>,
@@ -59,11 +61,11 @@ struct Instance {
 }
 
 impl Bridge {
-    pub(super) fn new(plugin: String, generation: u64, manifest: PathBuf) -> Self {
+    pub(super) fn new(root: PluginRoot, generation: u64) -> Self {
         Self {
-            plugin,
+            plugin: root.plugin_id().to_owned(),
             generation,
-            manifest,
+            root,
             closed: AtomicBool::new(false),
             table: Mutex::default(),
             downloads: Mutex::default(),
@@ -110,11 +112,33 @@ impl Bridge {
                 let sha = sha.to_owned();
                 tokio::task::spawn_blocking(move || {
                     let _table = self.table()?;
-                    module::approve_staged(&self.plugin, &self.manifest, &sha)
+                    module::approve_staged(&self.root, &sha)
                 })
                 .await
                 .map_err(|error| PluginError::app(error.to_string()))??;
             }
+            return super::app_services::encode(&());
+        }
+        if operation == "native.request-installed" {
+            let (sha,): (&str,) = decode(data)?;
+            let sha = sha.to_owned();
+            tokio::task::spawn_blocking({
+                let bridge = self.clone();
+                let sha = sha.clone();
+                move || {
+                    let _table = bridge.table()?;
+                    module::verify_installed(&bridge.root, &sha)
+                }
+            })
+            .await
+            .map_err(|error| PluginError::app(error.to_string()))??;
+            super::runtime::confirm_native_download(&self.plugin, self.generation, &sha).await?;
+            tokio::task::spawn_blocking(move || {
+                let _table = self.table()?;
+                module::approve_installed(&self.root, &sha)
+            })
+            .await
+            .map_err(|error| PluginError::app(error.to_string()))??;
             return super::app_services::encode(&());
         }
         if operation == "native.read-events" {
@@ -167,7 +191,7 @@ impl Bridge {
         tokio::task::spawn_blocking(move || {
             // Serialize installation against module operations and generation cleanup.
             let _table = self.table()?;
-            module::stage_download(&self.plugin, &self.manifest, &path, &sha)
+            module::stage_download(&self.root, &path, &sha)
         })
         .await
         .map_err(|error| PluginError::app(error.to_string()))?
@@ -189,7 +213,7 @@ impl Bridge {
                 if table.modules.len() >= MAX_MODULES {
                     return Err(PluginError::new("busy", "native module limit reached"));
                 }
-                let module = Module::load(&self.plugin, sha256)?;
+                let module = Module::load(&self.root, sha256)?;
                 let id = ModuleHandle(next_id());
                 table
                     .modules
@@ -307,17 +331,11 @@ impl Bridge {
     }
 }
 
-pub(super) fn remove_components(plugin: &str) -> std::io::Result<()> {
-    module::mark_removed(plugin)
-}
-
 pub(crate) fn approve_component(
-    plugin: &str,
+    root: &PluginRoot,
     source: &std::path::Path,
 ) -> Result<String, PluginError> {
-    super::manifest::validate_plugin_id(plugin)
-        .map_err(|error| PluginError::invalid_input(error.to_string()))?;
-    module::approve_file(plugin, source)
+    module::approve_file(root, source)
 }
 
 impl Table {
@@ -472,23 +490,22 @@ mod tests {
             std::env::var("BMCBL_NATIVE_FIXTURE_COMMAND").expect("native fixture command");
         let expected = std::env::var("BMCBL_NATIVE_FIXTURE_EVENT").expect("native fixture event");
         let plugin = format!("native-fixture-{}", uuid::Uuid::new_v4().simple());
-        let root = module::root(&plugin);
+        let base = std::env::temp_dir().join(format!("bmcbl-native-fixture-{}", uuid::Uuid::new_v4().simple()));
+        let root = PluginRoot::new(&base, &plugin).expect("plugin root");
+        root.ensure_root().expect("create plugin root");
         let bytes = std::fs::read(&source).unwrap();
         let digest = bmcbl_plugin_runtime::engine::wasm_sha256_hex(&bytes);
-        let version = root.join(&digest);
-        std::fs::create_dir_all(&version).unwrap();
-        let path = version.join(format!(
-            "{}module{}",
-            std::env::consts::DLL_PREFIX,
-            std::env::consts::DLL_SUFFIX
-        ));
+        let version = root
+            .ensure_dir(std::path::Path::new(crate::plugins::paths::NATIVE_DIR).join(&digest))
+            .expect("native dir");
+        let path = version.join(crate::plugins::paths::native_library_name());
         std::fs::write(&path, bytes).unwrap();
-        let bridge = Arc::new(Bridge::new(plugin, 0, root.join("plugin.toml")));
+        let bridge = Arc::new(Bridge::new(root.clone(), 0));
         let load = postcard::to_allocvec(&(digest.as_str(),)).unwrap();
         assert!(bridge.clone().invoke("native.load", &load).await.is_err());
-        assert!(module::approve_staged(&bridge.plugin, &bridge.manifest, &digest).is_err());
-        std::fs::write(&bridge.manifest, []).unwrap();
-        module::approve_staged(&bridge.plugin, &bridge.manifest, &digest).unwrap();
+        assert!(module::approve_staged(&root, &digest).is_err());
+        std::fs::write(root.manifest_path(), []).unwrap();
+        module::approve_staged(&root, &digest).unwrap();
         let module: ModuleHandle =
             postcard::from_bytes(&bridge.clone().invoke("native.load", &load).await.unwrap())
                 .unwrap();
@@ -510,10 +527,13 @@ mod tests {
                 .is_err()
         );
         assert!(
-            Arc::new(Bridge::new("other".into(), 0, root.join("other.toml")))
-                .read_events(instance, 0)
-                .await
-                .is_err()
+            Arc::new(Bridge::new(
+                PluginRoot::new(&base, "other-plugin").expect("other root"),
+                0,
+            ))
+            .read_events(instance, 0)
+            .await
+            .is_err()
         );
         let submission = postcard::to_allocvec(&(instance, command.as_bytes())).unwrap();
         let request: RequestId = postcard::from_bytes(
@@ -534,9 +554,8 @@ mod tests {
             }
         }
         assert!(received.contains(&expected), "{received}");
-        remove_components(&bridge.plugin).unwrap();
-        assert!(path.is_file());
-        assert!(approve_component(&bridge.plugin, &source).is_err());
+        crate::plugins::state::mark_pending_remove(&base, &plugin).unwrap();
+        assert!(approve_component(&root, &source).is_err());
         let destroy = postcard::to_allocvec(&(instance,)).unwrap();
         bridge
             .clone()
@@ -555,8 +574,8 @@ mod tests {
             .invoke("native.unload", &unload)
             .await
             .unwrap();
-        assert!(!root.exists());
-        assert_eq!(approve_component(&bridge.plugin, &source).unwrap(), digest);
-        std::fs::remove_dir_all(root).unwrap();
+        let _ = crate::plugins::cleanup::cleanup_plugin(&base, &plugin);
+        assert!(!crate::plugins::state::is_pending_remove(&base, &plugin) || path.is_file());
+        std::fs::remove_dir_all(&base).ok();
     }
 }

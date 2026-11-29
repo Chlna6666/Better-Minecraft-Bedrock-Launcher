@@ -38,6 +38,13 @@ pub fn download(task_id: &str, sha256: &str) -> PluginResult<Job<()>> {
     invoke("native.install-download", &(task_id, sha256))
 }
 
+/// Asks the user to approve a native library already installed under this
+/// plugin's `native/<sha256>/` directory (for package-shipped components).
+/// The host verifies the bytes before showing the approval prompt.
+pub fn request_installed(sha256: &str) -> PluginResult<Job<()>> {
+    invoke("native.request-installed", &(sha256,))
+}
+
 /// Resolves a component installed and approved for this plugin and platform.
 pub fn load(sha256: &str) -> PluginResult<Job<ModuleHandle>> {
     invoke("native.load", &(sha256,))

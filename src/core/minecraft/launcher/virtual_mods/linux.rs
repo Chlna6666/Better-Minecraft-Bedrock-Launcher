@@ -115,10 +115,12 @@ impl PendingLinuxSession {
                     stream.set_write_timeout(None).map_err(|error| error.to_string())?;
                     let writer = stream.try_clone()
                         .map_err(|error| format!("cannot clone virtual Mod socket: {error}"))?;
-                    return serve(
+                    let result = serve(
                         &mut stream, writer, &self.plan, &self.plugins_root_in_wine,
                         "authenticated-loopback", None, &self.session_id, &self.game_version,
                     );
+                    crate::plugins::cleanup::on_game_exited();
+                    return result;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
                     && start.elapsed() < Duration::from_secs(90) =>

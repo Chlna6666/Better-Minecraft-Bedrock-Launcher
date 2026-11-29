@@ -18,6 +18,7 @@
 | [NAMING](NAMING.md) | Rust 命名规范（API 职责、参数、模块路径与文件布局） |
 | [BLOADER_PLUGIN_MODS](BLOADER_PLUGIN_MODS.md) | 插件虚拟 Mod 清单、版本授权与 BLoader 会话协议 |
 | [PLUGIN_NATIVE_ABI](PLUGIN_NATIVE_ABI.md) | Wasm 插件调用原生模块的 C ABI 与资源生命周期 |
+| [PLUGIN_LAYOUT](PLUGIN_LAYOUT.md) | 插件资源根、目录所有权、更新/卸载/迁移生命周期 |
 
 英文镜像：
 [README.en.md](README.en.md) · [ARCHITECTURE.en.md](ARCHITECTURE.en.md) ·

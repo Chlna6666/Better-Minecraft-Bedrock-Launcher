@@ -135,5 +135,9 @@ fn run_pipe(
     }
     let writer = pipe.try_clone()
         .map_err(|error| format!("cannot clone virtual Mod pipe for RPC: {error}"))?;
-    serve(&mut pipe, writer, &plan, root, "named-pipe", Some(pid), session, version)
+    let result = serve(&mut pipe, writer, &plan, root, "named-pipe", Some(pid), session, version);
+    // The game process is gone; retry deferred plugin removals whose DLLs
+    // were mapped by this session.
+    crate::plugins::cleanup::on_game_exited();
+    result
 }

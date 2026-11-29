@@ -179,11 +179,14 @@ fn collect_source_stamp(
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
+        let relative = path.strip_prefix(root_dir).unwrap_or(&path).to_path_buf();
+        if crate::plugins::paths::is_stamp_excluded(&relative) {
+            continue;
+        }
         if metadata.is_dir() {
             collect_source_stamp(root_dir, &path, entries);
             continue;
         }
-        let relative = path.strip_prefix(root_dir).unwrap_or(&path).to_path_buf();
         entries.push((relative, metadata.len(), metadata.modified().ok()));
     }
 }
@@ -633,7 +636,6 @@ pub(crate) fn create_service_dispatcher(
 struct PluginActivation {
     engine: Arc<std::sync::OnceLock<Result<abi::PluginEngine, String>>>,
     cache_dir: PathBuf,
-    package_cache_dir: PathBuf,
     http_cache: PluginHttpFetchCache,
     resource_cache: PluginResourceCache,
     dispatcher: ServiceDispatcher,
@@ -656,7 +658,7 @@ impl PluginActivation {
             manifest: manifest.clone(),
             http_cache: self.http_cache.clone(),
             resource_cache: self.resource_cache.clone(),
-            storage_dir: self.package_cache_dir.join("storage").join(sanitize_storage_segment(&manifest.id)),
+            storage_dir: super::paths::PluginRoot::from_manifest(manifest).kv_dir(),
             service_dispatcher: Some(self.dispatcher.clone()),
             services: super::app_services::ServiceJobs::new(manifest, instance.generation),
         };
@@ -858,6 +860,7 @@ impl Default for PluginRegistry {
 
 impl PluginRegistry {
     pub fn new(plugins_dir: PathBuf, cache_dir: PathBuf, package_cache_dir: PathBuf) -> Self {
+        crate::plugins::cleanup::set_plugins_dir(plugins_dir.clone());
         Self {
             plugins_dir,
             cache_dir,
@@ -917,9 +920,9 @@ impl PluginRegistry {
     }
 
     fn plugin_storage_dir(&self, plugin_id: &str) -> PathBuf {
-        self.package_cache_dir
-            .join("storage")
-            .join(sanitize_storage_segment(plugin_id))
+        super::paths::PluginRoot::new(&self.plugins_dir, plugin_id)
+            .map(|root| root.kv_dir())
+            .unwrap_or_else(|_| self.plugins_dir.join(plugin_id).join("data/kv"))
     }
 
     pub fn statuses(&self) -> Vec<PluginStatus> {
@@ -1383,7 +1386,6 @@ impl PluginRegistry {
         let prepared = prepare_plugin_manifests(
             manifests,
             &self.plugins_dir,
-            &self.package_cache_dir,
             &self.prepare_cache,
         );
         self.reload_prepared_manifests(prepared)
@@ -1754,7 +1756,6 @@ impl PluginRegistry {
         PluginActivation {
             engine: self.engine.clone(),
             cache_dir: self.cache_dir.join("plugin-components"),
-            package_cache_dir: self.package_cache_dir.clone(),
             http_cache: self.http_cache.clone(),
             resource_cache: self.resource_cache.clone(),
             dispatcher: create_service_dispatcher(
@@ -2655,7 +2656,7 @@ fn storage_used_bytes(storage_dir: &Path) -> Result<u64, abi::PluginError> {
     Ok(used)
 }
 
-fn sanitize_storage_segment(value: &str) -> String {
+pub(super) fn sanitize_storage_segment(value: &str) -> String {
     value
         .chars()
         .map(|character| {
@@ -3574,21 +3575,22 @@ fn uninstall_plugin_files(
     manifest: &PluginManifest,
     plugin_id: &str,
 ) -> Result<()> {
-    let root_dir = std::fs::canonicalize(&manifest.root_dir)
-        .with_context(|| format!("canonicalize plugin {}", manifest.root_dir.display()))?;
-    let plugins_dir_canonical = std::fs::canonicalize(plugins_dir)
-        .with_context(|| format!("canonicalize plugins dir {}", plugins_dir.display()))?;
-    if !root_dir.starts_with(&plugins_dir_canonical) || root_dir == plugins_dir_canonical {
-        bail!("refusing to uninstall plugin outside plugin directory");
+    let root = super::paths::PluginRoot::existing(plugins_dir, plugin_id).ok();
+    // Persist the removal intent before touching files: a crash or a locked DLL
+    // must not leave an installable plugin behind.
+    super::state::mark_pending_remove(plugins_dir, plugin_id)?;
+    if let Some(root) = &root {
+        // Drop the manifest and entry first so a reload cannot resurrect the plugin,
+        // even while a loaded native library keeps the directory around.
+        let _ = fs::remove_file(root.manifest_path());
+        if let Ok(entry) = root.entry_path(&manifest.entry) {
+            let _ = fs::remove_file(entry);
+        }
     }
-    fs::remove_dir_all(&root_dir)
-        .with_context(|| format!("remove plugin directory {}", root_dir.display()))?;
-    if let Err(error) = super::native::remove_components(plugin_id) {
-        tracing::warn!(%plugin_id, %error, "mark native components for cleanup");
-    }
+    super::cleanup::cleanup_plugin(plugins_dir, plugin_id);
     // Task types registered by this plugin must not outlive it.
     crate::tasks::registry::unregister_plugin_namespace(plugin_id);
-    crate::plugins::state::remove(plugins_dir, plugin_id)
+    Ok(())
 }
 
 fn schedule_installed_package_rollback(plugin_id: String, manifest: PluginManifest) {
@@ -3636,12 +3638,14 @@ fn prepare_plugin_reload_from_sources(
 ) -> Result<PreparedPluginReload> {
     std::fs::create_dir_all(cache_dir)
         .with_context(|| format!("create wasm cache {}", cache_dir.display()))?;
+    crate::plugins::migration::migrate_once(plugins_dir, package_cache_dir);
+    crate::plugins::manifest::recover_pending_installs(plugins_dir);
+    crate::plugins::cleanup::cleanup_pending_once();
     let manifests =
         crate::plugins::manifest::load_manifests_from_sources(plugins_dir, package_cache_dir)?;
     Ok(prepare_plugin_manifests(
         manifests,
         plugins_dir,
-        package_cache_dir,
         prepare_cache,
     ))
 }
@@ -3650,7 +3654,6 @@ fn prepare_plugin_reload_from_sources(
 fn prepare_plugin_manifests(
     manifests: Vec<PluginManifest>,
     plugins_dir: &Path,
-    package_cache_dir: &Path,
     prepare_cache: &PluginPrepareCache,
 ) -> PreparedPluginReload {
     let disabled_plugins = crate::plugins::state::disabled(plugins_dir);
@@ -3685,7 +3688,7 @@ fn prepare_plugin_manifests(
 
         let translations = load_plugin_translations(&manifest);
         let wasm = prepare_plugin_wasm(&manifest);
-        let resources = prepare_plugin_resources(&manifest, package_cache_dir);
+        let resources = prepare_plugin_resources(&manifest);
         let prepared = PreparedPluginManifest {
             manifest,
             enabled,
@@ -3729,15 +3732,10 @@ fn prepare_plugin_manifests(
     PreparedPluginReload { plugins }
 }
 
-fn prepare_plugin_resources(
-    manifest: &PluginManifest,
-    package_cache_dir: &Path,
-) -> PreparedPluginResources {
+fn prepare_plugin_resources(manifest: &PluginManifest) -> PreparedPluginResources {
     let config_text = crate::plugins::manifest::read_user_config(manifest)
         .map_err(|error| Arc::<str>::from(crate::plugins::manifest::format_error_chain(&error)));
-    let storage_dir = package_cache_dir
-        .join("storage")
-        .join(sanitize_storage_segment(&manifest.id));
+    let storage_dir = super::paths::PluginRoot::from_manifest(manifest).kv_dir();
     let storage_values =
         load_storage_snapshot(&storage_dir).map_err(|error| Arc::<str>::from(error.message));
     let resource_values = prepare_plugin_resource_values(manifest);

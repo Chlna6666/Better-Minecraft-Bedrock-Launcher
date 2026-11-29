@@ -9,6 +9,8 @@ const PLUGIN_STATE_FILE: &str = ".bmcbl-plugin-state.toml";
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct PluginStateFile {
     #[serde(default)]
+    layout_version: u32,
+    #[serde(default)]
     plugins: BTreeMap<String, PluginStateEntry>,
 }
 
@@ -16,6 +18,11 @@ struct PluginStateFile {
 struct PluginStateEntry {
     #[serde(default = "default_enabled")]
     enabled: bool,
+    /// Uninstall was requested but the plugin root could not be removed yet
+    /// (loaded native libraries or game Mods). Startup and lifecycle events
+    /// retry this record instead of scanning plugin directories.
+    #[serde(default)]
+    pending_remove: bool,
 }
 
 fn default_enabled() -> bool {
@@ -38,14 +45,74 @@ pub fn disabled(plugins_dir: &Path) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
+pub fn pending_remove(plugins_dir: &Path) -> BTreeSet<String> {
+    read(plugins_dir)
+        .map(|state| {
+            state
+                .plugins
+                .into_iter()
+                .filter_map(|(plugin_id, entry)| entry.pending_remove.then_some(plugin_id))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn is_pending_remove(plugins_dir: &Path, plugin_id: &str) -> bool {
+    read(plugins_dir)
+        .ok()
+        .and_then(|state| {
+            state
+                .plugins
+                .get(plugin_id)
+                .map(|entry| entry.pending_remove)
+        })
+        .unwrap_or(false)
+}
+
 pub fn set_enabled(plugins_dir: &Path, plugin_id: &str, enabled: bool) -> Result<()> {
     let mut state = read(plugins_dir)?;
-    if enabled {
-        state.plugins.remove(plugin_id);
-    } else {
-        state
+    let pending_remove = {
+        let entry = state
             .plugins
-            .insert(plugin_id.to_string(), PluginStateEntry { enabled: false });
+            .entry(plugin_id.to_string())
+            .or_insert_with(|| PluginStateEntry {
+                enabled: true,
+                pending_remove: false,
+            });
+        entry.enabled = enabled;
+        entry.pending_remove
+    };
+    if enabled && !pending_remove {
+        state.plugins.remove(plugin_id);
+    }
+    write(plugins_dir, &state)
+}
+
+pub fn mark_pending_remove(plugins_dir: &Path, plugin_id: &str) -> Result<()> {
+    let mut state = read(plugins_dir)?;
+    let entry = state
+        .plugins
+        .entry(plugin_id.to_string())
+        .or_insert_with(|| PluginStateEntry {
+            enabled: true,
+            pending_remove: false,
+        });
+    entry.enabled = false;
+    entry.pending_remove = true;
+    write(plugins_dir, &state)
+}
+
+pub fn clear_pending_remove(plugins_dir: &Path, plugin_id: &str) -> Result<()> {
+    let mut state = read(plugins_dir)?;
+    let remove = match state.plugins.get_mut(plugin_id) {
+        Some(entry) => {
+            entry.pending_remove = false;
+            entry.enabled
+        }
+        None => false,
+    };
+    if remove {
+        state.plugins.remove(plugin_id);
     }
     write(plugins_dir, &state)
 }
@@ -53,6 +120,18 @@ pub fn set_enabled(plugins_dir: &Path, plugin_id: &str, enabled: bool) -> Result
 pub fn remove(plugins_dir: &Path, plugin_id: &str) -> Result<()> {
     let mut state = read(plugins_dir)?;
     state.plugins.remove(plugin_id);
+    write(plugins_dir, &state)
+}
+
+pub fn layout_version(plugins_dir: &Path) -> u32 {
+    read(plugins_dir)
+        .map(|state| state.layout_version)
+        .unwrap_or(0)
+}
+
+pub fn set_layout_version(plugins_dir: &Path, version: u32) -> Result<()> {
+    let mut state = read(plugins_dir)?;
+    state.layout_version = version;
     write(plugins_dir, &state)
 }
 
@@ -90,6 +169,25 @@ mod tests {
 
         set_enabled(&root, "hello-plugin", true).expect("enable should persist");
         assert!(!disabled(&root).contains("hello-plugin"));
+    }
+
+    #[test]
+    fn pending_removal_survives_disable_and_layout_upgrades() {
+        let root = unique_temp_dir("bmcbl-plugin-state");
+        mark_pending_remove(&root, "hello-plugin").expect("mark pending");
+        assert!(is_pending_remove(&root, "hello-plugin"));
+        assert!(pending_remove(&root).contains("hello-plugin"));
+
+        set_enabled(&root, "hello-plugin", true).expect("enable should not clear pending");
+        assert!(is_pending_remove(&root, "hello-plugin"));
+
+        clear_pending_remove(&root, "hello-plugin").expect("clear pending");
+        assert!(!is_pending_remove(&root, "hello-plugin"));
+        assert!(disabled(&root).is_empty());
+
+        assert_eq!(layout_version(&root), 0);
+        set_layout_version(&root, 2).expect("set layout");
+        assert_eq!(layout_version(&root), 2);
     }
 
     fn unique_temp_dir(prefix: &str) -> PathBuf {

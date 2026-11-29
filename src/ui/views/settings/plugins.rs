@@ -1224,16 +1224,20 @@ fn plugin_permissions_panel(colors: &ThemeColors, status: &PluginStatus) -> AnyE
     for (label, value) in limit_rows {
         panel = panel.child(plugin_info_row(colors, label, value));
     }
-    let plugin_id = status.id.clone();
+    let plugin_root = crate::plugins::paths::PluginRoot::at(
+        status.root_dir.clone(),
+        &status.id,
+    )
+    .ok();
     panel
         .child(plugin_info_row(colors, "Native components", "Approved native libraries run inside the BMCBL process with its permissions.".into()))
         .child(small_icon_button(colors, "Approve native library", lucide_gpui::icon!(shield))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                let Some(root) = plugin_root.clone() else { return; };
                 let Some(source) = crate::utils::file_picker::pick_file_path(Some(window), "Choose a native library you trust", &[std::env::consts::DLL_EXTENSION]) else { return; };
-                let plugin = plugin_id.clone();
                 cx.spawn(async move |cx| {
                     let outcome = crate::tasks::runtime::blocking::run_io(move || {
-                        crate::plugins::native::approve_component(&plugin, &PathBuf::from(source))
+                        crate::plugins::native::approve_component(&root, &PathBuf::from(source))
                     }).await;
                     cx.update(|cx| match outcome {
                         Ok(Ok(sha)) => toast::success(cx, SharedString::from(format!("Approved native SHA-256 {sha}"))),
