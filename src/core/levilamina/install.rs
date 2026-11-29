@@ -246,7 +246,14 @@ async fn run_install(
     let installed = snapshot(&game_directory).await?;
     let constraints = installed.constraints()?;
     let legacy = installed.legacy();
-    let (plan, metadata) = resolve_packages(root, &game_version, &installed.packages, &constraints, &legacy).await?;
+    // Installing a mod must not silently upgrade or downgrade its target loader.
+    let pinned_loader = if installing_levilamina {
+        None
+    } else {
+        Some(inspect_installation(game_directory.clone()).await?.loader_version
+            .ok_or_else(|| "目标实例未安装 LeviLamina".to_string())?)
+    };
+    let (plan, metadata) = resolve_packages(root, &game_version, &installed.packages, &constraints, &legacy, pinned_loader.as_deref()).await?;
     let required_preloader = if installing_levilamina {
         Some(
             plan.iter()

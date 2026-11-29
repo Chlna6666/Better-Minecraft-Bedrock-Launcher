@@ -66,6 +66,7 @@ async fn solver_backtracks_to_shared_compatible_dependency() -> Result<(), Strin
         game_version: "1.26.20.4",
         installed: &[],
         retained: &[],
+        pinned_loader: None,
         support: &support,
         manifests: [
             manifest(root, "1.0.0", &[(a, "1.0.0"), (b, "1.0.0")]),
@@ -119,6 +120,7 @@ async fn absent_manifest_cache_does_not_request_network() -> Result<(), String> 
         game_version: "1.26.20.4",
         installed: &[],
         retained: &[],
+        pinned_loader: None,
         support: &support,
         manifests: HashMap::from([(("github.com/test/mod".to_owned(), "1.0.0".to_owned()), None)]),
         tags: HashMap::new(),
@@ -128,5 +130,30 @@ async fn absent_manifest_cache_does_not_request_network() -> Result<(), String> 
     };
     assert!(solver.manifest("github.com/Test/Mod", "1.0.0").await?.is_none());
     assert!(solver.manifest("github.com/test/mod", "1.0.0").await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn mod_install_does_not_switch_pinned_loader_version() -> Result<(), String> {
+    let loader = LEVILAMINA_PACKAGE;
+    let support = super::super::support::Database {
+        format_version: 1,
+        versions: HashMap::from([("1.26.20.04".to_owned(), vec!["26.20.7".to_owned(), "26.20.8".to_owned()])]),
+    };
+    let mut solver = Solver {
+        game_version: "1.26.20.4",
+        installed: &[],
+        retained: &[],
+        pinned_loader: Some("26.20.7"),
+        support: &support,
+        manifests: HashMap::new(),
+        tags: HashMap::new(),
+        proxy_versions: HashMap::new(),
+        attempts: 0,
+        conflict: String::new(),
+    };
+    assert!(solver.search(vec![request(loader, "26.20.8")], Vec::new()).await?.is_none());
+    assert_eq!(solver.attempts, 0);
+    assert!(solver.conflict.contains("26.20.7"));
     Ok(())
 }

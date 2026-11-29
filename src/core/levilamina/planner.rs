@@ -44,6 +44,7 @@ pub(super) async fn resolve_packages(
     installed_packages: &[InstalledPackage],
     retained: &[InstalledConstraints],
     legacy: &[InstalledPackage],
+    pinned_loader: Option<&str>,
 ) -> Result<(Vec<ResolvedPackage>, Vec<LegacyMetadata>), String> {
     let support = super::support::database().await?;
     let mut manifests: HashMap<(String, String), Option<PackageManifest>> = HashMap::new();
@@ -87,6 +88,7 @@ pub(super) async fn resolve_packages(
         game_version,
         installed: installed_packages,
         retained: &constraints,
+        pinned_loader,
         support: &support,
         manifests,
         tags: HashMap::new(),
@@ -105,6 +107,7 @@ struct Solver<'a> {
     game_version: &'a str,
     installed: &'a [InstalledPackage],
     retained: &'a [InstalledConstraints],
+    pinned_loader: Option<&'a str>,
     support: &'a super::support::Database,
     manifests: HashMap<(String, String), Option<PackageManifest>>,
     tags: HashMap<String, Vec<String>>,
@@ -160,12 +163,16 @@ impl Solver<'_> {
                     remaining.push(other);
                 }
             }
-            let matches = |version: &str| requirements.iter().all(|req| accepts(req, version));
             let loader = package.id.path.eq_ignore_ascii_case(LEVILAMINA_PACKAGE);
+            let pin = if loader { self.pinned_loader } else { None };
+            let matches = |version: &str| pin.is_none_or(|pinned| pinned == version)
+                && requirements.iter().all(|req| accepts(req, version));
             let explicit = requirements.iter().any(|req| req.explicit);
             let mut tried = HashSet::new();
             let mut preferred = Vec::new();
-            if let Some(exact) = requirements.iter().find_map(exact_version) {
+            if let Some(pinned) = pin {
+                preferred.push(pinned.to_owned());
+            } else if let Some(exact) = requirements.iter().find_map(exact_version) {
                 preferred.push(exact.to_owned());
             } else if !explicit {
                 preferred.extend(self.installed.iter()
@@ -177,7 +184,7 @@ impl Solver<'_> {
             for source in 0..3 {
                 let mut candidates = match source {
                     0 => std::mem::take(&mut preferred),
-                    _ if requirements.iter().any(|req| exact_version(req).is_some()) => break,
+                    _ if pin.is_some() || requirements.iter().any(|req| exact_version(req).is_some()) => break,
                     1 if loader => self.support.loader_versions(self.game_version),
                     2 if loader => break,
                     1 => self.versions(&package.id.path, false).await?,
@@ -243,7 +250,9 @@ impl Solver<'_> {
                     }
                 }
             }
-            if self.conflict.is_empty() {
+            if let Some(pinned) = pin {
+                self.conflict = format!("已安装 LeviLamina {pinned} 无法满足依赖约束或其依赖图冲突；请单独调整加载器版本");
+            } else if self.conflict.is_empty() {
                 self.conflict = format!("{}: {}", package.id.display(), requirements.iter().map(|req| req.requirement.as_str()).collect::<Vec<_>>().join(" AND "));
             }
             Ok(None)

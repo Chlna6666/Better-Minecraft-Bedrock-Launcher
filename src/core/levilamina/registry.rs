@@ -72,13 +72,15 @@ struct Variant {
 }
 
 fn windows_platform(platform: &str) -> bool {
-    platform.eq_ignore_ascii_case("win-x64") || platform.eq_ignore_ascii_case("win-*") || platform == "*" || platform.is_empty()
+    platform.trim().eq_ignore_ascii_case("win-x64")
 }
 
 fn summary_entry(summary: Summary) -> Option<LeviLaminaModEntry> {
-    if summary.id.eq_ignore_ascii_case(LOADER)
-        || !summary.side.iter().any(|side| side.eq_ignore_ascii_case("client"))
-        || (!summary.platform.is_empty() && !summary.platform.iter().any(|p| windows_platform(p)))
+    if !valid_id(&summary.id)
+        || summary.id.eq_ignore_ascii_case(LOADER)
+        || ["github.com/LiteLDev/levilamina-loc", "github.com/LiteLDev/CrashLogger"].iter().any(|id| summary.id.eq_ignore_ascii_case(id))
+        || !summary.side.iter().any(|side| side.trim().eq_ignore_ascii_case("client"))
+        || !summary.platform.iter().any(|p| windows_platform(p))
     {
         return None;
     }
@@ -106,7 +108,9 @@ async fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String
 
 pub(super) async fn fetch_index() -> Result<LeviLaminaIndexResult, String> {
     let index: Index = get_json(&format!("{API}/index.json")).await?;
-    let mut client_mods = index.mods.into_iter().filter_map(summary_entry).collect::<Vec<_>>();
+    let mut seen = std::collections::HashSet::new();
+    let mut client_mods = index.mods.into_iter().filter_map(summary_entry)
+        .filter(|entry| seen.insert(entry.package_id.to_ascii_lowercase())).collect::<Vec<_>>();
     client_mods.sort_by(|a, b| b.stargazer_count.cmp(&a.stargazer_count).then_with(|| a.name.cmp(&b.name)));
     Ok(LeviLaminaIndexResult {
         // The dedicated client version database remains the authority for loader compatibility.
@@ -202,12 +206,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn catalogue_requires_explicit_client_platform() {
+        for platform in ["", "*", "win-*", "win-arm64", "linux-x64"] {
+            assert!(!windows_platform(platform));
+        }
+        assert!(windows_platform("win-x64"));
+        let summary: Summary = serde_json::from_str(r#"{"id":"github.com/Test/Mod","side":["client"],"platform":[]}"#).unwrap();
+        assert!(summary_entry(summary).is_none());
+    }
+
+    #[test]
     fn keeps_only_client_windows_variants_and_their_dependencies() {
         let entry = LeviLaminaModEntry { package_id: "github.com/Test/Mod".into(), ..Default::default() };
         let detail: Detail = serde_json::from_str(r#"{
             "id":"github.com/Test/Mod",
             "versions":[
-                {"version":"1.0.0","variants":{"":[{"side":"client"}]}},
+                {"version":"1.0.0","variants":{"":[{"side":"client","platform":"win-x64"}]}},
                 {"version":"2.0.0","variants":{"custom":[
                     {"side":"server","platform":"win-x64","deps":{"github.com/LiteLDev/LeviLamina":"1.0.0"}},
                     {"side":"client","platform":"win-x64","deps":{"github.com/LiteLDev/LeviLamina":">26.60.8 <26.61.0"}},
