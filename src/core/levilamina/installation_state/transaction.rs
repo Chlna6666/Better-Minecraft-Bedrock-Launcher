@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{
-    InstallLock, InstalledPackage, LOCK_FILE_NAME, LockedPackage, MUTATION, is_loader_component,
+    InstallLock, InstalledPackage, LOCK_FILE_NAME, LockedPackage, is_loader_component, lock_workspace,
     read_installed_packages_sync, read_lock, safe_locked_path, validated_preloader_version,
 };
 use crate::core::levilamina::archive::{
@@ -297,7 +297,7 @@ pub(in crate::core::levilamina) fn install_packages(
     expected_preloader: Option<&str>,
     operation_id: Option<&str>,
 ) -> Result<(), String> {
-    let _guard = MUTATION.lock().map_err(|error| error.to_string())?;
+    let _guard = lock_workspace(root)?;
     recover(root)?;
     if read_installed_packages_sync(root)?.as_slice() != expected_installed {
         return Err("Lip 安装状态已变化，请重新安装".to_string());
@@ -416,7 +416,10 @@ pub(in crate::core::levilamina) fn install_packages(
 }
 
 pub(super) fn uninstall(root: &Path) -> Result<(), String> {
-    let _guard = MUTATION.lock().map_err(|error| error.to_string())?;
+    if !root.exists() {
+        return Ok(());
+    }
+    let _guard = lock_workspace(root)?;
     recover(root)?;
     let mut lock = read_lock(root)?;
     ownership(&lock)?;
@@ -540,6 +543,23 @@ mod cleanup_tests {
         assert_eq!(fs::read(root.path().join("a.dll")).map_err(|error| error.to_string())?, b"old");
         assert_eq!(fs::read(root.path().join(LOCK_FILE_NAME)).map_err(|error| error.to_string())?, b"old-lock");
         assert!(!root.path().join(TRANSACTION_DIR).exists());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod workspace_lock_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_lock_is_exclusive_and_instance_scoped() -> Result<(), String> {
+        let first = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let second = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let guard = lock_workspace(first.path())?;
+        assert!(lock_workspace(first.path()).is_err());
+        let _other = lock_workspace(second.path())?;
+        drop(guard);
+        let _reacquired = lock_workspace(first.path())?;
         Ok(())
     }
 }

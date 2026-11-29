@@ -1,10 +1,29 @@
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::fs::{self, File, OpenOptions};
 
 mod transaction;
 pub(super) use transaction::install_packages;
 
-static MUTATION: Mutex<()> = Mutex::new(());
+const MUTATION_LOCK: &str = ".bmcbl-lip-txn-lock";
+
+/// One native exclusive lock per game directory; it is held only while reading
+/// recovery state or staging and publishing an explicit filesystem operation.
+fn lock_workspace(game_directory: &Path) -> Result<File, String> {
+    let path = game_directory.join(MUTATION_LOCK);
+    if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
+        return Err("Lip 实例锁路径不安全".to_string());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| format!("打开 Lip 实例锁失败: {error}"))?;
+    file.try_lock()
+        .map_err(|error| format!("Lip 实例正在被其他安装操作占用: {error}"))?;
+    Ok(file)
+}
 
 use serde::{Deserialize, Serialize};
 
@@ -52,7 +71,12 @@ pub(super) async fn read_installed_packages(
 ) -> Result<Vec<InstalledPackage>, String> {
     let game_directory = game_directory.to_path_buf();
     crate::tasks::runtime::blocking::run_io(move || {
-        let _guard = MUTATION.lock().map_err(|error| error.to_string())?;
+        // A parent game download may not have created the target yet. Do not
+        // create the game directory or an instance lock ahead of extraction.
+        if !game_directory.exists() {
+            return Ok(Vec::new());
+        }
+        let _guard = lock_workspace(&game_directory)?;
         transaction::recover(&game_directory)?;
         read_installed_packages_sync(&game_directory)
     })
