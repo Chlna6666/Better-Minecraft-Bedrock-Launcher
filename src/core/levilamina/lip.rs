@@ -145,6 +145,20 @@ impl PackageId {
     }
 }
 
+/// Legacy role labels are distinct from real format-4 variant names.
+/// Only callers that have verified the manifest origin may use this mapping.
+pub(super) fn legacy_role(label: &str) -> Option<&str> {
+    if label == "client" {
+        Some("")
+    } else {
+        label.strip_prefix("client_").filter(|label| {
+            !label.is_empty() && label.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
+            })
+        })
+    }
+}
+
 impl PackageManifest {
     pub fn validate(&self) -> Result<(), String> {
         if self.format_version != 4

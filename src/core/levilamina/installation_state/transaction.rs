@@ -11,7 +11,7 @@ use crate::core::levilamina::archive::{
     AssetReader, is_link, is_preserved, plan_mcmod, plan_uncompressed, plan_zip,
 };
 use crate::core::levilamina::install::{DownloadedAsset, PRELOADER_PACKAGE};
-use crate::core::levilamina::lip::{AssetKind, AssetPlacement, PlacementKind};
+use crate::core::levilamina::lip::{AssetKind, AssetPlacement, PackageId, PlacementKind, legacy_role};
 use crate::core::levilamina::planner::ResolvedPackage;
 
 type Owner = (String, String);
@@ -293,6 +293,65 @@ impl Transaction {
     }
 }
 
+/// Transfer a proven legacy role's ownership to an explicitly requested
+/// counterpart. Never merge two genuine format-4 variants or silently
+/// remove a role still referenced by another package.
+fn migrate_role(
+    lock: &mut InstallLock,
+    owners: &mut BTreeMap<String, Owner>,
+    candidate: &ResolvedPackage,
+    planned_dependencies: &std::collections::HashSet<PackageId>,
+) -> Result<(), String> {
+    if !candidate.explicit || candidate.id.variant != candidate.variant.label {
+        return Ok(());
+    }
+    let id = owner(&candidate.id.path, &candidate.id.variant);
+    if lock.packages.iter().any(|record| owner(&record.package_id, &record.variant) == id) {
+        return Ok(());
+    }
+    let mut matches = lock.packages.iter().enumerate().filter(|(_, record)| {
+        record.package_id.eq_ignore_ascii_case(&candidate.id.path)
+            && record.manifest_label.as_deref() == Some(record.variant.as_str())
+            && match (record.manifest_format, candidate.manifest.format_version) {
+                (Some(3), 4) => legacy_role(&record.variant) == Some(candidate.id.variant.as_str()),
+                (Some(4), 3) => legacy_role(&candidate.id.variant) == Some(record.variant.as_str()),
+                _ => false,
+            }
+    });
+    let Some((index, previous)) = matches.next() else {
+        return Ok(());
+    };
+    if matches.next().is_some() {
+        return Err(format!("Lip 旧变体身份不唯一: {}", candidate.id.display()));
+    }
+    let previous_id = PackageId {
+        path: previous.package_id.clone(),
+        variant: previous.variant.clone(),
+    };
+    if planned_dependencies.contains(&previous_id) {
+        return Err(format!("Lip 安装计划仍依赖旧变体: {}", previous_id.display()));
+    }
+    for (other_index, record) in lock.packages.iter().enumerate() {
+        if other_index == index {
+            continue;
+        }
+        let Some(deps) = &record.dependencies else {
+            return Err(format!("无法验证 {} 对旧变体的依赖", record.package_id));
+        };
+        for raw in deps.keys() {
+            if PackageId::parse(raw)? == previous_id {
+                return Err(format!("{} 仍依赖旧变体 {}", record.package_id, previous_id.display()));
+            }
+        }
+    }
+    let previous = &mut lock.packages[index];
+    for path in &previous.files {
+        owners.insert(key(path), id.clone());
+    }
+    previous.variant.clone_from(&candidate.id.variant);
+    Ok(())
+}
+
 pub(in crate::core::levilamina) fn install_packages(
     root: &Path,
     downloaded: Vec<(ResolvedPackage, Vec<DownloadedAsset>)>,
@@ -316,15 +375,23 @@ pub(in crate::core::levilamina) fn install_packages(
             package.package_id.eq_ignore_ascii_case(&metadata.id.path)
                 && package.variant == metadata.id.variant
                 && package.version == metadata.version
-                && package.dependencies.is_none()
         }) {
-            package.dependencies = Some(metadata.dependencies);
+            if package.dependencies.is_none() {
+                package.dependencies = Some(metadata.dependencies);
+            }
+            if package.manifest_format.is_none() {
+                package.manifest_format = Some(metadata.manifest_format);
+                package.manifest_label = Some(metadata.manifest_label);
+            }
             if package.preserve.is_empty() {
                 package.preserve = metadata.preserve;
             }
         }
     }
     let mut owners = ownership(&lock)?;
+    let planned_dependencies = downloaded.iter().flat_map(|(package, _)| {
+        package.dependencies.iter().cloned()
+    }).collect::<std::collections::HashSet<_>>();
     let mut transaction = Transaction::new(root)?;
     for (index, (package, assets)) in downloaded.into_iter().enumerate() {
         if operation_id.is_some_and(crate::tasks::task_manager::is_cancelled) {
@@ -333,6 +400,7 @@ pub(in crate::core::levilamina) fn install_packages(
         let stage = transaction.temporary.path().join(format!("package-{index}"));
         fs::create_dir(&stage).map_err(|error| error.to_string())?;
         let id = owner(&package.id.path, &package.id.variant);
+        migrate_role(&mut lock, &mut owners, &package, &planned_dependencies)?;
         let preserve = &package.variant.preserve_files;
         let mut assets = assets;
         if package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE) {
@@ -492,6 +560,8 @@ pub(in crate::core::levilamina) fn install_packages(
             files: retained.into_iter().collect(),
             preserve: preserve.clone(),
             dependencies: Some(package.variant.dependencies.clone()),
+            manifest_format: Some(package.manifest.format_version),
+            manifest_label: Some(package.variant.label.clone()),
         });
     }
     lock.format_version = 1;
@@ -812,6 +882,8 @@ mod removal_tests {
                 dependencies: Some(std::collections::HashMap::from([
                     ("github.com/LiteLDev/LeviLamina#client".into(), "26.60.*".into()),
                 ])),
+                manifest_format: None,
+                manifest_label: None,
             }],
         };
         assert!(validate_loader_removal(&lock).is_err());
@@ -819,5 +891,72 @@ mod removal_tests {
         assert!(validate_loader_removal(&lock).is_err());
         lock.packages[0].dependencies = Some(Default::default());
         assert!(validate_loader_removal(&lock).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+    use crate::core::levilamina::lip::{PackageManifest, PackageVariant};
+    use crate::core::levilamina::planner::PackageDisposition;
+
+    fn record(format: u32) -> LockedPackage {
+        LockedPackage {
+            package_id: "github.com/Test/Mod".into(),
+            variant: "client".into(),
+            version: "1.0.0".into(),
+            explicit: true,
+            files: vec!["mods/test.dll".into()],
+            preserve: Vec::new(),
+            dependencies: Some(Default::default()),
+            manifest_format: Some(format),
+            manifest_label: Some("client".into()),
+        }
+    }
+
+    fn candidate() -> ResolvedPackage {
+        ResolvedPackage {
+            id: PackageId { path: "github.com/Test/Mod".into(), variant: String::new() },
+            manifest: PackageManifest {
+                format_version: 4,
+                format_uuid: String::new(),
+                tooth: "github.com/Test/Mod".into(),
+                version: "2.0.0".into(),
+                info: Default::default(),
+                variants: Vec::new(),
+            },
+            variant: PackageVariant::default(),
+            dependencies: Vec::new(),
+            explicit: true,
+            disposition: PackageDisposition::Install,
+        }
+    }
+
+    #[test]
+    fn transfers_only_verified_legacy_role_ownership() -> Result<(), String> {
+        for format in [3, 4] {
+            let mut lock = InstallLock { format_version: 1, packages: vec![record(format)] };
+            let mut owners = ownership(&lock)?;
+            migrate_role(&mut lock, &mut owners, &candidate(), &Default::default())?;
+            let expected = if format == 3 { "" } else { "client" };
+            assert_eq!(lock.packages[0].variant, expected);
+            assert_eq!(owners["mods/test.dll"].1, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_role_replacement_while_referenced() -> Result<(), String> {
+        let mut dependent = record(4);
+        dependent.package_id = "github.com/Test/Other".into();
+        dependent.files.clear();
+        dependent.dependencies = Some(std::collections::HashMap::from([
+            ("github.com/Test/Mod#client".into(), "1.0.0".into()),
+        ]));
+        let mut lock = InstallLock { format_version: 1, packages: vec![record(3), dependent] };
+        let mut owners = ownership(&lock)?;
+        assert!(migrate_role(&mut lock, &mut owners, &candidate(), &Default::default()).is_err());
+        assert_eq!(lock.packages[0].variant, "client");
+        Ok(())
     }
 }

@@ -32,7 +32,7 @@ use super::install::{
     CRASH_LOGGER_PACKAGE, LEVILAMINA_PACKAGE, LOCATION_PACKAGE, LeviLaminaInstallation,
     PRELOADER_PACKAGE, RUNTIME_DATA_PACKAGE,
 };
-use super::lip::PackageId;
+use super::lip::{PackageId, legacy_role};
 
 const LOCK_FILE_NAME: &str = ".bmcbl-levilamina-lock.json";
 
@@ -54,6 +54,10 @@ struct LockedPackage {
     preserve: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dependencies: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest_format: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest_label: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -79,6 +83,8 @@ pub(super) struct LegacyMetadata {
     pub(super) version: String,
     pub(super) dependencies: HashMap<String, String>,
     pub(super) preserve: Vec<String>,
+    pub(super) manifest_format: u32,
+    pub(super) manifest_label: String,
 }
 
 impl LegacyMetadata {
@@ -91,13 +97,18 @@ impl LegacyMetadata {
 }
 
 impl InstallSnapshot {
-    pub(super) fn legacy(&self) -> Vec<InstalledPackage> {
+    pub(super) fn legacy(&self, requested: &PackageId) -> Vec<InstalledPackage> {
         self.packages.iter().filter(|installed| {
             self.lock.packages.iter().any(|package| {
                 package.package_id.eq_ignore_ascii_case(&installed.id.path)
                     && package.variant == installed.id.variant
                     && package.version == installed.version
-                    && package.dependencies.is_none()
+                    && (package.dependencies.is_none()
+                        || (package.manifest_format.is_none()
+                            && installed.id.path.eq_ignore_ascii_case(&requested.path)
+                            && installed.id != *requested
+                            && (legacy_role(&installed.id.variant) == Some(requested.variant.as_str())
+                                || legacy_role(&requested.variant) == Some(installed.id.variant.as_str()))))
             })
         }).cloned().collect()
     }

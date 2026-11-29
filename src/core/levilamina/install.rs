@@ -245,7 +245,7 @@ async fn run_install(
     );
     let installed = snapshot(&game_directory).await?;
     let constraints = installed.constraints()?;
-    let legacy = installed.legacy();
+    let legacy = installed.legacy(&root.id);
     // Installing a mod must not silently upgrade or downgrade its target loader.
     let pinned_loader = if installing_levilamina {
         None

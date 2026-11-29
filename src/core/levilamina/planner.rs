@@ -80,8 +80,12 @@ pub(super) async fn resolve_packages(
             version: installed.version.clone(),
             dependencies: variant.dependencies,
             preserve: variant.preserve_files,
+            manifest_format: manifest.format_version,
+            manifest_label: variant.label,
         };
-        constraints.push(entry.constraints()?);
+        if !constraints.iter().any(|record| record.owner == entry.id) {
+            constraints.push(entry.constraints()?);
+        }
         metadata.push(entry);
     }
     let mut solver = Solver {
