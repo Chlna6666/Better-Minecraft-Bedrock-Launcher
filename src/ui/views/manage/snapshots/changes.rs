@@ -170,6 +170,17 @@ pub(super) fn parse_asset_changes<'a>(
     paths: &[PathBuf],
     base: &'a [ManageAssetEntry],
 ) -> Cow<'a, [ManageAssetEntry]> {
+    let registrations = if let Key::Mods(instance) = key {
+        match crate::core::levilamina::mod_registration_index(Path::new(instance.as_ref())) {
+            Ok(index) => Some(index),
+            Err(error) => {
+                tracing::warn!(%error, "Mod registration snapshot unavailable");
+                return Cow::Borrowed(base);
+            }
+        }
+    } else {
+        None
+    };
     let mut assets = Cow::Borrowed(base);
     for path in paths.iter().filter(|path| key.matches_change(path)) {
         let parsed = match key {
@@ -178,8 +189,11 @@ pub(super) fn parse_asset_changes<'a>(
             } => data::read_asset(*kind, root, locale, path),
             Key::Mods(instance) => {
                 let bloader = Path::new(instance.as_ref()).join("BLoader").join("mods");
-                crate::tasks::manage_service::mod_manifest(path, path.parent() == Some(&bloader))
-                    .map(data::asset_from_mod)
+                registrations.as_ref().and_then(|registrations| {
+                    crate::tasks::manage_service::registered_mod_manifest(
+                        Path::new(instance.as_ref()), path, path.parent() == Some(&bloader), registrations,
+                    )
+                }).map(data::asset_from_mod)
             }
             Key::Config { .. } => None,
         };

@@ -639,7 +639,7 @@ fn asset_from_cape(pack: crate::core::minecraft::capes::CapePackInfo) -> ManageA
 
 pub(super) fn asset_from_mod(managed_mod: ManagedModInfo) -> ManageAssetEntry {
     let mut detail = managed_mod
-        .version
+        .version.as_ref()
         .filter(|version| !version.trim().is_empty())
         .map(|version| format!("v{version}"))
         .into_iter()
@@ -647,13 +647,32 @@ pub(super) fn asset_from_mod(managed_mod: ManagedModInfo) -> ManageAssetEntry {
     if managed_mod.mod_type == "hot-inject" {
         detail.push(format!("{} ms", managed_mod.inject_delay_ms));
     }
+    if let Some(registration) = &managed_mod.registration {
+        let status = if registration.loader_component {
+            "LeviLamina"
+        } else if registration.explicit {
+            "Lip"
+        } else {
+            "Lip dependency"
+        };
+        detail.push(status.to_owned());
+        if managed_mod.version.as_deref() != Some(registration.version.as_str()) {
+            detail.push(format!("registered v{}", registration.version));
+        }
+    }
     let detail = (!detail.is_empty()).then(|| SharedString::from(detail.join(" · ")));
     ManageAssetEntry {
         key: SharedString::from(format!("mod:{}", managed_mod.folder_name)),
         folder_name: SharedString::from(managed_mod.folder_name),
         display_name: SharedString::from(managed_mod.name),
         detail,
-        description: None,
+        description: managed_mod.registration.as_ref().map(|registration| {
+            SharedString::from(if registration.variant.is_empty() {
+                registration.package_id.clone()
+            } else {
+                format!("{}#{}", registration.package_id, registration.variant)
+            })
+        }),
         file_path: SharedString::from(managed_mod.file_path.to_string_lossy().into_owned()),
         open_path: SharedString::from(managed_mod.folder_path.to_string_lossy().into_owned()),
         icon_path: None,

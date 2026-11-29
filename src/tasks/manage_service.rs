@@ -41,6 +41,8 @@ pub struct ManagedModInfo {
     pub mod_type: String,
     pub version: Option<String>,
     pub inject_delay_ms: u64,
+    pub manifest_path: PathBuf,
+    pub registration: Option<crate::core::levilamina::PackageRegistration>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -151,6 +153,7 @@ fn is_bloader_mod_type(kind: &str) -> bool {
 }
 
 fn scan_mods(game_dir: &Path) -> Result<Vec<ManagedModInfo>, String> {
+    let registrations = crate::core::levilamina::mod_registration_index(game_dir)?;
     let mut mods = Vec::new();
     for (owner, root) in [
         ("bloader", game_dir.join("BLoader").join("mods")),
@@ -165,12 +168,23 @@ fn scan_mods(game_dir: &Path) -> Result<Vec<ManagedModInfo>, String> {
             if !folder_path.is_dir() {
                 continue;
             }
-            if let Some(record) = mod_manifest(&folder_path, owner == "bloader") {
+            if let Some(record) = registered_mod_manifest(game_dir, &folder_path, owner == "bloader", &registrations) {
                 mods.push(record);
             }
         }
     }
     Ok(mods)
+}
+
+pub(crate) fn registered_mod_manifest(
+    root: &Path,
+    folder_path: &Path,
+    bloader_root: bool,
+    registrations: &crate::core::levilamina::ModRegistrationIndex,
+) -> Option<ManagedModInfo> {
+    let mut record = mod_manifest(folder_path, bloader_root)?;
+    record.registration = registrations.get(root, &record.manifest_path).cloned();
+    Some(record)
 }
 
 pub(crate) fn mod_manifest(folder_path: &Path, bloader_root: bool) -> Option<ManagedModInfo> {
@@ -223,10 +237,10 @@ pub(crate) fn mod_manifest(folder_path: &Path, bloader_root: bool) -> Option<Man
         } else {
             "levilamina"
         };
-        selected = Some((enabled, manifest, mod_owner));
+        selected = Some((enabled, manifest, mod_owner, path));
         break;
     }
-    let (enabled, manifest, mod_owner) = selected?;
+    let (enabled, manifest, mod_owner, manifest_path) = selected?;
     Some(ManagedModInfo {
         folder_name: format!("{mod_owner}:{}", folder_path.file_name()?.to_string_lossy()),
         file_path: folder_path.join(&manifest.entry),
@@ -238,6 +252,8 @@ pub(crate) fn mod_manifest(folder_path: &Path, bloader_root: bool) -> Option<Man
             .version
             .filter(|version| !version.trim().is_empty()),
         inject_delay_ms: manifest.inject_delay_ms.unwrap_or(0),
+        manifest_path,
+        registration: None,
     })
 }
 

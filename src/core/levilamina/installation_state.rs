@@ -45,6 +45,7 @@ pub struct PackageRegistration {
     pub version: String,
     pub explicit: bool,
     pub loader_component: bool,
+    pub enabled: bool,
 }
 
 pub async fn registrations(game_directory: PathBuf) -> Result<Vec<PackageRegistration>, String> {
@@ -58,12 +59,57 @@ pub async fn registrations(game_directory: PathBuf) -> Result<Vec<PackageRegistr
         }
         Ok(lock.packages.into_iter().map(|package| PackageRegistration {
             loader_component: is_loader_component(&package.package_id),
+            enabled: package.disabled_manifests.is_empty(),
             package_id: package.package_id,
             variant: package.variant,
             version: package.version,
             explicit: package.explicit,
         }).collect())
     }).await?
+}
+
+/// Read once per requested Mod snapshot or path-change batch. No remote
+/// catalog access and no file contents are read for registration badges.
+pub(crate) struct ModRegistrationIndex {
+    manifests: HashMap<String, PackageRegistration>,
+}
+
+impl ModRegistrationIndex {
+    pub(crate) fn get(&self, root: &Path, manifest: &Path) -> Option<&PackageRegistration> {
+        let relative = manifest.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
+        self.manifests.get(&relative.to_ascii_lowercase())
+    }
+}
+
+pub(crate) fn mod_registration_index(root: &Path) -> Result<ModRegistrationIndex, String> {
+    if transaction::is_pending(root)? {
+        return Err("Lip 安装事务尚未完成".to_string());
+    }
+    let lock = read_lock(root)?;
+    let mut manifests = HashMap::new();
+    for package in lock.packages {
+        let registration = PackageRegistration {
+            loader_component: is_loader_component(&package.package_id),
+            package_id: package.package_id,
+            variant: package.variant,
+            version: package.version,
+            explicit: package.explicit,
+            enabled: package.disabled_manifests.is_empty(),
+        };
+        for relative in package.files {
+            if !relative.rsplit('/').next().is_some_and(|name| matches!(name, "manifest.json" | "bloader.json")) {
+                continue;
+            }
+            let physical = physical_path(&relative, &package.disabled_manifests)?;
+            if manifests.insert(physical.to_ascii_lowercase(), registration.clone()).is_some() {
+                return Err("Lip 清单所有权冲突".to_string());
+            }
+        }
+    }
+    if transaction::is_pending(root)? {
+        return Err("Lip 安装事务尚未完成".to_string());
+    }
+    Ok(ModRegistrationIndex { manifests })
 }
 
 /// Explicit verification only. Preserved and historical unrecorded files
