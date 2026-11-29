@@ -120,6 +120,23 @@ impl AssetReader {
         self.read(index, |source, size| reader_matches(source, size, target))
     }
 
+    /// Decode each entry once per bounded group of comparison targets.
+    /// A mismatch retires that target immediately; matching targets consume
+    /// the entry through EOF, including the ZIP checksum check.
+    pub(super) fn matches_many(
+        &mut self,
+        index: usize,
+        targets: &[&Path],
+        matches: &mut Vec<bool>,
+    ) -> Result<(), String> {
+        const MAX_OPEN_TARGETS: usize = 16;
+        matches.clear();
+        for batch in targets.chunks(MAX_OPEN_TARGETS) {
+            self.read(index, |source, size| reader_matches_many(source, size, batch, matches))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn stage(&mut self, index: usize, target: &Path) -> Result<(), String> {
         self.read(index, |source, size| {
             if let Some(parent) = target.parent() {
@@ -155,6 +172,47 @@ fn reader_matches(source: &mut dyn Read, size: u64, target: &Path) -> Result<boo
     }
     Ok(source.read(&mut expected[..1]).map_err(|error| error.to_string())? == 0
         && target.read(&mut actual[..1]).map_err(|error| error.to_string())? == 0)
+}
+
+fn reader_matches_many(
+    source: &mut dyn Read,
+    size: u64,
+    targets: &[&Path],
+    matches: &mut Vec<bool>,
+) -> Result<(), String> {
+    let mut files = targets.iter().map(|path| {
+        let file = File::open(path).map_err(|error| error.to_string())?;
+        let length = file.metadata().map_err(|error| error.to_string())?.len();
+        Ok::<_, String>((length == size).then_some(file))
+    }).collect::<Result<Vec<_>, _>>()?;
+    let mut remaining = size;
+    let mut expected = [0_u8; 64 * 1024];
+    let mut actual = [0_u8; 64 * 1024];
+    while remaining != 0 && files.iter().any(Option::is_some) {
+        let count = remaining.min(expected.len() as u64) as usize;
+        source.read_exact(&mut expected[..count]).map_err(|error| error.to_string())?;
+        for file in &mut files {
+            if let Some(target) = file {
+                target.read_exact(&mut actual[..count]).map_err(|error| error.to_string())?;
+                if expected[..count] != actual[..count] {
+                    *file = None;
+                }
+            }
+        }
+        remaining -= count as u64;
+    }
+    if files.iter().any(Option::is_some)
+        && source.read(&mut expected[..1]).map_err(|error| error.to_string())? != 0
+    {
+        return Err("Lip 资产实际长度超出声明长度".to_string());
+    }
+    for file in files {
+        matches.push(match file {
+            Some(mut target) => target.read(&mut actual[..1]).map_err(|error| error.to_string())? == 0,
+            None => false,
+        });
+    }
+    Ok(())
 }
 
 fn normalized_archive_path(path: &Path, strip_archive_root: bool) -> Result<String, String> {

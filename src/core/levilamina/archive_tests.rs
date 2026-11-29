@@ -102,3 +102,22 @@ fn stream_comparison_checks_content_and_length() -> Result<(), String> {
     assert!(reader_matches(&mut &b"short"[..], 10, &path).is_err());
     Ok(())
 }
+
+#[test]
+fn fanout_comparison_keeps_only_exact_matches() -> Result<(), String> {
+    let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let equal = root.path().join("equal");
+    let different = root.path().join("different");
+    let short = root.path().join("short");
+    fs::write(&equal, b"same bytes").map_err(|error| error.to_string())?;
+    fs::write(&different, b"diff bytes").map_err(|error| error.to_string())?;
+    fs::write(&short, b"short").map_err(|error| error.to_string())?;
+    let mut matches = Vec::new();
+    reader_matches_many(
+        &mut &b"same bytes"[..], 10,
+        &[equal.as_path(), different.as_path(), short.as_path(), equal.as_path()],
+        &mut matches,
+    )?;
+    assert_eq!(matches, [true, false, false, true]);
+    Ok(())
+}

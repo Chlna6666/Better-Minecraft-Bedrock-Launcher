@@ -501,48 +501,104 @@ pub(in crate::core::levilamina) fn install_packages(
             }
             entries.sort_unstable_by_key(|(index, _, _)| *index);
             let mut reader = AssetReader::open(&asset.archive_path, asset.kind != AssetKind::Uncompressed)?;
-            for (entry_index, path_key, source) in entries {
-                if operation_id.is_some_and(crate::tasks::task_manager::is_cancelled) {
-                    return Err("Lip 安装已取消".to_string());
-                }
-                let path = previous.get(&path_key).cloned().unwrap_or_else(|| source.clone());
-                check_owner(&owners, &path, &id)?;
-                let target = safe_locked_path(root, &path)?;
-                if exists_file(&target)? {
-                    let owned = owners.get(&path_key) == Some(&id);
-                    if is_preserved(Path::new(&path), preserve) {
+            struct Target {
+                path_key: String,
+                path: String,
+                source: String,
+                destination: PathBuf,
+                existing: bool,
+                owned: bool,
+            }
+            // Reuse these vectors for each entry rather than allocating
+            // comparison and write plans for every file in the archive.
+            let mut targets = Vec::<Target>::new();
+            let mut matches = Vec::new();
+            for group in entries.chunk_by(|left, right| left.0 == right.0) {
+                targets.clear();
+                for (_, path_key, source) in group {
+                    if operation_id.is_some_and(crate::tasks::task_manager::is_cancelled) {
+                        return Err("Lip 安装已取消".to_string());
+                    }
+                    let path = previous.get(path_key).cloned().unwrap_or_else(|| source.clone());
+                    check_owner(&owners, &path, &id)?;
+                    let destination = safe_locked_path(root, &path)?;
+                    let existing = exists_file(&destination)?;
+                    let owned = owners.get(path_key) == Some(&id);
+                    if existing && is_preserved(Path::new(&path), preserve) {
                         if owned {
                             retained.insert(path);
                         }
                         continue;
                     }
-                    if reader.matches(entry_index, &target)? {
-                        if owned {
-                            unchanged += 1;
-                        } else {
-                            adopted += 1;
-                            owners.insert(path_key, id.clone());
-                        }
-                        retained.insert(path);
-                        continue;
-                    }
-                    if !owned {
-                        let recognized_bootstrap = package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE)
-                            && path_key == "mods/preloader/bloader.json"
-                            && preloader_descriptor(&target)?.is_some_and(|value| {
-                                value.get("version").and_then(serde_json::Value::as_str)
-                                    == Some(package.manifest.version.as_str())
-                            });
-                        if !recognized_bootstrap {
-                            return Err(format!("Lip 拒绝覆盖内容不同的未登记文件: {path}"));
-                        }
-                    }
+                    targets.push(Target {
+                        path_key: path_key.clone(),
+                        path,
+                        source: source.clone(),
+                        destination,
+                        existing,
+                        owned,
+                    });
                 }
-                let staged = safe_locked_path(&stage, &source)?;
-                reader.stage(entry_index, &staged)?;
-                owners.insert(path_key, id.clone());
-                transaction.set(path.clone(), Some(staged));
-                retained.insert(path);
+                if targets.is_empty() {
+                    continue;
+                }
+                let entry_index = group[0].0;
+                matches.clear();
+                if targets.len() == 1 {
+                    let target = &targets[0];
+                    if target.existing {
+                        matches.push(reader.matches(entry_index, &target.destination)?);
+                    }
+                } else {
+                    let existing = targets.iter().filter(|target| target.existing)
+                        .map(|target| target.destination.as_path()).collect::<Vec<_>>();
+                    reader.matches_many(entry_index, &existing, &mut matches)?;
+                }
+                let mut compared = matches.iter().copied();
+                let mut first_staged: Option<PathBuf> = None;
+                for target in targets.drain(..) {
+                    if operation_id.is_some_and(crate::tasks::task_manager::is_cancelled) {
+                        return Err("Lip 安装已取消".to_string());
+                    }
+                    if target.existing {
+                        if compared.next().ok_or("Lip 资产比较结果缺失")? {
+                            if target.owned {
+                                unchanged += 1;
+                            } else {
+                                adopted += 1;
+                                owners.insert(target.path_key, id.clone());
+                            }
+                            retained.insert(target.path);
+                            continue;
+                        }
+                        if !target.owned {
+                            let recognized_bootstrap = package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE)
+                                && target.path_key == "mods/preloader/bloader.json"
+                                && preloader_descriptor(&target.destination)?.is_some_and(|value| {
+                                    value.get("version").and_then(serde_json::Value::as_str)
+                                        == Some(package.manifest.version.as_str())
+                                });
+                            if !recognized_bootstrap {
+                                return Err(format!("Lip 拒绝覆盖内容不同的未登记文件: {}", target.path));
+                            }
+                        }
+                    }
+                    let staged = safe_locked_path(&stage, &target.source)?;
+                    if let Some(first) = &first_staged {
+                        if let Some(parent) = staged.parent() {
+                            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                        }
+                        // Independent files: never hard-link two final game
+                        // destinations together. Reuse the decoded bytes only.
+                        fs::copy(first, &staged).map_err(|error| error.to_string())?;
+                    } else {
+                        reader.stage(entry_index, &staged)?;
+                        first_staged = Some(staged.clone());
+                    }
+                    owners.insert(target.path_key, id.clone());
+                    transaction.set(target.path.clone(), Some(staged));
+                    retained.insert(target.path);
+                }
             }
         }
         if package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE) {
