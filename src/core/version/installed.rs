@@ -8,7 +8,7 @@ use std::fs::DirEntry;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
-use tracing::debug;
+use tracing::{debug, info};
 
 use super::platform::is_win32_version;
 
@@ -131,7 +131,13 @@ pub async fn list(folder: &Path) -> Result<Vec<LaunchVersionEntry>> {
         .map_err(anyhow::Error::msg)?
 }
 
+/// 在应用专用 CPU 池上扫描版本目录。
+///
+/// 调用方必须通过 [`crate::tasks::runtime::run_cpu`]（或 `install_cpu`）进入：`scan` 内部的
+/// `into_par_iter` 依赖 rayon 的当前池，这样才会复用 `bmcbl-cpu-*`，不会新建全局 rayon 池。
+/// 扫描不会占用 tokio 阻塞池，因此下载或解压占满阻塞线程时仍能完成。
 pub(crate) fn scan(folder: &Path) -> Result<Vec<LaunchVersionEntry>> {
+    let _ui_io = crate::utils::ui_thread::blocking_scope("installed::scan");
     let start = Instant::now();
     debug!("开始读取目录: {}", folder.display());
 
@@ -145,17 +151,21 @@ pub(crate) fn scan(folder: &Path) -> Result<Vec<LaunchVersionEntry>> {
         })
         .collect::<std::io::Result<Vec<_>>>()
         .context("遍历版本目录失败")?;
+    let enumerated = start.elapsed();
+    let entry_count = entries.len();
     let concurrency = num_cpus::get().max(1);
     let versions = entries
         .into_par_iter()
         .filter_map(|entry| read_appx_version_entry(entry, folder))
         .collect::<Vec<_>>();
 
-    debug!(
-        "版本目录扫描完成，用时: {:?}, 并发度: {}, 条目数: {}",
-        start.elapsed(),
+    info!(
+        entries = entry_count,
+        versions = versions.len(),
+        enumerate_ms = enumerated.as_secs_f64() * 1000.0,
+        parse_ms = (start.elapsed() - enumerated).as_secs_f64() * 1000.0,
         concurrency,
-        versions.len()
+        "版本目录扫描完成"
     );
     Ok(versions)
 }
