@@ -85,7 +85,11 @@ pub(super) async fn resolve_packages(
             manifest_format: manifest.format_version,
             manifest_label: variant.label,
         };
-        if !constraints.iter().any(|record| record.owner == entry.id) {
+        if let Some(record) = constraints.iter_mut().find(|record| record.owner == entry.id) {
+            if record.manifest_format.is_none() {
+                record.manifest_format = Some(entry.manifest_format);
+            }
+        } else {
             constraints.push(entry.constraints()?);
         }
         metadata.push(entry);
@@ -415,7 +419,7 @@ fn select_variant(manifest: &PackageManifest, package: &PendingPackage) -> Resul
 }
 
 /// Only an edge originating from tooth.json can strip its role label.
-fn edge_matches(request: &PackageId, legacy: bool, candidate: &PackageId, format: u32) -> bool {
+pub(super) fn edge_matches(request: &PackageId, legacy: bool, candidate: &PackageId, format: u32) -> bool {
     if !request.path.eq_ignore_ascii_case(&candidate.path) {
         return false;
     }

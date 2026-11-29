@@ -12,7 +12,7 @@ use crate::core::levilamina::archive::{
 };
 use crate::core::levilamina::install::{DownloadedAsset, PRELOADER_PACKAGE};
 use crate::core::levilamina::lip::{AssetKind, AssetPlacement, PackageId, PlacementKind, legacy_role};
-use crate::core::levilamina::planner::ResolvedPackage;
+use crate::core::levilamina::planner::{ResolvedPackage, edge_matches};
 
 type Owner = (String, String);
 
@@ -306,16 +306,15 @@ impl Transaction {
     }
 }
 
-/// Transfer a proven legacy role's ownership to an explicitly requested
-/// counterpart. Never merge two genuine format-4 variants or silently
-/// remove a role still referenced by another package.
+/// Transfer a proven legacy role's ownership to the selected counterpart.
+/// Never merge genuine format-4 variants or invalidate retained dependencies.
 fn migrate_role(
     lock: &mut InstallLock,
     owners: &mut BTreeMap<String, Owner>,
     candidate: &ResolvedPackage,
     planned_dependencies: &std::collections::HashSet<PackageId>,
 ) -> Result<(), String> {
-    if !candidate.explicit || candidate.id.variant != candidate.variant.label {
+    if candidate.id.variant != candidate.variant.label {
         return Ok(());
     }
     let id = owner(&candidate.id.path, &candidate.id.variant);
@@ -351,8 +350,12 @@ fn migrate_role(
         let Some(deps) = &record.dependencies else {
             return Err(format!("无法验证 {} 对旧变体的依赖", record.package_id));
         };
-        for raw in deps.keys() {
-            if PackageId::parse(raw)? == previous_id {
+        for (raw, range) in deps {
+            let dependency = PackageId::parse(raw)?;
+            if edge_matches(&dependency, record.manifest_format == Some(3), &previous_id, previous.manifest_format.unwrap_or(0))
+                && !(edge_matches(&dependency, record.manifest_format == Some(3), &candidate.id, candidate.manifest.format_version)
+                    && crate::core::levilamina::lip::version_matches(&candidate.manifest.version, range))
+            {
                 return Err(format!("{} 仍依赖旧变体 {}", record.package_id, previous_id.display()));
             }
         }
@@ -1186,6 +1189,24 @@ mod role_tests {
             assert_eq!(lock.packages[0].variant, expected);
             assert_eq!(owners["mods/test.dll"].1, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_dependent_can_follow_compatible_new_role() -> Result<(), String> {
+        let mut dependent = record(3);
+        dependent.package_id = "github.com/Test/Other".into();
+        dependent.files.clear();
+        dependent.dependencies = Some(std::collections::HashMap::from([
+            ("github.com/Test/Mod#client".into(), ">=1.0.0 <3.0.0".into()),
+        ]));
+        let mut lock = InstallLock { format_version: 1, packages: vec![record(3), dependent] };
+        let mut owners = ownership(&lock)?;
+        let mut candidate = candidate();
+        candidate.explicit = false;
+        migrate_role(&mut lock, &mut owners, &candidate, &Default::default())?;
+        assert_eq!(lock.packages[0].variant, "");
+        assert_eq!(owners["mods/test.dll"].1, "");
         Ok(())
     }
 
