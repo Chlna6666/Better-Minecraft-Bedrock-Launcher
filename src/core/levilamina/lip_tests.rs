@@ -70,3 +70,23 @@ urls = ["https://example.com/mod.zip"]
 place = [{ src = "mod.dll", dest = "../mod.dll" }]
 "#).is_err());
 }
+
+#[test]
+fn format4_templates_accept_whitespace_without_evaluating_expressions() -> Result<(), String> {
+    let source = r#"
+format = 4
+id = "github.com/Test/Mod"
+version = "1.0.0"
+[[variants.""]]
+side = "client"
+platform = "win-x64"
+[[variants."".assets]]
+type = "zip"
+urls = ["https://{{ id }}/releases/download/v{{ version }}/mod.zip"]
+place = [{ src = "mod.dll", dest = "mods/mod.dll" }]
+"#;
+    let manifest = parse_toml(source)?;
+    assert_eq!(manifest.select_variant("")?.assets[0].urls[0], "https://github.com/Test/Mod/releases/download/v1.0.0/mod.zip");
+    assert!(parse_toml(&source.replace("{{ version }}", "{{ version | string.upcase }}")).is_err());
+    Ok(())
+}

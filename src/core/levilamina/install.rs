@@ -477,7 +477,11 @@ async fn download_asset_urls(
 ) -> Result<PathBuf, String> {
     let mut errors = Vec::new();
     for url in urls {
-        let rendered = render_template(url, &package.manifest);
+        let rendered = if package.manifest.format_version == 4 {
+            url.clone()
+        } else {
+            render_template(url, &package.manifest)
+        };
         match download_asset(&rendered, package, updates, cache).await {
             Ok(path) => return Ok(path),
             Err(error) => errors.push(error),

@@ -77,3 +77,16 @@ fn glob_character_classes_and_negation() {
     assert!(validate_glob("mods/[a-c/*.dll").is_err());
     assert!(is_preserved(Path::new("mods/A/config1.json"), &["mods/a/config[0-9].json".into()]));
 }
+
+#[test]
+fn posix_named_classes_and_unicode_single_character() {
+    assert!(glob_matches("mods/[[:alpha:]][[:digit:]].dll", "mods/a7.dll"));
+    assert!(!glob_matches("mods/[[:alpha:]][[:digit:]].dll", "mods/77.dll"));
+    assert!(glob_matches("mods/?.dll", "mods/模.dll"));
+    assert!(glob_matches("mods/[![:digit:]].dll", "mods/a.dll"));
+    assert!(!glob_matches("mods/[![:digit:]].dll", "mods/9.dll"));
+    assert!(validate_glob("mods/[[:xdigit:]].dll").is_ok());
+    assert!(validate_glob("mods/[[:unknown:]].dll").is_err());
+    assert!(validate_glob("mods/[z-a].dll").is_err());
+    assert!(is_preserved(Path::new("Mods/a.dll"), &["mods/[[:upper:]].dll".into()]));
+}

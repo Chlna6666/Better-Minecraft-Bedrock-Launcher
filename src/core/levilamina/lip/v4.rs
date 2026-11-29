@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use super::{
     AssetKind, AssetPlacement, PackageAsset, PackageInfo, PackageManifest, PackageScripts,
-    PackageVariant, PlacementKind, render_template,
+    PackageVariant, PlacementKind,
 };
 
 #[derive(Deserialize)]
@@ -159,12 +159,31 @@ impl Asset {
 }
 
 fn render(value: &str, manifest: &PackageManifest) -> Result<String, String> {
-    // Support literal field substitutions used by published packages, not executable Scriban.
-    let value = render_template(value, manifest);
-    if value.contains("{{") || value.contains("}}") {
-        return Err(format!("不支持的 Lip 模板表达式: {value}"));
+    // Deliberately restrict Scriban to pure field interpolation. Never evaluate
+    // functions, loops, includes, or arbitrary lifecycle commands.
+    let mut remaining = value;
+    let mut result = String::with_capacity(value.len());
+    while let Some((prefix, template)) = remaining.split_once("{{") {
+        if prefix.contains("}}") {
+            return Err("无效 Lip 模板结束标记".to_string());
+        }
+        let (field, suffix) = template.split_once("}}")
+            .ok_or_else(|| "Lip 模板缺少结束标记".to_string())?;
+        result.push_str(prefix);
+        result.push_str(match field.trim() {
+            "id" | "tooth" => &manifest.tooth,
+            "version" => &manifest.version,
+            "info.name" => &manifest.info.name,
+            "info.description" => &manifest.info.description,
+            _ => return Err(format!("不支持的 Lip 模板表达式: {field}")),
+        });
+        remaining = suffix;
     }
-    Ok(value)
+    if remaining.contains("}}") {
+        return Err("无效 Lip 模板结束标记".to_string());
+    }
+    result.push_str(remaining);
+    Ok(result)
 }
 
 fn validate_path(path: &str) -> Result<(), String> {

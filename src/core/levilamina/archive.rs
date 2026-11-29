@@ -269,33 +269,135 @@ fn match_class(pattern: &[u8], start: usize, value: u8) -> Option<usize> {
     None
 }
 
-/// Reject malformed character classes before the installer starts staging.
+/// Reject malformed bracket expressions before staging, including POSIX
+/// named classes. Matching is independent of the process locale.
 pub(super) fn validate_glob(pattern: &str) -> Result<(), String> {
+    if pattern.is_empty() || pattern.starts_with('/') || pattern.contains("//") || pattern.contains('\\') {
+        return Err(format!("无效 Lip glob: {pattern}"));
+    }
     for segment in pattern.split('/') {
-        let bytes = segment.as_bytes();
         let mut index = 0;
-        while index < bytes.len() {
-            if bytes[index] == b'[' {
-                let mut end = index + 1;
-                if matches!(bytes.get(end), Some(b'!' | b'^')) {
-                    end += 1;
-                }
-                if bytes.get(end) == Some(&b']') {
-                    end += 1;
-                }
-                let Some(offset) = bytes[end..].iter().position(|byte| *byte == b']') else {
+        while let Some(character) = segment[index..].chars().next() {
+            if character == '[' {
+                let Some((next, _)) = posix_class(segment, index, '\0', false) else {
                     return Err(format!("无效 Lip glob 字符组: {pattern}"));
                 };
-                if end + offset == index + 1 {
-                    return Err(format!("空 Lip glob 字符组: {pattern}"));
-                }
-                index = end + offset + 1;
+                index = next;
             } else {
-                index += 1;
+                index += character.len_utf8();
             }
         }
     }
     Ok(())
+}
+
+fn fold(character: char, ignore_case: bool) -> char {
+    if ignore_case { character.to_ascii_lowercase() } else { character }
+}
+
+fn named_class(name: &str, value: char, ignore_case: bool) -> Option<bool> {
+    Some(match name {
+        "alnum" => value.is_ascii_alphanumeric(),
+        "alpha" => value.is_ascii_alphabetic(),
+        "blank" => matches!(value, ' ' | '\t'),
+        "cntrl" => value.is_ascii_control(),
+        "digit" => value.is_ascii_digit(),
+        "graph" => value.is_ascii_graphic(),
+        "lower" => value.is_ascii_lowercase() || (ignore_case && value.is_ascii_uppercase()),
+        "print" => value.is_ascii_graphic() || value == ' ',
+        "punct" => value.is_ascii_punctuation(),
+        "space" => matches!(value, ' ' | '\t' | '\n' | '\r' | '\u{000b}' | '\u{000c}'),
+        "upper" => value.is_ascii_uppercase() || (ignore_case && value.is_ascii_lowercase()),
+        "xdigit" => value.is_ascii_hexdigit(),
+        _ => return None,
+    })
+}
+
+fn posix_class(pattern: &str, start: usize, value: char, ignore_case: bool) -> Option<(usize, bool)> {
+    let mut index = start + 1;
+    let negated = matches!(pattern.as_bytes().get(index), Some(b'!' | b'^'));
+    index += usize::from(negated);
+    let mut any = false;
+    let mut matched = false;
+    while let Some(character) = pattern[index..].chars().next() {
+        if character == ']' && any {
+            return Some((index + 1, matched != negated));
+        }
+        any = true;
+        let suffix = &pattern[index..];
+        if let Some(named) = suffix.strip_prefix("[:") {
+            let end = named.find(":]")?;
+            matched |= named_class(&named[..end], value, ignore_case)?;
+            index += end + 4;
+            continue;
+        }
+        // Single-character collating/equivalence elements are supported in
+        // the locale-independent matcher; multi-character locale rules aren't.
+        if let Some(symbol) = suffix.strip_prefix("[.").or_else(|| suffix.strip_prefix("[=")) {
+            let delimiter = if suffix.starts_with("[.") { ".]" } else { "=]" };
+            let end = symbol.find(delimiter)?;
+            let mut characters = symbol[..end].chars();
+            let member = characters.next()?;
+            if characters.next().is_some() {
+                return None;
+            }
+            matched |= fold(member, ignore_case) == fold(value, ignore_case);
+            index += end + 4;
+            continue;
+        }
+        index += character.len_utf8();
+        if let Some(range) = pattern[index..].strip_prefix('-')
+            && let Some(last) = range.chars().next()
+            && last != ']'
+        {
+            let first = fold(character, ignore_case);
+            let last_folded = fold(last, ignore_case);
+            if first > last_folded {
+                return None;
+            }
+            let value = fold(value, ignore_case);
+            matched |= first <= value && value <= last_folded;
+            index += 1 + last.len_utf8();
+        } else {
+            matched |= fold(character, ignore_case) == fold(value, ignore_case);
+        }
+    }
+    None
+}
+
+fn segment_matches(pattern: &str, value: &str, ignore_case: bool) -> bool {
+    let (mut p, mut v) = (0, 0);
+    let mut star = None;
+    while let Some(character) = value[v..].chars().next() {
+        if pattern.as_bytes().get(p) == Some(&b'*') {
+            p += 1;
+            star = Some((p, v));
+            continue;
+        }
+        let next = match pattern[p..].chars().next() {
+            Some('?') => Some(p + 1),
+            Some('[') => posix_class(pattern, p, character, ignore_case)
+                .and_then(|(next, matched)| matched.then_some(next)),
+            Some(literal) if fold(literal, ignore_case) == fold(character, ignore_case) => {
+                Some(p + literal.len_utf8())
+            }
+            _ => None,
+        };
+        if let Some(next) = next {
+            p = next;
+            v += character.len_utf8();
+        } else if let Some((after_star, consumed)) = star {
+            let Some(next) = value[consumed..].chars().next() else {
+                return false;
+            };
+            v = consumed + next.len_utf8();
+            star = Some((after_star, v));
+            p = after_star;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].bytes().all(|byte| byte == b'*')
 }
 
 pub(super) fn plan_mcmod(archive_path: &Path) -> Result<ZipPlan, String> {
@@ -322,10 +424,14 @@ pub(super) fn plan_mcmod(archive_path: &Path) -> Result<ZipPlan, String> {
 
 pub(super) fn is_preserved(path: &Path, patterns: &[String]) -> bool {
     let path = path.to_string_lossy().replace('\\', "/");
-    patterns.iter().any(|pattern| glob_matches(&pattern.to_ascii_lowercase(), &path.to_ascii_lowercase()))
+    patterns.iter().any(|pattern| glob_matches_case(pattern, &path, true))
 }
 
 fn glob_matches(pattern: &str, path: &str) -> bool {
+    glob_matches_case(pattern, path, false)
+}
+
+fn glob_matches_case(pattern: &str, path: &str, ignore_case: bool) -> bool {
     let directory = pattern.ends_with('/');
     let pattern = pattern.trim_end_matches('/').split('/').collect::<Vec<_>>();
     let path = path.split('/').collect::<Vec<_>>();
@@ -341,7 +447,7 @@ fn glob_matches(pattern: &str, path: &str) -> bool {
             }
         } else {
             for (index, value) in path.iter().enumerate() {
-                next[index + 1] = row[index] && wildcard_matches(segment.as_bytes(), value.as_bytes());
+                next[index + 1] = row[index] && segment_matches(segment, value, ignore_case);
             }
         }
         row = next;

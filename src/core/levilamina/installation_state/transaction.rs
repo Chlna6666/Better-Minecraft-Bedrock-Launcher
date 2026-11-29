@@ -488,6 +488,14 @@ pub(in crate::core::levilamina) fn install_packages(
     if operation_id.is_some_and(crate::tasks::task_manager::is_cancelled) {
         return Err("Lip 安装已取消".to_string());
     }
+    if transaction.changes.is_empty() && lock == expected.lock {
+        if let Some(expected) = expected_preloader
+            && validated_preloader_version(root)?.as_deref() != Some(expected)
+        {
+            return Err(format!("PreLoader 安装验证失败: {expected}"));
+        }
+        return Ok(());
+    }
     transaction.commit(root, &lock, expected_preloader)
 }
 
