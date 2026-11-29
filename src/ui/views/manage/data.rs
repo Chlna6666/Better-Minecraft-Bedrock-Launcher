@@ -649,15 +649,15 @@ pub(super) fn asset_from_mod(managed_mod: ManagedModInfo) -> ManageAssetEntry {
     }
     if let Some(registration) = &managed_mod.registration {
         let status = if registration.loader_component {
-            "LeviLamina"
+            "LeviLamina".to_owned()
         } else if registration.explicit {
-            "Lip"
+            "Lip".to_owned()
         } else {
-            "Lip dependency"
+            t!("LeviLaminaMods.registered_dependency").to_string()
         };
-        detail.push(status.to_owned());
+        detail.push(status);
         if managed_mod.version.as_deref() != Some(registration.version.as_str()) {
-            detail.push(format!("registered v{}", registration.version));
+            detail.push(t!("LeviLaminaMods.registered_version", version = &registration.version).to_string());
         }
     }
     let detail = (!detail.is_empty()).then(|| SharedString::from(detail.join(" · ")));

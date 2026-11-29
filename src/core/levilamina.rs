@@ -68,6 +68,19 @@ pub struct LeviLaminaModEntry {
     pub client_variants: HashMap<String, Vec<ClientVariant>>,
     #[serde(default)]
     pub release_formats: HashMap<String, u32>,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub license: String,
+    #[serde(default)]
+    pub readmes: Vec<ReadmeDescriptor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadmeDescriptor {
+    pub file: String,
+    #[serde(default)]
+    pub lang: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,7 +89,7 @@ pub struct ClientVariant {
     pub dependencies: HashMap<String, String>,
 }
 
-pub use registry::mod_detail;
+pub use registry::{mod_detail, mod_readme};
 
 pub fn client_variant_for_loader<'a>(
     entry: &'a LeviLaminaModEntry,

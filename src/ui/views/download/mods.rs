@@ -913,6 +913,13 @@ pub(super) fn render_detail_modal_content(
         .flex()
         .flex_col()
         .gap(px(16.))
+        .when(!mod_entry.author.is_empty() || !mod_entry.license.is_empty(), |element| {
+            let metadata = [
+                (!mod_entry.author.is_empty()).then(|| format!("{}: {}", t!("CurseForge.author"), mod_entry.author)),
+                (!mod_entry.license.is_empty()).then(|| format!("{}: {}", t!("AboutSection.dependencies.license"), mod_entry.license)),
+            ].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            element.child(div().text_size(px(12.)).text_color(colors.text_secondary).child(metadata))
+        })
         .child(
             div()
                 .p(px(12.))

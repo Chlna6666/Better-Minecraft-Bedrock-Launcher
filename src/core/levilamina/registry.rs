@@ -4,12 +4,13 @@ use once_cell::sync::Lazy;
 use serde::Deserialize;
 use tokio::sync::OnceCell;
 
-use super::{ClientVariant, LeviLaminaIndexResult, LeviLaminaModEntry, compare_version_desc};
+use super::{ClientVariant, LeviLaminaIndexResult, LeviLaminaModEntry, ReadmeDescriptor, compare_version_desc};
 use crate::http::proxy::clients::client;
 
 const API: &str = "https://levimc.org/api/v4/mods";
 const LOADER: &str = "github.com/LiteLDev/LeviLamina";
-type DetailCell = Arc<OnceCell<LeviLaminaModEntry>>;
+const DETAIL_CACHE_LIMIT: usize = 64;
+type DetailCell = Arc<OnceCell<Detail>>;
 static DETAILS: Lazy<Mutex<HashMap<String, DetailCell>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Deserialize)]
@@ -44,13 +45,19 @@ struct Summary {
     deps: HashMap<String, String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Detail {
     id: String,
     versions: Vec<Release>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    license: Option<String>,
+    #[serde(default)]
+    readmes: Vec<ReadmeDescriptor>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Release {
     version: String,
     #[serde(default)]
@@ -61,7 +68,7 @@ struct Release {
     variants: HashMap<String, Vec<Variant>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Variant {
     #[serde(default)]
     side: String,
@@ -120,9 +127,17 @@ pub(super) async fn fetch_index() -> Result<LeviLaminaIndexResult, String> {
 }
 
 fn apply_detail(mut entry: LeviLaminaModEntry, detail: Detail) -> Result<LeviLaminaModEntry, String> {
-    if detail.id != entry.package_id {
+    if !detail.id.eq_ignore_ascii_case(&entry.package_id) {
         return Err("LeviMC v4 detail ID mismatch".to_string());
     }
+    entry.author = detail.owner.filter(|owner| !owner.trim().is_empty())
+        .unwrap_or_else(|| entry.package_id.split('/').nth(1).unwrap_or_default().to_owned());
+    entry.license = detail.license.unwrap_or_default();
+    entry.readmes = detail.readmes;
+    entry.client_versions.clear();
+    entry.all_versions.clear();
+    entry.client_variants.clear();
+    entry.release_formats.clear();
     for release in detail.versions {
         let format = release.format.unwrap_or_else(|| {
             if release.manifest_url.ends_with("/lip.toml") { 4 } else { 3 }
@@ -176,25 +191,64 @@ pub async fn mod_detail(entry: LeviLaminaModEntry) -> Result<LeviLaminaModEntry,
     if !valid_id(&entry.package_id) {
         return Err("Invalid LeviMC package ID".to_string());
     }
+    let key = entry.package_id.to_ascii_lowercase();
     loop {
         let cell = {
             let mut cache = DETAILS.lock().unwrap_or_else(|e| e.into_inner());
-            cache.entry(entry.package_id.clone())
+            if !cache.contains_key(&key) {
+                while cache.len() >= DETAIL_CACHE_LIMIT {
+                    let Some(evict) = cache.iter().find_map(|(key, cell)| cell.get().is_some().then(|| key.clone())) else {
+                        // Never detach an in-flight request solely for capacity.
+                        break;
+                    };
+                    cache.remove(&evict);
+                }
+            }
+            cache.entry(key.clone())
                 .or_insert_with(|| Arc::new(OnceCell::new()))
                 .clone()
         };
         let result = cell.get_or_try_init(|| async {
             let detail: Detail = get_json(&format!("{API}/{}/index.json", entry.package_id)).await?;
-            apply_detail(entry.clone(), detail)
+            if !detail.id.eq_ignore_ascii_case(&entry.package_id) {
+                return Err("LeviMC v4 detail ID mismatch".to_string());
+            }
+            Ok(detail)
         }).await;
         let current = DETAILS.lock().unwrap_or_else(|e| e.into_inner())
-            .get(&entry.package_id).is_some_and(|current| Arc::ptr_eq(current, &cell));
+            .get(&key).is_some_and(|current| Arc::ptr_eq(current, &cell));
         if current {
-            return result.cloned();
+            return apply_detail(entry, result.map_err(|error: String| error)?.clone());
         }
         // Refresh removed the cell while the request was in flight. Retry
         // against the new generation instead of publishing a detached result.
     }
+}
+
+/// Fetch README text only for an explicit detail request; the catalog cache
+/// retains descriptors rather than the potentially large document bodies.
+pub async fn mod_readme(package_id: &str, filename: &str) -> Result<String, String> {
+    if !valid_id(package_id) {
+        return Err("Invalid LeviMC package ID".to_string());
+    }
+    #[derive(Deserialize)]
+    struct Readme {
+        file: String,
+        text: String,
+    }
+    #[derive(Deserialize)]
+    struct Readmes {
+        id: String,
+        #[serde(default)]
+        readmes: Vec<Readme>,
+    }
+    let result: Readmes = get_json(&format!("{API}/{package_id}/index.json")).await?;
+    if !result.id.eq_ignore_ascii_case(package_id) {
+        return Err("LeviMC v4 detail ID mismatch".to_string());
+    }
+    let readme = result.readmes.into_iter().find(|readme| readme.file == filename)
+        .ok_or("README not found")?;
+    Ok(readme.text)
 }
 
 pub(super) fn clear_details() {
@@ -235,5 +289,27 @@ mod tests {
         let variant = super::super::client_variant_for_loader(&entry, "2.0.0", "26.60.10").unwrap();
         assert_eq!(variant.label, "custom");
         assert!(super::super::client_variant_for_loader(&entry, "2.0.0", "1.0.0").is_none());
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    #[test]
+    fn applies_metadata_without_reusing_stale_catalog_summary() {
+        let detail: Detail = serde_json::from_str(r#"{"id":"github.com/Test/Mod","owner":"Test","license":"MIT","readmes":[{"file":"README.md","lang":"en","text":"large body"}],"versions":[]}"#).unwrap();
+        let entry = LeviLaminaModEntry {
+            package_id: "github.com/test/mod".into(),
+            name: "New summary".into(),
+            client_versions: vec!["old".into()],
+            ..Default::default()
+        };
+        let entry = apply_detail(entry, detail).unwrap();
+        assert_eq!(entry.name, "New summary");
+        assert_eq!(entry.author, "Test");
+        assert_eq!(entry.license, "MIT");
+        assert_eq!(entry.readmes[0].file, "README.md");
+        assert!(entry.client_versions.is_empty());
     }
 }
