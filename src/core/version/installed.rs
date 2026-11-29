@@ -1,16 +1,15 @@
-use crate::core::minecraft::appx::utils::{
-    find_any_game_executable, read_executable_product_version, read_identity,
-};
+use crate::core::minecraft::appx::utils::find_any_game_executable;
 use crate::core::version::launch_versions::LaunchVersionEntry;
 use anyhow::{Context as _, Result};
 use rayon::prelude::*;
-use std::fs::DirEntry;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, info};
 
 use super::platform::is_win32_version;
+
+pub(super) mod metadata;
 
 fn determine_kind_from_version(version: &str) -> &'static str {
     if is_win32_version(version) {
@@ -20,28 +19,10 @@ fn determine_kind_from_version(version: &str) -> &'static str {
     }
 }
 
-fn read_appx_version_entry(entry: DirEntry, root: &Path) -> Option<LaunchVersionEntry> {
-    let file_type = match entry.file_type() {
-        Ok(file_type) => file_type,
-        Err(error) => {
-            debug!("获取文件类型失败: {}", error);
-            return None;
-        }
-    };
-
-    if !file_type.is_dir() {
-        debug!("跳过非目录: {:?}", entry.path());
-        return None;
-    }
-
-    let path = entry.path();
-    let folder = match entry.file_name().into_string() {
-        Ok(folder) => folder,
-        Err(_) => return None,
-    };
-
-    let display_path = absolute_display_path(root, &path);
-    let executable_path = match find_any_game_executable(&path) {
+fn read_appx_version_entry(path: &Path, root: &Path) -> Option<LaunchVersionEntry> {
+    let folder = path.file_name()?.to_str()?;
+    let display_path = absolute_display_path(root, path);
+    let executable_path = match find_any_game_executable(path) {
         Some(executable_path) => executable_path,
         None => {
             debug!("跳过无效版本目录（缺少 exe）: {}", path.display());
@@ -49,8 +30,7 @@ fn read_appx_version_entry(entry: DirEntry, root: &Path) -> Option<LaunchVersion
         }
     };
 
-    let manifest_result = read_identity(&path);
-    let pe_result = read_executable_product_version(&executable_path);
+    let manifest_result = metadata::identity(path);
 
     let (name, manifest_version) = match manifest_result {
         Ok(identity) => identity,
@@ -65,7 +45,7 @@ fn read_appx_version_entry(entry: DirEntry, root: &Path) -> Option<LaunchVersion
         }
     };
 
-    let pe_version = match pe_result {
+    let pe_version = match metadata::product_version(&executable_path) {
         Ok(Some(version)) => Some(version),
         Ok(None) => None,
         Err(error) => {
@@ -107,10 +87,10 @@ fn read_appx_version_entry(entry: DirEntry, root: &Path) -> Option<LaunchVersion
         manifest_version,
         path: Arc::<str>::from(display_path),
         kind: Arc::<str>::from(kind),
-        custom_icon_path: crate::core::version::icons::custom_version_icon_path(&path)
+        custom_icon_path: crate::core::version::icons::custom_version_icon_path(path)
             .map(|icon_path| Arc::<str>::from(icon_path.to_string_lossy().into_owned())),
         mod_loaders: Arc::from(
-            crate::core::minecraft::mod_loaders::detect_installed_mod_loaders(&path),
+            crate::core::minecraft::mod_loaders::detect_installed_mod_loaders(path),
         ),
         game_info: Default::default(),
     })
@@ -156,7 +136,8 @@ pub(crate) fn scan(folder: &Path) -> Result<Vec<LaunchVersionEntry>> {
     let concurrency = num_cpus::get().max(1);
     let versions = entries
         .into_par_iter()
-        .filter_map(|entry| read_appx_version_entry(entry, folder))
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| read_appx_version_entry(&entry.path(), folder))
         .collect::<Vec<_>>();
 
     info!(
@@ -170,11 +151,45 @@ pub(crate) fn scan(folder: &Path) -> Result<Vec<LaunchVersionEntry>> {
     Ok(versions)
 }
 
+pub(super) fn scan_paths(root: &Path, paths: &[std::path::PathBuf]) -> Vec<LaunchVersionEntry> {
+    paths
+        .par_iter()
+        .filter(|path| {
+            path.parent() == Some(root)
+                && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+        })
+        .filter_map(|path| read_appx_version_entry(path, root))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::list;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn scoped_catalog_scan_reads_only_requested_instances() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["selected", "sibling"] {
+            let instance = directory.path().join(name);
+            std::fs::create_dir(&instance).unwrap();
+            std::fs::write(instance.join("Minecraft.exe"), b"not an actual executable").unwrap();
+            std::fs::write(
+                instance.join("AppxManifest.xml"),
+                r#"<Package><Identity Name="Minecraft" Version="1.2.3.4" /></Package>"#,
+            )
+            .unwrap();
+        }
+        let paths = [
+            directory.path().join("selected"),
+            directory.path().join("removed"),
+        ];
+        let entries = super::scan_paths(directory.path(), &paths);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].folder.as_ref(), "selected");
+        assert_eq!(entries[0].version.as_ref(), "1.2.3.4");
+    }
 
     #[test]
     fn version_scan_does_not_wait_for_tokio_blocking_pool() {

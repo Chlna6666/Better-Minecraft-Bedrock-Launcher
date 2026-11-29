@@ -284,10 +284,7 @@ const COMMON_GAME_EXECUTABLES: [&str; 4] = [
     "Minecraft.exe",
 ];
 
-fn game_executable_candidates(
-    package_dir: &Path,
-    identity_name: Option<&str>,
-) -> Vec<PathBuf> {
+fn game_executable_candidates(package_dir: &Path, identity_name: Option<&str>) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
 
@@ -499,13 +496,17 @@ pub fn read_identity(appx_path: &Path) -> Result<(String, String), String> {
                 appx_path.display()
             )
         })?;
+    read_identity_file(&manifest_path)
+}
+
+pub(crate) fn read_identity_file(manifest_path: &Path) -> Result<(String, String), String> {
     debug!("Manifest 路径: {}", manifest_path.display());
-    let xml = std::fs::read_to_string(&manifest_path)
+    let xml = std::fs::read_to_string(manifest_path)
         .map_err(|error| format!("无法打开/读取文件 {}: {}", manifest_path.display(), error))?;
     parse_manifest_identity(&xml)
 }
 
-fn find_manifest_path(directory: &Path) -> io::Result<Option<PathBuf>> {
+pub(crate) fn find_manifest_path(directory: &Path) -> io::Result<Option<PathBuf>> {
     for name in ["AppxManifest.xml", "appxmanifest.xml"] {
         let candidate = directory.join(name);
         if candidate.is_file() {

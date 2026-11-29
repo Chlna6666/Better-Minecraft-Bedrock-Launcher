@@ -1,26 +1,50 @@
-use std::sync::LazyLock;
+use std::collections::{BTreeSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use futures::Stream;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
+const HISTORY_LIMIT: usize = 64;
 static LOCAL_VERSION_GENERATION: AtomicU64 = AtomicU64::new(0);
-static LOCAL_VERSION_CHANGES: LazyLock<broadcast::Sender<u64>> = LazyLock::new(|| {
-    let (sender, _receiver) = broadcast::channel(16);
-    sender
-});
+static LOCAL_VERSION_CHANGES: LazyLock<broadcast::Sender<u64>> =
+    LazyLock::new(|| broadcast::channel(16).0);
+static HISTORY: LazyLock<Mutex<VecDeque<(u64, Vec<PathBuf>)>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
 
-pub fn notify_local_versions_changed() {
-    let generation = LOCAL_VERSION_GENERATION
-        .fetch_add(1, Ordering::AcqRel)
-        .saturating_add(1);
+pub(crate) fn notify_local_versions_changed(paths: impl IntoIterator<Item = PathBuf>) {
+    let mut history = HISTORY.lock().unwrap_or_else(|error| error.into_inner());
+    let generation = local_version_generation() + 1;
+    history.push_back((generation, paths.into_iter().collect()));
+    if history.len() > HISTORY_LIMIT {
+        history.pop_front();
+    }
+    LOCAL_VERSION_GENERATION.store(generation, Ordering::Release);
     let _ = LOCAL_VERSION_CHANGES.send(generation);
-    tracing::debug!(generation, "local version catalog invalidated");
 }
 
 pub fn local_version_generation() -> u64 {
     LOCAL_VERSION_GENERATION.load(Ordering::Acquire)
+}
+
+/// Returns changed instance paths for a contiguous range. Missing history requires enumeration.
+pub(crate) fn paths_changed(after: u64, through: u64) -> Option<BTreeSet<PathBuf>> {
+    let history = HISTORY.lock().unwrap_or_else(|error| error.into_inner());
+    if after >= through {
+        return Some(BTreeSet::new());
+    }
+    if history.front()?.0 > after + 1 || history.back()?.0 < through {
+        return None;
+    }
+    Some(
+        history
+            .iter()
+            .filter(|(generation, _)| *generation > after && *generation <= through)
+            .flat_map(|(_, paths)| paths.iter().cloned())
+            .collect(),
+    )
 }
 
 pub fn local_version_changes() -> impl Stream<Item = u64> {
@@ -36,23 +60,20 @@ pub fn local_version_changes() -> impl Stream<Item = u64> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
+    use super::*;
     use futures::StreamExt as _;
 
-    use super::*;
-
     #[tokio::test]
-    async fn catalog_change_stream_delivers_new_generation() {
-        let previous_generation = local_version_generation();
+    async fn catalog_change_stream_delivers_paths_and_deduplicates_them() {
+        let previous = local_version_generation();
         let mut changes = Box::pin(local_version_changes());
-
-        notify_local_versions_changed();
-
-        let generation = tokio::time::timeout(Duration::from_secs(1), changes.next())
-            .await
-            .expect("catalog notification should not time out")
-            .expect("catalog notification stream should remain open");
-        assert_eq!(generation, previous_generation.saturating_add(1));
+        let path = PathBuf::from("new-version");
+        notify_local_versions_changed([path.clone(), path.clone()]);
+        let generation = changes.next().await.unwrap();
+        assert_eq!(generation, previous + 1);
+        assert_eq!(
+            paths_changed(previous, generation),
+            Some(BTreeSet::from([path]))
+        );
     }
 }

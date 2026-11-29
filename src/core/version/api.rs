@@ -2,8 +2,9 @@ use crate::tasks::TaskStage;
 use crate::tasks::task_manager::TaskFinishStatus;
 use anyhow::{Context as _, Result};
 use gpui::SharedString;
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::debug;
@@ -18,8 +19,21 @@ pub async fn list() -> Result<Vec<LaunchVersionEntry>> {
     let versions = crate::tasks::runtime::run_cpu(move || scan(&path))
         .await
         .map_err(anyhow::Error::msg)??;
+    load_statistics(versions).await
+}
+
+pub(crate) async fn list_changed(paths: &BTreeSet<PathBuf>) -> Result<Vec<LaunchVersionEntry>> {
+    let root = file_ops::bmcbl_subdir("versions");
+    let paths = paths.iter().cloned().collect::<Vec<_>>();
+    let versions =
+        crate::tasks::runtime::run_cpu(move || super::installed::scan_paths(&root, &paths))
+            .await
+            .map_err(anyhow::Error::msg)?;
+    load_statistics(versions).await
+}
+
+async fn load_statistics(mut versions: Vec<LaunchVersionEntry>) -> Result<Vec<LaunchVersionEntry>> {
     crate::tasks::runtime::blocking::run_io(move || {
-        let mut versions = versions;
         for version in &mut versions {
             match crate::core::version::game_info::load(Path::new(version.path.as_ref())) {
                 Ok(game_info) => version.game_info = Arc::new(game_info),
@@ -232,6 +246,8 @@ pub fn start_delete_version_task(folder_name: String) -> Result<String, String> 
                 )
             })?;
 
+            super::installed::metadata::relocate(&version_dir, None);
+            super::catalog_events::notify_local_versions_changed([version_dir]);
             // Rename is the delete commit boundary. From this point cancellation cannot leave the
             // canonical version half-present; finish tombstone cleanup before publishing terminal.
             fs::remove_dir_all(&tombstone)
@@ -280,6 +296,8 @@ pub fn start_rename_version_task(old_name: String, new_name: String) -> Result<S
                 )
             })?;
 
+            super::installed::metadata::relocate(&old_dir, Some(&new_dir));
+            super::catalog_events::notify_local_versions_changed([old_dir, new_dir]);
             // Directory rename is the atomic commit point. Late cancellation reports the committed
             // result instead of attempting a second rename rollback.
             Ok(VersionMutationOutcome::Completed(format!(

@@ -1,7 +1,7 @@
 use crate::core::version::game_info::GameInfo;
 use gpui::{App, AppContext, BorrowAppContext, Context, ImageSource, SharedString, Subscription};
 use gpui_hooks::hooks::{UseRefHook, UseStateHook};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 use crate::core::minecraft::paths::{BuildType, Edition, GamePathOptions, game_root};
 use crate::core::version::launch_versions::{self, LaunchVersionEntry};
 use crate::ui::state::i18n::I18n;
-use crate::ui::state::local_versions::LocalVersionsState;
+use crate::ui::state::local_versions::{LocalVersionsState, SavedInstanceSettings};
 use crate::ui::views::manage::state::{ManagePageState, ManagedModLoader, ManagedVersionEntry};
 
 static NEXT_LOCAL_VERSION_REFRESH_ID: AtomicU64 = AtomicU64::new(1);
@@ -236,7 +236,7 @@ fn sync_manage_page_state(cx: &mut App) {
                 .versions
                 .iter()
                 .any(|version| version.folder == selected);
-            if !exists {
+            if !exists && !state.loading {
                 state.selected_folder =
                     state.versions.first().map(|version| version.folder.clone());
             }
@@ -298,36 +298,17 @@ pub fn seed(versions: &[LaunchVersionEntry], cx: &mut App) {
     .detach_logged(cx);
 }
 
-pub fn remove(folder_name: &str, cx: &mut App) {
-    let folder_name = folder_name.to_string();
-
-    cx.update_global(|state: &mut LocalVersionsState, _cx| {
-        let mut versions = state
-            .versions
-            .iter()
-            .filter(|version| version.folder.as_ref() != folder_name)
-            .cloned()
-            .collect::<Vec<_>>();
-        launch_versions::sort(&mut versions);
-        state.versions = Arc::from(versions);
-        state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
-        state.loaded = true;
-        state.loading = false;
-        state.error = None;
-    });
-
-    sync_manage_page_state(cx);
-}
-
 fn request_local_versions_refresh(
     state: &mut LocalVersionsState,
     force_refresh: bool,
     catalog_generation: u64,
 ) -> bool {
-    let force_refresh = force_refresh || state.catalog_generation < catalog_generation;
+    let full_refresh = force_refresh;
+    let force_refresh = full_refresh || state.catalog_generation < catalog_generation;
     if state.loading {
         if force_refresh {
             state.refresh_pending = true;
+            state.full_refresh_pending |= full_refresh;
         }
         return false;
     }
@@ -356,6 +337,12 @@ pub fn ensure_loaded(refresh: VersionRefresh, cx: &mut App) {
         return;
     }
 
+    let (baseline, previous_generation) = cx.read_global(|state: &LocalVersionsState, _| {
+        (
+            state.loaded.then(|| state.versions.clone()),
+            state.catalog_generation,
+        )
+    });
     let should_spawn = cx.update_global(|state: &mut LocalVersionsState, _cx| {
         request_local_versions_refresh(state, force_refresh, catalog_generation)
     });
@@ -371,20 +358,36 @@ pub fn ensure_loaded(refresh: VersionRefresh, cx: &mut App) {
     );
     sync_manage_page_state(cx);
     let load_task = gpui_tokio::Tokio::spawn_result(cx, async move {
-        let mut versions = crate::core::version::api::list().await?;
-        launch_versions::sort(&mut versions);
-
-        // Share one immutable parsed catalog with cache priming and GPUI.
-        let versions: Arc<[LaunchVersionEntry]> = Arc::from(versions);
+        if let Some(baseline) = baseline
+            && !force_refresh
+            && let Some(paths) = crate::core::version::catalog_events::paths_changed(
+                previous_generation,
+                catalog_generation,
+            )
+        {
+            let changed = crate::core::version::api::list_changed(&paths).await?;
+            return crate::tasks::runtime::blocking::run_io(move || {
+                publish_runtime_cache(&changed, refresh_id, Some(&paths));
+                let mut versions = baseline
+                    .iter()
+                    .filter(|version| !paths.contains(Path::new(version.path.as_ref())))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                versions.extend(changed);
+                launch_versions::sort(&mut versions);
+                Arc::from(versions)
+            })
+            .await
+            .map_err(anyhow::Error::msg);
+        }
+        let versions: Arc<[LaunchVersionEntry]> =
+            Arc::from(crate::core::version::api::list().await?);
         let versions_for_cache = versions.clone();
-        if let Err(error) = crate::tasks::runtime::blocking::run_io(move || {
+        crate::tasks::runtime::blocking::run_io(move || {
             prime_version_runtime_cache(&versions_for_cache, refresh_id);
         })
         .await
-        {
-            warn!(%error, "local-version isolation cache prime failed");
-        }
-
+        .map_err(anyhow::Error::msg)?;
         Ok::<_, anyhow::Error>(versions)
     });
     cx.spawn(async move |cx| {
@@ -407,9 +410,20 @@ pub fn ensure_loaded(refresh: VersionRefresh, cx: &mut App) {
                         state.pending_game_info.clear();
                         launch_versions::sort(entries);
                     }
-                    state.versions = versions;
+                    if !state.pending_settings.is_empty() {
+                        let entries = Arc::make_mut(&mut versions);
+                        for entry in entries {
+                            if let Some(settings) = state.pending_settings.remove(&entry.path) {
+                                apply_settings(entry, &settings);
+                            }
+                        }
+                        state.pending_settings.clear();
+                    }
+                    if state.versions != versions {
+                        state.versions = versions;
+                        state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
+                    }
                     state.catalog_generation = state.catalog_generation.max(catalog_generation);
-                    state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
                     state.loaded = true;
                     state.loading = false;
                     state.loading_force_refresh = false;
@@ -442,6 +456,7 @@ pub fn ensure_loaded(refresh: VersionRefresh, cx: &mut App) {
                 let error_message = error.to_string();
                 match cx.update_global(|state: &mut LocalVersionsState, _cx| {
                     state.pending_game_info.clear();
+                    state.pending_settings.clear();
                     state.loaded = !state.versions.is_empty();
                     state.loading = false;
                     state.loading_force_refresh = false;
@@ -474,7 +489,19 @@ pub fn ensure_loaded(refresh: VersionRefresh, cx: &mut App) {
 
         cx.update(sync_manage_page_state)?;
         if refresh_again {
-            cx.update(|cx| ensure_loaded(VersionRefresh::Force, cx))?;
+            cx.update(|cx| {
+                let force = cx.update_global(|state: &mut LocalVersionsState, _| {
+                    std::mem::take(&mut state.full_refresh_pending)
+                });
+                ensure_loaded(
+                    if force {
+                        VersionRefresh::Force
+                    } else {
+                        VersionRefresh::IfNeeded
+                    },
+                    cx,
+                );
+            })?;
         }
         Ok::<(), anyhow::Error>(())
     })
@@ -569,7 +596,10 @@ fn version_options(version: &LaunchVersionEntry, enable_isolation: bool) -> Game
 
 fn build_version_runtime(version: &LaunchVersionEntry) -> VersionRuntime {
     let config_path = std::path::Path::new(version.path.as_ref()).join("config.json");
-    let enable_isolation = read_enable_isolation_from_config(&config_path);
+    runtime_with_isolation(version, read_enable_isolation_from_config(&config_path))
+}
+
+fn runtime_with_isolation(version: &LaunchVersionEntry, enable_isolation: bool) -> VersionRuntime {
     let options = version_options(version, enable_isolation);
     let path = game_root(&options);
     VersionRuntime {
@@ -589,6 +619,14 @@ fn build_version_runtime(version: &LaunchVersionEntry) -> VersionRuntime {
 ///
 /// `generation` 是本地版本刷新序号：更旧的刷新任务晚到时直接丢弃，避免覆盖新快照。
 fn prime_version_runtime_cache(versions: &[LaunchVersionEntry], generation: u64) {
+    publish_runtime_cache(versions, generation, None);
+}
+
+fn publish_runtime_cache(
+    versions: &[LaunchVersionEntry],
+    generation: u64,
+    paths: Option<&BTreeSet<PathBuf>>,
+) {
     let entries = versions
         .iter()
         .map(|version| (version.path.clone(), build_version_runtime(version)))
@@ -607,7 +645,63 @@ fn prime_version_runtime_cache(versions: &[LaunchVersionEntry], generation: u64)
         return;
     }
     cache.generation = generation;
-    cache.entries = entries;
+    if let Some(paths) = paths {
+        cache
+            .entries
+            .retain(|path, _| !paths.contains(Path::new(path.as_ref())));
+        cache.entries.extend(entries);
+    } else {
+        cache.entries = entries;
+    }
+}
+
+pub(crate) fn update_instance_settings(path: &str, settings: SavedInstanceSettings, cx: &mut App) {
+    let changed = cx.update_global(|state: &mut LocalVersionsState, _| {
+        if state.loading {
+            let pending = state
+                .pending_settings
+                .entry(Arc::from(path))
+                .or_insert_with(|| settings.clone());
+            pending.enable_isolation = settings.enable_isolation;
+            if settings.icon.is_some() {
+                pending.icon.clone_from(&settings.icon);
+            }
+        }
+        let Some(index) = state
+            .versions
+            .iter()
+            .position(|entry| entry.path.as_ref() == path)
+        else {
+            return false;
+        };
+        if settings.icon.is_some() {
+            apply_settings(&mut Arc::make_mut(&mut state.versions)[index], &settings);
+        } else {
+            update_runtime(&state.versions[index], settings.enable_isolation);
+        }
+        state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
+        true
+    });
+    if changed {
+        sync_manage_page_state(cx);
+    }
+}
+
+fn apply_settings(version: &mut LaunchVersionEntry, settings: &SavedInstanceSettings) {
+    if settings.icon.is_some() {
+        version.custom_icon_path.clone_from(&settings.icon);
+    }
+    update_runtime(version, settings.enable_isolation);
+}
+
+fn update_runtime(version: &LaunchVersionEntry, enable_isolation: bool) {
+    let value = runtime_with_isolation(version, enable_isolation);
+    VERSION_RUNTIME_CACHE
+        .get_or_init(|| Mutex::new(VersionRuntimeCache::default()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entries
+        .insert(version.path.clone(), value);
 }
 
 pub(crate) fn manage_runtime(
