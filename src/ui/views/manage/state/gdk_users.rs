@@ -9,13 +9,13 @@ use super::ManageTab;
 pub struct ManageGdkUser {
     /// GDK user directory name, including `Shared` when present.
     pub folder_name: SharedString,
-    /// Whether this user's world directory contains a regular file.
+    /// Whether this user has a world folder with a regular `level.dat`.
     pub has_worlds: bool,
     /// Whether this user's screenshot directory contains a regular file.
     pub has_screenshots: bool,
     /// Whether this user's external server file is nonempty.
     pub has_servers: bool,
-    /// Latest readable regular-file modification time anywhere in the user directory.
+    /// Latest observed regular-file modification time. World folders use `level.dat`.
     /// `None` means no file timestamp was available, rather than a directory timestamp.
     pub last_modified: Option<SystemTime>,
 }

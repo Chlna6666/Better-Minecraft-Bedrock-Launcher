@@ -107,7 +107,7 @@ impl Default for ManageVersionConfig {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ManageSkinPreviewEntry {
     pub display_name: SharedString,
     pub full_texture_path: SharedString,
@@ -117,7 +117,7 @@ pub struct ManageSkinPreviewEntry {
     pub geometry_identifier: Option<SharedString>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ManageCapePreviewEntry {
     pub display_name: SharedString,
     pub texture_path: SharedString,
@@ -125,7 +125,7 @@ pub struct ManageCapePreviewEntry {
     pub preview_path: SharedString,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ManageAssetEntry {
     pub key: SharedString,
     pub folder_name: SharedString,

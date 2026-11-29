@@ -341,8 +341,9 @@ impl ManagePageView {
         }
         state.levilamina_busy = true;
         state.levilamina_error = None;
+        let instance = PathBuf::from(state.version.path.as_ref());
         let request = LeviLaminaInstallRequest::Loader {
-            game_directory: PathBuf::from(state.version.path.as_ref()),
+            game_directory: instance.clone(),
             game_version: state.version.version.to_string(),
             loader_version: state.selected_levilamina_version.to_string(),
         };
@@ -350,7 +351,7 @@ impl ManagePageView {
             Ok(handle) => {
                 let task_id = handle.task_id.to_string();
                 self.version_settings_modal = None;
-                super::super::watch_levilamina_install_task(task_id, cx);
+                super::super::watch_levilamina_install_task(task_id, instance, cx);
                 cx.notify();
             }
             Err(error) => {
@@ -417,10 +418,11 @@ impl ManagePageView {
                                 crate::ui::views::manage::snapshots::invalidate_matching(matches);
                                 this.reload_matching(matches, cx);
                             }
-                            crate::ui::hooks::local_versions::ensure_loaded(
-                                crate::ui::hooks::local_versions::VersionRefresh::Force,
-                                cx,
-                            );
+                            if let Some(path) = instance.as_ref() {
+                                crate::core::version::catalog_events::notify_local_versions_changed(
+                                    [PathBuf::from(path.as_ref())],
+                                );
+                            }
                             toast::success(cx, SharedString::from(message.to_string()));
                             if let Some(version) = version {
                                 if let Some(state) = this.version_settings_modal.as_mut() {

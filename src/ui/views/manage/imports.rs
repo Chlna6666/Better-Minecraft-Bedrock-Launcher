@@ -82,10 +82,9 @@ impl ManagePageView {
 
     pub(super) fn import_version_package(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.defer(cx, move |window, cx| {
-            let Some(path) = pick_file_path(Some(window),
-                "Packages",
-                LOCAL_GAME_PACKAGE_EXTENSIONS,
-            ) else {
+            let Some(path) =
+                pick_file_path(Some(window), "Packages", LOCAL_GAME_PACKAGE_EXTENSIONS)
+            else {
                 return;
             };
             start_version_imports(vec![path], cx);
@@ -133,21 +132,13 @@ impl ManagePageView {
         let view_handle = cx.entity().downgrade();
         window.defer(cx, move |window, cx| {
             if import_context.tab == ManageTab::Cape {
-                let paths = pick_file_paths(
-                    window,
-                    picker.filter_name,
-                    picker.extensions,
-                );
+                let paths = pick_file_paths(window, picker.filter_name, picker.extensions);
                 if !paths.is_empty() {
                     let paths = paths.into_iter().map(PathBuf::from).collect();
                     let _ = view_handle.update(cx, |this, cx| this.start_cape_import(paths, cx));
                 }
             } else if import_context.tab == ManageTab::Mod {
-                let paths = pick_file_paths(
-                    window,
-                    picker.filter_name,
-                    picker.extensions,
-                );
+                let paths = pick_file_paths(window, picker.filter_name, picker.extensions);
                 if !paths.is_empty() {
                     let paths = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
                     let version = import_context.version.clone();
@@ -614,7 +605,7 @@ pub(super) fn start_version_imports(paths: Vec<String>, cx: &mut App) {
             cx.update(|cx| match task_id {
                 Ok(task_id) => {
                     toast::push(cx, t!("Manage.import_task_started"));
-                    watch_import_task(task_id, true, cx);
+                    watch_import_task(task_id, cx);
                 }
                 Err(error) => {
                     toast::error(cx, SharedString::from(error));
@@ -639,7 +630,7 @@ pub(super) fn start_mod_import(
         Ok(task_id) => {
             let _i18n = cx.global::<I18n>().clone();
             toast::push(cx, t!("Manage.import_task_started"));
-            watch_import_task(task_id, false, cx);
+            watch_import_task(task_id, cx);
         }
         Err(error) => {
             toast::error(cx, SharedString::from(error));

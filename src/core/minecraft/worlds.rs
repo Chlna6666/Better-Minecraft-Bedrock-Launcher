@@ -1,7 +1,7 @@
 //! Minecraft Bedrock world discovery and summary metadata.
 use crate::core::minecraft::paths::{GameDataRoot, GameTargetDir};
 use anyhow::Result;
-use bedrock_world::discover::{WorldDiscovery, worlds};
+use bedrock_world::discover::{WorldDetail, entries, entry};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,7 +42,11 @@ pub(crate) struct WorldSummary {
 // 3. 核心逻辑
 // ==================================================================================
 
-pub(crate) fn list(root: &GameDataRoot, user: Option<&str>) -> Result<Vec<WorldSummary>> {
+pub(crate) fn list(
+    root: &GameDataRoot,
+    user: Option<&str>,
+    size: bool,
+) -> Result<Vec<WorldSummary>> {
     let start = Instant::now();
     let world_dirs = root.scan_dirs(GameTargetDir::MinecraftWorlds, user);
 
@@ -51,11 +55,7 @@ pub(crate) fn list(root: &GameDataRoot, user: Option<&str>) -> Result<Vec<WorldS
         return Ok(Vec::new());
     }
 
-    let discovery = WorldDiscovery {
-        roots: world_dirs,
-        size_scan_file_limit: WORLD_SIZE_SCAN_FILE_LIMIT,
-    };
-    let results = worlds(&discovery)?
+    let results = entries(&world_dirs, detail(size))
         .into_iter()
         .map(|world| summary(world, root))
         .collect::<Vec<_>>();
@@ -64,9 +64,16 @@ pub(crate) fn list(root: &GameDataRoot, user: Option<&str>) -> Result<Vec<WorldS
     Ok(results)
 }
 
-pub(crate) fn summarize(path: &Path, root: &GameDataRoot) -> Option<WorldSummary> {
-    bedrock_world::discover::summarize(path, path.parent()?, WORLD_SIZE_SCAN_FILE_LIMIT)
-        .map(|world| summary(world, root))
+fn detail(size: bool) -> WorldDetail {
+    if size {
+        WorldDetail::Size(WORLD_SIZE_SCAN_FILE_LIMIT)
+    } else {
+        WorldDetail::List
+    }
+}
+
+pub(crate) fn summarize(path: &Path, root: &GameDataRoot, size: bool) -> Option<WorldSummary> {
+    entry(path, path.parent()?, detail(size)).map(|world| summary(world, root))
 }
 
 fn summary(world: bedrock_world::discover::WorldSummary, root: &GameDataRoot) -> WorldSummary {

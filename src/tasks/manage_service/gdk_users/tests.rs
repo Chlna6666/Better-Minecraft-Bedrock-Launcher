@@ -26,7 +26,7 @@ fn scan_uses_latest_nested_file_and_collects_tab_data_in_one_pass() {
     write_file(
         &root.join("games/com.mojang/minecraftWorlds/world/db/000001.ldb"),
         b"world",
-        older,
+        latest + Duration::from_secs(60),
     );
     write_file(
         &root.join("games/com.mojang/Screenshots/image.png"),
@@ -36,6 +36,11 @@ fn scan_uses_latest_nested_file_and_collects_tab_data_in_one_pass() {
     write_file(
         &root.join("games/com.mojang/minecraftpe/external_servers.txt"),
         b"server",
+        older,
+    );
+    write_file(
+        &root.join("games/com.mojang/minecraftWorlds/world/level.dat"),
+        b"marker",
         older,
     );
     let settings = root.join("settings/account.json");

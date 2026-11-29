@@ -157,7 +157,9 @@ async fn run_import_appx_task(task_id: String, source_path: String, file_name: O
                 TaskFinishStatus::Completed,
                 Some(format!("已导入到 {}", extract_to.display())),
             );
-            crate::core::version::catalog_events::notify_local_versions_changed();
+            crate::core::version::catalog_events::notify_local_versions_changed([
+                extract_to.clone()
+            ]);
         }
         Ok(CoreResult::Cancelled) => {
             finish_task(
@@ -296,7 +298,9 @@ async fn run_extract_zip_appx_task(
                 TaskFinishStatus::Completed,
                 Some(format!("已安装到 {}", extract_to.display())),
             );
-            crate::core::version::catalog_events::notify_local_versions_changed();
+            crate::core::version::catalog_events::notify_local_versions_changed([
+                extract_to.clone()
+            ]);
         }
         Ok(CoreResult::Cancelled) => {
             finish_task(

@@ -1,6 +1,4 @@
-use crate::core::minecraft::local_package::{
-    LOCAL_GAME_PACKAGE_EXTENSIONS, start_import,
-};
+use crate::core::minecraft::local_package::{LOCAL_GAME_PACKAGE_EXTENSIONS, start_import};
 use crate::core::version::api::{start_delete_version_task, start_rename_version_task};
 use crate::tasks::task_manager;
 use crate::ui::components::code_editor::{CodeEditorEvent, CodeEditorLanguage};
@@ -14,7 +12,7 @@ use crate::ui::components::toast;
 use crate::ui::components::virtual_list::slice_virtual_list;
 use crate::ui::hooks::launcher;
 use crate::ui::hooks::launcher::LaunchVersionDescriptor;
-use crate::ui::hooks::local_versions::{VersionRefresh, ensure_loaded, icon, remove};
+use crate::ui::hooks::local_versions::{VersionRefresh, ensure_loaded, icon};
 use crate::ui::navigation::AppRoute;
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::import::AssetChangeState;
@@ -30,10 +28,7 @@ use crate::ui::views::manage::state::{
     ManageTab, ManageVersionConfig, ManagedInstanceRevision, ManagedModLoader, ManagedVersionEntry,
     preferred_gdk_user,
 };
-use crate::utils::file_picker::{
-    pick_file_path, pick_file_paths,
-    pick_save_path,
-};
+use crate::utils::file_picker::{pick_file_path, pick_file_paths, pick_save_path};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::collections::{HashMap, HashSet, VecDeque};

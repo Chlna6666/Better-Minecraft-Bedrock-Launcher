@@ -120,7 +120,11 @@ fn an_import_reads_only_its_changed_pack() {
     }
     let base = parse_asset_changes(&key, std::slice::from_ref(&existing), &[]);
     assert_eq!(base.len(), 1);
+    let untouched = parse_asset_changes(&key, std::slice::from_ref(&existing), &base);
+    assert!(matches!(untouched, std::borrow::Cow::Borrowed(_)));
     std::fs::remove_file(existing.join("manifest.json")).unwrap();
+    let unreadable = parse_asset_changes(&key, std::slice::from_ref(&existing), &base);
+    assert!(matches!(unreadable, std::borrow::Cow::Borrowed(_)));
 
     let updated = parse_asset_changes(&key, std::slice::from_ref(&added), &base);
     assert_eq!(updated.len(), 2);

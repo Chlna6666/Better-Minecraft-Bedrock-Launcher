@@ -15,13 +15,13 @@ const USER_SCAN_CONCURRENCY: usize = 4;
 pub struct GdkUserDirectory {
     /// Directory name used to resolve this user's game data.
     pub folder_name: String,
-    /// Whether `games/com.mojang/minecraftWorlds` contains a regular file.
+    /// Whether a world folder contains a regular `level.dat` file.
     pub has_worlds: bool,
     /// Whether `games/com.mojang/Screenshots` contains a regular file.
     pub has_screenshots: bool,
     /// Whether `minecraftpe/external_servers.txt` is nonempty.
     pub has_servers: bool,
-    /// Latest regular-file modification time anywhere beneath the user directory.
+    /// Latest observed regular-file modification time. World folders use `level.dat`.
     /// Empty directories or files without readable timestamps yield `None`.
     pub last_modified: Option<SystemTime>,
 }
@@ -104,7 +104,7 @@ fn scan_user_directory(folder_name: String, root: &Path) -> GdkUserDirectory {
     };
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
-        let Ok(entries) = fs::read_dir(directory) else {
+        let Ok(entries) = fs::read_dir(&directory) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -113,9 +113,20 @@ fn scan_user_directory(folder_name: String, root: &Path) -> GdkUserDirectory {
             };
             let path = entry.path();
             if file_type.is_dir() {
-                pending.push(path);
+                if directory == worlds {
+                    // The map list uses the same marker. Skip the world's file tree,
+                    // especially LevelDB, while choosing the default GDK user.
+                    if let Ok(marker) = fs::symlink_metadata(path.join("level.dat"))
+                        && marker.is_file()
+                        && !entry.file_name().to_string_lossy().starts_with('.')
+                    {
+                        user.has_worlds = true;
+                        user.last_modified = user.last_modified.max(marker.modified().ok());
+                    }
+                } else {
+                    pending.push(path);
+                }
             } else if file_type.is_file() {
-                user.has_worlds |= path.starts_with(&worlds);
                 user.has_screenshots |= path.starts_with(&screenshots);
                 if let Ok(metadata) = entry.metadata() {
                     user.has_servers |= path == servers && metadata.len() > 0;

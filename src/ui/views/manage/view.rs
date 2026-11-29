@@ -76,7 +76,15 @@ impl ManagePageView {
             }),
             cx.observe_global::<AssetChangeState>(|this, cx| {
                 let paths = cx.global::<AssetChangeState>().paths.clone();
-                this.reload_matching(|key| paths.iter().any(|path| key.matches_change(path)), cx);
+                this.reload_matching(
+                    |key| {
+                        paths.as_ref().map_or_else(
+                            || key.kind().tracks_asset_paths(),
+                            |paths| paths.iter().any(|path| key.matches_change(path)),
+                        )
+                    },
+                    cx,
+                );
             }),
         ];
 
@@ -260,8 +268,8 @@ impl ManagePageView {
             ),
             usize::MAX,
         );
-        let no_versions = filtered_version_indices.is_empty()
-            && !state.loading && state.error.is_none();
+        let no_versions =
+            filtered_version_indices.is_empty() && !state.loading && state.error.is_none();
         let visible_version_indices =
             &filtered_version_indices[virtual_list_plan.render_slice.start_index
                 ..virtual_list_plan
@@ -666,7 +674,12 @@ impl ManagePageView {
         let Some(version) = self.selected_version(state) else {
             if state.loading && state.versions.is_empty() {
                 return crate::ui::components::page_shell::split_content_panel(colors)
-                    .child(div().p(px(14.)).size_full().child(render_manage_loading_rows(colors, 6)))
+                    .child(
+                        div()
+                            .p(px(14.))
+                            .size_full()
+                            .child(render_manage_loading_rows(colors, 6)),
+                    )
                     .into_any_element();
             }
             let drop_tab = state.tab;

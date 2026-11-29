@@ -151,7 +151,6 @@ pub(super) async fn scan_assets(
     root: GameDataRoot,
     tab: ManageTab,
     subtype: ManagePackSubtype,
-    user: Option<SharedString>,
     locale: &str,
 ) -> Result<Vec<ManageAssetEntry>, String> {
     match tab {
@@ -176,11 +175,7 @@ pub(super) async fn scan_assets(
             .into_iter()
             .map(asset_from_cape)
             .collect()),
-        ManageTab::Map => Ok(manage_service::load_worlds(root, user)
-            .await?
-            .into_iter()
-            .map(asset_from_world)
-            .collect()),
+
         _ => unreachable!("expected a game resource tab"),
     }
 }
@@ -568,7 +563,10 @@ pub(super) fn read_asset(
         Kind::Cape => crate::core::minecraft::capes::read_pack(path, locale)
             .map(asset_from_cape)
             .ok(),
-        Kind::World => crate::core::minecraft::worlds::summarize(path, root).map(asset_from_world),
+        Kind::World | Kind::WorldSizes => {
+            crate::core::minecraft::worlds::summarize(path, root, kind == Kind::WorldSizes)
+                .map(asset_from_world)
+        }
         _ => None,
     }
 }
@@ -808,6 +806,18 @@ fn skin_previews_from_pack(pack: &McSkinPackInfo) -> Option<Arc<[ManageSkinPrevi
         .collect::<Vec<_>>();
 
     (!previews.is_empty()).then(|| Arc::from(previews.into_boxed_slice()))
+}
+
+pub(super) async fn scan_worlds(
+    root: GameDataRoot,
+    user: Option<SharedString>,
+    size: bool,
+) -> Result<Vec<ManageAssetEntry>, String> {
+    Ok(manage_service::load_worlds(root, user, size)
+        .await?
+        .into_iter()
+        .map(asset_from_world)
+        .collect())
 }
 
 fn asset_from_world(world: WorldSummary) -> ManageAssetEntry {

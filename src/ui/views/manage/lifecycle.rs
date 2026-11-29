@@ -483,7 +483,12 @@ impl ManagePageView {
         );
 
         let state = cx.global::<ManagePageState>();
-        let kind = Kind::for_tab(state.tab, state.pack_subtype);
+        let kind = match Kind::for_tab(state.tab, state.pack_subtype) {
+            Some(Kind::World) if state.asset_sort_key == ManageAssetSortKey::Size => {
+                Some(Kind::WorldSizes)
+            }
+            kind => kind,
+        };
         self.snapshot_interests.retain(|pending, _| {
             *pending == Kind::Config
                 || Some(*pending) == kind

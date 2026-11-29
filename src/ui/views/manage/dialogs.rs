@@ -111,7 +111,7 @@ impl ManagePageView {
                         toast::push(cx, t!("ManagePage.deleting_version"));
                         watch_version_mutation_task(
                             task_id,
-                            VersionMutationUiCompletion::Deleted { folder },
+                            VersionMutationUiCompletion::Deleted,
                             version.path.clone(),
                             t!("ManagePage.version_deleted"),
                             view_handle,
@@ -139,9 +139,11 @@ impl ManagePageView {
                 let snapshot_key = if tab == ManageTab::Mod {
                     Some(snapshots::Key::Mods(version.path.clone()))
                 } else {
-                    self.last_assets_signature
-                        .clone()
-                        .filter(|key| Some(key.kind()) == kind)
+                    self.last_assets_signature.clone().filter(|key| {
+                        Some(key.kind()) == kind
+                            || (kind == Some(snapshots::Kind::World)
+                                && key.kind() == snapshots::Kind::WorldSizes)
+                    })
                 };
                 match data::start_delete_assets_task(
                     &version,

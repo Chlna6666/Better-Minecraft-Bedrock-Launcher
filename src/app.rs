@@ -367,13 +367,7 @@ pub(crate) fn run(bootstrap: AppBootstrap) -> Result<()> {
 fn start_domain_event_bridges(cx: &mut App) {
     crate::ui::views::download::start_task_event_bridge(cx);
     crate::ui::state::bedrock_auth::start_event_bridge(cx);
-    cx.spawn_stream(
-        crate::core::minecraft::assets::path_changes(),
-        |paths, cx| {
-            crate::ui::views::manage::snapshots::apply_asset_changes(paths, cx);
-        },
-    )
-    .detach();
+    crate::ui::views::manage::snapshots::start_asset_change_bridge(cx);
     cx.spawn_stream(
         crate::core::version::game_info::changes(),
         |(path, info), cx| {
@@ -386,7 +380,7 @@ fn start_domain_event_bridges(cx: &mut App) {
         |generation, cx| {
             tracing::info!(generation, "refreshing local versions after catalog change");
             crate::ui::hooks::local_versions::ensure_loaded(
-                crate::ui::hooks::local_versions::VersionRefresh::Force,
+                crate::ui::hooks::local_versions::VersionRefresh::IfNeeded,
                 cx,
             );
         },

@@ -75,7 +75,12 @@ pub fn start(request: GameInstallRequest) -> Result<Arc<str>, String> {
                     operation_id = %worker_operation_id,
                     "game install completed; invalidating local version catalog"
                 );
-                crate::core::version::catalog_events::notify_local_versions_changed();
+                if request.levilamina_version.is_some() {
+                    crate::core::version::catalog_events::notify_local_versions_changed([
+                        crate::utils::file_ops::bmcbl_subdir("versions")
+                            .join(&request.install_folder),
+                    ]);
+                }
             }
             Err(message) => {
                 warn!(
@@ -419,7 +424,8 @@ async fn wait_for_child_progress(
             // A child cancelled on its own (e.g. cancelled from another entry
             // point) must cancel the workflow too: otherwise the parent would
             // report a failed install for what was a user cancellation.
-            if snapshot.status.as_ref() == "cancelled" && !task_manager::is_cancelled(operation_id) {
+            if snapshot.status.as_ref() == "cancelled" && !task_manager::is_cancelled(operation_id)
+            {
                 task_manager::cancel_task(operation_id);
             }
             return Ok(snapshot);

@@ -225,6 +225,32 @@ fn render_header(
                             .wrap(false),
                     ),
                 )
+                .when(
+                    state.asset.resource_pack_count.is_some()
+                        || state.asset.behavior_pack_count.is_some(),
+                    |this| {
+                        this.child(
+                            div().flex().flex_wrap().gap(px(8.)).children(
+                                [
+                                    state.asset.resource_pack_count.map(|count| {
+                                        subtle_badge(
+                                            colors,
+                                            t!("AssetManager.resource_pack_count", count = count),
+                                        )
+                                    }),
+                                    state.asset.behavior_pack_count.map(|count| {
+                                        subtle_badge(
+                                            colors,
+                                            t!("AssetManager.behavior_pack_count", count = count),
+                                        )
+                                    }),
+                                ]
+                                .into_iter()
+                                .flatten(),
+                            ),
+                        )
+                    },
+                )
                 .when(!page_mode, |this| {
                     this.child(
                         div()

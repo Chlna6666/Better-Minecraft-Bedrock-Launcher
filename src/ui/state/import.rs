@@ -8,7 +8,7 @@ use crate::ui::window::import::{ImportWindowTarget, view::ImportPresentation};
 
 #[derive(Default)]
 pub struct AssetChangeState {
-    pub paths: std::sync::Arc<[PathBuf]>,
+    pub paths: Option<std::sync::Arc<[PathBuf]>>,
 }
 
 impl Global for AssetChangeState {}
@@ -27,7 +27,7 @@ pub struct ImportOverlayState {
 
 impl Global for ImportOverlayState {}
 
-pub(crate) fn publish_asset_changes(paths: std::sync::Arc<[PathBuf]>, cx: &mut App) {
+pub(crate) fn publish_asset_changes(paths: Option<std::sync::Arc<[PathBuf]>>, cx: &mut App) {
     cx.update_global(|state: &mut AssetChangeState, _cx| {
         state.paths = paths;
     });

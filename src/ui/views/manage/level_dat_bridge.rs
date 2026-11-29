@@ -572,13 +572,21 @@ impl ManagePageView {
         cx.spawn_in(window, async move |handle, cx| {
             let result = crate::tasks::runtime::blocking::run(
                 crate::tasks::runtime::BlockingTaskOptions::hidden("读取 level.dat"),
-                move || data::read_level_dat(&folder_path),
+                move || {
+                    let document = data::read_level_dat(&folder_path)?;
+                    let counts =
+                        bedrock_world::discover::pack_counts(std::path::Path::new(&folder_path));
+                    Ok((document, counts))
+                },
             )
             .await;
 
             let _ = handle.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(document) => {
+                    Ok((document, (resource_packs, behavior_packs))) => {
+                        let mut asset = asset;
+                        asset.resource_pack_count = resource_packs;
+                        asset.behavior_pack_count = behavior_packs;
                         let json_text = match level_dat_editor::document_to_json_text(&document) {
                             Ok(text) => text,
                             Err(error) => {

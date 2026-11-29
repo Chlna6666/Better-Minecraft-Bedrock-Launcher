@@ -1,0 +1,230 @@
+use std::borrow::Cow;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use futures::StreamExt as _;
+use gpui::{App, AsyncApp};
+
+use super::{Cache, Key, Kind, MAX_BYTES, ManageAssetEntry, Snapshot, cache, data};
+
+pub(crate) fn start_asset_change_bridge(cx: &mut App) {
+    let batches = crate::core::minecraft::assets::path_changes().ready_chunks(32);
+    cx.spawn(async move |cx| {
+        futures::pin_mut!(batches);
+        while let Some(batch) = batches.next().await {
+            if batch.iter().any(Option::is_none) {
+                super::invalidate_matching(|key| key.kind().tracks_asset_paths());
+                cx.update(|cx| crate::ui::state::import::publish_asset_changes(None, cx))?;
+                continue;
+            }
+            let mut paths: Vec<_> = batch
+                .iter()
+                .flatten()
+                .flat_map(|paths| paths.iter().cloned())
+                .collect();
+            paths.sort_unstable();
+            paths.dedup();
+            let paths = Arc::<[PathBuf]>::from(paths);
+            if apply(&paths, cx).await {
+                cx.update(|cx| crate::ui::state::import::publish_asset_changes(Some(paths), cx))?;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .detach();
+}
+
+type Base = (Key, Arc<[ManageAssetEntry]>, u64);
+
+type Delta = (Key, u64, Option<(Snapshot, usize)>);
+
+fn collect_bases(paths: &[PathBuf], cache: &mut Cache) -> (Vec<Base>, bool) {
+    let matches = |key: &Key| paths.iter().any(|path| key.matches_change(path));
+    let inflight = cache
+        .flights
+        .iter()
+        .any(|(key, flight)| flight.strong_count() != 0 && matches(key));
+    cache.invalidate_flights(&matches);
+    let before = cache.entries.len();
+    cache.entries.retain(|key, entry| match &entry.value {
+        Snapshot::Users(users) => !needs_users(key, users, paths),
+        _ => true,
+    });
+    let bases = cache
+        .entries
+        .keys()
+        .filter(|key| matches(key))
+        .filter_map(|key| base(cache, key))
+        .collect::<Vec<_>>();
+    let changed = inflight || cache.entries.len() != before || bases.is_empty();
+    (bases, changed)
+}
+
+async fn apply(paths: &Arc<[PathBuf]>, cx: &AsyncApp) -> bool {
+    let (mut bases, mut changed) = collect_bases(paths, &mut cache());
+    while !bases.is_empty() {
+        let paths = paths.clone();
+        let revisions = bases
+            .iter()
+            .map(|(key, _, revision)| (key.clone(), *revision))
+            .collect::<Vec<_>>();
+        let parsed = gpui_tokio::Tokio::spawn_result(cx, async move {
+            crate::tasks::runtime::blocking::run_io(move || {
+                bases
+                    .into_iter()
+                    .map(|(key, entries, revision)| {
+                        let value = match parse_asset_changes(&key, &paths, &entries) {
+                            Cow::Owned(items) => {
+                                let value = Snapshot::Assets(items.into());
+                                let bytes = value.estimated_bytes();
+                                Some((value, bytes))
+                            }
+                            Cow::Borrowed(_) => None,
+                        };
+                        (key, revision, value)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(anyhow::Error::msg)
+        })
+        .await;
+        let mut cache = cache();
+        bases = Vec::new();
+        match parsed {
+            Ok(results) => {
+                let (retry, committed) = commit(&mut cache, results);
+                bases = retry;
+                changed |= committed;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Failed to read changed Manage assets");
+                // Keep unrelated and already replaced cache entries intact.
+                cache.entries.retain(|key, entry| {
+                    !revisions
+                        .iter()
+                        .any(|(affected, rev)| affected == key && *rev == entry.revision)
+                });
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn commit(cache: &mut Cache, results: Vec<Delta>) -> (Vec<Base>, bool) {
+    let mut retry = Vec::new();
+    let mut changed = false;
+    for (key, revision, value) in results {
+        let Some(entry) = cache.entries.get(&key) else {
+            changed = true;
+            continue;
+        };
+        if entry.revision != revision {
+            if let Some(latest) = base(cache, &key) {
+                retry.push(latest);
+            }
+            continue;
+        }
+        if let Some((value, bytes)) = value {
+            if bytes <= MAX_BYTES {
+                cache.insert(key, value, bytes);
+            } else {
+                cache.entries.remove(&key);
+            }
+            changed = true;
+        }
+    }
+    (retry, changed)
+}
+
+fn base(cache: &Cache, key: &Key) -> Option<Base> {
+    let entry = cache.entries.get(key)?;
+    let Snapshot::Assets(assets) = &entry.value else {
+        return None;
+    };
+    Some((key.clone(), assets.clone(), entry.revision))
+}
+
+fn needs_users(key: &Key, users: &[super::ManageGdkUser], paths: &[PathBuf]) -> bool {
+    paths
+        .iter()
+        .filter(|path| key.matches_change(path))
+        .any(|path| {
+            path.strip_prefix(key.root().join("Users"))
+                .ok()
+                .and_then(|relative| relative.iter().next())
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|user| {
+                    !users
+                        .iter()
+                        .any(|entry| entry.folder_name.as_ref() == user && entry.has_worlds)
+                })
+        })
+}
+
+pub(super) fn parse_asset_changes<'a>(
+    key: &Key,
+    paths: &[PathBuf],
+    base: &'a [ManageAssetEntry],
+) -> Cow<'a, [ManageAssetEntry]> {
+    let mut assets = Cow::Borrowed(base);
+    for path in paths.iter().filter(|path| key.matches_change(path)) {
+        let parsed = match key {
+            Key::Game {
+                root, kind, locale, ..
+            } => data::read_asset(*kind, root, locale, path),
+            Key::Mods(instance) => {
+                let bloader = Path::new(instance.as_ref()).join("BLoader").join("mods");
+                crate::tasks::manage_service::mod_manifest(path, path.parent() == Some(&bloader))
+                    .map(data::asset_from_mod)
+            }
+            Key::Config { .. } => None,
+        };
+        let position = assets.iter().position(|asset| {
+            let stored = if key.kind() == Kind::Mod {
+                &asset.open_path
+            } else {
+                &asset.file_path
+            };
+            Path::new(stored.as_ref()) == path
+        });
+        match (position, parsed) {
+            (Some(index), Some(asset)) if assets[index] != asset => assets.to_mut()[index] = asset,
+            (None, Some(asset)) => assets.to_mut().push(asset),
+            (Some(index), None)
+                if fs::symlink_metadata(path)
+                    .is_err_and(|error| error.kind() == ErrorKind::NotFound) =>
+            {
+                assets.to_mut().remove(index);
+            }
+            _ => {}
+        }
+    }
+    assets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_delta_keeps_the_newest_entry_and_retries_from_it() {
+        let mut cache = Cache::default();
+        let key = Key::Mods("mods".into());
+        let items = Snapshot::Assets(Arc::from([]));
+        cache.insert(key.clone(), items.clone(), 10);
+        let revision = cache.entries[&key].revision;
+        cache.insert(key.clone(), items.clone(), 10);
+        let latest = cache.entries[&key].revision;
+
+        let (retry, changed) = commit(&mut cache, vec![(key.clone(), revision, Some((items, 12)))]);
+        assert!(!changed);
+        assert_eq!(cache.entries[&key].revision, latest);
+        assert_eq!(cache.entries[&key].bytes, 10);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].2, latest);
+    }
+}

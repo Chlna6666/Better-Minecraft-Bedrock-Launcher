@@ -97,7 +97,9 @@ fn run_unpack_gdk_task(task_id: String, input_path: PathBuf, version_dir: PathBu
                 TaskFinishStatus::Completed,
                 Some(format!("已安装到 {}", version_dir.display())),
             );
-            crate::core::version::catalog_events::notify_local_versions_changed();
+            crate::core::version::catalog_events::notify_local_versions_changed([
+                version_dir.clone()
+            ]);
         }
         Err(error) if error == "cancelled" || is_cancelled(&task_id) => {
             if let Err(cleanup_error) = std::fs::remove_dir_all(&version_dir) {

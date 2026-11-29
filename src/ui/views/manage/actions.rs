@@ -81,7 +81,7 @@ impl ManagePageView {
         let version = modal_state.version.clone();
         let config = modal_state.config.clone();
         let icon_source_path = modal_state.icon_source_path.clone();
-        let refresh_catalog = icon_source_path.is_some()
+        let update_runtime = icon_source_path.is_some()
             || cx
                 .global::<ManagePageState>()
                 .version_config
@@ -101,10 +101,10 @@ impl ManagePageView {
                         std::path::Path::new(version_for_save.path.as_ref()),
                     )
                     .await
-                    .map(|_| ())
+                    .map(|path| Some(Arc::from(path.to_string_lossy().into_owned())))
                     .map_err(|error| anyhow::anyhow!("failed to save version icon: {error}"))
                 } else {
-                    Ok(())
+                    Ok(None)
                 };
                 Ok::<_, anyhow::Error>(icon_result)
             })
@@ -119,11 +119,18 @@ impl ManagePageView {
                 }
 
                 let result = result.and_then(|icon_result| {
-                    this.save_config_snapshot(&version, config, cx);
-                    if refresh_catalog {
-                        ensure_loaded(VersionRefresh::Force, cx);
+                    if update_runtime {
+                        crate::ui::hooks::local_versions::update_instance_settings(
+                            version.path.as_ref(),
+                            crate::ui::state::local_versions::SavedInstanceSettings {
+                                enable_isolation: config.enable_redirection,
+                                icon: icon_result.as_ref().ok().and_then(Clone::clone),
+                            },
+                            cx,
+                        );
                     }
-                    icon_result
+                    this.save_config_snapshot(&version, config, cx);
+                    icon_result.map(|_| ())
                 });
                 match result {
                     Ok(()) => {
@@ -179,9 +186,7 @@ impl ManagePageView {
     }
 
     pub fn select_version_icon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(icon_source_path) =
-            pick_file_path(Some(window), "PNG Image", &["png"])
-        else {
+        let Some(icon_source_path) = pick_file_path(Some(window), "PNG Image", &["png"]) else {
             return;
         };
         let Some(modal_state) = self.version_settings_modal.as_mut() else {

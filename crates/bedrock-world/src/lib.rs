@@ -32,9 +32,9 @@ pub mod biome;
 pub mod block;
 pub mod chunk;
 pub mod entity;
-pub mod global;
 /// Crate-wide Bedrock world error types.
 pub mod error;
+pub mod global;
 /// Bedrock saved-item identities, stacks and historical item data.
 pub mod item;
 mod mcstructure;
@@ -85,7 +85,9 @@ pub mod world;
 
 /// Bedrock world-folder discovery APIs.
 pub mod discover {
-    pub use crate::world::discover::{WorldDiscovery, WorldSummary, summarize, worlds};
+    pub use crate::world::discover::{
+        WorldDetail, WorldDiscovery, WorldSummary, entries, entry, pack_counts, summarize, worlds,
+    };
 }
 
 pub use biome::{
@@ -112,7 +114,7 @@ pub use player::{PlayerData, PlayerId};
 pub use query::{
     ChunkSnapshotSelection, ExactChunkSelection, SlimeChunkBounds, SlimeChunkWindow,
     SlimeFarmCandidate, SlimeFarmQueryMode, SlimeWindowSize, WriteGuard, exact_selection_stats,
-    slime_farm_candidates, rasterize_chunk_line,
+    rasterize_chunk_line, slime_farm_candidates,
 };
 pub use scan::ChunkEntry;
 pub use storage::*;

@@ -112,9 +112,10 @@ pub async fn load_skin_packs(
 pub async fn load_worlds(
     root: GameDataRoot,
     user: Option<SharedString>,
+    size: bool,
 ) -> Result<Vec<WorldSummary>, String> {
     scans::run("读取存档", move || {
-        crate::core::minecraft::worlds::list(&root, user.as_deref())
+        crate::core::minecraft::worlds::list(&root, user.as_deref(), size)
             .map_err(|error| format!("读取存档失败: {error:?}"))
     })
     .await

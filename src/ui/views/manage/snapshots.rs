@@ -1,7 +1,8 @@
 //! Bounded, on-demand snapshots for the Manage page.
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::Instant;
@@ -15,9 +16,13 @@ use super::state::{
     ManageTab, ManageVersionConfig,
 };
 
+mod changes;
 mod memory;
 mod request;
 
+#[cfg(test)]
+use changes::parse_asset_changes;
+pub(crate) use changes::start_asset_change_bridge;
 pub(super) use request::{Key, Kind};
 
 const MAX_ENTRIES: usize = 48;
@@ -268,141 +273,6 @@ pub(super) fn store(key: Key, value: Snapshot) {
     } else {
         cache.entries.remove(&key);
     }
-}
-
-pub(crate) fn apply_asset_changes(paths: Arc<[PathBuf]>, cx: &mut gpui::App) {
-    let matches = |key: &Key| paths.iter().any(|path| key.matches_change(path));
-    let bases = {
-        let mut cache = cache();
-        cache.invalidate_flights(&matches);
-        // A world import can create or populate a new GDK user. Resolve that
-        // user's metadata on demand.
-        cache.entries.retain(|key, entry| {
-            let Snapshot::Users(users) = &entry.value else {
-                return true;
-            };
-            !paths.iter().any(|path| {
-                if !key.matches_change(path) {
-                    return false;
-                }
-                let Some(user) = path
-                    .strip_prefix(key.root().join("Users"))
-                    .ok()
-                    .and_then(|relative| relative.iter().next())
-                    .and_then(std::ffi::OsStr::to_str)
-                else {
-                    return false;
-                };
-                !users
-                    .iter()
-                    .any(|entry| entry.folder_name.as_ref() == user && entry.has_worlds)
-            })
-        });
-        cache
-            .entries
-            .iter()
-            .filter_map(|(key, entry)| {
-                let Snapshot::Assets(assets) = &entry.value else {
-                    return None;
-                };
-                matches(key).then(|| (key.clone(), assets.clone(), entry.revision))
-            })
-            .collect::<Vec<_>>()
-    };
-    if bases.is_empty() {
-        crate::ui::state::import::publish_asset_changes(paths, cx);
-        return;
-    }
-
-    let changed = paths.clone();
-    let affected_keys = bases
-        .iter()
-        .map(|(key, _, _)| key.clone())
-        .collect::<Vec<_>>();
-    let parsed = gpui_tokio::Tokio::spawn_result(cx, async move {
-        crate::tasks::runtime::blocking::run_io(move || {
-            bases
-                .into_iter()
-                .map(|(key, base, revision)| {
-                    let assets = parse_asset_changes(&key, &changed, &base);
-                    let value = Snapshot::Assets(assets.into());
-                    let bytes = value.estimated_bytes();
-                    (key, revision, value, bytes)
-                })
-                .collect::<Vec<_>>()
-        })
-        .await
-        .map_err(anyhow::Error::msg)
-    });
-    cx.spawn(async move |cx| {
-        match parsed.await {
-            Ok(changes) => {
-                let mut cache = cache();
-                for (key, revision, value, bytes) in changes {
-                    // If a later mutation replaced the base during parsing,
-                    // force one scoped reread instead of overwriting its data.
-                    if let Some(entry) = cache.entries.get(&key) {
-                        if entry.revision == revision && bytes <= MAX_BYTES {
-                            cache.insert(key, value, bytes);
-                        } else {
-                            cache.entries.remove(&key);
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "Failed to read installed Manage assets");
-                invalidate_matching(|key| affected_keys.contains(key));
-            }
-        }
-        cx.update(|cx| crate::ui::state::import::publish_asset_changes(paths, cx))?;
-        Ok::<(), anyhow::Error>(())
-    })
-    .detach();
-}
-
-fn parse_asset_changes(
-    key: &Key,
-    paths: &[PathBuf],
-    base: &[ManageAssetEntry],
-) -> Vec<ManageAssetEntry> {
-    let matching = paths
-        .iter()
-        .filter(|path| key.matches_change(path))
-        .collect::<Vec<_>>();
-    let mut assets = base
-        .iter()
-        .filter(|asset| {
-            let path = Path::new(if key.kind() == Kind::Mod {
-                asset.open_path.as_ref()
-            } else {
-                asset.file_path.as_ref()
-            });
-            !matching.iter().any(|changed| changed.as_path() == path)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    for path in matching {
-        let parsed = match key {
-            Key::Game {
-                root, kind, locale, ..
-            } => data::read_asset(*kind, root, locale, path),
-            Key::Mods(instance) => {
-                let bloader = Path::new(instance.as_ref()).join("BLoader").join("mods");
-                crate::tasks::manage_service::mod_manifest(path, path.parent() == Some(&bloader))
-                    .map(data::asset_from_mod)
-            }
-            Key::Config { .. } => None,
-        };
-        if let Some(asset) = parsed
-            && !assets
-                .iter()
-                .any(|entry| entry.file_path == asset.file_path)
-        {
-            assets.push(asset);
-        }
-    }
-    assets
 }
 
 pub(super) fn invalidate() {

@@ -30,6 +30,7 @@ pub(in crate::ui::views::manage) enum Kind {
     SkinPack,
     Cape,
     World,
+    WorldSizes,
     Screenshot,
     Server,
     Users,
@@ -55,8 +56,15 @@ impl Kind {
         })
     }
 
+    pub(in crate::ui::views::manage) fn tracks_asset_paths(self) -> bool {
+        !matches!(self, Self::Config | Self::Screenshot | Self::Server)
+    }
+
     pub(in crate::ui::views::manage) fn uses_gdk_user(self) -> bool {
-        matches!(self, Self::World | Self::Screenshot | Self::Server)
+        matches!(
+            self,
+            Self::World | Self::WorldSizes | Self::Screenshot | Self::Server
+        )
     }
 }
 
@@ -120,7 +128,7 @@ impl Key {
             Kind::BehaviorPack => GameTargetDir::BehaviorPacks,
             Kind::SkinPack => GameTargetDir::SkinPacks,
             Kind::Cape => GameTargetDir::Capes,
-            Kind::World => GameTargetDir::MinecraftWorlds,
+            Kind::World | Kind::WorldSizes => GameTargetDir::MinecraftWorlds,
             Kind::Screenshot => GameTargetDir::Screenshots,
             Kind::Server => GameTargetDir::MinecraftPe,
             Kind::Users => return path.starts_with(root.path.join("Users")),
@@ -166,6 +174,7 @@ impl Key {
                         | Kind::SkinPack
                         | Kind::Cape
                         | Kind::World
+                        | Kind::WorldSizes
                 ) && self.contains_path(path)
             }
             Self::Mods(instance) => path.parent().is_some_and(|parent| {
@@ -198,7 +207,13 @@ impl Key {
             Kind::BehaviorPack => (ManageTab::ResourcePack, ManagePackSubtype::Behavior),
             Kind::SkinPack => (ManageTab::SkinPack, ManagePackSubtype::Resource),
             Kind::Cape => (ManageTab::Cape, ManagePackSubtype::Resource),
-            Kind::World => (ManageTab::Map, ManagePackSubtype::Resource),
+            Kind::World | Kind::WorldSizes => {
+                return Ok(Snapshot::Assets(
+                    data::scan_worlds(root.clone(), user.clone(), *kind == Kind::WorldSizes)
+                        .await?
+                        .into(),
+                ));
+            }
             Kind::Screenshot => {
                 return Ok(Snapshot::Screenshots(
                     data::scan_screenshots(root.clone(), user.clone())
@@ -217,7 +232,7 @@ impl Key {
             Kind::Config | Kind::Mod => unreachable!("instance scoped snapshot"),
         };
         Ok(Snapshot::Assets(
-            data::scan_assets(root.clone(), tab, subtype, user.clone(), locale)
+            data::scan_assets(root.clone(), tab, subtype, locale)
                 .await?
                 .into(),
         ))

@@ -101,7 +101,7 @@ pub(super) fn create_text_input(
     }))
 }
 
-pub(super) fn watch_import_task(task_id: String, refresh_catalog: bool, cx: &mut App) {
+pub(super) fn watch_import_task(task_id: String, cx: &mut App) {
     let task_id: Arc<str> = Arc::from(task_id);
     let mut updates = task_manager::subscribe_task_updates();
 
@@ -110,9 +110,6 @@ pub(super) fn watch_import_task(task_id: String, refresh_catalog: bool, cx: &mut
             snapshot.status.as_ref(),
             "completed" | "cancelled" | "error"
         ) {
-            if refresh_catalog {
-                ensure_loaded(VersionRefresh::Force, cx);
-            }
             return;
         }
     }
@@ -147,9 +144,6 @@ pub(super) fn watch_import_task(task_id: String, refresh_catalog: bool, cx: &mut
 
                 let snapshot_clone = snapshot.clone();
                 let _ = cx.update(|cx| {
-                    if refresh_catalog {
-                        ensure_loaded(VersionRefresh::Force, cx);
-                    }
                     let _i18n = cx.global::<I18n>();
                     match snapshot_clone.status.as_ref() {
                         "completed" => {
@@ -180,7 +174,7 @@ pub(super) fn watch_import_task(task_id: String, refresh_catalog: bool, cx: &mut
 
 #[derive(Clone)]
 pub(super) enum VersionMutationUiCompletion {
-    Deleted { folder: String },
+    Deleted,
     Renamed { new_name: String },
 }
 
@@ -231,9 +225,7 @@ pub(super) fn watch_version_mutation_task(
                 match snapshot.status.as_ref() {
                     "completed" => {
                         match &completion {
-                            VersionMutationUiCompletion::Deleted { folder } => {
-                                remove(folder, cx);
-                            }
+                            VersionMutationUiCompletion::Deleted => {}
                             VersionMutationUiCompletion::Renamed { new_name } => {
                                 cx.update_global(|state: &mut ManagePageState, _cx| {
                                     state.selected_folder =
@@ -250,15 +242,12 @@ pub(super) fn watch_version_mutation_task(
                             this.reload_matching(owned, cx);
                             cx.notify();
                         });
-                        ensure_loaded(VersionRefresh::Force, cx);
                         toast::success(cx, success_message);
                     }
                     "cancelled" => {
-                        ensure_loaded(VersionRefresh::Force, cx);
                         toast::push(cx, t!("Tasks.status.cancelled"));
                     }
                     "error" => {
-                        ensure_loaded(VersionRefresh::Force, cx);
                         let message = snapshot
                             .message
                             .as_ref()
@@ -383,14 +372,17 @@ impl PublishedChange {
                 resolved,
                 ..
             } => {
-                kind.is_some_and(|kind| key.kind() == kind)
-                    && if let Some(paths) = resolved {
-                        paths.iter().any(|path| key.contains_path(path))
-                    } else {
-                        expected
-                            .as_ref()
-                            .is_some_and(|expected| key.root() == expected.root())
-                    }
+                kind.is_some_and(|kind| {
+                    key.kind() == kind
+                        || (kind == snapshots::Kind::World
+                            && key.kind() == snapshots::Kind::WorldSizes)
+                }) && if let Some(paths) = resolved {
+                    paths.iter().any(|path| key.contains_path(path))
+                } else {
+                    expected
+                        .as_ref()
+                        .is_some_and(|expected| key.root() == expected.root())
+                }
             }
             Self::Screenshot(path) => {
                 key.kind() == Kind::Screenshot
@@ -465,18 +457,22 @@ impl PublishedChange {
     }
 }
 
-pub(super) fn watch_levilamina_install_task(task_id: String, cx: &mut App) {
+pub(super) fn watch_levilamina_install_task(
+    task_id: String,
+    instance: std::path::PathBuf,
+    cx: &mut App,
+) {
     let wait_task = gpui_tokio::Tokio::spawn_result(cx, async move {
         task_manager::wait_for_task(&task_id)
             .await
             .map_err(anyhow::Error::msg)
     });
-    cx.spawn(async move |cx| {
+    cx.spawn(async move |_cx| {
         if wait_task
             .await
             .is_ok_and(|snapshot| snapshot.status.as_ref() == "completed")
         {
-            cx.update(|cx| ensure_loaded(VersionRefresh::Force, cx))?;
+            crate::core::version::catalog_events::notify_local_versions_changed([instance]);
         }
         Ok::<(), anyhow::Error>(())
     })
@@ -848,15 +844,41 @@ pub(super) fn mod_type_label(raw: &str, i18n: &crate::ui::state::i18n::I18n) -> 
 
 /// Initial discovery placeholder aligned to installed-version row geometry.
 pub(super) fn render_version_loading_rows(colors: &ThemeColors, count: usize) -> Div {
-    let block = Hsla { a: 0.10, ..colors.text_secondary };
-    div().w_full().flex().flex_col().children((0..count).map(|_| {
-        div().w_full().h(px(MANAGE_VERSION_ROW_PITCH_PX)).pb(px(MANAGE_VERSION_ROW_GAP_PX)).flex_none()
-            .child(div().w_full().h(px(MANAGE_VERSION_ROW_HEIGHT_PX)).px(px(10.)).py(px(9.))
-                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                .flex().items_center().gap(px(10.))
-                .child(div().size(px(46.)).flex_none().rounded(px(5.)).bg(block))
-                .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(7.))
-                    .child(div().w(px(76.)).h(px(12.)).rounded(px(5.)).bg(block))
-                    .child(div().w(px(58.)).h(px(9.)).rounded(px(4.)).bg(block))))
-    }))
+    let block = Hsla {
+        a: 0.10,
+        ..colors.text_secondary
+    };
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .children((0..count).map(|_| {
+            div()
+                .w_full()
+                .h(px(MANAGE_VERSION_ROW_PITCH_PX))
+                .pb(px(MANAGE_VERSION_ROW_GAP_PX))
+                .flex_none()
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(MANAGE_VERSION_ROW_HEIGHT_PX))
+                        .px(px(10.))
+                        .py(px(9.))
+                        .rounded(px(crate::ui::theme::tokens::radius::SM))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(div().size(px(46.)).flex_none().rounded(px(5.)).bg(block))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(7.))
+                                .child(div().w(px(76.)).h(px(12.)).rounded(px(5.)).bg(block))
+                                .child(div().w(px(58.)).h(px(9.)).rounded(px(4.)).bg(block)),
+                        ),
+                )
+        }))
 }

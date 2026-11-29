@@ -68,16 +68,15 @@ pub(crate) fn notify_paths_changed(mut paths: Vec<PathBuf>) {
     }
 }
 
-pub(crate) fn path_changes() -> impl futures::Stream<Item = Arc<[PathBuf]>> {
+pub(crate) fn path_changes() -> impl futures::Stream<Item = Option<Arc<[PathBuf]>>> {
     futures::stream::unfold(ASSET_CHANGES.subscribe(), |mut receiver| async move {
-        loop {
-            match receiver.recv().await {
-                Ok(paths) => return Some((paths, receiver)),
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "Asset path notifications lagged");
-                }
-                Err(broadcast::error::RecvError::Closed) => return None,
+        match receiver.recv().await {
+            Ok(paths) => Some((Some(paths), receiver)),
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::warn!(skipped, "Asset path notifications lagged");
+                Some((None, receiver))
             }
+            Err(broadcast::error::RecvError::Closed) => None,
         }
     })
 }

@@ -78,8 +78,27 @@ pub struct WorldSummary {
 /// version detection. The summary also exposes the actual storage files present so callers can choose
 /// LevelDB handling or the older `chunks.dat` importer without guessing from a game-version string.
 pub fn worlds(options: &WorldDiscovery) -> Result<Vec<WorldSummary>> {
+    Ok(entries(
+        &options.roots,
+        WorldDetail::Full(options.size_scan_file_limit),
+    ))
+}
+
+/// Metadata read while discovering a world.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorldDetail {
+    /// Read the display name, icon and directory timestamp.
+    List,
+    /// Include a bounded size estimate for a size-based list.
+    Size(usize),
+    /// Include version, storage markers, dependencies and a bounded size estimate.
+    Full(usize),
+}
+
+/// Discovers world entries directly under the given storage roots.
+pub fn entries(roots: &[PathBuf], detail: WorldDetail) -> Vec<WorldSummary> {
     let mut folders = Vec::new();
-    for root in &options.roots {
+    for root in roots {
         if let Ok(entries) = fs::read_dir(root) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -92,10 +111,10 @@ pub fn worlds(options: &WorldDiscovery) -> Result<Vec<WorldSummary>> {
 
     let mut worlds: Vec<_> = folders
         .into_iter()
-        .filter_map(|(folder, root)| summarize(&folder, &root, options.size_scan_file_limit))
+        .filter_map(|(folder, root)| entry(&folder, &root, detail))
         .collect();
     worlds.sort_by_key(|world| std::cmp::Reverse(world.modified));
-    Ok(worlds)
+    worlds
 }
 
 /// Reads summary metadata for one world folder without enumerating its siblings.
@@ -104,21 +123,38 @@ pub fn summarize(
     source_root: &Path,
     size_scan_file_limit: usize,
 ) -> Option<WorldSummary> {
+    entry(
+        folder_path,
+        source_root,
+        WorldDetail::Full(size_scan_file_limit),
+    )
+}
+
+/// Reads one world entry with the requested metadata.
+pub fn entry(folder_path: &Path, source_root: &Path, detail: WorldDetail) -> Option<WorldSummary> {
     let folder_name = folder_path.file_name()?.to_string_lossy().into_owned();
     if folder_name.starts_with('.') || !folder_path.join("level.dat").exists() {
         return None;
     }
-    let (level_name, level_version) = read_level_metadata(folder_path);
-    let has_leveldb = folder_path.join("db").is_dir();
-    let has_chunks_dat = folder_path.join("chunks.dat").is_file();
-    let has_entities_dat = folder_path.join("entities.dat").is_file();
+    let full = matches!(detail, WorldDetail::Full(_));
+    let (level_name, level_version) = read_level_metadata(folder_path, full);
+    let has_leveldb = full && folder_path.join("db").is_dir();
+    let has_chunks_dat = full && folder_path.join("chunks.dat").is_file();
+    let has_entities_dat = full && folder_path.join("entities.dat").is_file();
     let icon_path = find_world_icon(folder_path);
     let modified = fs::metadata(folder_path)
         .and_then(|metadata| metadata.modified())
         .ok();
-    let size_bytes = dir_size_limited(folder_path, size_scan_file_limit);
-    let behavior_packs = read_json_file(&folder_path.join("world_behavior_packs.json"));
-    let resource_packs = read_json_file(&folder_path.join("world_resource_packs.json"));
+    let size_bytes = match detail {
+        WorldDetail::List => None,
+        WorldDetail::Size(limit) | WorldDetail::Full(limit) => dir_size_limited(folder_path, limit),
+    };
+    let behavior_packs = full
+        .then(|| read_json_file(&folder_path.join("world_behavior_packs.json")))
+        .flatten();
+    let resource_packs = full
+        .then(|| read_json_file(&folder_path.join("world_resource_packs.json")))
+        .flatten();
     let behavior_packs_count = behavior_packs.as_ref().map(count_packs);
     let resource_packs_count = resource_packs.as_ref().map(count_packs);
 
@@ -141,11 +177,17 @@ pub fn summarize(
     })
 }
 
-fn read_level_metadata(folder_path: &Path) -> (Option<String>, Option<LevelVersion>) {
+fn read_level_metadata(
+    folder_path: &Path,
+    include_version: bool,
+) -> (Option<String>, Option<LevelVersion>) {
     let text_name = fs::read_to_string(folder_path.join("levelname.txt"))
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    if !include_version && text_name.is_some() {
+        return (text_name, None);
+    }
     let document = read(&folder_path.join("level.dat")).ok();
     let level_name = text_name.or_else(|| {
         let document = document.as_ref()?;
@@ -157,9 +199,13 @@ fn read_level_metadata(folder_path: &Path) -> (Option<String>, Option<LevelVersi
             _ => None,
         }
     });
-    let level_version = document
-        .as_ref()
-        .and_then(|document| LevelVersion::detect(document).ok());
+    let level_version = if include_version {
+        document
+            .as_ref()
+            .and_then(|document| LevelVersion::detect(document).ok())
+    } else {
+        None
+    };
     (level_name, level_version)
 }
 
@@ -168,6 +214,18 @@ fn find_world_icon(folder_path: &Path) -> Option<PathBuf> {
         .iter()
         .map(|file_name| folder_path.join(file_name))
         .find(|path| path.exists())
+}
+
+/// Reads the resource and behavior pack counts for one world.
+pub fn pack_counts(folder: &Path) -> (Option<usize>, Option<usize>) {
+    (
+        read_json_file(&folder.join("world_resource_packs.json"))
+            .as_ref()
+            .map(count_packs),
+        read_json_file(&folder.join("world_behavior_packs.json"))
+            .as_ref()
+            .map(count_packs),
+    )
 }
 
 fn read_json_file(path: &Path) -> Option<Value> {
@@ -266,6 +324,22 @@ mod tests {
         assert!(worlds[0].has_leveldb);
         assert!(worlds[0].has_chunks_dat);
         assert!(worlds[0].has_entities_dat);
+
+        fs::write(world.join("world_resource_packs.json"), b"[{}]").unwrap();
+        fs::write(world.join("db/00001.ldb"), [0; 64]).unwrap();
+        let list = entry(&world, &root, WorldDetail::List).unwrap();
+        assert_eq!(list.level_name.as_deref(), Some("Test World"));
+        assert_eq!(list.size_bytes, None);
+        assert_eq!(list.level_version, None);
+        assert_eq!(list.resource_packs_count, None);
+        assert!(!list.has_leveldb);
+
+        let sizes = entry(&world, &root, WorldDetail::Size(10)).unwrap();
+        assert!(sizes.size_bytes.is_some_and(|bytes| bytes > 64));
+        assert_eq!(sizes.resource_packs_count, None);
+        let full = summarize(&world, &root, 10).unwrap();
+        assert_eq!(full.resource_packs_count, Some(1));
+        assert_eq!(pack_counts(&world), (Some(1), None));
 
         fs::remove_dir_all(root).expect("cleanup");
     }
