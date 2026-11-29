@@ -1,4 +1,10 @@
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+mod transaction;
+pub(super) use transaction::install_packages;
+
+static MUTATION: Mutex<()> = Mutex::new(());
 
 use serde::{Deserialize, Serialize};
 
@@ -7,7 +13,6 @@ use super::install::{
     PRELOADER_PACKAGE, RUNTIME_DATA_PACKAGE,
 };
 use super::lip::PackageId;
-use super::planner::ResolvedPackage;
 
 const LOCK_FILE_NAME: &str = ".bmcbl-levilamina-lock.json";
 
@@ -25,6 +30,8 @@ struct LockedPackage {
     version: String,
     explicit: bool,
     files: Vec<String>,
+    #[serde(default)]
+    preserve: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,118 +55,9 @@ pub(super) async fn read_installed_packages(
         .await?
 }
 
-pub(super) async fn write_preloader_manifest(
-    game_directory: &Path,
-    version: &str,
-) -> Result<PathBuf, String> {
-    let game_directory = game_directory.to_path_buf();
-    let version = version.to_string();
-    crate::tasks::runtime::blocking::run_archive(move || {
-        let path = game_directory.join("mods/PreLoader/bloader.json");
-        let parent = path
-            .parent()
-            .ok_or_else(|| "PreLoader 目录无效".to_string())?;
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("创建 PreLoader 目录失败: {error}"))?;
-        if !parent.join("PreLoader.dll").is_file() {
-            return Err(format!(
-                "PreLoader.dll 尚未安装: {}，请检查 Lip 资产下载及解压步骤",
-                parent.join("PreLoader.dll").display()
-            ));
-        }
-        let manifest = serde_json::json!({
-            "name": "PreLoader",
-            "entry": "PreLoader.dll",
-            "type": "preloader-bootstrap",
-            "version": version,
-        });
-        let bytes = serde_json::to_vec_pretty(&manifest)
-            .map_err(|error| format!("序列化 PreLoader 清单失败: {error}"))?;
-        std::fs::write(&path, bytes)
-            .map_err(|error| format!("写入 PreLoader 引导清单失败: {error}"))?;
-        repair_preloader_manifest_type(&game_directory)?;
-        tracing::info!(
-            path = %path.display(),
-            "PreLoader 引导元数据写入 bloader.json；DLL 位置未改变"
-        );
-        Ok(path)
-    })
-    .await?
-}
-
-pub(super) async fn update_lock(
-    game_directory: &Path,
-    package: &ResolvedPackage,
-    files: Vec<PathBuf>,
-) -> Result<(), String> {
-    let game_directory = game_directory.to_path_buf();
-    let package_id = package.id.clone();
-    let version = package.manifest.version.clone();
-    let explicit = package.explicit;
-    crate::tasks::runtime::blocking::run_archive(move || {
-        let mut lock = read_lock(&game_directory)?;
-        remove_locked_package(&mut lock, &package_id);
-        let relative_files = files
-            .into_iter()
-            .map(|path| {
-                path.strip_prefix(&game_directory)
-                    .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-                    .map_err(|_| format!("Lip 安装文件越出游戏目录: {}", path.display()))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        lock.format_version = 1;
-        lock.packages.push(LockedPackage {
-            package_id: package_id.path,
-            variant: package_id.variant,
-            version,
-            explicit,
-            files: relative_files,
-        });
-        write_lock(&game_directory, &lock)
-    })
-    .await?
-}
-
-pub(super) async fn prepare_package_install(
-    game_directory: &Path,
-    package_id: &PackageId,
-    preserve: &[String],
-) -> Result<(), String> {
-    let game_directory = game_directory.to_path_buf();
-    let package_id = package_id.clone();
-    let preserve = preserve.to_vec();
-    crate::tasks::runtime::blocking::run_archive(move || {
-        let mut lock = read_lock(&game_directory)?;
-        let mut removed_files = remove_locked_package(&mut lock, &package_id);
-        removed_files.retain(|path| !super::archive::is_preserved(Path::new(path), &preserve));
-        remove_relative_files(&game_directory, &removed_files)?;
-        write_lock(&game_directory, &lock)
-    })
-    .await?
-}
-
 pub(super) async fn uninstall_loader(game_directory: &Path) -> Result<(), String> {
     let game_directory = game_directory.to_path_buf();
-    crate::tasks::runtime::blocking::run_archive(move || {
-        let mut lock = read_lock(&game_directory)?;
-        let mut retained = Vec::with_capacity(lock.packages.len());
-        for package in lock.packages {
-            if is_loader_component(&package.package_id) {
-                remove_relative_files(&game_directory, &package.files)?;
-            } else {
-                retained.push(package);
-            }
-        }
-        lock.packages = retained;
-        remove_known_loader_paths(&game_directory)?;
-        if lock.packages.is_empty() {
-            remove_file_if_exists(&game_directory.join(LOCK_FILE_NAME))?;
-        } else {
-            write_lock(&game_directory, &lock)?;
-        }
-        Ok(())
-    })
-    .await?
+    crate::tasks::runtime::blocking::run_archive(move || transaction::uninstall(&game_directory)).await?
 }
 
 fn inspect_installation_sync(game_directory: &Path) -> Result<LeviLaminaInstallation, String> {
@@ -306,7 +204,6 @@ fn read_lock(game_directory: &Path) -> Result<InstallLock, String> {
 fn read_installed_packages_sync(game_directory: &Path) -> Result<Vec<InstalledPackage>, String> {
     // This path runs only inside the explicit installer, never when launching
     // Minecraft or reading version details.
-    repair_preloader_manifest_type(game_directory)?;
     let lock = read_lock(game_directory)?;
     let mut installed = Vec::with_capacity(lock.packages.len());
     for package in lock.packages {
@@ -345,39 +242,6 @@ fn read_installed_packages_sync(game_directory: &Path) -> Result<Vec<InstalledPa
     Ok(installed)
 }
 
-fn write_lock(game_directory: &Path, lock: &InstallLock) -> Result<(), String> {
-    let path = game_directory.join(LOCK_FILE_NAME);
-    let temporary = game_directory.join(format!("{LOCK_FILE_NAME}.tmp"));
-    let bytes = serde_json::to_vec_pretty(lock)
-        .map_err(|error| format!("序列化 LeviLamina 锁文件失败: {error}"))?;
-    std::fs::write(&temporary, bytes)
-        .map_err(|error| format!("写入 LeviLamina 临时锁文件失败: {error}"))?;
-    remove_file_if_exists(&path)?;
-    std::fs::rename(&temporary, &path)
-        .map_err(|error| format!("提交 LeviLamina 锁文件失败: {error}"))
-}
-
-fn remove_locked_package(lock: &mut InstallLock, package_id: &PackageId) -> Vec<String> {
-    let mut removed_files = Vec::new();
-    lock.packages.retain(|package| {
-        let matches = package.package_id.eq_ignore_ascii_case(&package_id.path)
-            && package.variant == package_id.variant;
-        if matches {
-            removed_files.extend(package.files.clone());
-        }
-        !matches
-    });
-    removed_files
-}
-
-fn remove_relative_files(game_directory: &Path, files: &[String]) -> Result<(), String> {
-    for relative in files {
-        let path = safe_locked_path(game_directory, relative)?;
-        remove_file_if_exists(&path)?;
-    }
-    Ok(())
-}
-
 pub(super) fn safe_locked_path(game_directory: &Path, relative: &str) -> Result<PathBuf, String> {
     let relative_path = Path::new(relative);
     if relative_path.is_absolute()
@@ -392,24 +256,6 @@ pub(super) fn safe_locked_path(game_directory: &Path, relative: &str) -> Result<
     {
         return Err(format!("锁文件包含不安全路径: {relative}"));
     }
-    Ok(game_directory.join(relative_path))
+    super::archive::safe_destination(game_directory, relative_path)
 }
 
-fn remove_known_loader_paths(game_directory: &Path) -> Result<(), String> {
-    for directory in ["mods/LeviLamina", "mods/PreLoader"] {
-        let path = game_directory.join(directory);
-        if path.exists() {
-            std::fs::remove_dir_all(&path)
-                .map_err(|error| format!("删除 LeviLamina 目录失败 {}: {error}", path.display()))?;
-        }
-    }
-    remove_file_if_exists(&game_directory.join("bedrock_runtime_data"))
-}
-
-fn remove_file_if_exists(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
-    }
-    std::fs::remove_file(path)
-        .map_err(|error| format!("删除 LeviLamina 文件失败 {}: {error}", path.display()))
-}

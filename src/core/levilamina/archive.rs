@@ -282,7 +282,7 @@ fn glob_matches(pattern: &str, path: &str) -> bool {
     }
 }
 
-fn safe_destination(game_directory: &Path, relative: &Path) -> Result<PathBuf, String> {
+pub(super) fn safe_destination(game_directory: &Path, relative: &Path) -> Result<PathBuf, String> {
     validate_relative_path(&relative.to_string_lossy())?;
     let mut destination = game_directory.to_path_buf();
     for component in relative.components() {
@@ -296,7 +296,7 @@ fn safe_destination(game_directory: &Path, relative: &Path) -> Result<PathBuf, S
 
 fn validate_relative_path(path: &str) -> Result<(), String> {
     let normalized = path.replace('\\', "/");
-    if normalized.split('/').any(|segment| {
+    if normalized.starts_with('/') || normalized.split('/').any(|segment| {
         let stem = segment.split('.').next().unwrap_or_default().to_ascii_uppercase();
         segment.contains(':') || segment.ends_with(' ') || segment.ends_with('.')
             || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -306,6 +306,7 @@ fn validate_relative_path(path: &str) -> Result<(), String> {
         segment.eq_ignore_ascii_case(".lip")
             || segment.eq_ignore_ascii_case(".bmcbl-levilamina-lock.json")
             || segment.eq_ignore_ascii_case(".bmcbl-levilamina-lock.json.tmp")
+            || segment.to_ascii_lowercase().starts_with(".bmcbl-lip-txn-")
     }) {
         return Err(format!("Lip placement 目标路径不安全: {path}"));
     }

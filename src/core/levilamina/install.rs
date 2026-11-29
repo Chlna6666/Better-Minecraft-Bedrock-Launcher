@@ -11,11 +11,7 @@ use crate::tasks::task_manager::{
     self, ProgressUpdate, TaskFinishStatus, TaskOptions, TaskScope, TaskSnapshot, TaskType,
 };
 
-use super::archive::{ZipPlan, install_uncompressed_asset, install_zip_asset, plan_mcmod, plan_zip};
-use super::installation_state::{
-    prepare_package_install, read_installed_packages, uninstall_loader, update_lock,
-    validated_preloader_version, write_preloader_manifest,
-};
+use super::installation_state::{install_packages, read_installed_packages, uninstall_loader};
 use super::lip::{AssetKind, PackageId, render_template};
 use super::planner::{
     PackageDisposition, PendingPackage, ResolvedPackage, github_repository, installation_order,
@@ -328,52 +324,31 @@ async fn run_install(
     wait_operation_active(updates).await?;
     validate_game_directory(&game_directory).await?;
 
-    // Phase 3: install the downloaded assets.
-    for (package, assets) in downloaded {
-        wait_operation_active(updates).await?;
-        info!(
-            package = %package.id.display(),
-            version = %package.manifest.version,
-            "开始安装 Lip 依赖"
-        );
-        if let Some(updates) = updates {
-            publish_stage(
-                updates,
-                LeviLaminaInstallStage::Installing {
-                    package: Arc::from(package.id.display()),
-                },
-            );
-        }
-        install_downloaded_package(&game_directory, &package, assets).await?;
-        if let Some(updates) = updates {
-            task_manager::update_progress(
-                &updates.borrow().operation_id,
-                ProgressUpdate::advance(1),
-            );
-        }
-        info!(
-            package = %package.id.display(),
-            version = %package.manifest.version,
-            "Lip 依赖安装成功"
+    // A single blocking transaction stages and publishes the complete package set.
+    if let Some((package, _)) = downloaded.first()
+        && let Some(updates) = updates
+    {
+        publish_stage(
+            updates,
+            LeviLaminaInstallStage::Installing {
+                package: Arc::from(package.id.display()),
+            },
         );
     }
-    if let Some(expected) = required_preloader {
-        let installed = validated_preloader_version(&game_directory)?.ok_or_else(|| {
-            format!(
-                "LeviLamina 安装后未找到 PreLoader.dll 或有效 preloader-bootstrap Manifest: {}",
-                game_directory.join("mods/PreLoader").display()
-            )
-        })?;
-        if installed != expected {
-            return Err(format!(
-                "PreLoader 安装版本校验失败: expected={expected} actual={installed}"
-            ));
-        }
-        info!(
-            version = %installed,
-            path = %game_directory.join("mods/PreLoader/PreLoader.dll").display(),
-            "LeviLamina 依赖 PreLoader 已安装并校验通过"
-        );
+    let count = downloaded.len() as u64;
+    let operation_id = updates.map(|updates| updates.borrow().operation_id.clone());
+    crate::tasks::runtime::blocking::run_archive(move || {
+        install_packages(
+            &game_directory,
+            downloaded,
+            &installed_packages,
+            required_preloader.as_deref(),
+            operation_id.as_deref(),
+        )
+    })
+    .await??;
+    if let Some(updates) = updates {
+        task_manager::update_progress(&updates.borrow().operation_id, ProgressUpdate::advance(count));
     }
     Ok(())
 }
@@ -440,11 +415,11 @@ async fn validate_game_directory(game_directory: &Path) -> Result<(), String> {
 
 /// One package asset already downloaded to the temp cache. Installation into
 /// the game directory happens later, once the game directory exists.
-struct DownloadedAsset {
-    archive_path: PathBuf,
-    strip_root: bool,
-    kind: AssetKind,
-    placements: Vec<crate::core::levilamina::lip::AssetPlacement>,
+pub(super) struct DownloadedAsset {
+    pub(super) archive_path: PathBuf,
+    pub(super) strip_root: bool,
+    pub(super) kind: AssetKind,
+    pub(super) placements: Vec<crate::core::levilamina::lip::AssetPlacement>,
 }
 
 /// Phase 1 of an install: download every asset of a package without touching
@@ -486,80 +461,6 @@ async fn download_package_assets(
         });
     }
     Ok(assets)
-}
-
-/// Phase 2: install the downloaded assets into the game directory. Requires the
-/// game directory to exist (i.e. the game package has been extracted).
-async fn install_downloaded_package(
-    game_directory: &Path,
-    package: &ResolvedPackage,
-    assets: Vec<DownloadedAsset>,
-) -> Result<(), String> {
-    // Validate all archive placements before deleting any files from this package.
-    // Keep the compact entry-index plan, not decompressed file buffers.
-    let mut prepared = Vec::with_capacity(assets.len());
-    for asset in assets {
-        let game_directory = game_directory.to_path_buf();
-        let format4 = package.manifest.format_version == 4;
-        let (asset, plan) = crate::tasks::runtime::blocking::run_archive(move || {
-            let plan: Option<ZipPlan> = match asset.kind {
-                AssetKind::Uncompressed => None,
-                AssetKind::Mcmod => Some(plan_mcmod(&asset.archive_path)?),
-                _ => Some(plan_zip(&asset.archive_path, &asset.placements, asset.strip_root, format4)?),
-            };
-            if let Some(plan) = &plan {
-                plan.validate_destinations(&game_directory)?;
-            }
-            Ok::<_, String>((asset, plan))
-        }).await??;
-        prepared.push((asset, plan));
-    }
-    // Do not delete a working PreLoader before downloading its replacement:
-    // a network failure previously left LeviLamina without a bootstrap DLL.
-    // update_lock() replaces the old lock entry after successful installation.
-    if !package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE) {
-        prepare_package_install(game_directory, &package.id, &package.variant.preserve_files).await?;
-    }
-    if !package.variant.scripts.pre_install.is_empty()
-        || !package.variant.scripts.install.is_empty()
-        || !package.variant.scripts.post_install.is_empty()
-    {
-        warn!(
-            package = %package.id.display(),
-            "忽略 Lip 生命周期脚本；BMCBL 不执行第三方清单命令"
-        );
-    }
-    let mut files = Vec::new();
-    for (asset, plan) in prepared {
-        let game_directory = game_directory.to_path_buf();
-        let placements = asset.placements;
-        let preserve = package.variant.preserve_files.clone();
-        match asset.kind {
-            AssetKind::Uncompressed => {
-                let source = asset.archive_path;
-                let installed = crate::tasks::runtime::blocking::run_archive(move || {
-                    install_uncompressed_asset(&source, &game_directory, &placements)
-                })
-                .await??;
-                files.extend(installed);
-            }
-            _ => {
-                let archive_path = asset.archive_path;
-                let plan = plan.ok_or_else(|| "Lip ZIP 安装计划缺失".to_string())?;
-                files.extend(
-                    crate::tasks::runtime::blocking::run_archive(move || {
-                        install_zip_asset(&archive_path, &game_directory, plan, &preserve)
-                    })
-                    .await??,
-                );
-            }
-        }
-    }
-
-    if package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE) {
-        files.push(write_preloader_manifest(game_directory, &package.manifest.version).await?);
-    }
-    update_lock(game_directory, package, files).await
 }
 
 async fn download_asset_urls(
