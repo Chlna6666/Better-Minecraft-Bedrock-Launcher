@@ -47,7 +47,7 @@ pub(in crate::platform::nova) fn path_rasterization_resource_bindings(
                 offset: 0,
                 size: (buffers.path_rasterization_vertex_capacity
                     * PACKED_PATH_RASTERIZATION_VERTEX_BYTES) as u64,
-                stride: Some(PACKED_PATH_RASTERIZATION_VERTEX_BYTES as u32),
+                stride: Some(PACKED_PATH_RASTERIZATION_TRIANGLE_BYTES as u32),
             }),
         },
     ]

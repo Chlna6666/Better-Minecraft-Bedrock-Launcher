@@ -1894,6 +1894,7 @@ impl NovaRenderer {
         let new_capacity = required_vertices
             .next_power_of_two()
             .max(current_capacity.saturating_mul(2))
+            .next_multiple_of(3)
             .min(MAX_PATH_VERTICES);
         let old_buffer = current.buffers.path_rasterization_vertex_buffer;
         let old_bind_group = current.bind_groups.path_rasterization_bind_group;

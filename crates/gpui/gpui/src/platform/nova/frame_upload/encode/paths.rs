@@ -90,8 +90,7 @@ impl FrameUpload {
             },
         };
         self.path_paint_key_scratch.clear();
-        write_background(&mut self.path_paint_key_scratch, &path.color);
-        write_content_mask(&mut self.path_paint_key_scratch, &content_mask);
+        write_path_rasterization_paint(&mut self.path_paint_key_scratch, &path.color, &content_mask);
         if !self.path_rasterization_cache.eligible(path.cache_id) {
             write_path_rasterization_vertices(
                 &mut self.path_rasterization_vertices,

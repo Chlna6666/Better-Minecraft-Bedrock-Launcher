@@ -3,11 +3,15 @@
 struct PathRasterizationVertex {
     xy_position: vec2<f32>,
     st_position: vec2<f32>,
+}
+
+struct PathRasterizationTriangle {
+    vertices: array<PathRasterizationVertex, 3>,
     color: Background,
     content_mask: ContentMask,
 }
 
-@group(0) @binding(3) var<storage, read> b_path_vertices: array<PathRasterizationVertex>;
+@group(0) @binding(3) var<storage, read> b_path_triangles: array<PathRasterizationTriangle>;
 
 struct PathRasterizationVarying {
     @builtin(position) position: vec4<f32>,
@@ -28,36 +32,39 @@ struct PathRasterizationVarying {
 
 @vertex
 fn vs_path_rasterization(@builtin(vertex_index) vertex_id: u32) -> PathRasterizationVarying {
-    let v = b_path_vertices[vertex_id];
+    let triangle_index = vertex_id / 3u;
+    let vertex = b_path_triangles[triangle_index].vertices[vertex_id % 3u];
+    let color = b_path_triangles[triangle_index].color;
+    let content_mask = b_path_triangles[triangle_index].content_mask;
 
     var out = PathRasterizationVarying();
-    out.position = to_device_position_impl(v.xy_position);
-    out.st_position = v.st_position;
+    out.position = to_device_position_impl(vertex.xy_position);
+    out.st_position = vertex.st_position;
     let prepared_color = prepare_gradient_color(
-        v.color.tag,
-        v.color.color_space,
-        v.color.solid,
-        v.color.colors,
+        color.tag,
+        color.color_space,
+        color.solid,
+        color.colors,
     );
-    out.background_tag = v.color.tag;
-    out.background_color_space = v.color.color_space;
+    out.background_tag = color.tag;
+    out.background_color_space = color.color_space;
     out.background_solid = prepared_color.solid;
     out.background_color0 = prepared_color.color0;
     out.background_color1 = prepared_color.color1;
-    out.background_pattern_or_angle = v.color.gradient_angle_or_pattern_height;
+    out.background_pattern_or_angle = color.gradient_angle_or_pattern_height;
     out.background_stop_percentages = vec2<f32>(
-        v.color.colors[0].percentage,
-        v.color.colors[1].percentage,
+        color.colors[0].percentage,
+        color.colors[1].percentage,
     );
-    out.bounds = vec4<f32>(v.content_mask.bounds.origin, v.content_mask.bounds.size);
-    out.content_mask_corner_bounds = vec4<f32>(v.content_mask.corner_bounds.origin, v.content_mask.corner_bounds.size);
+    out.bounds = vec4<f32>(content_mask.bounds.origin, content_mask.bounds.size);
+    out.content_mask_corner_bounds = vec4<f32>(content_mask.corner_bounds.origin, content_mask.corner_bounds.size);
     out.content_mask_radii = vec4<f32>(
-        v.content_mask.corner_radii.top_left,
-        v.content_mask.corner_radii.top_right,
-        v.content_mask.corner_radii.bottom_right,
-        v.content_mask.corner_radii.bottom_left,
+        content_mask.corner_radii.top_left,
+        content_mask.corner_radii.top_right,
+        content_mask.corner_radii.bottom_right,
+        content_mask.corner_radii.bottom_left,
     );
-    out.clip_distances = distance_from_clip_rect_impl(v.xy_position, v.content_mask.bounds);
+    out.clip_distances = distance_from_clip_rect_impl(vertex.xy_position, content_mask.bounds);
     return out;
 }
 

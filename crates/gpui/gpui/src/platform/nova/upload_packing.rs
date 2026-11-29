@@ -269,32 +269,30 @@ pub(super) fn write_path_rasterization_vertices(
     vertices: &[crate::PathVertex_ScaledPixels],
     paint: &[u8],
 ) {
-    debug_assert_eq!(paint.len() + 16, PACKED_PATH_RASTERIZATION_VERTEX_BYTES);
+    debug_assert_eq!(paint.len() + 48, PACKED_PATH_RASTERIZATION_TRIANGLE_BYTES);
+    let (triangles, remainder) = vertices.as_chunks::<3>();
+    debug_assert!(remainder.is_empty(), "path geometry contains whole triangles");
     bytes.reserve(vertices.len() * PACKED_PATH_RASTERIZATION_VERTEX_BYTES);
-    for vertex in vertices {
-        let position = [
-            vertex.xy_position.x.0,
-            vertex.xy_position.y.0,
-            vertex.st_position.x,
-            vertex.st_position.y,
-        ]
-        .map(f32::to_ne_bytes);
-        bytes.extend_from_slice(position.as_flattened());
+    for triangle in triangles {
+        let positions = triangle.each_ref().map(|vertex| {
+            [
+                vertex.xy_position.x.0,
+                vertex.xy_position.y.0,
+                vertex.st_position.x,
+                vertex.st_position.y,
+            ]
+            .map(f32::to_ne_bytes)
+        });
+        bytes.extend_from_slice(positions.as_flattened().as_flattened());
         bytes.extend_from_slice(paint);
     }
 }
 
-#[cfg(test)]
-pub(super) fn write_path_rasterization_vertex(
+pub(super) fn write_path_rasterization_paint(
     bytes: &mut Vec<u8>,
-    vertex: &crate::PathVertex_ScaledPixels,
     background: &crate::Background,
     content_mask: &crate::ContentMask<crate::ScaledPixels>,
 ) {
-    write_f32_vec(bytes, vertex.xy_position.x.0);
-    write_f32_vec(bytes, vertex.xy_position.y.0);
-    write_f32_vec(bytes, vertex.st_position.x);
-    write_f32_vec(bytes, vertex.st_position.y);
     write_background(bytes, background);
     write_content_mask(bytes, content_mask);
 }

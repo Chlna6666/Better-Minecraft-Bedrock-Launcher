@@ -2,9 +2,9 @@ pub(super) const MAX_QUADS: usize = 8192;
 /// Initial per-frame quad capacity. Grows geometrically up to `MAX_QUADS`.
 pub(super) const INITIAL_QUADS: usize = 1024;
 pub(super) const MAX_SHADOWS: usize = 4096;
-pub(super) const MAX_PATH_VERTICES: usize = 65_536;
+pub(super) const MAX_PATH_VERTICES: usize = 65_535;
 /// Initial per-frame path vertex capacity. Grows geometrically up to `MAX_PATH_VERTICES`.
-pub(super) const INITIAL_PATH_VERTICES: usize = 4096;
+pub(super) const INITIAL_PATH_VERTICES: usize = 4095;
 pub(super) const MAX_PATH_SPRITES: usize = 4096;
 pub(super) const MAX_MONO_SPRITES: usize = 8192;
 pub(super) const MAX_POLY_SPRITES: usize = 4096;
@@ -34,7 +34,10 @@ pub(super) const TEXT_RASTER_UPLOAD_BYTES: usize = 32;
 pub(super) const BACKDROP_BLUR_PASS_BYTES: usize = 48;
 pub(super) const PACKED_QUAD_BYTES: usize = 192;
 pub(super) const PACKED_SHADOW_BYTES: usize = 104;
-pub(super) const PACKED_PATH_RASTERIZATION_VERTEX_BYTES: usize = 136;
+pub(super) const PACKED_PATH_RASTERIZATION_TRIANGLE_BYTES: usize = 168;
+// Capacity and draw offsets count vertices. The storage binding counts triangles.
+pub(super) const PACKED_PATH_RASTERIZATION_VERTEX_BYTES: usize =
+    PACKED_PATH_RASTERIZATION_TRIANGLE_BYTES / 3;
 pub(super) const PACKED_PATH_SPRITE_BYTES: usize = 16;
 pub(super) const PACKED_MONO_SPRITE_BYTES: usize = 144;
 pub(super) const PACKED_POLY_SPRITE_BYTES: usize = 128;

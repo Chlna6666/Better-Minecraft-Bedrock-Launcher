@@ -878,7 +878,7 @@ fn shadow_packer_matches_shader_storage_stride() {
 }
 
 #[test]
-fn path_rasterization_vertex_packer_matches_shader_storage_stride() {
+fn path_rasterization_triangle_packer_matches_shader_storage_stride() {
     let mut bytes = Vec::new();
     let vertex = crate::PathVertex_ScaledPixels {
         xy_position: Point {
@@ -888,14 +888,16 @@ fn path_rasterization_vertex_packer_matches_shader_storage_stride() {
         st_position: Point { x: 0.25, y: 0.75 },
     };
 
-    write_path_rasterization_vertex(
-        &mut bytes,
-        &vertex,
+    let mut paint = Vec::new();
+    write_path_rasterization_paint(
+        &mut paint,
         &crate::Background::default(),
         &crate::ContentMask::default(),
     );
+    write_path_rasterization_vertices(&mut bytes, &[vertex.clone(), vertex.clone(), vertex], &paint);
 
-    assert_eq!(bytes.len(), PACKED_PATH_RASTERIZATION_VERTEX_BYTES);
+    assert_eq!(bytes.len(), PACKED_PATH_RASTERIZATION_TRIANGLE_BYTES);
+    assert_eq!(&bytes[48..], paint.as_slice());
 }
 
 #[test]
@@ -1635,9 +1637,9 @@ fn frame_upload_reuses_static_path_rasterization_bytes() {
     let path = &scene.paths[0];
     let content_mask = crate::ContentMask::new(path.clipped_bounds());
     let mut expected = Vec::new();
-    for vertex in path.vertices.iter() {
-        write_path_rasterization_vertex(&mut expected, vertex, &path.color, &content_mask);
-    }
+    let mut paint = Vec::new();
+    write_path_rasterization_paint(&mut paint, &path.color, &content_mask);
+    write_path_rasterization_vertices(&mut expected, &path.vertices, &paint);
     assert_eq!(direct_bytes, expected);
 
     let second = upload.encode(
@@ -3704,7 +3706,7 @@ fn nova_fragment_shaders_avoid_redundant_instance_ssbo_reads() {
         "path.wgsl",
         include_str!("shaders/path.wgsl"),
         "fs_path_rasterization",
-        "b_path_vertices",
+        "b_path_triangles",
     );
     assert_fragment_function_omits(
         "poly_sprite.wgsl",

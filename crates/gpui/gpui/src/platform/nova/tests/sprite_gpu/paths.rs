@@ -27,18 +27,18 @@ pub(super) fn verify_pixels<D>(
         corner_bounds: bounds,
         ..Default::default()
     };
-    let background = crate::rgb(0xff0000).into();
+    let vertices = [(2.0, 2.0), (14.0, 2.0), (2.0, 14.0)].map(|(x, y)| {
+        crate::PathVertex_ScaledPixels {
+            xy_position: point(crate::ScaledPixels(x), crate::ScaledPixels(y)),
+            st_position: point(0.0, 0.0),
+        }
+    });
     let mut bytes = Vec::new();
-    for (x, y) in [(2.0, 2.0), (14.0, 2.0), (2.0, 14.0)] {
-        write_path_rasterization_vertex(
-            &mut bytes,
-            &crate::PathVertex_ScaledPixels {
-                xy_position: point(crate::ScaledPixels(x), crate::ScaledPixels(y)),
-                st_position: point(0.0, 0.0),
-            },
-            &background,
-            &content_mask,
-        );
+    let mut paint = Vec::new();
+    for color in [0x00ff00, 0xff0000] {
+        paint.clear();
+        write_path_rasterization_paint(&mut paint, &crate::rgb(color).into(), &content_mask);
+        write_path_rasterization_vertices(&mut bytes, &vertices, &paint);
     }
     device
         .write_buffer(frame.buffers.path_rasterization_vertex_buffer, 0, &bytes)
@@ -52,7 +52,7 @@ pub(super) fn verify_pixels<D>(
             bind_groups: bind_group_list([frame.bind_groups.path_rasterization_bind_group]),
             vertex_count: 3,
             instance_count: 1,
-            first_vertex: 0,
+            first_vertex: 3,
             first_instance: 0,
             scissor: None,
         },
