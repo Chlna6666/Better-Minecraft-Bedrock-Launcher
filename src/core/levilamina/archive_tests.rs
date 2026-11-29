@@ -90,3 +90,15 @@ fn posix_named_classes_and_unicode_single_character() {
     assert!(validate_glob("mods/[z-a].dll").is_err());
     assert!(is_preserved(Path::new("Mods/a.dll"), &["mods/[[:upper:]].dll".into()]));
 }
+
+#[test]
+fn stream_comparison_checks_content_and_length() -> Result<(), String> {
+    let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let path = root.path().join("existing");
+    fs::write(&path, b"same bytes").map_err(|error| error.to_string())?;
+    assert!(reader_matches(&mut &b"same bytes"[..], 10, &path)?);
+    assert!(!reader_matches(&mut &b"diff bytes"[..], 10, &path)?);
+    assert!(!reader_matches(&mut &b"short"[..], 5, &path)?);
+    assert!(reader_matches(&mut &b"short"[..], 10, &path).is_err());
+    Ok(())
+}

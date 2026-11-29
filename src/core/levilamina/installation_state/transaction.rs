@@ -1,7 +1,6 @@
 //! Stage all assets before publishing a single installation record.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use super::{
@@ -9,10 +8,10 @@ use super::{
     read_snapshot, read_lock, safe_locked_path, validated_preloader_version, preloader_descriptor,
 };
 use crate::core::levilamina::archive::{
-    install_uncompressed_asset, install_zip_asset, is_link, is_preserved, plan_mcmod, plan_zip,
+    AssetReader, is_link, is_preserved, plan_mcmod, plan_uncompressed, plan_zip,
 };
 use crate::core::levilamina::install::{DownloadedAsset, PRELOADER_PACKAGE};
-use crate::core::levilamina::lip::AssetKind;
+use crate::core::levilamina::lip::{AssetKind, AssetPlacement, PlacementKind};
 use crate::core::levilamina::planner::ResolvedPackage;
 
 type Owner = (String, String);
@@ -125,30 +124,6 @@ fn exists_file(path: &Path) -> Result<bool, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.to_string()),
     }
-}
-
-// Compare exact bytes only for explicitly planned destinations. No directory
-// scan, hash database, or full-file buffers are needed for migration.
-fn files_equal(left: &Path, right: &Path) -> Result<bool, String> {
-    let mut left = fs::File::open(left).map_err(|error| error.to_string())?;
-    let mut right = fs::File::open(right).map_err(|error| error.to_string())?;
-    let mut remaining = left.metadata().map_err(|error| error.to_string())?.len();
-    if remaining != right.metadata().map_err(|error| error.to_string())?.len() {
-        return Ok(false);
-    }
-    let mut a = [0_u8; 64 * 1024];
-    let mut b = [0_u8; 64 * 1024];
-    while remaining != 0 {
-        let count = remaining.min(a.len() as u64) as usize;
-        left.read_exact(&mut a[..count]).map_err(|error| error.to_string())?;
-        right.read_exact(&mut b[..count]).map_err(|error| error.to_string())?;
-        if a[..count] != b[..count] {
-            return Ok(false);
-        }
-        remaining -= count as u64;
-    }
-    Ok(left.read(&mut a[..1]).map_err(|error| error.to_string())? == 0
-        && right.read(&mut b[..1]).map_err(|error| error.to_string())? == 0)
 }
 
 fn remove_file(path: &Path) -> Result<(), String> {
@@ -345,40 +320,51 @@ pub(in crate::core::levilamina) fn install_packages(
         fs::create_dir(&stage).map_err(|error| error.to_string())?;
         let id = owner(&package.id.path, &package.id.variant);
         let preserve = &package.variant.preserve_files;
-        let mut paths = BTreeMap::new();
-        for asset in assets {
-            let installed = match asset.kind {
-                AssetKind::Uncompressed => install_uncompressed_asset(&asset.archive_path, &stage, &asset.placements)?,
-                _ => {
-                    let plan = if asset.kind == AssetKind::Mcmod {
-                        plan_mcmod(&asset.archive_path)?
-                    } else {
-                        plan_zip(&asset.archive_path, &asset.placements, asset.strip_root, package.manifest.format_version == 4)?
-                    };
-                    plan.validate_destinations(&stage)?;
-                    install_zip_asset(&asset.archive_path, &stage, plan, &[])?
-                }
-            };
-            for path in installed {
-                let relative = path.strip_prefix(&stage).map_err(|error| error.to_string())?
-                    .to_string_lossy().replace('\\', "/");
-                if paths.insert(key(&relative), relative.clone()).is_some_and(|old| old != relative) {
-                    return Err(format!("Lip 资产存在大小写路径冲突: {relative}"));
-                }
-            }
-        }
+        let mut assets = assets;
         if package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE) {
-            let relative = "mods/PreLoader/bloader.json";
-            if !stage.join("mods/PreLoader/PreLoader.dll").is_file() {
-                return Err("PreLoader 资产缺少引导 DLL".to_string());
-            }
             let metadata = serde_json::json!({
                 "name": "PreLoader", "entry": "PreLoader.dll",
                 "type": "preloader-bootstrap", "version": package.manifest.version,
             });
-            fs::write(stage.join(relative), serde_json::to_vec_pretty(&metadata).map_err(|error| error.to_string())?)
+            let source = transaction.temporary.path().join(format!("bootstrap-{index}.json"));
+            fs::write(&source, serde_json::to_vec_pretty(&metadata).map_err(|error| error.to_string())?)
                 .map_err(|error| error.to_string())?;
-            paths.insert(key(relative), relative.to_owned());
+            assets.push(DownloadedAsset {
+                archive_path: source,
+                strip_root: false,
+                kind: AssetKind::Uncompressed,
+                placements: vec![AssetPlacement {
+                    kind: PlacementKind::File,
+                    src: String::new(),
+                    destination: "mods/PreLoader/bloader.json".to_owned(),
+                }],
+            });
+        }
+        // Resolve final destinations across all assets before opening entry
+        // data. Later assets override earlier assets, even across archives.
+        let mut paths = BTreeMap::new();
+        for (asset_index, asset) in assets.iter().enumerate() {
+            let entries = match asset.kind {
+                AssetKind::Uncompressed => plan_uncompressed(&asset.placements)?
+                    .into_iter().map(|path| (0, path)).collect(),
+                AssetKind::Mcmod => plan_mcmod(&asset.archive_path)?.into_entries(),
+                _ => plan_zip(&asset.archive_path, &asset.placements, asset.strip_root, package.manifest.format_version == 4)?.into_entries(),
+            };
+            for (entry_index, relative) in entries {
+                let relative = relative.to_string_lossy().replace('\\', "/");
+                safe_locked_path(root, &relative)?;
+                let path_key = key(&relative);
+                if let Some((_, _, old)) = paths.insert(path_key, (asset_index, entry_index, relative.clone()))
+                    && old != relative
+                {
+                    return Err(format!("Lip 资产存在大小写路径冲突: {relative}"));
+                }
+            }
+        }
+        if package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE)
+            && !paths.contains_key("mods/preloader/preloader.dll")
+        {
+            return Err("PreLoader 资产缺少引导 DLL".to_string());
         }
         if !package.variant.scripts.pre_install.is_empty()
             || !package.variant.scripts.install.is_empty()
@@ -415,49 +401,59 @@ pub(in crate::core::levilamina) fn install_packages(
         }
         let mut adopted = 0_u64;
         let mut unchanged = 0_u64;
-        for (path_key, source) in paths {
-            // Preserve spelling of previously owned paths, including on Wine.
-            let path = previous.get(&path_key).cloned().unwrap_or_else(|| source.clone());
-            check_owner(&owners, &path, &id)?;
-            let target = safe_locked_path(root, &path)?;
-            let staged = stage.join(&source);
-            if exists_file(&target)? {
-                let owned = owners.get(&path_key) == Some(&id);
-                if is_preserved(Path::new(&path), preserve) {
-                    if owned {
-                        retained.insert(path);
-                    }
-                    continue;
-                }
-                // Explicit installation can adopt a legacy file only when it
-                // is byte-for-byte identical to the selected release asset.
-                if files_equal(&target, &staged)? {
-                    if owned {
-                        unchanged += 1;
-                    } else {
-                        adopted += 1;
-                        owners.insert(path_key, id.clone());
-                    }
-                    retained.insert(path);
-                    continue;
-                }
-                if !owned {
-                    // A recognized BLoader descriptor is metadata, not an
-                    // arbitrary mod file. Adopt it only for the same release.
-                    let recognized_bootstrap = package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE)
-                        && path_key == "mods/preloader/bloader.json"
-                        && preloader_descriptor(&target)?.is_some_and(|value| {
-                            value.get("version").and_then(serde_json::Value::as_str)
-                                == Some(package.manifest.version.as_str())
-                        });
-                    if !recognized_bootstrap {
-                        return Err(format!("Lip 拒绝覆盖内容不同的未登记文件: {path}"));
-                    }
-                }
+        let mut by_asset = vec![Vec::new(); assets.len()];
+        for (path_key, (asset_index, entry_index, source)) in paths {
+            by_asset[asset_index].push((entry_index, path_key, source));
+        }
+        for (asset, mut entries) in assets.into_iter().zip(by_asset) {
+            if entries.is_empty() {
+                continue;
             }
-            owners.insert(path_key, id.clone());
-            transaction.set(path.clone(), Some(staged));
-            retained.insert(path);
+            entries.sort_unstable_by_key(|(index, _, _)| *index);
+            let mut reader = AssetReader::open(&asset.archive_path, asset.kind != AssetKind::Uncompressed)?;
+            for (entry_index, path_key, source) in entries {
+                if operation_id.is_some_and(crate::tasks::task_manager::is_cancelled) {
+                    return Err("Lip 安装已取消".to_string());
+                }
+                let path = previous.get(&path_key).cloned().unwrap_or_else(|| source.clone());
+                check_owner(&owners, &path, &id)?;
+                let target = safe_locked_path(root, &path)?;
+                if exists_file(&target)? {
+                    let owned = owners.get(&path_key) == Some(&id);
+                    if is_preserved(Path::new(&path), preserve) {
+                        if owned {
+                            retained.insert(path);
+                        }
+                        continue;
+                    }
+                    if reader.matches(entry_index, &target)? {
+                        if owned {
+                            unchanged += 1;
+                        } else {
+                            adopted += 1;
+                            owners.insert(path_key, id.clone());
+                        }
+                        retained.insert(path);
+                        continue;
+                    }
+                    if !owned {
+                        let recognized_bootstrap = package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE)
+                            && path_key == "mods/preloader/bloader.json"
+                            && preloader_descriptor(&target)?.is_some_and(|value| {
+                                value.get("version").and_then(serde_json::Value::as_str)
+                                    == Some(package.manifest.version.as_str())
+                            });
+                        if !recognized_bootstrap {
+                            return Err(format!("Lip 拒绝覆盖内容不同的未登记文件: {path}"));
+                        }
+                    }
+                }
+                let staged = safe_locked_path(&stage, &source)?;
+                reader.stage(entry_index, &staged)?;
+                owners.insert(path_key, id.clone());
+                transaction.set(path.clone(), Some(staged));
+                retained.insert(path);
+            }
         }
         if package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE) {
             let legacy = "mods/PreLoader/manifest.json";
@@ -659,13 +655,13 @@ mod incremental_tests {
         let candidate = root.path().join("candidate");
         fs::write(&original, vec![7_u8; 128 * 1024 + 3]).map_err(|error| error.to_string())?;
         fs::copy(&original, &candidate).map_err(|error| error.to_string())?;
-        assert!(files_equal(&original, &candidate)?);
+        assert!(AssetReader::open(&original, false)?.matches(0, &candidate)?);
         let mut changed = fs::read(&candidate).map_err(|error| error.to_string())?;
         changed[128 * 1024 + 2] = 9;
         fs::write(&candidate, &changed).map_err(|error| error.to_string())?;
-        assert!(!files_equal(&original, &candidate)?);
+        assert!(!AssetReader::open(&original, false)?.matches(0, &candidate)?);
         fs::write(&candidate, b"short").map_err(|error| error.to_string())?;
-        assert!(!files_equal(&original, &candidate)?);
+        assert!(!AssetReader::open(&original, false)?.matches(0, &candidate)?);
         Ok(())
     }
 }

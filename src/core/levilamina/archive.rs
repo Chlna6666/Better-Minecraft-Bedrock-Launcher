@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use zip::ZipArchive;
@@ -71,73 +71,90 @@ fn open_zip(path: &Path) -> Result<ZipArchive<BufReader<File>>, String> {
 }
 
 impl ZipPlan {
-    pub(super) fn validate_destinations(&self, game_directory: &Path) -> Result<(), String> {
-        for (_, relative) in &self.entries {
-            safe_destination(game_directory, relative)?;
-        }
-        Ok(())
+    pub(super) fn into_entries(self) -> Vec<(usize, PathBuf)> {
+        self.entries
     }
 }
 
-pub(super) fn install_zip_asset(
-    archive_path: &Path,
-    game_directory: &Path,
-    plan: ZipPlan,
-    preserve: &[String],
-) -> Result<Vec<PathBuf>, String> {
-    let mut archive = open_zip(archive_path)?;
-    let mut installed_files = Vec::with_capacity(plan.entries.len());
-    for (index, relative) in plan.entries {
-        let destination = safe_destination(game_directory, &relative)?;
-        if destination.exists() && is_preserved(&relative, preserve) {
-            installed_files.push(destination);
-            continue;
-        }
-        let mut entry = archive.by_index(index)
-            .map_err(|error| format!("读取 Lip ZIP 条目失败: {error}"))?;
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|error| {
-                format!("创建 Lip 安装目录失败 {}: {error}", parent.display())
-            })?;
-        }
-        let target = File::create(&destination).map_err(|error| {
-            format!("创建 Lip 安装文件失败 {}: {error}", destination.display())
-        })?;
-        let mut writer = BufWriter::new(target);
-        io::copy(&mut entry, &mut writer).map_err(|error| {
-            format!("写入 Lip 安装文件失败 {}: {error}", destination.display())
-        })?;
-        std::io::Write::flush(&mut writer).map_err(|error| error.to_string())?;
-        installed_files.push(destination);
-    }
-    installed_files.sort();
-    installed_files.dedup();
-    Ok(installed_files)
+pub(super) fn plan_uncompressed(placements: &[AssetPlacement]) -> Result<Vec<PathBuf>, String> {
+    placement_destinations("", placements)
 }
 
-pub(super) fn install_uncompressed_asset(
-    source: &Path,
-    game_directory: &Path,
-    placements: &[AssetPlacement],
-) -> Result<Vec<PathBuf>, String> {
-    let destinations = placement_destinations("", placements)?;
-    let mut installed_files = Vec::with_capacity(destinations.len());
-    for destination in destinations {
-        let destination = safe_destination(game_directory, &destination)?;
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("创建 Lip 安装目录失败: {error}"))?;
+pub(super) enum AssetReader {
+    Zip(Box<ZipArchive<BufReader<File>>>),
+    File(PathBuf),
+}
+
+impl AssetReader {
+    pub(super) fn open(path: &Path, zip: bool) -> Result<Self, String> {
+        if zip {
+            Ok(Self::Zip(Box::new(open_zip(path)?)))
+        } else {
+            Ok(Self::File(path.to_path_buf()))
         }
-        fs::copy(source, &destination).map_err(|error| {
-            format!(
-                "复制 Lip 资产失败 {} -> {}: {error}",
-                source.display(),
-                destination.display()
-            )
-        })?;
-        installed_files.push(destination);
     }
-    Ok(installed_files)
+
+    fn read<T>(
+        &mut self,
+        index: usize,
+        operation: impl FnOnce(&mut dyn Read, u64) -> Result<T, String>,
+    ) -> Result<T, String> {
+        match self {
+            Self::Zip(archive) => {
+                let mut entry = archive.by_index(index)
+                    .map_err(|error| format!("读取 Lip ZIP 条目失败: {error}"))?;
+                let size = entry.size();
+                operation(&mut entry, size)
+            }
+            Self::File(path) => {
+                let mut file = File::open(path).map_err(|error| error.to_string())?;
+                let size = file.metadata().map_err(|error| error.to_string())?.len();
+                operation(&mut file, size)
+            }
+        }
+    }
+
+    /// Compare decoded bytes without staging. A fully matching ZIP entry is
+    /// consumed through EOF so the archive reader can verify its checksum.
+    pub(super) fn matches(&mut self, index: usize, target: &Path) -> Result<bool, String> {
+        self.read(index, |source, size| reader_matches(source, size, target))
+    }
+
+    pub(super) fn stage(&mut self, index: usize, target: &Path) -> Result<(), String> {
+        self.read(index, |source, size| {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            let file = File::create(target).map_err(|error| error.to_string())?;
+            let mut writer = BufWriter::new(file);
+            let written = io::copy(source, &mut writer).map_err(|error| error.to_string())?;
+            if written != size {
+                return Err(format!("Lip 资产长度不匹配: {}", target.display()));
+            }
+            writer.flush().map_err(|error| error.to_string())
+        })
+    }
+}
+
+fn reader_matches(source: &mut dyn Read, size: u64, target: &Path) -> Result<bool, String> {
+    let mut target = File::open(target).map_err(|error| error.to_string())?;
+    if target.metadata().map_err(|error| error.to_string())?.len() != size {
+        return Ok(false);
+    }
+    let mut remaining = size;
+    let mut expected = [0_u8; 64 * 1024];
+    let mut actual = [0_u8; 64 * 1024];
+    while remaining != 0 {
+        let count = remaining.min(expected.len() as u64) as usize;
+        source.read_exact(&mut expected[..count]).map_err(|error| error.to_string())?;
+        target.read_exact(&mut actual[..count]).map_err(|error| error.to_string())?;
+        if expected[..count] != actual[..count] {
+            return Ok(false);
+        }
+        remaining -= count as u64;
+    }
+    Ok(source.read(&mut expected[..1]).map_err(|error| error.to_string())? == 0
+        && target.read(&mut actual[..1]).map_err(|error| error.to_string())? == 0)
 }
 
 fn normalized_archive_path(path: &Path, strip_archive_root: bool) -> Result<String, String> {
