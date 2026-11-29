@@ -561,3 +561,51 @@ pub(super) fn safe_locked_path(game_directory: &Path, relative: &str) -> Result<
     super::archive::safe_destination(game_directory, relative_path)
 }
 
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_verification_detects_same_size_changes_and_missing_files() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let folder = root.path().join("mods/Test");
+        fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        fs::write(folder.join("test.dll"), b"abc").map_err(|error| error.to_string())?;
+        fs::write(folder.join("config.json"), b"user").map_err(|error| error.to_string())?;
+        fs::write(folder.join("legacy.dll"), b"legacy").map_err(|error| error.to_string())?;
+        let identity = FileIdentity {
+            size: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+        };
+        let lock = InstallLock {
+            format_version: 1,
+            packages: vec![LockedPackage {
+                package_id: "github.com/Test/Mod".into(),
+                variant: String::new(),
+                version: "1.0.0".into(),
+                explicit: true,
+                files: vec!["mods/Test/test.dll".into(), "mods/Test/config.json".into(), "mods/Test/legacy.dll".into()],
+                preserve: vec!["mods/Test/config.json".into()],
+                dependencies: Some(Default::default()),
+                manifest_format: Some(4),
+                manifest_label: Some(String::new()),
+                source_commit: None,
+                identities: BTreeMap::from([("mods/Test/test.dll".into(), identity)]),
+                disabled_manifests: BTreeSet::new(),
+            }],
+        };
+        fs::write(root.path().join(LOCK_FILE_NAME), serde_json::to_vec(&lock).unwrap())
+            .map_err(|error| error.to_string())?;
+        let id = PackageId::parse("github.com/Test/Mod")?;
+        let report = verify_package_sync(root.path(), &id)?;
+        assert_eq!(report.verified, 1);
+        assert_eq!(report.preserved, 1);
+        assert_eq!(report.unrecorded, ["mods/Test/legacy.dll"]);
+        fs::write(folder.join("test.dll"), b"xyz").map_err(|error| error.to_string())?;
+        assert_eq!(verify_package_sync(root.path(), &id)?.modified, ["mods/Test/test.dll"]);
+        fs::remove_file(folder.join("test.dll")).map_err(|error| error.to_string())?;
+        assert_eq!(verify_package_sync(root.path(), &id)?.missing, ["mods/Test/test.dll"]);
+        Ok(())
+    }
+}

@@ -239,6 +239,9 @@ impl Transaction {
     }
 
     fn commit(mut self, root: &Path, lock: &InstallLock, expected_preloader: Option<&str>) -> Result<(), String> {
+        // Validate the final lock, including newly introduced aliases, before
+        // publishing any journal or touching live files.
+        ownership(lock)?;
         let stage = self.temporary.path().to_path_buf();
         let backup_dir = stage.join("backup");
         fs::create_dir(&backup_dir).map_err(|error| error.to_string())?;
@@ -423,6 +426,7 @@ pub(in crate::core::levilamina) fn install_packages(
         package.dependencies.iter().cloned()
     }).collect::<std::collections::HashSet<_>>();
     let mut transaction = Transaction::new(root)?;
+    let mut changed_dirs = BTreeSet::new();
     for (index, (package, assets)) in downloaded.into_iter().enumerate() {
         if operation_id.is_some_and(crate::tasks::task_manager::is_cancelled) {
             return Err("Lip 安装已取消".to_string());
@@ -667,6 +671,11 @@ pub(in crate::core::levilamina) fn install_packages(
             }
         }
         disabled_manifests.retain(|path| retained.contains(path));
+        for path in previous.values().chain(retained.iter()) {
+            if let Some(directory) = mod_directory_for_file(root, path) {
+                changed_dirs.insert(directory);
+            }
+        }
         tracing::debug!(package = %package.id.display(), adopted, unchanged, "Lip 文件增量计划");
         lock.packages.push(LockedPackage {
             package_id: package.id.path,
@@ -696,7 +705,9 @@ pub(in crate::core::levilamina) fn install_packages(
         }
         return Ok(());
     }
-    transaction.commit(root, &lock, expected_preloader)
+    transaction.commit(root, &lock, expected_preloader)?;
+    crate::core::minecraft::assets::notify_paths_changed(changed_dirs.into_iter().collect());
+    Ok(())
 }
 
 /// Refuse direct removal of a dependency-only package or any package still
@@ -754,6 +765,26 @@ pub(super) fn uninstall_package(root: &Path, id: &PackageId) -> Result<(), Strin
     remove_packages(root, &mut lock, &owners, &[index], None).map(|_| ())
 }
 
+fn mod_directory_for_file(root: &Path, relative: &str) -> Option<PathBuf> {
+    let mut parts = relative.split('/');
+    let first = parts.next()?;
+    if first.eq_ignore_ascii_case("mods") {
+        let name = parts.next()?;
+        parts.next()?;
+        Some(root.join(first).join(name))
+    } else if first.eq_ignore_ascii_case("BLoader") {
+        let second = parts.next()?;
+        if !second.eq_ignore_ascii_case("mods") {
+            return None;
+        }
+        let name = parts.next()?;
+        parts.next()?;
+        Some(root.join(first).join(second).join(name))
+    } else {
+        None
+    }
+}
+
 fn remove_packages(
     root: &Path,
     lock: &mut InstallLock,
@@ -789,13 +820,8 @@ fn remove_packages(
             }
             if !is_preserved(Path::new(&path), &package.preserve) && exists_file(&target)? {
                 transaction.set(physical, None);
-                let parts = path.split('/').collect::<Vec<_>>();
-                if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("mods") {
-                    changed_dirs.insert(root.join(parts[0]).join(parts[1]));
-                } else if parts.len() >= 4 && parts[0].eq_ignore_ascii_case("BLoader")
-                    && parts[1].eq_ignore_ascii_case("mods")
-                {
-                    changed_dirs.insert(root.join(parts[0]).join(parts[1]).join(parts[2]));
+                if let Some(directory) = mod_directory_for_file(root, &path) {
+                    changed_dirs.insert(directory);
                 }
             }
         }

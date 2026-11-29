@@ -215,10 +215,17 @@ pub async fn mod_detail(entry: LeviLaminaModEntry) -> Result<LeviLaminaModEntry,
             }
             Ok(detail)
         }).await;
-        let current = DETAILS.lock().unwrap_or_else(|e| e.into_inner())
-            .get(&key).is_some_and(|current| Arc::ptr_eq(current, &cell));
+        let current = {
+            let mut cache = DETAILS.lock().unwrap_or_else(|e| e.into_inner());
+            let current = cache.get(&key).is_some_and(|current| Arc::ptr_eq(current, &cell));
+            if current && result.is_err() {
+                // A failed cell must not remain as a permanent empty entry.
+                cache.remove(&key);
+            }
+            current
+        };
         if current {
-            return apply_detail(entry, result.map_err(|error: String| error)?.clone());
+            return apply_detail(entry, result?.clone());
         }
         // Refresh removed the cell while the request was in flight. Retry
         // against the new generation instead of publishing a detached result.
