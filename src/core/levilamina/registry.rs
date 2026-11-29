@@ -172,15 +172,25 @@ pub async fn mod_detail(entry: LeviLaminaModEntry) -> Result<LeviLaminaModEntry,
     if !valid_id(&entry.package_id) {
         return Err("Invalid LeviMC package ID".to_string());
     }
-    let cell = {
-        let mut cache = DETAILS.lock().unwrap_or_else(|e| e.into_inner());
-        cache.entry(entry.package_id.clone()).or_insert_with(|| Arc::new(OnceCell::new())).clone()
-    };
-    let detail = cell.get_or_try_init(|| async {
-        let detail: Detail = get_json(&format!("{API}/{}/index.json", entry.package_id)).await?;
-        apply_detail(entry, detail)
-    }).await?;
-    Ok(detail.clone())
+    loop {
+        let cell = {
+            let mut cache = DETAILS.lock().unwrap_or_else(|e| e.into_inner());
+            cache.entry(entry.package_id.clone())
+                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .clone()
+        };
+        let result = cell.get_or_try_init(|| async {
+            let detail: Detail = get_json(&format!("{API}/{}/index.json", entry.package_id)).await?;
+            apply_detail(entry.clone(), detail)
+        }).await;
+        let current = DETAILS.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&entry.package_id).is_some_and(|current| Arc::ptr_eq(current, &cell));
+        if current {
+            return result.cloned();
+        }
+        // Refresh removed the cell while the request was in flight. Retry
+        // against the new generation instead of publishing a detached result.
+    }
 }
 
 pub(super) fn clear_details() {

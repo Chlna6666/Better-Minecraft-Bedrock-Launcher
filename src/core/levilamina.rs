@@ -20,7 +20,31 @@ pub use install::{
 
 mod registry;
 const API_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
-static INDEX_CACHE: Lazy<Mutex<Option<LeviLaminaIndexResult>>> = Lazy::new(|| Mutex::new(None));
+#[derive(Default)]
+struct IndexCache {
+    generation: u64,
+    bypass_disk: bool,
+    index: Option<LeviLaminaIndexResult>,
+}
+
+impl IndexCache {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.bypass_disk = true;
+        self.index = None;
+    }
+
+    fn publish(&mut self, generation: u64, index: LeviLaminaIndexResult) -> bool {
+        if self.generation != generation {
+            return false;
+        }
+        self.index = Some(index);
+        self.bypass_disk = false;
+        true
+    }
+}
+
+static INDEX_CACHE: Lazy<Mutex<IndexCache>> = Lazy::new(|| Mutex::new(IndexCache::default()));
 static INDEX_REQUEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,45 +149,63 @@ async fn write_api_cache(index: LeviLaminaIndexResult) {
     }
 }
 
-/// Clears the package index and its current disk cache so the next UI load fetches the registry.
+/// Invalidate the current catalog generation. Disk cleanup runs on the
+/// next explicit catalog request, not on the UI thread.
 pub fn clear_cache() {
-    let mut cache = INDEX_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *cache = None;
-    registry::clear_details();
-    if let Err(error) = crate::core::api_cache::remove(&api_cache_path()) {
-        tracing::warn!(%error, "LeviLamina API cache removal failed");
-    }
-}
-
-/// Returns the LeviLamina package index cached for the lifetime of this process.
-///
-/// Failed requests are not cached, so a later UI request can retry after a transient
-/// network or server failure.
-pub async fn package_index() -> Result<LeviLaminaIndexResult, String> {
-    let _request = INDEX_REQUEST.lock().await;
-    if let Some(index) = INDEX_CACHE
+    INDEX_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-    {
-        return Ok(index);
-    }
+        .invalidate();
+    registry::clear_details();
+}
 
-    if let Some(index) = read_api_cache().await {
-        *INDEX_CACHE
+/// Return the current catalog, coalescing concurrent loads. A refresh that
+/// arrives during I/O invalidates that result before it can be published.
+pub async fn package_index() -> Result<LeviLaminaIndexResult, String> {
+    let _request = INDEX_REQUEST.lock().await;
+    loop {
+        let (generation, bypass_disk) = {
+            let cache = INDEX_CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(index) = &cache.index {
+                return Ok(index.clone());
+            }
+            (cache.generation, cache.bypass_disk)
+        };
+        let cached = if bypass_disk {
+            let path = api_cache_path();
+            match crate::tasks::runtime::blocking::run_io(move || crate::core::api_cache::remove(&path)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "LeviLamina API cache removal failed"),
+                Err(error) => tracing::warn!(%error, "LeviLamina API cache removal worker failed"),
+            }
+            None
+        } else {
+            read_api_cache().await
+        };
+        let from_network = cached.is_none();
+        let result = match cached {
+            Some(index) => Ok(index),
+            None => fetch_levilamina_index().await,
+        };
+        if INDEX_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).generation != generation {
+            continue;
+        }
+        let index = result?;
+        if from_network {
+            write_api_cache(index.clone()).await;
+        }
+        let published = INDEX_CACHE
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(index.clone());
-        return Ok(index);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .publish(generation, index.clone());
+        if published {
+            return Ok(index);
+        }
+        // A refresh during the disk write leaves bypass_disk set. The next
+        // iteration removes the old generation's disk cache before fetching.
     }
-
-    let index = fetch_levilamina_index().await?;
-    write_api_cache(index.clone()).await;
-    *INDEX_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(index.clone());
-    Ok(index)
 }
 
 pub fn mod_matches_loader_version(
@@ -250,6 +292,22 @@ pub fn mod_release_supports_loader(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_index_generation_cannot_publish() {
+        let mut cache = IndexCache::default();
+        let generation = cache.generation;
+        let index = LeviLaminaIndexResult {
+            loader_versions: Vec::new(),
+            client_mods: Vec::new(),
+        };
+        cache.invalidate();
+        assert!(!cache.publish(generation, index.clone()));
+        assert!(cache.index.is_none());
+        assert!(cache.bypass_disk);
+        assert!(cache.publish(cache.generation, index));
+        assert!(!cache.bypass_disk);
+    }
 
     #[test]
     fn test_compare_version_desc() {
