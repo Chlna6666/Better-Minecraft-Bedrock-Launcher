@@ -18,7 +18,7 @@ pub(in crate::platform::nova) struct PathRasterizationCacheEntry {
     pub(in crate::platform::nova) bytes: Arc<Vec<u8>>,
 }
 
-/// Bounded retained path cache with recency-aware eviction.
+/// Bounded retained path cache for consecutive scene encodes.
 ///
 /// Hash-map bucket order is unrelated to usage, so capacity pressure must not discard hot SVG/path
 /// entries arbitrarily. Accesses update a monotonic stamp and insertion evicts least-recently-used
@@ -29,6 +29,7 @@ pub(in crate::platform::nova) struct PathRasterizationCache {
     entries: FxHashMap<PathRasterizationCacheKey, (PathRasterizationCacheEntry, u64)>,
     access_order: VecDeque<(u64, PathRasterizationCacheKey)>,
     next_stamp: u64,
+    last_encode_start_stamp: u64,
     retained_bytes: usize,
     previous_max_id: Option<usize>,
     max_id: Option<usize>,
@@ -37,6 +38,17 @@ pub(in crate::platform::nova) struct PathRasterizationCache {
 impl PathRasterizationCache {
     pub(super) fn begin_frame(&mut self) {
         self.previous_max_id = self.max_id;
+        // The previous encode is the live working set. Keeping every
+        // obsolete chart/path version until the byte budget fills retains
+        // megabytes of upload data that cannot benefit the active scene.
+        while self
+            .access_order
+            .front()
+            .is_some_and(|(stamp, _)| *stamp <= self.last_encode_start_stamp)
+        {
+            self.evict_oldest();
+        }
+        self.last_encode_start_stamp = self.next_stamp;
     }
 
     /// IDs increase when paths are created. A path newer than all paths
@@ -118,17 +130,25 @@ impl PathRasterizationCache {
 
     fn evict_to_fit(&mut self, max_entries: usize, max_bytes: usize) {
         while self.entries.len() > max_entries || self.retained_bytes > max_bytes {
-            let Some((stamp, key)) = self.access_order.pop_front() else {
+            if self.access_order.is_empty() {
                 break;
-            };
-            if self
-                .entries
-                .get(&key)
-                .is_some_and(|(_, current)| *current == stamp)
-                && let Some((entry, _)) = self.entries.remove(&key)
-            {
-                self.retained_bytes -= entry.bytes.capacity();
             }
+            self.evict_oldest();
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        let (stamp, key) = self
+            .access_order
+            .pop_front()
+            .expect("nonempty path cache recency queue");
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|(_, current)| *current == stamp)
+            && let Some((entry, _)) = self.entries.remove(&key)
+        {
+            self.retained_bytes -= entry.bytes.capacity();
         }
     }
 
@@ -136,6 +156,7 @@ impl PathRasterizationCache {
         self.entries.clear();
         self.access_order.clear();
         self.next_stamp = 0;
+        self.last_encode_start_stamp = 0;
         self.retained_bytes = 0;
         self.previous_max_id = None;
         self.max_id = None;
@@ -245,6 +266,23 @@ mod tests {
         PathRasterizationCacheEntry {
             bytes: Arc::new(vec![value]),
         }
+    }
+
+    #[test]
+    fn encode_boundary_retires_paths_unused_in_the_previous_scene() {
+        let mut cache = PathRasterizationCache::default();
+        cache.begin_frame();
+        cache.insert(key(0), entry(0));
+        cache.insert(key(1), entry(1));
+        cache.begin_frame();
+        let retired = Arc::downgrade(&cache.get(&key(0)).expect("previous scene").bytes);
+        assert!(cache.get(&key(1)).is_some());
+        cache.begin_frame();
+        assert!(cache.get(&key(1)).is_some());
+        cache.begin_frame();
+        assert!(retired.upgrade().is_none());
+        assert!(cache.get(&key(0)).is_none());
+        assert_eq!(cache.payload_bytes(), 1);
     }
 
     #[test]

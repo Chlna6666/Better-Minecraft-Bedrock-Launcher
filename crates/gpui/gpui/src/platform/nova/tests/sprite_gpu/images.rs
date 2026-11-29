@@ -21,17 +21,9 @@ pub(super) fn verify<D: gfx_core::Device + TextureTransferDevice>(
             .expect("original image fragment"),
         D::BACKEND_KIND,
     );
-    // Fallback artifacts must stay identical, not merely pixel-equivalent.
-    match (&original.poly_fragment.code, &shaders.poly_fragment.code) {
-        (ShaderCode::DxBytecode(reference), ShaderCode::DxBytecodeStatic(actual)) => {
-            assert!(
-                reference.as_slice() == *actual,
-                "fallback D3D bytecode changed"
-            );
-        }
-        (reference, actual) => assert!(reference == actual, "fallback shader changed"),
-    }
-    println!("Image fallback shader artifact matches original exactly");
+    // The current shader also handles content-space projection and resident
+    // tiles. Compare its ordinary image output with the frozen reference,
+    // including cases that use the general fragment entry point.
     let resources = [original, shaders].map(|shaders| {
         let core =
             create_renderer_core(device, config, "image comparison", shaders).expect("image core");

@@ -347,10 +347,9 @@ pub(super) fn write_background(bytes: &mut Vec<u8>, background: &crate::Backgrou
 }
 
 pub(super) fn write_bounds_scaled(bytes: &mut Vec<u8>, bounds: &Bounds<crate::ScaledPixels>) {
-    write_f32_vec(bytes, bounds.origin.x.0);
-    write_f32_vec(bytes, bounds.origin.y.0);
-    write_f32_vec(bytes, bounds.size.width.0);
-    write_f32_vec(bytes, bounds.size.height.0);
+    write_float4(bytes, [
+        bounds.origin.x.0, bounds.origin.y.0, bounds.size.width.0, bounds.size.height.0,
+    ]);
 }
 
 pub(super) fn write_bounds_device(bytes: &mut Vec<u8>, bounds: &Bounds<DevicePixels>) {
@@ -361,10 +360,9 @@ pub(super) fn write_bounds_device(bytes: &mut Vec<u8>, bounds: &Bounds<DevicePix
 }
 
 pub(super) fn write_corners(bytes: &mut Vec<u8>, corners: &crate::Corners<crate::ScaledPixels>) {
-    write_f32_vec(bytes, corners.top_left.0);
-    write_f32_vec(bytes, corners.top_right.0);
-    write_f32_vec(bytes, corners.bottom_right.0);
-    write_f32_vec(bytes, corners.bottom_left.0);
+    write_float4(bytes, [
+        corners.top_left.0, corners.top_right.0, corners.bottom_right.0, corners.bottom_left.0,
+    ]);
 }
 
 pub(super) fn write_content_mask(
@@ -377,17 +375,16 @@ pub(super) fn write_content_mask(
 }
 
 pub(super) fn write_edges(bytes: &mut Vec<u8>, edges: &crate::Edges<crate::ScaledPixels>) {
-    write_f32_vec(bytes, edges.top.0);
-    write_f32_vec(bytes, edges.right.0);
-    write_f32_vec(bytes, edges.bottom.0);
-    write_f32_vec(bytes, edges.left.0);
+    write_float4(bytes, [edges.top.0, edges.right.0, edges.bottom.0, edges.left.0]);
 }
 
 pub(super) fn write_rgba(bytes: &mut Vec<u8>, color: crate::Rgba) {
-    write_f32_vec(bytes, color.r);
-    write_f32_vec(bytes, color.g);
-    write_f32_vec(bytes, color.b);
-    write_f32_vec(bytes, color.a);
+    write_float4(bytes, [color.r, color.g, color.b, color.a]);
+}
+
+#[inline]
+fn write_float4(bytes: &mut Vec<u8>, values: [f32; 4]) {
+    bytes.extend_from_slice(values.map(f32::to_ne_bytes).as_flattened());
 }
 
 pub(super) fn write_hsla(bytes: &mut Vec<u8>, color: crate::Hsla) {

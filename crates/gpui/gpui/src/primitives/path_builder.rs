@@ -11,7 +11,9 @@ use lyon::tessellation::{
 pub use lyon::math::Transform;
 pub use lyon::tessellation::{FillOptions, FillRule, StrokeOptions};
 
-use crate::{Path, Pixels, Point, point, px};
+use super::path::PathVertex;
+use crate::{Bounds, Path, Pixels, Point, point, px};
+use std::sync::Arc;
 
 /// Style of the PathBuilder
 pub enum PathStyle {
@@ -324,28 +326,55 @@ impl PathBuilder {
             return Path::new(Point::default());
         }
 
-        let first_point = buffers.vertices[0];
+        let mut path = Path::new(buffers.vertices[0].into());
+        let triangle_count = buffers.indices.len() / 3;
+        let mut bounds = path.bounds;
+        // The tessellator has fixed the triangle order. Expand its indices
+        // with one mutable borrow of the unique vertex buffer, preserving
+        // the same bounds fold as an equivalent sequence of push_triangle calls.
+        Arc::make_mut(&mut path.vertices).extend(
+            buffers.indices[..triangle_count * 3].iter().map(|&index| {
+                let xy_position = buffers.vertices[usize::from(index)].into();
+                bounds = bounds.union(&Bounds::new(xy_position, Default::default()));
+                PathVertex {
+                    xy_position,
+                    st_position: point(0., 1.),
+                }
+            }),
+        );
+        path.bounds = bounds;
+        path.geometry_generation.0 = triangle_count as u64;
+        path
+    }
+}
 
-        let mut path = Path::new(first_point.into());
-        // Tessellation has already produced the full triangle index stream, so reserve once before
-        // expanding indexed vertices into GPUI's triangle list. This avoids repeated Vec growth and
-        // copies for complex SVG/path geometry.
-        std::sync::Arc::make_mut(&mut path.vertices).reserve(buffers.indices.len());
-        for i in 0..buffers.indices.len() / 3 {
-            let i0 = buffers.indices[i * 3] as usize;
-            let i1 = buffers.indices[i * 3 + 1] as usize;
-            let i2 = buffers.indices[i * 3 + 2] as usize;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-            let v0 = buffers.vertices[i0];
-            let v1 = buffers.vertices[i1];
-            let v2 = buffers.vertices[i2];
-
-            path.push_triangle(
-                (v0.into(), v1.into(), v2.into()),
-                (point(0., 1.), point(0., 1.), point(0., 1.)),
+    #[test]
+    fn indexed_mesh_preserves_triangle_order_bounds_and_generation() {
+        let buffers = VertexBuffers {
+            vertices: vec![
+                lyon::math::point(0.75, 0.125),
+                lyon::math::point(-1.25, 2.75),
+                lyon::math::point(2.25, -1.75),
+                lyon::math::point(3.75, 4.25),
+            ],
+            indices: vec![3, 1, 2, 2, 0, 3, 1],
+        };
+        let mut expected = Path::new(buffers.vertices[0].into());
+        for triangle in buffers.indices.chunks_exact(3) {
+            let vertex = |i| buffers.vertices[usize::from(i)].into();
+            let st = point(0., 1.);
+            expected.push_triangle(
+                (vertex(triangle[0]), vertex(triangle[1]), vertex(triangle[2])),
+                (st, st, st),
             );
         }
-
-        path
+        let actual = PathBuilder::build_path(buffers);
+        assert_eq!(actual.vertices, expected.vertices);
+        assert_eq!(actual.bounds, expected.bounds);
+        assert_eq!(actual.geometry_generation, expected.geometry_generation);
     }
 }
