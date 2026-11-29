@@ -1,4 +1,4 @@
-use crate::Bounds;
+use crate::{Bounds, ScaledPixels};
 use std::{
     cmp::{self, Ordering},
     fmt::Debug,
@@ -10,23 +10,59 @@ use std::{
 // subtree. Reconstructing a far corner from an aggregate width can
 // round it inward and omit an overlapping primitive.
 #[derive(Clone, Debug)]
-struct NodeBounds<U> {
-    min_x: U,
-    min_y: U,
-    max_x: U,
-    max_y: U,
+struct NodeBounds<U: Coordinate> {
+    min_x: U::Key,
+    min_y: U::Key,
+    max_x: U::Key,
+    max_y: U::Key,
 }
 
-impl<U> NodeBounds<U>
-where
-    U: Clone + Debug + Default + PartialEq + PartialOrd + Add<U, Output = U> + Sub<Output = U>,
+pub(crate) trait Coordinate:
+    Copy + Debug + Default + PartialOrd + Add<Output = Self> + Sub<Output = Self>
 {
+    type Key: Copy + Debug + PartialOrd;
+
+    fn encode(self) -> Self::Key;
+    fn decode(key: Self::Key) -> Self;
+}
+
+impl Coordinate for ScaledPixels {
+    type Key = i32;
+
+    #[inline]
+    fn encode(self) -> i32 {
+        // Store f32::total_cmp's signed key once, at insertion. Most tree
+        // visits only compare existing endpoints and never decode them.
+        let bits = self.0.to_bits() as i32;
+        bits ^ ((bits >> 31) & i32::MAX)
+    }
+
+    #[inline]
+    fn decode(key: i32) -> Self {
+        Self(f32::from_bits((key ^ ((key >> 31) & i32::MAX)) as u32))
+    }
+}
+
+#[cfg(test)]
+impl Coordinate for f32 {
+    type Key = f32;
+
+    fn encode(self) -> f32 {
+        self
+    }
+
+    fn decode(key: f32) -> Self {
+        key
+    }
+}
+
+impl<U: Coordinate> NodeBounds<U> {
     fn from_bounds(bounds: &Bounds<U>) -> Self {
         Self {
-            min_x: bounds.origin.x.clone(),
-            min_y: bounds.origin.y.clone(),
-            max_x: bounds.origin.x.clone() + bounds.size.width.clone(),
-            max_y: bounds.origin.y.clone() + bounds.size.height.clone(),
+            min_x: bounds.origin.x.encode(),
+            min_y: bounds.origin.y.encode(),
+            max_x: (bounds.origin.x + bounds.size.width).encode(),
+            max_y: (bounds.origin.y + bounds.size.height).encode(),
         }
     }
 
@@ -37,15 +73,16 @@ where
 
     fn union(&self, other: &Self) -> Self {
         Self {
-            min_x: min_value(self.min_x.clone(), other.min_x.clone()),
-            min_y: min_value(self.min_y.clone(), other.min_y.clone()),
-            max_x: max_value(self.max_x.clone(), other.max_x.clone()),
-            max_y: max_value(self.max_y.clone(), other.max_y.clone()),
+            min_x: min_value(self.min_x, other.min_x),
+            min_y: min_value(self.min_y, other.min_y),
+            max_x: max_value(self.max_x, other.max_x),
+            max_y: max_value(self.max_y, other.max_y),
         }
     }
 
     fn half_perimeter(&self) -> U {
-        (self.max_x.clone() - self.min_x.clone()) + (self.max_y.clone() - self.min_y.clone())
+        (U::decode(self.max_x) - U::decode(self.min_x))
+            + (U::decode(self.max_y) - U::decode(self.min_y))
     }
 }
 
@@ -68,11 +105,11 @@ fn max_value<U: PartialOrd>(a: U, b: U) -> U {
 }
 
 #[derive(Debug)]
-pub(crate) struct BoundsTree<U>
-where
-    U: Clone + Debug + Default + PartialEq,
-{
+pub(crate) struct BoundsTree<U: Coordinate> {
     root: Option<usize>,
+    // A local leaf witnessing the root's greatest order. Shared pages can
+    // raise the maximum without leaving a local witness.
+    max_leaf: Option<usize>,
     nodes: Vec<Node<U>>,
     stack: Vec<usize>,
     // Exact source Paint ranges index the native shared nodes in this tree.
@@ -80,18 +117,10 @@ where
     ordered_runs: Vec<(Range<usize>, usize)>,
 }
 
-impl<U> BoundsTree<U>
-where
-    U: Clone
-        + Debug
-        + PartialEq
-        + PartialOrd
-        + Add<U, Output = U>
-        + Sub<Output = U>
-        + Default,
-{
+impl<U: Coordinate> BoundsTree<U> {
     pub fn clear(&mut self) {
         self.root = None;
+        self.max_leaf = None;
         self.nodes.clear();
         self.stack.clear();
         self.ordered_runs.clear();
@@ -181,9 +210,12 @@ where
         };
         let bounds = self.nodes[subtree].bounds().clone();
         let order = self.nodes[subtree].max_ordering();
+        if self.max_leaf.is_some() && order > self.nodes[index].max_ordering() {
+            self.max_leaf = None;
+        }
         while let Node::Internal { left, right, bounds: node_bounds, .. } = &mut self.nodes[index] {
-            let left = *left;
-            let right = *right;
+            let left = *left as usize;
+            let right = *right as usize;
             *node_bounds = node_bounds.union(&bounds);
             self.stack.push(index);
             let left_cost = bounds.union(self.nodes[left].bounds()).half_perimeter();
@@ -205,9 +237,7 @@ where
             let left_count = count / 2;
             let left = Self::build_ordered_subtree(nodes, left_count, leaves);
             let right = Self::build_ordered_subtree(nodes, count - left_count, leaves);
-            let bounds = nodes[left].bounds().union(nodes[right].bounds());
-            let max_order = cmp::max(nodes[left].max_ordering(), nodes[right].max_ordering());
-            nodes.push(Node::Internal { left, right, bounds, max_order });
+            Self::push_internal(nodes, left, right);
         }
         nodes.len() - 1
     }
@@ -215,16 +245,27 @@ where
     fn insert_internal(&mut self, new_bounds: Bounds<U>, retained_order: Option<u32>) -> u32 {
         let new_bounds = NodeBounds::from_bounds(&new_bounds);
         // If the tree is empty, make the root the new leaf.
-        if self.root.is_none() {
+        let Some(mut index) = self.root else {
             let order = retained_order.unwrap_or(1);
             let new_node = self.push_leaf(new_bounds, order);
             self.root = Some(new_node);
+            self.max_leaf = Some(new_node);
             return order;
-        }
+        };
 
-        // Search for the best place to add the new leaf based on heuristics.
-        let mut max_intersecting_ordering = 0;
-        let mut index = self.root.unwrap();
+        // Like GPUI Fast's max-leaf check, an intersection with a leaf at
+        // the root's maximum order proves the answer before walking siblings.
+        let max_order = self.nodes[index].max_ordering();
+        let search_overlaps = retained_order.is_none();
+        let mut max_intersecting_ordering = if search_overlaps
+            && self
+                .max_leaf
+                .is_some_and(|leaf| new_bounds.intersects(self.nodes[leaf].bounds()))
+        {
+            max_order
+        } else {
+            0
+        };
         while let Node::Internal {
             left,
             right,
@@ -232,8 +273,8 @@ where
             ..
         } = &mut self.nodes[index]
         {
-            let left = *left;
-            let right = *right;
+            let left = *left as usize;
+            let right = *right as usize;
             *node_bounds = node_bounds.union(&new_bounds);
             self.stack.push(index);
 
@@ -246,13 +287,13 @@ where
                 .union(self.nodes[right].bounds())
                 .half_perimeter();
             if left_cost < right_cost {
-                if retained_order.is_none() {
+                if search_overlaps && max_intersecting_ordering < max_order {
                     max_intersecting_ordering =
                         self.find_max_ordering(right, &new_bounds, max_intersecting_ordering);
                 }
                 index = left;
             } else {
-                if retained_order.is_none() {
+                if search_overlaps && max_intersecting_ordering < max_order {
                     max_intersecting_ordering =
                         self.find_max_ordering(left, &new_bounds, max_intersecting_ordering);
                 }
@@ -265,19 +306,22 @@ where
         let sibling = index;
 
         // A terminal may be a local leaf or a whole immutable subtree.
-        if retained_order.is_none() {
+        if search_overlaps && max_intersecting_ordering < max_order {
             max_intersecting_ordering =
                 self.find_max_ordering(index, &new_bounds, max_intersecting_ordering);
         }
 
         let ordering = retained_order.unwrap_or(max_intersecting_ordering + 1);
         let new_node = self.push_leaf(new_bounds, ordering);
+        if ordering >= max_order {
+            self.max_leaf = Some(new_node);
+        }
         self.attach_subtree(sibling, new_node, ordering);
         ordering
     }
 
     fn attach_subtree(&mut self, sibling: usize, subtree: usize, ordering: u32) {
-        let new_parent = self.push_internal(sibling, subtree);
+        let new_parent = Self::push_internal(&mut self.nodes, sibling, subtree);
 
         // If there was an old parent, we need to update its children indices.
         if let Some(old_parent) = self.stack.last().copied() {
@@ -285,7 +329,8 @@ where
                 unreachable!();
             };
 
-            if *left == sibling {
+            let new_parent = u32::try_from(new_parent).expect("ordering tree index overflow");
+            if *left as usize == sibling {
                 *left = new_parent;
             } else {
                 *right = new_parent;
@@ -314,46 +359,54 @@ where
         Self::find_in_nodes(&self.nodes, index, bounds, max_ordering)
     }
 
-    fn find_in_nodes(nodes: &[Node<U>], index: usize, bounds: &NodeBounds<U>, mut max_ordering: u32) -> u32 {
-        // Prune by order before testing geometry, including shared pages.
-        // A leaf cannot improve a maximum we already found.
-        if nodes[index].max_ordering() <= max_ordering {
-            return max_ordering;
-        }
-        match &nodes[index] {
-            Node::Shared { page } => {
-                let root = page.len() - 1;
-                max_ordering = Self::find_in_nodes(page, root, bounds, max_ordering);
-            }
-            Node::Leaf {
-                bounds: node_bounds,
-                order: ordering,
-                ..
-            } => {
-                if bounds.intersects(node_bounds) {
-                    max_ordering = cmp::max(*ordering, max_ordering);
+    fn find_in_nodes(
+        mut nodes: &[Node<U>],
+        mut index: usize,
+        bounds: &NodeBounds<U>,
+        mut best: u32,
+    ) -> u32 {
+        loop {
+            match &nodes[index] {
+                Node::Shared { page } => {
+                    nodes = page;
+                    index = nodes.len() - 1;
                 }
-            }
-            Node::Internal {
-                left,
-                right,
-                bounds: node_bounds,
-                ..
-            } => {
-                if bounds.intersects(node_bounds) {
-                    let left_max_ordering = nodes[*left].max_ordering();
-                    let right_max_ordering = nodes[*right].max_ordering();
-                    if left_max_ordering > right_max_ordering {
-                        max_ordering = Self::find_in_nodes(nodes, *left, bounds, max_ordering);
-                        max_ordering = Self::find_in_nodes(nodes, *right, bounds, max_ordering);
+                Node::Leaf {
+                    bounds: node_bounds,
+                    order,
+                } => {
+                    return if *order > best && bounds.intersects(node_bounds) {
+                        *order
                     } else {
-                        max_ordering = Self::find_in_nodes(nodes, *right, bounds, max_ordering);
-                        max_ordering = Self::find_in_nodes(nodes, *left, bounds, max_ordering);
+                        best
+                    };
+                }
+                Node::Internal {
+                    left,
+                    right,
+                    bounds: node_bounds,
+                    max_order,
+                } => {
+                    if *max_order <= best || !bounds.intersects(node_bounds) {
+                        return best;
                     }
+                    // One child owns the subtree maximum. Probe it first,
+                    // then continue in the other child only if it can win.
+                    let left = *left as usize;
+                    let right = *right as usize;
+                    let (first, second) = if nodes[right].max_ordering() == *max_order {
+                        (right, left)
+                    } else {
+                        (left, right)
+                    };
+                    best = Self::find_in_nodes(nodes, first, bounds, best);
+                    if best == *max_order {
+                        return best;
+                    }
+                    index = second;
                 }
             }
         }
-        max_ordering
     }
 
     fn push_leaf(&mut self, bounds: NodeBounds<U>, order: u32) -> usize {
@@ -361,28 +414,26 @@ where
         self.nodes.len() - 1
     }
 
-    fn push_internal(&mut self, left: usize, right: usize) -> usize {
-        let left_node = &self.nodes[left];
-        let right_node = &self.nodes[right];
+    fn push_internal(nodes: &mut Vec<Node<U>>, left: usize, right: usize) -> usize {
+        let left_node = &nodes[left];
+        let right_node = &nodes[right];
         let new_bounds = left_node.bounds().union(right_node.bounds());
         let max_ordering = cmp::max(left_node.max_ordering(), right_node.max_ordering());
-        self.nodes.push(Node::Internal {
+        nodes.push(Node::Internal {
             bounds: new_bounds,
-            left,
-            right,
+            left: u32::try_from(left).expect("ordering tree index overflow"),
+            right: u32::try_from(right).expect("ordering tree index overflow"),
             max_order: max_ordering,
         });
-        self.nodes.len() - 1
+        nodes.len() - 1
     }
 }
 
-impl<U> Default for BoundsTree<U>
-where
-    U: Clone + Debug + Default + PartialEq,
-{
+impl<U: Coordinate> Default for BoundsTree<U> {
     fn default() -> Self {
         BoundsTree {
             root: None,
+            max_leaf: None,
             nodes: Vec::new(),
             stack: Vec::new(),
             ordered_runs: Vec::new(),
@@ -391,10 +442,7 @@ where
 }
 
 #[derive(Debug, Clone)]
-enum Node<U>
-where
-    U: Clone + Debug + Default + PartialEq,
-{
+enum Node<U: Coordinate> {
     Leaf {
         bounds: NodeBounds<U>,
         order: u32,
@@ -403,17 +451,14 @@ where
         page: Arc<Vec<Node<U>>>,
     },
     Internal {
-        left: usize,
-        right: usize,
+        left: u32,
+        right: u32,
         bounds: NodeBounds<U>,
         max_order: u32,
     },
 }
 
-impl<U> Node<U>
-where
-    U: Clone + Debug + Default + PartialEq,
-{
+impl<U: Coordinate> Node<U> {
     fn bounds(&self) -> &NodeBounds<U> {
         match self {
             Node::Leaf { bounds, .. } => bounds,
@@ -597,6 +642,29 @@ mod tests {
     }
 
     #[test]
+    fn retained_page_can_supersede_the_maximum_local_leaf() {
+        let bounds = |x| {
+            Bounds::new(
+                Point { x, y: 0.0 },
+                Size {
+                    width: 10.0,
+                    height: 10.0,
+                },
+            )
+        };
+        let mut tree = BoundsTree::default();
+        assert_eq!(tree.insert(bounds(0.0)), 1);
+        tree.extend_ordered(
+            0..2,
+            None,
+            [(bounds(0.0), 7), (bounds(40.0), 8)].into_iter(),
+        );
+        assert_eq!(tree.insert(bounds(0.0)), 8);
+        assert_eq!(tree.insert(bounds(40.0)), 9);
+        assert_eq!(tree.insert(bounds(40.0)), 10);
+    }
+
+    #[test]
     fn retained_order_pages_share_without_retaining_old_connections() {
         let bounds = |x: f32| Bounds::new(
             Point { x, y: 0.0 },
@@ -659,5 +727,27 @@ mod tests {
         }
 
         assert_eq!(retained.insert(following), expected_following_order);
+    }
+
+    #[test]
+    fn scaled_coordinate_keys_preserve_order_and_exact_bits() {
+        let values = [
+            f32::from_bits(0xffc0_0001),
+            f32::NEG_INFINITY,
+            -1.25,
+            -0.0,
+            0.0,
+            0.25,
+            f32::INFINITY,
+            f32::from_bits(0x7fc0_0001),
+        ];
+        for a in values {
+            let key = ScaledPixels(a).encode();
+            assert_eq!(ScaledPixels::decode(key).0.to_bits(), a.to_bits());
+            for b in values {
+                assert_eq!(key.cmp(&ScaledPixels(b).encode()), a.total_cmp(&b));
+            }
+        }
+        assert!(size_of::<Node<ScaledPixels>>() <= 32);
     }
 }

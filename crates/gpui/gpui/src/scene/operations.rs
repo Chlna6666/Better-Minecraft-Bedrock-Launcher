@@ -346,16 +346,16 @@ impl Operations {
         self.pending.push(operation);
     }
 
-    pub(super) fn replay_glyphs(&mut self, run: OperationRun<'_>, order: DrawOrder) -> usize {
+    pub(super) fn replay_layer_draws(&mut self, run: OperationRun<'_>, order: DrawOrder) -> usize {
         if !self.pending.is_empty() && self.pending.is_scroll_only() {
             self.finish();
         }
-        let count = self.pending.replay_glyphs(
-            run.owner.expect("nonempty glyph replay"),
+        let count = self.pending.replay_layer_draws(
+            run.owner.expect("nonempty layer replay"),
             run.start..run.end,
             order,
         );
-        // Glyphs do not change the sparse layer/blur scope table.
+        // Rebound draws stay within the same layer or blur scope.
         self.len += count;
         count
     }

@@ -1245,7 +1245,7 @@ fn ordinary_static_glyph_and_quad_replay_shares_operation_payload() {
 }
 
 #[test]
-fn flat_glyph_replay_rebinds_a_dirty_prefix_in_logical_order() {
+fn flat_layer_replay_rebinds_a_dirty_prefix_in_logical_order() {
     let glyph = monochrome_sprite(0, 1);
     let mut other = monochrome_sprite(0, 2);
     other.tile.tile_id = crate::TileId(1);
@@ -1255,11 +1255,30 @@ fn flat_glyph_replay_rebinds_a_dirty_prefix_in_logical_order() {
         content_mask: glyph.content_mask,
         ..Quad::default()
     };
+    let shadow = Shadow {
+        bounds: glyph.bounds,
+        content_mask: glyph.content_mask,
+        ..Shadow::default()
+    };
+    let image = PolychromeSprite {
+        order: 0,
+        sampling: 0,
+        grayscale: false,
+        opacity: 1.0,
+        animation_id: None,
+        bounds: glyph.bounds,
+        content_mask: glyph.content_mask,
+        corner_radii: Default::default(),
+        tile: glyph.tile,
+    };
 
     let mut previous = crate::scene::Painter::for_frame();
     previous.push_layer(layer);
+    previous.insert_primitive(shadow);
     previous.insert_primitive(other);
     previous.insert_primitive(glyph);
+    previous.insert_primitive(overlapping_quad);
+    previous.insert_primitive(image);
     previous.insert_primitive(other);
     previous.pop_layer();
     previous.finish();
@@ -1276,6 +1295,9 @@ fn flat_glyph_replay_rebinds_a_dirty_prefix_in_logical_order() {
 
     assert_ne!(replayed.monochrome_sprites[0].order, previous.monochrome_sprites[0].order);
     assert!(replayed.monochrome_sprites.iter().eq(expected.monochrome_sprites.iter()));
+    assert!(replayed.shadows.iter().eq(expected.shadows.iter()));
+    assert!(replayed.polychrome_sprites.iter().eq(expected.polychrome_sprites.iter()));
+    assert!(replayed.quads.iter().eq(expected.quads.iter()));
     assert!(replayed.paint_operations.all().matches_views(expected.paint_operations.all(), |a, b| {
         match (a, b) {
             (PaintOperationRef::StartLayer(a), PaintOperationRef::StartLayer(b)) => a == b,
@@ -1287,6 +1309,14 @@ fn flat_glyph_replay_rebinds_a_dirty_prefix_in_logical_order() {
             (
                 PaintOperationRef::Primitive(PrimitiveRef::Quad(a)),
                 PaintOperationRef::Primitive(PrimitiveRef::Quad(b)),
+            ) => a == b,
+            (
+                PaintOperationRef::Primitive(PrimitiveRef::Shadow(a)),
+                PaintOperationRef::Primitive(PrimitiveRef::Shadow(b)),
+            ) => a == b,
+            (
+                PaintOperationRef::Primitive(PrimitiveRef::PolychromeSprite(a)),
+                PaintOperationRef::Primitive(PrimitiveRef::PolychromeSprite(b)),
             ) => a == b,
             _ => false,
         }

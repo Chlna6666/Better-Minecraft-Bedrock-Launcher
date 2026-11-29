@@ -338,29 +338,38 @@ impl OperationPage {
         self.indices.push(index);
     }
 
-    /// Copy a glyph prefix in logical order into the destination's typed
-    /// payload. The source page may already have been sorted for drawing.
-    pub(super) fn replay_glyphs(
+    /// Rebind committed draw payloads to one enclosing layer. The indices
+    /// preserve logical insertion order even after the source was sorted.
+    pub(super) fn replay_layer_draws(
         &mut self,
         source: &Self,
         range: Range<usize>,
         order: DrawOrder,
     ) -> usize {
-        let mut source_indices = source.indices[range].iter();
-        let first = source_indices.next().expect("nonempty glyph replay");
-        debug_assert_eq!(first.kind(), 4);
-        let indices =
-            std::iter::once(first).chain(source_indices.take_while(|index| index.kind() == 4));
-        let sprites = Arc::get_mut(self.mono.0.get_or_insert_with(Arc::default))
-            .expect("mutable operation payload must be unique");
-        let start = sprites.len();
-        for index in indices {
-            let mut sprite = source.mono[index.slot()];
-            sprite.order = order;
-            self.indices.push(OperationIndex::new(4, sprites.len()));
-            sprites.push(sprite);
+        let start = self.indices.len();
+        let mut indices = source.indices[range].iter().peekable();
+        macro_rules! append {
+            ($kind:literal, $field:ident) => {{
+                let values = Arc::get_mut(self.$field.0.get_or_insert_with(Arc::default))
+                    .expect("mutable operation payload must be unique");
+                while let Some(index) = indices.next_if(|index| index.kind() == $kind) {
+                    let mut value = source.$field[index.slot()];
+                    value.order = order;
+                    self.indices.push(OperationIndex::new($kind, values.len()));
+                    values.push(value);
+                }
+            }};
         }
-        sprites.len() - start
+        while let Some(index) = indices.peek() {
+            match index.kind() {
+                0 => append!(0, shadows),
+                1 => append!(1, quads),
+                4 => append!(4, mono),
+                5 => append!(5, poly),
+                _ => break,
+            }
+        }
+        self.indices.len() - start
     }
 
     pub(super) fn view(&self, index: usize) -> PaintOperationRef<'_> {

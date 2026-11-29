@@ -210,20 +210,22 @@ impl Painter {
                 index = end;
                 continue;
             }
-            // GPUI Fast replays flat layers under one draw order. Here a
-            // layer already occupies one ordering-tree leaf. When a dirty
-            // prefix prevents sharing the old order, copy its glyphs directly
-            // into the pending draw page and bind them to the current layer.
-            // Committed glyphs already passed clipping with these same bounds.
+            // The enclosing layer occupies one ordering-tree leaf. Rebind
+            // a committed draw run in typed storage, keeping its logical order
+            // and the exact clips that were already admitted by the painter.
             if self.frame_builder
                 && (!retain_order || self.retained_prefix_invalid)
                 && self.blur_captures.is_empty()
+                && prev_scene.revision != 0
                 && prev_scene.animation_values.is_empty()
                 && let Some(&order) = self.layer_stack.last()
-                && matches!(operation, PaintOperationRef::Primitive(PrimitiveRef::MonochromeSprite(_)))
+                && matches!(operation, PaintOperationRef::Primitive(
+                    PrimitiveRef::Quad(_) | PrimitiveRef::Shadow(_)
+                        | PrimitiveRef::MonochromeSprite(_) | PrimitiveRef::PolychromeSprite(_)
+                ))
             {
                 let start = index - (run_end - run.len());
-                let count = self.scene.paint_operations.replay_glyphs(
+                let count = self.scene.paint_operations.replay_layer_draws(
                     run.range(start..run.len()),
                     order,
                 );
@@ -684,12 +686,10 @@ fn ordering_operations_match(current: PaintOperationRef<'_>, previous: PaintOper
             current.order() == previous.order()
                 && Painter::ordering_bounds(current) == Painter::ordering_bounds(previous)
         }
-        (PaintOperationRef::DeferredScroll(current), PaintOperationRef::DeferredScroll(previous)) => {
-            // Both operations reserve the same logical slot, with no
-            // ordinary BoundsTree leaf. Translation is not an input to
-            // ordinary DrawOrder; a changed source remains conservative.
-            current.same_source_placement_domain(previous)
-        }
+        // These slots never enter the ordinary ordering tree. Paint
+        // publication certifies the new scroll source and its compositing
+        // order independently, even when the source owner changed.
+        (PaintOperationRef::DeferredScroll(_), PaintOperationRef::DeferredScroll(_)) => true,
         (PaintOperationRef::StartLayer(current), PaintOperationRef::StartLayer(previous)) => {
             current == previous
         }
