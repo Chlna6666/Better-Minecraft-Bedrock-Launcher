@@ -471,6 +471,7 @@ pub(in crate::core::levilamina) fn install_packages(
             tracing::warn!(package = %package.id.display(), "忽略 Lip 生命周期脚本");
         }
         let mut retained = BTreeSet::new();
+        let mut identities = BTreeMap::new();
         let mut previous = BTreeMap::new();
         let mut previous_preserve = Vec::new();
         let mut explicit = package.explicit;
@@ -552,16 +553,20 @@ pub(in crate::core::levilamina) fn install_packages(
                 }
                 let entry_index = group[0].0;
                 matches.clear();
-                if targets.len() == 1 {
+                let mut compared_identity = if targets.len() == 1 {
                     let target = &targets[0];
                     if target.existing {
-                        matches.push(reader.matches(entry_index, &target.destination)?);
+                        let identity = reader.matches_identified(entry_index, &target.destination)?;
+                        matches.push(identity.is_some());
+                        identity
+                    } else {
+                        None
                     }
                 } else {
                     let existing = targets.iter().filter(|target| target.existing)
                         .map(|target| target.destination.as_path()).collect::<Vec<_>>();
-                    reader.matches_many(entry_index, &existing, &mut matches)?;
-                }
+                    reader.matches_many(entry_index, &existing, &mut matches)?
+                };
                 let mut compared = matches.iter().copied();
                 let mut first_staged: Option<PathBuf> = None;
                 for target in targets.drain(..) {
@@ -578,6 +583,10 @@ pub(in crate::core::levilamina) fn install_packages(
                             } else {
                                 adopted += 1;
                                 owners.insert(target.path_key, id.clone());
+                            }
+                            if !is_preserved(Path::new(&target.path), preserve) {
+                                let identity = compared_identity.as_ref().ok_or("Lip 比较缺少内容摘要")?;
+                                identities.insert(target.path.clone(), identity.clone());
                             }
                             retained.insert(target.path);
                             continue;
@@ -603,11 +612,19 @@ pub(in crate::core::levilamina) fn install_packages(
                         // destinations together. Reuse the decoded bytes only.
                         fs::copy(first, &staged).map_err(|error| error.to_string())?;
                     } else {
-                        reader.stage(entry_index, &staged)?;
+                        let identity = reader.stage(entry_index, &staged)?;
+                        if compared_identity.as_ref().is_some_and(|previous| previous != &identity) {
+                            return Err("Lip 资产在比较和暂存期间发生变化".to_string());
+                        }
+                        compared_identity = Some(identity);
                         first_staged = Some(staged.clone());
                     }
                     owners.insert(target.path_key, id.clone());
                     transaction.set(target.path.clone(), Some(staged));
+                    if !is_preserved(Path::new(&target.path), preserve) {
+                        let identity = compared_identity.as_ref().ok_or("Lip 暂存缺少内容摘要")?;
+                        identities.insert(target.path.clone(), identity.clone());
+                    }
                     retained.insert(target.path);
                 }
             }
@@ -624,6 +641,7 @@ pub(in crate::core::levilamina) fn install_packages(
                 // checks. Retire the recognized old descriptor in the journal.
                 transaction.set(legacy.to_owned(), None);
                 retained.remove(legacy);
+                identities.remove(legacy);
             }
         }
         tracing::debug!(package = %package.id.display(), adopted, unchanged, "Lip 文件增量计划");
@@ -638,6 +656,7 @@ pub(in crate::core::levilamina) fn install_packages(
             manifest_format: Some(package.manifest.format_version),
             manifest_label: Some(package.variant.label.clone()),
             source_commit: package.manifest.source_commit,
+            identities,
         });
     }
     lock.format_version = 1;
@@ -1129,6 +1148,7 @@ mod removal_tests {
                 manifest_format: None,
                 manifest_label: None,
                 source_commit: None,
+                identities: BTreeMap::new(),
             }],
         };
         assert!(validate_loader_removal(&lock).is_err());
@@ -1157,6 +1177,7 @@ mod role_tests {
             manifest_format: Some(format),
             manifest_label: Some("client".into()),
             source_commit: None,
+            identities: BTreeMap::new(),
         }
     }
 
@@ -1242,6 +1263,7 @@ mod package_removal_tests {
             manifest_format: Some(4),
             manifest_label: Some(variant.into()),
             source_commit: None,
+            identities: BTreeMap::new(),
         }
     }
 
@@ -1294,6 +1316,7 @@ mod canonical_lock_tests {
             manifest_format: Some(4),
             manifest_label: Some(String::new()),
             source_commit: None,
+            identities: BTreeMap::new(),
         }
     }
 
@@ -1358,6 +1381,7 @@ mod directory_removal_tests {
                 manifest_format: Some(4),
                 manifest_label: Some(String::new()),
                 source_commit: None,
+                identities: BTreeMap::new(),
             }],
         };
         fs::write(root.path().join(LOCK_FILE_NAME), serde_json::to_vec(&lock).unwrap())

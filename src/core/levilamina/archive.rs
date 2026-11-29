@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use zip::ZipArchive;
 
 use super::lip::{AssetPlacement, PlacementKind};
+use super::identity::{FileIdentity, IdentityReader};
 
 pub(super) struct ZipPlan {
     entries: Vec<(usize, PathBuf)>,
@@ -128,27 +129,53 @@ impl AssetReader {
         index: usize,
         targets: &[&Path],
         matches: &mut Vec<bool>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<FileIdentity>, String> {
         const MAX_OPEN_TARGETS: usize = 16;
         matches.clear();
+        let mut identity = None;
         for batch in targets.chunks(MAX_OPEN_TARGETS) {
-            self.read(index, |source, size| reader_matches_many(source, size, batch, matches))?;
+            self.read(index, |source, size| {
+                let start = matches.len();
+                if identity.is_some() {
+                    reader_matches_many(source, size, batch, matches)?;
+                } else {
+                    let mut reader = IdentityReader::new(source);
+                    reader_matches_many(&mut reader, size, batch, matches)?;
+                    if matches[start..].iter().any(|matched| *matched) {
+                        identity = Some(reader.finish());
+                    }
+                }
+                Ok(())
+            })?;
         }
-        Ok(())
+        Ok(identity)
     }
 
-    pub(super) fn stage(&mut self, index: usize, target: &Path) -> Result<(), String> {
+    pub(super) fn matches_identified(&mut self, index: usize, target: &Path) -> Result<Option<FileIdentity>, String> {
+        self.read(index, |source, size| {
+            let mut reader = IdentityReader::new(source);
+            if reader_matches(&mut reader, size, target)? {
+                Ok(Some(reader.finish()))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    pub(super) fn stage(&mut self, index: usize, target: &Path) -> Result<FileIdentity, String> {
         self.read(index, |source, size| {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|error| error.to_string())?;
             }
             let file = File::create(target).map_err(|error| error.to_string())?;
             let mut writer = BufWriter::new(file);
-            let written = io::copy(source, &mut writer).map_err(|error| error.to_string())?;
+            let mut reader = IdentityReader::new(source);
+            let written = io::copy(&mut reader, &mut writer).map_err(|error| error.to_string())?;
             if written != size {
                 return Err(format!("Lip 资产长度不匹配: {}", target.display()));
             }
-            writer.flush().map_err(|error| error.to_string())
+            writer.flush().map_err(|error| error.to_string())?;
+            Ok(reader.finish())
         })
     }
 }

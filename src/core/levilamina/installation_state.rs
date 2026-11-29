@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use super::identity::{FileIdentity, IdentityReader};
 use std::path::{Path, PathBuf};
 use std::fs::{self, File, OpenOptions};
 
@@ -65,6 +66,69 @@ pub async fn registrations(game_directory: PathBuf) -> Result<Vec<PackageRegistr
     }).await?
 }
 
+/// Explicit verification only. Preserved and historical unrecorded files
+/// remain distinct from verified immutable package content.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct IntegrityReport {
+    pub verified: usize,
+    pub preserved: usize,
+    pub unrecorded: Vec<String>,
+    pub missing: Vec<String>,
+    pub modified: Vec<String>,
+}
+
+pub async fn verify_package(game_directory: PathBuf, package_id: String) -> Result<IntegrityReport, String> {
+    let id = PackageId::parse(&package_id)?;
+    crate::tasks::runtime::blocking::run_io(move || verify_package_sync(&game_directory, &id)).await?
+}
+
+fn verify_package_sync(root: &Path, id: &PackageId) -> Result<IntegrityReport, String> {
+    let _guard = lock_workspace(root)?;
+    if transaction::is_pending(root)? {
+        return Err("Lip 安装事务尚未完成".to_string());
+    }
+    let lock = read_lock(root)?;
+    let mut packages = lock.packages.iter().filter(|package| {
+        package.package_id.eq_ignore_ascii_case(&id.path) && package.variant == id.variant
+    });
+    let package = packages.next().ok_or("未登记的 Lip 包")?;
+    if packages.next().is_some() {
+        return Err("Lip 包身份重复".to_string());
+    }
+    let mut report = IntegrityReport::default();
+    for relative in &package.files {
+        if super::archive::is_preserved(Path::new(relative), &package.preserve) {
+            report.preserved += 1;
+            continue;
+        }
+        let path = safe_locked_path(root, relative)?;
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                report.missing.push(relative.clone());
+                continue;
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let Some(expected) = package.identities.get(relative) else {
+            report.unrecorded.push(relative.clone());
+            continue;
+        };
+        if file.metadata().map_err(|error| error.to_string())?.len() != expected.size {
+            report.modified.push(relative.clone());
+            continue;
+        }
+        let mut reader = IdentityReader::new(file);
+        std::io::copy(&mut reader, &mut std::io::sink()).map_err(|error| error.to_string())?;
+        if reader.finish() == *expected {
+            report.verified += 1;
+        } else {
+            report.modified.push(relative.clone());
+        }
+    }
+    Ok(report)
+}
+
 const LOCK_FILE_NAME: &str = ".bmcbl-levilamina-lock.json";
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -117,6 +181,8 @@ struct LockedPackage {
     manifest_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    identities: BTreeMap<String, FileIdentity>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -388,7 +454,14 @@ fn read_snapshot(game_directory: &Path) -> Result<InstallSnapshot, String> {
         }
         let mut files_present = true;
         for relative_path in &package.files {
-            if !safe_locked_path(game_directory, relative_path)?.is_file() {
+            let path = safe_locked_path(game_directory, relative_path)?;
+            let Ok(metadata) = fs::metadata(&path) else {
+                files_present = false;
+                break;
+            };
+            if !metadata.is_file()
+                || package.identities.get(relative_path).is_some_and(|identity| metadata.len() != identity.size)
+            {
                 files_present = false;
                 break;
             }
