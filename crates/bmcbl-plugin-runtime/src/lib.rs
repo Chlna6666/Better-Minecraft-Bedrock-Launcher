@@ -20,6 +20,7 @@ pub mod context;
 mod app_services;
 pub mod engine;
 pub mod execution;
+mod logging;
 pub mod policy;
 pub mod sandbox;
 mod view;

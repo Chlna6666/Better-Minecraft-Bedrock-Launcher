@@ -439,7 +439,22 @@ interface types {
 interface host-log {
     use types.{log-level};
 
+    /// Emits a line under the plugin's base target, `plugin::<plugin-id>`.
+    /// The host binds the id from the manifest; the guest cannot choose it.
     log: func(level: log-level, message: string);
+
+    /// Emits a line under `plugin::<plugin-id>::<module>`.
+    ///
+    /// `module` is one to four `::`-separated segments of lowercase ASCII
+    /// letters, digits, `-` and `_` (64 bytes at most). The host treats an
+    /// invalid module as the base target instead of accepting a full target,
+    /// so a guest can name its own submodules but never forge host targets.
+    log-with-module: func(level: log-level, module: string, message: string);
+
+    /// Returns whether the host filter would record `(level, module)`.
+    /// The filter is fixed for the process run; guests may cache the answer
+    /// per module and level to skip formatting disabled lines.
+    is-log-enabled: func(level: log-level, module: string) -> bool;
 }
 
 interface host-toast {

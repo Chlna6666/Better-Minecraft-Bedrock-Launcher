@@ -360,8 +360,69 @@ impl PluginEvent {
 // `plugin-error` 对应的生成类型，无需任何编解码/重试逻辑。
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// 过滤结果按 (module, level) 缓存的条数上限；模块名由插件代码固定，
+/// 超出上限时只退化为每次向宿主查询，不影响正确性。
+const LOG_FILTER_CACHE_LIMIT: usize = 128;
+
+thread_local! {
+    static LOG_FILTER_CACHE: std::cell::RefCell<
+        std::collections::HashMap<String, [Option<bool>; 4]>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn log_level_index(level: LogLevel) -> usize {
+    match level {
+        LogLevel::Debug => 0,
+        LogLevel::Info => 1,
+        LogLevel::Warn => 2,
+        LogLevel::Error => 3,
+    }
+}
+
 pub fn log(level: LogLevel, message: impl AsRef<str>) {
-    host_log::log(level, message.as_ref());
+    log_with_module(level, "", message);
+}
+
+/// Emits a line under `plugin::<plugin-id>::<module>`.
+///
+/// `module` is one to four `::`-separated segments of lowercase ASCII letters,
+/// digits, `-` and `_`. The host binds the plugin id from the manifest, so a
+/// plugin can name its own submodules but cannot forge `bmcbl::*`, `gpui::*`
+/// or another plugin's target; invalid modules fall back to the base target.
+pub fn log_with_module(level: LogLevel, module: &str, message: impl AsRef<str>) {
+    if !is_log_enabled(level, module) {
+        return;
+    }
+    emit_log(level, module, message.as_ref());
+}
+
+/// Returns whether the host filter records `(level, module)`.
+///
+/// The filter is fixed for the process run, so the SDK caches one answer per
+/// module and level. Check this before formatting a line the host would drop.
+pub fn is_log_enabled(level: LogLevel, module: &str) -> bool {
+    LOG_FILTER_CACHE.with(|cache| {
+        let index = log_level_index(level);
+        if let Some(enabled) = cache.borrow().get(module).and_then(|levels| levels[index]) {
+            return enabled;
+        }
+        let enabled = host_log::is_log_enabled(level, module);
+        let mut cache = cache.borrow_mut();
+        if cache.len() < LOG_FILTER_CACHE_LIMIT || cache.contains_key(module) {
+            cache.entry(module.to_owned()).or_insert([None; 4])[index] = Some(enabled);
+        }
+        enabled
+    })
+}
+
+/// 派发已经格式化好的日志；宏在格式化前已经调用 `is_log_enabled`。
+#[doc(hidden)]
+pub fn emit_log(level: LogLevel, module: &str, message: &str) {
+    if module.is_empty() {
+        host_log::log(level, message);
+    } else {
+        host_log::log_with_module(level, module, message);
+    }
 }
 
 pub fn log_debug(message: impl AsRef<str>) {
@@ -1852,30 +1913,62 @@ macro_rules! toast {
 
 #[macro_export]
 macro_rules! log_debug {
-    ($($arg:tt)*) => {
-        $crate::log_debug(format!($($arg)*))
-    };
+    (module: $module:expr, $($arg:tt)*) => {{
+        let module = $module;
+        if $crate::is_log_enabled($crate::LogLevel::Debug, module) {
+            $crate::emit_log($crate::LogLevel::Debug, module, &format!($($arg)*))
+        }
+    }};
+    ($($arg:tt)*) => {{
+        if $crate::is_log_enabled($crate::LogLevel::Debug, "") {
+            $crate::emit_log($crate::LogLevel::Debug, "", &format!($($arg)*))
+        }
+    }};
 }
 
 #[macro_export]
 macro_rules! log_info {
-    ($($arg:tt)*) => {
-        $crate::log_info(format!($($arg)*))
-    };
+    (module: $module:expr, $($arg:tt)*) => {{
+        let module = $module;
+        if $crate::is_log_enabled($crate::LogLevel::Info, module) {
+            $crate::emit_log($crate::LogLevel::Info, module, &format!($($arg)*))
+        }
+    }};
+    ($($arg:tt)*) => {{
+        if $crate::is_log_enabled($crate::LogLevel::Info, "") {
+            $crate::emit_log($crate::LogLevel::Info, "", &format!($($arg)*))
+        }
+    }};
 }
 
 #[macro_export]
 macro_rules! log_warn {
-    ($($arg:tt)*) => {
-        $crate::log_warn(format!($($arg)*))
-    };
+    (module: $module:expr, $($arg:tt)*) => {{
+        let module = $module;
+        if $crate::is_log_enabled($crate::LogLevel::Warn, module) {
+            $crate::emit_log($crate::LogLevel::Warn, module, &format!($($arg)*))
+        }
+    }};
+    ($($arg:tt)*) => {{
+        if $crate::is_log_enabled($crate::LogLevel::Warn, "") {
+            $crate::emit_log($crate::LogLevel::Warn, "", &format!($($arg)*))
+        }
+    }};
 }
 
 #[macro_export]
 macro_rules! log_error {
-    ($($arg:tt)*) => {
-        $crate::log_error(format!($($arg)*))
-    };
+    (module: $module:expr, $($arg:tt)*) => {{
+        let module = $module;
+        if $crate::is_log_enabled($crate::LogLevel::Error, module) {
+            $crate::emit_log($crate::LogLevel::Error, module, &format!($($arg)*))
+        }
+    }};
+    ($($arg:tt)*) => {{
+        if $crate::is_log_enabled($crate::LogLevel::Error, "") {
+            $crate::emit_log($crate::LogLevel::Error, "", &format!($($arg)*))
+        }
+    }};
 }
 
 #[macro_export]
@@ -1921,7 +2014,7 @@ pub mod prelude {
         current_unix_ms, default_style, download_resource, emit_event, finish_task,
         http_get_text, icon, image, image_options, invalidate, invalidate_all,
         invalidate_injection, invalidate_page, is_dark_mode, link, link_tooltip,
-        log, log_debug, log_error, log_info, log_warn, navigate, navigate_page,
+        log, log_debug, log_error, log_info, log_warn, log_with_module, is_log_enabled, navigate, navigate_page,
         navigate_path, open_external_url, open_modal, open_window, option, plugin_actions,
         plugin_error, plugin_metadata, progress, read_clipboard_text, read_config,
         read_resource_bytes, read_resource_text, register_service,

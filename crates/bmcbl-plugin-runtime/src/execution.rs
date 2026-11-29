@@ -31,6 +31,7 @@ use crate::bindings::bmcbl::plugin::types::{
 };
 use crate::context::{PluginCallInfo, PluginEffect, PluginHostContext, PluginInitState, PluginRenderContext};
 use crate::engine::{ComponentArtifact, EntryTimeout, PluginEngine};
+use crate::logging::PluginLog;
 use crate::policy::PluginPolicy;
 use crate::sandbox::{
     PluginResourceLimiter, storage_snapshot_next_used_bytes, validate_storage_key,
@@ -59,6 +60,7 @@ pub struct PluginState {
     render_context: Option<PluginRenderContext>,
     stderr_pipe: MemoryOutputPipe,
     stderr_reported: usize,
+    log: PluginLog,
 }
 
 impl WasiView for PluginState {
@@ -90,19 +92,16 @@ impl PluginState {
         ))
     }
 
-    fn push_log(&mut self, level: LogLevel, message: String) {
+    fn push_log(&mut self, level: LogLevel, module: &str, message: String) {
+        if !self.log.emit(level, module, &message) {
+            return;
+        }
         let plugin_id = self.policy.plugin_id.clone();
         self.effects.push(PluginEffect::Log {
-            plugin_id: plugin_id.clone(),
+            plugin_id,
             level,
-            message: message.clone(),
+            message,
         });
-        match level {
-            LogLevel::Debug => tracing::debug!(plugin_id = %plugin_id, "{message}"),
-            LogLevel::Info => tracing::info!(plugin_id = %plugin_id, "{message}"),
-            LogLevel::Warn => tracing::warn!(plugin_id = %plugin_id, "{message}"),
-            LogLevel::Error => tracing::error!(plugin_id = %plugin_id, "{message}"),
-        }
     }
 }
 
@@ -112,7 +111,15 @@ impl PluginState {
 
 impl HostLog for PluginState {
     fn log(&mut self, level: LogLevel, message: String) {
-        self.push_log(level, message);
+        self.push_log(level, "", message);
+    }
+
+    fn log_with_module(&mut self, level: LogLevel, module: String, message: String) {
+        self.push_log(level, &module, message);
+    }
+
+    fn is_log_enabled(&mut self, level: LogLevel, module: String) -> bool {
+        self.log.is_enabled(level, &module)
     }
 }
 
@@ -506,10 +513,12 @@ impl PluginExecution {
     ) -> anyhow::Result<Self> {
         let stderr_pipe = MemoryOutputPipe::new(STDERR_CAPTURE_BYTES);
         let wasi_ctx = WasiCtxBuilder::new().stderr(stderr_pipe.clone()).build();
+        let log = PluginLog::new(&policy.plugin_id);
 
         let state = PluginState {
             limiter: PluginResourceLimiter::default(),
             policy,
+            log,
             wasi_table: ResourceTable::new(),
             wasi_ctx,
             context,
@@ -707,7 +716,7 @@ impl PluginExecution {
         // 按行拆分，避免一条日志吞下整段 stderr。
         for line in String::from_utf8_lossy(fresh).lines() {
             if !line.trim().is_empty() {
-                state.push_log(LogLevel::Info, format!("[stderr] {line}"));
+                state.push_log(LogLevel::Info, "stderr", format!("[stderr] {line}"));
             }
         }
         state.stderr_reported = contents.len();

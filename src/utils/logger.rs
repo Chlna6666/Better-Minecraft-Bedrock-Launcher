@@ -32,7 +32,7 @@ const LOG_THROTTLE_WINDOW: Duration = Duration::from_secs(3);
 const LOG_THROTTLE_RETENTION: Duration = Duration::from_secs(120);
 const LOG_THROTTLE_CLEANUP_INTERVAL: Duration = Duration::from_secs(15);
 const LOG_THROTTLE_MAX_TRACKED: usize = 4096;
-const DEBUG_LOG_FILTER: &str = "bmcbl=debug,bmcbl::ui::window::map_viewer=debug,bedrock_leveldb=info,bedrock_world=debug,bedrock_map_render=debug,gpui=debug,reqwest=info,hyper=warn,hyper_util=warn,h2=warn,rustls=warn,info";
+const DEBUG_LOG_FILTER: &str = "bmcbl=debug,bmcbl::ui::window::map_viewer=debug,bedrock_leveldb=info,bedrock_world=debug,bedrock_map_render=debug,gpui=debug,plugin=debug,reqwest=info,hyper=warn,hyper_util=warn,h2=warn,rustls=warn,info";
 
 static LOG_THROTTLE_STATE: Lazy<Mutex<LogThrottleState>> =
     Lazy::new(|| Mutex::new(LogThrottleState::default()));
@@ -429,7 +429,12 @@ pub fn init_logging(
         .with_writer(log_writer);
 
     let default_filter = default_log_filter(debug_enabled, gpui_trace_enabled);
-    let filter = EnvFilter::new(default_filter);
+    // An explicit RUST_LOG replaces the preset so operators can scope plugin
+    // namespaces, e.g. `RUST_LOG=info,plugin::worldport=debug`.
+    let filter = match std::env::var("RUST_LOG") {
+        Ok(directives) if !directives.trim().is_empty() => EnvFilter::new(directives),
+        _ => EnvFilter::new(default_filter),
+    };
 
     let registry = tracing_subscriber::registry()
         .with(filter) // 根据配置设置日志级别
@@ -461,6 +466,7 @@ mod tests {
     fn debug_log_filter_uses_current_crate_target() {
         assert!(DEBUG_LOG_FILTER.contains("bmcbl=debug"));
         assert!(DEBUG_LOG_FILTER.contains("bmcbl::ui::window::map_viewer=debug"));
+        assert!(DEBUG_LOG_FILTER.contains("plugin=debug"));
         assert!(DEBUG_LOG_FILTER.contains("bedrock_leveldb=info"));
         assert!(!DEBUG_LOG_FILTER.contains("bedrock_leveldb=trace"));
         assert!(!DEBUG_LOG_FILTER.contains("BMCBL=debug"));
