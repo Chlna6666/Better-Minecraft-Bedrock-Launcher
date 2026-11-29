@@ -93,3 +93,13 @@ fn peeditor_dependency_is_ignored() {
         "github.com/LiteLDev/PeEditor"
     ));
 }
+
+#[test]
+fn asset_cache_identity_distinguishes_release_urls_and_versions() {
+    let url = "https://example.com/client.zip";
+    let name = asset_cache_name(url, "1.0.0");
+    assert_eq!(name, asset_cache_name(url, "1.0.0"));
+    assert_ne!(name, asset_cache_name("https://example.com/server.zip", "1.0.0"));
+    assert_ne!(name, asset_cache_name(url, "1.0.1"));
+    assert_eq!(name.len(), 72);
+}

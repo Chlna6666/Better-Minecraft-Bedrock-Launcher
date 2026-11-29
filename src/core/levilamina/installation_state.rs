@@ -269,6 +269,9 @@ fn read_lock(game_directory: &Path) -> Result<InstallLock, String> {
         std::fs::read(&path).map_err(|error| format!("读取 LeviLamina 锁文件失败: {error}"))?;
     let lock: InstallLock = serde_json::from_slice(&bytes)
         .map_err(|error| format!("解析 LeviLamina 锁文件失败: {error}"))?;
+    if lock.format_version == 0 && lock.packages.is_empty() {
+        return Ok(InstallLock::default());
+    }
     if lock.format_version != 1 {
         return Err(format!("不支持的 LeviLamina 安装记录格式: {}", lock.format_version));
     }

@@ -1,5 +1,8 @@
 use crate::tasks::TaskStage;
+use std::collections::HashMap;
 use std::future::Future;
+
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -270,6 +273,7 @@ async fn run_install(
     // is still downloading/extracting, so the two transfers overlap instead of
     // serializing behind each other.
     let mut downloaded: Vec<(ResolvedPackage, Vec<DownloadedAsset>)> = Vec::new();
+    let mut asset_cache = HashMap::new();
     for package in ordered {
         wait_operation_active(updates).await?;
         if package.disposition == PackageDisposition::Reuse {
@@ -301,7 +305,7 @@ async fn run_install(
                 },
             );
         }
-        let assets = download_package_assets(package, updates).await?;
+        let assets = download_package_assets(package, updates, &mut asset_cache).await?;
         if let Some(updates) = updates {
             task_manager::update_progress(
                 &updates.borrow().operation_id,
@@ -428,9 +432,10 @@ pub(super) struct DownloadedAsset {
 async fn download_package_assets(
     package: &ResolvedPackage,
     updates: Option<&watch::Sender<LeviLaminaInstallSnapshot>>,
+    cache: &mut HashMap<String, PathBuf>,
 ) -> Result<Vec<DownloadedAsset>, String> {
     let mut assets = Vec::new();
-    for (asset_index, asset) in package.variant.assets.iter().enumerate() {
+    for asset in &package.variant.assets {
         let archive_path = match asset.kind {
             AssetKind::Self_ => {
                 let repository = github_repository(&package.id.path)?;
@@ -438,10 +443,10 @@ async fn download_package_assets(
                     "https://github.com/{repository}/archive/refs/tags/v{}.zip",
                     package.manifest.version
                 );
-                download_asset(&url, package, asset_index, updates).await?
+                download_asset(&url, package, updates, cache).await?
             }
             AssetKind::Zip | AssetKind::Uncompressed | AssetKind::Mcmod => {
-                download_asset_urls(&asset.urls, package, asset_index, updates).await?
+                download_asset_urls(&asset.urls, package, updates, cache).await?
             }
             AssetKind::Tar | AssetKind::Tgz => {
                 return Err(format!(
@@ -467,13 +472,13 @@ async fn download_package_assets(
 async fn download_asset_urls(
     urls: &[String],
     package: &ResolvedPackage,
-    asset_index: usize,
     updates: Option<&watch::Sender<LeviLaminaInstallSnapshot>>,
+    cache: &mut HashMap<String, PathBuf>,
 ) -> Result<PathBuf, String> {
     let mut errors = Vec::new();
     for url in urls {
         let rendered = render_template(url, &package.manifest);
-        match download_asset(&rendered, package, asset_index, updates).await {
+        match download_asset(&rendered, package, updates, cache).await {
             Ok(path) => return Ok(path),
             Err(error) => errors.push(error),
         }
@@ -488,20 +493,16 @@ async fn download_asset_urls(
 async fn download_asset(
     url: &str,
     package: &ResolvedPackage,
-    asset_index: usize,
     updates: Option<&watch::Sender<LeviLaminaInstallSnapshot>>,
+    cache: &mut HashMap<String, PathBuf>,
 ) -> Result<PathBuf, String> {
-    let file_name = format!(
-        "lip-{}-{}-{asset_index}.zip",
-        package
-            .id
-            .path
-            .replace(|character: char| !character.is_ascii_alphanumeric(), "-"),
-        package.manifest.version
-    );
+    let file_name = asset_cache_name(url, &package.manifest.version);
+    if let Some(path) = cache.get(&file_name) {
+        return Ok(path.clone());
+    }
     let task_id = crate::downloads::api::download_resource(
         url.to_string(),
-        file_name,
+        file_name.clone(),
         None,
         Some(false),
         None,
@@ -523,7 +524,17 @@ async fn download_asset(
         );
     }
     let snapshot = task_manager::wait_for_task(&task_id).await?;
-    require_download_path(&snapshot).map(PathBuf::from)
+    let path = PathBuf::from(require_download_path(&snapshot)?);
+    cache.insert(file_name, path.clone());
+    Ok(path)
+}
+
+fn asset_cache_name(url: &str, version: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(version.as_bytes());
+    digest.update([0]);
+    digest.update(url.as_bytes());
+    format!("lip-{:x}.zip", digest.finalize())
 }
 
 fn require_download_path(snapshot: &TaskSnapshot) -> Result<String, String> {

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter};
 use std::path::{Component, Path, PathBuf};
@@ -46,8 +47,20 @@ pub(super) fn plan_zip(
     }) {
         return Err("Lip 资产缺少 place 指定的源文件或目录".to_string());
     }
-    // Placement order is significant: later placements overwrite earlier ones.
-    Ok(ZipPlan { entries: planned.into_iter().flatten().collect() })
+    // Last placement wins. Resolve it before decompression so overlapping
+    // placements never write the same destination repeatedly.
+    let mut destinations = BTreeMap::new();
+    for (index, path) in planned.into_iter().flatten() {
+        let key = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        if let Some((_, previous)) = destinations.insert(key, (index, path.clone()))
+            && previous != path
+        {
+            return Err(format!("Lip ZIP 资产存在大小写路径冲突: {}", path.display()));
+        }
+    }
+    let mut entries = destinations.into_values().collect::<Vec<_>>();
+    entries.sort_unstable_by_key(|(index, _)| *index);
+    Ok(ZipPlan { entries })
 }
 
 fn open_zip(path: &Path) -> Result<ZipArchive<BufReader<File>>, String> {
