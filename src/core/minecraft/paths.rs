@@ -213,30 +213,38 @@ pub fn resolve_game_target_parent(
     resolve_target_parent(options, target.name(), is_shared_preferred)
 }
 
-fn read_version_redirection_enabled(version_name: &str) -> Option<bool> {
-    let config_path = crate::utils::file_ops::bmcbl_subdir("versions")
-        .join(version_name)
-        .join("config.json");
-    let content = fs::read_to_string(config_path).ok()?;
+fn read_version_redirection_enabled(instance_directory: &Path) -> Option<bool> {
+    let content = fs::read_to_string(instance_directory.join("config.json")).ok()?;
     let value = serde_json::from_str::<Value>(&content).ok()?;
     value.get("enable_redirection").and_then(Value::as_bool)
 }
 
 pub fn normalize_game_path_options(options: &GamePathOptions) -> GamePathOptions {
     let mut normalized = options.clone();
-    if let Some(enable_redirection) = read_version_redirection_enabled(&options.version_name) {
+    let instance_directory =
+        crate::utils::file_ops::bmcbl_subdir("versions").join(&options.version_name);
+    if let Some(enable_redirection) = read_version_redirection_enabled(&instance_directory) {
         normalized.enable_isolation = enable_redirection;
     }
     normalized
 }
 
-/// 获取游戏的根目录
+/// 获取游戏的根目录，并以磁盘上的实例配置为准。
+///
+/// 会在解析前重新读取实例 `config.json`，`options.enable_isolation` 可能被覆盖。
+/// 不能读取磁盘的调用方（渲染、输入）应使用 [`game_root`] 并自行提供已解析的隔离标记。
+///
 /// UWP: .../LocalState
 /// GDK: .../Users/<uid> (如果不传uid，返回上一级 Users)
 /// Linux GDK: .../prefixes/<ver>/pfx/drive_c/users/steamuser/AppData/Roaming/...
 /// Isolation: .../versions/<ver>/Minecraft Bedrock/...
 pub fn resolve_game_root(options: &GamePathOptions) -> Option<PathBuf> {
     let options = normalize_game_path_options(options);
+    game_root(&options)
+}
+
+/// 按 `options` 中已给出的字段直接推导游戏根目录，不读取实例配置。
+pub fn game_root(options: &GamePathOptions) -> Option<PathBuf> {
     if options.enable_isolation {
         let root = crate::utils::file_ops::bmcbl_subdir("versions")
             .join(&options.version_name)
@@ -291,7 +299,7 @@ pub fn resolve_game_root(options: &GamePathOptions) -> Option<PathBuf> {
 /// 实际上我们传入 "minecraftWorlds", "resource_packs" 这种顶层名称
 pub fn scan_game_dirs(options: &GamePathOptions, target_dir_name: &str) -> Vec<PathBuf> {
     let options = normalize_game_path_options(options);
-    let root = match resolve_game_root(&options) {
+    let root = match game_root(&options) {
         Some(p) => p,
         None => return vec![],
     };
@@ -364,7 +372,7 @@ pub fn resolve_target_parent(
     is_shared_preferred: bool,
 ) -> Option<PathBuf> {
     let options = normalize_game_path_options(options);
-    let root = resolve_game_root(&options)?;
+    let root = game_root(&options)?;
 
     match options.build_type {
         BuildType::Uwp => Some(com_mojang_dir(&root).join(target_dir_name)),
@@ -435,6 +443,51 @@ mod tests {
         assert_eq!(GameTargetDir::SkinPacks.name(), "skin_packs");
         assert_eq!(GameTargetDir::Screenshots.name(), "Screenshots");
         assert_eq!(GameTargetDir::MinecraftPe.name(), "minecraftpe");
+    }
+
+    #[test]
+    fn version_redirection_reads_instance_config_before_resolving() {
+        let directory = unique_temp_dir("bmcbl-version-redirection");
+        std::fs::create_dir_all(&directory)
+            .unwrap_or_else(|error| panic!("create instance directory: {error}"));
+        let write_config = |content: &str| {
+            std::fs::write(directory.join("config.json"), content)
+                .unwrap_or_else(|error| panic!("write instance config: {error}"));
+        };
+
+        write_config(r#"{"enable_redirection": true}"#);
+        assert_eq!(read_version_redirection_enabled(&directory), Some(true));
+
+        write_config(r#"{"enable_redirection": false}"#);
+        assert_eq!(read_version_redirection_enabled(&directory), Some(false));
+
+        write_config(r#"{"enable_redirection": "false"}"#);
+        assert_eq!(read_version_redirection_enabled(&directory), None);
+
+        if let Err(error) = std::fs::remove_dir_all(&directory) {
+            eprintln!("cleanup test instance {}: {error}", directory.display());
+        }
+    }
+
+    #[test]
+    fn game_root_applies_only_the_supplied_isolation_flag() {
+        let version_name = "bmcbl-games-root-purity";
+        let isolated = crate::utils::file_ops::bmcbl_subdir("versions")
+            .join(version_name)
+            .join("Minecraft Bedrock");
+        let options = |enable_isolation| GamePathOptions {
+            build_type: BuildType::Uwp,
+            edition: Edition::Release,
+            version_name: version_name.to_string(),
+            enable_isolation,
+            user_id: None,
+            allow_shared_fallback: false,
+        };
+
+        assert_eq!(game_root(&options(true)), Some(isolated.clone()));
+        // 该实例没有 config.json，归一化不会改变隔离标记。
+        assert_eq!(resolve_game_root(&options(true)), Some(isolated.clone()));
+        assert_ne!(game_root(&options(false)), Some(isolated));
     }
 
     #[test]

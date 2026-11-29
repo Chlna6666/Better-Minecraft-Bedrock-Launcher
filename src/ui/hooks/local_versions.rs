@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tracing::{info, warn};
 
-use crate::core::minecraft::paths::{BuildType, Edition, GamePathOptions, resolve_game_root};
+use crate::core::minecraft::paths::{BuildType, Edition, GamePathOptions, game_root};
 use crate::core::version::launch_versions::{self, LaunchVersionEntry};
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::local_versions::LocalVersionsState;
@@ -234,7 +234,7 @@ pub fn seed(versions: &[LaunchVersionEntry], cx: &mut App) {
 
     let cache_task = gpui_tokio::Tokio::spawn_result(cx, async move {
         crate::tasks::runtime::blocking::run_io(move || {
-            prime_version_isolation_cache(&versions_for_cache);
+            prime_version_runtime_cache(&versions_for_cache);
         })
         .await
         .map_err(anyhow::Error::msg)?;
@@ -342,7 +342,7 @@ pub fn ensure_loaded(refresh: VersionRefresh, cx: &mut App) {
         let versions: Arc<[LaunchVersionEntry]> = Arc::from(versions);
         let versions_for_cache = versions.clone();
         if let Err(error) = crate::tasks::runtime::blocking::run_io(move || {
-            prime_version_isolation_cache(&versions_for_cache);
+            prime_version_runtime_cache(&versions_for_cache);
         })
         .await
         {
@@ -461,12 +461,26 @@ pub fn channel_label(_i18n: &I18n, name: &str) -> SharedString {
     }
 }
 
-/// Render-time isolation lookup cache.
+/// Render-time local-version runtime cache.
 ///
-/// Disk metadata/read/JSON parsing is intentionally excluded from this path. Local-version
-/// refresh primes the complete cache on the blocking I/O pool before publishing the new version
-/// snapshot, so render/input work is reduced to one in-memory lookup.
-static VERSION_ISOLATION_CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+/// Disk reads, JSON parsing and path joining are intentionally excluded from this path.
+/// Local-version refresh primes the complete cache on the blocking I/O pool and then
+/// re-publishes the version snapshot, so render/input work is one in-memory lookup.
+static VERSION_RUNTIME_CACHE: OnceLock<Mutex<HashMap<Arc<str>, VersionRuntime>>> = OnceLock::new();
+
+#[derive(Clone)]
+struct VersionRuntime {
+    enable_isolation: bool,
+    game_root: Option<SharedString>,
+}
+
+fn version_runtime(version: &LaunchVersionEntry) -> Option<VersionRuntime> {
+    let cache = VERSION_RUNTIME_CACHE.get()?;
+    let cache = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.get(version.path.as_ref()).cloned()
+}
 
 fn read_enable_isolation_from_config(config_path: &std::path::Path) -> bool {
     let content = match std::fs::read_to_string(config_path) {
@@ -483,17 +497,34 @@ fn read_enable_isolation_from_config(config_path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-fn prime_version_isolation_cache(versions: &[LaunchVersionEntry]) {
+fn version_options(version: &LaunchVersionEntry, enable_isolation: bool) -> GamePathOptions {
+    GamePathOptions {
+        build_type: build_type(version),
+        edition: edition(version),
+        version_name: version.folder.to_string(),
+        enable_isolation,
+        user_id: None,
+        allow_shared_fallback: false,
+    }
+}
+
+fn prime_version_runtime_cache(versions: &[LaunchVersionEntry]) {
     let mut next = HashMap::with_capacity(versions.len());
     for version in versions {
         let config_path = std::path::Path::new(version.path.as_ref()).join("config.json");
+        let enable_isolation = read_enable_isolation_from_config(&config_path);
+        let game_root = game_root(&version_options(version, enable_isolation))
+            .map(|root| SharedString::from(root.to_string_lossy().to_string()));
         next.insert(
-            config_path.clone(),
-            read_enable_isolation_from_config(&config_path),
+            version.path.clone(),
+            VersionRuntime {
+                enable_isolation,
+                game_root,
+            },
         );
     }
 
-    let cache = VERSION_ISOLATION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = VERSION_RUNTIME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -501,29 +532,14 @@ fn prime_version_isolation_cache(versions: &[LaunchVersionEntry]) {
 }
 
 pub fn enable_isolation(version: &LaunchVersionEntry) -> bool {
-    let config_path = std::path::Path::new(version.path.as_ref()).join("config.json");
-    let Some(cache) = VERSION_ISOLATION_CACHE.get() else {
-        return false;
-    };
-    let cache = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.get(&config_path).copied().unwrap_or(false)
+    version_runtime(version).is_some_and(|runtime| runtime.enable_isolation)
 }
 
+/// 版本的游戏根目录，来自本地版本刷新时预解析的运行时缓存。
+///
+/// 缓存尚未预热时返回 `None`；调用方不应在渲染路径上自行回退到磁盘解析。
 pub fn target_root_path(version: &LaunchVersionEntry) -> Option<SharedString> {
-    let build_type = build_type(version);
-    let edition = edition(version);
-    let enable_isolation = enable_isolation(version);
-    let options = GamePathOptions {
-        build_type,
-        edition,
-        version_name: version.folder.to_string(),
-        enable_isolation,
-        user_id: None,
-        allow_shared_fallback: false,
-    };
-    resolve_game_root(&options).map(|path| SharedString::from(path.to_string_lossy().to_string()))
+    version_runtime(version).and_then(|runtime| runtime.game_root)
 }
 
 pub fn isolation_label(version: &LaunchVersionEntry, _i18n: &I18n) -> SharedString {
@@ -613,11 +629,13 @@ pub fn detail_label(version: &LaunchVersionEntry) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::{
-        LaunchVersionIcon, icon, request_local_versions_refresh,
-        take_pending_local_versions_refresh,
+        LaunchVersionIcon, enable_isolation, icon, prime_version_runtime_cache,
+        request_local_versions_refresh, take_pending_local_versions_refresh, target_root_path,
     };
     use crate::ui::state::local_versions::LocalVersionsState;
+    use gpui::SharedString;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     #[test]
     fn icon_prefers_saved_custom_icon() {
@@ -683,5 +701,73 @@ mod tests {
 
         assert!(!request_local_versions_refresh(&mut state, false, 4));
         assert!(!state.loading);
+    }
+
+    #[test]
+    fn primed_runtime_cache_answers_isolation_and_game_root_from_memory() {
+        let isolated_instance = unique_temp_dir("bmcbl-runtime-isolated");
+        let system_instance = unique_temp_dir("bmcbl-runtime-system");
+        write_instance_config(&isolated_instance, r#"{"enable_redirection": true}"#);
+        write_instance_config(&system_instance, r#"{"enable_redirection": false}"#);
+
+        let versions = [
+            test_version(&isolated_instance, "runtime-cache-isolated"),
+            test_version(&system_instance, "runtime-cache-system"),
+        ];
+        prime_version_runtime_cache(&versions);
+
+        let isolated_root = SharedString::from(
+            crate::utils::file_ops::bmcbl_subdir("versions")
+                .join("runtime-cache-isolated")
+                .join("Minecraft Bedrock")
+                .to_string_lossy()
+                .to_string(),
+        );
+        assert!(enable_isolation(&versions[0]));
+        assert_eq!(target_root_path(&versions[0]), Some(isolated_root.clone()));
+        assert!(!enable_isolation(&versions[1]));
+        assert_ne!(target_root_path(&versions[1]), Some(isolated_root));
+
+        // 预热后的查询不读磁盘：改写配置不会影响已发布的快照。
+        write_instance_config(&isolated_instance, r#"{"enable_redirection": false}"#);
+        assert!(enable_isolation(&versions[0]));
+
+        for directory in [&isolated_instance, &system_instance] {
+            if let Err(error) = std::fs::remove_dir_all(directory) {
+                eprintln!("cleanup test instance {}: {error}", directory.display());
+            }
+        }
+    }
+
+    fn test_version(
+        instance_path: &std::path::Path,
+        folder: &str,
+    ) -> crate::core::version::launch_versions::LaunchVersionEntry {
+        crate::core::version::launch_versions::LaunchVersionEntry {
+            folder: folder.into(),
+            name: "Release".into(),
+            version: "1.0.0".into(),
+            manifest_version: "1.0.0".into(),
+            path: instance_path.to_string_lossy().to_string().into(),
+            kind: "uwp".into(),
+            custom_icon_path: None,
+            mod_loaders: Arc::from([]),
+            game_info: crate::core::version::game_info::GameInfo::default(),
+        }
+    }
+
+    fn write_instance_config(instance_path: &std::path::Path, content: &str) {
+        std::fs::create_dir_all(instance_path)
+            .unwrap_or_else(|error| panic!("create test instance: {error}"));
+        std::fs::write(instance_path.join("config.json"), content)
+            .unwrap_or_else(|error| panic!("write test instance config: {error}"));
+    }
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_else(|error| panic!("system clock before unix epoch: {error}"))
+            .as_nanos();
+        std::env::temp_dir().join(format!("{prefix}-{nonce}"))
     }
 }
