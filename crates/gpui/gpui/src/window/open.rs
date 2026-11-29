@@ -141,7 +141,6 @@ impl Window {
         let active = Rc::new(Cell::new(platform_window.is_active()));
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
-        let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let now = Instant::now();
         let last_input_timestamp = Rc::new(Cell::new(now - Duration::from_secs(2)));
         let async_app = cx.to_async();
@@ -550,7 +549,7 @@ impl Window {
             force_full_redraw: Cell::new(true),
             force_view_cache_refresh: true,
             idle_render_frames: 0,
-            next_frame_callbacks,
+            next_frame_callbacks: Default::default(),
             next_hitbox_id: HitboxId(0),
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,

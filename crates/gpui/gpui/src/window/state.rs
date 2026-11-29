@@ -531,7 +531,9 @@ pub struct Window {
     pub(super) next_hitbox_id: HitboxId,
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
-    pub(super) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    // Store the usual one or two callbacks without a queue allocation. Taking
+    // the queue before dispatch still leaves a fresh queue for reentrancy.
+    pub(super) next_frame_callbacks: RefCell<SmallVec<[FrameCallback; 2]>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     pub(crate) direct_dirty_views: FxHashSet<EntityId>,
     pub(super) focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,

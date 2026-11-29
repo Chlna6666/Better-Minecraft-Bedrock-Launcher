@@ -1016,9 +1016,9 @@ impl Window {
         presentation_submitted_early: bool,
         cx: &mut App,
     ) -> UiCommitPhaseOutcome {
-        let mut callbacks = self.next_frame_callbacks.take();
+        let callbacks = self.next_frame_callbacks.take();
         let had_frame_callbacks = !callbacks.is_empty();
-        for callback in callbacks.drain(..) {
+        for callback in callbacks {
             callback(self, cx);
         }
 

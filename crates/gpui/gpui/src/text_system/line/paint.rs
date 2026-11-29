@@ -46,7 +46,7 @@ pub(super) fn line(
         let mut color = black();
         let mut current_underline: Option<(Point<Pixels>, UnderlineStyle)> = None;
         let mut current_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
-        let text_system = cx.text_system().clone();
+        let text_system = cx.text_system();
         let mut glyph_origin = point(
             aligned_origin_x(
                 origin,
@@ -230,7 +230,7 @@ pub(super) fn line(
                             context,
                         ));
                         if glyph_batch.len() == 32 {
-                            window.paint_glyph_batch(&glyph_batch, context, &text_system, cx.background_executor())?;
+                            window.paint_glyph_batch(&glyph_batch, context, text_system, cx.background_executor())?;
                             glyph_batch.clear();
                         }
                     } else if glyph.is_emoji {
@@ -257,7 +257,7 @@ pub(super) fn line(
         }
 
         if !glyph_batch.is_empty() && let Some(context) = glyph_context.as_ref() {
-            window.paint_glyph_batch(&glyph_batch, context, &text_system, cx.background_executor())?;
+            window.paint_glyph_batch(&glyph_batch, context, text_system, cx.background_executor())?;
         }
 
         let mut last_line_end_x = first_glyph_x + layout.width;
