@@ -73,6 +73,32 @@ struct InstallLock {
     packages: Vec<LockedPackage>,
 }
 
+impl InstallLock {
+    fn canonicalize(&mut self) {
+        self.packages.sort_by_cached_key(|package| {
+            (package.package_id.to_ascii_lowercase(), package.variant.clone())
+        });
+        for package in &mut self.packages {
+            package.files.sort_unstable();
+            package.files.dedup();
+            package.preserve.sort_unstable();
+            package.preserve.dedup();
+        }
+    }
+}
+
+fn serialize_dependencies<S>(
+    dependencies: &Option<HashMap<String, String>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    dependencies.as_ref().map(|dependencies| {
+        dependencies.iter().collect::<std::collections::BTreeMap<_, _>>()
+    }).serialize(serializer)
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct LockedPackage {
     package_id: String,
@@ -82,7 +108,7 @@ struct LockedPackage {
     files: Vec<String>,
     #[serde(default)]
     preserve: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "serialize_dependencies")]
     dependencies: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manifest_format: Option<u32>,
@@ -319,7 +345,7 @@ fn read_lock(game_directory: &Path) -> Result<InstallLock, String> {
     }
     let bytes =
         std::fs::read(&path).map_err(|error| format!("读取 LeviLamina 锁文件失败: {error}"))?;
-    let lock: InstallLock = serde_json::from_slice(&bytes)
+    let mut lock: InstallLock = serde_json::from_slice(&bytes)
         .map_err(|error| format!("解析 LeviLamina 锁文件失败: {error}"))?;
     if lock.format_version == 0 && lock.packages.is_empty() {
         return Ok(InstallLock::default());
@@ -327,6 +353,7 @@ fn read_lock(game_directory: &Path) -> Result<InstallLock, String> {
     if lock.format_version != 1 {
         return Err(format!("不支持的 LeviLamina 安装记录格式: {}", lock.format_version));
     }
+    lock.canonicalize();
     Ok(lock)
 }
 

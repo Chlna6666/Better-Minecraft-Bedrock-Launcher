@@ -26,12 +26,17 @@ fn key(path: &str) -> String {
 
 fn ownership(lock: &InstallLock) -> Result<BTreeMap<String, Owner>, String> {
     let mut owners = BTreeMap::new();
+    let mut identities = BTreeSet::new();
     for package in &lock.packages {
         let id = owner(&package.package_id, &package.variant);
+        if !identities.insert(id.clone()) {
+            return Err(format!("Lip 安装记录存在重复包身份: {}", package.package_id));
+        }
         for path in &package.files {
+            check_owner(&owners, path, &id)?;
             let path = key(path);
-            if owners.insert(path.clone(), id.clone()).is_some_and(|old| old != id) {
-                return Err(format!("Lip 安装记录存在文件所有权冲突: {path}"));
+            if owners.insert(path.clone(), id.clone()).is_some() {
+                return Err(format!("Lip 安装记录存在重复文件路径: {path}"));
             }
         }
     }
@@ -557,6 +562,9 @@ pub(in crate::core::levilamina) fn install_packages(
                 let mut compared = matches.iter().copied();
                 let mut first_staged: Option<PathBuf> = None;
                 for target in targets.drain(..) {
+                    // Earlier destinations in this same fan-out group may
+                    // have acquired ownership since the comparison plan.
+                    check_owner(&owners, &target.path, &id)?;
                     if operation_id.is_some_and(crate::tasks::task_manager::is_cancelled) {
                         return Err("Lip 安装已取消".to_string());
                     }
@@ -630,6 +638,7 @@ pub(in crate::core::levilamina) fn install_packages(
         });
     }
     lock.format_version = 1;
+    lock.canonicalize();
     if operation_id.is_some_and(crate::tasks::task_manager::is_cancelled) {
         return Err("Lip 安装已取消".to_string());
     }
@@ -1147,5 +1156,60 @@ mod package_removal_tests {
         }
         assert_eq!(read_lock(root.path())?.packages, vec![lock.packages.remove(1)]);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod canonical_lock_tests {
+    use super::*;
+
+    fn record(id: &str) -> LockedPackage {
+        LockedPackage {
+            package_id: id.into(),
+            variant: String::new(),
+            version: "1.0.0".into(),
+            explicit: true,
+            files: Vec::new(),
+            preserve: Vec::new(),
+            dependencies: Some(Default::default()),
+            manifest_format: Some(4),
+            manifest_label: Some(String::new()),
+            source_commit: None,
+        }
+    }
+
+    #[test]
+    fn canonical_lock_serialization_ignores_package_and_dependency_order() {
+        let mut a = record("github.com/Test/A");
+        a.files = vec!["mods/b.dll".into(), "mods/a.dll".into()];
+        a.dependencies = Some(std::collections::HashMap::from([
+            ("github.com/Test/C".into(), "1.0.0".into()),
+            ("github.com/Test/D".into(), "1.0.0".into()),
+        ]));
+        let b = record("github.com/Test/B");
+        let mut left = InstallLock { format_version: 1, packages: vec![a.clone(), b.clone()] };
+        a.files.reverse();
+        a.dependencies = Some(std::collections::HashMap::from([
+            ("github.com/Test/D".into(), "1.0.0".into()),
+            ("github.com/Test/C".into(), "1.0.0".into()),
+        ]));
+        let mut right = InstallLock { format_version: 1, packages: vec![b, a] };
+        left.canonicalize();
+        right.canonicalize();
+        assert_eq!(left, right);
+        assert_eq!(serde_json::to_vec(&left).unwrap(), serde_json::to_vec(&right).unwrap());
+    }
+
+    #[test]
+    fn lock_ownership_rejects_duplicate_identities_and_nested_paths() {
+        let mut a = record("github.com/Test/A");
+        let mut b = record("github.com/test/a");
+        let mut lock = InstallLock { format_version: 1, packages: vec![a.clone(), b.clone()] };
+        assert!(ownership(&lock).is_err());
+        b.package_id = "github.com/Test/B".into();
+        a.files.push("mods/test".into());
+        b.files.push("Mods/Test/child.dll".into());
+        lock.packages = vec![a, b];
+        assert!(ownership(&lock).is_err());
     }
 }
