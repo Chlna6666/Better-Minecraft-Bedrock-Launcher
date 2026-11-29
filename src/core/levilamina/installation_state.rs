@@ -11,7 +11,7 @@ const MUTATION_LOCK: &str = ".bmcbl-lip-txn-lock";
 /// recovery state or staging and publishing an explicit filesystem operation.
 fn lock_workspace(game_directory: &Path) -> Result<File, String> {
     let path = game_directory.join(MUTATION_LOCK);
-    if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
+    if fs::symlink_metadata(&path).is_ok_and(|metadata| (!metadata.file_type().is_file() || super::archive::is_link(&metadata))) {
         return Err("Lip 实例锁路径不安全".to_string());
     }
     let file = OpenOptions::new()
@@ -176,26 +176,23 @@ pub(super) fn validated_preloader_version(game_directory: &Path) -> Result<Optio
         .map(str::to_owned))
 }
 
-/// LeviLamina scans manifest.json under mods/, including PreLoader itself.
-/// BLoader metadata must therefore use bloader.json. Only BMCBL-owned
-/// metadata is renamed; PreLoader.dll and directories are never touched.
-pub(super) fn repair_preloader_manifest_type(game_directory: &Path) -> Result<(), String> {
-    let dir = game_directory.join("mods").join("PreLoader");
-    if !dir.join("PreLoader.dll").is_file() {
-        return Ok(());
+/// Recognize only BLoader's historical PreLoader bootstrap descriptors.
+/// Installation performs any migration through the file transaction.
+fn preloader_descriptor(path: &Path) -> Result<Option<serde_json::Value>, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !metadata.file_type().is_file() || super::archive::is_link(&metadata) {
+        return Err(format!("PreLoader 元数据路径不安全: {}", path.display()));
     }
-    let legacy = dir.join("manifest.json");
-    if !legacy.is_file() {
-        return Ok(());
+    if metadata.len() > 1024 * 1024 {
+        return Ok(None);
     }
-    let raw = std::fs::read(&legacy)
-        .map_err(|e| format!("读取旧 PreLoader 元数据失败 {}: {e}", legacy.display()))?;
-    let mut value: serde_json::Value = match serde_json::from_slice(&raw) {
-        Ok(value) => value,
-        Err(error) => {
-            tracing::warn!(path = %legacy.display(), %error, "跳过损坏的 PreLoader 元数据");
-            return Ok(());
-        }
+    let raw = fs::read(path).map_err(|error| error.to_string())?;
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return Ok(None);
     };
     let owned = matches!(
         value.get("name").and_then(serde_json::Value::as_str),
@@ -205,29 +202,7 @@ pub(super) fn repair_preloader_manifest_type(game_directory: &Path) -> Result<()
             value.get("type").and_then(serde_json::Value::as_str),
             Some("preload" | "preload-native" | "preloader-bootstrap")
         );
-    if !owned {
-        return Ok(());
-    }
-    let object = value.as_object_mut()
-        .ok_or_else(|| "PreLoader Manifest 必须为 JSON 对象".to_string())?;
-    object.insert("type".to_string(), serde_json::json!("preloader-bootstrap"));
-    object.insert("name".to_string(), serde_json::json!("PreLoader"));
-    let sidecar = dir.join("bloader.json");
-    if !sidecar.exists() {
-        let data = serde_json::to_vec_pretty(&value)
-            .map_err(|e| format!("序列化 PreLoader 元数据失败: {e}"))?;
-        std::fs::write(&sidecar, data)
-            .map_err(|e| format!("写入 PreLoader 引导元数据失败 {}: {e}", sidecar.display()))?;
-    }
-    // Remove only the known BLoader-owned legacy JSON after the new
-    // descriptor is durably present; never change DLL or package files.
-    std::fs::remove_file(&legacy)
-        .map_err(|e| format!("清理重复 PreLoader Manifest 失败 {}: {e}", legacy.display()))?;
-    tracing::info!(
-        path = %sidecar.display(),
-        "PreLoader 使用独立 bloader.json，不再被 LeviLamina 识别为普通 Mod"
-    );
-    Ok(())
+    Ok(owned.then_some(value))
 }
 
 fn read_mod_manifest_version(directory: &Path) -> Result<Option<String>, String> {
@@ -260,7 +235,7 @@ fn is_loader_component(package_path: &str) -> bool {
 fn read_lock(game_directory: &Path) -> Result<InstallLock, String> {
     let path = game_directory.join(LOCK_FILE_NAME);
     match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(metadata) if metadata.file_type().is_file() && !super::archive::is_link(&metadata) => {}
         Ok(_) => return Err("Lip 安装记录不是普通文件".to_string()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(InstallLock::default()),
         Err(error) => return Err(error.to_string()),

@@ -47,34 +47,21 @@ fn preloader_validity_requires_bootstrap_manifest_and_dll() {
 }
 
 #[test]
-fn manifest_type_is_repaired_in_place_without_touching_preloader_dll() {
-    let root = std::env::temp_dir().join(format!(
-        "bmcbl-preloader-manifest-repair-{}",
-        std::process::id()
-    ));
-    let dir = root.join("mods").join("PreLoader");
+fn legacy_preloader_descriptor_is_not_mutated_during_inspection() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("mods/PreLoader");
     std::fs::create_dir_all(&dir).unwrap();
-    let dll = dir.join("PreLoader.dll");
-    let dll_bytes = b"existing-bootstrap-binary";
-    std::fs::write(&dll, dll_bytes).unwrap();
+    std::fs::write(dir.join("PreLoader.dll"), b"existing-bootstrap-binary").unwrap();
     std::fs::write(
         dir.join("manifest.json"),
         br#"{"name":"LeviLamina PreLoader","entry":"PreLoader.dll","type":"preload-native","version":"1.16.8"}"#,
     ).unwrap();
-
-    super::super::installation_state::repair_preloader_manifest_type(&root).unwrap();
-    assert!(!dir.join("manifest.json").exists());
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("bloader.json")).unwrap()).unwrap();
-    assert_eq!(manifest["name"], "PreLoader");
-    assert_eq!(manifest["type"], "preloader-bootstrap");
-    assert_eq!(manifest["version"], "1.16.8");
-    assert_eq!(std::fs::read(&dll).unwrap(), dll_bytes);
-    assert!(!dir.join("manifest.json").exists());
-    assert!(!root.join("BLoader").join("PreLoader").exists());
-    super::super::installation_state::repair_preloader_manifest_type(&root).unwrap();
-    assert_eq!(std::fs::read(&dll).unwrap(), dll_bytes);
-    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(
+        super::super::installation_state::validated_preloader_version(root.path()).unwrap(),
+        None
+    );
+    assert!(dir.join("manifest.json").exists());
+    assert!(!dir.join("bloader.json").exists());
 }
 
 #[test]

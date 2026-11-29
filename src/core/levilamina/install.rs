@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::tasks::task_manager::{
     self, ProgressUpdate, TaskFinishStatus, TaskOptions, TaskScope, TaskSnapshot, TaskType,
@@ -534,7 +534,7 @@ fn asset_cache_name(url: &str, version: &str) -> String {
     digest.update(version.as_bytes());
     digest.update([0]);
     digest.update(url.as_bytes());
-    format!("lip-{:x}.zip", digest.finalize())
+    format!("lip-{}.zip", hex::encode(digest.finalize()))
 }
 
 fn require_download_path(snapshot: &TaskSnapshot) -> Result<String, String> {

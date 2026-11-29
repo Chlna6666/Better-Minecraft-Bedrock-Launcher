@@ -370,7 +370,7 @@ pub(super) fn safe_destination(game_directory: &Path, relative: &Path) -> Result
     Ok(destination)
 }
 
-fn is_link(metadata: &fs::Metadata) -> bool {
+pub(super) fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;

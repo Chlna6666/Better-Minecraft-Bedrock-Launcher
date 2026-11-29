@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use super::{
     InstallLock, InstallSnapshot, LOCK_FILE_NAME, LockedPackage, is_loader_component, lock_workspace,
-    read_snapshot, read_lock, safe_locked_path, validated_preloader_version,
+    read_snapshot, read_lock, safe_locked_path, validated_preloader_version, preloader_descriptor,
 };
 use crate::core::levilamina::archive::{
-    install_uncompressed_asset, install_zip_asset, is_preserved, plan_mcmod, plan_zip,
+    install_uncompressed_asset, install_zip_asset, is_link, is_preserved, plan_mcmod, plan_zip,
 };
 use crate::core::levilamina::install::{DownloadedAsset, PRELOADER_PACKAGE};
 use crate::core::levilamina::lip::AssetKind;
@@ -110,7 +110,7 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
 fn target_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
     if relative == LOCK_FILE_NAME {
         let path = root.join(relative);
-        if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_file() || is_link(&metadata)) {
             return Err("Lip 安装记录不是普通文件".to_string());
         }
         return Ok(path);
@@ -120,7 +120,7 @@ fn target_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
 
 fn exists_file(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(metadata) if metadata.file_type().is_file() && !is_link(&metadata) => Ok(true),
         Ok(_) => Err(format!("Lip 目标不是普通文件: {}", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.to_string()),
@@ -161,7 +161,7 @@ fn remove_file(path: &Path) -> Result<(), String> {
 fn cleanup(root: &Path) -> Result<(), String> {
     let path = root.join(CLEANUP_DIR);
     match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_dir() => {
+        Ok(metadata) if metadata.file_type().is_dir() && !is_link(&metadata) => {
             fs::remove_dir_all(&path).map_err(|error| error.to_string())
         }
         Ok(_) => Err("Lip 清理目录不安全".to_string()),
@@ -192,7 +192,7 @@ pub(super) fn recover(root: &Path) -> Result<(), String> {
     match fs::symlink_metadata(&stage) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.to_string()),
-        Ok(metadata) if !metadata.file_type().is_dir() => return Err("Lip 暂存目录不安全".to_string()),
+        Ok(metadata) if !metadata.file_type().is_dir() || is_link(&metadata) => return Err("Lip 暂存目录不安全".to_string()),
         Ok(_) => {}
     }
     if exists_file(&stage.join(COMMITTED))? {
@@ -252,6 +252,9 @@ impl Transaction {
                 if !exists_file(path)? {
                     return Err(format!("Lip 暂存文件缺失: {}", path.display()));
                 }
+                // Flush only changed staged files before publishing the journal.
+                fs::OpenOptions::new().read(true).write(true).open(path)
+                    .and_then(|file| file.sync_all()).map_err(|error| error.to_string())?;
                 path.strip_prefix(&stage).map(|relative| relative.to_string_lossy().replace('\\', "/"))
                     .map_err(|error| error.to_string())
             }).transpose()?;
@@ -439,12 +442,36 @@ pub(in crate::core::levilamina) fn install_packages(
                     continue;
                 }
                 if !owned {
-                    return Err(format!("Lip 拒绝覆盖内容不同的未登记文件: {path}"));
+                    // A recognized BLoader descriptor is metadata, not an
+                    // arbitrary mod file. Adopt it only for the same release.
+                    let recognized_bootstrap = package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE)
+                        && path_key == "mods/preloader/bloader.json"
+                        && preloader_descriptor(&target)?.is_some_and(|value| {
+                            value.get("version").and_then(serde_json::Value::as_str)
+                                == Some(package.manifest.version.as_str())
+                        });
+                    if !recognized_bootstrap {
+                        return Err(format!("Lip 拒绝覆盖内容不同的未登记文件: {path}"));
+                    }
                 }
             }
             owners.insert(path_key, id.clone());
             transaction.set(path.clone(), Some(staged));
             retained.insert(path);
+        }
+        if package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE) {
+            let legacy = "mods/PreLoader/manifest.json";
+            let target = safe_locked_path(root, legacy)?;
+            if exists_file(&target)? {
+                check_owner(&owners, legacy, &id)?;
+                if preloader_descriptor(&target)?.is_none() {
+                    return Err("PreLoader 目录包含无法认领的旧 manifest.json".to_string());
+                }
+                // The DLL and new descriptor have passed the normal ownership
+                // checks. Retire the recognized old descriptor in the journal.
+                transaction.set(legacy.to_owned(), None);
+                retained.remove(legacy);
+            }
         }
         tracing::debug!(package = %package.id.display(), adopted, unchanged, "Lip 文件增量计划");
         lock.packages.push(LockedPackage {
