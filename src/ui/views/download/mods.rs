@@ -711,6 +711,7 @@ pub(super) fn render_detail_modal_content(
         crate::core::levilamina::client_variant_for_loader(mod_entry, &current_ver, target.loader_version.as_ref())
     });
     let deps = variant.map(|variant| variant.dependencies.clone()).unwrap_or_default();
+    let unsupported_format = mod_entry.release_formats.get(&current_ver).is_some_and(|format| *format != 3);
 
     let mut version_options: Vec<DropdownOption> = Vec::with_capacity(versions.len());
     for v in &versions {
@@ -988,13 +989,16 @@ pub(super) fn render_detail_modal_content(
                         .text_color(colors.text_muted)
                         .child(t!("LeviLaminaMods.dependencies")),
                 )
-                .child(render_dependencies_list(colors, &deps, i18n)),
+                .child(render_dependencies_list(colors, &deps, i18n))
+                .when(unsupported_format, |element| {
+                    element.child(div().text_size(px(12.)).text_color(colors.danger).child(t!("LeviLaminaMods.unsupported_manifest")))
+                }),
         );
 
     let install_mod_id = variant.map(|variant| format!("{mod_id}#{}", variant.label)).unwrap_or_default();
     let install_mod_version = current_ver.clone();
     let can_install =
-        !install_busy && !targets_loading && variant.is_some() && !current_ver.is_empty();
+        !install_busy && !targets_loading && !unsupported_format && variant.is_some() && !current_ver.is_empty();
     let footer = div()
         .px(px(20.))
         .py(px(14.))

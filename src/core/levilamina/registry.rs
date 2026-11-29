@@ -54,6 +54,10 @@ struct Detail {
 struct Release {
     version: String,
     #[serde(default)]
+    format: Option<u32>,
+    #[serde(default, rename = "manifestUrl")]
+    manifest_url: String,
+    #[serde(default)]
     variants: HashMap<String, Vec<Variant>>,
 }
 
@@ -116,6 +120,10 @@ fn apply_detail(mut entry: LeviLaminaModEntry, detail: Detail) -> Result<LeviLam
         return Err("LeviMC v4 detail ID mismatch".to_string());
     }
     for release in detail.versions {
+        let format = release.format.unwrap_or_else(|| {
+            if release.manifest_url.ends_with("/lip.toml") { 4 } else { 3 }
+        });
+        entry.release_formats.insert(release.version.clone(), format);
         let mut candidates = Vec::new();
         for (label, assets) in release.variants {
             // Keep dependencies scoped to the selected side and platform, never merge server assets.

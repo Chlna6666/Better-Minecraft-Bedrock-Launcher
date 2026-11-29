@@ -39,6 +39,8 @@ pub struct LeviLaminaModEntry {
     pub game_versions: Vec<String>,
     pub index_dependencies: HashMap<String, String>,
     pub client_variants: HashMap<String, Vec<ClientVariant>>,
+    #[serde(default)]
+    pub release_formats: HashMap<String, u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +76,9 @@ pub struct LeviLaminaIndexResult {
 
 /// Simple semver-aware comparator for version sorting (descending).
 pub fn compare_version_desc(a: &str, b: &str) -> std::cmp::Ordering {
+    if let (Some(a), Some(b)) = (lip::parse_version(a), lip::parse_version(b)) {
+        return b.cmp(&a);
+    }
     let parse_v = |v: &str| {
         let clean = v.trim_start_matches('v').split('-').next().unwrap_or(v);
         let parts: Vec<u64> = clean
