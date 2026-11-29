@@ -62,112 +62,199 @@ struct Change {
     staged: Option<PathBuf>,
 }
 
-struct Applied {
-    target: PathBuf,
-    backup: Option<PathBuf>,
-    installed: bool,
+const TRANSACTION_DIR: &str = ".bmcbl-lip-txn-active";
+const JOURNAL: &str = "journal.json";
+const COMMITTED: &str = "committed";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct JournalEntry {
+    target: String,
+    staged: Option<String>,
+    had_original: bool,
+}
+
+struct Stage {
+    path: PathBuf,
+    retain: bool,
+}
+
+impl Stage {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if !self.retain {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 }
 
 struct Transaction {
-    temporary: tempfile::TempDir,
+    temporary: Stage,
     changes: BTreeMap<String, Change>,
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)
+        .map_err(|error| error.to_string())?;
+    file.write_all(bytes).map_err(|error| error.to_string())?;
+    file.sync_all().map_err(|error| error.to_string())
+}
+
+fn target_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    if relative == LOCK_FILE_NAME {
+        let path = root.join(relative);
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
+            return Err("Lip 安装记录不是普通文件".to_string());
+        }
+        return Ok(path);
+    }
+    safe_locked_path(root, relative)
+}
+
+fn exists_file(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(_) => Err(format!("Lip 目标不是普通文件: {}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn remove_file(path: &Path) -> Result<(), String> {
+    if exists_file(path)? {
+        fs::remove_file(path).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Only explicit install/uninstall operations call recovery. No directory scan.
+pub(super) fn recover(root: &Path) -> Result<(), String> {
+    let stage = root.join(TRANSACTION_DIR);
+    match fs::symlink_metadata(&stage) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+        Ok(metadata) if !metadata.file_type().is_dir() => return Err("Lip 暂存目录不安全".to_string()),
+        Ok(_) => {}
+    }
+    if exists_file(&stage.join(COMMITTED))? {
+        return fs::remove_dir_all(&stage).map_err(|error| error.to_string());
+    }
+    let journal_path = stage.join(JOURNAL);
+    if !exists_file(&journal_path)? {
+        // No published journal means no game file has been changed.
+        return fs::remove_dir_all(&stage).map_err(|error| error.to_string());
+    }
+    let entries: Vec<JournalEntry> = serde_json::from_slice(
+        &fs::read(&journal_path).map_err(|error| error.to_string())?,
+    ).map_err(|error| format!("Lip 恢复记录损坏: {error}"))?;
+    for (index, entry) in entries.iter().enumerate().rev() {
+        let target = target_path(root, &entry.target)?;
+        let backup = super::super::archive::safe_destination(&stage, &PathBuf::from(format!("backup/{index}")))?;
+        if exists_file(&backup)? {
+            remove_file(&target)?;
+            fs::rename(&backup, &target).map_err(|error| format!("恢复 {} 失败: {error}", target.display()))?;
+        } else if !entry.had_original && let Some(staged) = &entry.staged {
+            let staged = super::super::archive::safe_destination(&stage, Path::new(staged))?;
+            if !exists_file(&staged)? {
+                remove_file(&target)?;
+            }
+        }
+    }
+    // The rollback is idempotent. Mark completion before removing backups.
+    write_synced(&stage.join(COMMITTED), b"rolled-back")?;
+    fs::remove_dir_all(&stage).map_err(|error| error.to_string())
 }
 
 impl Transaction {
     fn new(root: &Path) -> Result<Self, String> {
-        let temporary = tempfile::Builder::new().prefix(".bmcbl-lip-txn-")
-            .tempdir_in(root).map_err(|error| format!("创建 Lip 暂存目录失败: {error}"))?;
-        Ok(Self { temporary, changes: BTreeMap::new() })
+        let path = root.join(TRANSACTION_DIR);
+        fs::create_dir(&path).map_err(|error| format!("创建 Lip 暂存目录失败: {error}"))?;
+        Ok(Self { temporary: Stage { path, retain: false }, changes: BTreeMap::new() })
     }
 
     fn set(&mut self, relative: String, staged: Option<PathBuf>) {
         self.changes.insert(key(&relative), Change { relative, staged });
     }
 
-    fn commit(self, root: &Path, lock: &InstallLock, expected_preloader: Option<&str>) -> Result<(), String> {
-        let backup_dir = self.temporary.path().join("backup");
+    fn commit(mut self, root: &Path, lock: &InstallLock, expected_preloader: Option<&str>) -> Result<(), String> {
+        let stage = self.temporary.path().to_path_buf();
+        let backup_dir = stage.join("backup");
         fs::create_dir(&backup_dir).map_err(|error| error.to_string())?;
-        let lock_stage = self.temporary.path().join("new-lock.json");
-        fs::write(&lock_stage, serde_json::to_vec_pretty(lock).map_err(|error| error.to_string())?)
-            .map_err(|error| error.to_string())?;
-        let mut applied = Vec::new();
-        let mut directories = Vec::new();
+        let lock_stage = stage.join("new-lock.json");
+        write_synced(&lock_stage, &serde_json::to_vec_pretty(lock).map_err(|error| error.to_string())?)?;
+        let mut entries = Vec::with_capacity(self.changes.len() + 1);
+        for change in self.changes.values() {
+            let target = target_path(root, &change.relative)?;
+            let staged = change.staged.as_ref().map(|path| {
+                if !exists_file(path)? {
+                    return Err(format!("Lip 暂存文件缺失: {}", path.display()));
+                }
+                path.strip_prefix(&stage).map(|relative| relative.to_string_lossy().replace('\\', "/"))
+                    .map_err(|error| error.to_string())
+            }).transpose()?;
+            entries.push(JournalEntry {
+                target: change.relative.clone(), staged, had_original: exists_file(&target)?,
+            });
+        }
+        entries.push(JournalEntry {
+            target: LOCK_FILE_NAME.to_owned(),
+            staged: (!lock.packages.is_empty()).then(|| "new-lock.json".to_owned()),
+            had_original: exists_file(&target_path(root, LOCK_FILE_NAME)?)?,
+        });
+        let journal_tmp = stage.join("journal.tmp");
+        write_synced(&journal_tmp, &serde_json::to_vec(&entries).map_err(|error| error.to_string())?)?;
+        fs::rename(&journal_tmp, stage.join(JOURNAL)).map_err(|error| error.to_string())?;
+        // Once the journal is published, preserve the directory on all failure paths.
+        self.temporary.retain = true;
         let result = (|| {
-            for (index, change) in self.changes.values().enumerate() {
-                let target = safe_locked_path(root, &change.relative)?;
-                apply(&target, change.staged.as_deref(), backup_dir.join(index.to_string()), &mut applied, &mut directories)?;
+            for (index, entry) in entries.iter().enumerate() {
+                if entry.target == LOCK_FILE_NAME
+                    && let Some(expected) = expected_preloader
+                    && validated_preloader_version(root)?.as_deref() != Some(expected)
+                {
+                    return Err(format!("PreLoader 安装验证失败: {expected}"));
+                }
+                let target = target_path(root, &entry.target)?;
+                if exists_file(&target)? != entry.had_original {
+                    return Err(format!("Lip 文件状态已变化: {}", target.display()));
+                }
+                if entry.had_original {
+                    fs::rename(&target, backup_dir.join(index.to_string()))
+                        .map_err(|error| format!("备份 {} 失败: {error}", target.display()))?;
+                }
+                if let Some(staged) = &entry.staged {
+                    let staged = super::super::archive::safe_destination(&stage, Path::new(staged))?;
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                    }
+                    fs::rename(&staged, &target)
+                        .map_err(|error| format!("提交 {} 失败: {error}", target.display()))?;
+                }
             }
-            if let Some(expected) = expected_preloader
-                && validated_preloader_version(root)?.as_deref() != Some(expected)
-            {
-                return Err(format!("PreLoader 安装验证失败: {expected}"));
-            }
-            let staged = (!lock.packages.is_empty()).then_some(lock_stage.as_path());
-            apply(&root.join(LOCK_FILE_NAME), staged, backup_dir.join("lock"), &mut applied, &mut directories)?;
+            write_synced(&stage.join(COMMITTED), b"committed")?;
             Ok::<(), String>(())
         })();
         if let Err(error) = result {
-            let mut failures = Vec::new();
-            for item in applied.into_iter().rev() {
-                if item.installed && let Err(error) = fs::remove_file(&item.target) {
-                    failures.push(format!("{}: {error}", item.target.display()));
-                    continue;
-                }
-                if let Some(backup) = item.backup
-                    && let Err(error) = fs::rename(&backup, &item.target)
-                {
-                    failures.push(format!("{}: {error}", item.target.display()));
-                }
+            // A failed marker write must not be mistaken for a completed commit.
+            let marker = stage.join(COMMITTED);
+            if let Err(cleanup) = remove_file(&marker) {
+                return Err(format!("{error}; 无法清理 Lip 提交标记: {cleanup}"));
             }
-            for directory in directories.into_iter().rev() {
-                let _ = fs::remove_dir(directory);
-            }
-            if !failures.is_empty() {
-                let recovery = self.temporary.keep();
-                return Err(format!("{error}; Lip 回滚失败: {}; 备份保留于 {}", failures.join("; "), recovery.display()));
-            }
-            return Err(error);
+            return match recover(root) {
+                Ok(()) => Err(error),
+                Err(rollback) => Err(format!("{error}; Lip 回滚失败: {rollback}; 恢复记录保留于 {}", stage.display())),
+            };
+        }
+        if let Err(error) = fs::remove_dir_all(&stage) {
+            tracing::warn!(%error, "Lip 安装已提交，暂存文件将在下次操作清理");
         }
         Ok(())
     }
-}
-
-fn create_parents(path: &Path, directories: &mut Vec<PathBuf>) -> Result<(), String> {
-    let mut missing = Vec::new();
-    let mut parent = path.parent();
-    while let Some(directory) = parent {
-        if directory.exists() {
-            break;
-        }
-        missing.push(directory.to_path_buf());
-        parent = directory.parent();
-    }
-    for directory in missing.into_iter().rev() {
-        fs::create_dir(&directory).map_err(|error| error.to_string())?;
-        directories.push(directory);
-    }
-    Ok(())
-}
-
-fn apply(target: &Path, staged: Option<&Path>, backup: PathBuf, applied: &mut Vec<Applied>, directories: &mut Vec<PathBuf>) -> Result<(), String> {
-    let old = match fs::symlink_metadata(target) {
-        Ok(metadata) if metadata.file_type().is_file() => {
-            fs::rename(target, &backup).map_err(|error| format!("备份 {} 失败: {error}", target.display()))?;
-            Some(backup)
-        }
-        Ok(_) => return Err(format!("Lip 目标不是普通文件: {}", target.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.to_string()),
-    };
-    applied.push(Applied { target: target.to_path_buf(), backup: old, installed: false });
-    if let Some(staged) = staged {
-        create_parents(target, directories)?;
-        fs::rename(staged, target).map_err(|error| format!("提交 {} 失败: {error}", target.display()))?;
-        if let Some(item) = applied.last_mut() {
-            item.installed = true;
-        }
-    }
-    Ok(())
 }
 
 pub(in crate::core::levilamina) fn install_packages(
@@ -178,6 +265,7 @@ pub(in crate::core::levilamina) fn install_packages(
     operation_id: Option<&str>,
 ) -> Result<(), String> {
     let _guard = MUTATION.lock().map_err(|error| error.to_string())?;
+    recover(root)?;
     if read_installed_packages_sync(root)?.as_slice() != expected_installed {
         return Err("Lip 安装状态已变化，请重新安装".to_string());
     }
@@ -296,6 +384,7 @@ pub(in crate::core::levilamina) fn install_packages(
 
 pub(super) fn uninstall(root: &Path) -> Result<(), String> {
     let _guard = MUTATION.lock().map_err(|error| error.to_string())?;
+    recover(root)?;
     let mut lock = read_lock(root)?;
     ownership(&lock)?;
     if !lock.packages.iter().any(|package| is_loader_component(&package.package_id)) {
@@ -331,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn late_failure_restores_existing_file_and_lock() -> Result<(), String> {
+    fn missing_staged_file_leaves_original_and_lock_unchanged() -> Result<(), String> {
         let root = tempfile::tempdir().map_err(|error| error.to_string())?;
         fs::write(root.path().join("a.dll"), b"old").map_err(|error| error.to_string())?;
         fs::write(root.path().join(LOCK_FILE_NAME), b"old-lock").map_err(|error| error.to_string())?;
@@ -344,6 +433,46 @@ mod tests {
         assert_eq!(fs::read(root.path().join("a.dll")).map_err(|error| error.to_string())?, b"old");
         assert_eq!(fs::read(root.path().join(LOCK_FILE_NAME)).map_err(|error| error.to_string())?, b"old-lock");
         assert!(!root.path().join("z.dll").exists());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_commit_recovers_original_files() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let stage = root.path().join(TRANSACTION_DIR);
+        fs::create_dir_all(stage.join("backup")).map_err(|error| error.to_string())?;
+        fs::write(stage.join("backup/0"), b"old").map_err(|error| error.to_string())?;
+        fs::write(root.path().join("a.dll"), b"new").map_err(|error| error.to_string())?;
+        fs::write(root.path().join("b.dll"), b"new").map_err(|error| error.to_string())?;
+        let entries = vec![
+            JournalEntry { target: "a.dll".into(), staged: Some("package-0/a.dll".into()), had_original: true },
+            JournalEntry { target: "b.dll".into(), staged: Some("package-0/b.dll".into()), had_original: false },
+        ];
+        write_synced(&stage.join(JOURNAL), &serde_json::to_vec(&entries).map_err(|error| error.to_string())?)?;
+        recover(root.path())?;
+        assert_eq!(fs::read(root.path().join("a.dll")).map_err(|error| error.to_string())?, b"old");
+        assert!(!root.path().join("b.dll").exists());
+        assert!(!stage.exists());
+        recover(root.path())?;
+        Ok(())
+    }
+
+    #[test]
+    fn committed_transaction_keeps_new_files() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let stage = root.path().join(TRANSACTION_DIR);
+        fs::create_dir_all(stage.join("backup")).map_err(|error| error.to_string())?;
+        fs::write(stage.join("backup/0"), b"old").map_err(|error| error.to_string())?;
+        fs::write(root.path().join("a.dll"), b"new").map_err(|error| error.to_string())?;
+        write_synced(&stage.join(COMMITTED), b"committed")?;
+        recover(root.path())?;
+        assert_eq!(fs::read(root.path().join("a.dll")).map_err(|error| error.to_string())?, b"new");
+        assert!(!stage.exists());
         Ok(())
     }
 }

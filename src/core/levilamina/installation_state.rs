@@ -51,8 +51,12 @@ pub(super) async fn read_installed_packages(
     game_directory: &Path,
 ) -> Result<Vec<InstalledPackage>, String> {
     let game_directory = game_directory.to_path_buf();
-    crate::tasks::runtime::blocking::run_io(move || read_installed_packages_sync(&game_directory))
-        .await?
+    crate::tasks::runtime::blocking::run_io(move || {
+        let _guard = MUTATION.lock().map_err(|error| error.to_string())?;
+        transaction::recover(&game_directory)?;
+        read_installed_packages_sync(&game_directory)
+    })
+    .await?
 }
 
 pub(super) async fn uninstall_loader(game_directory: &Path) -> Result<(), String> {
