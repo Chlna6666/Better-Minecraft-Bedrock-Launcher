@@ -99,3 +99,30 @@ fn changed_git_commit_invalidates_cached_release_asset_identity() {
     assert_ne!(a, b);
     assert_ne!(a, asset_cache_name(url, "1.0.0", None));
 }
+
+#[test]
+fn release_metadata_only_uses_direct_github_attachment_urls() {
+    assert_eq!(
+        release_identity("https://github.com/Test/Mod/releases/download/v1.0.0/mod.zip"),
+        Some(("Test/Mod".into(), "v1.0.0".into()))
+    );
+    for url in [
+        "https://mirror.example/Test/Mod/releases/download/v1.0.0/mod.zip",
+        "https://github.com.example/Test/Mod/releases/download/v1.0.0/mod.zip",
+        "https://github.com/Test/Mod/archive/v1.0.0.zip",
+        "https://user@github.com/Test/Mod/releases/download/v1.0.0/mod.zip",
+        "https://github.com/Test/Mod/releases/download/v1.0.0/mod.zip?x=1",
+    ] {
+        assert!(release_identity(url).is_none(), "{url}");
+    }
+}
+
+#[test]
+fn release_digest_rejects_malformed_metadata() {
+    let mut asset = ReleaseAsset { browser_download_url: String::new(), size: 42, digest: None };
+    assert_eq!(release_digest(&asset).unwrap(), None);
+    asset.digest = Some("sha256:invalid".into());
+    assert!(release_digest(&asset).is_err());
+    asset.digest = Some(format!("sha256:{}", "a".repeat(64)));
+    assert_eq!(release_digest(&asset).unwrap(), Some("a".repeat(64)));
+}
