@@ -47,6 +47,10 @@ impl ManagePageView {
         };
         let refresh = observation.take(state.tab, state.pack_subtype);
         if refresh.config {
+            // 实例配置变化只重建这一个版本的运行时快照；版本列表和页面数据沿用现有失效路径。
+            if let Some(folder) = state.selected_folder.clone() {
+                crate::ui::hooks::local_versions::refresh_version_runtime(folder.as_ref(), cx);
+            }
             self.invalidate_version_dependent_data(cx);
             return;
         }

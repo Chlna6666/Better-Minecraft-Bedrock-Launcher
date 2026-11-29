@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::core::minecraft::paths::{BuildType, Edition, GamePathOptions, game_root};
 use crate::core::version::launch_versions::{self, LaunchVersionEntry};
@@ -215,6 +215,7 @@ pub fn seed(versions: &[LaunchVersionEntry], cx: &mut App) {
     let catalog_generation = crate::core::version::catalog_events::local_version_generation();
 
     let versions_for_cache = versions.clone();
+    let prime_generation = NEXT_LOCAL_VERSION_REFRESH_ID.fetch_add(1, Ordering::Relaxed);
     crate::ui::views::manage::snapshots::prewarm(
         versions.clone(),
         cx.global::<I18n>().locale().code().to_string(),
@@ -234,7 +235,7 @@ pub fn seed(versions: &[LaunchVersionEntry], cx: &mut App) {
 
     let cache_task = gpui_tokio::Tokio::spawn_result(cx, async move {
         crate::tasks::runtime::blocking::run_io(move || {
-            prime_version_runtime_cache(&versions_for_cache);
+            prime_version_runtime_cache(&versions_for_cache, prime_generation);
         })
         .await
         .map_err(anyhow::Error::msg)?;
@@ -342,7 +343,7 @@ pub fn ensure_loaded(refresh: VersionRefresh, cx: &mut App) {
         let versions: Arc<[LaunchVersionEntry]> = Arc::from(versions);
         let versions_for_cache = versions.clone();
         if let Err(error) = crate::tasks::runtime::blocking::run_io(move || {
-            prime_version_runtime_cache(&versions_for_cache);
+            prime_version_runtime_cache(&versions_for_cache, refresh_id);
         })
         .await
         {
@@ -466,7 +467,15 @@ pub fn channel_label(_i18n: &I18n, name: &str) -> SharedString {
 /// Disk reads, JSON parsing and path joining are intentionally excluded from this path.
 /// Local-version refresh primes the complete cache on the blocking I/O pool and then
 /// re-publishes the version snapshot, so render/input work is one in-memory lookup.
-static VERSION_RUNTIME_CACHE: OnceLock<Mutex<HashMap<Arc<str>, VersionRuntime>>> = OnceLock::new();
+/// Each prime carries the refresh sequence number it was built for, so a late task cannot
+/// replace a newer snapshot.
+static VERSION_RUNTIME_CACHE: OnceLock<Mutex<VersionRuntimeCache>> = OnceLock::new();
+
+#[derive(Default)]
+struct VersionRuntimeCache {
+    generation: u64,
+    entries: HashMap<Arc<str>, VersionRuntime>,
+}
 
 #[derive(Clone)]
 struct VersionRuntime {
@@ -479,7 +488,7 @@ fn version_runtime(version: &LaunchVersionEntry) -> Option<VersionRuntime> {
     let cache = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.get(version.path.as_ref()).cloned()
+    cache.entries.get(version.path.as_ref()).cloned()
 }
 
 fn read_enable_isolation_from_config(config_path: &std::path::Path) -> bool {
@@ -508,29 +517,104 @@ fn version_options(version: &LaunchVersionEntry, enable_isolation: bool) -> Game
     }
 }
 
-fn prime_version_runtime_cache(versions: &[LaunchVersionEntry]) {
-    let mut next = HashMap::with_capacity(versions.len());
-    for version in versions {
-        let config_path = std::path::Path::new(version.path.as_ref()).join("config.json");
-        let enable_isolation = read_enable_isolation_from_config(&config_path);
-        let game_root = game_root(&version_options(version, enable_isolation))
-            .map(|root| SharedString::from(root.to_string_lossy().to_string()));
-        next.insert(
-            version.path.clone(),
-            VersionRuntime {
-                enable_isolation,
-                game_root,
-            },
-        );
+fn build_version_runtime(version: &LaunchVersionEntry) -> VersionRuntime {
+    let config_path = std::path::Path::new(version.path.as_ref()).join("config.json");
+    let enable_isolation = read_enable_isolation_from_config(&config_path);
+    VersionRuntime {
+        enable_isolation,
+        game_root: game_root(&version_options(version, enable_isolation))
+            .map(|root| SharedString::from(root.to_string_lossy().to_string())),
     }
+}
 
-    let cache = VERSION_RUNTIME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+/// 发布一次运行时快照。
+///
+/// `generation` 是本地版本刷新序号：更旧的刷新任务晚到时直接丢弃，避免覆盖新快照。
+fn prime_version_runtime_cache(versions: &[LaunchVersionEntry], generation: u64) {
+    let entries = versions
+        .iter()
+        .map(|version| (version.path.clone(), build_version_runtime(version)))
+        .collect::<HashMap<_, _>>();
+
+    let cache = VERSION_RUNTIME_CACHE.get_or_init(|| Mutex::new(VersionRuntimeCache::default()));
     let mut cache = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *cache = next;
+    if generation <= cache.generation {
+        debug!(
+            generation,
+            applied = cache.generation,
+            "stale local-version runtime cache prime ignored"
+        );
+        return;
+    }
+    cache.generation = generation;
+    cache.entries = entries;
 }
 
+/// 只更新一个版本，保留同一快照里其他版本的条目。
+fn publish_version_runtime(
+    version: &LaunchVersionEntry,
+    runtime: VersionRuntime,
+    generation: u64,
+) -> bool {
+    let cache = VERSION_RUNTIME_CACHE.get_or_init(|| Mutex::new(VersionRuntimeCache::default()));
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if generation <= cache.generation {
+        debug!(
+            generation,
+            applied = cache.generation,
+            folder = %version.folder,
+            "stale local-version runtime update ignored"
+        );
+        return false;
+    }
+    cache.generation = generation;
+    cache.entries.insert(version.path.clone(), runtime);
+    true
+}
+
+/// 单个版本的实例配置变化后重建它的运行时快照。
+///
+/// 由管理页已有的按版本变更观察（带防抖）触发：不监听整个版本目录，也不做定时轮询。
+/// 发布成功后递增快照序号，使用版本列表的页面会自动重新渲染。
+pub fn refresh_version_runtime(folder: &str, cx: &mut App) {
+    let version = snapshot(cx)
+        .versions
+        .iter()
+        .find(|version| version.folder.as_ref() == folder)
+        .cloned();
+    let Some(version) = version else {
+        return;
+    };
+
+    let generation = NEXT_LOCAL_VERSION_REFRESH_ID.fetch_add(1, Ordering::Relaxed);
+    let load_task = gpui_tokio::Tokio::spawn_result(cx, async move {
+        let entry = crate::tasks::runtime::blocking::run_io(move || {
+            let runtime = build_version_runtime(&version);
+            (version, runtime, generation)
+        })
+        .await
+        .map_err(anyhow::Error::msg)?;
+        Ok::<_, anyhow::Error>(entry)
+    });
+    cx.spawn(async move |cx| {
+        let (version, runtime, generation) = load_task.await?;
+        if publish_version_runtime(&version, runtime, generation) {
+            cx.update_global(|state: &mut LocalVersionsState, _cx| {
+                state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
+            })?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .detach_logged(cx);
+}
+
+/// 缓存中的隔离标记，用于展示和请求提示。
+///
+/// 未预热时返回 `false`；落盘目标由核心层重新读取实例配置决定，不要把它当作业务依据。
 pub fn enable_isolation(version: &LaunchVersionEntry) -> bool {
     version_runtime(version).is_some_and(|runtime| runtime.enable_isolation)
 }
@@ -629,8 +713,9 @@ pub fn detail_label(version: &LaunchVersionEntry) -> SharedString {
 #[cfg(test)]
 mod tests {
     use super::{
-        LaunchVersionIcon, enable_isolation, icon, prime_version_runtime_cache,
-        request_local_versions_refresh, take_pending_local_versions_refresh, target_root_path,
+        LaunchVersionIcon, build_version_runtime, enable_isolation, icon,
+        prime_version_runtime_cache, publish_version_runtime, request_local_versions_refresh,
+        take_pending_local_versions_refresh, target_root_path,
     };
     use crate::ui::state::local_versions::LocalVersionsState;
     use gpui::SharedString;
@@ -704,17 +789,21 @@ mod tests {
     }
 
     #[test]
-    fn primed_runtime_cache_answers_isolation_and_game_root_from_memory() {
+    fn runtime_cache_serves_snapshots_and_rejects_stale_generations() {
         let isolated_instance = unique_temp_dir("bmcbl-runtime-isolated");
         let system_instance = unique_temp_dir("bmcbl-runtime-system");
+        let newest_instance = unique_temp_dir("bmcbl-runtime-newest");
+        let stale_instance = unique_temp_dir("bmcbl-runtime-stale");
         write_instance_config(&isolated_instance, r#"{"enable_redirection": true}"#);
         write_instance_config(&system_instance, r#"{"enable_redirection": false}"#);
+        write_instance_config(&newest_instance, r#"{"enable_redirection": false}"#);
+        write_instance_config(&stale_instance, r#"{"enable_redirection": true}"#);
 
         let versions = [
             test_version(&isolated_instance, "runtime-cache-isolated"),
             test_version(&system_instance, "runtime-cache-system"),
         ];
-        prime_version_runtime_cache(&versions);
+        prime_version_runtime_cache(&versions, 2);
 
         let isolated_root = SharedString::from(
             crate::utils::file_ops::bmcbl_subdir("versions")
@@ -726,13 +815,42 @@ mod tests {
         assert!(enable_isolation(&versions[0]));
         assert_eq!(target_root_path(&versions[0]), Some(isolated_root.clone()));
         assert!(!enable_isolation(&versions[1]));
-        assert_ne!(target_root_path(&versions[1]), Some(isolated_root));
+        assert_ne!(target_root_path(&versions[1]), Some(isolated_root.clone()));
 
         // 预热后的查询不读磁盘：改写配置不会影响已发布的快照。
         write_instance_config(&isolated_instance, r#"{"enable_redirection": false}"#);
         assert!(enable_isolation(&versions[0]));
 
-        for directory in [&isolated_instance, &system_instance] {
+        // 更旧的刷新任务晚到时不得覆盖已发布的快照。
+        let stale_version = test_version(&stale_instance, "runtime-cache-stale");
+        prime_version_runtime_cache(std::slice::from_ref(&stale_version), 1);
+        assert_eq!(target_root_path(&versions[0]), Some(isolated_root.clone()));
+        assert!(target_root_path(&stale_version).is_none());
+
+        // 更新的刷新任务正常发布，并整体替换上一份快照。
+        let newest_version = test_version(&newest_instance, "runtime-cache-newest");
+        prime_version_runtime_cache(std::slice::from_ref(&newest_version), 3);
+        assert!(target_root_path(&versions[0]).is_none());
+        assert!(target_root_path(&newest_version).is_some());
+
+        // 单版本定向更新只重建该版本，不清空同一快照里的其他条目。
+        write_instance_config(&newest_instance, r#"{"enable_redirection": true}"#);
+        let rebuilt = build_version_runtime(&newest_version);
+        assert!(publish_version_runtime(&newest_version, rebuilt, 4));
+        assert!(enable_isolation(&newest_version));
+
+        // 与已发布序号相同或更旧的定向更新被丢弃。
+        write_instance_config(&newest_instance, r#"{"enable_redirection": false}"#);
+        let stale_rebuild = build_version_runtime(&newest_version);
+        assert!(!publish_version_runtime(&newest_version, stale_rebuild, 4));
+        assert!(enable_isolation(&newest_version));
+
+        for directory in [
+            &isolated_instance,
+            &system_instance,
+            &newest_instance,
+            &stale_instance,
+        ] {
             if let Err(error) = std::fs::remove_dir_all(directory) {
                 eprintln!("cleanup test instance {}: {error}", directory.display());
             }

@@ -14,6 +14,8 @@ pub struct CurseForgeInstallTarget {
     pub build_type: BuildType,
     pub edition: Edition,
     pub version_name: String,
+    /// 请求侧提示值。导入层以实例 `config.json` 为准重新解析目标目录，因此调用方即使
+    /// 只有缓存或默认值也不会决定最终落盘位置。
     pub enable_isolation: bool,
     pub user_id: Option<String>,
     pub allow_shared_fallback: bool,
