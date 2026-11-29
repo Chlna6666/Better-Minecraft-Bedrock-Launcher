@@ -88,6 +88,8 @@ struct LockedPackage {
     manifest_format: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manifest_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_commit: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

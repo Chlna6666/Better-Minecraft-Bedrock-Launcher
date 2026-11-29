@@ -570,6 +570,7 @@ pub(in crate::core::levilamina) fn install_packages(
             dependencies: Some(package.variant.dependencies.clone()),
             manifest_format: Some(package.manifest.format_version),
             manifest_label: Some(package.variant.label.clone()),
+            source_commit: package.manifest.source_commit,
         });
     }
     lock.format_version = 1;
@@ -877,6 +878,7 @@ mod archive_transaction_tests {
             manifest: PackageManifest {
                 format_version: 4,
                 format_uuid: String::new(),
+                source_commit: None,
                 tooth: id.path.clone(),
                 version: version.into(),
                 info: PackageInfo::default(),
@@ -960,6 +962,7 @@ mod removal_tests {
                 ])),
                 manifest_format: None,
                 manifest_label: None,
+                source_commit: None,
             }],
         };
         assert!(validate_loader_removal(&lock).is_err());
@@ -987,6 +990,7 @@ mod role_tests {
             dependencies: Some(Default::default()),
             manifest_format: Some(format),
             manifest_label: Some("client".into()),
+            source_commit: None,
         }
     }
 
@@ -996,6 +1000,7 @@ mod role_tests {
             manifest: PackageManifest {
                 format_version: 4,
                 format_uuid: String::new(),
+                source_commit: None,
                 tooth: "github.com/Test/Mod".into(),
                 version: "2.0.0".into(),
                 info: Default::default(),
@@ -1052,6 +1057,7 @@ mod package_removal_tests {
             dependencies: Some(Default::default()),
             manifest_format: Some(4),
             manifest_label: Some(variant.into()),
+            source_commit: None,
         }
     }
 

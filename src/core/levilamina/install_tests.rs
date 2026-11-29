@@ -84,9 +84,18 @@ fn peeditor_dependency_is_ignored() {
 #[test]
 fn asset_cache_identity_distinguishes_release_urls_and_versions() {
     let url = "https://example.com/client.zip";
-    let name = asset_cache_name(url, "1.0.0");
-    assert_eq!(name, asset_cache_name(url, "1.0.0"));
-    assert_ne!(name, asset_cache_name("https://example.com/server.zip", "1.0.0"));
-    assert_ne!(name, asset_cache_name(url, "1.0.1"));
+    let name = asset_cache_name(url, "1.0.0", None);
+    assert_eq!(name, asset_cache_name(url, "1.0.0", None));
+    assert_ne!(name, asset_cache_name("https://example.com/server.zip", "1.0.0", None));
+    assert_ne!(name, asset_cache_name(url, "1.0.1", None));
     assert_eq!(name.len(), 72);
+}
+
+#[test]
+fn changed_git_commit_invalidates_cached_release_asset_identity() {
+    let url = "https://example.com/mod.zip";
+    let a = asset_cache_name(url, "1.0.0", Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    let b = asset_cache_name(url, "1.0.0", Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    assert_ne!(a, b);
+    assert_ne!(a, asset_cache_name(url, "1.0.0", None));
 }

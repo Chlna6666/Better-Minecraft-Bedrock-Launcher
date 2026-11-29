@@ -222,6 +222,7 @@ impl Solver<'_> {
                             // installer or serialized as a release manifest.
                             format_version: 0,
                             format_uuid: String::new(),
+                            source_commit: None,
                             tooth: package.id.path.clone(),
                             version: version.clone(),
                             info: Default::default(),
@@ -430,8 +431,11 @@ async fn fetch_manifest(package_path: &str, version: &str) -> Result<Option<Pack
     if semver::Version::parse(version).is_err() {
         return Err(format!("无效 Lip 包版本: {version}"));
     }
-    let base = format!("https://raw.githubusercontent.com/{repository}/v{version}");
-    let manifest = if let Some(body) = fetch_manifest_text(&format!("{base}/lip.toml")).await? {
+    let Some(commit) = resolve_commit(repository, version).await? else {
+        return Ok(None);
+    };
+    let base = format!("https://raw.githubusercontent.com/{repository}/{commit}");
+    let mut manifest = if let Some(body) = fetch_manifest_text(&format!("{base}/lip.toml")).await? {
         super::lip::parse_toml(&body)?
     } else if let Some(body) = fetch_manifest_text(&format!("{base}/tooth.json")).await? {
         let manifest: PackageManifest = serde_json::from_str(&body)
@@ -447,7 +451,37 @@ async fn fetch_manifest(package_path: &str, version: &str) -> Result<Option<Pack
     if !manifest.tooth.eq_ignore_ascii_case(package_path) || manifest.version != version {
         return Err(format!("Lip 清单身份或版本不匹配: {package_path}@{version}"));
     }
+    manifest.source_commit = Some(commit);
     Ok(Some(manifest))
+}
+
+/// Resolve the tag once per fetched release. GitHub's commits endpoint
+/// dereferences annotated tags as well as lightweight tags. Never send a
+/// configured personal token to file mirrors.
+async fn resolve_commit(repository: &str, version: &str) -> Result<Option<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Commit {
+        sha: String,
+    }
+    let url = format!("https://api.github.com/repos/{repository}/commits/v{version}");
+    let client = client().map_err(|error| error.to_string())?;
+    let response = crate::github::api_request(&client, &url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send().await.map_err(|error| format!("解析 Lip Git Commit 失败: {error}"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let commit = response.error_for_status()
+        .map_err(|error| format!("解析 Lip Git Commit 失败 {repository}@{version}: {error}"))?
+        .json::<Commit>().await.map_err(|error| error.to_string())?;
+    if !valid_commit(&commit.sha) {
+        return Err(format!("无效 Lip Git Commit: {repository}@{version}"));
+    }
+    Ok(Some(commit.sha.to_ascii_lowercase()))
+}
+
+fn valid_commit(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 async fn fetch_manifest_text(url: &str) -> Result<Option<String>, String> {

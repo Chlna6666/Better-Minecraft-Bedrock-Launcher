@@ -12,6 +12,9 @@ const LIP_FORMAT_UUID: &str = "289f771f-2c9a-4d73-9f3f-8492495a924d";
 pub(super) struct PackageManifest {
     pub format_version: u32,
     pub format_uuid: String,
+    /// Resolved Git commit, populated locally rather than trusted from the manifest.
+    #[serde(skip)]
+    pub source_commit: Option<String>,
     pub tooth: String,
     pub version: String,
     #[serde(default)]

@@ -58,6 +58,7 @@ pub(super) fn parse(body: &str) -> Result<PackageManifest, String> {
     let mut manifest = PackageManifest {
         format_version: raw.format,
         format_uuid: String::new(),
+        source_commit: None,
         tooth: raw.id,
         version: raw.version,
         info: raw.info,

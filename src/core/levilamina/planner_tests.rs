@@ -44,6 +44,7 @@ fn manifest(path: &str, version: &str, deps: &[(&str, &str)]) -> PackageManifest
     PackageManifest {
         format_version: 4,
         format_uuid: String::new(),
+        source_commit: None,
         tooth: path.to_owned(),
         version: version.to_owned(),
         info: Default::default(),
@@ -194,4 +195,12 @@ async fn recorded_dependency_graph_reuses_installed_packages_without_manifests()
     assert!(plan.iter().all(|package| package.disposition == PackageDisposition::Reuse));
     assert_eq!(installation_order(&plan)?[0].id.path, b);
     Ok(())
+}
+
+#[test]
+fn commit_identity_requires_full_hex_object_name() {
+    assert!(valid_commit("0123456789abcdef0123456789abcdef01234567"));
+    assert!(!valid_commit("main"));
+    assert!(!valid_commit("../v1.0.0"));
+    assert!(!valid_commit("0123456789abcdef"));
 }

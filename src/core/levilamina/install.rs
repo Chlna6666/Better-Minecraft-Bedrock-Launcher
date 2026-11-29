@@ -473,10 +473,9 @@ async fn download_package_assets(
         let archive_path = match asset.kind {
             AssetKind::Self_ => {
                 let repository = github_repository(&package.id.path)?;
-                let url = format!(
-                    "https://github.com/{repository}/archive/refs/tags/v{}.zip",
-                    package.manifest.version
-                );
+                let commit = package.manifest.source_commit.as_deref()
+                    .ok_or_else(|| format!("Lip Self 资产缺少固定 Git Commit: {}", package.id.display()))?;
+                let url = format!("https://github.com/{repository}/archive/{commit}.zip");
                 download_asset(&url, package, updates, cache).await?
             }
             AssetKind::Zip | AssetKind::Uncompressed | AssetKind::Mcmod => {
@@ -534,7 +533,7 @@ async fn download_asset(
     updates: Option<&watch::Sender<LeviLaminaInstallSnapshot>>,
     cache: &mut HashMap<String, PathBuf>,
 ) -> Result<PathBuf, String> {
-    let file_name = asset_cache_name(url, &package.manifest.version);
+    let file_name = asset_cache_name(url, &package.manifest.version, package.manifest.source_commit.as_deref());
     if let Some(path) = cache.get(&file_name) {
         return Ok(path.clone());
     }
@@ -567,11 +566,15 @@ async fn download_asset(
     Ok(path)
 }
 
-fn asset_cache_name(url: &str, version: &str) -> String {
+fn asset_cache_name(url: &str, version: &str, commit: Option<&str>) -> String {
     let mut digest = Sha256::new();
     digest.update(version.as_bytes());
     digest.update([0]);
     digest.update(url.as_bytes());
+    if let Some(commit) = commit {
+        digest.update([0]);
+        digest.update(commit.as_bytes());
+    }
     format!("lip-{}.zip", hex::encode(digest.finalize()))
 }
 
