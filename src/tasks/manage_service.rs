@@ -527,6 +527,15 @@ pub fn start_set_mod_enabled(
         TaskStage::UPDATING_MOD_STATE,
         move |task_id| {
             let (enabled_path, disabled_path) = manifest_paths(&version_folder, &mod_id)?;
+            let game_dir = crate::utils::file_ops::bmcbl_subdir("versions").join(&version_folder);
+            let _instance_guard = match crate::core::levilamina::set_registered_mod_enabled(
+                &game_dir, &enabled_path, &disabled_path, enabled, task_id,
+            )? {
+                crate::core::levilamina::ModRemoval::Registered(_) => {
+                    return Ok(if enabled { "Mod 已启用" } else { "Mod 已禁用" }.to_string());
+                }
+                crate::core::levilamina::ModRemoval::Unregistered(guard) => guard,
+            };
 
             if enabled {
                 if enabled_path.exists() {

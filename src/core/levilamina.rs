@@ -19,7 +19,7 @@ pub use install::{
     start_install_under_parent_when_game_ready, start_uninstall, start_uninstall_mod,
 };
 pub use installation_state::{IntegrityReport, PackageRegistration, registrations, verify_package};
-pub(crate) use installation_state::{ModRemoval, remove_registered_mods};
+pub(crate) use installation_state::{ModRemoval, remove_registered_mods, set_registered_mod_enabled};
 
 mod registry;
 const API_CACHE_TTL: Duration = Duration::from_secs(60 * 60);

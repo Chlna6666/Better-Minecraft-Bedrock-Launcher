@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use super::identity::{FileIdentity, IdentityReader};
 use std::path::{Path, PathBuf};
 use std::fs::{self, File, OpenOptions};
 
 mod transaction;
 pub(super) use transaction::install_packages;
-pub(crate) use transaction::{ModRemoval, remove_registered_mods};
+pub(crate) use transaction::{ModRemoval, remove_registered_mods, set_registered_mod_enabled};
 
 const MUTATION_LOCK: &str = ".bmcbl-lip-txn-lock";
 
@@ -101,7 +101,7 @@ fn verify_package_sync(root: &Path, id: &PackageId) -> Result<IntegrityReport, S
             report.preserved += 1;
             continue;
         }
-        let path = safe_locked_path(root, relative)?;
+        let path = safe_locked_path(root, &physical_path(relative, &package.disabled_manifests)?)?;
         let file = match File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -183,6 +183,25 @@ struct LockedPackage {
     source_commit: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     identities: BTreeMap<String, FileIdentity>,
+    /// Canonical paths of manifests whose physical names have been disabled.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    disabled_manifests: BTreeSet<String>,
+}
+
+fn disabled_manifest_path(relative: &str) -> Result<String, String> {
+    let (parent, name) = relative.rsplit_once('/').ok_or("无效 Mod 清单路径")?;
+    if !matches!(name, "manifest.json" | "bloader.json") {
+        return Err("无效 Mod 清单名称".to_string());
+    }
+    Ok(format!("{parent}/.{name}"))
+}
+
+fn physical_path(relative: &str, disabled: &BTreeSet<String>) -> Result<String, String> {
+    if disabled.contains(relative) {
+        disabled_manifest_path(relative)
+    } else {
+        Ok(relative.to_owned())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -454,7 +473,7 @@ fn read_snapshot(game_directory: &Path) -> Result<InstallSnapshot, String> {
         }
         let mut files_present = true;
         for relative_path in &package.files {
-            let path = safe_locked_path(game_directory, relative_path)?;
+            let path = safe_locked_path(game_directory, &physical_path(relative_path, &package.disabled_manifests)?)?;
             let Ok(metadata) = fs::metadata(&path) else {
                 files_present = false;
                 break;

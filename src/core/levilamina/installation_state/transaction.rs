@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use super::{
     InstallLock, InstallSnapshot, LegacyMetadata, LOCK_FILE_NAME, LockedPackage, is_loader_component, lock_workspace,
     read_snapshot, read_lock, safe_locked_path, validated_preloader_version, preloader_descriptor,
+    disabled_manifest_path, physical_path,
 };
 use crate::core::levilamina::archive::{
     AssetReader, is_link, is_preserved, plan_mcmod, plan_uncompressed, plan_zip,
@@ -31,6 +32,16 @@ fn ownership(lock: &InstallLock) -> Result<BTreeMap<String, Owner>, String> {
         let id = owner(&package.package_id, &package.variant);
         if !identities.insert(id.clone()) {
             return Err(format!("Lip 安装记录存在重复包身份: {}", package.package_id));
+        }
+        for relative in &package.disabled_manifests {
+            if !package.files.contains(relative) {
+                return Err("Lip 禁用状态缺少对应登记清单".to_string());
+            }
+            let physical = disabled_manifest_path(relative)?;
+            check_owner(&owners, &physical, &id)?;
+            if owners.insert(key(&physical), id.clone()).is_some() {
+                return Err(format!("Lip 禁用清单所有权冲突: {physical}"));
+            }
         }
         for path in &package.files {
             check_owner(&owners, path, &id)?;
@@ -363,6 +374,9 @@ fn migrate_role(
     let previous = &mut lock.packages[index];
     for path in &previous.files {
         owners.insert(key(path), id.clone());
+        if previous.disabled_manifests.contains(path) {
+            owners.insert(key(&disabled_manifest_path(path)?), id.clone());
+        }
     }
     previous.variant.clone_from(&candidate.id.variant);
     Ok(())
@@ -474,11 +488,13 @@ pub(in crate::core::levilamina) fn install_packages(
         let mut identities = BTreeMap::new();
         let mut previous = BTreeMap::new();
         let mut previous_preserve = Vec::new();
+        let mut disabled_manifests = BTreeSet::new();
         let mut explicit = package.explicit;
         lock.packages.retain(|old| {
             if owner(&old.package_id, &old.variant) == id {
                 previous.extend(old.files.iter().map(|path| (key(path), path.clone())));
                 previous_preserve.extend(old.preserve.iter().cloned());
+                disabled_manifests.extend(old.disabled_manifests.iter().cloned());
                 explicit |= old.explicit;
                 false
             } else {
@@ -486,7 +502,8 @@ pub(in crate::core::levilamina) fn install_packages(
             }
         });
         for (path_key, path) in &previous {
-            let target = safe_locked_path(root, path)?;
+            let physical = physical_path(path, &disabled_manifests)?;
+            let target = safe_locked_path(root, &physical)?;
             if paths.contains_key(path_key) || !target.exists() {
                 continue;
             }
@@ -495,7 +512,7 @@ pub(in crate::core::levilamina) fn install_packages(
             if !is_preserved(Path::new(path), &previous_preserve)
                 && !is_preserved(Path::new(path), preserve)
             {
-                transaction.set(path.clone(), None);
+                transaction.set(physical, None);
             }
         }
         let mut adopted = 0_u64;
@@ -530,7 +547,12 @@ pub(in crate::core::levilamina) fn install_packages(
                     }
                     let path = previous.get(path_key).cloned().unwrap_or_else(|| source.clone());
                     check_owner(&owners, &path, &id)?;
-                    let destination = safe_locked_path(root, &path)?;
+                    let physical = physical_path(&path, &disabled_manifests)?;
+                    check_owner(&owners, &physical, &id)?;
+                    let destination = safe_locked_path(root, &physical)?;
+                    if physical != path && exists_file(&safe_locked_path(root, &path)?)? {
+                        return Err("Mod 启用和禁用清单同时存在，拒绝覆盖".to_string());
+                    }
                     let existing = exists_file(&destination)?;
                     let owned = owners.get(path_key) == Some(&id);
                     if existing && is_preserved(Path::new(&path), preserve) {
@@ -620,7 +642,7 @@ pub(in crate::core::levilamina) fn install_packages(
                         first_staged = Some(staged.clone());
                     }
                     owners.insert(target.path_key, id.clone());
-                    transaction.set(target.path.clone(), Some(staged));
+                    transaction.set(physical_path(&target.path, &disabled_manifests)?, Some(staged));
                     if !is_preserved(Path::new(&target.path), preserve) {
                         let identity = compared_identity.as_ref().ok_or("Lip 暂存缺少内容摘要")?;
                         identities.insert(target.path.clone(), identity.clone());
@@ -644,6 +666,7 @@ pub(in crate::core::levilamina) fn install_packages(
                 identities.remove(legacy);
             }
         }
+        disabled_manifests.retain(|path| retained.contains(path));
         tracing::debug!(package = %package.id.display(), adopted, unchanged, "Lip 文件增量计划");
         lock.packages.push(LockedPackage {
             package_id: package.id.path,
@@ -657,6 +680,7 @@ pub(in crate::core::levilamina) fn install_packages(
             manifest_label: Some(package.variant.label.clone()),
             source_commit: package.manifest.source_commit,
             identities,
+            disabled_manifests,
         });
     }
     lock.format_version = 1;
@@ -750,10 +774,12 @@ fn remove_packages(
                 return Err("Mod 卸载已取消".to_string());
             }
             check_owner(owners, &path, &identity)?;
-            let target = safe_locked_path(root, &path)?;
+            let physical = physical_path(&path, &package.disabled_manifests)?;
+            let target = safe_locked_path(root, &physical)?;
             // A disabled manifest has been renamed by the management UI.
             // Its bytes are not independently identified by the old lock.
-            if target.file_name().is_some_and(|name| name == "manifest.json" || name == "bloader.json")
+            if physical == path
+                && target.file_name().is_some_and(|name| name == "manifest.json" || name == "bloader.json")
                 && !exists_file(&target)?
             {
                 let name = target.file_name().ok_or("无效清单路径")?.to_string_lossy();
@@ -762,7 +788,7 @@ fn remove_packages(
                 }
             }
             if !is_preserved(Path::new(&path), &package.preserve) && exists_file(&target)? {
-                transaction.set(path.clone(), None);
+                transaction.set(physical, None);
                 let parts = path.split('/').collect::<Vec<_>>();
                 if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("mods") {
                     changed_dirs.insert(root.join(parts[0]).join(parts[1]));
@@ -780,6 +806,79 @@ fn remove_packages(
     transaction.commit(root, lock, None)?;
     crate::core::minecraft::assets::notify_paths_changed(changed_dirs.into_iter().collect());
     Ok(indices.len())
+}
+
+/// Toggle a registered manifest and publish its physical-name mapping in
+/// the same journal. For unmanaged Mods return the held workspace guard.
+pub(crate) fn set_registered_mod_enabled(
+    root: &Path,
+    enabled_path: &Path,
+    disabled_path: &Path,
+    enabled: bool,
+    task_id: &str,
+) -> Result<ModRemoval, String> {
+    let guard = lock_workspace(root)?;
+    recover(root)?;
+    let mut lock = read_lock(root)?;
+    let owners = ownership(&lock)?;
+    let relative = enabled_path.strip_prefix(root).map_err(|_| "Mod 不属于当前实例")?
+        .to_string_lossy().replace('\\', "/");
+    let Some(identity) = owners.get(&key(&relative)) else {
+        let disabled = disabled_path.strip_prefix(root).map_err(|_| "Mod 不属于当前实例")?
+            .to_string_lossy().replace('\\', "/");
+        if owners.contains_key(&key(&disabled)) {
+            return Err("禁用清单由另一个登记包拥有".to_string());
+        }
+        return Ok(ModRemoval::Unregistered(guard));
+    };
+    let package = lock.packages.iter_mut().find(|record| owner(&record.package_id, &record.variant) == *identity)
+        .ok_or("Lip 清单所有权缺少包记录")?;
+    if is_loader_component(&package.package_id) {
+        return Err("不能独立禁用 LeviLamina 核心组件".to_string());
+    }
+    let canonical = package.files.iter().find(|path| key(path) == key(&relative))
+        .cloned().ok_or("Lip 清单未登记")?;
+    let disabled = disabled_manifest_path(&canonical)?;
+    let normal_path = safe_locked_path(root, &canonical)?;
+    let inactive_path = safe_locked_path(root, &disabled)?;
+    check_owner(&owners, &disabled, identity)?;
+    let normal = exists_file(&normal_path)?;
+    let inactive = exists_file(&inactive_path)?;
+    if normal == inactive {
+        return Err("Mod 清单缺失或启停清单同时存在".to_string());
+    }
+    // Do not silently adopt an old manually renamed file as a newly
+    // registered disabled manifest. Re-enabling it restores its known path.
+    if !normal && !package.disabled_manifests.contains(&canonical) && !enabled {
+        return Err("历史禁用清单需要先恢复启用状态".to_string());
+    }
+    let already = normal == enabled;
+    let recorded = package.disabled_manifests.contains(&canonical);
+    if already && recorded == !enabled {
+        return Ok(ModRemoval::Registered(0));
+    }
+    let mut transaction = Transaction::new(root)?;
+    if !already {
+        let (from, to, source) = if enabled {
+            (&disabled, &canonical, &inactive_path)
+        } else {
+            (&canonical, &disabled, &normal_path)
+        };
+        let staged = transaction.temporary.path().join("manifest");
+        fs::copy(source, &staged).map_err(|error| error.to_string())?;
+        transaction.set(from.clone(), None);
+        transaction.set(to.clone(), Some(staged));
+    }
+    if enabled {
+        package.disabled_manifests.remove(&canonical);
+    } else {
+        package.disabled_manifests.insert(canonical);
+    }
+    if crate::tasks::task_manager::is_cancelled(task_id) {
+        return Err("Mod 状态操作已取消".to_string());
+    }
+    transaction.commit(root, &lock, None)?;
+    Ok(ModRemoval::Registered(1))
 }
 
 /// The unmanaged path retains the instance guard until its ordinary
@@ -1149,6 +1248,7 @@ mod removal_tests {
                 manifest_label: None,
                 source_commit: None,
                 identities: BTreeMap::new(),
+                disabled_manifests: BTreeSet::new(),
             }],
         };
         assert!(validate_loader_removal(&lock).is_err());
@@ -1178,6 +1278,7 @@ mod role_tests {
             manifest_label: Some("client".into()),
             source_commit: None,
             identities: BTreeMap::new(),
+            disabled_manifests: BTreeSet::new(),
         }
     }
 
@@ -1264,6 +1365,7 @@ mod package_removal_tests {
             manifest_label: Some(variant.into()),
             source_commit: None,
             identities: BTreeMap::new(),
+            disabled_manifests: BTreeSet::new(),
         }
     }
 
@@ -1317,6 +1419,7 @@ mod canonical_lock_tests {
             manifest_label: Some(String::new()),
             source_commit: None,
             identities: BTreeMap::new(),
+            disabled_manifests: BTreeSet::new(),
         }
     }
 
@@ -1361,6 +1464,43 @@ mod directory_removal_tests {
     use super::*;
 
     #[test]
+    fn disabled_manifest_is_recorded_and_removed_transactionally() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let directory = root.path().join("mods/Test");
+        fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        let enabled = directory.join("manifest.json");
+        let disabled = directory.join(".manifest.json");
+        fs::write(&enabled, b"test").map_err(|error| error.to_string())?;
+        let lock = InstallLock {
+            format_version: 1,
+            packages: vec![LockedPackage {
+                package_id: "github.com/Test/Mod".into(),
+                variant: String::new(),
+                version: "1.0.0".into(),
+                explicit: true,
+                files: vec!["mods/Test/manifest.json".into()],
+                preserve: Vec::new(),
+                dependencies: Some(Default::default()),
+                manifest_format: Some(4),
+                manifest_label: Some(String::new()),
+                source_commit: None,
+                identities: BTreeMap::new(),
+                disabled_manifests: BTreeSet::new(),
+            }],
+        };
+        fs::write(root.path().join(LOCK_FILE_NAME), serde_json::to_vec(&lock).unwrap())
+            .map_err(|error| error.to_string())?;
+        set_registered_mod_enabled(root.path(), &enabled, &disabled, false, "test-toggle")?;
+        assert!(!enabled.exists());
+        assert!(disabled.is_file());
+        assert!(read_lock(root.path())?.packages[0].disabled_manifests.contains("mods/Test/manifest.json"));
+        assert_eq!(read_snapshot(root.path())?.packages.len(), 1);
+        uninstall_package(root.path(), &PackageId::parse("github.com/Test/Mod")?)?;
+        assert!(!disabled.exists());
+        Ok(())
+    }
+
+    #[test]
     fn registered_directory_routes_to_owned_file_transaction() -> Result<(), String> {
         let root = tempfile::tempdir().map_err(|error| error.to_string())?;
         let directory = root.path().join("mods/Test");
@@ -1382,6 +1522,7 @@ mod directory_removal_tests {
                 manifest_label: Some(String::new()),
                 source_commit: None,
                 identities: BTreeMap::new(),
+                disabled_manifests: BTreeSet::new(),
             }],
         };
         fs::write(root.path().join(LOCK_FILE_NAME), serde_json::to_vec(&lock).unwrap())
