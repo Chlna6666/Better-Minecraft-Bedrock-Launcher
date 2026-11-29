@@ -63,15 +63,10 @@ impl ManagePageView {
                     }
                 })
                 .await;
-                let _ = handle.update(cx, |this, cx| {
+                let _ = handle.update(cx, |_this, cx| {
                     match result {
                         Ok(_) => {
                             toast::success(cx, t!("ManagePage.cape_imported"));
-                            this.last_assets_signature = None;
-                            cx.update_global(|state: &mut ManagePageState, _cx| {
-                                state.assets_loaded = false
-                            });
-                            this.sync_data_requests(cx);
                         }
                         Err(error) => {
                             toast::error(cx, SharedString::from(error.to_string()));
@@ -619,7 +614,7 @@ pub(super) fn start_version_imports(paths: Vec<String>, cx: &mut App) {
             cx.update(|cx| match task_id {
                 Ok(task_id) => {
                     toast::push(cx, t!("Manage.import_task_started"));
-                    watch_import_task(task_id, cx);
+                    watch_import_task(task_id, true, cx);
                 }
                 Err(error) => {
                     toast::error(cx, SharedString::from(error));
@@ -644,7 +639,7 @@ pub(super) fn start_mod_import(
         Ok(task_id) => {
             let _i18n = cx.global::<I18n>().clone();
             toast::push(cx, t!("Manage.import_task_started"));
-            watch_import_task(task_id, cx);
+            watch_import_task(task_id, false, cx);
         }
         Err(error) => {
             toast::error(cx, SharedString::from(error));

@@ -368,6 +368,20 @@ fn start_domain_event_bridges(cx: &mut App) {
     crate::ui::views::download::start_task_event_bridge(cx);
     crate::ui::state::bedrock_auth::start_event_bridge(cx);
     cx.spawn_stream(
+        crate::core::minecraft::assets::path_changes(),
+        |paths, cx| {
+            crate::ui::views::manage::snapshots::apply_asset_changes(paths, cx);
+        },
+    )
+    .detach();
+    cx.spawn_stream(
+        crate::core::version::game_info::changes(),
+        |(path, info), cx| {
+            crate::ui::hooks::local_versions::update_game_info(path, info, cx);
+        },
+    )
+    .detach();
+    cx.spawn_stream(
         crate::core::version::catalog_events::local_version_changes(),
         |generation, cx| {
             tracing::info!(generation, "refreshing local versions after catalog change");
@@ -422,7 +436,7 @@ fn build_state(cx: &mut App, bootstrap: &AppBootstrap) {
     cx.default_global::<crate::ui::state::navigation::NavState>();
     cx.default_global::<crate::ui::views::download::state::DownloadPageState>();
     cx.default_global::<crate::ui::state::local_versions::LocalVersionsState>();
-    cx.default_global::<crate::ui::state::import::ImportCompletionState>();
+    cx.default_global::<crate::ui::state::import::AssetChangeState>();
     cx.default_global::<crate::ui::state::import::ImportOverlayState>();
     cx.default_global::<crate::ui::state::launcher::LauncherState>();
     #[cfg(target_os = "linux")]

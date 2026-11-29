@@ -83,59 +83,62 @@ pub fn worlds(options: &WorldDiscovery) -> Result<Vec<WorldSummary>> {
         if let Ok(entries) = fs::read_dir(root) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_dir() && path.join("level.dat").exists() {
+                if path.is_dir() {
                     folders.push((path, root.clone()));
                 }
             }
         }
     }
 
-    let mut worlds = Vec::with_capacity(folders.len());
-    for (folder_path, source_root) in folders {
-        let Some(folder_name) = folder_path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-        else {
-            continue;
-        };
-        if folder_name.starts_with('.') {
-            continue;
-        }
-
-        let (level_name, level_version) = read_level_metadata(&folder_path);
-        let has_leveldb = folder_path.join("db").is_dir();
-        let has_chunks_dat = folder_path.join("chunks.dat").is_file();
-        let has_entities_dat = folder_path.join("entities.dat").is_file();
-        let icon_path = find_world_icon(&folder_path);
-        let modified = fs::metadata(&folder_path)
-            .and_then(|metadata| metadata.modified())
-            .ok();
-        let size_bytes = dir_size_limited(&folder_path, options.size_scan_file_limit);
-        let behavior_packs = read_json_file(&folder_path.join("world_behavior_packs.json"));
-        let resource_packs = read_json_file(&folder_path.join("world_resource_packs.json"));
-        let behavior_packs_count = behavior_packs.as_ref().map(count_packs);
-        let resource_packs_count = resource_packs.as_ref().map(count_packs);
-
-        worlds.push(WorldSummary {
-            folder_name,
-            folder_path,
-            level_name,
-            level_version,
-            has_leveldb,
-            has_chunks_dat,
-            has_entities_dat,
-            icon_path,
-            modified,
-            size_bytes,
-            behavior_packs,
-            resource_packs,
-            behavior_packs_count,
-            resource_packs_count,
-            source_root,
-        });
-    }
+    let mut worlds: Vec<_> = folders
+        .into_iter()
+        .filter_map(|(folder, root)| summarize(&folder, &root, options.size_scan_file_limit))
+        .collect();
     worlds.sort_by_key(|world| std::cmp::Reverse(world.modified));
     Ok(worlds)
+}
+
+/// Reads summary metadata for one world folder without enumerating its siblings.
+pub fn summarize(
+    folder_path: &Path,
+    source_root: &Path,
+    size_scan_file_limit: usize,
+) -> Option<WorldSummary> {
+    let folder_name = folder_path.file_name()?.to_string_lossy().into_owned();
+    if folder_name.starts_with('.') || !folder_path.join("level.dat").exists() {
+        return None;
+    }
+    let (level_name, level_version) = read_level_metadata(folder_path);
+    let has_leveldb = folder_path.join("db").is_dir();
+    let has_chunks_dat = folder_path.join("chunks.dat").is_file();
+    let has_entities_dat = folder_path.join("entities.dat").is_file();
+    let icon_path = find_world_icon(folder_path);
+    let modified = fs::metadata(folder_path)
+        .and_then(|metadata| metadata.modified())
+        .ok();
+    let size_bytes = dir_size_limited(folder_path, size_scan_file_limit);
+    let behavior_packs = read_json_file(&folder_path.join("world_behavior_packs.json"));
+    let resource_packs = read_json_file(&folder_path.join("world_resource_packs.json"));
+    let behavior_packs_count = behavior_packs.as_ref().map(count_packs);
+    let resource_packs_count = resource_packs.as_ref().map(count_packs);
+
+    Some(WorldSummary {
+        folder_name,
+        folder_path: folder_path.to_path_buf(),
+        level_name,
+        level_version,
+        has_leveldb,
+        has_chunks_dat,
+        has_entities_dat,
+        icon_path,
+        modified,
+        size_bytes,
+        behavior_packs,
+        resource_packs,
+        behavior_packs_count,
+        resource_packs_count,
+        source_root: source_root.to_path_buf(),
+    })
 }
 
 fn read_level_metadata(folder_path: &Path) -> (Option<String>, Option<LevelVersion>) {

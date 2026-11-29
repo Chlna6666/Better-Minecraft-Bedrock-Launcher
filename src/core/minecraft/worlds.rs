@@ -1,5 +1,5 @@
 //! Minecraft Bedrock world discovery and summary metadata.
-use crate::core::minecraft::paths::{GamePathOptions, GameTargetDir, game_target_dirs};
+use crate::core::minecraft::paths::{GameDataRoot, GameTargetDir};
 use anyhow::Result;
 use bedrock_world::discover::{WorldDiscovery, worlds};
 use chrono::{DateTime, Utc};
@@ -42,12 +42,12 @@ pub(crate) struct WorldSummary {
 // 3. 核心逻辑
 // ==================================================================================
 
-pub(crate) fn list(options: &GamePathOptions) -> Result<Vec<WorldSummary>> {
+pub(crate) fn list(root: &GameDataRoot, user: Option<&str>) -> Result<Vec<WorldSummary>> {
     let start = Instant::now();
-    let world_dirs = game_target_dirs(options, GameTargetDir::MinecraftWorlds);
+    let world_dirs = root.scan_dirs(GameTargetDir::MinecraftWorlds, user);
 
     if world_dirs.is_empty() {
-        debug!("No world roots found for options: {:?}", options);
+        debug!("No world roots found for root: {:?}", root);
         return Ok(Vec::new());
     }
 
@@ -57,44 +57,51 @@ pub(crate) fn list(options: &GamePathOptions) -> Result<Vec<WorldSummary>> {
     };
     let results = worlds(&discovery)?
         .into_iter()
-        .map(|world| {
-            let gdk_user = if world.folder_path.to_string_lossy().contains("Users") {
-                world
-                    .folder_path
-                    .parent()
-                    .and_then(|path| path.parent())
-                    .and_then(|path| path.parent())
-                    .and_then(|path| path.parent())
-                    .and_then(|path| path.file_name())
-                    .map(|name| name.to_string_lossy().to_string())
-            } else {
-                None
-            };
-            let size_readable = world.size_bytes.map(bytes_to_human);
-            WorldSummary {
-                folder_name: world.folder_name,
-                folder_path: world.folder_path.to_string_lossy().to_string(),
-                level_name: world.level_name,
-                icon_path: world
-                    .icon_path
-                    .map(|path| path.to_string_lossy().to_string()),
-                modified: world.modified.map(systemtime_to_iso),
-                size_bytes: world.size_bytes,
-                size_readable,
-                behavior_packs: world.behavior_packs,
-                resource_packs: world.resource_packs,
-                behavior_packs_count: world.behavior_packs_count,
-                resource_packs_count: world.resource_packs_count,
-                source: Some(format!("{:?}", options.build_type)),
-                edition: Some(format!("{:?}", options.edition)),
-                source_root: Some(world.source_root.to_string_lossy().to_string()),
-                gdk_user,
-            }
-        })
+        .map(|world| summary(world, root))
         .collect::<Vec<_>>();
 
     debug!("Scanned {} worlds in {:?}", results.len(), start.elapsed());
     Ok(results)
+}
+
+pub(crate) fn summarize(path: &Path, root: &GameDataRoot) -> Option<WorldSummary> {
+    bedrock_world::discover::summarize(path, path.parent()?, WORLD_SIZE_SCAN_FILE_LIMIT)
+        .map(|world| summary(world, root))
+}
+
+fn summary(world: bedrock_world::discover::WorldSummary, root: &GameDataRoot) -> WorldSummary {
+    let gdk_user = if world.folder_path.to_string_lossy().contains("Users") {
+        world
+            .folder_path
+            .parent()
+            .and_then(|path| path.parent())
+            .and_then(|path| path.parent())
+            .and_then(|path| path.parent())
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().to_string())
+    } else {
+        None
+    };
+    let size_readable = world.size_bytes.map(bytes_to_human);
+    WorldSummary {
+        folder_name: world.folder_name,
+        folder_path: world.folder_path.to_string_lossy().to_string(),
+        level_name: world.level_name,
+        icon_path: world
+            .icon_path
+            .map(|path| path.to_string_lossy().to_string()),
+        modified: world.modified.map(systemtime_to_iso),
+        size_bytes: world.size_bytes,
+        size_readable,
+        behavior_packs: world.behavior_packs,
+        resource_packs: world.resource_packs,
+        behavior_packs_count: world.behavior_packs_count,
+        resource_packs_count: world.resource_packs_count,
+        source: Some(format!("{:?}", root.build_type)),
+        edition: Some(format!("{:?}", root.edition)),
+        source_root: Some(world.source_root.to_string_lossy().to_string()),
+        gdk_user,
+    }
 }
 
 /// 路径收集器：返回 (minecraftWorlds_Path, Source_Label, Edition, Source_Root_Path, GDK_User_Label)

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::core::minecraft::paths::{
-    GamePathOptions, GameTargetDir, game_target_dirs, resolve_game_target_parent,
+    GameDataRoot, GamePathOptions, GameTargetDir, resolve_game_target_parent,
 };
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -32,8 +32,11 @@ pub fn resolve_screenshots_dir(options: &GamePathOptions) -> Option<PathBuf> {
     resolve_game_target_parent(options, GameTargetDir::Screenshots, false)
 }
 
-pub fn list_screenshots_standard(options: &GamePathOptions) -> Result<Vec<McScreenshotInfo>> {
-    let roots = game_target_dirs(options, GameTargetDir::Screenshots);
+pub(crate) fn list_screenshots_standard(
+    root: &GameDataRoot,
+    user: Option<&str>,
+) -> Result<Vec<McScreenshotInfo>> {
+    let roots = root.scan_dirs(GameTargetDir::Screenshots, user);
     let mut screenshots = Vec::new();
 
     for root in roots {

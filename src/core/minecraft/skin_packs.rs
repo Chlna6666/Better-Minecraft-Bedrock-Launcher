@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 use tracing::{debug, warn};
 
-use crate::core::minecraft::paths::{GamePathOptions, GameTargetDir, game_target_dirs};
+use crate::core::minecraft::paths::{GameDataRoot, GameTargetDir};
 use crate::core::minecraft::resource_packs::{Header, Module, load_lang_map_for_pack};
 use crate::core::minecraft::skin_pack_preview::generate;
 
@@ -93,9 +93,9 @@ impl McSkinPackInfo {
 
 pub(crate) fn read_skin_packs_standard(
     lang: &str,
-    options: &GamePathOptions,
+    root: &GameDataRoot,
 ) -> Result<Vec<McSkinPackInfo>> {
-    let pack_roots = game_target_dirs(options, GameTargetDir::SkinPacks);
+    let pack_roots = root.scan_dirs(GameTargetDir::SkinPacks, None);
     if pack_roots.is_empty() {
         return Ok(Vec::new());
     }
@@ -116,7 +116,7 @@ pub(crate) fn read_skin_packs_standard(
     let results = pack_folders
         .into_par_iter()
         .filter_map(|(folder_path, base_path)| {
-            match read_skin_pack_folder(&folder_path, &base_path, lang, options) {
+            match read_skin_pack_folder(&folder_path, &base_path, lang, root) {
                 Ok(pack) => Some(pack),
                 Err(error) => {
                     warn!("read skin pack failed {}: {error:?}", folder_path.display());
@@ -130,11 +130,11 @@ pub(crate) fn read_skin_packs_standard(
     Ok(results)
 }
 
-fn read_skin_pack_folder(
+pub(crate) fn read_skin_pack_folder(
     folder_path: &Path,
     base_path: &Path,
     lang: &str,
-    options: &GamePathOptions,
+    root: &GameDataRoot,
 ) -> Result<McSkinPackInfo> {
     let folder_name = folder_path
         .file_name()
@@ -174,7 +174,7 @@ fn read_skin_pack_folder(
         })
         .unwrap_or_else(empty_skins_json);
 
-    let lang_map = load_lang_map_for_pack(&folder_path.to_path_buf(), lang).unwrap_or_default();
+    let lang_map = load_lang_map_for_pack(folder_path, lang).unwrap_or_default();
     localize_manifest_header(&mut manifest_value, &lang_map);
 
     let manifest_header = manifest_parsed
@@ -222,8 +222,8 @@ fn read_skin_pack_folder(
         first_full_skin_texture_path,
         skin_count: skins.len(),
         slim_skin_count,
-        source: Some(format!("{:?}", options.build_type)),
-        edition: Some(format!("{:?}", options.edition)),
+        source: Some(format!("{:?}", root.build_type)),
+        edition: Some(format!("{:?}", root.edition)),
         source_root: Some(base_path.to_string_lossy().to_string()),
         gdk_user: gdk_user_from_base_path(base_path),
         skins,
@@ -289,15 +289,13 @@ fn skin_info_from_json(
     let geometry_path = geometry_identifier
         .as_ref()
         .and_then(|_| skin_geometry_path(folder_path));
-    let preview_path = texture_path
-        .as_ref()
-        .and_then(|path| match generate(path) {
-            Ok(path) => Some(path.to_string_lossy().to_string()),
-            Err(error) => {
-                warn!("generate skin preview failed {}: {error:?}", path.display());
-                None
-            }
-        });
+    let preview_path = texture_path.as_ref().and_then(|path| match generate(path) {
+        Ok(path) => Some(path.to_string_lossy().to_string()),
+        Err(error) => {
+            warn!("generate skin preview failed {}: {error:?}", path.display());
+            None
+        }
+    });
 
     McSkinPackSkinInfo {
         display_name,

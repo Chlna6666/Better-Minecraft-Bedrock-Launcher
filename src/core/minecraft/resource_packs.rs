@@ -1,6 +1,6 @@
 // src-tauri/src/commands/resource_packs.rs
 
-use crate::core::minecraft::paths::{GamePathOptions, GameTargetDir, game_target_dirs};
+use crate::core::minecraft::paths::{GameDataRoot, GameTargetDir};
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -84,11 +84,11 @@ pub struct Manifest {
 pub(crate) fn read_packs_standard(
     kind: &str, // "resource_packs" or "behavior_packs"
     lang: &str,
-    options: &GamePathOptions,
+    root: &GameDataRoot,
 ) -> Result<Vec<McPackInfo>> {
     let start = Instant::now();
 
-    let pack_roots = game_target_dirs(options, pack_target_dir(kind)?);
+    let pack_roots = root.scan_dirs(pack_target_dir(kind)?, None);
 
     if pack_roots.is_empty() {
         return Ok(Vec::new());
@@ -110,79 +110,7 @@ pub(crate) fn read_packs_standard(
     let results: Vec<McPackInfo> = pack_folders
         .into_par_iter()
         .filter_map(|(folder_path, base_path)| {
-            let folder_name = folder_path.file_name()?.to_string_lossy().to_string();
-            let manifest_path = folder_path.join("manifest.json");
-
-            if !manifest_path.exists() {
-                return None;
-            }
-
-            let manifest_raw = fs::read_to_string(&manifest_path).ok()?;
-            let clean_json = strip_json_comments(&manifest_raw);
-            let mut manifest_value: Value = serde_json::from_str(&clean_json).ok()?;
-
-            // 本地化
-            if let Some(lang_map) = load_lang_map_for_pack(&folder_path, lang) {
-                localize_manifest(&mut manifest_value, &lang_map);
-            }
-
-            let manifest_parsed: Option<Manifest> =
-                serde_json::from_value(manifest_value.clone()).ok();
-
-            // 描述
-            let short_description = manifest_parsed
-                .as_ref()
-                .and_then(|m| m.header.as_ref().and_then(|h| h.description.clone()))
-                .or_else(|| {
-                    manifest_value
-                        .get("header")?
-                        .get("description")?
-                        .as_str()
-                        .map(|s| s.to_string())
-                })
-                .map(|s| s.chars().take(50).collect::<String>()); // 简单截断
-
-            // 图标
-            let icon_abs = folder_path.join("pack_icon.png");
-            let icon_path = if icon_abs.exists() {
-                Some(icon_abs.to_string_lossy().to_string())
-            } else {
-                None
-            };
-
-            let icon_rel = icon_path.as_ref().and_then(|_| {
-                folder_path
-                    .strip_prefix(&base_path)
-                    .ok()
-                    .map(|p| p.join("pack_icon.png").to_string_lossy().to_string())
-            });
-
-            // GDK User
-            let gdk_user = if folder_path.to_string_lossy().contains("Users") {
-                base_path
-                    .parent() // com.mojang
-                    .and_then(|p| p.parent()) // games
-                    .and_then(|p| p.parent()) // <User>
-                    .and_then(|p| p.file_name())
-                    .map(|s| s.to_string_lossy().to_string())
-            } else {
-                None
-            };
-
-            Some(McPackInfo {
-                folder_name,
-                folder_path: folder_path.to_string_lossy().to_string(),
-                manifest: manifest_value,
-                manifest_raw,
-                manifest_parsed,
-                icon_path,
-                icon_rel,
-                short_description,
-                source: Some(format!("{:?}", options.build_type)),
-                edition: Some(format!("{:?}", options.edition)),
-                source_root: Some(base_path.to_string_lossy().to_string()),
-                gdk_user,
-            })
+            read_pack_folder(&folder_path, &base_path, lang, root)
         })
         .collect();
 
@@ -193,6 +121,86 @@ pub(crate) fn read_packs_standard(
         start.elapsed()
     );
     Ok(results)
+}
+
+pub(crate) fn read_pack_folder(
+    folder_path: &Path,
+    base_path: &Path,
+    lang: &str,
+    root: &GameDataRoot,
+) -> Option<McPackInfo> {
+    let folder_name = folder_path.file_name()?.to_string_lossy().to_string();
+    let manifest_path = folder_path.join("manifest.json");
+
+    if !manifest_path.exists() {
+        return None;
+    }
+
+    let manifest_raw = fs::read_to_string(&manifest_path).ok()?;
+    let clean_json = strip_json_comments(&manifest_raw);
+    let mut manifest_value: Value = serde_json::from_str(&clean_json).ok()?;
+
+    // 本地化
+    if let Some(lang_map) = load_lang_map_for_pack(folder_path, lang) {
+        localize_manifest(&mut manifest_value, &lang_map);
+    }
+
+    let manifest_parsed: Option<Manifest> = serde_json::from_value(manifest_value.clone()).ok();
+
+    // 描述
+    let short_description = manifest_parsed
+        .as_ref()
+        .and_then(|m| m.header.as_ref().and_then(|h| h.description.clone()))
+        .or_else(|| {
+            manifest_value
+                .get("header")?
+                .get("description")?
+                .as_str()
+                .map(|s| s.to_string())
+        })
+        .map(|s| s.chars().take(50).collect::<String>()); // 简单截断
+
+    // 图标
+    let icon_abs = folder_path.join("pack_icon.png");
+    let icon_path = if icon_abs.exists() {
+        Some(icon_abs.to_string_lossy().to_string())
+    } else {
+        None
+    };
+
+    let icon_rel = icon_path.as_ref().and_then(|_| {
+        folder_path
+            .strip_prefix(base_path)
+            .ok()
+            .map(|p| p.join("pack_icon.png").to_string_lossy().to_string())
+    });
+
+    // GDK User
+    let gdk_user = if folder_path.to_string_lossy().contains("Users") {
+        base_path
+            .parent() // com.mojang
+            .and_then(|p| p.parent()) // games
+            .and_then(|p| p.parent()) // <User>
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+    } else {
+        None
+    };
+
+    Some(McPackInfo {
+        folder_name,
+        folder_path: folder_path.to_string_lossy().to_string(),
+        manifest: manifest_value,
+        manifest_raw,
+        manifest_parsed,
+        icon_path,
+        icon_rel,
+        short_description,
+        source: Some(format!("{:?}", root.build_type)),
+        edition: Some(format!("{:?}", root.edition)),
+        source_root: Some(base_path.to_string_lossy().to_string()),
+        gdk_user,
+    })
 }
 
 fn pack_target_dir(kind: &str) -> Result<GameTargetDir> {
@@ -439,7 +447,7 @@ fn strip_json_comments(input: &str) -> String {
     output
 }
 
-pub fn load_lang_map_for_pack(folder: &PathBuf, lang: &str) -> Option<HashMap<String, String>> {
+pub fn load_lang_map_for_pack(folder: &Path, lang: &str) -> Option<HashMap<String, String>> {
     let candidates_dirs = ["texts", "text", "lang"];
 
     fn parse_lang_file(path: &PathBuf) -> Option<HashMap<String, String>> {

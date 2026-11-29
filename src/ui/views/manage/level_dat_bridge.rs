@@ -325,6 +325,7 @@ impl ManagePageView {
         };
         editor.saving = true;
         let folder_path = editor.asset.file_path.to_string();
+        let saved_world_path = std::path::PathBuf::from(&folder_path);
         cx.spawn(async move |handle, cx| {
             let result = crate::tasks::runtime::blocking::run(
                 crate::tasks::runtime::BlockingTaskOptions::hidden("保存 level.dat"),
@@ -391,6 +392,7 @@ impl ManagePageView {
                                 level_dat_editor::validate_document_json(saved_text.as_ref());
                             editor.visual_dirty = false;
                         }
+                        crate::core::minecraft::assets::notify_paths_changed(vec![saved_world_path]);
                         toast::success(cx, t!("LevelDat.save_success"));
                     }
                     Err(error) => {

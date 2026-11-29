@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::core::minecraft::capes::{CapePackInfo, import_pack, list_packs};
-use crate::core::minecraft::paths::GamePathOptions;
+use crate::core::minecraft::paths::{GameDataRoot, GamePathOptions};
 use crate::core::minecraft::resource_packs::McPackInfo;
 use crate::core::minecraft::screenshots::McScreenshotInfo;
 use crate::core::minecraft::servers::ExternalServerEntry;
@@ -23,7 +23,7 @@ use super::runtime::blocking;
 
 mod gdk_users;
 mod scans;
-pub use gdk_users::{invalidate_gdk_users, load_gdk_users};
+pub use gdk_users::load_gdk_users;
 
 #[derive(Clone, Copy)]
 pub enum PackKind {
@@ -65,20 +65,19 @@ pub async fn load_version_config(folder_name: String) -> Result<VersionConfig, S
     .await
 }
 
-pub async fn load_mods(version_folder: String) -> Result<Vec<ManagedModInfo>, String> {
-    scans::run("读取 Mod", move || scan_mods(&version_folder)).await
+pub async fn load_mods(instance: std::sync::Arc<Path>) -> Result<Vec<ManagedModInfo>, String> {
+    scans::run("读取 Mod", move || scan_mods(&instance)).await
 }
 
-pub async fn load_capes(
-    options: GamePathOptions,
-    lang: String,
-) -> Result<Vec<CapePackInfo>, String> {
-    scans::run("读取披风包", move || Ok(list_packs(&options, &lang))).await
+pub async fn load_capes(root: GameDataRoot, lang: String) -> Result<Vec<CapePackInfo>, String> {
+    scans::run("读取披风包", move || Ok(list_packs(&root, &lang))).await
 }
 
 pub async fn import_cape(options: GamePathOptions, path: PathBuf) -> Result<PathBuf, String> {
     blocking::run(BlockingTaskOptions::hidden("导入披风包"), move || {
-        import_pack(&options, &path, false)
+        let installed = import_pack(&options, &path, false)?;
+        crate::core::minecraft::assets::notify_paths_changed(vec![installed.clone()]);
+        Ok(installed)
     })
     .await
 }
@@ -86,14 +85,14 @@ pub async fn import_cape(options: GamePathOptions, path: PathBuf) -> Result<Path
 pub async fn load_packs(
     kind: PackKind,
     locale_code: String,
-    options: GamePathOptions,
+    root: GameDataRoot,
 ) -> Result<Vec<McPackInfo>, String> {
     scans::run("读取资源包", move || {
         let kind = match kind {
             PackKind::Resource => "resource_packs",
             PackKind::Behavior => "behavior_packs",
         };
-        crate::core::minecraft::resource_packs::read_packs_standard(kind, &locale_code, &options)
+        crate::core::minecraft::resource_packs::read_packs_standard(kind, &locale_code, &root)
             .map_err(|error| format!("读取资源包失败: {error:?}"))
     })
     .await
@@ -101,36 +100,43 @@ pub async fn load_packs(
 
 pub async fn load_skin_packs(
     locale_code: String,
-    options: GamePathOptions,
+    root: GameDataRoot,
 ) -> Result<Vec<McSkinPackInfo>, String> {
     scans::run("读取皮肤包", move || {
-        crate::core::minecraft::skin_packs::read_skin_packs_standard(&locale_code, &options)
+        crate::core::minecraft::skin_packs::read_skin_packs_standard(&locale_code, &root)
             .map_err(|error| format!("读取皮肤包失败: {error:?}"))
     })
     .await
 }
 
-pub async fn load_worlds(options: GamePathOptions) -> Result<Vec<WorldSummary>, String> {
+pub async fn load_worlds(
+    root: GameDataRoot,
+    user: Option<SharedString>,
+) -> Result<Vec<WorldSummary>, String> {
     scans::run("读取存档", move || {
-        crate::core::minecraft::worlds::list(&options)
+        crate::core::minecraft::worlds::list(&root, user.as_deref())
             .map_err(|error| format!("读取存档失败: {error:?}"))
     })
     .await
 }
 
-pub async fn load_screenshots(options: GamePathOptions) -> Result<Vec<McScreenshotInfo>, String> {
+pub async fn load_screenshots(
+    root: GameDataRoot,
+    user: Option<SharedString>,
+) -> Result<Vec<McScreenshotInfo>, String> {
     scans::run("读取截图", move || {
-        crate::core::minecraft::screenshots::list_screenshots_standard(&options)
+        crate::core::minecraft::screenshots::list_screenshots_standard(&root, user.as_deref())
             .map_err(|error| format!("读取截图失败: {error:?}"))
     })
     .await
 }
 
 pub async fn load_external_servers(
-    options: GamePathOptions,
+    root: GameDataRoot,
+    user: Option<SharedString>,
 ) -> Result<Vec<ExternalServerEntry>, String> {
     scans::run("读取服务器", move || {
-        crate::core::minecraft::servers::read_external_servers(&options)
+        crate::core::minecraft::servers::read_external_servers(&root, user.as_deref())
             .map_err(|error| format!("读取服务器失败: {error:?}"))
     })
     .await
@@ -143,8 +149,7 @@ fn is_bloader_mod_type(kind: &str) -> bool {
     )
 }
 
-fn scan_mods(version_folder: &str) -> Result<Vec<ManagedModInfo>, String> {
-    let game_dir = crate::utils::file_ops::bmcbl_subdir("versions").join(version_folder);
+fn scan_mods(game_dir: &Path) -> Result<Vec<ManagedModInfo>, String> {
     let mut mods = Vec::new();
     for (owner, root) in [
         ("bloader", game_dir.join("BLoader").join("mods")),
@@ -159,77 +164,80 @@ fn scan_mods(version_folder: &str) -> Result<Vec<ManagedModInfo>, String> {
             if !folder_path.is_dir() {
                 continue;
             }
-            // A BLoader-specific descriptor is never registered with
-            // LeviLamina's scanner. Its files stay in their original folder.
-            let candidates = [
-                ("bloader.json", true),
-                (".bloader.json", false),
-                ("manifest.json", true),
-                (".manifest.json", false),
-            ];
-            let mut selected = None;
-            for (name, enabled) in candidates {
-                let path = folder_path.join(name);
-                if !path.is_file() {
-                    continue;
-                }
-                let manifest = match fs::read_to_string(&path)
-                    .map_err(|error| error.to_string())
-                    .and_then(|content| {
-                        serde_json::from_str::<ModManifest>(&content)
-                            .map_err(|error| error.to_string())
-                    }) {
-                    Ok(manifest) => manifest,
-                    Err(error) => {
-                        warn!(path = %path.display(), %error, "mod manifest skipped");
-                        continue;
-                    }
-                };
-                let bloader = is_bloader_mod_type(&manifest.mod_type);
-                // A bootstrap is not a user Mod and is shown in the
-                // LeviLamina installation/version page instead.
-                if manifest.mod_type == "preloader-bootstrap" {
-                    selected = None;
-                    break;
-                }
-                if owner == "bloader" && !bloader {
-                    warn!(path = %path.display(), "foreign Mod type under BLoader root");
-                    continue;
-                }
-                if owner == "shared" && name.contains("bloader") && !bloader {
-                    warn!(path = %path.display(), "unsupported BLoader descriptor");
-                    continue;
-                }
-                let mod_owner = if bloader {
-                    if owner == "shared" {
-                        "bloader-shared"
-                    } else {
-                        "bloader"
-                    }
-                } else {
-                    "levilamina"
-                };
-                selected = Some((enabled, manifest, mod_owner));
-                break;
+            if let Some(record) = mod_manifest(&folder_path, owner == "bloader") {
+                mods.push(record);
             }
-            let Some((enabled, manifest, mod_owner)) = selected else {
-                continue;
-            };
-            mods.push(ManagedModInfo {
-                folder_name: format!("{mod_owner}:{}", entry.file_name().to_string_lossy()),
-                file_path: folder_path.join(&manifest.entry),
-                folder_path,
-                enabled,
-                name: manifest.name,
-                mod_type: manifest.mod_type,
-                version: manifest
-                    .version
-                    .filter(|version| !version.trim().is_empty()),
-                inject_delay_ms: manifest.inject_delay_ms.unwrap_or(0),
-            });
         }
     }
     Ok(mods)
+}
+
+pub(crate) fn mod_manifest(folder_path: &Path, bloader_root: bool) -> Option<ManagedModInfo> {
+    // A BLoader-specific descriptor is never registered with
+    // LeviLamina's scanner. Its files stay in their original folder.
+    let candidates = [
+        ("bloader.json", true),
+        (".bloader.json", false),
+        ("manifest.json", true),
+        (".manifest.json", false),
+    ];
+    let mut selected = None;
+    for (name, enabled) in candidates {
+        let path = folder_path.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let manifest = match fs::read_to_string(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|content| {
+                serde_json::from_str::<ModManifest>(&content).map_err(|error| error.to_string())
+            }) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                warn!(path = %path.display(), %error, "mod manifest skipped");
+                continue;
+            }
+        };
+        let bloader = is_bloader_mod_type(&manifest.mod_type);
+        // A bootstrap is not a user Mod and is shown in the
+        // LeviLamina installation/version page instead.
+        if manifest.mod_type == "preloader-bootstrap" {
+            selected = None;
+            break;
+        }
+        if bloader_root && !bloader {
+            warn!(path = %path.display(), "foreign Mod type under BLoader root");
+            continue;
+        }
+        if !bloader_root && name.contains("bloader") && !bloader {
+            warn!(path = %path.display(), "unsupported BLoader descriptor");
+            continue;
+        }
+        let mod_owner = if bloader {
+            if !bloader_root {
+                "bloader-shared"
+            } else {
+                "bloader"
+            }
+        } else {
+            "levilamina"
+        };
+        selected = Some((enabled, manifest, mod_owner));
+        break;
+    }
+    let (enabled, manifest, mod_owner) = selected?;
+    Some(ManagedModInfo {
+        folder_name: format!("{mod_owner}:{}", folder_path.file_name()?.to_string_lossy()),
+        file_path: folder_path.join(&manifest.entry),
+        folder_path: folder_path.to_path_buf(),
+        enabled,
+        name: manifest.name,
+        mod_type: manifest.mod_type,
+        version: manifest
+            .version
+            .filter(|version| !version.trim().is_empty()),
+        inject_delay_ms: manifest.inject_delay_ms.unwrap_or(0),
+    })
 }
 
 fn mod_directory(version_folder: &str, mod_id: &str) -> Result<PathBuf, String> {

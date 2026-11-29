@@ -17,7 +17,7 @@ use crate::ui::hooks::launcher::LaunchVersionDescriptor;
 use crate::ui::hooks::local_versions::{VersionRefresh, ensure_loaded, icon, remove};
 use crate::ui::navigation::AppRoute;
 use crate::ui::state::i18n::I18n;
-use crate::ui::state::import::ImportCompletionState;
+use crate::ui::state::import::AssetChangeState;
 use crate::ui::state::theme::ThemeState;
 use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
 use crate::ui::views::manage::common::{

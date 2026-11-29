@@ -11,7 +11,7 @@ use crate::core::minecraft::assets::{
 };
 use crate::core::minecraft::import::{ImportCheckResult, PackagePreview};
 pub use crate::core::minecraft::level::LevelDatDocument;
-use crate::core::minecraft::paths::GamePathOptions;
+use crate::core::minecraft::paths::{GameDataRoot, GamePathOptions};
 use crate::core::minecraft::resource_packs::{Header, McPackInfo};
 use crate::core::minecraft::skin_packs::McSkinPackInfo;
 use crate::core::minecraft::worlds::WorldSummary;
@@ -26,21 +26,85 @@ use crate::ui::views::manage::state::{
     ManagedVersionEntry,
 };
 use futures_util::stream::{self, StreamExt as _};
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 const SERVER_MOTD_QUERY_TIMEOUT: Duration = Duration::from_millis(1500);
 const SERVER_MOTD_RETRY_COUNT: usize = 2;
 const SERVER_MOTD_RETRY_DELAY: Duration = Duration::from_millis(120);
+const SERVER_MOTD_TTL: Duration = Duration::from_secs(30);
+const MAX_MOTD_ENDPOINTS: usize = 128;
 
-pub async fn load_version_config(
-    version: &ManagedVersionEntry,
-) -> Result<ManageVersionConfig, String> {
-    let config = manage_service::load_version_config(version.folder.to_string()).await?;
-    let folder = version.folder.to_string();
+type MotdEndpoint = (SharedString, u16);
+type MotdSlot = Arc<AsyncMutex<Option<(Instant, ManageServerMotdStatus)>>>;
+static MOTD: LazyLock<Mutex<HashMap<MotdEndpoint, (Instant, MotdSlot)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static MOTD_QUERIES: Semaphore = Semaphore::const_new(8);
+
+pub(super) fn cached_server_motd(
+    server: &ManageServerMotdTarget,
+) -> Option<ManageServerMotdStatus> {
+    let mut cache = MOTD.lock().unwrap_or_else(|error| error.into_inner());
+    let (accessed, slot) = cache.get_mut(&(server.address.clone(), server.port))?;
+    *accessed = Instant::now();
+    let ready = slot.try_lock().ok()?;
+    let (stored, status) = ready.as_ref()?;
+    (stored.elapsed() < SERVER_MOTD_TTL).then(|| status.clone())
+}
+
+pub(super) fn invalidate_server_motds(servers: &[ManageServerEntry]) {
+    let mut cache = MOTD.lock().unwrap_or_else(|error| error.into_inner());
+    for server in servers {
+        cache.remove(&(server.address.clone(), server.port));
+    }
+}
+
+async fn load_server_motd(server: &ManageServerMotdTarget) -> ManageServerMotdStatus {
+    let slot = {
+        let mut cache = MOTD.lock().unwrap_or_else(|error| error.into_inner());
+        let (accessed, slot) = cache
+            .entry((server.address.clone(), server.port))
+            .or_insert_with(|| (Instant::now(), Arc::new(AsyncMutex::new(None))));
+        *accessed = Instant::now();
+        let slot = slot.clone();
+        while cache.len() > MAX_MOTD_ENDPOINTS {
+            let Some(oldest) = cache
+                .iter()
+                .filter(|(_, (_, slot))| Arc::strong_count(slot) == 1)
+                .min_by_key(|(_, (accessed, _))| *accessed)
+                .map(|(endpoint, _)| endpoint.clone())
+            else {
+                break;
+            };
+            cache.remove(&oldest);
+        }
+        slot
+    };
+    let mut ready = slot.lock().await;
+    if let Some((stored, status)) = ready.as_ref()
+        && stored.elapsed() < SERVER_MOTD_TTL
+    {
+        return status.clone();
+    }
+    let _permit = MOTD_QUERIES.acquire().await;
+    let status = query_server_motd(server).await;
+    *ready = Some((Instant::now(), status.clone()));
+    status
+}
+
+pub(super) async fn load_version_config(folder: &str) -> Result<ManageVersionConfig, String> {
+    let config = manage_service::load_version_config(folder.to_owned()).await?;
+    let folder = folder.to_owned();
     let virtual_mods = crate::tasks::runtime::blocking::run_io(move || {
         crate::plugins::game_mods::approvals(&folder)
-    }).await??;
-    Ok(ManageVersionConfig { virtual_mods, ..version_config_from_core(config) })
+    })
+    .await??;
+    Ok(ManageVersionConfig {
+        virtual_mods,
+        ..version_config_from_core(config)
+    })
 }
 
 pub async fn save_manage_version_config(
@@ -69,19 +133,8 @@ pub async fn save_manage_version_config(
     save_version_config(version.folder.to_string(), core_config).await
 }
 
-pub async fn load_gdk_users(
-    version: &ManagedVersionEntry,
-    config: &ManageVersionConfig,
-) -> Result<Vec<ManageGdkUser>, String> {
-    let options = GamePathOptions {
-        build_type: version.build_type(),
-        edition: version.edition(),
-        version_name: version.folder.to_string(),
-        enable_isolation: config.enable_redirection,
-        user_id: None,
-        allow_shared_fallback: true,
-    };
-    Ok(manage_service::load_gdk_users(options)
+pub(super) async fn load_gdk_users(root: &GameDataRoot) -> Result<Vec<ManageGdkUser>, String> {
+    Ok(manage_service::load_gdk_users(root.path.join("Users"))
         .await?
         .into_iter()
         .map(|user| ManageGdkUser {
@@ -95,43 +148,55 @@ pub async fn load_gdk_users(
 }
 
 pub(super) async fn scan_assets(
-    version: &ManagedVersionEntry,
-    config: &ManageVersionConfig,
+    root: GameDataRoot,
     tab: ManageTab,
-    pack_subtype: ManagePackSubtype,
-    selected_gdk_user: Option<&str>,
-    locale_code: &str,
+    subtype: ManagePackSubtype,
+    user: Option<SharedString>,
+    locale: &str,
 ) -> Result<Vec<ManageAssetEntry>, String> {
     match tab {
-        ManageTab::Mod => load_mod_assets(version).await,
         ManageTab::ResourcePack => {
-            load_pack_assets(
-                version,
-                config,
-                pack_subtype,
-                selected_gdk_user,
-                locale_code,
-            )
-            .await
+            let kind = match subtype {
+                ManagePackSubtype::Resource => PackKind::Resource,
+                ManagePackSubtype::Behavior => PackKind::Behavior,
+            };
+            Ok(manage_service::load_packs(kind, locale.to_owned(), root)
+                .await?
+                .into_iter()
+                .map(|pack| asset_from_pack(pack, subtype))
+                .collect())
         }
-        ManageTab::SkinPack => load_skin_pack_assets(version, config, locale_code).await,
-        ManageTab::Cape => load_cape_assets(version, config, locale_code).await,
-        ManageTab::Map => load_map_assets(version, config, selected_gdk_user).await,
-        ManageTab::Statistics | ManageTab::Screenshot | ManageTab::Server => Ok(Vec::new()),
+        ManageTab::SkinPack => Ok(manage_service::load_skin_packs(locale.to_owned(), root)
+            .await?
+            .into_iter()
+            .map(asset_from_skin_pack)
+            .collect()),
+        ManageTab::Cape => Ok(manage_service::load_capes(root, locale.to_owned())
+            .await?
+            .into_iter()
+            .map(asset_from_cape)
+            .collect()),
+        ManageTab::Map => Ok(manage_service::load_worlds(root, user)
+            .await?
+            .into_iter()
+            .map(asset_from_world)
+            .collect()),
+        _ => unreachable!("expected a game resource tab"),
     }
 }
 
-pub fn start_delete_assets_task(
+pub(super) fn start_delete_assets_task(
     version: &ManagedVersionEntry,
     config: &ManageVersionConfig,
     tab: ManageTab,
     pack_subtype: ManagePackSubtype,
     selected_gdk_user: Option<&str>,
     folder_names: Vec<String>,
-) -> Result<String, String> {
+) -> Result<(String, Option<tokio::sync::oneshot::Receiver<Vec<PathBuf>>>), String> {
     match tab {
         ManageTab::Mod => {
             manage_service::start_delete_mods_task(version.folder.to_string(), folder_names)
+                .map(|id| (id, None))
         }
         ManageTab::ResourcePack | ManageTab::SkinPack | ManageTab::Cape | ManageTab::Map => {
             let build_type = version.build_type();
@@ -151,8 +216,8 @@ pub fn start_delete_assets_task(
             let payloads = folder_names
                 .into_iter()
                 .map(|folder_name| DeleteAssetPayload {
-                    build_type: build_type.clone(),
-                    edition: edition.clone(),
+                    build_type,
+                    edition,
                     version_name: version.folder.to_string(),
                     enable_isolation: config.enable_redirection,
                     user_id: selected_gdk_user.map(ToString::to_string),
@@ -160,7 +225,7 @@ pub fn start_delete_assets_task(
                     name: folder_name,
                 })
                 .collect::<Vec<_>>();
-            delete(payloads)
+            delete(payloads).map(|(id, paths)| (id, Some(paths)))
         }
         ManageTab::Statistics | ManageTab::Screenshot | ManageTab::Server => {
             Err(t!("AssetManager.delete_unsupported").to_string())
@@ -169,20 +234,10 @@ pub fn start_delete_assets_task(
 }
 
 pub(super) async fn scan_screenshots(
-    version: &ManagedVersionEntry,
-    config: &ManageVersionConfig,
-    selected_gdk_user: Option<&str>,
+    root: GameDataRoot,
+    user: Option<SharedString>,
 ) -> Result<Vec<ManageScreenshotEntry>, String> {
-    let options = GamePathOptions {
-        build_type: version.build_type(),
-        edition: version.edition(),
-        version_name: version.folder.to_string(),
-        enable_isolation: config.enable_redirection,
-        user_id: selected_gdk_user.map(ToString::to_string),
-        allow_shared_fallback: false,
-    };
-    let entries = manage_service::load_screenshots(options).await?;
-
+    let entries = manage_service::load_screenshots(root, user).await?;
     Ok(entries.into_iter().map(screenshot_from_core).collect())
 }
 
@@ -220,13 +275,10 @@ pub fn start_delete_screenshot_task(entry: &ManageScreenshotEntry) -> Result<Str
 }
 
 pub(super) async fn scan_external_servers(
-    version: &ManagedVersionEntry,
-    config: &ManageVersionConfig,
-    selected_gdk_user: Option<&str>,
+    root: GameDataRoot,
+    user: Option<SharedString>,
 ) -> Result<Vec<ManageServerEntry>, String> {
-    let options = external_server_options(version, config, selected_gdk_user);
-    let entries = manage_service::load_external_servers(options).await?;
-
+    let entries = manage_service::load_external_servers(root, user).await?;
     Ok(entries.into_iter().map(server_from_core).collect())
 }
 
@@ -237,7 +289,7 @@ pub fn start_add_server(
     name: String,
     address: String,
     port: u16,
-) -> Result<String, String> {
+) -> Result<(String, tokio::sync::oneshot::Receiver<PathBuf>), String> {
     crate::core::minecraft::servers::start_add(
         external_server_options(version, config, selected_gdk_user),
         name,
@@ -254,7 +306,7 @@ pub fn start_update_server(
     name: String,
     address: String,
     port: u16,
-) -> Result<String, String> {
+) -> Result<(String, tokio::sync::oneshot::Receiver<PathBuf>), String> {
     crate::core::minecraft::servers::start_update(
         external_server_options(version, config, selected_gdk_user),
         key,
@@ -269,7 +321,7 @@ pub fn start_delete_server(
     config: &ManageVersionConfig,
     selected_gdk_user: Option<&str>,
     entry: &ManageServerEntry,
-) -> Result<String, String> {
+) -> Result<(String, tokio::sync::oneshot::Receiver<PathBuf>), String> {
     crate::core::minecraft::servers::start_delete(
         external_server_options(version, config, selected_gdk_user),
         entry.key.to_string(),
@@ -283,7 +335,7 @@ pub async fn query_server_motd_batch(
     stream::iter(servers)
         .map(|server| async move {
             let key = server.key.clone();
-            let status = query_server_motd(&server).await;
+            let status = load_server_motd(&server).await;
             (key, status)
         })
         .buffer_unordered(8)
@@ -482,77 +534,43 @@ fn version_config_from_core(config: VersionConfig) -> ManageVersionConfig {
     }
 }
 
-async fn load_mod_assets(version: &ManagedVersionEntry) -> Result<Vec<ManageAssetEntry>, String> {
-    Ok(manage_service::load_mods(version.folder.to_string())
+pub(super) async fn load_mod_assets(instance: &Path) -> Result<Vec<ManageAssetEntry>, String> {
+    Ok(manage_service::load_mods(Arc::from(instance))
         .await?
         .into_iter()
         .map(asset_from_mod)
         .collect())
 }
 
-async fn load_pack_assets(
-    version: &ManagedVersionEntry,
-    config: &ManageVersionConfig,
-    pack_subtype: ManagePackSubtype,
-    _selected_gdk_user: Option<&str>,
-    locale_code: &str,
-) -> Result<Vec<ManageAssetEntry>, String> {
-    let options = GamePathOptions {
-        build_type: version.build_type(),
-        edition: version.edition(),
-        version_name: version.folder.to_string(),
-        enable_isolation: config.enable_redirection,
-        user_id: None,
-        allow_shared_fallback: false,
-    };
-    let kind = match pack_subtype {
-        ManagePackSubtype::Resource => PackKind::Resource,
-        ManagePackSubtype::Behavior => PackKind::Behavior,
-    };
-    let entries = manage_service::load_packs(kind, locale_code.to_string(), options).await?;
-
-    Ok(entries
-        .into_iter()
-        .map(|pack| asset_from_pack(pack, pack_subtype))
-        .collect())
-}
-
-async fn load_skin_pack_assets(
-    version: &ManagedVersionEntry,
-    config: &ManageVersionConfig,
-    locale_code: &str,
-) -> Result<Vec<ManageAssetEntry>, String> {
-    let options = GamePathOptions {
-        build_type: version.build_type(),
-        edition: version.edition(),
-        version_name: version.folder.to_string(),
-        enable_isolation: config.enable_redirection,
-        user_id: None,
-        allow_shared_fallback: false,
-    };
-    let entries = manage_service::load_skin_packs(locale_code.to_string(), options).await?;
-
-    Ok(entries.into_iter().map(asset_from_skin_pack).collect())
-}
-
-async fn load_cape_assets(
-    version: &ManagedVersionEntry,
-    config: &ManageVersionConfig,
-    locale_code: &str,
-) -> Result<Vec<ManageAssetEntry>, String> {
-    let options = GamePathOptions {
-        build_type: version.build_type(),
-        edition: version.edition(),
-        version_name: version.folder.to_string(),
-        enable_isolation: config.enable_redirection,
-        user_id: None,
-        allow_shared_fallback: false,
-    };
-    Ok(manage_service::load_capes(options, locale_code.to_string())
-        .await?
-        .into_iter()
-        .map(asset_from_cape)
-        .collect())
+pub(super) fn read_asset(
+    kind: super::snapshots::Kind,
+    root: &GameDataRoot,
+    locale: &str,
+    path: &Path,
+) -> Option<ManageAssetEntry> {
+    use super::snapshots::Kind;
+    let parent = path.parent()?;
+    match kind {
+        Kind::ResourcePack | Kind::BehaviorPack => {
+            let subtype = if kind == Kind::ResourcePack {
+                ManagePackSubtype::Resource
+            } else {
+                ManagePackSubtype::Behavior
+            };
+            crate::core::minecraft::resource_packs::read_pack_folder(path, parent, locale, root)
+                .map(|pack| asset_from_pack(pack, subtype))
+        }
+        Kind::SkinPack => {
+            crate::core::minecraft::skin_packs::read_skin_pack_folder(path, parent, locale, root)
+                .map(asset_from_skin_pack)
+                .ok()
+        }
+        Kind::Cape => crate::core::minecraft::capes::read_pack(path, locale)
+            .map(asset_from_cape)
+            .ok(),
+        Kind::World => crate::core::minecraft::worlds::summarize(path, root).map(asset_from_world),
+        _ => None,
+    }
 }
 
 fn asset_from_cape(pack: crate::core::minecraft::capes::CapePackInfo) -> ManageAssetEntry {
@@ -621,25 +639,7 @@ fn asset_from_cape(pack: crate::core::minecraft::capes::CapePackInfo) -> ManageA
     }
 }
 
-async fn load_map_assets(
-    version: &ManagedVersionEntry,
-    config: &ManageVersionConfig,
-    selected_gdk_user: Option<&str>,
-) -> Result<Vec<ManageAssetEntry>, String> {
-    let options = GamePathOptions {
-        build_type: version.build_type(),
-        edition: version.edition(),
-        version_name: version.folder.to_string(),
-        enable_isolation: config.enable_redirection,
-        user_id: selected_gdk_user.map(ToString::to_string),
-        allow_shared_fallback: false,
-    };
-    let entries = manage_service::load_worlds(options).await?;
-
-    Ok(entries.into_iter().map(asset_from_world).collect())
-}
-
-fn asset_from_mod(managed_mod: ManagedModInfo) -> ManageAssetEntry {
+pub(super) fn asset_from_mod(managed_mod: ManagedModInfo) -> ManageAssetEntry {
     let mut detail = managed_mod
         .version
         .filter(|version| !version.trim().is_empty())

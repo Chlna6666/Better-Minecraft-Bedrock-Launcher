@@ -1,4 +1,4 @@
-use gpui::{App, AppContext as _, BorrowAppContext as _, Entity, Global, SharedString, Window};
+use gpui::{App, AppContext as _, BorrowAppContext as _, Entity, Global, Window};
 use std::path::PathBuf;
 
 use crate::launch::ImportLaunchContext;
@@ -7,12 +7,11 @@ use crate::ui::window::import::ImportWindowView;
 use crate::ui::window::import::{ImportWindowTarget, view::ImportPresentation};
 
 #[derive(Default)]
-pub struct ImportCompletionState {
-    pub generation: u64,
-    pub version_folder: Option<SharedString>,
+pub struct AssetChangeState {
+    pub paths: std::sync::Arc<[PathBuf]>,
 }
 
-impl Global for ImportCompletionState {}
+impl Global for AssetChangeState {}
 
 #[derive(Clone)]
 pub struct ImportOverlayEntry {
@@ -28,10 +27,9 @@ pub struct ImportOverlayState {
 
 impl Global for ImportOverlayState {}
 
-pub fn publish_import_completion(version_folder: SharedString, cx: &mut App) {
-    cx.update_global(|state: &mut ImportCompletionState, _cx| {
-        state.generation = state.generation.wrapping_add(1);
-        state.version_folder = Some(version_folder);
+pub(crate) fn publish_asset_changes(paths: std::sync::Arc<[PathBuf]>, cx: &mut App) {
+    cx.update_global(|state: &mut AssetChangeState, _cx| {
+        state.paths = paths;
     });
 }
 

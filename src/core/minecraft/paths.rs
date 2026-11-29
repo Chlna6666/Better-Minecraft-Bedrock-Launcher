@@ -4,15 +4,16 @@ use serde_json::Value;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")] // 前端传 'uwp' 或 'gdk'
 pub enum BuildType {
     Uwp,
     Gdk,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")] // 前端传 'release', 'preview' 等
 pub enum Edition {
     Release,
@@ -30,6 +31,20 @@ pub struct GamePathOptions {
     pub enable_isolation: bool,      // 是否开启隔离
     pub user_id: Option<String>,     // GDK 用户 ID (可选)
     pub allow_shared_fallback: bool, // 允许回退到 Shared
+}
+
+/// The root and layout of a read-only game data snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct GameDataRoot {
+    pub path: Arc<Path>,
+    pub build_type: BuildType,
+    pub edition: Edition,
+}
+
+impl GameDataRoot {
+    pub(crate) fn scan_dirs(&self, target: GameTargetDir, user: Option<&str>) -> Vec<PathBuf> {
+        scan_target_dirs(&self.path, self.build_type, user, target.name())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,19 +314,32 @@ pub fn game_root(options: &GamePathOptions) -> Option<PathBuf> {
 /// resource_sub_path 例如: "games/com.mojang/minecraftWorlds" (注意不要带 games/com.mojang 前缀，函数内部处理结构差异)
 /// 实际上我们传入 "minecraftWorlds", "resource_packs" 这种顶层名称
 pub fn scan_game_dirs(options: &GamePathOptions, target_dir_name: &str) -> Vec<PathBuf> {
-    let _ui_io = crate::utils::ui_thread::blocking_scope("paths::scan_game_dirs");
     let options = normalize_game_path_options(options);
     let root = match game_root(&options) {
         Some(p) => p,
         None => return vec![],
     };
+    scan_target_dirs(
+        &root,
+        options.build_type,
+        options.user_id.as_deref(),
+        target_dir_name,
+    )
+}
 
+fn scan_target_dirs(
+    root: &Path,
+    build_type: BuildType,
+    user: Option<&str>,
+    target_dir_name: &str,
+) -> Vec<PathBuf> {
+    let _ui_io = crate::utils::ui_thread::blocking_scope("paths::scan_target_dirs");
     let mut paths = Vec::new();
 
-    match options.build_type {
+    match build_type {
         BuildType::Uwp => {
             // UWP 结构 (扁平): root/games/com.mojang/<target>
-            let p = com_mojang_dir(&root).join(target_dir_name);
+            let p = com_mojang_dir(root).join(target_dir_name);
             if p.exists() && p.is_dir() {
                 paths.push(p);
             }
@@ -326,7 +354,7 @@ pub fn scan_game_dirs(options: &GamePathOptions, target_dir_name: &str) -> Vec<P
             }
 
             // 1. 如果指定了 user_id，优先检查该用户
-            if let Some(uid) = &options.user_id {
+            if let Some(uid) = user {
                 let p = users_base
                     .join(uid)
                     .join("games")
@@ -341,7 +369,7 @@ pub fn scan_game_dirs(options: &GamePathOptions, target_dir_name: &str) -> Vec<P
                     target_dir_name,
                     "resource_packs" | "behavior_packs" | "skin_packs" | "capes"
                 ) {
-                    let shared = user_com_mojang_dir(&root, "Shared").join(target_dir_name);
+                    let shared = user_com_mojang_dir(root, "Shared").join(target_dir_name);
                     if shared.exists() {
                         paths.push(shared);
                     }

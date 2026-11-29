@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use zip::ZipArchive;
 
-use super::paths::{GamePathOptions, GameTargetDir, game_target_dirs, resolve_target_parent};
+use super::paths::{GameDataRoot, GamePathOptions, GameTargetDir, resolve_target_parent};
 
 /// Pack format revision. The project is unreleased, so the redesigned manifest keeps v1.
 pub const CAPE_PACK_FORMAT_VERSION: u32 = 1;
@@ -709,9 +709,9 @@ pub fn read_pack(path: &Path, lang: &str) -> Result<CapePackInfo, String> {
     read_pack_at(path, &mut archive, lang, &prefix)
 }
 
-pub fn list_packs(options: &GamePathOptions, lang: &str) -> Vec<CapePackInfo> {
+pub(crate) fn list_packs(root: &GameDataRoot, lang: &str) -> Vec<CapePackInfo> {
     let mut packs = Vec::new();
-    for root in game_target_dirs(options, GameTargetDir::Capes) {
+    for root in root.scan_dirs(GameTargetDir::Capes, None) {
         let Ok(entries) = fs::read_dir(root) else {
             continue;
         };

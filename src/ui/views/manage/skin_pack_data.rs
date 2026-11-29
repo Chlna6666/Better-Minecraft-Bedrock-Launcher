@@ -48,20 +48,18 @@ impl ManagePageView {
         };
 
         cx.spawn(async move |handle, cx| {
+            let saved_version = version.clone();
             let result = gpui_tokio::Tokio::spawn_result(cx, async move {
                 data::set_vanilla_skin_pack_redirect(&version, &config, Some(&asset))
                     .await
                     .map_err(anyhow::Error::msg)
             })
             .await;
-            let _ = handle.update(cx, |_this, cx| {
+            let _ = handle.update(cx, |this, cx| {
                 match result {
                     Ok(next_config) => {
                         let _i18n = cx.global::<I18n>().clone();
-                        cx.update_global(|state: &mut ManagePageState, _cx| {
-                            state.version_config = next_config;
-                            state.version_config_error = None;
-                        });
+                        this.save_config_snapshot(&saved_version, next_config, cx);
                         toast::success(cx, t!("ManagePage.default_skin_updated"));
                     }
                     Err(error) => {
@@ -85,20 +83,18 @@ impl ManagePageView {
         };
 
         cx.spawn(async move |handle, cx| {
+            let saved_version = version.clone();
             let result = gpui_tokio::Tokio::spawn_result(cx, async move {
                 data::set_vanilla_skin_pack_redirect(&version, &config, None)
                     .await
                     .map_err(anyhow::Error::msg)
             })
             .await;
-            let _ = handle.update(cx, |_this, cx| {
+            let _ = handle.update(cx, |this, cx| {
                 match result {
                     Ok(next_config) => {
                         let _i18n = cx.global::<I18n>().clone();
-                        cx.update_global(|state: &mut ManagePageState, _cx| {
-                            state.version_config = next_config;
-                            state.version_config_error = None;
-                        });
+                        this.save_config_snapshot(&saved_version, next_config, cx);
                         toast::success(cx, t!("ManagePage.default_skin_cleared"));
                     }
                     Err(error) => {

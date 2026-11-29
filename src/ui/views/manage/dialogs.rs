@@ -112,6 +112,7 @@ impl ManagePageView {
                         watch_version_mutation_task(
                             task_id,
                             VersionMutationUiCompletion::Deleted { folder },
+                            version.path.clone(),
                             t!("ManagePage.version_deleted"),
                             view_handle,
                             cx,
@@ -134,20 +135,34 @@ impl ManagePageView {
                 selected_gdk_user,
                 folder_names,
             } => {
+                let kind = snapshots::Kind::for_tab(tab, pack_subtype);
+                let snapshot_key = if tab == ManageTab::Mod {
+                    Some(snapshots::Key::Mods(version.path.clone()))
+                } else {
+                    self.last_assets_signature
+                        .clone()
+                        .filter(|key| Some(key.kind()) == kind)
+                };
                 match data::start_delete_assets_task(
                     &version,
                     &config,
                     tab,
                     pack_subtype,
                     selected_gdk_user.as_ref().map(SharedString::as_ref),
-                    folder_names,
+                    folder_names.clone(),
                 ) {
-                    Ok(task_id) => {
+                    Ok((task_id, paths)) => {
                         self.confirm_dialog = None;
                         let _i18n = cx.global::<I18n>().clone();
-                        watch_asset_mutation(
+                        watch_resource_mutation(
                             task_id,
                             t!("ManagePage.asset_deleted"),
+                            ResourceChange::DeleteAssets {
+                                kind,
+                                key: snapshot_key,
+                                folders: folder_names,
+                                paths,
+                            },
                             cx,
                         );
                     }
@@ -161,15 +176,14 @@ impl ManagePageView {
                 cx.notify();
             }
             ConfirmAction::DeleteScreenshot { entry } => {
-                let view_handle = cx.entity().downgrade();
                 match data::start_delete_screenshot_task(&entry) {
                     Ok(task_id) => {
                         self.confirm_dialog = None;
                         let _i18n = cx.global::<I18n>().clone();
-                        watch_screenshot_mutation_task(
+                        watch_resource_mutation(
                             task_id,
                             t!("ManagePage.screenshot_deleted"),
-                            view_handle,
+                            ResourceChange::DeleteScreenshot(entry.image_path),
                             cx,
                         );
                     }
@@ -188,20 +202,20 @@ impl ManagePageView {
                 selected_gdk_user,
                 entry,
             } => {
-                let view_handle = cx.entity().downgrade();
+                let key = self.last_servers_signature.clone();
                 match data::start_delete_server(
                     &version,
                     &config,
                     selected_gdk_user.as_ref().map(SharedString::as_ref),
                     &entry,
                 ) {
-                    Ok(task_id) => {
+                    Ok((task_id, path)) => {
                         self.confirm_dialog = None;
                         let _i18n = cx.global::<I18n>().clone();
-                        watch_server_mutation_task(
+                        watch_resource_mutation(
                             task_id,
                             t!("ManagePage.server_deleted"),
-                            view_handle,
+                            ResourceChange::Server { key, path },
                             cx,
                         );
                     }
@@ -293,12 +307,14 @@ impl ManagePageView {
                 let view_handle = cx.entity().downgrade();
                 match start_rename_version_task(old_name, new_name.clone()) {
                     Ok(task_id) => {
+                        let instance = version.path.clone();
                         self.value_prompt = None;
                         watch_version_mutation_task(
                             task_id,
                             VersionMutationUiCompletion::Renamed {
                                 new_name: new_name.clone(),
                             },
+                            instance,
                             t!("ManagePage.rename_success"),
                             view_handle,
                             cx,
@@ -346,10 +362,15 @@ impl ManagePageView {
                     delay,
                 ) {
                     Ok(task_id) => {
+                        let change = ResourceChange::Mod {
+                            key: snapshots::Key::Mods(version.path.clone()),
+                            path: asset.open_path.clone(),
+                        };
                         self.value_prompt = None;
-                        watch_asset_mutation(
+                        watch_resource_mutation(
                             task_id,
                             t!("ManagePage.inject_delay_updated"),
+                            change,
                             cx,
                         );
                         cx.notify();
@@ -411,9 +432,13 @@ impl ManagePageView {
                 ) {
                     Ok(task_id) => {
                         self.mod_type_dialog = None;
-                        watch_asset_mutation(
+                        watch_resource_mutation(
                             task_id,
                             t!("ManagePage.mod_type_updated"),
+                            ResourceChange::Mod {
+                                key: snapshots::Key::Mods(version.path.clone()),
+                                path: asset.open_path.clone(),
+                            },
                             cx,
                         );
                         cx.notify();

@@ -1,4 +1,6 @@
+use super::snapshots::{Key, Kind, Lookup, Snapshot};
 use super::*;
+use crate::core::minecraft::paths::{BuildType, GameDataRoot, GamePathOptions, game_root};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ManagePageRenderSignature {
@@ -167,6 +169,51 @@ mod render_signature_tests {
     use super::{ManagePageRenderSignature, ManageTabBodyRenderSignature};
     use std::time::Instant;
 
+    #[gpui::test]
+    fn switching_to_the_same_game_root_preserves_the_list(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        use crate::core::minecraft::paths::Edition;
+        use std::path::Path;
+
+        let shared = GameDataRoot {
+            path: Arc::from(Path::new("shared")),
+            build_type: BuildType::Gdk,
+            edition: Edition::Release,
+        };
+        let redirected = GameDataRoot {
+            path: Arc::from(Path::new("redirected")),
+            ..shared.clone()
+        };
+        let users: Arc<[ManageGdkUser]> = Arc::from([ManageGdkUser {
+            folder_name: "player".into(),
+            has_worlds: false,
+            has_screenshots: true,
+            has_servers: false,
+            last_modified: None,
+        }]);
+        let manager = cx.update(|cx| {
+            cx.set_global(ManagePageState {
+                gdk_users: users.clone(),
+                selected_gdk_user: Some("player".into()),
+                ..ManagePageState::default()
+            });
+            cx.set_global(I18n::new());
+            cx.new(ManagePageView::new)
+        });
+        manager.update(cx, |view, cx| {
+            view.game_root = Some(shared.clone());
+            view.set_game_root(Some(shared), cx);
+            let state = cx.global::<ManagePageState>();
+            assert!(Arc::ptr_eq(&state.gdk_users, &users));
+            assert_eq!(state.selected_gdk_user.as_deref(), Some("player"));
+
+            view.set_game_root(Some(redirected), cx);
+            let state = cx.global::<ManagePageState>();
+            assert!(state.gdk_users.is_empty());
+            assert!(state.selected_gdk_user.is_none());
+        });
+    }
+
     #[test]
     fn asset_updates_only_invalidate_the_tab_body() {
         let mut state = ManagePageState::default();
@@ -203,62 +250,6 @@ mod render_signature_tests {
         state.pack_subtype_anim_started_at = Some(Instant::now());
         assert!(body_before != ManageTabBodyRenderSignature::from_state(&state));
     }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct VersionConfigLoadSignature {
-    pub(super) folder: SharedString,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct GdkUsersLoadSignature {
-    pub(super) folder: SharedString,
-    pub(super) enable_redirection: bool,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct AssetsLoadSignature {
-    pub(super) folder: SharedString,
-    pub(super) tab: ManageTab,
-    pub(super) pack_subtype: ManagePackSubtype,
-    pub(super) selected_gdk_user: Option<SharedString>,
-    pub(super) enable_redirection: bool,
-    pub(super) locale_code: SharedString,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct ScreenshotsLoadSignature {
-    pub(super) folder: SharedString,
-    pub(super) selected_gdk_user: Option<SharedString>,
-    pub(super) enable_redirection: bool,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct ServersLoadSignature {
-    pub(super) folder: SharedString,
-    pub(super) selected_gdk_user: Option<SharedString>,
-    pub(super) enable_redirection: bool,
-}
-
-/// Scalar request facts for the selected instance. Deliberately excludes an
-/// owned ManagedVersionEntry so the per-frame preflight does not clone the
-/// play-history BTreeMap and extra JSON payload.
-struct SelectedVersionRequestState {
-    folder: SharedString,
-    is_gdk: bool,
-    tab: ManageTab,
-    pack_subtype: ManagePackSubtype,
-    selected_gdk_user: Option<SharedString>,
-    enable_redirection: bool,
-    version_config_loading: bool,
-    user_scoped_tab: bool,
-    assets_loaded: bool,
-    assets_loading: bool,
-    screenshots_loaded: bool,
-    screenshots_loading: bool,
-    servers_loaded: bool,
-    servers_loading: bool,
-    locale_code: SharedString,
 }
 
 impl ManagePageView {
@@ -386,21 +377,18 @@ impl ManagePageView {
     }
 
     pub(super) fn sync_selected_version(&mut self, cx: &mut Context<Self>) {
-        let selected_instance_revision =
-            cx.global::<ManagePageState>().selected_instance_revision();
-        if self.last_selected_instance_revision == selected_instance_revision {
+        let state = cx.global::<ManagePageState>();
+        let identity = state.selected_instance_revision();
+        if self.last_selected_instance_revision == identity {
             return;
         }
 
-        tracing::debug!(
-            folder = ?selected_instance_revision.folder,
-            versions_revision = selected_instance_revision.versions_revision,
-            "manage selected instance snapshot changed; invalidating dependent requests"
-        );
-        self.last_selected_instance_revision = selected_instance_revision;
-        self.reset_asset_list_view();
-        self.reset_screenshot_list_view();
-        self.reset_server_list_view();
+        let version = self.selected_version(state);
+        let runtime = version.and_then(crate::ui::hooks::local_versions::manage_runtime);
+        let key = version.map(Key::config);
+        let config = key.as_ref().and_then(snapshots::cached);
+        let instance_changed = self.last_selected_instance_revision.path != identity.path;
+        self.last_selected_instance_revision = identity;
         self.version_settings_modal = None;
         self.confirm_dialog = None;
         self.value_prompt = None;
@@ -410,78 +398,59 @@ impl ManagePageView {
         self.pending_mod_import_items.clear();
         self.server_editor_dialog = None;
         self.level_dat_editor = None;
-        self.last_version_config_signature = None;
-        self.last_gdk_users_signature = None;
-        self.last_assets_signature = None;
-        self.last_screenshots_signature = None;
-        self.last_servers_signature = None;
 
-        cx.update_global(|state: &mut ManagePageState, _cx| {
-            state.selected_asset_keys.clear();
-            state.version_config = ManageVersionConfig::default();
+        if instance_changed
+            && self
+                .last_assets_signature
+                .as_ref()
+                .is_some_and(|key| key.kind() == Kind::Mod)
+        {
+            self.clear_snapshot(Kind::Mod, cx);
+        }
+        let (isolated, root) = match runtime {
+            Some((isolated, root)) => (isolated, Some(root)),
+            None => (false, None),
+        };
+        if let Some(config) = config {
+            self.last_version_config_signature = key;
+            self.snapshot_interests.remove(&Kind::Config);
+            self.apply_snapshot(Kind::Config, Ok(config), cx);
+            return;
+        }
+        self.set_game_root(root, cx);
+        self.last_version_config_signature = None;
+        self.snapshot_interests.remove(&Kind::Config);
+        cx.update_global(|state: &mut ManagePageState, _| {
+            state.version_config = ManageVersionConfig {
+                enable_redirection: isolated,
+                ..ManageVersionConfig::default()
+            };
             state.version_config_loading = false;
             state.version_config_error = None;
             state.version_config_request_id = state.version_config_request_id.wrapping_add(1);
-            state.gdk_users = Arc::from(Vec::new());
-            state.selected_gdk_user = None;
-            state.gdk_users_loading = false;
-            state.gdk_users_error = None;
-            state.gdk_users_request_id = state.gdk_users_request_id.wrapping_add(1);
-            state.assets = Arc::from(Vec::new());
-            state.assets_loaded = false;
-            state.assets_loading = false;
-            state.assets_error = None;
-            state.assets_request_id = state.assets_request_id.wrapping_add(1);
-            state.screenshots = Arc::from(Vec::new());
-            state.screenshots_loaded = false;
-            state.screenshots_loading = false;
-            state.screenshots_error = None;
-            state.screenshots_request_id = state.screenshots_request_id.wrapping_add(1);
-            state.servers = Arc::from(Vec::new());
-            state.servers_loaded = false;
-            state.servers_loading = false;
-            state.servers_error = None;
-            state.servers_request_id = state.servers_request_id.wrapping_add(1);
-            state.server_motd = Arc::new(HashMap::new());
-            state.server_motd_loading = false;
-            state.server_motd_request_id = state.server_motd_request_id.wrapping_add(1);
         });
     }
 
+    fn set_game_root(&mut self, root: Option<GameDataRoot>, cx: &mut Context<Self>) {
+        if self.game_root == root {
+            return;
+        }
+        self.game_root = root;
+        if let Some(Key::Game { kind, .. }) = self.last_assets_signature.as_ref() {
+            self.clear_snapshot(*kind, cx);
+        }
+        for kind in [Kind::Users, Kind::Screenshot, Kind::Server] {
+            self.clear_snapshot(kind, cx);
+        }
+    }
+
     pub(super) fn invalidate_version_dependent_data(&mut self, cx: &mut Context<Self>) {
-        // 业务变更（安装、删除、配置保存、手动刷新）是唯一的缓存失效来源。
         snapshots::invalidate();
+        self.set_game_root(None, cx);
         self.last_version_config_signature = None;
-        self.last_gdk_users_signature = None;
-        self.last_assets_signature = None;
-        self.last_screenshots_signature = None;
-        self.last_servers_signature = None;
-        self.reset_asset_list_view();
-        self.reset_screenshot_list_view();
-        self.reset_server_list_view();
-        cx.update_global(|state: &mut ManagePageState, _cx| {
-            state.selected_asset_keys.clear();
-            state.version_config_loading = false;
-            state.version_config_error = None;
+        self.clear_snapshot(Kind::Mod, cx);
+        cx.update_global(|state: &mut ManagePageState, _| {
             state.version_config_request_id = state.version_config_request_id.wrapping_add(1);
-            state.assets_loaded = false;
-            state.assets_loading = false;
-            state.assets_error = None;
-            state.assets_request_id = state.assets_request_id.wrapping_add(1);
-            state.screenshots_loaded = false;
-            state.screenshots_loading = false;
-            state.screenshots_error = None;
-            state.screenshots_request_id = state.screenshots_request_id.wrapping_add(1);
-            state.servers_loaded = false;
-            state.servers_loading = false;
-            state.servers_error = None;
-            state.servers_request_id = state.servers_request_id.wrapping_add(1);
-            state.server_motd = Arc::new(HashMap::new());
-            state.server_motd_loading = false;
-            state.server_motd_request_id = state.server_motd_request_id.wrapping_add(1);
-            state.gdk_users_loading = false;
-            state.gdk_users_error = None;
-            state.gdk_users_request_id = state.gdk_users_request_id.wrapping_add(1);
         });
     }
 
@@ -493,620 +462,331 @@ impl ManagePageView {
         state
             .versions
             .iter()
-            .find(|version| version.folder.as_ref() == selected.as_ref())
+            .find(|version| &version.folder == selected)
     }
 
-    /// Per-frame request preflight. Reads only scalar flags and shared handles
-    /// from the global state; cloning a ManagedVersionEntry (which owns the
-    /// play-history BTreeMap and extra JSON) is deferred to a request that
-    /// actually needs an owned snapshot. The previous implementation cloned the
-    /// selected version on every Manage frame.
     pub(super) fn sync_data_requests(&mut self, cx: &mut Context<Self>) {
-        let Some(snapshot) = self.version_request_snapshot(cx) else {
-            return;
-        };
-
-        let config_signature = VersionConfigLoadSignature {
-            folder: snapshot.folder.clone(),
-        };
-        if self.last_version_config_signature.as_ref() != Some(&config_signature) {
-            self.last_version_config_signature = Some(config_signature);
-            self.request_version_config_for_selected(cx);
+        if !self.active {
             return;
         }
+        self.sync_selected_version(cx);
+        let identity = &self.last_selected_instance_revision;
+        let (Some(instance), Some(folder)) = (&identity.path, &identity.folder) else {
+            return;
+        };
+        self.request_snapshot(
+            Key::Config {
+                instance: instance.clone(),
+                folder: folder.clone(),
+            },
+            cx,
+        );
 
-        if snapshot.version_config_loading || cx.global::<ManagePageState>().version_config_error.is_some() {
+        let state = cx.global::<ManagePageState>();
+        let kind = Kind::for_tab(state.tab, state.pack_subtype);
+        self.snapshot_interests.retain(|pending, _| {
+            *pending == Kind::Config
+                || Some(*pending) == kind
+                || (*pending == Kind::Users && kind.is_some_and(Kind::uses_gdk_user))
+        });
+        let Some(kind) = kind else { return };
+        if kind == Kind::Cape
+            && !self
+                .selected_version(state)
+                .is_some_and(version_settings::supports_capes)
+        {
             return;
         }
-
-        if snapshot.is_gdk && snapshot.user_scoped_tab {
-            let gdk_signature = GdkUsersLoadSignature {
-                folder: snapshot.folder.clone(),
-                enable_redirection: snapshot.enable_redirection,
-            };
-            if self.last_gdk_users_signature.as_ref() != Some(&gdk_signature) {
-                self.last_gdk_users_signature = Some(gdk_signature);
-                self.request_gdk_users_for_selected(cx);
-                return;
+        if kind == Kind::Mod {
+            if let Some(path) = self.last_selected_instance_revision.path.clone() {
+                self.request_snapshot(Key::Mods(path), cx);
             }
+            return;
+        }
+        let Some(root) = self.game_root.clone() else {
+            return;
+        };
+        let locale = SharedString::from(cx.global::<I18n>().locale().code());
+        if root.build_type == BuildType::Gdk && kind.uses_gdk_user() {
+            self.request_snapshot(Key::game(&root, Kind::Users, None, &locale), cx);
             let state = cx.global::<ManagePageState>();
             if state.gdk_users_loading || state.gdk_users_error.is_some() {
                 return;
             }
+            if state.selected_gdk_user.is_none() {
+                if self.snapshot_signature(kind).is_some() {
+                    self.clear_snapshot(kind, cx);
+                }
+                return;
+            }
         }
 
-        if snapshot.is_gdk && snapshot.user_scoped_tab && snapshot.selected_gdk_user.is_none() {
-            self.clear_active_user_scoped_data(snapshot.tab, cx);
-            return;
-        }
-
-        match snapshot.tab {
-            ManageTab::Statistics => {}
-            ManageTab::Mod
-            | ManageTab::ResourcePack
-            | ManageTab::SkinPack
-            | ManageTab::Cape
-            | ManageTab::Map => {
-                let assets_signature = AssetsLoadSignature {
-                    folder: snapshot.folder.clone(),
-                    tab: snapshot.tab,
-                    pack_subtype: snapshot.pack_subtype,
-                    selected_gdk_user: snapshot.selected_gdk_user.clone(),
-                    enable_redirection: snapshot.enable_redirection,
-                    locale_code: snapshot.locale_code,
-                };
-
-                if self.last_assets_signature.as_ref() != Some(&assets_signature)
-                    || (!snapshot.assets_loaded && !snapshot.assets_loading)
-                {
-                    self.last_assets_signature = Some(assets_signature.clone());
-                    self.request_assets_for_selected(assets_signature, cx);
-                }
-            }
-            ManageTab::Screenshot => {
-                let screenshots_signature = ScreenshotsLoadSignature {
-                    folder: snapshot.folder.clone(),
-                    selected_gdk_user: snapshot.selected_gdk_user.clone(),
-                    enable_redirection: snapshot.enable_redirection,
-                };
-                if self.last_screenshots_signature.as_ref() != Some(&screenshots_signature)
-                    || (!snapshot.screenshots_loaded && !snapshot.screenshots_loading)
-                {
-                    self.last_screenshots_signature = Some(screenshots_signature.clone());
-                    self.request_screenshots_for_selected(screenshots_signature, cx);
-                }
-            }
-            ManageTab::Server => {
-                let servers_signature = ServersLoadSignature {
-                    folder: snapshot.folder.clone(),
-                    selected_gdk_user: snapshot.selected_gdk_user.clone(),
-                    enable_redirection: snapshot.enable_redirection,
-                };
-                if self.last_servers_signature.as_ref() != Some(&servers_signature)
-                    || (!snapshot.servers_loaded && !snapshot.servers_loading)
-                {
-                    self.last_servers_signature = Some(servers_signature.clone());
-                    self.request_servers_for_selected(servers_signature, cx);
-                }
+        let user = cx.global::<ManagePageState>().selected_gdk_user.as_ref();
+        self.request_snapshot(Key::game(&root, kind, user, &locale), cx);
+        if kind == Kind::Server {
+            let state = cx.global::<ManagePageState>();
+            if state.servers_loaded && !state.servers.is_empty() && state.server_motd.is_empty() {
+                self.refresh_server_motds(cx);
             }
         }
     }
 
-    fn version_request_snapshot(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<SelectedVersionRequestState> {
-        let state = cx.global::<ManagePageState>();
-        let version = self.selected_version(state)?;
-        Some(SelectedVersionRequestState {
-            folder: version.folder.clone(),
-            is_gdk: version.is_gdk(),
-            tab: state.tab,
-            pack_subtype: state.pack_subtype,
-            selected_gdk_user: state.selected_gdk_user.clone(),
-            enable_redirection: state.version_config.enable_redirection,
-            version_config_loading: state.version_config_loading,
-            user_scoped_tab: is_gdk_user_scoped_tab(state.tab),
-            assets_loaded: state.assets_loaded,
-            assets_loading: state.assets_loading,
-            screenshots_loaded: state.screenshots_loaded,
-            screenshots_loading: state.screenshots_loading,
-            servers_loaded: state.servers_loaded,
-            servers_loading: state.servers_loading,
-            locale_code: SharedString::from(cx.global::<I18n>().locale().code()),
-        })
-    }
-
-    fn selected_version_snapshot(&self, cx: &mut Context<Self>) -> Option<ManagedVersionEntry> {
-        let state = cx.global::<ManagePageState>();
-        self.selected_version(state).cloned()
-    }
-
-    fn request_version_config_for_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(version) = self.selected_version_snapshot(cx) {
-            self.request_version_config(version, cx);
+    fn snapshot_signature(&mut self, kind: Kind) -> &mut Option<Key> {
+        match kind {
+            Kind::Config => &mut self.last_version_config_signature,
+            Kind::Users => &mut self.last_gdk_users_signature,
+            Kind::Screenshot => &mut self.last_screenshots_signature,
+            Kind::Server => &mut self.last_servers_signature,
+            _ => &mut self.last_assets_signature,
         }
     }
 
-    fn request_gdk_users_for_selected(&mut self, cx: &mut Context<Self>) {
-        let snapshot = {
-            let state = cx.global::<ManagePageState>();
-            (
-                self.selected_version(state).cloned(),
-                state.version_config.clone(),
-            )
-        };
-        let (Some(version), config) = snapshot else {
+    fn request_snapshot(&mut self, key: Key, cx: &mut Context<Self>) {
+        let kind = key.kind();
+        if self.snapshot_signature(kind).as_ref() == Some(&key) {
             return;
-        };
-        self.request_gdk_users(version, config, cx);
-    }
-
-    fn request_assets_for_selected(
-        &mut self,
-        signature: AssetsLoadSignature,
-        cx: &mut Context<Self>,
-    ) {
-        let snapshot = {
-            let state = cx.global::<ManagePageState>();
-            (
-                self.selected_version(state).cloned(),
-                state.version_config.clone(),
-            )
-        };
-        let (Some(version), config) = snapshot else {
-            return;
-        };
-        self.request_assets(
-            version,
-            config,
-            signature.tab,
-            signature.pack_subtype,
-            signature.selected_gdk_user,
-            signature.locale_code,
-            cx,
-        );
-    }
-
-    fn request_screenshots_for_selected(
-        &mut self,
-        signature: ScreenshotsLoadSignature,
-        cx: &mut Context<Self>,
-    ) {
-        let snapshot = {
-            let state = cx.global::<ManagePageState>();
-            (
-                self.selected_version(state).cloned(),
-                state.version_config.clone(),
-            )
-        };
-        let (Some(version), config) = snapshot else {
-            return;
-        };
-        self.request_screenshots(version, config, signature.selected_gdk_user, cx);
-    }
-
-    fn request_servers_for_selected(
-        &mut self,
-        signature: ServersLoadSignature,
-        cx: &mut Context<Self>,
-    ) {
-        let snapshot = {
-            let state = cx.global::<ManagePageState>();
-            (
-                self.selected_version(state).cloned(),
-                state.version_config.clone(),
-            )
-        };
-        let (Some(version), config) = snapshot else {
-            return;
-        };
-        self.request_servers(version, config, signature.selected_gdk_user, cx);
-    }
-
-    pub(super) fn request_version_config(
-        &mut self,
-        version: ManagedVersionEntry,
-        cx: &mut Context<Self>,
-    ) {
-        let request_id = cx.update_global(|state: &mut ManagePageState, _cx| {
-            state.version_config_loading = true;
-            state.version_config_error = None;
-            state.version_config_request_id = state.version_config_request_id.wrapping_add(1);
-            state.version_config_request_id
-        });
-
-        cx.spawn(async move |handle, cx| {
-            let version_for_load = version.clone();
-            let result = gpui_tokio::Tokio::spawn_result(cx, async move {
-                let config = data::load_version_config(&version_for_load).await;
-                Ok::<_, anyhow::Error>(config)
-            })
-            .await;
-            let applied = cx.update_global(|state: &mut ManagePageState, _cx| {
-                if state.version_config_request_id != request_id
-                    || state.selected_folder.as_ref() != Some(&version.folder)
-                {
-                    return false;
-                }
-                state.version_config_loading = false;
-                match result {
-                    Ok(Ok(ref config)) => {
-                        state.version_config = config.clone();
+        }
+        let previous = self.snapshot_signature(kind).replace(key.clone());
+        if let Some(previous) = previous {
+            self.snapshot_interests.remove(&previous.kind());
+            self.reset_snapshot_view(kind);
+        }
+        match snapshots::lookup(&key) {
+            Lookup::Ready(value) => self.apply_snapshot(kind, Ok(value), cx),
+            Lookup::Pending(flight) => {
+                self.snapshot_interests.insert(kind, flight.subscribe());
+                cx.update_global(|state: &mut ManagePageState, _| match kind {
+                    Kind::Config => {
+                        state.version_config_loading = true;
                         state.version_config_error = None;
                     }
-                    Ok(Err(ref error)) => {
-                        state.version_config_error = Some(SharedString::from(error.to_string()));
+                    Kind::Users => {
+                        state.gdk_users_loading = true;
+                        state.gdk_users_error = None;
                     }
-                    Err(ref error) => {
-                        state.version_config_error = Some(SharedString::from(error.to_string()));
+                    Kind::Screenshot => {
+                        state.screenshots_loading = true;
+                        state.screenshots_loaded = false;
+                        state.screenshots_error = None;
                     }
-                }
-                true
-            })?;
-            if applied
-                && let Err(error) = handle.update(cx, |this, cx| {
-                    this.sync_data_requests(cx);
+                    Kind::Server => {
+                        state.servers_loading = true;
+                        state.servers_loaded = false;
+                        state.servers_error = None;
+                    }
+                    _ => {
+                        state.assets_loading = true;
+                        state.assets_loaded = false;
+                        state.assets_error = None;
+                    }
+                });
+                cx.spawn(async move |handle, cx| {
+                    let request = key.clone();
+                    let work = flight.clone();
+                    let result = gpui_tokio::Tokio::spawn_result(cx, async move {
+                        work.read(&request).await.map_err(anyhow::Error::msg)
+                    })
+                    .await
+                    .map_err(|error| error.to_string());
+                    let _ = handle.update(cx, |this, cx| {
+                        if this.snapshot_signature(kind).as_ref() != Some(&key) {
+                            return;
+                        }
+                        let state = cx.global::<ManagePageState>();
+                        let pending = match kind {
+                            Kind::Config => state.version_config_loading,
+                            Kind::Users => state.gdk_users_loading,
+                            Kind::Screenshot => state.screenshots_loading,
+                            Kind::Server => state.servers_loading,
+                            _ => state.assets_loading,
+                        };
+                        if !pending
+                            || this
+                                .snapshot_interests
+                                .get(&kind)
+                                .is_some_and(|interest| !interest.is_for(&flight))
+                        {
+                            return;
+                        }
+                        this.snapshot_interests.remove(&kind);
+                        if flight.ensure_current().is_err() {
+                            *this.snapshot_signature(kind) = None;
+                        } else {
+                            this.apply_snapshot(kind, result, cx);
+                        }
+                        this.sync_data_requests(cx);
+                    });
                 })
-            {
-                tracing::debug!("manage view was released after version config loaded: {error:?}");
+                .detach();
             }
-            Ok::<(), anyhow::Error>(())
-        })
-        .detach();
+        }
     }
 
-    pub(super) fn request_gdk_users(
+    pub(super) fn reload_matching(
         &mut self,
-        version: ManagedVersionEntry,
+        matches: impl Fn(&Key) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for kind in [
+            Kind::Config,
+            Kind::Users,
+            Kind::Screenshot,
+            Kind::Server,
+            Kind::Mod,
+        ] {
+            let slot = self.snapshot_signature(kind);
+            if slot.as_ref().is_some_and(&matches) {
+                let previous = slot.take();
+                if let Some(key) = previous {
+                    self.snapshot_interests.remove(&key.kind());
+                }
+                changed = true;
+            }
+        }
+        if changed && self.active {
+            self.sync_data_requests(cx);
+        }
+    }
+
+    pub(super) fn refresh_snapshot(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        let Some(key) = self.snapshot_signature(kind).clone() else {
+            return;
+        };
+        let matches = |candidate: &Key| candidate == &key;
+        snapshots::invalidate_matching(matches);
+        self.reload_matching(matches, cx);
+    }
+
+    pub(super) fn save_config_snapshot(
+        &mut self,
+        version: &ManagedVersionEntry,
         config: ManageVersionConfig,
         cx: &mut Context<Self>,
     ) {
-        let request_id = cx.update_global(|state: &mut ManagePageState, _cx| {
-            state.gdk_users_loading = true;
-            state.gdk_users_error = None;
-            state.gdk_users_request_id = state.gdk_users_request_id.wrapping_add(1);
-            state.gdk_users_request_id
-        });
-
-        cx.spawn(async move |handle, cx| {
-            let version_for_load = version.clone();
-            let result = gpui_tokio::Tokio::spawn_result(cx, async move {
-                data::load_gdk_users(&version_for_load, &config)
-                    .await
-                    .map_err(anyhow::Error::msg)
-            })
-            .await;
-
-            let applied = cx.update_global(|state: &mut ManagePageState, _cx| {
-                if state.gdk_users_request_id != request_id
-                    || state.selected_folder.as_ref() != Some(&version.folder)
-                {
-                    return false;
-                }
-                state.gdk_users_loading = false;
-                match result {
-                    Ok(users) => {
-                        let preferred_user = preferred_gdk_user(&users, state.tab);
-                        let has_selected =
-                            state.selected_gdk_user.as_ref().is_some_and(|selected| {
-                                users
-                                    .iter()
-                                    .any(|user| user.folder_name.as_ref() == selected.as_ref())
-                            });
-                        if !has_selected {
-                            state.selected_gdk_user = preferred_user;
-                        }
-                        state.gdk_users = Arc::from(users);
-                        state.gdk_users_error = None;
-                    }
-                    Err(error) => {
-                        state.gdk_users_error = Some(SharedString::from(error.to_string()));
-                    }
-                }
-                true
-            })?;
-            if applied
-                && let Err(error) = handle.update(cx, |this, cx| {
-                    this.sync_data_requests(cx);
-                })
-            {
-                tracing::debug!("manage view was released after GDK users loaded: {error:?}");
-            }
-            Ok::<(), anyhow::Error>(())
-        })
-        .detach();
+        let key = Key::config(version);
+        snapshots::store(key.clone(), Snapshot::Config(Arc::new(config)));
+        self.reload_matching(|candidate| candidate == &key, cx);
     }
 
-    pub(super) fn clear_active_user_scoped_data(&mut self, tab: ManageTab, cx: &mut Context<Self>) {
-        match tab {
-            ManageTab::Map => {
-                self.last_assets_signature = None;
-                let needs_clear = {
-                    let state = cx.global::<ManagePageState>();
-                    !state.assets.is_empty()
-                        || state.assets_loading
-                        || !state.assets_loaded
-                        || state.assets_error.is_some()
-                        || !state.selected_asset_keys.is_empty()
-                };
-                if !needs_clear {
-                    return;
+    fn reset_snapshot_view(&mut self, kind: Kind) {
+        match kind {
+            Kind::Config | Kind::Users => {}
+            Kind::Screenshot => self.reset_screenshot_list_view(),
+            Kind::Server => self.reset_server_list_view(),
+            _ => self.reset_asset_list_view(),
+        }
+    }
+
+    fn clear_snapshot(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        *self.snapshot_signature(kind) = None;
+        self.snapshot_interests.remove(&kind);
+        self.reset_snapshot_view(kind);
+        let empty = match kind {
+            Kind::Config => return,
+            Kind::Users => Snapshot::Users(Arc::from([])),
+            Kind::Screenshot => Snapshot::Screenshots(Arc::from([])),
+            Kind::Server => Snapshot::Servers(Arc::from([])),
+            _ => Snapshot::Assets(Arc::from([])),
+        };
+        self.apply_snapshot(kind, Ok(empty), cx);
+    }
+
+    fn apply_snapshot(
+        &mut self,
+        kind: Kind,
+        result: Result<Snapshot, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(Snapshot::Config(config)) = &result {
+            let state = cx.global::<ManagePageState>();
+            let root = self.selected_version(state).and_then(|version| {
+                if let Some((isolated, root)) =
+                    crate::ui::hooks::local_versions::manage_runtime(version)
+                    && isolated == config.enable_redirection
+                {
+                    return Some(root);
                 }
-                self.reset_asset_list_view();
-                cx.update_global(|state: &mut ManagePageState, _cx| {
-                    state.assets = Arc::from(Vec::new());
-                    state.assets_loading = false;
-                    state.assets_loaded = true;
-                    state.assets_error = None;
-                    state.selected_asset_keys.clear();
-                });
-            }
-            ManageTab::Screenshot => {
-                self.last_screenshots_signature = None;
-                let needs_clear = {
-                    let state = cx.global::<ManagePageState>();
-                    !state.screenshots.is_empty()
-                        || state.screenshots_loading
-                        || !state.screenshots_loaded
-                        || state.screenshots_error.is_some()
+                let options = GamePathOptions {
+                    build_type: version.build_type(),
+                    edition: version.edition(),
+                    version_name: version.folder.to_string(),
+                    enable_isolation: config.enable_redirection,
+                    user_id: None,
+                    allow_shared_fallback: false,
                 };
-                if !needs_clear {
-                    return;
+                game_root(&options).map(|path| GameDataRoot {
+                    path: Arc::from(path),
+                    build_type: options.build_type,
+                    edition: options.edition,
+                })
+            });
+            self.set_game_root(root, cx);
+        }
+        cx.update_global(|state: &mut ManagePageState, _| {
+            let error = result
+                .as_ref()
+                .err()
+                .map(|error| SharedString::from(error.as_str()));
+            match (kind, result.ok()) {
+                (Kind::Config, value) => {
+                    state.version_config_loading = false;
+                    state.version_config_error = error;
+                    if let Some(Snapshot::Config(config)) = value {
+                        state.version_config = (*config).clone();
+                    }
                 }
-                self.reset_screenshot_list_view();
-                cx.update_global(|state: &mut ManagePageState, _cx| {
-                    state.screenshots = Arc::from(Vec::new());
+                (Kind::Users, value) => {
+                    state.gdk_users_loading = false;
+                    state.gdk_users_error = error;
+                    state.gdk_users = match value {
+                        Some(Snapshot::Users(users)) => users,
+                        _ => Arc::from([]),
+                    };
+                    if !state.selected_gdk_user.as_ref().is_some_and(|selected| {
+                        state
+                            .gdk_users
+                            .iter()
+                            .any(|user| &user.folder_name == selected)
+                    }) {
+                        state.selected_gdk_user = preferred_gdk_user(&state.gdk_users, state.tab);
+                    }
+                }
+                (Kind::Screenshot, value) => {
                     state.screenshots_loading = false;
                     state.screenshots_loaded = true;
-                    state.screenshots_error = None;
-                });
-            }
-            ManageTab::Server => {
-                self.last_servers_signature = None;
-                let needs_clear = {
-                    let state = cx.global::<ManagePageState>();
-                    !state.servers.is_empty()
-                        || state.servers_loading
-                        || !state.servers_loaded
-                        || state.servers_error.is_some()
-                        || !state.server_motd.is_empty()
-                        || state.server_motd_loading
-                };
-                if !needs_clear {
-                    return;
+                    state.screenshots_error = error;
+                    state.screenshots = match value {
+                        Some(Snapshot::Screenshots(screenshots)) => screenshots,
+                        _ => Arc::from([]),
+                    };
                 }
-                self.reset_server_list_view();
-                cx.update_global(|state: &mut ManagePageState, _cx| {
-                    state.servers = Arc::from(Vec::new());
+                (Kind::Server, value) => {
                     state.servers_loading = false;
                     state.servers_loaded = true;
-                    state.servers_error = None;
+                    state.servers_error = error;
+                    state.servers = match value {
+                        Some(Snapshot::Servers(servers)) => servers,
+                        _ => Arc::from([]),
+                    };
                     state.server_motd = Arc::new(HashMap::new());
                     state.server_motd_loading = false;
                     state.server_motd_request_id = state.server_motd_request_id.wrapping_add(1);
-                });
-            }
-            ManageTab::Statistics
-            | ManageTab::Mod
-            | ManageTab::ResourcePack
-            | ManageTab::SkinPack
-            | ManageTab::Cape => {}
-        }
-    }
-
-    pub(super) fn request_assets(
-        &mut self,
-        version: ManagedVersionEntry,
-        config: ManageVersionConfig,
-        tab: ManageTab,
-        pack_subtype: ManagePackSubtype,
-        selected_gdk_user: Option<SharedString>,
-        locale_code: SharedString,
-        cx: &mut Context<Self>,
-    ) {
-        let request_id = cx.update_global(|state: &mut ManagePageState, _cx| {
-            state.assets_loading = true;
-            state.assets_loaded = false;
-            state.assets_error = None;
-            state.assets_request_id = state.assets_request_id.wrapping_add(1);
-            state.assets_request_id
-        });
-
-        cx.spawn(async move |handle, cx| {
-            let version_for_load = version.clone();
-            let result = gpui_tokio::Tokio::spawn_result(cx, async move {
-                snapshots::load_assets(
-                    &version_for_load,
-                    &config,
-                    tab,
-                    pack_subtype,
-                    selected_gdk_user.as_ref().map(SharedString::as_ref),
-                    locale_code.as_ref(),
-                )
-                .await
-                .map_err(anyhow::Error::msg)
-            })
-            .await;
-
-            let applied = cx
-                .update_global(|state: &mut ManagePageState, _cx| {
-                    if state.assets_request_id != request_id
-                        || state.selected_folder.as_ref() != Some(&version.folder)
-                    {
-                        return false;
-                    }
+                }
+                (_, value) => {
                     state.assets_loading = false;
                     state.assets_loaded = true;
-                    match result {
-                        Ok(assets) => {
-                            state.assets = Arc::from(assets);
-                            state.assets_error = None;
-                            state
-                                .selected_asset_keys
-                                .retain(|key| state.assets.iter().any(|asset| asset.key == *key));
-                        }
-                        Err(error) => {
-                            state.assets_error = Some(SharedString::from(error.to_string()));
-                            state.assets = Arc::from(Vec::new());
-                            state.selected_asset_keys.clear();
-                        }
-                    }
-                    true
-                })
-                .unwrap_or_else(|error| {
-                    tracing::warn!("failed to apply loaded manage assets: {error:?}");
-                    false
-                });
-
-            if applied
-                && let Err(error) = handle.update(cx, |this, _cx| {
-                    this.reset_asset_list_view();
-                })
-            {
-                tracing::debug!("manage view was released after assets loaded: {error:?}");
+                    state.assets_error = error;
+                    state.assets = match value {
+                        Some(Snapshot::Assets(assets)) => assets,
+                        _ => Arc::from([]),
+                    };
+                    state
+                        .selected_asset_keys
+                        .retain(|key| state.assets.iter().any(|asset| &asset.key == key));
+                }
             }
-            Ok::<(), anyhow::Error>(())
-        })
-        .detach();
-    }
-
-    pub(super) fn request_screenshots(
-        &mut self,
-        version: ManagedVersionEntry,
-        config: ManageVersionConfig,
-        selected_gdk_user: Option<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
-        let request_id = cx.update_global(|state: &mut ManagePageState, _cx| {
-            state.screenshots_loading = true;
-            state.screenshots_error = None;
-            state.screenshots_request_id = state.screenshots_request_id.wrapping_add(1);
-            state.screenshots_request_id
         });
-
-        cx.spawn(async move |handle, cx| {
-            let version_for_load = version.clone();
-            let result = gpui_tokio::Tokio::spawn_result(cx, async move {
-                snapshots::load_screenshots(
-                    &version_for_load,
-                    &config,
-                    selected_gdk_user.as_ref().map(SharedString::as_ref),
-                )
-                .await
-                .map_err(anyhow::Error::msg)
-            })
-            .await;
-
-            let applied = cx
-                .update_global(|state: &mut ManagePageState, _cx| {
-                    if state.screenshots_request_id != request_id
-                        || state.selected_folder.as_ref() != Some(&version.folder)
-                    {
-                        return false;
-                    }
-                    state.screenshots_loading = false;
-                    state.screenshots_loaded = true;
-                    match result {
-                        Ok(screenshots) => {
-                            state.screenshots = Arc::from(screenshots);
-                            state.screenshots_error = None;
-                        }
-                        Err(error) => {
-                            state.screenshots_error = Some(SharedString::from(error.to_string()));
-                            state.screenshots = Arc::from(Vec::new());
-                        }
-                    }
-                    true
-                })
-                .unwrap_or_else(|error| {
-                    tracing::warn!("failed to apply loaded screenshots: {error:?}");
-                    false
-                });
-
-            if applied
-                && let Err(error) = handle.update(cx, |this, _cx| {
-                    this.reset_screenshot_list_view();
-                })
-            {
-                tracing::debug!("manage view was released after screenshots loaded: {error:?}");
-            }
-            Ok::<(), anyhow::Error>(())
-        })
-        .detach();
-    }
-
-    pub(super) fn request_servers(
-        &mut self,
-        version: ManagedVersionEntry,
-        config: ManageVersionConfig,
-        selected_gdk_user: Option<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
-        let request_id = cx.update_global(|state: &mut ManagePageState, _cx| {
-            state.servers_loading = true;
-            state.servers_error = None;
-            state.servers_request_id = state.servers_request_id.wrapping_add(1);
-            state.servers_request_id
-        });
-
-        cx.spawn(async move |handle, cx| {
-            let version_for_load = version.clone();
-            let result = gpui_tokio::Tokio::spawn_result(cx, async move {
-                snapshots::load_external_servers(
-                    &version_for_load,
-                    &config,
-                    selected_gdk_user.as_ref().map(SharedString::as_ref),
-                )
-                .await
-                .map_err(anyhow::Error::msg)
-            })
-            .await;
-
-            let mut servers_for_motd = Vec::new();
-            let applied = cx
-                .update_global(|state: &mut ManagePageState, _cx| {
-                    if state.servers_request_id != request_id
-                        || state.selected_folder.as_ref() != Some(&version.folder)
-                    {
-                        return false;
-                    }
-                    state.servers_loading = false;
-                    state.servers_loaded = true;
-                    match result {
-                        Ok(servers) => {
-                            servers_for_motd =
-                                servers.iter().map(ManageServerMotdTarget::from).collect();
-                            state.servers = Arc::from(servers);
-                            state.servers_error = None;
-                            state.server_motd = Arc::new(HashMap::new());
-                        }
-                        Err(error) => {
-                            state.servers_error = Some(SharedString::from(error.to_string()));
-                            state.servers = Arc::from(Vec::new());
-                            state.server_motd = Arc::new(HashMap::new());
-                        }
-                    }
-                    true
-                })
-                .unwrap_or_else(|error| {
-                    tracing::warn!("failed to apply loaded servers: {error:?}");
-                    false
-                });
-
-            if applied
-                && let Err(error) = handle.update(cx, |this, cx| {
-                    this.reset_server_list_view();
-                    if !servers_for_motd.is_empty() {
-                        this.request_server_motds(servers_for_motd, cx);
-                    }
-                })
-            {
-                tracing::debug!("manage view was released after servers loaded: {error:?}");
-            }
-            Ok::<(), anyhow::Error>(())
-        })
-        .detach();
     }
 
     pub(super) fn refresh_server_motds(&mut self, cx: &mut Context<Self>) {
@@ -1133,18 +813,29 @@ impl ManagePageView {
             return;
         }
 
-        let keys: Vec<_> = servers.iter().map(|server| server.key.clone()).collect();
+        let mut statuses = HashMap::new();
+        let servers = servers
+            .into_iter()
+            .filter(|server| {
+                let cached = data::cached_server_motd(server);
+                let missing = cached.is_none();
+                statuses.insert(
+                    server.key.clone(),
+                    cached.unwrap_or(ManageServerMotdStatus::Loading),
+                );
+                missing
+            })
+            .collect::<Vec<_>>();
         let request_id = cx.update_global(|state: &mut ManagePageState, _cx| {
-            state.server_motd_loading = true;
+            state.server_motd_loading = !servers.is_empty();
             state.server_motd_request_id = state.server_motd_request_id.wrapping_add(1);
-            let mut motd = (*state.server_motd).clone();
-            for key in &keys {
-                motd.insert(key.clone(), ManageServerMotdStatus::Loading);
-            }
-            state.server_motd = Arc::new(motd);
+            state.server_motd = Arc::new(statuses);
             state.server_motd_request_id
         });
 
+        if servers.is_empty() {
+            return;
+        }
         let query_task = gpui_tokio::Tokio::spawn_result(cx, async move {
             Ok::<_, anyhow::Error>(data::query_server_motd_batch(servers).await)
         });

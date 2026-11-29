@@ -1,7 +1,8 @@
+use crate::core::version::game_info::GameInfo;
 use gpui::{App, AppContext, BorrowAppContext, Context, ImageSource, SharedString, Subscription};
 use gpui_hooks::hooks::{UseRefHook, UseStateHook};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -162,6 +163,49 @@ where
     }
 
     current
+}
+
+pub(crate) fn update_game_info(path: PathBuf, info: Arc<GameInfo>, cx: &mut App) {
+    let changed = cx.update_global(|state: &mut LocalVersionsState, _| {
+        if state.loading {
+            state.pending_game_info.insert(path.clone(), info.clone());
+        }
+        let index = state
+            .versions
+            .iter()
+            .position(|version| Path::new(version.path.as_ref()) == path)?;
+        let previous = &state.versions[index].game_info;
+        if previous == &info {
+            return None;
+        }
+        let reorder = previous.total_sessions != info.total_sessions;
+        let versions = Arc::make_mut(&mut state.versions);
+        versions[index].game_info = info.clone();
+        if reorder {
+            launch_versions::sort(versions);
+        }
+        state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
+        Some((reorder, state.snapshot_revision, state.versions.clone()))
+    });
+    let Some((reorder, revision, versions)) = changed else {
+        return;
+    };
+    if reorder {
+        sync_manage_page_state(cx);
+        return;
+    }
+
+    cx.update_global(|state: &mut ManagePageState, _| {
+        if let Some(index) = state
+            .versions
+            .iter()
+            .position(|version| Path::new(version.path.as_ref()) == path)
+        {
+            Arc::make_mut(&mut state.versions)[index].game_info = info;
+        }
+        state.versions_revision = revision;
+        state.versions_source = versions;
+    });
 }
 
 fn sync_manage_page_state(cx: &mut App) {
@@ -347,9 +391,22 @@ pub fn ensure_loaded(refresh: VersionRefresh, cx: &mut App) {
         let result = load_task.await;
 
         let refresh_again = match result {
-            Ok(versions) => {
+            Ok(mut versions) => {
                 let version_count = versions.len();
                 match cx.update_global(|state: &mut LocalVersionsState, _cx| {
+                    if !state.pending_game_info.is_empty() {
+                        let entries = Arc::make_mut(&mut versions);
+                        for entry in &mut *entries {
+                            if let Some(info) = state
+                                .pending_game_info
+                                .remove(Path::new(entry.path.as_ref()))
+                            {
+                                entry.game_info = info;
+                            }
+                        }
+                        state.pending_game_info.clear();
+                        launch_versions::sort(entries);
+                    }
                     state.versions = versions;
                     state.catalog_generation = state.catalog_generation.max(catalog_generation);
                     state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
@@ -384,6 +441,7 @@ pub fn ensure_loaded(refresh: VersionRefresh, cx: &mut App) {
             Err(error) => {
                 let error_message = error.to_string();
                 match cx.update_global(|state: &mut LocalVersionsState, _cx| {
+                    state.pending_game_info.clear();
                     state.loaded = !state.versions.is_empty();
                     state.loading = false;
                     state.loading_force_refresh = false;
@@ -467,15 +525,20 @@ struct VersionRuntimeCache {
 #[derive(Clone)]
 struct VersionRuntime {
     enable_isolation: bool,
+    resolved_root: Option<crate::core::minecraft::paths::GameDataRoot>,
     game_root: Option<SharedString>,
 }
 
 fn version_runtime(version: &LaunchVersionEntry) -> Option<VersionRuntime> {
+    runtime_for_path(version.path.as_ref())
+}
+
+fn runtime_for_path(path: &str) -> Option<VersionRuntime> {
     let cache = VERSION_RUNTIME_CACHE.get()?;
     let cache = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.entries.get(version.path.as_ref()).cloned()
+    cache.entries.get(path).cloned()
 }
 
 fn read_enable_isolation_from_config(config_path: &std::path::Path) -> bool {
@@ -507,10 +570,18 @@ fn version_options(version: &LaunchVersionEntry, enable_isolation: bool) -> Game
 fn build_version_runtime(version: &LaunchVersionEntry) -> VersionRuntime {
     let config_path = std::path::Path::new(version.path.as_ref()).join("config.json");
     let enable_isolation = read_enable_isolation_from_config(&config_path);
+    let options = version_options(version, enable_isolation);
+    let path = game_root(&options);
     VersionRuntime {
         enable_isolation,
-        game_root: game_root(&version_options(version, enable_isolation))
-            .map(|root| SharedString::from(root.to_string_lossy().to_string())),
+        game_root: path
+            .as_ref()
+            .map(|root| SharedString::from(root.to_string_lossy().into_owned())),
+        resolved_root: path.map(|path| crate::core::minecraft::paths::GameDataRoot {
+            path: Arc::from(path),
+            build_type: options.build_type,
+            edition: options.edition,
+        }),
     }
 }
 
@@ -537,6 +608,15 @@ fn prime_version_runtime_cache(versions: &[LaunchVersionEntry], generation: u64)
     }
     cache.generation = generation;
     cache.entries = entries;
+}
+
+pub(crate) fn manage_runtime(
+    version: &ManagedVersionEntry,
+) -> Option<(bool, crate::core::minecraft::paths::GameDataRoot)> {
+    let runtime = runtime_for_path(version.path.as_ref())?;
+    let root = runtime.resolved_root?;
+    (root.build_type == version.build_type() && root.edition == version.edition())
+        .then_some((runtime.enable_isolation, root))
 }
 
 /// 缓存中的隔离标记，用于展示和请求提示。
@@ -784,7 +864,7 @@ mod tests {
             kind: "uwp".into(),
             custom_icon_path: None,
             mod_loaders: Arc::from([]),
-            game_info: crate::core::version::game_info::GameInfo::default(),
+            game_info: Arc::default(),
         }
     }
 

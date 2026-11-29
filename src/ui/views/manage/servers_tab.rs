@@ -29,17 +29,8 @@ pub(super) struct ServerEditorDialogState {
 
 impl ManagePageView {
     pub(super) fn refresh_servers(&mut self, cx: &mut Context<Self>) {
-        self.last_servers_signature = None;
-        self.reset_server_list_view();
-        cx.update_global(|state: &mut ManagePageState, _cx| {
-            state.servers_loaded = false;
-            state.servers_loading = false;
-            state.servers_error = None;
-            state.server_motd = Arc::new(HashMap::new());
-            state.server_motd_loading = false;
-            state.server_motd_request_id = state.server_motd_request_id.wrapping_add(1);
-        });
-        cx.notify();
+        data::invalidate_server_motds(&cx.global::<ManagePageState>().servers);
+        self.refresh_snapshot(snapshots::Kind::Server, cx);
     }
     pub(super) fn request_delete_server(
         &mut self,
@@ -229,17 +220,19 @@ impl ManagePageView {
         };
 
         match task_result {
-            Ok(task_id) => {
+            Ok((task_id, path)) => {
                 self.server_editor_dialog = None;
-                let view_handle = cx.entity().downgrade();
-                watch_server_mutation_task(
+                watch_resource_mutation(
                     task_id,
                     if editing {
                         t!("ManagePage.server_saved")
                     } else {
                         t!("ManagePage.server_added")
                     },
-                    view_handle,
+                    ResourceChange::Server {
+                        key: self.last_servers_signature.clone(),
+                        path,
+                    },
                     cx,
                 );
             }

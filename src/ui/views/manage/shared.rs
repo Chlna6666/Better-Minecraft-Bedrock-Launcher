@@ -101,7 +101,7 @@ pub(super) fn create_text_input(
     }))
 }
 
-pub(super) fn watch_import_task(task_id: String, cx: &mut App) {
+pub(super) fn watch_import_task(task_id: String, refresh_catalog: bool, cx: &mut App) {
     let task_id: Arc<str> = Arc::from(task_id);
     let mut updates = task_manager::subscribe_task_updates();
 
@@ -110,7 +110,9 @@ pub(super) fn watch_import_task(task_id: String, cx: &mut App) {
             snapshot.status.as_ref(),
             "completed" | "cancelled" | "error"
         ) {
-            ensure_loaded(VersionRefresh::Force, cx);
+            if refresh_catalog {
+                ensure_loaded(VersionRefresh::Force, cx);
+            }
             return;
         }
     }
@@ -145,16 +147,12 @@ pub(super) fn watch_import_task(task_id: String, cx: &mut App) {
 
                 let snapshot_clone = snapshot.clone();
                 let _ = cx.update(|cx| {
-                    ensure_loaded(VersionRefresh::Force, cx);
+                    if refresh_catalog {
+                        ensure_loaded(VersionRefresh::Force, cx);
+                    }
                     let _i18n = cx.global::<I18n>();
                     match snapshot_clone.status.as_ref() {
                         "completed" => {
-                            cx.update_global(|state: &mut ManagePageState, _cx| {
-                                state.selected_asset_keys.clear();
-                                state.assets_loaded = false;
-                                state.assets_loading = false;
-                                state.assets_error = None;
-                            });
                             toast::success(cx, t!("ManagePage.import_completed"));
                         }
                         "cancelled" => {
@@ -189,6 +187,7 @@ pub(super) enum VersionMutationUiCompletion {
 pub(super) fn watch_version_mutation_task(
     task_id: String,
     completion: VersionMutationUiCompletion,
+    instance: SharedString,
     success_message: SharedString,
     view_handle: WeakEntity<ManagePageView>,
     cx: &mut App,
@@ -242,8 +241,13 @@ pub(super) fn watch_version_mutation_task(
                                 });
                             }
                         }
+                        let owned = |key: &snapshots::Key| {
+                            key.root()
+                                .starts_with(std::path::Path::new(instance.as_ref()))
+                        };
+                        snapshots::invalidate_matching(owned);
                         let _ = view_handle.update(cx, |this, cx| {
-                            this.invalidate_version_dependent_data(cx);
+                            this.reload_matching(owned, cx);
                             cx.notify();
                         });
                         ensure_loaded(VersionRefresh::Force, cx);
@@ -271,222 +275,194 @@ pub(super) fn watch_version_mutation_task(
     .detach();
 }
 
-pub(super) fn watch_asset_mutation(task_id: String, success_message: SharedString, cx: &mut App) {
-    let task_id: Arc<str> = Arc::from(task_id);
-    let mut updates = task_manager::subscribe_task_updates();
+pub(super) enum ResourceChange {
+    DeleteAssets {
+        kind: Option<snapshots::Kind>,
+        key: Option<snapshots::Key>,
+        folders: Vec<String>,
+        paths: Option<tokio::sync::oneshot::Receiver<Vec<std::path::PathBuf>>>,
+    },
+    DeleteScreenshot(SharedString),
+    Server {
+        key: Option<snapshots::Key>,
+        path: tokio::sync::oneshot::Receiver<std::path::PathBuf>,
+    },
+    Mod {
+        key: snapshots::Key,
+        path: SharedString,
+    },
+}
 
-    cx.spawn({
-        let task_id = task_id.clone();
-        async move |cx| {
-            let snapshot = loop {
-                if let Some(snapshot) = task_manager::snapshot_arc(task_id.as_ref())
-                    && snapshot.is_terminal()
-                {
-                    break snapshot;
+pub(super) fn watch_resource_mutation(
+    task_id: String,
+    success_message: SharedString,
+    change: ResourceChange,
+    cx: &mut Context<ManagePageView>,
+) {
+    cx.spawn(async move |handle, cx| {
+        let terminal = task_manager::wait_for_task(&task_id).await;
+        let completed = terminal
+            .as_ref()
+            .is_ok_and(|snapshot| snapshot.status.as_ref() == "completed");
+        let change = match change {
+            ResourceChange::DeleteAssets {
+                kind,
+                key,
+                folders,
+                paths,
+            } => {
+                let resolved = paths.and_then(|mut paths| paths.try_recv().ok());
+                PublishedChange::Assets {
+                    key,
+                    kind,
+                    folders,
+                    resolved,
                 }
-
-                match updates.recv().await {
-                    Ok(snapshot) if snapshot.id.as_ref() == task_id.as_ref() && snapshot.is_terminal() => {
-                        break snapshot;
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        warn!(skipped, task_id = %task_id, "manage mutation watcher lagged; resyncing");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        warn!(task_id = %task_id, "manage mutation watcher closed");
-                        return Ok::<(), anyhow::Error>(());
-                    }
+            }
+            ResourceChange::DeleteScreenshot(path) => PublishedChange::Screenshot(path),
+            ResourceChange::Server { key, mut path } => PublishedChange::Server {
+                key,
+                path: path.try_recv().ok(),
+            },
+            ResourceChange::Mod { key, path } => {
+                if completed {
+                    crate::core::minecraft::assets::notify_paths_changed(vec![
+                        std::path::PathBuf::from(path.as_ref()),
+                    ]);
                 }
-            };
-
-            let _ = cx.update(|cx| {
-                let _i18n = cx.global::<I18n>();
-                snapshots::invalidate();
-                cx.update_global(|state: &mut ManagePageState, _cx| {
-                    state.selected_asset_keys.clear();
-                    state.assets_loaded = false;
-                    state.assets_loading = false;
-                    state.assets_error = None;
-                });
-                match snapshot.status.as_ref() {
-                    "completed" => {
-                        toast::success(cx, success_message);
-                    }
-                    "cancelled" => {
-                        toast::push(cx, t!("Tasks.status.cancelled"));
-                    }
-                    "error" => {
-                        let message = snapshot
-                            .message
-                            .as_ref()
-                            .map(|message| SharedString::from(message.to_string()))
-                            .unwrap_or_else(|| t!("Manage.asset_action_failed"));
-                        toast::error(cx, message);
-                    }
-                    _ => {}
-                }
+                PublishedChange::Reload(key)
+            }
+        };
+        if !(completed && matches!(change, PublishedChange::Reload(_))) {
+            change.update_cache(completed);
+            let _ = handle.update(cx, |this, cx| {
+                this.reload_matching(|key| change.matches(key), cx)
             });
-            Ok::<(), anyhow::Error>(())
         }
+        cx.update(|cx| match terminal {
+            Ok(_) if completed => toast::success(cx, success_message),
+            Ok(snapshot) if snapshot.status.as_ref() == "cancelled" => {
+                toast::push(cx, t!("Tasks.status.cancelled"))
+            }
+            Ok(snapshot) => toast::error(
+                cx,
+                snapshot.message.as_ref().map_or_else(
+                    || t!("Manage.asset_action_failed"),
+                    |message| SharedString::from(message.as_ref()),
+                ),
+            ),
+            Err(error) => toast::error(cx, SharedString::from(error)),
+        })?;
+        Ok::<(), anyhow::Error>(())
     })
     .detach();
 }
 
-pub(super) fn watch_screenshot_mutation_task(
-    task_id: String,
-    success_message: SharedString,
-    view_handle: WeakEntity<ManagePageView>,
-    cx: &mut App,
-) {
-    let task_id: Arc<str> = Arc::from(task_id);
-    let mut updates = task_manager::subscribe_task_updates();
-
-    cx.spawn({
-        let task_id = task_id.clone();
-        async move |cx| {
-            let snapshot = loop {
-                if let Some(snapshot) = task_manager::snapshot_arc(task_id.as_ref())
-                    && snapshot.is_terminal()
-                {
-                    break snapshot;
-                }
-
-                match updates.recv().await {
-                    Ok(snapshot)
-                        if snapshot.id.as_ref() == task_id.as_ref() && snapshot.is_terminal() =>
-                    {
-                        break snapshot;
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        warn!(
-                            skipped,
-                            task_id = %task_id,
-                            "screenshot mutation watcher lagged; resyncing"
-                        );
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        warn!(task_id = %task_id, "screenshot mutation watcher closed");
-                        return Ok::<(), anyhow::Error>(());
-                    }
-                }
-            };
-
-            let _ = cx.update(|cx| {
-                let _i18n = cx.global::<I18n>();
-                snapshots::invalidate();
-                let _ = view_handle.update(cx, |this, cx| {
-                    this.last_screenshots_signature = None;
-                    cx.notify();
-                });
-                cx.update_global(|state: &mut ManagePageState, _cx| {
-                    state.screenshots_loaded = false;
-                    state.screenshots_loading = false;
-                });
-
-                match snapshot.status.as_ref() {
-                    "completed" => {
-                        toast::success(cx, success_message);
-                    }
-                    "cancelled" => {
-                        toast::push(cx, t!("Tasks.status.cancelled"));
-                    }
-                    "error" => {
-                        let message = snapshot
-                            .message
-                            .as_ref()
-                            .map(|message| SharedString::from(message.to_string()))
-                            .unwrap_or_else(|| t!("Manage.screenshot_action_failed"));
-                        toast::error(cx, message);
-                    }
-                    _ => {}
-                }
-            });
-            Ok::<(), anyhow::Error>(())
-        }
-    })
-    .detach();
+enum PublishedChange {
+    Assets {
+        key: Option<snapshots::Key>,
+        kind: Option<snapshots::Kind>,
+        folders: Vec<String>,
+        resolved: Option<Vec<std::path::PathBuf>>,
+    },
+    Screenshot(SharedString),
+    Server {
+        key: Option<snapshots::Key>,
+        path: Option<std::path::PathBuf>,
+    },
+    Reload(snapshots::Key),
 }
 
-pub(super) fn watch_server_mutation_task(
-    task_id: String,
-    success_message: SharedString,
-    view_handle: WeakEntity<ManagePageView>,
-    cx: &mut App,
-) {
-    let task_id: Arc<str> = Arc::from(task_id);
-    let mut updates = task_manager::subscribe_task_updates();
-
-    cx.spawn({
-        let task_id = task_id.clone();
-        async move |cx| {
-            let snapshot = loop {
-                if let Some(snapshot) = task_manager::snapshot_arc(task_id.as_ref())
-                    && snapshot.is_terminal()
-                {
-                    break snapshot;
-                }
-
-                match updates.recv().await {
-                    Ok(snapshot)
-                        if snapshot.id.as_ref() == task_id.as_ref() && snapshot.is_terminal() =>
-                    {
-                        break snapshot;
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        warn!(
-                            skipped,
-                            task_id = %task_id,
-                            "server mutation watcher lagged; resyncing"
-                        );
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        warn!(task_id = %task_id, "server mutation watcher closed");
-                        return Ok::<(), anyhow::Error>(());
-                    }
-                }
-            };
-
-            let _ = cx.update(|cx| {
-                let _i18n = cx.global::<I18n>();
-                snapshots::invalidate();
-                let _ = view_handle.update(cx, |this, cx| {
-                    this.last_servers_signature = None;
-                    cx.notify();
-                });
-                cx.update_global(|state: &mut ManagePageState, _cx| {
-                    state.servers_loaded = false;
-                    state.servers_loading = false;
-                    state.servers_error = None;
-                    state.server_motd = Arc::new(HashMap::new());
-                    state.server_motd_loading = false;
-                    state.server_motd_request_id = state.server_motd_request_id.wrapping_add(1);
-                });
-
-                match snapshot.status.as_ref() {
-                    "completed" => {
-                        toast::success(cx, success_message);
-                    }
-                    "cancelled" => {
-                        toast::push(cx, t!("Tasks.status.cancelled"));
-                    }
-                    "error" => {
-                        let message = snapshot
-                            .message
+impl PublishedChange {
+    fn matches(&self, key: &snapshots::Key) -> bool {
+        use snapshots::Kind;
+        match self {
+            Self::Assets {
+                kind,
+                key: expected,
+                resolved,
+                ..
+            } => {
+                kind.is_some_and(|kind| key.kind() == kind)
+                    && if let Some(paths) = resolved {
+                        paths.iter().any(|path| key.contains_path(path))
+                    } else {
+                        expected
                             .as_ref()
-                            .map(|message| SharedString::from(message.to_string()))
-                            .unwrap_or_else(|| t!("Manage.server_action_failed"));
-                        toast::error(cx, message);
+                            .is_some_and(|expected| key.root() == expected.root())
                     }
-                    _ => {}
-                }
-            });
-            Ok::<(), anyhow::Error>(())
+            }
+            Self::Screenshot(path) => {
+                key.kind() == Kind::Screenshot
+                    && key.contains_path(std::path::Path::new(path.as_ref()))
+            }
+            Self::Server {
+                key: expected,
+                path,
+            } => {
+                key.kind() == Kind::Server
+                    && path.as_ref().map_or_else(
+                        || expected.as_ref() == Some(key),
+                        |path| key.contains_path(path),
+                    )
+            }
+            Self::Reload(expected) => key == expected,
         }
-    })
-    .detach();
+    }
+
+    fn update_cache(&self, completed: bool) {
+        use snapshots::Snapshot;
+        snapshots::update_matching(
+            |key| self.matches(key),
+            |key, value| {
+                if !completed {
+                    return None;
+                }
+                match (self, value) {
+                    (
+                        Self::Assets {
+                            resolved, folders, ..
+                        },
+                        Snapshot::Assets(entries),
+                    ) => {
+                        if resolved.is_none() && key.kind() != snapshots::Kind::Mod {
+                            return None;
+                        }
+                        let remove = |entry: &ManageAssetEntry| {
+                            if let Some(paths) = resolved {
+                                let path = std::path::Path::new(entry.file_path.as_ref());
+                                paths.iter().any(|removed| removed == path)
+                            } else {
+                                folders
+                                    .iter()
+                                    .any(|folder| folder == entry.folder_name.as_ref())
+                            }
+                        };
+                        if !entries.iter().any(remove) {
+                            return Some(value.clone());
+                        }
+                        Some(Snapshot::Assets(
+                            entries
+                                .iter()
+                                .filter(|entry| !remove(entry))
+                                .cloned()
+                                .collect(),
+                        ))
+                    }
+                    (Self::Screenshot(path), Snapshot::Screenshots(entries)) => {
+                        Some(Snapshot::Screenshots(
+                            entries
+                                .iter()
+                                .filter(|entry| &entry.image_path != path)
+                                .cloned()
+                                .collect(),
+                        ))
+                    }
+                    _ => None,
+                }
+            },
+        );
+    }
 }
 
 pub(super) fn watch_levilamina_install_task(task_id: String, cx: &mut App) {

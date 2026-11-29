@@ -85,7 +85,7 @@ pub mod world;
 
 /// Bedrock world-folder discovery APIs.
 pub mod discover {
-    pub use crate::world::discover::*;
+    pub use crate::world::discover::{WorldDiscovery, WorldSummary, summarize, worlds};
 }
 
 pub use biome::{

@@ -57,11 +57,18 @@ pub fn start_install(request: NativeModInstallRequest) -> Result<String, String>
     let workflow = crate::tasks::runtime::spawn_io(async move {
         let result = install(request, &task_id_for_workflow, &child_for_workflow).await;
         match result {
-            Ok(path) => crate::tasks::task_manager::finish_task(
-                &task_id_for_workflow,
-                TaskFinishStatus::Completed,
-                Some(path.to_string_lossy().into_owned()),
-            ),
+            Ok(path) => {
+                if let Some(directory) = path.parent() {
+                    crate::core::minecraft::assets::notify_paths_changed(vec![
+                        directory.to_path_buf(),
+                    ]);
+                }
+                crate::tasks::task_manager::finish_task(
+                    &task_id_for_workflow,
+                    TaskFinishStatus::Completed,
+                    Some(path.to_string_lossy().into_owned()),
+                );
+            }
             Err(error) if crate::tasks::task_manager::is_cancelled(&task_id_for_workflow) => {
                 crate::tasks::task_manager::finish_task(
                     &task_id_for_workflow,
@@ -423,6 +430,7 @@ async fn import_local_mods(request: NativeModImportRequest, task_id: &str) -> Re
                 .stage(TaskStage::INSTALLING_MOD),
         );
     }
+    crate::core::minecraft::assets::notify_paths_changed(committed);
     Ok(())
 }
 

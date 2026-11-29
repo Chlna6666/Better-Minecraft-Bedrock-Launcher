@@ -73,6 +73,22 @@ fn cape_bytes(cape: &ManageCapePreviewEntry) -> usize {
 impl Snapshot {
     pub(super) fn estimated_bytes(&self) -> usize {
         64 + match self {
+            Self::Config(config) => {
+                size_of_val(config.as_ref())
+                    + config
+                        .virtual_mods
+                        .iter()
+                        .map(|(key, value)| key.capacity() + value.capacity() + 96)
+                        .sum::<usize>()
+                    + strings([
+                        Some(&config.unlock_mouse_hotkey),
+                        config.vanilla_skin_pack_redirect.as_ref(),
+                    ])
+            }
+            Self::Users(users) => users
+                .iter()
+                .map(|user| size_of_val(user) + strings([Some(&user.folder_name)]))
+                .sum(),
             Self::Assets(entries) => entries.iter().map(asset_bytes).sum::<usize>(),
             Self::Screenshots(entries) => entries
                 .iter()

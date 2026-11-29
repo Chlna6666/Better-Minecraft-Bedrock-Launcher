@@ -734,9 +734,6 @@ impl ImportWindowView {
 
         match terminal {
             Ok(snapshot) if snapshot.status.as_ref() == "completed" => {
-                if let Some(version_folder) = self.selected_folder.clone() {
-                    crate::ui::state::import::publish_import_completion(version_folder, cx);
-                }
                 let launch_started = should_launch_after_import
                     .then_some(())
                     .and(launch_version)

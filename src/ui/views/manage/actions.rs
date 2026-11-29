@@ -81,6 +81,12 @@ impl ManagePageView {
         let version = modal_state.version.clone();
         let config = modal_state.config.clone();
         let icon_source_path = modal_state.icon_source_path.clone();
+        let refresh_catalog = icon_source_path.is_some()
+            || cx
+                .global::<ManagePageState>()
+                .version_config
+                .enable_redirection
+                != config.enable_redirection;
         let _i18n = cx.global::<I18n>().clone();
         cx.spawn(async move |handle, cx| {
             let version_for_save = version.clone();
@@ -89,33 +95,42 @@ impl ManagePageView {
                 data::save_manage_version_config(&version_for_save, &config_for_save)
                     .await
                     .map_err(anyhow::Error::msg)?;
-                if let Some(icon_source_path) = icon_source_path {
+                let icon_result = if let Some(icon_source_path) = icon_source_path {
                     crate::core::version::icons::copy_version_icon(
                         std::path::Path::new(icon_source_path.as_ref()),
                         std::path::Path::new(version_for_save.path.as_ref()),
                     )
                     .await
-                    .map_err(|error| anyhow::anyhow!("failed to save version icon: {error}"))?;
-                }
-                Ok::<(), anyhow::Error>(())
+                    .map(|_| ())
+                    .map_err(|error| anyhow::anyhow!("failed to save version icon: {error}"))
+                } else {
+                    Ok(())
+                };
+                Ok::<_, anyhow::Error>(icon_result)
             })
             .await;
             let _ = handle.update(cx, |this, cx| {
-                if let Some(modal) = this.version_settings_modal.as_mut() {
+                let same_dialog = this
+                    .version_settings_modal
+                    .as_ref()
+                    .is_some_and(|modal| modal.version.path == version.path);
+                if let Some(modal) = this.version_settings_modal.as_mut().filter(|_| same_dialog) {
                     modal.saving = false;
                 }
 
+                let result = result.and_then(|icon_result| {
+                    this.save_config_snapshot(&version, config, cx);
+                    if refresh_catalog {
+                        ensure_loaded(VersionRefresh::Force, cx);
+                    }
+                    icon_result
+                });
                 match result {
                     Ok(()) => {
-                        cx.update_global(|state: &mut ManagePageState, _cx| {
-                            state.version_config = config.clone();
-                            state.version_config_error = None;
-                        });
-                        ensure_loaded(VersionRefresh::Force, cx);
-                        let message = t!("ManagePage.settings_saved");
-                        toast::success(cx, message);
-                        this.version_settings_modal = None;
-                        this.invalidate_version_dependent_data(cx);
+                        toast::success(cx, t!("ManagePage.settings_saved"));
+                        if same_dialog {
+                            this.version_settings_modal = None;
+                        }
                     }
                     Err(error) => {
                         let message = error.to_string();
@@ -131,9 +146,6 @@ impl ManagePageView {
         .detach();
     }
     pub(super) fn refresh_versions(&mut self, cx: &mut Context<Self>) {
-        if let Err(error) = crate::tasks::manage_service::invalidate_gdk_users() {
-            tracing::warn!(%error, "failed to invalidate GDK user cache for refresh");
-        }
         self.invalidate_version_dependent_data(cx);
         ensure_loaded(VersionRefresh::Force, cx);
         let message = t!("ManagePage.refreshing_versions");
@@ -144,6 +156,9 @@ impl ManagePageView {
         let Some(version) = self.selected_version(state).cloned() else {
             return;
         };
+        if state.version_config_loading || state.version_config_error.is_some() {
+            return;
+        }
         let supports_levilamina = version.is_gdk();
         self.version_settings_modal = Some(version_settings::VersionSettingsModalState {
             version: version.clone(),
@@ -181,11 +196,32 @@ impl ManagePageView {
         if state.selected_folder.as_ref() == Some(&folder) {
             return;
         }
-        if is_asset_tab(state.tab) && state.assets_loaded && state.assets_error.is_none() && !state.assets.is_empty() {
+        let same_root = state.tab != ManageTab::Mod
+            && state
+                .versions
+                .iter()
+                .find(|version| version.folder == folder)
+                .and_then(crate::ui::hooks::local_versions::manage_runtime)
+                .is_some_and(|(_, root)| self.game_root.as_ref() == Some(&root));
+        if !same_root
+            && is_asset_tab(state.tab)
+            && state.assets_loaded
+            && state.assets_error.is_none()
+            && !state.assets.is_empty()
+        {
             self.asset_list_cache.refresh(state);
-            let first = ((-self.asset_scroll_handle.offset().y / px(MANAGE_ASSET_ROW_PITCH_PX)).max(0.0)) as usize;
-            let visible: Vec<_> = self.asset_list_cache.filtered_indices().iter().copied().skip(first).take(16).collect();
-            self.pending_asset_preview = (!visible.is_empty()).then(|| (state.tab, state.assets.clone(), visible));
+            let first = ((-self.asset_scroll_handle.offset().y / px(MANAGE_ASSET_ROW_PITCH_PX))
+                .max(0.0)) as usize;
+            let visible: Vec<_> = self
+                .asset_list_cache
+                .filtered_indices()
+                .iter()
+                .copied()
+                .skip(first)
+                .take(16)
+                .collect();
+            self.pending_asset_preview =
+                (!visible.is_empty()).then(|| (state.tab, state.assets.clone(), visible));
         }
         cx.update_global(|state: &mut ManagePageState, _cx| {
             state.selected_folder = Some(folder);
@@ -194,8 +230,6 @@ impl ManagePageView {
             state.pack_subtype_anim_from = state.pack_subtype;
             state.pack_subtype_anim_started_at = None;
         });
-        // Invalidate request ownership immediately, not in a later paint.
-        self.sync_selected_version(cx);
         self.sync_data_requests(cx);
         cx.notify();
     }
@@ -216,15 +250,6 @@ impl ManagePageView {
             state.tab_anim_started_at = Some(started_at);
             state.tab = tab;
             state.selected_asset_keys.clear();
-            if is_asset_tab(previous_tab) && is_asset_tab(tab) {
-                // Asset tabs share one backing Arc. Mark it stale without dropping it in the input
-                // handler; the first target frame renders a stable loading state and async replace
-                // retires the previous Arc later.
-                state.assets_loaded = false;
-                state.assets_loading = false;
-                state.assets_error = None;
-                state.assets_request_id = state.assets_request_id.wrapping_add(1);
-            }
             match tab {
                 ManageTab::Map | ManageTab::Screenshot => {
                     state.asset_sort_key = ManageAssetSortKey::Date;
@@ -242,18 +267,11 @@ impl ManagePageView {
             }
             Some(previous_tab)
         });
-        let Some(previous_tab) = previous_tab else {
-            cx.notify();
+        if previous_tab.is_none() {
             return;
-        };
-
-        if is_asset_tab(previous_tab) && is_asset_tab(tab) {
-            self.last_assets_signature = None;
         }
 
-        // Data request signatures already include the target tab/user/configuration. Do not clear
-        // every hidden list here: Screenshot/Server can be reused instantly after visiting another
-        // tab, while asset tabs automatically reload only when their AssetsLoadSignature changes.
+        self.sync_data_requests(cx);
         match tab {
             ManageTab::Mod
             | ManageTab::ResourcePack

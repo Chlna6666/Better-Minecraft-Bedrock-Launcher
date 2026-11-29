@@ -393,6 +393,10 @@ impl ManagePageView {
                 return;
             }
         };
+        let instance = self
+            .version_settings_modal
+            .as_ref()
+            .map(|state| state.version.path.clone());
         cx.spawn(async move |handle, cx| {
             loop {
                 let stage = updates.borrow_and_update().stage.clone();
@@ -406,7 +410,13 @@ impl ManagePageView {
                             if let Some(state) = this.version_settings_modal.as_mut() {
                                 state.levilamina_busy = false;
                             }
-                            this.invalidate_version_dependent_data(cx);
+                            if let Some(path) = instance.as_ref() {
+                                let key =
+                                    crate::ui::views::manage::snapshots::Key::Mods(path.clone());
+                                let matches = |candidate: &_| candidate == &key;
+                                crate::ui::views::manage::snapshots::invalidate_matching(matches);
+                                this.reload_matching(matches, cx);
+                            }
                             crate::ui::hooks::local_versions::ensure_loaded(
                                 crate::ui::hooks::local_versions::VersionRefresh::Force,
                                 cx,

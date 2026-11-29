@@ -279,9 +279,15 @@ pub struct ManagePageState {
 
 impl ManagePageState {
     pub(super) fn selected_instance_revision(&self) -> ManagedInstanceRevision {
+        let selected = self.selected_folder.as_ref().and_then(|folder| {
+            self.versions
+                .iter()
+                .find(|version| &version.folder == folder)
+        });
         ManagedInstanceRevision {
-            folder: self.selected_folder.clone(),
-            versions_revision: self.versions_revision,
+            folder: selected.map(|version| version.folder.clone()),
+            path: selected.map(|version| version.path.clone()),
+            layout: selected.map(|version| (version.build_type(), version.edition())),
         }
     }
 
@@ -428,10 +434,11 @@ impl Default for ManagePageState {
 
 impl Global for ManagePageState {}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct ManagedInstanceRevision {
     pub(super) folder: Option<SharedString>,
-    pub(super) versions_revision: u64,
+    pub(super) path: Option<SharedString>,
+    pub(super) layout: Option<(BuildType, Edition)>,
 }
 
 #[cfg(test)]
@@ -541,17 +548,29 @@ mod tests {
     }
 
     #[test]
-    fn selected_instance_revision_changes_after_same_folder_is_refreshed() {
+    fn catalog_refresh_does_not_change_selected_instance_identity() {
         let mut state = ManagePageState {
             selected_folder: Some(SharedString::from("26.12")),
+            versions: Arc::from([super::ManagedVersionEntry {
+                folder: "26.12".into(),
+                name: "Minecraft".into(),
+                version: "26.12".into(),
+                manifest_version: "26.12".into(),
+                path: "versions/26.12".into(),
+                kind: "GDK".into(),
+                icon_path: None,
+                mod_loaders: Arc::from([]),
+                game_info: Arc::default(),
+            }]),
             versions_revision: 7,
             ..ManagePageState::default()
         };
         let previous = state.selected_instance_revision();
+        assert_eq!(previous.path.as_deref(), Some("versions/26.12"));
 
         state.versions_revision = 8;
 
-        assert_ne!(state.selected_instance_revision(), previous);
+        assert_eq!(state.selected_instance_revision(), previous);
     }
 }
 
@@ -572,7 +591,7 @@ pub struct ManagedVersionEntry {
     pub kind: SharedString,
     pub icon_path: Option<SharedString>,
     pub mod_loaders: Arc<[ManagedModLoader]>,
-    pub game_info: crate::core::version::game_info::GameInfo,
+    pub game_info: Arc<crate::core::version::game_info::GameInfo>,
 }
 
 impl ManagedVersionEntry {

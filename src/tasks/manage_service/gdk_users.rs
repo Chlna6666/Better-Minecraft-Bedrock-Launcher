@@ -4,13 +4,11 @@ use std::time::SystemTime;
 
 use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
 
-use crate::core::minecraft::paths::{GamePathOptions, GameTargetDir, resolve_game_root};
+use crate::core::minecraft::paths::GameTargetDir;
 use crate::tasks::runtime::BlockingTaskOptions;
 use crate::tasks::runtime::blocking;
 
 const USER_SCAN_CONCURRENCY: usize = 4;
-
-mod cache;
 
 /// Read-only metadata snapshot of a GDK `Users/<user>` directory.
 #[derive(Clone, Debug)]
@@ -35,37 +33,17 @@ pub struct GdkUserDirectory {
 /// Unreadable entries are skipped, so timestamps describe the readable snapshot,
 /// not an atomic view of a concurrently running Minecraft process. Results retain
 /// name order with `Shared` last, regardless of scan completion order.
-/// Results are cached in memory by resolved `Users` path. File change notifications
-/// invalidate reuse and pause monitoring after the first relevant update. The next
-/// actual read rearms monitoring before scanning. If monitoring is unavailable,
-/// each request scans again. Events never trigger scans or GPUI updates by themselves.
-/// Concurrent requests for one path share a scan. No file-content hash is computed.
 ///
 /// # Errors
 /// Returns an error if the game root cannot be resolved, `Users` cannot be listed
 /// (except when absent), or an AppRuntime blocking task fails or times out.
-pub async fn load_gdk_users(options: GamePathOptions) -> Result<Vec<GdkUserDirectory>, String> {
-    let root = blocking::run(
-        BlockingTaskOptions::hidden("解析 GDK 用户目录"),
-        move || {
-            let root = resolve_game_root(&options)
-                .ok_or_else(|| "无法解析 Minecraft 根目录".to_string())?;
-            Ok(root.join("Users"))
-        },
+pub async fn load_gdk_users(users_path: PathBuf) -> Result<Vec<GdkUserDirectory>, String> {
+    let directories = blocking::run(
+        BlockingTaskOptions::hidden("枚举 GDK 用户"),
+        move || user_directories(&users_path),
     )
     .await?;
-    cache::load(root).await
-}
-
-/// Invalidates in-memory GDK user snapshots before an explicit Manage refresh.
-///
-/// Marks existing entries dirty without filesystem I/O or changing game data.
-/// A scan already in progress cannot publish a reusable snapshot for this generation.
-///
-/// # Errors
-/// Returns an error if the cache registry lock was poisoned.
-pub fn invalidate_gdk_users() -> Result<(), String> {
-    cache::invalidate()
+    scan_user_directories(directories).await
 }
 
 async fn scan_user_directories(

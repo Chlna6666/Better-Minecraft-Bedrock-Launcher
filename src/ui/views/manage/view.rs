@@ -32,11 +32,13 @@ pub struct ManagePageView {
     pub(super) server_editor_dialog: Option<ServerEditorDialogState>,
     pub(super) level_dat_editor: Option<level_dat_editor::LevelDatEditorModalState>,
     pub(super) last_selected_instance_revision: ManagedInstanceRevision,
-    pub(super) last_version_config_signature: Option<VersionConfigLoadSignature>,
-    pub(super) last_gdk_users_signature: Option<GdkUsersLoadSignature>,
-    pub(super) last_assets_signature: Option<AssetsLoadSignature>,
-    pub(super) last_screenshots_signature: Option<ScreenshotsLoadSignature>,
-    pub(super) last_servers_signature: Option<ServersLoadSignature>,
+    pub(super) last_version_config_signature: Option<snapshots::Key>,
+    pub(super) last_gdk_users_signature: Option<snapshots::Key>,
+    pub(super) last_assets_signature: Option<snapshots::Key>,
+    pub(super) last_screenshots_signature: Option<snapshots::Key>,
+    pub(super) last_servers_signature: Option<snapshots::Key>,
+    pub(super) snapshot_interests: HashMap<snapshots::Kind, snapshots::Interest>,
+    pub(super) game_root: Option<crate::core::minecraft::paths::GameDataRoot>,
     pub(super) last_global_render_signature: ManagePageRenderSignature,
     last_prepared_frame: Option<Instant>,
 }
@@ -47,7 +49,6 @@ impl ManagePageView {
             state.reset_transient_requests();
         });
         let state = cx.global::<ManagePageState>();
-        let initial_selected_instance_revision = state.selected_instance_revision();
         let initial_render_signature = ManagePageRenderSignature::from_state(state);
         let parent = cx.entity().downgrade();
         let tab_body_view = cx.new(|cx| ManageTabBodyView::new(parent, cx));
@@ -73,28 +74,9 @@ impl ManagePageView {
                     cx.notify();
                 }
             }),
-            cx.observe_global::<ImportCompletionState>(|this, cx| {
-                let imported_folder = cx.global::<ImportCompletionState>().version_folder.clone();
-                let is_selected = imported_folder.is_some_and(|folder| {
-                    cx.global::<ManagePageState>()
-                        .selected_folder
-                        .as_ref()
-                        .is_some_and(|selected| selected == &folder)
-                });
-                if is_selected {
-                    snapshots::invalidate();
-                    cx.update_global(|state: &mut ManagePageState, _cx| {
-                        state.selected_asset_keys.clear();
-                        state.assets_loaded = false;
-                        state.assets_loading = false;
-                        state.assets_error = None;
-                    });
-                    this.last_assets_signature = None;
-                    this.reset_asset_list_view();
-                    if this.active {
-                        cx.notify();
-                    }
-                }
+            cx.observe_global::<AssetChangeState>(|this, cx| {
+                let paths = cx.global::<AssetChangeState>().paths.clone();
+                this.reload_matching(|key| paths.iter().any(|path| key.matches_change(path)), cx);
             }),
         ];
 
@@ -124,7 +106,9 @@ impl ManagePageView {
             pending_mod_import_items: Vec::new(),
             server_editor_dialog: None,
             level_dat_editor: None,
-            last_selected_instance_revision: initial_selected_instance_revision,
+            last_selected_instance_revision: ManagedInstanceRevision::default(),
+            game_root: None,
+            snapshot_interests: HashMap::new(),
             last_version_config_signature: None,
             last_gdk_users_signature: None,
             last_assets_signature: None,
@@ -141,6 +125,7 @@ impl ManagePageView {
         }
         self.active = active;
         if !active {
+            self.snapshot_interests.clear();
             self.pending_asset_preview = None;
             cx.update_global(|state: &mut ManagePageState, _| {
                 state.tab_anim_from = state.tab;
@@ -216,7 +201,6 @@ impl ManagePageView {
         self.ensure_asset_search_input(window, cx);
         self.ensure_screenshot_search_input(window, cx);
         self.ensure_server_search_input(window, cx);
-        self.sync_selected_version(cx);
         self.sync_data_requests(cx);
     }
 
@@ -861,10 +845,9 @@ impl ManagePageView {
             ManageTab::Mod => {
                 filtered_assets.len() + super::mod_tab::virtual_mods_for_list(state, cx).len()
             }
-            ManageTab::ResourcePack
-            | ManageTab::SkinPack
-            | ManageTab::Cape
-            | ManageTab::Map => filtered_assets.len(),
+            ManageTab::ResourcePack | ManageTab::SkinPack | ManageTab::Cape | ManageTab::Map => {
+                filtered_assets.len()
+            }
             ManageTab::Screenshot => filtered_screenshots.len(),
             ManageTab::Server => filtered_servers.len(),
         };
@@ -945,17 +928,35 @@ impl ManagePageView {
             )
             .expect("animation declares presentation properties");
 
-        if state.assets_loaded || state.assets_error.is_some()
-            || state.version_config_error.is_some() || state.gdk_users_error.is_some()
+        if state.assets_loaded
+            || state.assets_error.is_some()
+            || state.version_config_error.is_some()
+            || state.gdk_users_error.is_some()
         {
             self.pending_asset_preview = None;
         }
-        let preview = self.pending_asset_preview.as_ref().filter(|(tab, _, _)| *tab == state.tab);
+        let preview = self
+            .pending_asset_preview
+            .as_ref()
+            .filter(|(tab, _, _)| *tab == state.tab);
         let content = if let Some((_, assets, indices)) = preview {
             render_pending_asset_rows(colors, assets, indices).into_any_element()
-        } else if let Some(error) = &state.version_config_error {
-            empty_state(colors, "images/manage/empty.svg", t!("common.error"), error.clone()).into_any_element()
-        } else if state.version_config_loading || (version.is_gdk() && is_gdk_user_scoped_tab(state.tab) && state.gdk_users_loading) {
+        } else if self.game_root.is_none()
+            && !matches!(state.tab, ManageTab::Mod | ManageTab::Statistics)
+            && let Some(error) = &state.version_config_error
+        {
+            empty_state(
+                colors,
+                "images/manage/empty.svg",
+                t!("common.error"),
+                error.clone(),
+            )
+            .into_any_element()
+        } else if (self.game_root.is_none()
+            && !matches!(state.tab, ManageTab::Mod | ManageTab::Statistics)
+            && state.version_config_loading)
+            || (version.is_gdk() && is_gdk_user_scoped_tab(state.tab) && state.gdk_users_loading)
+        {
             render_manage_loading_rows(colors, 6).into_any_element()
         } else {
             match state.tab {
@@ -1072,10 +1073,15 @@ impl ManagePageView {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(div().relative().child(toolbar).when(preview.is_some() || state.version_config_loading || state.version_config_error.is_some()
-                || (version.is_gdk() && is_gdk_user_scoped_tab(state.tab) && state.gdk_users_loading), |this| {
-                this.child(div().absolute().inset_0().occlude())
-            }))
+            .child(div().relative().child(toolbar).when(
+                preview.is_some()
+                    || (self.game_root.is_none()
+                        && !matches!(state.tab, ManageTab::Mod | ManageTab::Statistics))
+                    || (version.is_gdk()
+                        && is_gdk_user_scoped_tab(state.tab)
+                        && state.gdk_users_loading),
+                |this| this.child(div().absolute().inset_0().occlude()),
+            ))
             .child(
                 div()
                     .flex_1()

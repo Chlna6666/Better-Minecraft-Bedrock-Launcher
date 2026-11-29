@@ -17,14 +17,7 @@ pub(super) struct ScreenshotListRenderCache {
 
 impl ManagePageView {
     pub(super) fn refresh_screenshots(&mut self, cx: &mut Context<Self>) {
-        self.last_screenshots_signature = None;
-        self.reset_screenshot_list_view();
-        cx.update_global(|state: &mut ManagePageState, _cx| {
-            state.screenshots_loaded = false;
-            state.screenshots_loading = false;
-            state.screenshots_error = None;
-        });
-        cx.notify();
+        self.refresh_snapshot(snapshots::Kind::Screenshot, cx);
     }
     pub(super) fn request_delete_screenshot(
         &mut self,

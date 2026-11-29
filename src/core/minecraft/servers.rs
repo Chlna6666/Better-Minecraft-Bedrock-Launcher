@@ -8,7 +8,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::core::minecraft::paths::{GamePathOptions, GameTargetDir, resolve_game_target_parent};
+use crate::core::minecraft::paths::{
+    BuildType, GameDataRoot, GamePathOptions, GameTargetDir, com_mojang_dir,
+    resolve_game_target_parent, user_com_mojang_dir,
+};
 
 const SERVER_FILE_NAME: &str = "external_servers.txt";
 
@@ -37,11 +40,22 @@ pub fn resolve_external_file(options: &GamePathOptions) -> Option<PathBuf> {
         .map(|path| path.join(SERVER_FILE_NAME))
 }
 
-pub fn read_external_servers(options: &GamePathOptions) -> Result<Vec<ExternalServerEntry>> {
-    let file_path = match resolve_external_file(options) {
-        Some(path) => path,
-        None => return Ok(Vec::new()),
+pub(crate) fn read_external_servers(
+    root: &GameDataRoot,
+    user: Option<&str>,
+) -> Result<Vec<ExternalServerEntry>> {
+    let mojang = match root.build_type {
+        BuildType::Uwp => com_mojang_dir(&root.path),
+        BuildType::Gdk => {
+            let Some(user) = user else {
+                return Ok(Vec::new());
+            };
+            user_com_mojang_dir(&root.path, user)
+        }
     };
+    let file_path = mojang
+        .join(GameTargetDir::MinecraftPe.name())
+        .join(SERVER_FILE_NAME);
     Ok(read_external_server_lines(&file_path)?
         .into_iter()
         .filter_map(|line| match line {
@@ -69,7 +83,7 @@ enum ServerMutation {
 }
 
 enum ServerMutationOutcome {
-    Completed(String),
+    Completed(String, PathBuf),
     Cancelled(String),
 }
 
@@ -289,7 +303,7 @@ fn apply_server_mutation(
     };
 
     if write_lines_to_file_transactionally(&file_path, &lines, task_id)? {
-        Ok(ServerMutationOutcome::Completed(message))
+        Ok(ServerMutationOutcome::Completed(message, file_path))
     } else {
         Ok(ServerMutationOutcome::Cancelled(
             "服务器操作已取消".to_string(),
@@ -302,7 +316,7 @@ fn start_server_mutation_task(
     mutation: ServerMutation,
     title: SharedString,
     detail: String,
-) -> Result<String, String> {
+) -> Result<(String, tokio::sync::oneshot::Receiver<PathBuf>), String> {
     let task_id = crate::tasks::task_manager::create_task(
         crate::tasks::task_manager::TaskOptions::new(title, TaskStage::UPDATING_SERVERS)
             .detail(detail),
@@ -311,6 +325,7 @@ fn start_server_mutation_task(
 
     let worker_task_id = task_id.clone();
     let blocking_task_id = task_id.clone();
+    let (written, written_path) = tokio::sync::oneshot::channel();
     let workflow = crate::tasks::runtime::spawn_io(async move {
         let result = crate::tasks::runtime::blocking::run_io(move || {
             apply_server_mutation(&options, mutation, &blocking_task_id)
@@ -318,7 +333,8 @@ fn start_server_mutation_task(
         .await;
 
         match result {
-            Ok(Ok(ServerMutationOutcome::Completed(message))) => {
+            Ok(Ok(ServerMutationOutcome::Completed(message, file_path))) => {
+                let _ = written.send(file_path);
                 crate::tasks::task_manager::finish_task(
                     &worker_task_id,
                     TaskFinishStatus::Completed,
@@ -371,7 +387,7 @@ fn start_server_mutation_task(
         return Err(error);
     }
 
-    Ok(task_id)
+    Ok((task_id, written_path))
 }
 
 pub fn start_add(
@@ -379,7 +395,7 @@ pub fn start_add(
     name: String,
     address: String,
     port: u16,
-) -> Result<String, String> {
+) -> Result<(String, tokio::sync::oneshot::Receiver<PathBuf>), String> {
     validate_server_input(&name, &address, port).map_err(|error| error.to_string())?;
     let detail = format!("{} · {}:{port}", name.trim(), address.trim());
     start_server_mutation_task(
@@ -400,7 +416,7 @@ pub fn start_update(
     name: String,
     address: String,
     port: u16,
-) -> Result<String, String> {
+) -> Result<(String, tokio::sync::oneshot::Receiver<PathBuf>), String> {
     validate_server_input(&name, &address, port).map_err(|error| error.to_string())?;
     let detail = format!("{} · {}:{port}", name.trim(), address.trim());
     start_server_mutation_task(
@@ -420,7 +436,7 @@ pub fn start_delete(
     options: GamePathOptions,
     key: String,
     detail: String,
-) -> Result<String, String> {
+) -> Result<(String, tokio::sync::oneshot::Receiver<PathBuf>), String> {
     start_server_mutation_task(
         options,
         ServerMutation::Delete { key },

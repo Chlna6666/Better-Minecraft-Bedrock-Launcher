@@ -4,6 +4,7 @@ use anyhow::{Context as _, Result};
 use gpui::SharedString;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 use tracing::debug;
 
@@ -21,7 +22,7 @@ pub async fn list() -> Result<Vec<LaunchVersionEntry>> {
         let mut versions = versions;
         for version in &mut versions {
             match crate::core::version::game_info::load(Path::new(version.path.as_ref())) {
-                Ok(game_info) => version.game_info = game_info,
+                Ok(game_info) => version.game_info = Arc::new(game_info),
                 Err(error) => {
                     tracing::warn!(folder = %version.folder, %error, "failed to load game statistics");
                 }

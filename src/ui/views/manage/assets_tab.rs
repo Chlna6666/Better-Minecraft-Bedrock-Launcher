@@ -123,17 +123,12 @@ impl ManagePageView {
             state.pack_subtype_anim_seq = state.pack_subtype_anim_seq.wrapping_add(1);
             state.pack_subtype_anim_started_at = Some(started_at);
             state.selected_asset_keys.clear();
-            state.assets_loaded = false;
-            state.assets_loading = false;
-            state.assets_error = None;
-            state.assets_request_id = state.assets_request_id.wrapping_add(1);
             true
         });
         if !changed {
             return;
         }
-        self.last_assets_signature = None;
-        self.reset_asset_list_view();
+        self.sync_data_requests(cx);
         cx.notify();
     }
 

@@ -3,8 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
+use tokio::sync::broadcast;
 
 const CONFIG_DIRECTORY: &str = "config/BMCBL";
 const GAME_INFO_FILE: &str = "game_info.json";
@@ -12,6 +13,22 @@ const GAME_INFO_FILE: &str = "game_info.json";
 static ACTIVE_SESSIONS: LazyLock<Mutex<HashSet<(PathBuf, u32)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 static GAME_INFO_WRITE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static CHANGES: LazyLock<broadcast::Sender<(PathBuf, Arc<GameInfo>)>> =
+    LazyLock::new(|| broadcast::channel(64).0);
+
+pub(crate) fn changes() -> impl futures::Stream<Item = (PathBuf, Arc<GameInfo>)> {
+    futures::stream::unfold(CHANGES.subscribe(), |mut receiver| async move {
+        loop {
+            match receiver.recv().await {
+                Ok(update) => return Some((update, receiver)),
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "Game statistics updates lagged");
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    })
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,7 +92,6 @@ impl GameSession {
                 .remove(&(instance_path.clone(), process_id));
             return Err(error);
         }
-        crate::core::version::catalog_events::notify_local_versions_changed();
         Ok(Some(Self {
             instance_path,
             process_id,
@@ -102,7 +118,6 @@ impl GameSession {
         .and_then(|result| result);
         if result.is_ok() {
             self.saved_through = checkpoint_at;
-            crate::core::version::catalog_events::notify_local_versions_changed();
         }
         result
     }
@@ -192,16 +207,15 @@ fn add_daily_play_time(info: &mut GameInfo, mut cursor: DateTime<Utc>, finished_
     }
 }
 
-fn update(
-    instance_path: &Path,
-    update: impl FnOnce(&mut GameInfo),
-) -> Result<(), String> {
+fn update(instance_path: &Path, update: impl FnOnce(&mut GameInfo)) -> Result<(), String> {
     let _write_guard = GAME_INFO_WRITE_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let mut info = load(instance_path)?;
     update(&mut info);
-    write_json_atomically(&path(instance_path), &info)
+    write_json_atomically(&path(instance_path), &info)?;
+    let _ = CHANGES.send((instance_path.to_path_buf(), Arc::new(info)));
+    Ok(())
 }
 
 pub(crate) fn write_json_atomically(path: &Path, value: &impl Serialize) -> Result<(), String> {
@@ -227,6 +241,35 @@ pub(crate) fn write_json_atomically(path: &Path, value: &impl Serialize) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt as _;
+
+    #[tokio::test]
+    async fn checkpoint_publishes_saved_statistics_for_the_instance() {
+        let directory = tempfile::tempdir().unwrap();
+        let instance = directory.path();
+        let changes = changes();
+        futures::pin_mut!(changes);
+        let start = Utc::now();
+        record_session_duration(
+            instance,
+            start,
+            start + chrono::Duration::seconds(5),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let info = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some((changed, info)) = changes.next().await {
+                if changed == instance {
+                    return info;
+                }
+            }
+            panic!("statistics stream closed");
+        })
+        .await
+        .unwrap();
+        assert_eq!(info.total_play_time, 5);
+        assert_eq!(*info, load(instance).unwrap());
+    }
 
     #[test]
     fn wrapped_player_data_is_accepted() -> Result<(), String> {

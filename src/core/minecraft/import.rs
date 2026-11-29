@@ -1032,19 +1032,12 @@ fn filter_level_roots(
 
 // --- 以下是原有的导入逻辑 (基本保持不变) ---
 
-pub fn files_batch(
-    files: Vec<String>,
-    options: &GamePathOptions,
-    overwrite: bool,
-) -> Result<(usize, usize)> {
-    files_batch_cancellable(files, options, overwrite, || false)
-}
-
 pub fn files_batch_cancellable(
     files: Vec<String>,
     options: &GamePathOptions,
     overwrite: bool,
     mut is_cancelled: impl FnMut() -> bool,
+    installed: &mut Vec<PathBuf>,
 ) -> Result<(usize, usize)> {
     let mut success = 0;
     let mut fail = 0;
@@ -1096,7 +1089,7 @@ pub fn files_batch_cancellable(
             continue;
         }
 
-        match process_single_archive(&path, options, overwrite) {
+        match process_single_archive(&path, options, overwrite, installed) {
             Ok(_) => {
                 debug!("Import success: {}", file_path);
                 info!(target: "bmcbl::operation", kind, item = index + 1, "文件导入成功");
@@ -1131,6 +1124,7 @@ fn process_single_archive(
     file_path: &Path,
     options: &GamePathOptions,
     overwrite: bool,
+    installed: &mut Vec<PathBuf>,
 ) -> Result<()> {
     let file = File::open(file_path)?;
     let mut archive = ZipArchive::new(file)?;
@@ -1142,14 +1136,15 @@ fn process_single_archive(
     let (target_type, internal_name, pack_uuid, _scan) = analyze_archive(&mut archive, file_path)?;
 
     if target_type == ImportTargetType::CapePack {
-        crate::core::minecraft::capes::import_pack(options, file_path, overwrite)
+        let path = crate::core::minecraft::capes::import_pack(options, file_path, overwrite)
             .map_err(anyhow::Error::msg)?;
+        installed.push(path);
         return Ok(());
     }
 
     if target_type == ImportTargetType::Compound {
         info!("Detected compound archive: {:?}", file_path);
-        return process_compound_archive(&mut archive, file_path, options, overwrite);
+        return process_compound_archive(&mut archive, file_path, options, overwrite, installed);
     }
 
     if let ImportTargetType::Unknown = target_type {
@@ -1227,7 +1222,7 @@ fn process_single_archive(
         extract_archive_parallel(file_path, staging)
             .with_context(|| format!("Failed to extract {:?} into staging", file_path))
     })?;
-
+    installed.push(final_dest);
     Ok(())
 }
 
@@ -1608,6 +1603,7 @@ fn process_compound_archive(
     original_file_path: &Path,
     options: &GamePathOptions,
     overwrite: bool,
+    installed: &mut Vec<PathBuf>,
 ) -> Result<()> {
     // 高性能策略：
     // 1) 优先复用 inspect 阶段生成的缓存目录（避免二次解压）。
@@ -1626,15 +1622,10 @@ fn process_compound_archive(
                 );
                 let mut _inner_archives = Vec::new();
                 let mut pack_dirs = Vec::new();
-                scan_nested_packages(
-                    &work_dir,
-                    &mut _inner_archives,
-                    &mut pack_dirs,
-                    2,
-                )?;
+                scan_nested_packages(&work_dir, &mut _inner_archives, &mut pack_dirs, 2)?;
 
                 debug!("Compound import (cache): pack_dirs={}", pack_dirs.len());
-                let res = from_cache_dirs(&pack_dirs, options, overwrite);
+                let res = from_cache_dirs(&pack_dirs, options, overwrite, installed);
                 if let Err(error) = fs::remove_dir_all(&work_dir) {
                     warn!(
                         "Failed to remove compound cache dir {:?}: {error}",
@@ -1654,7 +1645,7 @@ fn process_compound_archive(
         work_dir,
         pack_dirs.len()
     );
-    let res = from_cache_dirs(&pack_dirs, options, overwrite);
+    let res = from_cache_dirs(&pack_dirs, options, overwrite, installed);
     if let Err(error) = fs::remove_dir_all(&work_dir) {
         warn!(
             "Failed to remove compound cache dir {:?}: {error}",
@@ -2173,8 +2164,9 @@ fn from_cache_dirs(
     pack_dirs: &[PathBuf],
     options: &GamePathOptions,
     overwrite: bool,
+    installed: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    let failures: Vec<String> = pack_dirs
+    let results: Vec<_> = pack_dirs
         .par_iter()
         .filter_map(|dir| {
             let result = if dir.join("manifest.json").is_file() {
@@ -2182,15 +2174,21 @@ fn from_cache_dirs(
             } else if dir.join("level.dat").is_file() {
                 world_dir(dir, options, overwrite)
             } else {
-                Ok(())
+                return None;
             };
-
-            result.err().map(|error| {
-                warn!("Failed to import from cache dir {:?}: {:?}", dir, error);
-                format!("{}: {error}", dir.display())
-            })
+            Some((dir, result))
         })
         .collect();
+    let mut failures = Vec::new();
+    for (dir, result) in results {
+        match result {
+            Ok(path) => installed.push(path),
+            Err(error) => {
+                warn!("Failed to import from cache dir {:?}: {:?}", dir, error);
+                failures.push(format!("{}: {error}", dir.display()));
+            }
+        }
+    }
 
     if !failures.is_empty() {
         return Err(anyhow::anyhow!(
@@ -2300,9 +2298,10 @@ fn world_preview_from_dir(dir: &Path) -> Result<PackagePreview> {
     })
 }
 
-fn world_dir(dir: &Path, options: &GamePathOptions, overwrite: bool) -> Result<()> {
-    let parent_dir = resolve_target_parent(options, ImportTargetType::World.directory_name(), false)
-        .ok_or_else(|| anyhow::anyhow!("无法解析目标安装路径"))?;
+fn world_dir(dir: &Path, options: &GamePathOptions, overwrite: bool) -> Result<PathBuf> {
+    let parent_dir =
+        resolve_target_parent(options, ImportTargetType::World.directory_name(), false)
+            .ok_or_else(|| anyhow::anyhow!("无法解析目标安装路径"))?;
 
     let preview = world_preview_from_dir(dir).unwrap_or(PackagePreview {
         name: dir
@@ -2349,7 +2348,7 @@ fn world_dir(dir: &Path, options: &GamePathOptions, overwrite: bool) -> Result<(
             .with_context(|| format!("Failed to copy world {:?} -> staging {:?}", dir, staging))
     })?;
 
-    Ok(())
+    Ok(final_dest)
 }
 
 fn dir_size(path: &Path) -> Result<u64> {
@@ -2566,7 +2565,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn pack_dir(dir: &Path, options: &GamePathOptions, overwrite: bool) -> Result<()> {
+fn pack_dir(dir: &Path, options: &GamePathOptions, overwrite: bool) -> Result<PathBuf> {
     // 读取 manifest.json
     let manifest_path = dir.join("manifest.json");
     if !manifest_path.exists() {
@@ -2659,7 +2658,7 @@ fn pack_dir(dir: &Path, options: &GamePathOptions, overwrite: bool) -> Result<()
             .with_context(|| format!("Failed to copy {:?} -> staging {:?}", dir, staging))
     })?;
 
-    Ok(())
+    Ok(final_dest)
 }
 
 fn pack_uuid_from_dir(dir: &Path) -> Option<String> {
@@ -2699,7 +2698,7 @@ fn pack_preview_from_dir(
     let lang = preferred_lang
         .map(normalize_lang_code)
         .unwrap_or_else(|| "zh-CN".to_string());
-    if let Some(lang_map) = load_lang_map_for_pack(&dir.to_path_buf(), &lang) {
+    if let Some(lang_map) = load_lang_map_for_pack(dir, &lang) {
         if let Some(header) = manifest.header.as_mut() {
             if let Some(n) = &header.name {
                 name = lang_map.get(n).cloned().unwrap_or_else(|| n.clone());

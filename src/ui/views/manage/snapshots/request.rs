@@ -1,93 +1,225 @@
+use std::path::Path;
+
+use crate::core::minecraft::paths::{
+    BuildType, GameDataRoot, GameTargetDir, com_mojang_dir, user_com_mojang_dir,
+};
+
 use super::*;
 
-pub(super) struct Request<'a> {
-    pub version: &'a ManagedVersionEntry,
-    pub config: &'a ManageVersionConfig,
-    pub tab: ManageTab,
-    pub subtype: ManagePackSubtype,
-    pub user: Option<&'a str>,
-    pub locale: &'a str,
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(in crate::ui::views::manage) enum Key {
+    Config {
+        instance: SharedString,
+        folder: SharedString,
+    },
+    Mods(SharedString),
+    Game {
+        root: GameDataRoot,
+        kind: Kind,
+        user: Option<SharedString>,
+        locale: SharedString,
+    },
 }
 
-impl Request<'_> {
-    pub(super) async fn key(&self) -> Result<Key, String> {
-        let source = format!(
-            "{:?}:{:?}",
-            self.version.build_type(),
-            self.version.edition()
-        );
-        let user_scoped = matches!(
-            self.tab,
-            ManageTab::Map | ManageTab::Screenshot | ManageTab::Server
-        );
-        let localized = matches!(
-            self.tab,
-            ManageTab::ResourcePack | ManageTab::SkinPack | ManageTab::Cape
-        );
-        Ok(Key {
-            root: self.root().await?,
-            kind: self.kind(),
-            locale: if localized {
-                self.locale.to_owned()
-            } else {
-                String::new()
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(in crate::ui::views::manage) enum Kind {
+    Config,
+    Mod,
+    ResourcePack,
+    BehaviorPack,
+    SkinPack,
+    Cape,
+    World,
+    Screenshot,
+    Server,
+    Users,
+}
+
+impl Kind {
+    pub(in crate::ui::views::manage) fn for_tab(
+        tab: ManageTab,
+        subtype: ManagePackSubtype,
+    ) -> Option<Self> {
+        Some(match tab {
+            ManageTab::Mod => Self::Mod,
+            ManageTab::ResourcePack => match subtype {
+                ManagePackSubtype::Resource => Self::ResourcePack,
+                ManagePackSubtype::Behavior => Self::BehaviorPack,
             },
-            user: if user_scoped {
-                self.user.map(str::to_owned)
-            } else {
-                None
-            },
-            source,
+            ManageTab::SkinPack => Self::SkinPack,
+            ManageTab::Cape => Self::Cape,
+            ManageTab::Map => Self::World,
+            ManageTab::Screenshot => Self::Screenshot,
+            ManageTab::Server => Self::Server,
+            ManageTab::Statistics => return None,
         })
     }
 
-    fn kind(&self) -> Kind {
-        match self.tab {
-            ManageTab::Mod => Kind::Mod,
-            ManageTab::ResourcePack => match self.subtype {
-                ManagePackSubtype::Resource => Kind::ResourcePack,
-                ManagePackSubtype::Behavior => Kind::BehaviorPack,
-            },
-            ManageTab::SkinPack => Kind::SkinPack,
-            ManageTab::Cape => Kind::Cape,
-            ManageTab::Map => Kind::World,
-            ManageTab::Screenshot => Kind::Screenshot,
-            ManageTab::Server => Kind::Server,
-            ManageTab::Statistics => Kind::Statistics,
+    pub(in crate::ui::views::manage) fn uses_gdk_user(self) -> bool {
+        matches!(self, Self::World | Self::Screenshot | Self::Server)
+    }
+}
+
+impl Key {
+    pub(in crate::ui::views::manage) fn config(
+        version: &super::super::state::ManagedVersionEntry,
+    ) -> Self {
+        Self::Config {
+            instance: version.path.clone(),
+            folder: version.folder.clone(),
         }
     }
 
-    async fn root(&self) -> Result<PathBuf, String> {
-        let options = GamePathOptions {
-            build_type: self.version.build_type(),
-            edition: self.version.edition(),
-            version_name: self.version.folder.to_string(),
-            enable_isolation: self.config.enable_redirection,
-            user_id: None,
-            allow_shared_fallback: false,
+    pub(in crate::ui::views::manage) fn game(
+        root: &GameDataRoot,
+        kind: Kind,
+        user: Option<&SharedString>,
+        locale: &SharedString,
+    ) -> Self {
+        Self::Game {
+            root: root.clone(),
+            kind,
+            user: (root.build_type == BuildType::Gdk && kind.uses_gdk_user())
+                .then(|| user.cloned())
+                .flatten(),
+            locale: if matches!(
+                kind,
+                Kind::ResourcePack | Kind::BehaviorPack | Kind::SkinPack | Kind::Cape
+            ) {
+                locale.clone()
+            } else {
+                SharedString::default()
+            },
+        }
+    }
+
+    pub(in crate::ui::views::manage) fn kind(&self) -> Kind {
+        match self {
+            Self::Config { .. } => Kind::Config,
+            Self::Mods(_) => Kind::Mod,
+            Self::Game { kind, .. } => *kind,
+        }
+    }
+
+    pub(in crate::ui::views::manage) fn root(&self) -> &Path {
+        match self {
+            Self::Config { instance: path, .. } | Self::Mods(path) => Path::new(path.as_ref()),
+            Self::Game { root, .. } => &root.path,
+        }
+    }
+
+    pub(in crate::ui::views::manage) fn contains_path(&self, path: &Path) -> bool {
+        let Self::Game {
+            root, kind, user, ..
+        } = self
+        else {
+            return path.starts_with(self.root());
         };
-        let mods = self.tab == ManageTab::Mod;
-        let mod_root = PathBuf::from(self.version.path.as_ref());
-        run_io(move || {
-            if mods {
-                Ok(mod_root)
-            } else {
-                resolve_game_root(&options).ok_or_else(|| "无法解析 Minecraft 根目录".to_owned())
+        let target = match kind {
+            Kind::ResourcePack => GameTargetDir::ResourcePacks,
+            Kind::BehaviorPack => GameTargetDir::BehaviorPacks,
+            Kind::SkinPack => GameTargetDir::SkinPacks,
+            Kind::Cape => GameTargetDir::Capes,
+            Kind::World => GameTargetDir::MinecraftWorlds,
+            Kind::Screenshot => GameTargetDir::Screenshots,
+            Kind::Server => GameTargetDir::MinecraftPe,
+            Kind::Users => return path.starts_with(root.path.join("Users")),
+            Kind::Config | Kind::Mod => return false,
+        };
+        match root.build_type {
+            BuildType::Uwp => path.starts_with(com_mojang_dir(&root.path).join(target.name())),
+            BuildType::Gdk => {
+                if let Some(user) = user {
+                    return path
+                        .starts_with(user_com_mojang_dir(&root.path, user).join(target.name()));
+                }
+                let users = root.path.join("Users");
+                let Ok(relative) = path.strip_prefix(users) else {
+                    return false;
+                };
+                relative.iter().next().is_some_and(|user| {
+                    path.starts_with(
+                        root.path
+                            .join("Users")
+                            .join(user)
+                            .join("games")
+                            .join("com.mojang")
+                            .join(target.name()),
+                    )
+                })
             }
-        })
-        .await?
+        }
     }
 
-    pub(super) async fn validate(&self, expected: &Key) -> Result<(), String> {
-        // The resolver reloads instance redirection settings. A configuration change
-        // between key resolution and parsing must not publish data under the former root.
-        if self.root().await? != expected.root {
-            CACHE
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .entries
-                .remove(expected);
+    pub(in crate::ui::views::manage) fn matches_change(&self, path: &Path) -> bool {
+        match self {
+            Self::Game {
+                kind: Kind::Users,
+                root,
+                ..
+            } => Self::game(root, Kind::World, None, &SharedString::default()).contains_path(path),
+            Self::Game { kind, .. } => {
+                matches!(
+                    kind,
+                    Kind::ResourcePack
+                        | Kind::BehaviorPack
+                        | Kind::SkinPack
+                        | Kind::Cape
+                        | Kind::World
+                ) && self.contains_path(path)
+            }
+            Self::Mods(instance) => path.parent().is_some_and(|parent| {
+                let instance = Path::new(instance.as_ref());
+                parent == instance.join("mods") || parent == instance.join("BLoader").join("mods")
+            }),
+            _ => false,
         }
-        Ok(())
+    }
+
+    pub(super) async fn scan(&self) -> Result<Snapshot, String> {
+        if let Self::Config { folder, .. } = self {
+            return Ok(Snapshot::Config(Arc::new(
+                data::load_version_config(folder).await?,
+            )));
+        }
+        let Self::Game {
+            root,
+            kind,
+            user,
+            locale,
+        } = self
+        else {
+            return Ok(Snapshot::Assets(
+                data::load_mod_assets(self.root()).await?.into(),
+            ));
+        };
+        let (tab, subtype) = match kind {
+            Kind::ResourcePack => (ManageTab::ResourcePack, ManagePackSubtype::Resource),
+            Kind::BehaviorPack => (ManageTab::ResourcePack, ManagePackSubtype::Behavior),
+            Kind::SkinPack => (ManageTab::SkinPack, ManagePackSubtype::Resource),
+            Kind::Cape => (ManageTab::Cape, ManagePackSubtype::Resource),
+            Kind::World => (ManageTab::Map, ManagePackSubtype::Resource),
+            Kind::Screenshot => {
+                return Ok(Snapshot::Screenshots(
+                    data::scan_screenshots(root.clone(), user.clone())
+                        .await?
+                        .into(),
+                ));
+            }
+            Kind::Server => {
+                return Ok(Snapshot::Servers(
+                    data::scan_external_servers(root.clone(), user.clone())
+                        .await?
+                        .into(),
+                ));
+            }
+            Kind::Users => return Ok(Snapshot::Users(data::load_gdk_users(root).await?.into())),
+            Kind::Config | Kind::Mod => unreachable!("instance scoped snapshot"),
+        };
+        Ok(Snapshot::Assets(
+            data::scan_assets(root.clone(), tab, subtype, user.clone(), locale)
+                .await?
+                .into(),
+        ))
     }
 }

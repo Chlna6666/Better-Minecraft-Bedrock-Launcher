@@ -15,7 +15,7 @@ pub(crate) struct LaunchVersionEntry {
     pub(crate) kind: Arc<str>,
     pub(crate) custom_icon_path: Option<Arc<str>>,
     pub(crate) mod_loaders: Arc<[InstalledModLoader]>,
-    pub(crate) game_info: GameInfo,
+    pub(crate) game_info: Arc<GameInfo>,
 }
 
 fn next_version_number(version: &str, cursor: &mut usize) -> Option<u64> {
@@ -180,10 +180,10 @@ mod tests {
             kind: Arc::from("Release"),
             custom_icon_path: None,
             mod_loaders: Arc::from([]),
-            game_info: GameInfo {
+            game_info: Arc::new(GameInfo {
                 total_sessions: sessions,
                 ..GameInfo::default()
-            },
+            }),
         }
     }
 

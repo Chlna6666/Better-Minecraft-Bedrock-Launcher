@@ -8,6 +8,9 @@ pub(super) fn virtual_mods_for_list(
     state: &ManagePageState,
     cx: &mut Context<ManagePageView>,
 ) -> Vec<crate::plugins::game_mods::GameMod> {
+    if state.version_config_loading || state.version_config_error.is_some() {
+        return Vec::new();
+    }
     let query = state
         .asset_search_query
         .as_ref()
@@ -17,8 +20,16 @@ pub(super) fn virtual_mods_for_list(
         .into_iter()
         .filter(|game_mod| {
             query.is_empty()
-                || game_mod.declaration.name.to_ascii_lowercase().contains(&query)
-                || game_mod.declaration.id.to_ascii_lowercase().contains(&query)
+                || game_mod
+                    .declaration
+                    .name
+                    .to_ascii_lowercase()
+                    .contains(&query)
+                || game_mod
+                    .declaration
+                    .id
+                    .to_ascii_lowercase()
+                    .contains(&query)
                 || game_mod.plugin.to_ascii_lowercase().contains(&query)
         })
         .collect()
@@ -242,25 +253,44 @@ fn save_virtual_mod(
     enabled: bool,
     cx: &mut Context<ManagePageView>,
 ) {
+    let Some(instance) = cx
+        .global::<ManagePageState>()
+        .versions
+        .iter()
+        .find(|entry| entry.folder == version)
+    else {
+        return;
+    };
+    let key = snapshots::Key::config(instance);
     let folder = version.to_string();
     cx.spawn(async move |handle, cx| {
         let result = crate::tasks::runtime::blocking::run_io(move || {
             crate::plugins::game_mods::set_enabled(&folder, &game_mod, enabled)
-        }).await.and_then(|result| result);
+        })
+        .await
+        .and_then(|result| result);
         let _ = handle.update(cx, |this, cx| match result {
             Ok(approvals) => {
-                let selected = this.selected_version(cx.global::<ManagePageState>())
-                    .is_some_and(|entry| entry.folder == version);
-                if selected {
-                    cx.update_global(|state: &mut ManagePageState, _| state.version_config.virtual_mods = approvals);
-                    cx.notify();
-                }
+                snapshots::update_matching(
+                    |candidate| candidate == &key,
+                    |_, snapshot| {
+                        let snapshots::Snapshot::Config(config) = snapshot else {
+                            return None;
+                        };
+                        Some(snapshots::Snapshot::Config(Arc::new(ManageVersionConfig {
+                            virtual_mods: approvals.clone(),
+                            ..(**config).clone()
+                        })))
+                    },
+                );
+                this.reload_matching(|candidate| candidate == &key, cx);
             }
             Err(error) => {
                 toast::error(cx, SharedString::from(error));
             }
         });
-    }).detach();
+    })
+    .detach();
 }
 
 impl ManagePageView {
@@ -280,7 +310,15 @@ impl ManagePageView {
         ) {
             Ok(task_id) => {
                 let _i18n = cx.global::<I18n>();
-                watch_asset_mutation(task_id, t!("ManagePage.mod_status_updated"), cx);
+                watch_resource_mutation(
+                    task_id,
+                    t!("ManagePage.mod_status_updated"),
+                    ResourceChange::Mod {
+                        key: snapshots::Key::Mods(version.path.clone()),
+                        path: asset.open_path.clone(),
+                    },
+                    cx,
+                );
             }
             Err(error) => {
                 toast::error(cx, SharedString::from(error));

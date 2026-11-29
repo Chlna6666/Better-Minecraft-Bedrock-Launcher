@@ -1,5 +1,9 @@
 use gpui::{Global, SharedString};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+
+use crate::core::version::game_info::GameInfo;
 
 use crate::core::version::launch_versions::LaunchVersionEntry;
 
@@ -12,6 +16,7 @@ pub struct LocalVersionsState {
     pub refresh_pending: bool,
     pub error: Option<SharedString>,
     pub versions: Arc<[LaunchVersionEntry]>,
+    pub pending_game_info: HashMap<PathBuf, Arc<GameInfo>>,
 }
 
 impl Default for LocalVersionsState {
@@ -25,6 +30,7 @@ impl Default for LocalVersionsState {
             refresh_pending: false,
             error: None,
             versions: Arc::default(),
+            pending_game_info: HashMap::new(),
         }
     }
 }

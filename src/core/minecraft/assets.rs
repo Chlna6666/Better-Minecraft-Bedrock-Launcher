@@ -1,7 +1,6 @@
 // src-tauri/src/commands/assets.rs
 use crate::core::minecraft::import::{
-    ImportCheckResult, PackagePreview, check_import_file, files_batch, files_batch_cancellable,
-    inspect_archive,
+    ImportCheckResult, PackagePreview, check_import_file, files_batch_cancellable, inspect_archive,
 };
 use crate::core::minecraft::paths::{BuildType, Edition, GamePathOptions, resolve_target_parent};
 use crate::tasks::TaskStage;
@@ -13,8 +12,9 @@ use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use tokio::sync::broadcast;
 use tracing::{debug, error};
 
 #[derive(Debug, Deserialize, Clone)]
@@ -57,6 +57,31 @@ pub struct ImportAssetsResult {
     pub failed_count: usize,
 }
 
+static ASSET_CHANGES: Lazy<broadcast::Sender<Arc<[PathBuf]>>> =
+    Lazy::new(|| broadcast::channel(32).0);
+
+pub(crate) fn notify_paths_changed(mut paths: Vec<PathBuf>) {
+    if !paths.is_empty() {
+        paths.sort_unstable();
+        paths.dedup();
+        let _ = ASSET_CHANGES.send(paths.into());
+    }
+}
+
+pub(crate) fn path_changes() -> impl futures::Stream<Item = Arc<[PathBuf]>> {
+    futures::stream::unfold(ASSET_CHANGES.subscribe(), |mut receiver| async move {
+        loop {
+            match receiver.recv().await {
+                Ok(paths) => return Some((paths, receiver)),
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "Asset path notifications lagged");
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    })
+}
+
 fn map_delete_type_to_dir(delete_type: &str) -> Option<&'static str> {
     match delete_type {
         "maps" => Some("minecraftWorlds"),
@@ -82,8 +107,8 @@ fn resolve_delete_asset_path(payload: &DeleteAssetPayload) -> Result<PathBuf, St
         .ok_or_else(|| "unsupported delete_type".to_string())?;
 
     let options = GamePathOptions {
-        build_type: payload.build_type.clone(),
-        edition: payload.edition.clone(),
+        build_type: payload.build_type,
+        edition: payload.edition,
         version_name: payload.version_name.clone(),
         enable_isolation: payload.enable_isolation,
         user_id: payload.user_id.clone(),
@@ -150,7 +175,7 @@ fn rollback_asset_deletions(staged: &[(PathBuf, PathBuf)]) -> Result<(), String>
 }
 
 enum DeleteAssetsOutcome {
-    Completed(String),
+    Completed(String, Vec<PathBuf>),
     Cancelled(String),
 }
 
@@ -161,16 +186,21 @@ fn delete_assets_transactionally(
     if crate::tasks::task_manager::is_cancelled(task_id) {
         return Ok(DeleteAssetsOutcome::Cancelled("资源删除已取消".to_string()));
     }
+    let mut resolved = Vec::with_capacity(payloads.len());
     let mut targets = Vec::with_capacity(payloads.len());
     for payload in &payloads {
         let target = resolve_delete_asset_path(payload)?;
-        if target.exists() && !targets.contains(&target) {
-            targets.push(target);
+        if !resolved.contains(&target) {
+            if target.exists() {
+                targets.push(target.clone());
+            }
+            resolved.push(target);
         }
     }
     if targets.is_empty() {
         return Ok(DeleteAssetsOutcome::Completed(
             "所选资源已不存在".to_string(),
+            resolved,
         ));
     }
 
@@ -227,13 +257,15 @@ fn delete_assets_transactionally(
             format!("清理资源删除暂存目录失败 {}: {error}", tombstone.display())
         })?;
     }
-    Ok(DeleteAssetsOutcome::Completed(format!(
-        "已删除 {} 个资源",
-        staged.len()
-    )))
+    Ok(DeleteAssetsOutcome::Completed(
+        format!("已删除 {} 个资源", staged.len()),
+        resolved,
+    ))
 }
 
-pub fn delete(payloads: Vec<DeleteAssetPayload>) -> Result<String, String> {
+pub(crate) fn delete(
+    payloads: Vec<DeleteAssetPayload>,
+) -> Result<(String, tokio::sync::oneshot::Receiver<Vec<PathBuf>>), String> {
     if payloads.is_empty() {
         return Err("没有选择要删除的资源".to_string());
     }
@@ -249,6 +281,7 @@ pub fn delete(payloads: Vec<DeleteAssetPayload>) -> Result<String, String> {
 
     let worker_task_id = task_id.clone();
     let blocking_task_id = task_id.clone();
+    let (removed, removed_paths) = tokio::sync::oneshot::channel();
     let workflow = crate::tasks::runtime::spawn_io(async move {
         let result = crate::tasks::runtime::blocking::run_io(move || {
             delete_assets_transactionally(payloads, &blocking_task_id)
@@ -256,7 +289,8 @@ pub fn delete(payloads: Vec<DeleteAssetPayload>) -> Result<String, String> {
         .await;
 
         match result {
-            Ok(Ok(DeleteAssetsOutcome::Completed(message))) => {
+            Ok(Ok(DeleteAssetsOutcome::Completed(message, paths))) => {
+                let _ = removed.send(paths);
                 crate::tasks::task_manager::finish_task(
                     &worker_task_id,
                     TaskFinishStatus::Completed,
@@ -309,7 +343,7 @@ pub fn delete(payloads: Vec<DeleteAssetPayload>) -> Result<String, String> {
         return Err(error);
     }
 
-    Ok(task_id)
+    Ok((task_id, removed_paths))
 }
 
 pub fn start_import_assets_task(
@@ -435,13 +469,20 @@ pub(crate) async fn import_assets_for_task(
     let cancel_task_id = task_id.clone();
 
     let result = crate::tasks::runtime::blocking::run_archive(move || {
-        if let Some(task_id) = cancel_task_id {
-            files_batch_cancellable(files, &options, overwrite, || {
-                crate::tasks::task_manager::is_cancelled(&task_id)
-            })
-        } else {
-            files_batch(files, &options, overwrite)
-        }
+        let mut installed = Vec::new();
+        let result = files_batch_cancellable(
+            files,
+            &options,
+            overwrite,
+            || {
+                cancel_task_id
+                    .as_deref()
+                    .is_some_and(crate::tasks::task_manager::is_cancelled)
+            },
+            &mut installed,
+        );
+        notify_paths_changed(installed);
+        result
     })
     .await
     .map_err(|error| {
