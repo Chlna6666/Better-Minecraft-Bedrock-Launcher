@@ -5,7 +5,7 @@ use futures::future::BoxFuture;
 use crate::http::proxy::clients::client;
 
 use super::install::{LEVILAMINA_PACKAGE, MAX_RESOLVED_PACKAGES, PRELOADER_PACKAGE};
-use super::installation_state::{InstalledConstraints, InstalledPackage};
+use super::installation_state::{InstalledConstraints, InstalledPackage, LegacyMetadata};
 use super::lip::{
     PackageId, PackageManifest, PackageVariant, PlacementKind, go_proxy_path, parse_version,
     version_matches,
@@ -43,21 +43,60 @@ pub(super) async fn resolve_packages(
     game_version: &str,
     installed_packages: &[InstalledPackage],
     retained: &[InstalledConstraints],
-) -> Result<Vec<ResolvedPackage>, String> {
+    legacy: &[InstalledPackage],
+) -> Result<(Vec<ResolvedPackage>, Vec<LegacyMetadata>), String> {
     let support = super::support::database().await?;
+    let mut manifests: HashMap<(String, String), Option<PackageManifest>> = HashMap::new();
+    let mut constraints = retained.to_vec();
+    let mut metadata = Vec::new();
+    let mut root_id = root.id.clone();
+    normalize_loader_id(&mut root_id);
+    for installed in legacy {
+        let mut id = installed.id.clone();
+        normalize_loader_id(&mut id);
+        if id == root_id {
+            // The explicitly replaced root is resolved from its new release.
+            continue;
+        }
+        let key = (id.path.to_ascii_lowercase(), installed.version.clone());
+        let manifest = match manifests.get(&key) {
+            Some(manifest) => manifest.clone(),
+            None => {
+                let manifest = fetch_manifest(&id.path, &installed.version).await?;
+                manifests.insert(key, manifest.clone());
+                manifest
+            }
+        }.ok_or_else(|| format!("无法补全历史包 {}@{} 的依赖清单", id.display(), installed.version))?;
+        let request = PendingPackage {
+            id: id.clone(),
+            requirement: installed.version.clone(),
+            explicit_version: Some(installed.version.clone()),
+            explicit: true,
+        };
+        let variant = select_variant(&manifest, &request)?;
+        let entry = LegacyMetadata {
+            id: installed.id.clone(),
+            version: installed.version.clone(),
+            dependencies: variant.dependencies,
+            preserve: variant.preserve_files,
+        };
+        constraints.push(entry.constraints()?);
+        metadata.push(entry);
+    }
     let mut solver = Solver {
         game_version,
         installed: installed_packages,
-        retained,
+        retained: &constraints,
         support: &support,
-        manifests: HashMap::new(),
+        manifests,
         tags: HashMap::new(),
         proxy_versions: HashMap::new(),
         attempts: 0,
         conflict: String::new(),
     };
-    solver.search(vec![root], Vec::new()).await?
-        .ok_or_else(|| format!("Lip 依赖无法求解: {}", solver.conflict))
+    let packages = solver.search(vec![root], Vec::new()).await?
+        .ok_or_else(|| format!("Lip 依赖无法求解: {}", solver.conflict))?;
+    Ok((packages, metadata))
 }
 
 /// Operation-local caches are dropped when the install plan is complete.
@@ -67,7 +106,7 @@ struct Solver<'a> {
     installed: &'a [InstalledPackage],
     retained: &'a [InstalledConstraints],
     support: &'a super::support::Database,
-    manifests: HashMap<(String, String), PackageManifest>,
+    manifests: HashMap<(String, String), Option<PackageManifest>>,
     tags: HashMap<String, Vec<String>>,
     proxy_versions: HashMap<String, Vec<String>>,
     attempts: usize,
@@ -155,7 +194,10 @@ impl Solver<'_> {
                     if self.attempts > MAX_RESOLUTION_ATTEMPTS {
                         return Err("Lip 依赖回溯超过安全上限".to_string());
                     }
-                    let manifest = self.manifest(&package.id.path, &version).await?;
+                    let Some(manifest) = self.manifest(&package.id.path, &version).await? else {
+                        self.conflict = format!("{}@{version} 不存在 Lip 清单", package.id.display());
+                        continue;
+                    };
                     let mut variant = match select_variant(&manifest, &package) {
                         Ok(variant) => variant,
                         Err(error) => {
@@ -208,16 +250,12 @@ impl Solver<'_> {
         })
     }
 
-    async fn manifest(&mut self, path: &str, version: &str) -> Result<PackageManifest, String> {
+    async fn manifest(&mut self, path: &str, version: &str) -> Result<Option<PackageManifest>, String> {
         let key = (path.to_ascii_lowercase(), version.to_owned());
         if let Some(manifest) = self.manifests.get(&key) {
             return Ok(manifest.clone());
         }
         let manifest = fetch_manifest(path, version).await?;
-        manifest.validate()?;
-        if !manifest.tooth.eq_ignore_ascii_case(path) || manifest.version != version {
-            return Err(format!("Lip 清单身份或版本不匹配: {path}@{version}"));
-        }
         self.manifests.insert(key, manifest.clone());
         Ok(manifest)
     }
@@ -339,31 +377,43 @@ fn parse_github_tags(body: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-async fn fetch_manifest(package_path: &str, version: &str) -> Result<PackageManifest, String> {
+async fn fetch_manifest(package_path: &str, version: &str) -> Result<Option<PackageManifest>, String> {
     let repository = github_repository(package_path)?;
-    if parse_version(version).is_none() {
+    if semver::Version::parse(version).is_err() {
         return Err(format!("无效 Lip 包版本: {version}"));
     }
     let base = format!("https://raw.githubusercontent.com/{repository}/v{version}");
-    let url = format!("{base}/lip.toml");
+    let manifest = if let Some(body) = fetch_manifest_text(&format!("{base}/lip.toml")).await? {
+        super::lip::parse_toml(&body)?
+    } else if let Some(body) = fetch_manifest_text(&format!("{base}/tooth.json")).await? {
+        let manifest: PackageManifest = serde_json::from_str(&body)
+            .map_err(|error| format!("解析 Lip 清单失败 {package_path}@{version}: {error}"))?;
+        if manifest.format_version != 3 {
+            return Err("tooth.json 必须使用 Lip 格式 3".to_string());
+        }
+        manifest
+    } else {
+        return Ok(None);
+    };
+    manifest.validate()?;
+    if !manifest.tooth.eq_ignore_ascii_case(package_path) || manifest.version != version {
+        return Err(format!("Lip 清单身份或版本不匹配: {package_path}@{version}"));
+    }
+    Ok(Some(manifest))
+}
+
+async fn fetch_manifest_text(url: &str) -> Result<Option<String>, String> {
     let client = client().map_err(|error| error.to_string())?;
-    // Do not downgrade on malformed TOML or network errors. Fall back only
-    // when the authoritative endpoint confirms that lip.toml is absent.
     let mut errors = Vec::new();
-    for candidate in crate::github::configured_download_urls(&url)? {
+    for candidate in crate::github::configured_download_urls(url)? {
         match client.get(&candidate).send().await {
             Ok(response) if response.status().is_success() => {
-                let body = response.text().await.map_err(|error| error.to_string())?;
-                return super::lip::parse_toml(&body);
+                return response.text().await.map(Some).map_err(|error| error.to_string());
             }
             Ok(response) if candidate == url && response.status() == reqwest::StatusCode::NOT_FOUND => {
-                let body = fetch_text(&format!("{base}/tooth.json")).await?;
-                let manifest: PackageManifest = serde_json::from_str(&body)
-                    .map_err(|error| format!("解析 Lip 清单失败 {package_path}@{version}: {error}"))?;
-                if manifest.format_version != 3 {
-                    return Err("tooth.json 必须使用 Lip 格式 3".to_string());
-                }
-                return Ok(manifest);
+                // A mirror miss, timeout or malformed response is not proof
+                // that a release lacks a manifest.
+                return Ok(None);
             }
             Ok(response) => errors.push(format!("{candidate}: {}", response.status())),
             Err(error) => errors.push(format!("{candidate}: {error}")),

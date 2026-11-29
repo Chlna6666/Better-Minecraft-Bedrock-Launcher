@@ -68,12 +68,40 @@ pub(super) struct InstallSnapshot {
     pub(super) packages: Vec<InstalledPackage>,
 }
 
+#[derive(Clone)]
 pub(super) struct InstalledConstraints {
     pub(super) owner: PackageId,
     pub(super) requirements: Vec<(PackageId, String)>,
 }
 
+pub(super) struct LegacyMetadata {
+    pub(super) id: PackageId,
+    pub(super) version: String,
+    pub(super) dependencies: HashMap<String, String>,
+    pub(super) preserve: Vec<String>,
+}
+
+impl LegacyMetadata {
+    pub(super) fn constraints(&self) -> Result<InstalledConstraints, String> {
+        let requirements = self.dependencies.iter().map(|(id, range)| {
+            Ok((PackageId::parse(id)?, range.clone()))
+        }).collect::<Result<Vec<_>, String>>()?;
+        Ok(InstalledConstraints { owner: self.id.clone(), requirements })
+    }
+}
+
 impl InstallSnapshot {
+    pub(super) fn legacy(&self) -> Vec<InstalledPackage> {
+        self.packages.iter().filter(|installed| {
+            self.lock.packages.iter().any(|package| {
+                package.package_id.eq_ignore_ascii_case(&installed.id.path)
+                    && package.variant == installed.id.variant
+                    && package.version == installed.version
+                    && package.dependencies.is_none()
+            })
+        }).cloned().collect()
+    }
+
     /// Legacy records have no dependency metadata. Never invent constraints
     /// or issue catalog-wide requests to populate them during inspection.
     pub(super) fn constraints(&self) -> Result<Vec<InstalledConstraints>, String> {

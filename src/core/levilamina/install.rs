@@ -245,7 +245,8 @@ async fn run_install(
     );
     let installed = snapshot(&game_directory).await?;
     let constraints = installed.constraints()?;
-    let plan = resolve_packages(root, &game_version, &installed.packages, &constraints).await?;
+    let legacy = installed.legacy();
+    let (plan, metadata) = resolve_packages(root, &game_version, &installed.packages, &constraints, &legacy).await?;
     let required_preloader = if installing_levilamina {
         Some(
             plan.iter()
@@ -347,6 +348,7 @@ async fn run_install(
             &game_directory,
             downloaded,
             &installed,
+            metadata,
             required_preloader.as_deref(),
             operation_id.as_deref(),
         )

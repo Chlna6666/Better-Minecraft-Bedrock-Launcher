@@ -73,7 +73,7 @@ async fn solver_backtracks_to_shared_compatible_dependency() -> Result<(), Strin
             manifest(b, "1.0.0", &[(shared, ">=1.0.0 <3.0.0")]),
             manifest(shared, "2.0.0", &[]),
             manifest(shared, "1.0.0", &[]),
-        ].into_iter().map(|manifest| ((manifest.tooth.to_ascii_lowercase(), manifest.version.clone()), manifest)).collect(),
+        ].into_iter().map(|manifest| ((manifest.tooth.to_ascii_lowercase(), manifest.version.clone()), Some(manifest))).collect(),
         tags: HashMap::from([(shared.to_ascii_lowercase(), vec!["2.0.0".into(), "1.0.0".into()])]),
         proxy_versions: HashMap::from([(shared.to_ascii_lowercase(), Vec::new())]),
         attempts: 0,
@@ -110,4 +110,23 @@ fn retained_mod_constraints_reject_incompatible_upgrade() {
         requirements: vec![(PackageId::parse(loader).unwrap(), "<26.60.10".into())],
     }];
     assert!(retained_conflict(&retained, &resolved).is_some());
+}
+
+#[tokio::test]
+async fn absent_manifest_cache_does_not_request_network() -> Result<(), String> {
+    let support = support_database();
+    let mut solver = Solver {
+        game_version: "1.26.20.4",
+        installed: &[],
+        retained: &[],
+        support: &support,
+        manifests: HashMap::from([(("github.com/test/mod".to_owned(), "1.0.0".to_owned()), None)]),
+        tags: HashMap::new(),
+        proxy_versions: HashMap::new(),
+        attempts: 0,
+        conflict: String::new(),
+    };
+    assert!(solver.manifest("github.com/Test/Mod", "1.0.0").await?.is_none());
+    assert!(solver.manifest("github.com/test/mod", "1.0.0").await?.is_none());
+    Ok(())
 }

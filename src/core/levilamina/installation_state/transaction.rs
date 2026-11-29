@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{
-    InstallLock, InstallSnapshot, LOCK_FILE_NAME, LockedPackage, is_loader_component, lock_workspace,
+    InstallLock, InstallSnapshot, LegacyMetadata, LOCK_FILE_NAME, LockedPackage, is_loader_component, lock_workspace,
     read_snapshot, read_lock, safe_locked_path, validated_preloader_version, preloader_descriptor,
 };
 use crate::core::levilamina::archive::{
@@ -297,6 +297,7 @@ pub(in crate::core::levilamina) fn install_packages(
     root: &Path,
     downloaded: Vec<(ResolvedPackage, Vec<DownloadedAsset>)>,
     expected: &InstallSnapshot,
+    legacy: Vec<LegacyMetadata>,
     expected_preloader: Option<&str>,
     operation_id: Option<&str>,
 ) -> Result<(), String> {
@@ -306,10 +307,23 @@ pub(in crate::core::levilamina) fn install_packages(
     if &current != expected {
         return Err("Lip 安装状态已变化，请重新安装".to_string());
     }
-    if downloaded.is_empty() {
+    if downloaded.is_empty() && legacy.is_empty() {
         return Ok(());
     }
     let mut lock = current.lock;
+    for metadata in legacy {
+        if let Some(package) = lock.packages.iter_mut().find(|package| {
+            package.package_id.eq_ignore_ascii_case(&metadata.id.path)
+                && package.variant == metadata.id.variant
+                && package.version == metadata.version
+                && package.dependencies.is_none()
+        }) {
+            package.dependencies = Some(metadata.dependencies);
+            if package.preserve.is_empty() {
+                package.preserve = metadata.preserve;
+            }
+        }
+    }
     let mut owners = ownership(&lock)?;
     let mut transaction = Transaction::new(root)?;
     for (index, (package, assets)) in downloaded.into_iter().enumerate() {
