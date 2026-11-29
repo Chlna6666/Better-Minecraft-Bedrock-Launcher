@@ -25,3 +25,48 @@ fn package_id_preserves_client_variant() {
 
     assert_eq!(package.variant, "client");
 }
+
+#[test]
+fn format4_default_variant_selects_only_client() -> Result<(), String> {
+    let manifest = parse_toml(r#"
+format = 4
+id = "github.com/Test/Mod"
+version = "1.2.3"
+[[variants.""]]
+side = "server"
+platform = "win-x64"
+[variants."".deps]
+"github.com/Test/Server" = "1.0.0"
+[[variants.""]]
+side = "client"
+platform = "win-x64"
+[variants."".deps]
+"github.com/LiteLDev/LeviLamina" = ">26.60.8 <26.61.0"
+[[variants."".assets]]
+type = "zip"
+urls = ["https://{{id}}/releases/download/v{{version}}/client.zip"]
+place = [{ src = "mod/", dest = "mods/mod/" }]
+"#)?;
+    let variant = manifest.select_variant("")?;
+    assert_eq!(variant.dependencies.len(), 1);
+    assert_eq!(variant.assets[0].urls[0], "https://github.com/Test/Mod/releases/download/v1.2.3/client.zip");
+    assert_eq!(variant.assets[0].placements[0].kind, PlacementKind::Dir);
+    assert!(manifest.select_variant("client").is_err());
+    Ok(())
+}
+
+#[test]
+fn format4_rejects_unsafe_placement() {
+    assert!(parse_toml(r#"
+format = 4
+id = "github.com/Test/Mod"
+version = "1.0.0"
+[[variants.""]]
+side = "client"
+platform = "win-x64"
+[[variants."".assets]]
+type = "zip"
+urls = ["https://example.com/mod.zip"]
+place = [{ src = "mod.dll", dest = "../mod.dll" }]
+"#).is_err());
+}

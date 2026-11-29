@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
+mod v4;
+
 const LIP_FORMAT_VERSION: u32 = 3;
 const LIP_FORMAT_UUID: &str = "289f771f-2c9a-4d73-9f3f-8492495a924d";
 
@@ -63,6 +65,7 @@ pub(super) enum AssetKind {
     Tgz,
     Uncompressed,
     Zip,
+    Mcmod,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -79,6 +82,7 @@ pub(super) struct AssetPlacement {
 pub(super) enum PlacementKind {
     File,
     Dir,
+    Glob,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -127,7 +131,9 @@ impl PackageId {
 
 impl PackageManifest {
     pub fn validate(&self) -> Result<(), String> {
-        if self.format_version != LIP_FORMAT_VERSION || self.format_uuid != LIP_FORMAT_UUID {
+        if self.format_version != 4
+            && (self.format_version != LIP_FORMAT_VERSION || self.format_uuid != LIP_FORMAT_UUID)
+        {
             return Err(format!(
                 "不支持的 Lip 清单格式: version={}, uuid={}",
                 self.format_version, self.format_uuid
@@ -189,9 +195,14 @@ fn platform_matches(platform: &str) -> bool {
 pub(super) fn render_template(value: &str, manifest: &PackageManifest) -> String {
     value
         .replace("{{tooth}}", &manifest.tooth)
+        .replace("{{id}}", &manifest.tooth)
         .replace("{{version}}", &manifest.version)
         .replace("{{info.name}}", &manifest.info.name)
         .replace("{{info.description}}", &manifest.info.description)
+}
+
+pub(super) fn parse_toml(body: &str) -> Result<PackageManifest, String> {
+    v4::parse(body)
 }
 
 pub(super) fn version_matches(version: &str, requirement: &str) -> bool {

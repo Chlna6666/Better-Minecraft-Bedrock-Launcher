@@ -123,12 +123,15 @@ pub(super) async fn update_lock(
 pub(super) async fn prepare_package_install(
     game_directory: &Path,
     package_id: &PackageId,
+    preserve: &[String],
 ) -> Result<(), String> {
     let game_directory = game_directory.to_path_buf();
     let package_id = package_id.clone();
+    let preserve = preserve.to_vec();
     crate::tasks::runtime::blocking::run_archive(move || {
         let mut lock = read_lock(&game_directory)?;
-        let removed_files = remove_locked_package(&mut lock, &package_id);
+        let mut removed_files = remove_locked_package(&mut lock, &package_id);
+        removed_files.retain(|path| !super::archive::is_preserved(Path::new(path), &preserve));
         remove_relative_files(&game_directory, &removed_files)?;
         write_lock(&game_directory, &lock)
     })

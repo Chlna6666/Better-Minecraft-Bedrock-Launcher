@@ -41,7 +41,8 @@ pub(super) async fn resolve_packages(
     let support = super::support::database().await?;
     let mut pending = vec![root];
     let mut resolved = Vec::<ResolvedPackage>::new();
-    while let Some(package) = pending.pop() {
+    while let Some(mut package) = pending.pop() {
+        normalize_loader_id(&mut package.id);
         if is_ignored_dependency(&package.id.path) {
             continue;
         }
@@ -76,10 +77,21 @@ pub(super) async fn resolve_packages(
         };
         let manifest = fetch_manifest(&package.id.path, &version).await?;
         manifest.validate()?;
+        if !manifest.tooth.eq_ignore_ascii_case(&package.id.path) || manifest.version != version {
+            return Err(format!("Lip 清单身份或版本不匹配: {}@{version}", package.id.display()));
+        }
+        let label = if manifest.format_version == 4
+            && package.id.path.eq_ignore_ascii_case(LEVILAMINA_PACKAGE)
+        {
+            ""
+        } else {
+            &package.id.variant
+        };
         let mut variant = manifest
-            .select_variant(&package.id.variant)
+            .select_variant(label)
             .or_else(|error| {
-                if package.explicit
+                if manifest.format_version == 3
+                    && package.explicit
                     && package.id.variant == "client"
                     && !package.id.path.eq_ignore_ascii_case(LEVILAMINA_PACKAGE)
                 {
@@ -96,7 +108,8 @@ pub(super) async fn resolve_packages(
             .iter()
             .filter(|(id, _)| !is_ignored_dependency(id))
             .map(|(id, requirement)| {
-                let id = PackageId::parse(id)?;
+                let mut id = PackageId::parse(id)?;
+                normalize_loader_id(&mut id);
                 pending.push(PendingPackage {
                     id: id.clone(),
                     requirement: requirement.clone(),
@@ -116,6 +129,13 @@ pub(super) async fn resolve_packages(
         });
     }
     Ok(resolved)
+}
+
+// The BMCBL lock uses the legacy client identity for the loader across both formats.
+fn normalize_loader_id(id: &mut PackageId) {
+    if id.path.eq_ignore_ascii_case(LEVILAMINA_PACKAGE) && id.variant.is_empty() {
+        id.variant = "client".to_string();
+    }
 }
 
 fn reusable_package_version<'a>(
@@ -232,10 +252,31 @@ fn parse_github_tags(body: &str) -> Result<Vec<String>, String> {
 
 async fn fetch_manifest(package_path: &str, version: &str) -> Result<PackageManifest, String> {
     let repository = github_repository(package_path)?;
-    let url = format!("https://raw.githubusercontent.com/{repository}/v{version}/tooth.json");
-    let body = fetch_text(&url).await?;
-    serde_json::from_str(&body)
-        .map_err(|error| format!("解析 Lip 清单失败 {package_path}@{version}: {error}"))
+    if parse_version(version).is_none() {
+        return Err(format!("无效 Lip 包版本: {version}"));
+    }
+    let base = format!("https://raw.githubusercontent.com/{repository}/v{version}");
+    let url = format!("{base}/lip.toml");
+    let client = client().map_err(|error| error.to_string())?;
+    // Do not downgrade on malformed TOML or network errors. Fall back only
+    // when the authoritative endpoint confirms that lip.toml is absent.
+    let mut errors = Vec::new();
+    for candidate in crate::github::configured_download_urls(&url)? {
+        match client.get(&candidate).send().await {
+            Ok(response) if response.status().is_success() => {
+                let body = response.text().await.map_err(|error| error.to_string())?;
+                return super::lip::parse_toml(&body);
+            }
+            Ok(response) if candidate == url && response.status() == reqwest::StatusCode::NOT_FOUND => {
+                let body = fetch_text(&format!("{base}/tooth.json")).await?;
+                return serde_json::from_str(&body)
+                    .map_err(|error| format!("解析 Lip 清单失败 {package_path}@{version}: {error}"));
+            }
+            Ok(response) => errors.push(format!("{candidate}: {}", response.status())),
+            Err(error) => errors.push(format!("{candidate}: {error}")),
+        }
+    }
+    Err(format!("获取 Lip 清单失败: {}", errors.join("; ")))
 }
 
 async fn fetch_text(url: &str) -> Result<String, String> {
@@ -282,7 +323,13 @@ pub(super) fn redirect_preloader(variant: &mut PackageVariant) {
 pub(super) fn github_repository(package_path: &str) -> Result<&str, String> {
     package_path
         .strip_prefix("github.com/")
-        .filter(|repository| repository.split('/').count() == 2)
+        .filter(|repository| {
+            let parts = repository.split('/').collect::<Vec<_>>();
+            parts.len() == 2 && parts.iter().all(|part| {
+                !part.is_empty() && *part != "." && *part != ".."
+                    && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
+        })
         .ok_or_else(|| format!("当前仅支持 GitHub Lip 包: {package_path}"))
 }
 

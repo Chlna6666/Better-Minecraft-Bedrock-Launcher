@@ -38,3 +38,24 @@ fn uncompressed_asset_uses_lip_empty_source_key() {
         vec![PathBuf::from("mods/example.dll")]
     );
 }
+
+#[test]
+fn directory_placement_does_not_match_sibling_prefix() {
+    let placement = AssetPlacement {
+        kind: PlacementKind::Dir,
+        src: "mod/".to_string(),
+        destination: "mods/mod/".to_string(),
+    };
+    assert!(placement_destinations("mod-other/a.dll", &[placement]).unwrap().is_empty());
+}
+
+#[test]
+fn recursive_glob_preserves_relative_directory() {
+    let placement = AssetPlacement {
+        kind: PlacementKind::Glob,
+        src: "bin/**/*.dll".to_string(),
+        destination: "mods/".to_string(),
+    };
+    assert_eq!(placement_destinations("bin/sub/a.dll", &[placement]).unwrap(), vec![PathBuf::from("mods/sub/a.dll")]);
+    assert!(is_preserved(Path::new("mods/test/config/a.json"), &["mods/test/config/".into()]));
+}

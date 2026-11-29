@@ -711,7 +711,7 @@ pub(super) fn render_detail_modal_content(
         crate::core::levilamina::client_variant_for_loader(mod_entry, &current_ver, target.loader_version.as_ref())
     });
     let deps = variant.map(|variant| variant.dependencies.clone()).unwrap_or_default();
-    let unsupported_format = mod_entry.release_formats.get(&current_ver).is_some_and(|format| *format != 3);
+    let unsupported_format = mod_entry.release_formats.get(&current_ver).is_some_and(|format| !matches!(*format, 3 | 4));
 
     let mut version_options: Vec<DropdownOption> = Vec::with_capacity(versions.len());
     for v in &versions {

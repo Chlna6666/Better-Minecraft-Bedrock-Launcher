@@ -464,7 +464,7 @@ async fn download_package_assets(
                 );
                 download_asset(&url, package, asset_index, updates).await?
             }
-            AssetKind::Zip | AssetKind::Uncompressed => {
+            AssetKind::Zip | AssetKind::Uncompressed | AssetKind::Mcmod => {
                 download_asset_urls(&asset.urls, package, asset_index, updates).await?
             }
             AssetKind::Tar | AssetKind::Tgz => {
@@ -499,7 +499,7 @@ async fn install_downloaded_package(
     // a network failure previously left LeviLamina without a bootstrap DLL.
     // update_lock() replaces the old lock entry after successful installation.
     if !package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE) {
-        prepare_package_install(game_directory, &package.id).await?;
+        prepare_package_install(game_directory, &package.id, &package.variant.preserve_files).await?;
     }
     if !package.variant.scripts.pre_install.is_empty()
         || !package.variant.scripts.install.is_empty()
@@ -514,6 +514,7 @@ async fn install_downloaded_package(
     for asset in assets {
         let game_directory = game_directory.to_path_buf();
         let placements = asset.placements;
+        let preserve = package.variant.preserve_files.clone();
         match asset.kind {
             AssetKind::Uncompressed => {
                 let source = asset.archive_path;
@@ -523,12 +524,19 @@ async fn install_downloaded_package(
                 .await??;
                 files.extend(installed);
             }
+            AssetKind::Mcmod => {
+                let archive_path = asset.archive_path;
+                files.extend(crate::tasks::runtime::blocking::run_archive(move || {
+                    super::archive::install_mcmod(&archive_path, &game_directory, &preserve)
+                }).await??);
+            }
             _ => {
                 let archive_path = asset.archive_path;
                 let strip_root = asset.strip_root;
+                let format = package.manifest.format_version;
                 files.extend(
                     crate::tasks::runtime::blocking::run_archive(move || {
-                        install_zip_asset(&archive_path, &game_directory, &placements, strip_root)
+                        install_zip_asset(&archive_path, &game_directory, &placements, strip_root, &preserve, format == 4)
                     })
                     .await??,
                 );
