@@ -221,12 +221,20 @@ fn is_loader_component(package_path: &str) -> bool {
 
 fn read_lock(game_directory: &Path) -> Result<InstallLock, String> {
     let path = game_directory.join(LOCK_FILE_NAME);
-    if !path.is_file() {
-        return Ok(InstallLock::default());
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return Err("Lip 安装记录不是普通文件".to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(InstallLock::default()),
+        Err(error) => return Err(error.to_string()),
     }
     let bytes =
         std::fs::read(&path).map_err(|error| format!("读取 LeviLamina 锁文件失败: {error}"))?;
-    serde_json::from_slice(&bytes).map_err(|error| format!("解析 LeviLamina 锁文件失败: {error}"))
+    let lock: InstallLock = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("解析 LeviLamina 锁文件失败: {error}"))?;
+    if lock.format_version != 1 {
+        return Err(format!("不支持的 LeviLamina 安装记录格式: {}", lock.format_version));
+    }
+    Ok(lock)
 }
 
 fn read_installed_packages_sync(game_directory: &Path) -> Result<Vec<InstalledPackage>, String> {
@@ -252,7 +260,7 @@ fn read_installed_packages_sync(game_directory: &Path) -> Result<Vec<InstalledPa
         }
         let mut files_present = true;
         for relative_path in &package.files {
-            if !safe_locked_path(game_directory, relative_path)?.exists() {
+            if !safe_locked_path(game_directory, relative_path)?.is_file() {
                 files_present = false;
                 break;
             }
@@ -272,7 +280,7 @@ fn read_installed_packages_sync(game_directory: &Path) -> Result<Vec<InstalledPa
 
 pub(super) fn safe_locked_path(game_directory: &Path, relative: &str) -> Result<PathBuf, String> {
     let relative_path = Path::new(relative);
-    if relative_path.is_absolute()
+    if relative.contains('\\') || relative_path.is_absolute()
         || relative_path.components().any(|component| {
             matches!(
                 component,

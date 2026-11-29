@@ -1,6 +1,7 @@
 //! Stage all assets before publishing a single installation record.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use super::{
@@ -124,6 +125,30 @@ fn exists_file(path: &Path) -> Result<bool, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.to_string()),
     }
+}
+
+// Compare exact bytes only for explicitly planned destinations. No directory
+// scan, hash database, or full-file buffers are needed for migration.
+fn files_equal(left: &Path, right: &Path) -> Result<bool, String> {
+    let mut left = fs::File::open(left).map_err(|error| error.to_string())?;
+    let mut right = fs::File::open(right).map_err(|error| error.to_string())?;
+    let mut remaining = left.metadata().map_err(|error| error.to_string())?.len();
+    if remaining != right.metadata().map_err(|error| error.to_string())?.len() {
+        return Ok(false);
+    }
+    let mut a = [0_u8; 64 * 1024];
+    let mut b = [0_u8; 64 * 1024];
+    while remaining != 0 {
+        let count = remaining.min(a.len() as u64) as usize;
+        left.read_exact(&mut a[..count]).map_err(|error| error.to_string())?;
+        right.read_exact(&mut b[..count]).map_err(|error| error.to_string())?;
+        if a[..count] != b[..count] {
+            return Ok(false);
+        }
+        remaining -= count as u64;
+    }
+    Ok(left.read(&mut a[..1]).map_err(|error| error.to_string())? == 0
+        && right.read(&mut b[..1]).map_err(|error| error.to_string())? == 0)
 }
 
 fn remove_file(path: &Path) -> Result<(), String> {
@@ -358,47 +383,69 @@ pub(in crate::core::levilamina) fn install_packages(
             tracing::warn!(package = %package.id.display(), "忽略 Lip 生命周期脚本");
         }
         let mut retained = BTreeSet::new();
-        let mut previous = Vec::new();
+        let mut previous = BTreeMap::new();
+        let mut previous_preserve = Vec::new();
         let mut explicit = package.explicit;
         lock.packages.retain(|old| {
             if owner(&old.package_id, &old.variant) == id {
-                previous.extend(old.files.iter().cloned());
+                previous.extend(old.files.iter().map(|path| (key(path), path.clone())));
+                previous_preserve.extend(old.preserve.iter().cloned());
                 explicit |= old.explicit;
                 false
             } else {
                 true
             }
         });
-        for path in previous {
-            let target = safe_locked_path(root, &path)?;
-            if target.is_file() && is_preserved(Path::new(&path), preserve) {
-                retained.insert(path);
-            } else if !paths.contains_key(&key(&path)) {
+        for (path_key, path) in &previous {
+            let target = safe_locked_path(root, path)?;
+            if paths.contains_key(path_key) || !target.exists() {
+                continue;
+            }
+            // Files protected by the old manifest remain on disk but are no
+            // longer claimed if the new manifest no longer provides them.
+            if !is_preserved(Path::new(path), &previous_preserve)
+                && !is_preserved(Path::new(path), preserve)
+            {
                 transaction.set(path.clone(), None);
-                // Keep old ownership until commit, so another package cannot claim it.
             }
         }
-        for path in paths.into_values() {
+        let mut adopted = 0_u64;
+        let mut unchanged = 0_u64;
+        for (path_key, source) in paths {
+            // Preserve spelling of previously owned paths, including on Wine.
+            let path = previous.get(&path_key).cloned().unwrap_or_else(|| source.clone());
             check_owner(&owners, &path, &id)?;
             let target = safe_locked_path(root, &path)?;
-            if target.exists() {
-                if !target.is_file() {
-                    return Err(format!("Lip 安装目标不是文件: {path}"));
-                }
+            let staged = stage.join(&source);
+            if exists_file(&target)? {
+                let owned = owners.get(&path_key) == Some(&id);
                 if is_preserved(Path::new(&path), preserve) {
-                    if owners.get(&key(&path)) == Some(&id) {
+                    if owned {
                         retained.insert(path);
                     }
                     continue;
                 }
-                if owners.get(&key(&path)) != Some(&id) {
-                    return Err(format!("Lip 拒绝覆盖未登记文件: {path}"));
+                // Explicit installation can adopt a legacy file only when it
+                // is byte-for-byte identical to the selected release asset.
+                if files_equal(&target, &staged)? {
+                    if owned {
+                        unchanged += 1;
+                    } else {
+                        adopted += 1;
+                        owners.insert(path_key, id.clone());
+                    }
+                    retained.insert(path);
+                    continue;
+                }
+                if !owned {
+                    return Err(format!("Lip 拒绝覆盖内容不同的未登记文件: {path}"));
                 }
             }
-            owners.insert(key(&path), id.clone());
-            transaction.set(path.clone(), Some(stage.join(&path)));
+            owners.insert(path_key, id.clone());
+            transaction.set(path.clone(), Some(staged));
             retained.insert(path);
         }
+        tracing::debug!(package = %package.id.display(), adopted, unchanged, "Lip 文件增量计划");
         lock.packages.push(LockedPackage {
             package_id: package.id.path,
             variant: package.id.variant,
@@ -560,6 +607,28 @@ mod workspace_lock_tests {
         let _other = lock_workspace(second.path())?;
         drop(guard);
         let _reacquired = lock_workspace(first.path())?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_adoption_requires_exact_content() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let original = root.path().join("original");
+        let candidate = root.path().join("candidate");
+        fs::write(&original, vec![7_u8; 128 * 1024 + 3]).map_err(|error| error.to_string())?;
+        fs::copy(&original, &candidate).map_err(|error| error.to_string())?;
+        assert!(files_equal(&original, &candidate)?);
+        let mut changed = fs::read(&candidate).map_err(|error| error.to_string())?;
+        changed[128 * 1024 + 2] = 9;
+        fs::write(&candidate, &changed).map_err(|error| error.to_string())?;
+        assert!(!files_equal(&original, &candidate)?);
+        fs::write(&candidate, b"short").map_err(|error| error.to_string())?;
+        assert!(!files_equal(&original, &candidate)?);
         Ok(())
     }
 }

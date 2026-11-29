@@ -345,11 +345,27 @@ pub(super) fn safe_destination(game_directory: &Path, relative: &Path) -> Result
     let mut destination = game_directory.to_path_buf();
     for component in relative.components() {
         destination.push(component);
-        if fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-            return Err(format!("Lip 安装路径包含符号链接: {}", destination.display()));
+        match fs::symlink_metadata(&destination) {
+            Ok(metadata) if is_link(&metadata) => {
+                return Err(format!("Lip 安装路径包含链接或重解析点: {}", destination.display()));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("读取 Lip 路径失败 {}: {error}", destination.display())),
         }
     }
     Ok(destination)
+}
+
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
 }
 
 fn validate_relative_path(path: &str) -> Result<(), String> {
