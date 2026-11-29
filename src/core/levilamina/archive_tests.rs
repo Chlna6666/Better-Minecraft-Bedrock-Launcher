@@ -66,3 +66,14 @@ fn rejects_reserved_and_windows_device_paths() {
         assert!(validate_relative_path(path).is_err(), "{path}");
     }
 }
+
+#[test]
+fn glob_character_classes_and_negation() {
+    assert!(glob_matches("mods/[a-c]/*.dll", "mods/b/test.dll"));
+    assert!(!glob_matches("mods/[a-c]/*.dll", "mods/d/test.dll"));
+    assert!(glob_matches("mods/[!a-c]/*.dll", "mods/z/test.dll"));
+    assert!(!glob_matches("mods/[!a-c]/*.dll", "mods/a/test.dll"));
+    assert!(validate_glob("mods/[a-c]/*.dll").is_ok());
+    assert!(validate_glob("mods/[a-c/*.dll").is_err());
+    assert!(is_preserved(Path::new("mods/A/config1.json"), &["mods/a/config[0-9].json".into()]));
+}

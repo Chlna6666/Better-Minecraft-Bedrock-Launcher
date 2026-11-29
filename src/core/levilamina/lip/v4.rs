@@ -89,9 +89,10 @@ pub(super) fn parse(body: &str) -> Result<PackageManifest, String> {
         let preserve_files = entry.preserve.into_iter()
             .map(|path| render(&path, &manifest).and_then(|path| {
                 validate_path(&path)?;
-                if path.is_empty() || path.contains('[') {
-                    return Err(format!("暂不支持 Lip preserve glob: {path}"));
+                if path.is_empty() {
+                    return Err("Lip preserve glob 不能为空".to_string());
                 }
+                crate::core::levilamina::archive::validate_glob(&path)?;
                 Ok(path)
             }))
             .collect::<Result<Vec<_>, String>>()?;
@@ -140,9 +141,7 @@ impl Asset {
             validate_path(&src)?;
             validate_path(&destination)?;
             let kind = if src.contains(['*', '?', '[']) {
-                if src.contains('[') {
-                    return Err(format!("暂不支持 Lip 字符组 glob: {src}"));
-                }
+                crate::core::levilamina::archive::validate_glob(&src)?;
                 PlacementKind::Glob
             } else if src.is_empty() || src.ends_with('/') {
                 PlacementKind::Dir

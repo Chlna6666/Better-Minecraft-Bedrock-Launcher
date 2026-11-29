@@ -205,15 +205,21 @@ fn wildcard_matches(pattern: &[u8], value: &[u8]) -> bool {
     let (mut pattern_index, mut value_index) = (0, 0);
     let (mut star_index, mut star_value_index) = (None, 0);
     while value_index < value.len() {
-        if pattern_index < pattern.len()
-            && (pattern[pattern_index] == b'?' || pattern[pattern_index] == value[value_index])
-        {
-            pattern_index += 1;
-            value_index += 1;
-        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+        if pattern.get(pattern_index) == Some(&b'*') {
             star_index = Some(pattern_index);
             pattern_index += 1;
             star_value_index = value_index;
+            continue;
+        }
+        let matched = match pattern.get(pattern_index) {
+            Some(b'?') => Some(pattern_index + 1),
+            Some(b'[') => match_class(pattern, pattern_index, value[value_index]),
+            Some(byte) if *byte == value[value_index] => Some(pattern_index + 1),
+            _ => None,
+        };
+        if let Some(next) = matched {
+            pattern_index = next;
+            value_index += 1;
         } else if let Some(star) = star_index {
             pattern_index = star + 1;
             star_value_index += 1;
@@ -222,9 +228,61 @@ fn wildcard_matches(pattern: &[u8], value: &[u8]) -> bool {
             return false;
         }
     }
-    pattern[pattern_index..]
-        .iter()
-        .all(|character| *character == b'*')
+    pattern[pattern_index..].iter().all(|byte| *byte == b'*')
+}
+
+fn match_class(pattern: &[u8], start: usize, value: u8) -> Option<usize> {
+    let mut index = start + 1;
+    let negated = matches!(pattern.get(index), Some(b'!' | b'^'));
+    index += usize::from(negated);
+    let mut matched = false;
+    let mut has_member = false;
+    while let Some(&byte) = pattern.get(index) {
+        if byte == b']' && has_member {
+            return (matched != negated).then_some(index + 1);
+        }
+        has_member = true;
+        if pattern.get(index + 1) == Some(&b'-')
+            && let Some(&last) = pattern.get(index + 2)
+            && last != b']'
+        {
+            matched |= byte <= value && value <= last;
+            index += 3;
+        } else {
+            matched |= byte == value;
+            index += 1;
+        }
+    }
+    None
+}
+
+/// Reject malformed character classes before the installer starts staging.
+pub(super) fn validate_glob(pattern: &str) -> Result<(), String> {
+    for segment in pattern.split('/') {
+        let bytes = segment.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'[' {
+                let mut end = index + 1;
+                if matches!(bytes.get(end), Some(b'!' | b'^')) {
+                    end += 1;
+                }
+                if bytes.get(end) == Some(&b']') {
+                    end += 1;
+                }
+                let Some(offset) = bytes[end..].iter().position(|byte| *byte == b']') else {
+                    return Err(format!("无效 Lip glob 字符组: {pattern}"));
+                };
+                if end + offset == index + 1 {
+                    return Err(format!("空 Lip glob 字符组: {pattern}"));
+                }
+                index = end + offset + 1;
+            } else {
+                index += 1;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn plan_mcmod(archive_path: &Path) -> Result<ZipPlan, String> {
