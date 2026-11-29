@@ -656,6 +656,10 @@ pub(in crate::core::levilamina) fn install_packages(
 /// Refuse direct removal of a dependency-only package or any package still
 /// referenced by retained records. Unknown historical constraints fail closed.
 fn validate_package_removal(lock: &InstallLock, id: &PackageId) -> Result<usize, String> {
+    validate_removal(lock, id, &BTreeSet::new())
+}
+
+fn validate_removal(lock: &InstallLock, id: &PackageId, removing: &BTreeSet<Owner>) -> Result<usize, String> {
     if is_loader_component(&id.path) {
         return Err("加载器组件只能通过 LeviLamina 管理入口卸载".to_string());
     }
@@ -672,7 +676,7 @@ fn validate_package_removal(lock: &InstallLock, id: &PackageId) -> Result<usize,
         return Err(format!("{} 是自动安装的依赖，不能单独卸载", id.display()));
     }
     for (other_index, other) in lock.packages.iter().enumerate() {
-        if other_index == index {
+        if other_index == index || removing.contains(&owner(&other.package_id, &other.variant)) {
             continue;
         }
         let Some(dependencies) = &other.dependencies else {
@@ -701,19 +705,113 @@ pub(super) fn uninstall_package(root: &Path, id: &PackageId) -> Result<(), Strin
     let mut lock = read_lock(root)?;
     let owners = ownership(&lock)?;
     let index = validate_package_removal(&lock, id)?;
-    let package = lock.packages.remove(index);
-    let identity = owner(&package.package_id, &package.variant);
+    remove_packages(root, &mut lock, &owners, &[index], None).map(|_| ())
+}
+
+fn remove_packages(
+    root: &Path,
+    lock: &mut InstallLock,
+    owners: &BTreeMap<String, Owner>,
+    indices: &[usize],
+    task_id: Option<&str>,
+) -> Result<usize, String> {
     let mut transaction = Transaction::new(root)?;
-    for path in package.files {
-        check_owner(&owners, &path, &identity)?;
-        let target = safe_locked_path(root, &path)?;
-        if !is_preserved(Path::new(&path), &package.preserve) && exists_file(&target)? {
-            transaction.set(path, None);
+    let mut changed_dirs = BTreeSet::new();
+    let mut indices = indices.to_vec();
+    indices.sort_unstable();
+    indices.dedup();
+    for &index in indices.iter().rev() {
+        let package = lock.packages.remove(index);
+        let identity = owner(&package.package_id, &package.variant);
+        for path in package.files {
+            if task_id.is_some_and(crate::tasks::task_manager::is_cancelled) {
+                return Err("Mod 卸载已取消".to_string());
+            }
+            check_owner(owners, &path, &identity)?;
+            let target = safe_locked_path(root, &path)?;
+            // A disabled manifest has been renamed by the management UI.
+            // Its bytes are not independently identified by the old lock.
+            if target.file_name().is_some_and(|name| name == "manifest.json" || name == "bloader.json")
+                && !exists_file(&target)?
+            {
+                let name = target.file_name().ok_or("无效清单路径")?.to_string_lossy();
+                if target.with_file_name(format!(".{name}")).exists() {
+                    return Err("请先启用 Mod，再通过安装记录卸载".to_string());
+                }
+            }
+            if !is_preserved(Path::new(&path), &package.preserve) && exists_file(&target)? {
+                transaction.set(path.clone(), None);
+                let parts = path.split('/').collect::<Vec<_>>();
+                if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("mods") {
+                    changed_dirs.insert(root.join(parts[0]).join(parts[1]));
+                } else if parts.len() >= 4 && parts[0].eq_ignore_ascii_case("BLoader")
+                    && parts[1].eq_ignore_ascii_case("mods")
+                {
+                    changed_dirs.insert(root.join(parts[0]).join(parts[1]).join(parts[2]));
+                }
+            }
         }
     }
-    // Keep shared dependencies and unregistered files. Orphan collection is
-    // deliberately a separate operation, never an implicit recursive delete.
-    transaction.commit(root, &lock, None)
+    if task_id.is_some_and(crate::tasks::task_manager::is_cancelled) {
+        return Err("Mod 卸载已取消".to_string());
+    }
+    transaction.commit(root, lock, None)?;
+    crate::core::minecraft::assets::notify_paths_changed(changed_dirs.into_iter().collect());
+    Ok(indices.len())
+}
+
+/// The unmanaged path retains the instance guard until its ordinary
+/// directory deletion finishes, preventing an installer from claiming it
+/// between classification and removal.
+pub(crate) enum ModRemoval {
+    Unregistered(fs::File),
+    Registered(usize),
+}
+
+pub(crate) fn remove_registered_mods(
+    root: &Path,
+    directories: &[PathBuf],
+    task_id: &str,
+) -> Result<ModRemoval, String> {
+    let guard = lock_workspace(root)?;
+    recover(root)?;
+    let mut lock = read_lock(root)?;
+    let owners = ownership(&lock)?;
+    let mut removing = BTreeSet::new();
+    let mut unmanaged = false;
+    for directory in directories {
+        let relative = directory.strip_prefix(root).map_err(|_| "Mod 路径不属于当前实例")?;
+        let prefix = key(&relative.to_string_lossy());
+        if ["mods/levilamina", "mods/preloader"].contains(&prefix.as_str()) {
+            return Err("加载器组件只能通过 LeviLamina 管理入口卸载".to_string());
+        }
+        // Verify the entire directory path, not merely the display name.
+        let _ = safe_locked_path(root, &relative.to_string_lossy().replace('\\', "/"))?;
+        let prefix = format!("{prefix}/");
+        let identities = owners.range(prefix.clone()..)
+            .take_while(|(path, _)| path.starts_with(&prefix))
+            .map(|(_, owner)| owner.clone()).collect::<BTreeSet<_>>();
+        match identities.len() {
+            0 => unmanaged = true,
+            1 => removing.extend(identities),
+            _ => return Err("该 Mod 目录包含多个登记包，不能按目录推断卸载身份".to_string()),
+        }
+    }
+    if removing.is_empty() {
+        return Ok(ModRemoval::Unregistered(guard));
+    }
+    if unmanaged {
+        return Err("请分别卸载已登记和手动安装的 Mod，以保证事务一致性".to_string());
+    }
+    let mut indices = Vec::with_capacity(removing.len());
+    for (path, variant) in &removing {
+        indices.push(validate_removal(&lock, &PackageId {
+            path: path.clone(),
+            variant: variant.clone(),
+        }, &removing)?);
+    }
+    let count = remove_packages(root, &mut lock, &owners, &indices, Some(task_id))?;
+    Ok(ModRemoval::Registered(count))
 }
 
 fn validate_loader_removal(lock: &InstallLock) -> Result<(), String> {
@@ -1211,5 +1309,43 @@ mod canonical_lock_tests {
         b.files.push("Mods/Test/child.dll".into());
         lock.packages = vec![a, b];
         assert!(ownership(&lock).is_err());
+    }
+}
+
+#[cfg(test)]
+mod directory_removal_tests {
+    use super::*;
+
+    #[test]
+    fn registered_directory_routes_to_owned_file_transaction() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let directory = root.path().join("mods/Test");
+        fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        for name in ["manifest.json", "test.dll", "user.json"] {
+            fs::write(directory.join(name), b"test").map_err(|error| error.to_string())?;
+        }
+        let lock = InstallLock {
+            format_version: 1,
+            packages: vec![LockedPackage {
+                package_id: "github.com/Test/Mod".into(),
+                variant: String::new(),
+                version: "1.0.0".into(),
+                explicit: true,
+                files: vec!["mods/Test/manifest.json".into(), "mods/Test/test.dll".into()],
+                preserve: Vec::new(),
+                dependencies: Some(Default::default()),
+                manifest_format: Some(4),
+                manifest_label: Some(String::new()),
+                source_commit: None,
+            }],
+        };
+        fs::write(root.path().join(LOCK_FILE_NAME), serde_json::to_vec(&lock).unwrap())
+            .map_err(|error| error.to_string())?;
+        let removed = remove_registered_mods(root.path(), &[directory.clone()], "test-removal")?;
+        assert!(matches!(removed, ModRemoval::Registered(1)));
+        assert!(directory.join("user.json").is_file());
+        assert!(!directory.join("test.dll").exists());
+        assert!(read_lock(root.path())?.packages.is_empty());
+        Ok(())
     }
 }

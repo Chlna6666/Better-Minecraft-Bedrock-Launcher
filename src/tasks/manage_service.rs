@@ -669,6 +669,15 @@ pub fn start_delete_mods_task(
                 }
             }
 
+            let game_dir = crate::utils::file_ops::bmcbl_subdir("versions").join(&version_folder);
+            let _instance_guard = match crate::core::levilamina::remove_registered_mods(
+                &game_dir, &targets, task_id,
+            )? {
+                crate::core::levilamina::ModRemoval::Registered(count) => {
+                    return Ok(format!("已卸载 {count} 个 Lip 包"));
+                }
+                crate::core::levilamina::ModRemoval::Unregistered(guard) => guard,
+            };
             let mut planned = Vec::with_capacity(targets.len());
             for (index, target) in targets.iter().enumerate() {
                 let parent = target

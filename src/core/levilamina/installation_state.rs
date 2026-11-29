@@ -4,6 +4,7 @@ use std::fs::{self, File, OpenOptions};
 
 mod transaction;
 pub(super) use transaction::install_packages;
+pub(crate) use transaction::{ModRemoval, remove_registered_mods};
 
 const MUTATION_LOCK: &str = ".bmcbl-lip-txn-lock";
 

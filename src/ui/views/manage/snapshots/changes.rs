@@ -196,7 +196,11 @@ pub(super) fn parse_asset_changes<'a>(
             (None, Some(asset)) => assets.to_mut().push(asset),
             (Some(index), None)
                 if fs::symlink_metadata(path)
-                    .is_err_and(|error| error.kind() == ErrorKind::NotFound) =>
+                    .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+                    || (key.kind() == Kind::Mod
+                        && ["manifest.json", ".manifest.json", "bloader.json", ".bloader.json"]
+                            .iter().all(|name| fs::symlink_metadata(path.join(name))
+                                .is_err_and(|error| error.kind() == ErrorKind::NotFound))) =>
             {
                 assets.to_mut().remove(index);
             }
