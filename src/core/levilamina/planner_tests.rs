@@ -19,6 +19,7 @@ fn exact_dependency_version_does_not_need_version_enumeration() -> Result<(), St
         requirement: "26.20.4-client.7".to_string(),
         explicit_version: None,
         explicit: false,
+        legacy_edge: false,
     };
     assert_eq!(exact_version(&package), Some("26.20.4-client.7"));
     Ok(())
@@ -37,6 +38,7 @@ fn request(path: &str, requirement: &str) -> PendingPackage {
         requirement: requirement.to_owned(),
         explicit_version: None,
         explicit: false,
+        legacy_edge: false,
     }
 }
 
@@ -109,6 +111,7 @@ fn retained_mod_constraints_reject_incompatible_upgrade() {
     }];
     let retained = [InstalledConstraints {
         owner: PackageId::parse("github.com/Test/InstalledMod").unwrap(),
+        manifest_format: Some(4),
         requirements: vec![(PackageId::parse(loader).unwrap(), "<26.60.10".into())],
     }];
     assert!(retained_conflict(&retained, &resolved).is_some());
@@ -170,8 +173,8 @@ async fn recorded_dependency_graph_reuses_installed_packages_without_manifests()
         InstalledPackage { id: b_id.clone(), version: "2.0.0".into() },
     ];
     let retained = [
-        InstalledConstraints { owner: a_id, requirements: vec![(b_id.clone(), "2.0.0".into())] },
-        InstalledConstraints { owner: b_id, requirements: Vec::new() },
+        InstalledConstraints { owner: a_id, manifest_format: Some(4), requirements: vec![(b_id.clone(), "2.0.0".into())] },
+        InstalledConstraints { owner: b_id, manifest_format: Some(4), requirements: Vec::new() },
     ];
     let support = support_database();
     let mut solver = Solver {
@@ -203,4 +206,31 @@ fn commit_identity_requires_full_hex_object_name() {
     assert!(!valid_commit("main"));
     assert!(!valid_commit("../v1.0.0"));
     assert!(!valid_commit("0123456789abcdef"));
+}
+
+#[tokio::test]
+async fn legacy_dependency_binds_to_modern_default_variant() -> Result<(), String> {
+    let root = "github.com/Test/Legacy";
+    let dependency = "github.com/Test/Shared";
+    let mut legacy = manifest(root, "1.0.0", &[("github.com/Test/Shared#client", "2.0.0")]);
+    legacy.format_version = 3;
+    let support = support_database();
+    let mut solver = Solver {
+        game_version: "1.26.20.4",
+        installed: &[],
+        retained: &[],
+        pinned_loader: None,
+        support: &support,
+        manifests: [legacy, manifest(dependency, "2.0.0", &[])]
+            .into_iter().map(|m| ((m.tooth.to_ascii_lowercase(), m.version.clone()), Some(m))).collect(),
+        tags: HashMap::new(),
+        proxy_versions: HashMap::new(),
+        attempts: 0,
+        conflict: String::new(),
+    };
+    let plan = solver.search(vec![request(root, "1.0.0")], Vec::new()).await?.ok_or("missing solution")?;
+    assert_eq!(plan[0].dependencies, [PackageId::parse(dependency)?]);
+    assert_eq!(installation_order(&plan)?[0].id.path, dependency);
+    assert!(!edge_matches(&PackageId::parse("github.com/Test/Shared#client")?, false, &PackageId::parse(dependency)?, 4));
+    Ok(())
 }

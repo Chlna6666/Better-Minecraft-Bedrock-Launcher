@@ -408,6 +408,7 @@ fn root_package(
                 requirement: loader_version.clone(),
                 explicit_version: Some(loader_version.clone()),
                 explicit: true,
+                legacy_edge: false,
             },
         )),
         LeviLaminaInstallRequest::Mod {
@@ -429,6 +430,7 @@ fn root_package(
                     requirement: version.clone(),
                     explicit_version: Some(version.clone()),
                     explicit: true,
+                    legacy_edge: false,
                 },
             ))
         }

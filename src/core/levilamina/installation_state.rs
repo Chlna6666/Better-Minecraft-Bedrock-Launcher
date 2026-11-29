@@ -134,6 +134,7 @@ pub(super) struct InstallSnapshot {
 pub(super) struct InstalledConstraints {
     pub(super) owner: PackageId,
     pub(super) requirements: Vec<(PackageId, String)>,
+    pub(super) manifest_format: Option<u32>,
 }
 
 pub(super) struct LegacyMetadata {
@@ -150,7 +151,7 @@ impl LegacyMetadata {
         let requirements = self.dependencies.iter().map(|(id, range)| {
             Ok((PackageId::parse(id)?, range.clone()))
         }).collect::<Result<Vec<_>, String>>()?;
-        Ok(InstalledConstraints { owner: self.id.clone(), requirements })
+        Ok(InstalledConstraints { owner: self.id.clone(), requirements, manifest_format: Some(self.manifest_format) })
     }
 }
 
@@ -187,7 +188,7 @@ impl InstallSnapshot {
                 let requirements = deps.iter().map(|(id, range)| {
                     Ok((PackageId::parse(id)?, range.clone()))
                 }).collect::<Result<Vec<_>, String>>()?;
-                constraints.push(InstalledConstraints { owner: id, requirements });
+                constraints.push(InstalledConstraints { owner: id, requirements, manifest_format: package.manifest_format });
             }
         }
         Ok(constraints)

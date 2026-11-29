@@ -8,7 +8,7 @@ use super::install::{LEVILAMINA_PACKAGE, MAX_RESOLVED_PACKAGES, PRELOADER_PACKAG
 use super::installation_state::{InstalledConstraints, InstalledPackage, LegacyMetadata};
 use super::lip::{
     PackageId, PackageManifest, PackageVariant, PlacementKind, go_proxy_path, parse_version,
-    version_matches,
+    version_matches, legacy_role,
 };
 
 #[derive(Clone, Debug)]
@@ -17,6 +17,7 @@ pub(super) struct PendingPackage {
     pub requirement: String,
     pub explicit_version: Option<String>,
     pub explicit: bool,
+    pub legacy_edge: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +74,7 @@ pub(super) async fn resolve_packages(
             requirement: installed.version.clone(),
             explicit_version: Some(installed.version.clone()),
             explicit: true,
+            legacy_edge: false,
         };
         let variant = select_variant(&manifest, &request)?;
         let entry = LegacyMetadata {
@@ -131,6 +133,10 @@ impl Solver<'_> {
             // recursive frame for every edge in a diamond dependency graph.
             let package = loop {
                 let Some(mut package) = pending.pop() else {
+                    if let Err(conflict) = bind_dependencies(&mut resolved) {
+                        self.conflict = conflict;
+                        return Ok(None);
+                    }
                     if let Some(conflict) = retained_conflict(self.retained, &resolved) {
                         self.conflict = conflict;
                         return Ok(None);
@@ -141,7 +147,7 @@ impl Solver<'_> {
                 if is_ignored_dependency(&package.id.path) {
                     continue;
                 }
-                if let Some(existing) = resolved.iter_mut().find(|item| item.id == package.id) {
+                if let Some(existing) = resolved.iter_mut().find(|item| edge_matches(&package.id, package.legacy_edge, &item.id, item.manifest.format_version)) {
                     if !accepts(&package, &existing.manifest.version) {
                         self.conflict = format!("{}: {} 不满足 {}", package.id.display(), existing.manifest.version, package.requirement);
                         return Ok(None);
@@ -164,7 +170,7 @@ impl Solver<'_> {
             let mut remaining = Vec::with_capacity(pending.len());
             for mut other in pending {
                 normalize_loader_id(&mut other.id);
-                if other.id == package.id {
+                if other.id == package.id && other.legacy_edge == package.legacy_edge {
                     requirements.push(other);
                 } else {
                     remaining.push(other);
@@ -183,7 +189,7 @@ impl Solver<'_> {
                 preferred.push(exact.to_owned());
             } else if !explicit {
                 preferred.extend(self.installed.iter()
-                    .filter(|installed| installed.id == package.id && matches(&installed.version))
+                    .filter(|installed| self.installed_matches(&package, installed) && matches(&installed.version))
                     .map(|installed| installed.version.clone()));
             }
             // Installed or exact candidates are attempted before any version
@@ -208,19 +214,20 @@ impl Solver<'_> {
                     if self.attempts > MAX_RESOLUTION_ATTEMPTS {
                         return Err("Lip 依赖回溯超过安全上限".to_string());
                     }
-                    let reused = !explicit && self.installed.iter().any(|installed| {
-                        installed.id == package.id && installed.version == version
-                    });
+                    let installed = (!explicit).then(|| self.installed.iter().find(|installed| {
+                        self.installed_matches(&package, installed) && installed.version == version
+                    })).flatten().cloned();
+                    let reused = installed.is_some();
                     // A complete lock record already contains the selected
                     // variant's dependency graph. Do not fetch its release
                     // manifest merely to reuse files that are present.
-                    let (manifest, mut variant) = if let Some(variant) = reused
-                        .then(|| self.recorded_variant(&package.id)).flatten()
+                    let (manifest, mut variant, selected_id) = if let Some((installed, (format, variant))) = installed.as_ref()
+                        .and_then(|installed| self.recorded_variant(&installed.id).map(|record| (installed, record)))
                     {
                         let manifest = PackageManifest {
                             // Internal identity only; never sent to the asset
                             // installer or serialized as a release manifest.
-                            format_version: 0,
+                            format_version: format,
                             format_uuid: String::new(),
                             source_commit: None,
                             tooth: package.id.path.clone(),
@@ -228,7 +235,7 @@ impl Solver<'_> {
                             info: Default::default(),
                             variants: Vec::new(),
                         };
-                        (manifest, variant)
+                        (manifest, variant, installed.id.clone())
                     } else {
                         let Some(manifest) = self.manifest(&package.id.path, &version).await? else {
                             self.conflict = format!("{}@{version} 不存在 Lip 清单", package.id.display());
@@ -241,8 +248,18 @@ impl Solver<'_> {
                                 continue;
                             }
                         };
-                        (manifest, variant)
+                        let mut selected_id = package.id.clone();
+                        if package.legacy_edge && manifest.format_version == 4 && !loader {
+                            selected_id.variant.clone_from(&variant.label);
+                        }
+                        (manifest, variant, selected_id)
                     };
+                    if resolved.iter().any(|item| item.id == selected_id
+                        || role_clash(&item.id, item.manifest.format_version, &selected_id, manifest.format_version))
+                    {
+                        self.conflict = format!("Lip 客户端角色构建冲突: {}", selected_id.display());
+                        continue;
+                    }
                     if package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE) {
                         redirect_preloader(&mut variant);
                     }
@@ -261,12 +278,13 @@ impl Solver<'_> {
                             requirement: requirement.clone(),
                             explicit_version: None,
                             explicit: false,
+                            legacy_edge: manifest.format_version == 3 && legacy_role(&id.variant).is_some(),
                         });
                         dependencies.push(id);
                     }
                     let mut branch = resolved.clone();
                     branch.push(ResolvedPackage {
-                        id: package.id.clone(),
+                        id: selected_id,
                         manifest,
                         variant,
                         dependencies,
@@ -287,16 +305,22 @@ impl Solver<'_> {
         })
     }
 
-    fn recorded_variant(&self, id: &PackageId) -> Option<PackageVariant> {
+    fn installed_matches(&self, request: &PendingPackage, installed: &InstalledPackage) -> bool {
+        let format = self.retained.iter().find(|record| record.owner == installed.id)
+            .and_then(|record| record.manifest_format).unwrap_or(0);
+        edge_matches(&request.id, request.legacy_edge, &installed.id, format)
+    }
+
+    fn recorded_variant(&self, id: &PackageId) -> Option<(u32, PackageVariant)> {
         let record = self.retained.iter().find(|record| &record.owner == id)?;
-        Some(PackageVariant {
+        Some((record.manifest_format.unwrap_or(0), PackageVariant {
             label: id.variant.clone(),
             platform: "win-x64".into(),
             dependencies: record.requirements.iter()
                 .map(|(dependency, range)| (dependency.display(), range.clone()))
                 .collect(),
             ..Default::default()
-        })
+        }))
     }
 
     async fn manifest(&mut self, path: &str, version: &str) -> Result<Option<PackageManifest>, String> {
@@ -342,7 +366,9 @@ fn retained_conflict(retained: &[InstalledConstraints], resolved: &[ResolvedPack
         for (dependency, requirement) in &package.requirements {
             let mut dependency = dependency.clone();
             normalize_loader_id(&mut dependency);
-            if let Some(candidate) = resolved.iter().find(|candidate| candidate.id == dependency)
+            if let Some(candidate) = resolved.iter().find(|candidate| {
+                edge_matches(&dependency, package.manifest_format == Some(3), &candidate.id, candidate.manifest.format_version)
+            })
                 && !version_matches(&candidate.manifest.version, requirement)
             {
                 return Some(format!(
@@ -372,6 +398,8 @@ fn select_variant(manifest: &PackageManifest, package: &PendingPackage) -> Resul
         && package.id.variant == "client"
     {
         ""
+    } else if manifest.format_version == 4 && package.legacy_edge {
+        legacy_role(&package.id.variant).unwrap_or(&package.id.variant)
     } else {
         &package.id.variant
     };
@@ -384,6 +412,64 @@ fn select_variant(manifest: &PackageManifest, package: &PendingPackage) -> Resul
             Err(error)
         }
     })
+}
+
+/// Only an edge originating from tooth.json can strip its role label.
+fn edge_matches(request: &PackageId, legacy: bool, candidate: &PackageId, format: u32) -> bool {
+    if !request.path.eq_ignore_ascii_case(&candidate.path) {
+        return false;
+    }
+    if request.path.eq_ignore_ascii_case(LEVILAMINA_PACKAGE) {
+        return request == candidate;
+    }
+    if legacy && let Some(label) = legacy_role(&request.variant) {
+        return match format {
+            3 => request.variant == candidate.variant,
+            4 => label == candidate.variant,
+            _ => false,
+        };
+    }
+    request == candidate
+}
+
+fn role_clash(a: &PackageId, a_format: u32, b: &PackageId, b_format: u32) -> bool {
+    a.path.eq_ignore_ascii_case(&b.path) && match (a_format, b_format) {
+        (3, 4) => legacy_role(&a.variant) == Some(b.variant.as_str()),
+        (4, 3) => legacy_role(&b.variant) == Some(a.variant.as_str()),
+        _ => false,
+    }
+}
+
+/// Bind raw manifest edges to actual resolved identities before ordering.
+fn bind_dependencies(packages: &mut [ResolvedPackage]) -> Result<(), String> {
+    let mut bindings = Vec::with_capacity(packages.len());
+    for package in packages.iter() {
+        let mut deps = Vec::with_capacity(package.variant.dependencies.len());
+        for (raw, range) in &package.variant.dependencies {
+            let mut id = PackageId::parse(raw)?;
+            if is_ignored_dependency(&id.path) {
+                continue;
+            }
+            normalize_loader_id(&mut id);
+            let mut candidates = packages.iter().filter(|candidate| {
+                edge_matches(&id, package.manifest.format_version == 3, &candidate.id, candidate.manifest.format_version)
+                    && version_matches(&candidate.manifest.version, range)
+            });
+            let candidate = candidates.next().ok_or_else(|| format!("Lip 依赖未绑定: {}", id.display()))?;
+            if candidates.next().is_some() {
+                return Err(format!("Lip 依赖身份不唯一: {}", id.display()));
+            }
+            deps.push(candidate.id.clone());
+        }
+        deps.sort_by_cached_key(PackageId::display);
+        deps.dedup();
+        bindings.push(deps);
+    }
+    for (package, deps) in packages.iter_mut().zip(bindings) {
+        package.dependencies = deps;
+    }
+    installation_order(packages)?;
+    Ok(())
 }
 
 // The BMCBL lock uses the legacy client identity for the loader across both formats.
