@@ -310,79 +310,35 @@ impl DirtyRegion {
             return;
         }
 
-        // Keep a disjoint rect union. A direct bounding-box merge turns a titlebar
-        // strip crossing a narrow dropdown into a window-sized dirty rectangle.
-        let mut pending = SmallVec::<[DirtyRect; 8]>::new();
-        pending.push(rect);
-        for existing in &self.rects {
-            let mut next = SmallVec::<[DirtyRect; 8]>::new();
-            for candidate in pending.drain(..) {
-                let overlap = candidate.bounds.intersect(&existing.bounds);
-                if overlap.is_empty() {
-                    next.push(candidate);
-                    continue;
-                }
-                let b = candidate.bounds;
-                let x0 = b.origin.x.0;
-                let y0 = b.origin.y.0;
-                let x1 = x0 + b.size.width.0;
-                let y1 = y0 + b.size.height.0;
-                let ox0 = overlap.origin.x.0;
-                let oy0 = overlap.origin.y.0;
-                let ox1 = ox0 + overlap.size.width.0;
-                let oy1 = oy0 + overlap.size.height.0;
-                // Horizontal strips above/below the overlap, then left/right
-                // strips within its vertical interval. Together these partition
-                // candidate minus existing exactly, without double counting.
-                for (left, top, right, bottom) in [
-                    (x0, y0, x1, oy0),
-                    (x0, oy1, x1, y1),
-                    (x0, oy0, ox0, oy1),
-                    (ox1, oy0, x1, oy1),
-                ] {
-                    if right > left && bottom > top {
-                        next.push(DirtyRect {
-                            bounds: Bounds::new(
-                                crate::Point {
-                                    x: ScaledPixels(left),
-                                    y: ScaledPixels(top),
-                                },
-                                crate::Size {
-                                    width: ScaledPixels(right - left),
-                                    height: ScaledPixels(bottom - top),
-                                },
-                            ),
-                        });
+        // A separate rectangle or one fully covered by a previous rectangle
+        // needs no split storage. Preserve the exact disjoint union for partial overlap.
+        let first_overlap = self.rects.iter().enumerate().find_map(|(index, existing)| {
+            let overlap = rect.bounds.intersect(&existing.bounds);
+            (!overlap.is_empty()).then_some((index, overlap))
+        });
+        match first_overlap {
+            None => self.insert_disjoint(rect),
+            Some((_, overlap)) if overlap == rect.bounds => return,
+            Some((index, overlap)) => {
+                let mut first = SmallVec::<[DirtyRect; 8]>::new();
+                let mut second = SmallVec::<[DirtyRect; 8]>::new();
+                let mut pending = &mut first;
+                let mut next = &mut second;
+                Self::append_uncovered(rect, overlap, pending);
+                for existing in &self.rects[index + 1..] {
+                    if pending.is_empty() {
+                        break;
                     }
+                    for candidate in pending.drain(..) {
+                        let overlap = candidate.bounds.intersect(&existing.bounds);
+                        Self::append_uncovered(candidate, overlap, next);
+                    }
+                    std::mem::swap(&mut pending, &mut next);
+                }
+                for strip in pending.drain(..) {
+                    self.insert_disjoint(strip);
                 }
             }
-            pending = next;
-            if pending.is_empty() {
-                break;
-            }
-        }
-        // Existing rectangles were coalesced on insertion. Each new strip
-        // can only create adjacencies involving itself or its expanded union.
-        // Covered primitives produce no strips and pay no coalescing cost.
-        for mut rect in pending {
-            let mut index = 0;
-            while index < self.rects.len() {
-                let a = rect.bounds;
-                let b = self.rects[index].bounds;
-                let horizontal = a.origin.y == b.origin.y
-                    && a.size.height == b.size.height
-                    && (a.right() == b.left() || b.right() == a.left());
-                let vertical = a.origin.x == b.origin.x
-                    && a.size.width == b.size.width
-                    && (a.bottom() == b.top() || b.bottom() == a.top());
-                if horizontal || vertical {
-                    rect.bounds = a.union(&self.rects.swap_remove(index).bounds);
-                    index = 0;
-                } else {
-                    index += 1;
-                }
-            }
-            self.rects.push(rect);
         }
         if self.rects.len() > MAX_DIRTY_RECTS
             && let Some(bounds) = self.union_bounds()
@@ -391,6 +347,65 @@ impl DirtyRegion {
             self.rects.clear();
             self.rects.push(DirtyRect { bounds });
         }
+    }
+
+    fn append_uncovered(
+        rect: DirtyRect,
+        overlap: Bounds<ScaledPixels>,
+        strips: &mut SmallVec<[DirtyRect; 8]>,
+    ) {
+        if overlap.is_empty() {
+            strips.push(rect);
+            return;
+        }
+        let b = rect.bounds;
+        let x0 = b.left().0;
+        let y0 = b.top().0;
+        let x1 = b.right().0;
+        let y1 = b.bottom().0;
+        let ox0 = overlap.left().0;
+        let oy0 = overlap.top().0;
+        let ox1 = overlap.right().0;
+        let oy1 = overlap.bottom().0;
+        // Horizontal strips above/below the overlap, then left/right strips
+        // within its vertical interval. The four pieces remain disjoint.
+        for (left, top, right, bottom) in [
+            (x0, y0, x1, oy0),
+            (x0, oy1, x1, y1),
+            (x0, oy0, ox0, oy1),
+            (ox1, oy0, x1, oy1),
+        ] {
+            if right > left && bottom > top {
+                strips.push(DirtyRect {
+                    bounds: Bounds::new(
+                        crate::point(ScaledPixels(left), ScaledPixels(top)),
+                        crate::size(ScaledPixels(right - left), ScaledPixels(bottom - top)),
+                    ),
+                });
+            }
+        }
+    }
+
+    fn insert_disjoint(&mut self, mut rect: DirtyRect) {
+        // Only adjacencies involving the new rectangle can have changed.
+        let mut index = 0;
+        while index < self.rects.len() {
+            let a = rect.bounds;
+            let b = self.rects[index].bounds;
+            let horizontal = a.origin.y == b.origin.y
+                && a.size.height == b.size.height
+                && (a.right() == b.left() || b.right() == a.left());
+            let vertical = a.origin.x == b.origin.x
+                && a.size.width == b.size.width
+                && (a.bottom() == b.top() || b.bottom() == a.top());
+            if horizontal || vertical {
+                rect.bounds = a.union(&self.rects.swap_remove(index).bounds);
+                index = 0;
+            } else {
+                index += 1;
+            }
+        }
+        self.rects.push(rect);
     }
 
     /// Accumulates damage from a presentation packet that has not reached the surface yet.
@@ -850,6 +865,28 @@ mod tests {
                 }
             }
             assert_eq!(accepted, refresh_rate.min(120), "{refresh_rate} Hz");
+        }
+    }
+
+    #[test]
+    fn damage_crossing_several_rectangles_keeps_disjoint_coverage() {
+        let at = |x, y, width, height| {
+            Bounds::new(
+                crate::point(ScaledPixels(x), ScaledPixels(y)),
+                crate::size(ScaledPixels(width), ScaledPixels(height)),
+            )
+        };
+        let mut region = DirtyRegion::empty();
+        region.push(at(1.0, 0.0, 2.0, 8.0));
+        region.push(at(5.0, 0.0, 2.0, 8.0));
+        region.push(at(0.0, 3.0, 8.0, 2.0));
+        for y in 0..8 {
+            for x in 0..8 {
+                let pixel = at(x as f32, y as f32, 1.0, 1.0);
+                let covers = region.rects().iter().filter(|rect| rect.bounds.intersects(&pixel)).count();
+                let expected = matches!(x, 1 | 2 | 5 | 6) || matches!(y, 3 | 4);
+                assert_eq!(covers, usize::from(expected), "pixel ({x}, {y})");
+            }
         }
     }
 
