@@ -102,15 +102,25 @@ impl Window {
         suppress_hover: bool,
         previous: Option<&ScrollPaint>,
         target: ScrollPaintTarget,
+        row_height: Option<Pixels>,
         cx: &mut App,
         paint: impl FnOnce(&mut Self, &mut App),
     ) -> Arc<ScrollPaint> {
         let viewport = self.visual_content_mask();
         let height = viewport.bounds.size.height;
-        let capture = ContentMask::new(Bounds::new(
+        let mut capture = Bounds::new(
             viewport.bounds.origin - point(Pixels::ZERO, height),
             crate::size(viewport.bounds.size.width, height * 3.),
-        ));
+        );
+        if let Some(row_height) = row_height {
+            // A retained fixed-height row can reach either viewport edge.
+            // Capture the union of those viewport positions in its source space.
+            let top = capture.top().min(origin.y - height);
+            let bottom = capture.bottom().max(origin.y + row_height + height);
+            capture.origin.y = top;
+            capture.size.height = bottom - top;
+        }
+        let capture = ContentMask::new(capture);
         self.next_frame.painter.begin_scroll_capture();
         self.content_mask_stack.push(capture);
         self.visual_content_mask_stack.push(capture);
@@ -1073,6 +1083,18 @@ mod tests {
         assert!(std::ptr::eq(&current.quads[0], &old.quads[0]));
         assert!(std::ptr::eq(&current.quads[1], &old.quads[1]));
         assert_eq!(current.paint_operations.placement_storage_matches(&old.paint_operations), Some(false));
+
+        let mut replacement = Operations::default();
+        replacement.push(PaintOperation::Primitive(Primitive::Quad(quad(48.))));
+        let replacement = Arc::new(ScrollPaint::new(Point::default(), coverage, replacement));
+        let replacement = replacement.native_placement(viewport, 1., Point::default()).unwrap();
+        let mut current = Painter::for_frame();
+        assert!(current.replay_with_ordering(0..1, &old.scene, [], Some(&old)));
+        assert!(current.push_deferred_scroll(replacement));
+        assert!(current.replay_with_ordering(2..3, &old.scene, [], Some(&old)));
+        assert_eq!(current.paint_operations.storage_identity(2), old.paint_operations.storage_identity(2));
+        assert!(!current.finish_against(&old.scene));
+        assert!(current.paint_operations.placement_storage_matches(&old.paint_operations).is_none());
     }
 
     #[test]

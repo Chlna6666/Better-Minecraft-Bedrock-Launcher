@@ -459,7 +459,11 @@ impl WindowInvalidator {
 
     #[track_caller]
     pub fn invalidate_view(&self, entity: EntityId, cx: &mut App) -> bool {
-        self.invalidate_entity(entity, cx, false)
+        let invalidated = self.invalidate_entity(entity, false);
+        if invalidated {
+            cx.push_effect(Effect::Notify { emitter: entity });
+        }
+        invalidated
     }
 
     /// Publish the current read log and the owners whose lifecycle was replayed.
@@ -844,13 +848,14 @@ impl WindowInvalidator {
 
     /// Only application notifications resolve read dependencies. Direct
     /// window invalidations still name the actual view to invalidate.
+    /// Returns whether the app should queue its observer notification.
     #[track_caller]
-    pub(crate) fn invalidate_dependency(&self, entity: EntityId, cx: &mut App) -> bool {
-        self.invalidate_entity(entity, cx, true)
+    pub(crate) fn invalidate_dependency(&self, entity: EntityId) -> bool {
+        self.invalidate_entity(entity, true)
     }
 
     #[track_caller]
-    fn invalidate_entity(&self, entity: EntityId, cx: &mut App, resolve_dependencies: bool) -> bool {
+    fn invalidate_entity(&self, entity: EntityId, resolve_dependencies: bool) -> bool {
         let mut inner = self.inner.borrow_mut();
         let (owners, unknown) = if resolve_dependencies {
             inner.row_notifications.push(RowNotification::Entity(entity));
@@ -888,9 +893,6 @@ impl WindowInvalidator {
             }
 
             inner.dirty = true;
-            // Retained targeting changes only rendering provenance. Context::notify observers keep
-            // the same semantics and are still dispatched by the normal Notify effect.
-            cx.push_effect(Effect::Notify { emitter: entity });
             true
         } else {
             false
@@ -1874,7 +1876,7 @@ mod view_invalidation_tests {
     fn render_dependency_notification_targets_all_readers_but_not_unrelated_views(
         cx: &mut crate::TestAppContext,
     ) {
-        cx.update(|cx| {
+        cx.update(|_| {
             let invalidator = WindowInvalidator::new();
             let model = EntityId::from(101);
             let first = EntityId::from(102);
@@ -1890,7 +1892,7 @@ mod view_invalidation_tests {
                 ..Default::default()
             };
             assert!(invalidator.row_dependencies_unchanged(epoch, &reads));
-            assert!(invalidator.invalidate_dependency(model, cx));
+            assert!(invalidator.invalidate_dependency(model));
             assert!(!invalidator.row_dependencies_unchanged(epoch, &reads));
             assert_eq!(invalidator.take_views(), FxHashSet::from_iter([first, second]));
         });

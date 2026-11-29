@@ -842,7 +842,7 @@ impl Window {
             .map(|view| Arc::clone(&view.source));
         let source = self.capture_scroll_paint(
             capture.binding.sampled, suppress_hover, previous.as_deref(),
-            ScrollPaintTarget::DirectView, cx, paint,
+            ScrollPaintTarget::DirectView, None, cx, paint,
         );
         if suppress_hover {
             self.schedule_scroll_hover_restore(cx);
@@ -897,7 +897,7 @@ impl Window {
             ScrollPaintTarget::View
         };
         let source = self.capture_scroll_paint(context.element_offset, suppress_hover,
-            previous_source.as_deref(), target, cx, |window, cx| element.paint(window, cx));
+            previous_source.as_deref(), target, None, cx, |window, cx| element.paint(window, cx));
         if suppress_hover {
             self.schedule_scroll_hover_restore(cx);
         }

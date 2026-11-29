@@ -92,7 +92,7 @@ impl Div {
             capture
         };
         self.prepaint_listener.is_none()
-            && self.interactivity_can_move(capture == ScrollCapture::View)
+            && self.interactivity_can_move(capture)
             && (descendants != ScrollCapture::ClippedRow
                 || (self.interactivity.hover_style.is_none() && base.mouse_cursor.is_none()))
             && capture_style(base, capture)
@@ -160,11 +160,13 @@ impl Div {
     /// Hitbox-producing state is checked again after prepaint; this predicate covers the remaining
     /// keyboard/action/tab and state-style paths that can mutate the dispatch tree without a hitbox.
     fn interactivity_is_reconciliation_transparent(&self) -> bool {
-        self.interactivity.hover_style.is_none() && self.interactivity_can_move(false)
+        self.interactivity.hover_style.is_none() && self.interactivity_can_move(ScrollCapture::Row)
     }
 
-    fn interactivity_can_move(&self, restore_input: bool) -> bool {
+    fn interactivity_can_move(&self, capture: ScrollCapture) -> bool {
         let interactivity = &self.interactivity;
+        let restore_input = capture == ScrollCapture::View;
+        let restore_buttons = capture == ScrollCapture::PositionalRow;
         interactivity.hitbox_behavior == HitboxBehavior::Normal
             && interactivity.key_context.is_none()
             && !interactivity.focusable
@@ -180,8 +182,8 @@ impl Div {
             && interactivity.group_active_style.is_none()
             && interactivity.drag_over_styles.is_empty()
             && interactivity.group_drag_over_styles.is_empty()
-            && interactivity.mouse_down_listeners.is_empty()
-            && interactivity.mouse_up_listeners.is_empty()
+            && (restore_buttons || (interactivity.mouse_down_listeners.is_empty()
+                && interactivity.mouse_up_listeners.is_empty()))
             && interactivity.mouse_move_listeners.is_empty()
             && interactivity.scroll_wheel_listeners.is_empty()
             && interactivity.key_down_listeners.is_empty()
@@ -225,7 +227,7 @@ pub(crate) fn capture_style(style: &StyleRefinement, capture: ScrollCapture) -> 
         // A moving descendant clip can happen to match the viewport at
         // capture time. Its hits cannot be restored from that intersection.
         && (!clips_content(style) || match capture {
-            ScrollCapture::View => false,
+            ScrollCapture::View | ScrollCapture::PositionalRow => false,
             ScrollCapture::Row => true,
             ScrollCapture::RoundedViewport | ScrollCapture::ClippedRow => {
                 let corners = &style.corner_radii;

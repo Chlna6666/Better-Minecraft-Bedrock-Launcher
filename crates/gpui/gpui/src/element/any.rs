@@ -15,6 +15,7 @@ use super::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScrollCapture {
     Row,
+    PositionalRow,
     RoundedViewport,
     ClippedRow,
     View,

@@ -966,7 +966,7 @@ impl ScrollRows {
     #[cfg(test)]
     pub(super) fn uniform_boundary_entered_counts(&self) -> Vec<usize> {
         self.row_placements.values().filter_map(RowPlacementBinding::boundary_membership)
-            .map(|boundary| boundary.delta.entered.iter().flatten().map(Range::len).sum())
+            .map(|boundary| boundary.delta.entered.iter().map(Range::len).sum())
             .collect()
     }
 
@@ -1143,7 +1143,13 @@ impl RowPlan {
 
     pub(crate) fn can_capture(&self, item: &mut AnyElement) -> bool {
         if self.context.inherited.visual_content_mask.corner_radii == Default::default() {
+            // Button callbacks in the wheel hold are rebuilt before non-wheel
+            // dispatch. Keep exact viewport clips for these rows.
             item.can_capture_scroll_paint()
+                || (self.hover_held && self.placement_only && self.row_revision.is_some()
+                    && matches!(self.context.identity, RowListIdentity::Uniform(..))
+                    && experimental_row_boundary_enabled()
+                    && item.can_capture_scrolling_subtree(ScrollCapture::PositionalRow))
         } else {
             item.can_capture_scrolling_subtree(ScrollCapture::RoundedViewport)
         }
@@ -2684,7 +2690,16 @@ impl Window {
         let initial = candidates.len();
         for (&key, binding) in &self.rendered_frame.scroll_rows.row_placements {
             if binding.owner != owner { continue; }
-            let Some((sampled, version, visible)) = binding.sample() else { continue; };
+            let Some((sampled, version, visible)) = binding.sample() else {
+                // A sibling of this owner can still have a valid placement.
+                // A structural source needs to admit the whole batch together.
+                if let Some(boundary) = binding.boundary_membership()
+                    && changed.iter().any(|(_, source)| source.changed_for(owner, &boundary.version))
+                {
+                    return Err(Outcome::MissingCapture);
+                }
+                continue;
+            };
             if sampled == binding.sampled { continue; }
             let candidate = self.prepare_row_placement(
                 cx, epoch, key, binding, sampled, version, visible, changed, paint,
@@ -3018,11 +3033,15 @@ impl Window {
         let start = self.paint_index();
         let previous_source = self.rendered_frame.scroll_rows.rows.get(&(plan.key, row))
             .map(|previous| Arc::clone(&previous.content));
-        let text_system = (plan.row_revision.is_some() && matches!(&plan.context.identity, RowListIdentity::Uniform(..))
-            && experimental_row_boundary_enabled()).then(|| self.text_system.clone());
+        let row_height = match &plan.context.identity {
+            RowListIdentity::Uniform(_, size) if plan.row_revision.is_some()
+                && experimental_row_boundary_enabled() => Some(size.height),
+            _ => None,
+        };
+        let text_system = row_height.map(|_| self.text_system.clone());
         let _text_access = text_system.as_ref().map(|text| text.record_row_accesses());
         let content = self.capture_scroll_paint(prepaint.origin, suppress_hover,
-            previous_source.as_deref(), target, cx, |window, cx| item.paint(window, cx));
+            previous_source.as_deref(), target, row_height, cx, |window, cx| item.paint(window, cx));
         if suppress_hover {
             self.restore_scroll_row_after_wheel(cx);
         }
