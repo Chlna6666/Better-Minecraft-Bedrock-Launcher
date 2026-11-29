@@ -679,3 +679,99 @@ mod incremental_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod archive_transaction_tests {
+    use super::*;
+    use crate::core::levilamina::lip::{PackageId, PackageInfo, PackageManifest, PackageVariant};
+    use crate::core::levilamina::planner::PackageDisposition;
+    use std::io::Write as _;
+    use zip::write::SimpleFileOptions;
+
+    fn asset(path: &Path, bytes: &[u8]) -> Result<DownloadedAsset, String> {
+        let file = fs::File::create(path).map_err(|error| error.to_string())?;
+        let mut writer = zip::ZipWriter::new(file);
+        writer.start_file("mod.dll", SimpleFileOptions::default())
+            .map_err(|error| error.to_string())?;
+        writer.write_all(bytes).map_err(|error| error.to_string())?;
+        writer.finish().map_err(|error| error.to_string())?;
+        Ok(DownloadedAsset {
+            archive_path: path.to_path_buf(),
+            strip_root: false,
+            kind: AssetKind::Zip,
+            placements: vec![AssetPlacement {
+                kind: PlacementKind::File,
+                src: "mod.dll".into(),
+                destination: "mods/test.dll".into(),
+            }],
+        })
+    }
+
+    fn package(version: &str) -> Result<ResolvedPackage, String> {
+        let id = PackageId::parse("github.com/Test/Mod")?;
+        Ok(ResolvedPackage {
+            manifest: PackageManifest {
+                format_version: 4,
+                format_uuid: String::new(),
+                tooth: id.path.clone(),
+                version: version.into(),
+                info: PackageInfo::default(),
+                variants: Vec::new(),
+            },
+            id,
+            variant: PackageVariant::default(),
+            dependencies: Vec::new(),
+            explicit: true,
+            disposition: PackageDisposition::Install,
+        })
+    }
+
+    #[test]
+    fn final_asset_adopts_existing_file_without_replacement() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let cache = tempfile::tempdir().map_err(|error| error.to_string())?;
+        fs::create_dir(root.path().join("mods")).map_err(|error| error.to_string())?;
+        let target = root.path().join("mods/test.dll");
+        fs::write(&target, b"final").map_err(|error| error.to_string())?;
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        fs::OpenOptions::new().write(true).open(&target)
+            .and_then(|file| file.set_modified(time)).map_err(|error| error.to_string())?;
+        let before = fs::metadata(&target).and_then(|metadata| metadata.modified())
+            .map_err(|error| error.to_string())?;
+
+        let first = asset(&cache.path().join("first.zip"), b"other")?;
+        let last = asset(&cache.path().join("last.zip"), b"final")?;
+        let expected = read_snapshot(root.path())?;
+        install_packages(
+            root.path(),
+            vec![(package("1.0.0")?, vec![first, last])],
+            &expected,
+            Vec::new(),
+            None,
+            None,
+        )?;
+
+        assert_eq!(fs::read(&target).map_err(|error| error.to_string())?, b"final");
+        assert_eq!(
+            fs::metadata(&target).and_then(|metadata| metadata.modified()).map_err(|error| error.to_string())?,
+            before
+        );
+        let installed = read_snapshot(root.path())?;
+        assert_eq!(installed.packages.len(), 1);
+        assert_eq!(installed.lock.packages[0].files, ["mods/test.dll"]);
+        assert!(!root.path().join(TRANSACTION_DIR).exists());
+
+        let replacement = asset(&cache.path().join("replacement.zip"), b"newer")?;
+        install_packages(
+            root.path(),
+            vec![(package("1.0.1")?, vec![replacement])],
+            &installed,
+            Vec::new(),
+            None,
+            None,
+        )?;
+        assert_eq!(fs::read(&target).map_err(|error| error.to_string())?, b"newer");
+        assert_eq!(read_snapshot(root.path())?.packages[0].version, "1.0.1");
+        Ok(())
+    }
+}
