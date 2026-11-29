@@ -214,6 +214,7 @@ pub fn resolve_game_target_parent(
 }
 
 fn read_version_redirection_enabled(instance_directory: &Path) -> Option<bool> {
+    let _ui_io = crate::utils::ui_thread::blocking_scope("paths::read_version_redirection_enabled");
     let content = fs::read_to_string(instance_directory.join("config.json")).ok()?;
     let value = serde_json::from_str::<Value>(&content).ok()?;
     value.get("enable_redirection").and_then(Value::as_bool)
@@ -298,6 +299,7 @@ pub fn game_root(options: &GamePathOptions) -> Option<PathBuf> {
 /// resource_sub_path 例如: "games/com.mojang/minecraftWorlds" (注意不要带 games/com.mojang 前缀，函数内部处理结构差异)
 /// 实际上我们传入 "minecraftWorlds", "resource_packs" 这种顶层名称
 pub fn scan_game_dirs(options: &GamePathOptions, target_dir_name: &str) -> Vec<PathBuf> {
+    let _ui_io = crate::utils::ui_thread::blocking_scope("paths::scan_game_dirs");
     let options = normalize_game_path_options(options);
     let root = match game_root(&options) {
         Some(p) => p,

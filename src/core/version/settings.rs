@@ -302,6 +302,7 @@ fn save_version_config_to_directory(
     instance_directory: &Path,
     config: &VersionConfig,
 ) -> Result<(), String> {
+    let _ui_io = crate::utils::ui_thread::blocking_scope("settings::save_version_config");
     let root_path = instance_directory.join("config.json");
     let mut root = read_json_object(&root_path)?;
     let serialized =
@@ -339,6 +340,7 @@ pub mod blocking {
     use super::{VersionConfig, instance_directory, load_version_config_from_directory};
 
     pub fn read_version_config(folder_name: &str) -> Result<VersionConfig, String> {
+        let _ui_io = crate::utils::ui_thread::blocking_scope("settings::read_version_config");
         load_version_config_from_directory(&instance_directory(folder_name))
     }
 }

@@ -284,6 +284,7 @@ pub(crate) fn run(bootstrap: AppBootstrap) -> Result<()> {
     let image_pipeline = image_pipeline_config();
     let default_font = application_default_font(&bootstrap);
     let launch = move |cx: &mut App| {
+        crate::utils::ui_thread::mark_event_loop_thread();
         let launch_started_at = Instant::now();
         gpui_tokio::init_from_handle(cx, io_handle);
 

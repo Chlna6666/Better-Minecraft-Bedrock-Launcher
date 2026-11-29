@@ -27,5 +27,6 @@ pub mod shortcut;
 pub mod single_instance;
 pub mod system_info;
 pub mod telemetry;
+pub(crate) mod ui_thread;
 pub mod updater;
 pub mod updater_child;

@@ -106,6 +106,7 @@ impl AppRuntime {
     }
 
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
+        let _ui_io = crate::utils::ui_thread::blocking_scope("tasks::block_on");
         self.io.block_on(future)
     }
 
