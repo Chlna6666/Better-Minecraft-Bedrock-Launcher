@@ -160,6 +160,14 @@ fn mark_completed(stage: &Path, marker: &[u8]) -> Result<(), String> {
     fs::rename(&temporary, stage.join(COMMITTED)).map_err(|error| error.to_string())
 }
 
+pub(super) fn is_pending(root: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(root.join(TRANSACTION_DIR)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Only explicit install/uninstall operations call recovery. No directory scan.
 pub(super) fn recover(root: &Path) -> Result<(), String> {
     cleanup(root)?;
@@ -579,6 +587,69 @@ pub(in crate::core::levilamina) fn install_packages(
     transaction.commit(root, &lock, expected_preloader)
 }
 
+/// Refuse direct removal of a dependency-only package or any package still
+/// referenced by retained records. Unknown historical constraints fail closed.
+fn validate_package_removal(lock: &InstallLock, id: &PackageId) -> Result<usize, String> {
+    if is_loader_component(&id.path) {
+        return Err("加载器组件只能通过 LeviLamina 管理入口卸载".to_string());
+    }
+    let identity = owner(&id.path, &id.variant);
+    let mut matches = lock.packages.iter().enumerate()
+        .filter(|(_, package)| owner(&package.package_id, &package.variant) == identity);
+    let Some((index, package)) = matches.next() else {
+        return Err(format!("未登记的 Lip 包: {}", id.display()));
+    };
+    if matches.next().is_some() {
+        return Err(format!("Lip 包身份重复: {}", id.display()));
+    }
+    if !package.explicit {
+        return Err(format!("{} 是自动安装的依赖，不能单独卸载", id.display()));
+    }
+    for (other_index, other) in lock.packages.iter().enumerate() {
+        if other_index == index {
+            continue;
+        }
+        let Some(dependencies) = &other.dependencies else {
+            return Err(format!("无法验证历史包 {} 的依赖，请先补全安装记录", other.package_id));
+        };
+        for raw in dependencies.keys() {
+            let dependency = PackageId::parse(raw)?;
+            if dependency == *id
+                || (dependency.path.eq_ignore_ascii_case(&id.path)
+                    && (legacy_role(&dependency.variant) == Some(id.variant.as_str())
+                        || legacy_role(&id.variant) == Some(dependency.variant.as_str())))
+            {
+                return Err(format!("已安装包 {} 仍依赖 {}", other.package_id, id.display()));
+            }
+        }
+    }
+    Ok(index)
+}
+
+pub(super) fn uninstall_package(root: &Path, id: &PackageId) -> Result<(), String> {
+    if !root.is_dir() {
+        return Err("游戏目录不存在".to_string());
+    }
+    let _guard = lock_workspace(root)?;
+    recover(root)?;
+    let mut lock = read_lock(root)?;
+    let owners = ownership(&lock)?;
+    let index = validate_package_removal(&lock, id)?;
+    let package = lock.packages.remove(index);
+    let identity = owner(&package.package_id, &package.variant);
+    let mut transaction = Transaction::new(root)?;
+    for path in package.files {
+        check_owner(&owners, &path, &identity)?;
+        let target = safe_locked_path(root, &path)?;
+        if !is_preserved(Path::new(&path), &package.preserve) && exists_file(&target)? {
+            transaction.set(path, None);
+        }
+    }
+    // Keep shared dependencies and unregistered files. Orphan collection is
+    // deliberately a separate operation, never an implicit recursive delete.
+    transaction.commit(root, &lock, None)
+}
+
 fn validate_loader_removal(lock: &InstallLock) -> Result<(), String> {
     for package in &lock.packages {
         if is_loader_component(&package.package_id) {
@@ -605,6 +676,11 @@ pub(super) fn uninstall(root: &Path) -> Result<(), String> {
     let mut lock = read_lock(root)?;
     ownership(&lock)?;
     if !lock.packages.iter().any(|package| is_loader_component(&package.package_id)) {
+        if super::inspect_installation_sync(root)?.loader_version.is_some()
+            || super::validated_preloader_version(root)?.is_some()
+        {
+            return Err("检测到未登记的 LeviLamina 安装，拒绝自动删除".to_string());
+        }
         return Ok(());
     }
     validate_loader_removal(&lock)?;
@@ -957,6 +1033,57 @@ mod role_tests {
         let mut owners = ownership(&lock)?;
         assert!(migrate_role(&mut lock, &mut owners, &candidate(), &Default::default()).is_err());
         assert_eq!(lock.packages[0].variant, "client");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod package_removal_tests {
+    use super::*;
+
+    fn package(id: &str, variant: &str, files: &[&str]) -> LockedPackage {
+        LockedPackage {
+            package_id: id.into(),
+            variant: variant.into(),
+            version: "1.0.0".into(),
+            explicit: true,
+            files: files.iter().map(|path| (*path).to_owned()).collect(),
+            preserve: Vec::new(),
+            dependencies: Some(Default::default()),
+            manifest_format: Some(4),
+            manifest_label: Some(variant.into()),
+        }
+    }
+
+    #[test]
+    fn uninstall_removes_only_owned_files_and_preserves_user_data() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        fs::create_dir(root.path().join("mods")).map_err(|error| error.to_string())?;
+        for path in ["mods/a.dll", "mods/config.json", "mods/user.txt", "mods/b.dll"] {
+            fs::write(root.path().join(path), b"test").map_err(|error| error.to_string())?;
+        }
+        let mut a = package("github.com/Test/A", "", &["mods/a.dll", "mods/config.json"]);
+        a.preserve.push("mods/config.json".into());
+        let b = package("github.com/Test/B", "", &["mods/b.dll"]);
+        let mut lock = InstallLock { format_version: 1, packages: vec![a, b] };
+        let id = PackageId::parse("github.com/test/a#")?;
+        lock.packages[1].dependencies = Some(std::collections::HashMap::from([
+            ("github.com/Test/A".into(), "1.0.0".into()),
+        ]));
+        fs::write(root.path().join(LOCK_FILE_NAME), serde_json::to_vec(&lock).unwrap())
+            .map_err(|error| error.to_string())?;
+        assert!(uninstall_package(root.path(), &id).is_err());
+        assert!(root.path().join("mods/a.dll").is_file());
+
+        lock.packages[1].dependencies = Some(Default::default());
+        fs::write(root.path().join(LOCK_FILE_NAME), serde_json::to_vec(&lock).unwrap())
+            .map_err(|error| error.to_string())?;
+        uninstall_package(root.path(), &id)?;
+        assert!(!root.path().join("mods/a.dll").exists());
+        for path in ["mods/config.json", "mods/user.txt", "mods/b.dll"] {
+            assert!(root.path().join(path).is_file());
+        }
+        assert_eq!(read_lock(root.path())?.packages, vec![lock.packages.remove(1)]);
         Ok(())
     }
 }

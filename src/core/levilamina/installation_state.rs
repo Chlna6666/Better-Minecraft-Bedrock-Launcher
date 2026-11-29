@@ -34,6 +34,36 @@ use super::install::{
 };
 use super::lip::{PackageId, legacy_role};
 
+/// A registered package identity, not a guess based on its Mod directory.
+/// Querying these records does not scan or modify game files.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageRegistration {
+    pub package_id: String,
+    pub variant: String,
+    pub version: String,
+    pub explicit: bool,
+    pub loader_component: bool,
+}
+
+pub async fn registrations(game_directory: PathBuf) -> Result<Vec<PackageRegistration>, String> {
+    crate::tasks::runtime::blocking::run_io(move || {
+        if transaction::is_pending(&game_directory)? {
+            return Err("Lip 安装事务尚未完成，请稍后重新查询".to_string());
+        }
+        let lock = read_lock(&game_directory)?;
+        if transaction::is_pending(&game_directory)? {
+            return Err("Lip 安装事务尚未完成，请稍后重新查询".to_string());
+        }
+        Ok(lock.packages.into_iter().map(|package| PackageRegistration {
+            loader_component: is_loader_component(&package.package_id),
+            package_id: package.package_id,
+            variant: package.variant,
+            version: package.version,
+            explicit: package.explicit,
+        }).collect())
+    }).await?
+}
+
 const LOCK_FILE_NAME: &str = ".bmcbl-levilamina-lock.json";
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -158,6 +188,12 @@ pub(super) async fn snapshot(
         read_snapshot(&game_directory)
     })
     .await?
+}
+
+pub(super) async fn uninstall_package(game_directory: PathBuf, id: PackageId) -> Result<(), String> {
+    crate::tasks::runtime::blocking::run_archive(move || {
+        transaction::uninstall_package(&game_directory, &id)
+    }).await?
 }
 
 pub(super) async fn uninstall_loader(game_directory: &Path) -> Result<(), String> {

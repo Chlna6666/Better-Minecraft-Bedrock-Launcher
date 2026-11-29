@@ -14,7 +14,7 @@ use crate::tasks::task_manager::{
     self, ProgressUpdate, TaskFinishStatus, TaskOptions, TaskScope, TaskSnapshot, TaskType,
 };
 
-use super::installation_state::{install_packages, snapshot, uninstall_loader};
+use super::installation_state::{install_packages, snapshot, uninstall_loader, uninstall_package};
 use super::lip::{AssetKind, PackageId, render_template};
 use super::planner::{
     PackageDisposition, PendingPackage, ResolvedPackage, github_repository, installation_order,
@@ -136,6 +136,31 @@ pub fn start_uninstall(game_directory: PathBuf) -> Result<LeviLaminaInstallHandl
             uninstall_loader(&game_directory).await?;
             Ok(LeviLaminaInstallStage::Completed {
                 message: Arc::from("LeviLamina 已删除"),
+            })
+        },
+    )
+}
+
+/// Remove an explicitly installed package by its exact registered identity.
+/// A bare ID denotes the empty variant, never all variants of a repository.
+pub fn start_uninstall_mod(
+    game_directory: PathBuf,
+    package_id: String,
+) -> Result<LeviLaminaInstallHandle, String> {
+    let id = PackageId::parse(&package_id)?;
+    start_operation(
+        "卸载 LeviLamina Mod".to_owned(),
+        Some(id.display()),
+        None,
+        move |updates| async move {
+            wait_operation_active(Some(&updates)).await?;
+            validate_game_directory(&game_directory).await?;
+            publish_stage(&updates, LeviLaminaInstallStage::Installing {
+                package: Arc::from(id.display()),
+            });
+            uninstall_package(game_directory, id).await?;
+            Ok(LeviLaminaInstallStage::Completed {
+                message: Arc::from("LeviLamina Mod 已卸载"),
             })
         },
     )
