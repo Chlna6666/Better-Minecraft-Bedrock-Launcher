@@ -1776,13 +1776,39 @@ impl PresentationPacket {
         self.presentation_cadence.set_interval(frame_interval);
     }
 
+    // This is a cadence ceiling for autonomous animation-only work,
+    // never a delay for damage, explicit UI commits or new drawable epochs.
+    fn animation_sample_deadline(&self) -> Option<Instant> {
+        if !self.dirty_region.is_empty() || self.has_time_dependent_extensions()
+            || self.presentation_animation_timelines.is_empty()
+        { return None; }
+        let mut interval = Duration::MAX;
+        for timeline in &self.presentation_animation_timelines {
+            interval = interval.min(timeline.presentation_interval()?);
+        }
+        self.frame_time.checked_add(interval)
+    }
+
     pub(crate) fn presentation_is_due(&self, now: Instant, display_tick: Option<Instant>) -> bool {
         self.presentation_cadence.is_due(now, display_tick)
+    }
+
+    pub(crate) fn active_animation_presentation_is_due(&self, now: Instant, display_tick: Option<Instant>) -> bool {
+        self.presentation_is_due(now, display_tick)
+            && self.animation_sample_deadline().is_none_or(|deadline| now >= deadline)
     }
 
     #[cfg(any(test, not(target_os = "windows")))]
     pub(crate) fn presentation_deadline(&self) -> Option<Instant> {
         self.presentation_cadence.deadline()
+    }
+
+    #[cfg(any(test, not(target_os = "windows")))]
+    pub(crate) fn active_animation_presentation_deadline(&self) -> Option<Instant> {
+        match (self.presentation_deadline(), self.animation_sample_deadline()) {
+            (Some(platform), Some(animation)) => Some(platform.max(animation)),
+            (platform, animation) => platform.or(animation),
+        }
     }
 
     pub(crate) fn record_presentation(&mut self, presented_at: Instant) {

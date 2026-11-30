@@ -166,6 +166,11 @@ impl SceneAnimationTimeline {
         self.animation.id
     }
 
+    /// A capped scene track can sleep between presentation samples.
+    pub(crate) fn presentation_interval(&self) -> Option<Duration> {
+        self.timeline.spec.presentation_interval
+    }
+
     pub(crate) fn track_key(&self) -> (SceneAnimationId, TransitionProperty) {
         (self.animation.id, self.property)
     }
@@ -822,6 +827,16 @@ impl AnimationEngine {
             || self.completed_scene_values.values().any(|completed| {
                 completed.value.animation_id == animation_id && completed.value.property == property
             })
+    }
+
+    /// Look up the current active scene track without sampling or scanning
+    /// other timelines. The element identity owns the restart semantics.
+    pub(crate) fn active_scene_track(
+        &self, element_id: &GlobalElementId, property: TransitionProperty,
+    ) -> Option<SceneAnimationId> {
+        let element_id = self.indexed_element_id(element_id)?.clone();
+        self.timelines.get(&AnimationTimelineKey { element_id, property })?
+            .scene_animation.map(|animation| animation.id)
     }
 
     pub(crate) fn scene_animation_is_bound(&self, animation_id: SceneAnimationId) -> bool {

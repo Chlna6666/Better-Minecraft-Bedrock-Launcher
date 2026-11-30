@@ -1312,7 +1312,12 @@ impl NovaRenderer {
             return Ok(None);
         }
         let display_tick_at = presentation_timing.and_then(|timing| timing.display_tick_at);
-        if !reference.presentation_is_due(now, display_tick_at) {
+        let due = if was_pending {
+            reference.presentation_is_due(now, display_tick_at)
+        } else {
+            reference.active_animation_presentation_is_due(now, display_tick_at)
+        };
+        if !due {
             let continues = reference.has_time_dependent_extensions()
                 || !reference.presentation_animation_timelines.is_empty();
             return Ok((continues || was_pending).then(|| ActivePresentationFrame {
@@ -1411,8 +1416,12 @@ impl NovaRenderer {
             .as_ref()
             .or(self.active_presentation_packet.as_ref())
             .is_some_and(|packet| {
-                (self.pending_presentation_packet.is_some() || packet.has_pending_presentation())
-                    && packet.presentation_is_due(now, display_tick_at)
+                if self.pending_presentation_packet.is_some() {
+                    packet.presentation_is_due(now, display_tick_at)
+                } else {
+                    packet.has_pending_presentation()
+                        && packet.active_animation_presentation_is_due(now, display_tick_at)
+                }
             })
     }
 
@@ -1428,10 +1437,12 @@ impl NovaRenderer {
 
     #[cfg(any(test, not(target_os = "windows")))]
     pub(crate) fn presentation_deadline(&self) -> Option<Instant> {
-        self.pending_presentation_packet
-            .as_ref()
-            .or(self.active_presentation_packet.as_ref())
-            .and_then(PresentationPacket::presentation_deadline)
+        if let Some(packet) = self.pending_presentation_packet.as_ref() {
+            packet.presentation_deadline()
+        } else {
+            self.active_presentation_packet.as_ref()
+                .and_then(PresentationPacket::active_animation_presentation_deadline)
+        }
     }
 
     #[doc(hidden)]

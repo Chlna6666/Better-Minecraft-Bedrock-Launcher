@@ -378,6 +378,47 @@ impl Window {
         self.paint_animated_quad(quad, None);
     }
 
+    /// Paint a two-state blinking quad on the native scene animation lane.
+    ///
+    /// Supply a stable element id while the blink should continue and change
+    /// it to restart at visible. Omit the quad to retire its timeline with
+    /// the next committed scene. No view notification is needed at an edge.
+    /// The half-period also declares the desired idle presentation cadence.
+    pub fn paint_blinking_quad(
+        &mut self, id: impl Into<ElementId>, quad: PaintQuad, half_period: std::time::Duration,
+    ) {
+        self.invalidator.debug_assert_paint();
+        if half_period.is_zero() || self.next_frame.painter.scroll_capture_index().is_some()
+            || self.next_frame.painter.is_capturing_blur()
+        {
+            self.paint_quad(quad);
+            return;
+        }
+        let Some(period) = half_period.checked_mul(2) else {
+            self.paint_quad(quad);
+            return;
+        };
+        self.with_global_id(id.into(), |key, window| {
+            use crate::{AnimationDriver, AnimationSpec, Easing, RepeatMode, TransitionProperty};
+            let property = TransitionProperty::Opacity;
+            let existing = window.animation_engine.borrow().active_scene_track(key, property);
+            let animation = existing.unwrap_or_else(|| {
+                let spec = AnimationSpec::new(period)
+                    .repeat(RepeatMode::Forever)
+                    .driver(AnimationDriver::Paint)
+                    .ease(Easing::Custom(std::sync::Arc::new(|progress| {
+                        if progress < 0.5 { 0.0 } else { 1.0 }
+                    })))
+                    .presentation_interval(half_period);
+                window.start_scene_animation(key, property, spec, quad.bounds,
+                    [1.0, 0.0, 0.0, 0.0], [0.0; 4])
+            });
+            window.with_scene_animation(animation, property, 1.0, |window| {
+                window.paint_quad(quad);
+            });
+        });
+    }
+
     pub(crate) fn paint_animated_quad(
         &mut self,
         quad: PaintQuad,
