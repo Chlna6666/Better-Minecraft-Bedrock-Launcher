@@ -5,7 +5,6 @@ use crate::ui::components::icon::themed_icon;
 use crate::ui::components::input::{Input, InputState};
 use crate::ui::components::scroll::ScrollableElement;
 use crate::ui::components::toast;
-use crate::ui::components::virtual_list::slice_virtual_list;
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
 use crate::ui::views::download::state::{
@@ -19,14 +18,11 @@ use crate::utils::file_ops;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::sync::Arc;
-use std::time::Instant;
 use tracing::warn;
 
 use super::common::status_card;
 
 const GAME_ROW_PITCH_PX: f32 = 96.0;
-const GAME_ROW_OVERSCAN: usize = 1;
-const GAME_ROW_HEAVY_BUDGET: usize = 6;
 
 #[derive(Clone, PartialEq, Eq)]
 struct GamePageRowProps {
@@ -37,23 +33,6 @@ struct GamePageRowProps {
     meta_present: bool,
     md5: Option<SharedString>,
     is_gdk: bool,
-}
-
-#[derive(Clone)]
-struct GameVisibleRowProps {
-    version: SharedString,
-    package_id: SharedString,
-    badge: SharedString,
-    is_preview: bool,
-    is_gdk: bool,
-    action_label: SharedString,
-    local_ready: bool,
-    disabled: bool,
-    md5: Option<SharedString>,
-    local_path: Option<SharedString>,
-    active_task_running: bool,
-    active_snapshot: Option<Arc<TaskSnapshot>>,
-    levilamina_supported: bool,
 }
 
 type GamePanelRenderSignature = (
@@ -235,9 +214,7 @@ impl Render for DownloadGamePanelView {
 pub(super) struct GamePanelRenderCache {
     last_signature: Option<GamePanelRenderSignature>,
     filtered_total: usize,
-    total_pages: usize,
-    page_index: usize,
-    page_rows: Vec<GamePageRowProps>,
+    page_rows: Arc<[GamePageRowProps]>,
 }
 
 fn build_game_panel_render_signature(state: &DownloadPageState) -> GamePanelRenderSignature {
@@ -331,9 +308,7 @@ fn rebuild_game_panel_render_cache(
     GamePanelRenderCache {
         last_signature: Some(signature),
         filtered_total,
-        total_pages,
-        page_index,
-        page_rows,
+        page_rows: page_rows.into(),
     }
 }
 
@@ -458,170 +433,69 @@ pub(super) fn render_game_panel(
         )));
     }
 
-    let (filtered_total, _total_pages, _page_index, page_rows) = (
-        cache.filtered_total,
-        cache.total_pages,
-        cache.page_index,
-        cache.page_rows.clone(),
-    );
+    let filtered_total = cache.filtered_total;
+    let page_rows = Arc::clone(&cache.page_rows);
+    let row_count = page_rows.len();
+    let row_colors = colors.clone();
+    let row_icon_cache = icon_cache.clone();
+    let handle = UniformListScrollHandle::with_base_handle(state.game_rows_scroll.clone());
+    let refresh_error = state.error.clone();
 
-    let virtual_list_plan = slice_virtual_list(
-        page_rows.len(),
-        GAME_ROW_PITCH_PX,
-        state.game_rows_scroll.offset().y,
-        state.game_rows_scroll.bounds().size.height,
-        GAME_ROW_OVERSCAN,
-        GAME_ROW_HEAVY_BUDGET,
-    );
-
-    let prepare_started_at = Instant::now();
-    let mut rows_body = div().flex().flex_col().min_w(px(0.));
-    if virtual_list_plan.render_slice.top_spacer > px(0.) {
-        rows_body = rows_body.child(div().h(virtual_list_plan.render_slice.top_spacer));
-    }
-
-    let visible_start = virtual_list_plan.render_slice.start_index;
-    let visible_end = virtual_list_plan
-        .render_slice
-        .end_index
-        .min(page_rows.len());
-    let visible_rows = page_rows[visible_start..visible_end]
-        .iter()
-        .enumerate()
-        .map(|(row_offset, row)| {
-            let virtual_index = visible_start + row_offset;
-            let is_heavy_row = virtual_list_plan.heavy_slice.contains(virtual_index);
-            let local_path = state
-                .local_path_by_package
-                .get(&row.package_id)
-                .cloned()
-                .or_else(|| {
-                    let file_name = SharedString::from(format!(
-                        "{}{}",
-                        row.version,
-                        if row.is_gdk { ".msixvc" } else { ".appx" }
-                    ));
-                    state
-                        .local_files
-                        .contains(&file_name)
-                        .then(|| local_game_file_path(&file_name))
-                });
-            let local_ready = local_path.is_some();
-            let disabled =
-                !row.meta_present || matches!(row.archival_status, Some(0 | 1)) || state.loading;
-            let is_preview = row.version_type != 0;
-            let badge = if is_preview {
-                t!("common.preview")
-            } else {
-                t!("common.release")
-            };
-            let action_label = if local_ready {
-                t!("common.install")
-            } else {
-                t!("common.download")
-            };
-            let task_id = state
-                .operations_by_package
-                .get(&row.package_id)
-                .map(|operation| operation.task_id.clone());
-            let active_task_running = task_id.is_some();
-            let active_snapshot = if is_heavy_row {
-                task_id
-                    .as_ref()
-                    .and_then(|id| state.task_snapshots.get(id.as_ref()).cloned())
-            } else {
-                None
-            };
-
-            GameVisibleRowProps {
-                version: row.version.clone(),
-                package_id: row.package_id.clone(),
+    // Let GPUI select rows from the actual layout viewport. The row factory
+    // reads current task/local-file state only for materialized indices;
+    // there is no application-side viewport estimate or spacer tree.
+    let rows = uniform_list_each("download-game-rows-scroll", row_count, move |index, _, cx| {
+        let row = &page_rows[index];
+        let state = cx.global::<DownloadPageState>();
+        let local_path = state.local_path_by_package.get(&row.package_id).cloned().or_else(|| {
+            let file_name = SharedString::from(format!(
+                "{}{}", row.version, if row.is_gdk { ".msixvc" } else { ".appx" }
+            ));
+            state.local_files.contains(&file_name).then(|| local_game_file_path(&file_name))
+        });
+        let local_ready = local_path.is_some();
+        let disabled = !row.meta_present
+            || matches!(row.archival_status, Some(0 | 1))
+            || state.loading;
+        let is_preview = row.version_type != 0;
+        let badge = if is_preview { t!("common.preview") } else { t!("common.release") };
+        let action_label = if local_ready { t!("common.install") } else { t!("common.download") };
+        let task_id = state.operations_by_package.get(&row.package_id).map(|op| &op.task_id);
+        let active_snapshot = task_id.and_then(|id| state.task_snapshots.get(id.as_ref()).cloned());
+        div()
+            .w_full()
+            .h(px(GAME_ROW_PITCH_PX))
+            .pb(px(12.))
+            .flex_none()
+            .child(render_version_row(
+                &row_colors,
+                &i18n,
+                row.version.clone(),
                 badge,
                 is_preview,
-                is_gdk: row.is_gdk,
+                row.is_gdk,
                 action_label,
                 local_ready,
                 disabled,
-                md5: row.md5.clone(),
-                local_path,
-                active_task_running,
-                active_snapshot,
-                levilamina_supported: state.levilamina_support.supports_game(row.version.as_ref()),
-            }
-        })
-        .collect::<Vec<_>>();
-
-    let prepare_elapsed_ms = prepare_started_at.elapsed().as_secs_f64() * 1000.0;
-    if prepare_elapsed_ms >= 4.0 {
-        tracing::debug!(
-            "game rows prepare slow: elapsed_ms={prepare_elapsed_ms:.3} total_rows={} render_start={} render_len={} visible_start={} visible_len={} heavy_start={} heavy_len={}",
-            page_rows.len(),
-            virtual_list_plan.render_slice.start_index,
-            virtual_list_plan.render_slice.visible_len(),
-            virtual_list_plan.visible_slice.start_index,
-            virtual_list_plan.visible_slice.len(),
-            virtual_list_plan.heavy_slice.start_index,
-            virtual_list_plan.heavy_slice.len()
-        );
-    }
-
-    let render_started_at = Instant::now();
-    for row in &visible_rows {
-        rows_body = rows_body
-            .child(render_version_row(
-                colors,
-                &i18n,
-                row.version.clone(),
-                row.badge.clone(),
-                row.is_preview,
-                row.is_gdk,
-                row.action_label.clone(),
-                row.local_ready,
-                row.disabled,
                 row.package_id.clone(),
                 row.md5.clone(),
-                row.local_path.clone(),
-                row.active_task_running,
-                row.active_snapshot.clone(),
-                row.levilamina_supported,
-                icon_cache,
+                local_path,
+                task_id.is_some(),
+                active_snapshot,
+                state.levilamina_support.supports_game(row.version.as_ref()),
+                &row_icon_cache,
             ))
-            .child(div().h(px(12.)));
-    }
+    })
+    .with_sizing_behavior(ListSizingBehavior::Auto)
+    .with_item_height(px(GAME_ROW_PITCH_PX))
+    .track_scroll(handle)
+    .flex_1()
+    .min_h(px(0.))
+    .min_w(px(0.))
+    .px(px(20.))
+    .py(px(16.))
+    .scrollbar_width(px(0.));
 
-    let render_elapsed_ms = render_started_at.elapsed().as_secs_f64() * 1000.0;
-    if render_elapsed_ms >= 6.0 {
-        tracing::debug!(
-            "game rows render slow: elapsed_ms={render_elapsed_ms:.3} total_rows={} render_start={} render_len={} visible_start={} visible_len={} heavy_start={} heavy_len={}",
-            page_rows.len(),
-            virtual_list_plan.render_slice.start_index,
-            virtual_list_plan.render_slice.visible_len(),
-            virtual_list_plan.visible_slice.start_index,
-            virtual_list_plan.visible_slice.len(),
-            virtual_list_plan.heavy_slice.start_index,
-            virtual_list_plan.heavy_slice.len()
-        );
-    }
-
-    if virtual_list_plan.render_slice.bottom_spacer > px(0.) {
-        rows_body = rows_body.child(div().h(virtual_list_plan.render_slice.bottom_spacer));
-    }
-
-    let rows = div()
-        .id("download-game-rows-scroll")
-        .flex_1()
-        .min_h(px(0.))
-        .min_w(px(0.))
-        .px(px(20.))
-        .py(px(16.))
-        .overflow_y_scroll()
-        .scrollbar_width(px(0.))
-        .track_scroll(&state.game_rows_scroll)
-        .child(rows_body);
-
-    // Finish reading the immutable page state before render_pager mutably
-    // borrows the App to synchronize its input entity.
-    let refresh_error = state.error.clone();
     let footer = div()
         .flex()
         .flex_col()
@@ -640,7 +514,7 @@ pub(super) fn render_game_panel(
                 .child(render_pager(
                     cx,
                     colors,
-                    page_rows.len(),
+                    row_count,
                     filtered_total,
                 )),
         );
