@@ -221,13 +221,46 @@ impl Node {
         }
     }
 
-    fn for_each_mut(node: &mut Tree, f: &mut impl FnMut(&mut Segment)) {
-        match &mut Arc::make_mut(node).kind {
-            Kind::Leaf(items) => items.iter_mut().for_each(f),
-            Kind::Branch(left, right) => {
-                Self::for_each_mut(left, f);
-                Self::for_each_mut(right, f);
+    // Physical remapping never changes logical identity or lengths.
+    // Shared subtrees are copied only if they actually contain a change.
+    fn remap_shared(
+        node: &Tree, predicate: &impl Fn(&Segment) -> bool, f: &mut impl FnMut(&mut Segment),
+    ) -> Option<Tree> {
+        match &node.kind {
+            Kind::Leaf(items) => {
+                if !items.iter().any(predicate) { return None; }
+                let mut next = items.clone();
+                for item in &mut next {
+                    if predicate(item) { f(item); }
+                }
+                Some(Self::leaf(next))
             }
+            Kind::Branch(left, right) => {
+                let a = Self::remap_shared(left, predicate, f);
+                let b = Self::remap_shared(right, predicate, f);
+                if a.is_none() && b.is_none() { return None; }
+                Some(Self::branch(a.unwrap_or_else(|| left.clone()), b.unwrap_or_else(|| right.clone())))
+            }
+        }
+    }
+
+    fn for_each_matching_mut(
+        node: &mut Tree, predicate: &impl Fn(&Segment) -> bool, f: &mut impl FnMut(&mut Segment),
+    ) {
+        if let Some(unique) = Arc::get_mut(node) {
+            match &mut unique.kind {
+                Kind::Leaf(items) => {
+                    for item in items {
+                        if predicate(item) { f(item); }
+                    }
+                }
+                Kind::Branch(left, right) => {
+                    Self::for_each_matching_mut(left, predicate, f);
+                    Self::for_each_matching_mut(right, predicate, f);
+                }
+            }
+        } else if let Some(next) = Self::remap_shared(node, predicate, f) {
+            *node = next;
         }
     }
 
@@ -446,8 +479,10 @@ impl SegmentTable {
         self.0 = Node::concat(Node::concat(left, Some(Node::leaf(vec![item]))), right);
     }
 
-    pub(super) fn for_each_mut(&mut self, mut f: impl FnMut(&mut Segment)) {
-        if let Some(root) = self.0.as_mut() { Node::for_each_mut(root, &mut f); }
+    pub(super) fn for_each_matching_mut(
+        &mut self, predicate: impl Fn(&Segment) -> bool, mut f: impl FnMut(&mut Segment),
+    ) {
+        if let Some(root) = self.0.as_mut() { Node::for_each_matching_mut(root, &predicate, &mut f); }
     }
 
     #[cfg(test)]

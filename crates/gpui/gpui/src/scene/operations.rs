@@ -790,7 +790,9 @@ impl Operations {
         if compacted.is_empty() { return; }
         stream.remap_pages(&compacted);
         let mut replacements = FxHashMap::default();
-        self.segments.for_each_mut(|segment| {
+        self.segments.for_each_matching_mut(|segment| {
+            segment.owner.draw_owner().is_some_and(|owner| compacted.contains_key(&Arc::as_ptr(owner)))
+        }, |segment| {
             let identity = Arc::as_ptr(&segment.owner);
             if let Some(replacement) = replacements.get(&identity) {
                 segment.owner = Arc::clone(replacement);
@@ -829,7 +831,9 @@ impl Operations {
             return;
         }
         // Logical offsets and existing descriptor capacity stay intact.
-        self.segments.for_each_mut(|segment| {
+        self.segments.for_each_matching_mut(
+            |segment| compacted.contains_key(&Arc::as_ptr(&segment.owner)),
+            |segment| {
             if let Some(page) = compacted.get(&Arc::as_ptr(&segment.owner)) {
                 segment.range = page.remap(segment.range.clone());
                 segment.owner = Arc::clone(&page.owner);
@@ -1250,6 +1254,29 @@ mod boundary_splice_tests {
         for (index, identity) in expected.into_iter().enumerate() {
             assert_eq!(next.storage_identity(index), identity);
         }
+    }
+
+    #[test]
+    fn selective_remapping_keeps_untouched_directory_nodes_shared() {
+        let source = primitives(8);
+        let mut old = Operations::default();
+        for _ in 0..1024 { old.share(&source, 1..5); }
+        let mut next = old.segments.clone();
+        next.for_each_matching_mut(|_| false, |_| panic!("no remap"));
+        assert!(next.shares_storage(&old.segments));
+        let target = old.logical_identity(200).unwrap();
+        let replacement = primitives(4);
+        let owner = replacement.segments.last().unwrap().owner.clone();
+        next.for_each_matching_mut(|item| item.identity_start == target, |item| {
+            item.owner = owner.clone();
+            item.range = 0..4;
+        });
+        assert!(!next.shares_storage(&old.segments));
+        assert!(next.shared_nodes(&old.segments) >= 32);
+        assert_eq!(next.resolve_identity(target), Some(200));
+        assert_eq!(next.locate(200).2.unwrap().owner.len(), 4);
+        assert_eq!(old.segments.locate(200).2.unwrap().owner.len(), 8);
+        next.validate();
     }
 
     #[test]
