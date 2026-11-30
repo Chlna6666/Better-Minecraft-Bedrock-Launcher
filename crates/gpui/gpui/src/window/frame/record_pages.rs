@@ -1,5 +1,5 @@
 //! Physical ownership of unique Frame records. Logical indices are projected
-//! through page ends; moving a page descriptor never moves its records.
+//! through a page-length aggregate directory; moving a descriptor never moves its records.
 use super::{RecordSplicePlan, SpliceSource};
 use collections::FxHashMap;
 use std::{ops::{Index, IndexMut, Range}, sync::atomic::{AtomicU64, Ordering}};
@@ -32,12 +32,72 @@ impl RecordId {
 
 struct Page<T> {
     id: u64,
-    end: usize,
     records: Vec<T>,
+}
+
+/// Fenwick page-length aggregates. Each entry owns the length of its
+/// canonical binary interval, never a page's absolute end coordinate.
+/// Page count/order and identity remain in the unique native directory.
+/// Appending or resizing the final page never writes an existing prefix.
+#[derive(Default)]
+struct PageLengths {
+    sums: Vec<usize>,
+}
+
+impl PageLengths {
+    fn prefix(&self, mut count: usize) -> usize {
+        debug_assert!(count <= self.sums.len());
+        let mut len = 0;
+        while count != 0 {
+            len += self.sums[count - 1];
+            count &= count - 1;
+        }
+        len
+    }
+
+    fn push(&mut self, len: usize) {
+        let count = self.sums.len();
+        let next = count + 1;
+        let base = next & (next - 1);
+        let inherited = if base == count { 0 } else { self.prefix(count) - self.prefix(base) };
+        self.sums.push(inherited + len);
+    }
+
+    fn extend_last(&mut self, count: usize) {
+        *self.sums.last_mut().expect("live tail page") += count;
+    }
+
+    fn shrink_last(&mut self, count: usize) {
+        *self.sums.last_mut().expect("live tail page") -= count;
+    }
+
+    fn truncate(&mut self, count: usize) {
+        self.sums.truncate(count);
+    }
+
+    /// Number and total length of whole pages at or before a logical
+    /// checkpoint. Binary lifting visits at most one node per tree level.
+    fn seek(&self, index: usize) -> (usize, usize) {
+        let n = self.sums.len();
+        if n == 0 { return (0, 0); }
+        let mut step = 1usize << (usize::BITS - 1 - n.leading_zeros());
+        let mut count = 0;
+        let mut prefix = 0;
+        while step != 0 {
+            let next = count + step;
+            if next <= n && self.sums[next - 1] <= index - prefix {
+                prefix += self.sums[next - 1];
+                count = next;
+            }
+            step >>= 1;
+        }
+        (count, prefix)
+    }
 }
 
 pub(crate) struct RecordPages<T> {
     pages: Vec<Page<T>>,
+    lengths: PageLengths,
     // Native directory, one entry per owning page, never one per record.
     directory: FxHashMap<u64, usize>,
     spare: Vec<Vec<T>>,
@@ -49,7 +109,7 @@ pub(crate) struct RecordPages<T> {
 impl<T> Default for RecordPages<T> {
     fn default() -> Self {
         Self {
-            pages: Vec::new(), directory: FxHashMap::default(), spare: Vec::new(),
+            pages: Vec::new(), lengths: PageLengths::default(), directory: FxHashMap::default(), spare: Vec::new(),
             len: 0, live_capacity: 0, spare_capacity: 0,
         }
     }
@@ -61,8 +121,7 @@ impl<T> RecordPages<T> {
 
     fn locate(&self, index: usize) -> Option<(usize, usize)> {
         if index >= self.len { return None; }
-        let page = self.pages.partition_point(|page| page.end <= index);
-        let start = self.pages[page].end - self.pages[page].records.len();
+        let (page, start) = self.lengths.seek(index);
         Some((page, index - start))
     }
 
@@ -74,10 +133,11 @@ impl<T> RecordPages<T> {
     pub(crate) fn resolve(&self, identity: RecordId) -> Option<(usize, &T)> {
         if identity == RecordId::AMBIGUOUS { return None; }
         let bits = identity.0.get();
-        let page = self.pages.get(*self.directory.get(&(bits >> PAGE_BITS))?)?;
+        let index = *self.directory.get(&(bits >> PAGE_BITS))?;
+        let page = self.pages.get(index)?;
         let offset = (bits & SLOT_MASK) as usize;
         let record = page.records.get(offset)?;
-        Some((page.end - page.records.len() + offset, record))
+        Some((self.lengths.prefix(index) + offset, record))
     }
 
     pub(crate) fn position(&self, identity: RecordId) -> Option<usize> {
@@ -100,13 +160,13 @@ impl<T> RecordPages<T> {
 
     pub(crate) fn range(&self, range: Range<usize>) -> impl Iterator<Item = &T> {
         assert!(self.contains_range(&range));
-        let first = self.pages.partition_point(|page| page.end <= range.start);
-        let last = self.pages.partition_point(|page| page.end < range.end);
-        let end = if range.is_empty() { first } else { last + 1 };
+        let (first, mut start) = self.lengths.seek(range.start);
+        let end = if range.is_empty() { first } else { self.lengths.seek(range.end - 1).0 + 1 };
         self.pages[first..end].iter().flat_map(move |page| {
-            let start = page.end - page.records.len();
-            let local_start = range.start.saturating_sub(start);
-            let local_end = range.end.min(page.end) - start;
+            let page_start = start;
+            start += page.records.len();
+            let local_start = range.start.saturating_sub(page_start);
+            let local_end = range.end.min(start) - page_start;
             page.records[local_start..local_end].iter()
         })
     }
@@ -119,11 +179,11 @@ impl<T> RecordPages<T> {
         self.pages.iter_mut().flat_map(|page| page.records.iter_mut())
     }
 
-    fn push_page(&mut self, mut page: Page<T>) {
+    fn push_page(&mut self, page: Page<T>) {
         if page.records.is_empty() { return; }
         self.len += page.records.len();
         self.live_capacity += page.records.capacity();
-        page.end = self.len;
+        self.lengths.push(page.records.len());
         let previous = self.directory.insert(page.id, self.pages.len());
         debug_assert!(previous.is_none());
         self.pages.push(page);
@@ -136,7 +196,7 @@ impl<T> RecordPages<T> {
         {
             page.records.push(record);
             self.len += 1;
-            page.end = self.len;
+            self.lengths.extend_last(1);
             return;
         }
         let mut records = match self.spare.pop() {
@@ -147,13 +207,15 @@ impl<T> RecordPages<T> {
             None => Vec::with_capacity(PAGE_SIZE),
         };
         records.push(record);
-        self.push_page(Page { id: next_page_id(), end: 0, records });
+        self.push_page(Page { id: next_page_id(), records });
     }
 
     pub(crate) fn truncate(&mut self, len: usize) {
         if len >= self.len { return; }
-        while self.pages.last().is_some_and(|page| page.end - page.records.len() >= len) {
+        while self.pages.last().is_some_and(|page| self.len - page.records.len() >= len) {
             let page = self.pages.pop().unwrap();
+            self.len -= page.records.len();
+            self.lengths.truncate(self.pages.len());
             self.directory.remove(&page.id);
             let mut records = page.records;
             self.live_capacity -= records.capacity();
@@ -166,9 +228,9 @@ impl<T> RecordPages<T> {
             }
         }
         if let Some(page) = self.pages.last_mut() {
-            let start = page.end - page.records.len();
-            page.records.truncate(len - start);
-            page.end = len;
+            let removed = self.len - len;
+            page.records.truncate(page.records.len() - removed);
+            self.lengths.shrink_last(removed);
         }
         self.len = len;
     }
@@ -182,6 +244,7 @@ impl<T> RecordPages<T> {
     pub(super) fn retained_inline_bytes(&self) -> usize {
         self.capacity().saturating_mul(std::mem::size_of::<T>())
             .saturating_add(self.pages.capacity().saturating_mul(std::mem::size_of::<Page<T>>()))
+            .saturating_add(self.lengths.sums.capacity().saturating_mul(std::mem::size_of::<usize>()))
             .saturating_add(self.spare.capacity().saturating_mul(std::mem::size_of::<Vec<T>>()))
             .saturating_add(self.directory.capacity().saturating_mul(std::mem::size_of::<(u64, usize)>()))
     }
@@ -197,6 +260,7 @@ impl<T> RecordPages<T> {
             capacity -= released;
         }
         self.pages.shrink_to_fit();
+        self.lengths.sums.shrink_to_fit();
         self.directory.shrink_to_fit();
         self.spare.shrink_to_fit();
     }
@@ -286,6 +350,7 @@ impl<T> Source<T> {
         source.len = 0;
         source.live_capacity = 0;
         source.directory.clear();
+        source.lengths.truncate(0);
         Self { pages: std::mem::take(&mut source.pages).into_iter(), cut: None }
     }
 
@@ -299,7 +364,8 @@ impl<T> Source<T> {
             source.live_capacity -= page.records.capacity();
             scratch.push(page);
         }
-        source.len = source.pages.last().map_or(0, |page| page.end);
+        source.lengths.truncate(prefix_pages);
+        source.len = source.lengths.prefix(prefix_pages);
         Self { pages: scratch.into_iter(), cut: None }
     }
 
@@ -312,7 +378,7 @@ impl<T> Source<T> {
             records.extend(source.by_ref().take(transfer.len));
             assert_eq!(records.len(), transfer.len);
             if source.len() == 0 { self.cut = None; }
-            Page { id: next_page_id(), end: 0, records }
+            Page { id: next_page_id(), records }
         } else {
             assert!(self.cut.is_none());
             let page = self.pages.next().expect("prepared whole page");
@@ -358,8 +424,7 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
         };
         if in_place || plan.edits.is_empty() { return Some(result); }
         let first_edit = plan.edits.first()?.old.start;
-        let prefix_pages = old.pages.partition_point(|page| page.end <= first_edit);
-        let prefix_len = prefix_pages.checked_sub(1).map_or(0, |page| old.pages[page].end);
+        let (prefix_pages, prefix_len) = old.lengths.seek(first_edit);
         result.prefix_pages = prefix_pages;
         let mut old_position = Position { page: prefix_pages, offset: 0, logical: prefix_len };
         let mut new_position = Position::default();
@@ -383,6 +448,7 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
         let adopted_count = result.transfers.len() - retired_count;
         if prefix_pages == 0 {
             result.destination.pages.try_reserve_exact(adopted_count).ok()?;
+            result.destination.lengths.sums.try_reserve_exact(adopted_count).ok()?;
             result.destination.directory.try_reserve(adopted_count).ok()?;
         } else {
             // Reserve before publication. The old directory is retained;
@@ -391,9 +457,11 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
             result.suffix_scratch.try_reserve_exact(old.pages.len() - prefix_pages).ok()?;
             let final_pages = prefix_pages.checked_add(adopted_count)?;
             old.pages.try_reserve(final_pages.saturating_sub(old.pages.len())).ok()?;
+            old.lengths.sums.try_reserve(final_pages.saturating_sub(old.lengths.sums.len())).ok()?;
             old.directory.try_reserve(adopted_count).ok()?;
         }
         result.retired.pages.try_reserve_exact(retired_count).ok()?;
+        result.retired.lengths.sums.try_reserve_exact(retired_count).ok()?;
         result.retired.directory.try_reserve(retired_count).ok()?;
         for transfer in &result.transfers {
             if !transfer.replacement && !transfer.retired && transfer.cut.is_some() {
@@ -442,6 +510,7 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
         assert!(new_source.cut.is_none() && new_source.pages.len() == 0);
         if self.prefix_pages == 0 {
             old.pages = self.destination.pages;
+            old.lengths = self.destination.lengths;
             old.directory = self.destination.directory;
             old.len = self.destination.len;
             old.live_capacity = self.destination.live_capacity;
@@ -462,9 +531,52 @@ mod tests {
     }
 
     fn assert_capacity<T>(records: &RecordPages<T>) {
+        assert_eq!(records.lengths.sums.len(), records.pages.len());
+        let mut start = 0;
+        for (index, page) in records.pages.iter().enumerate() {
+            assert_eq!(records.lengths.prefix(index), start);
+            assert_eq!(records.lengths.seek(start), (index, start));
+            assert_eq!(records.lengths.seek(start + page.records.len() - 1), (index, start));
+            start += page.records.len();
+        }
+        assert_eq!(records.lengths.prefix(records.pages.len()), records.len());
+        assert_eq!(records.lengths.seek(records.len()), (records.pages.len(), records.len()));
         assert_eq!(records.capacity(), records.pages.iter()
             .map(|page| page.records.capacity()).chain(records.spare.iter().map(Vec::capacity))
             .sum::<usize>());
+    }
+
+    #[test]
+    fn page_length_aggregates_match_every_checkpoint_and_keep_prefix_unchanged() {
+        let mut tree = PageLengths::default();
+        let mut sizes = Vec::new();
+        for i in 0..130 {
+            let size = (i * 17 % 32) + 1;
+            let before = tree.sums.clone();
+            tree.push(size);
+            assert_eq!(&tree.sums[..i], before.as_slice());
+            sizes.push(size);
+            for count in 0..=sizes.len() {
+                assert_eq!(tree.prefix(count), sizes[..count].iter().sum::<usize>());
+            }
+        }
+        for (index, size) in sizes.iter().copied().enumerate() {
+            let start = tree.prefix(index);
+            for position in start..start + size {
+                assert_eq!(tree.seek(position), (index, start));
+            }
+        }
+        let count = sizes.len();
+        let prefix = tree.sums[..count - 1].to_vec();
+        tree.extend_last(7);
+        assert_eq!(&tree.sums[..count - 1], prefix.as_slice());
+        assert_eq!(tree.prefix(count), sizes.iter().sum::<usize>() + 7);
+        tree.shrink_last(7);
+        assert_eq!(tree.prefix(count), sizes.iter().sum::<usize>());
+        tree.truncate(65);
+        assert_eq!(tree.prefix(65), sizes[..65].iter().sum::<usize>());
+        tree.push(13);
+        assert_eq!(tree.prefix(66), sizes[..65].iter().sum::<usize>() + 13);
     }
 
     #[test]
