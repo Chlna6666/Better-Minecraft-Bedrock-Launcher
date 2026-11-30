@@ -1,6 +1,6 @@
 //! Physical ownership of unique Frame records. Logical indices are projected
-//! through a page-length aggregate directory; moving a descriptor never moves its records.
-use super::{RecordSplicePlan, SpliceSource};
+//! through a dynamic page-length owner tree; moving a descriptor never moves its records.
+use super::RecordSplicePlan;
 use collections::FxHashMap;
 use std::{ops::{Index, IndexMut, Range}, sync::atomic::{AtomicU64, Ordering}};
 
@@ -35,71 +35,29 @@ struct Page<T> {
     records: Vec<T>,
 }
 
-/// Fenwick page-length aggregates. Each entry owns the length of its
-/// canonical binary interval, never a page's absolute end coordinate.
-/// Page count/order and identity remain in the unique native directory.
-/// Appending or resizing the final page never writes an existing prefix.
-#[derive(Default)]
-struct PageLengths {
-    sums: Vec<usize>,
+// Zero is the null link. The globally unique page id is also the native
+// directory key: rotations do not relocate identity entries.
+type Link = u64;
+const NIL: Link = 0;
+
+struct PageNode<T> {
+    records: Vec<T>,
+    parent: Link,
+    children: [Link; 2],
+    subtree_len: usize,
 }
 
-impl PageLengths {
-    fn prefix(&self, mut count: usize) -> usize {
-        debug_assert!(count <= self.sums.len());
-        let mut len = 0;
-        while count != 0 {
-            len += self.sums[count - 1];
-            count &= count - 1;
-        }
-        len
-    }
-
-    fn push(&mut self, len: usize) {
-        let count = self.sums.len();
-        let next = count + 1;
-        let base = next & (next - 1);
-        let inherited = if base == count { 0 } else { self.prefix(count) - self.prefix(base) };
-        self.sums.push(inherited + len);
-    }
-
-    fn extend_last(&mut self, count: usize) {
-        *self.sums.last_mut().expect("live tail page") += count;
-    }
-
-    fn shrink_last(&mut self, count: usize) {
-        *self.sums.last_mut().expect("live tail page") -= count;
-    }
-
-    fn truncate(&mut self, count: usize) {
-        self.sums.truncate(count);
-    }
-
-    /// Number and total length of whole pages at or before a logical
-    /// checkpoint. Binary lifting visits at most one node per tree level.
-    fn seek(&self, index: usize) -> (usize, usize) {
-        let n = self.sums.len();
-        if n == 0 { return (0, 0); }
-        let mut step = 1usize << (usize::BITS - 1 - n.leading_zeros());
-        let mut count = 0;
-        let mut prefix = 0;
-        while step != 0 {
-            let next = count + step;
-            if next <= n && self.sums[next - 1] <= index - prefix {
-                prefix += self.sums[next - 1];
-                count = next;
-            }
-            step >>= 1;
-        }
-        (count, prefix)
-    }
+// Deterministically mix monotonic ids into treap priorities. No RNG state
+// or priority field is stored. Expected logarithmic height, not a hard bound.
+fn priority(mut id: Link) -> u64 {
+    id = (id ^ (id >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    id = (id ^ (id >> 27)).wrapping_mul(0x94d049bb133111eb);
+    id ^ (id >> 31)
 }
 
 pub(crate) struct RecordPages<T> {
-    pages: Vec<Page<T>>,
-    lengths: PageLengths,
-    // Native directory, one entry per owning page, never one per record.
-    directory: FxHashMap<u64, usize>,
+    pages: FxHashMap<Link, PageNode<T>>,
+    root: Link,
     spare: Vec<Vec<T>>,
     len: usize,
     live_capacity: usize,
@@ -109,7 +67,7 @@ pub(crate) struct RecordPages<T> {
 impl<T> Default for RecordPages<T> {
     fn default() -> Self {
         Self {
-            pages: Vec::new(), lengths: PageLengths::default(), directory: FxHashMap::default(), spare: Vec::new(),
+            pages: FxHashMap::default(), root: NIL, spare: Vec::new(),
             len: 0, live_capacity: 0, spare_capacity: 0,
         }
     }
@@ -119,25 +77,146 @@ impl<T> RecordPages<T> {
     pub(crate) fn len(&self) -> usize { self.len }
     pub(crate) fn is_empty(&self) -> bool { self.len == 0 }
 
-    fn locate(&self, index: usize) -> Option<(usize, usize)> {
+    fn weight(&self, id: Link) -> usize {
+        if id == NIL { 0 } else { self.pages[&id].subtree_len }
+    }
+
+    fn parent(&mut self, id: Link, parent: Link) {
+        if id != NIL { self.pages.get_mut(&id).expect("live node").parent = parent; }
+    }
+
+    fn set_child(&mut self, id: Link, side: usize, child: Link) {
+        self.pages.get_mut(&id).expect("live node").children[side] = child;
+        self.parent(child, id);
+    }
+
+    fn pull(&mut self, id: Link) {
+        let node = &self.pages[&id];
+        let len = node.records.len() + self.weight(node.children[0]) + self.weight(node.children[1]);
+        self.pages.get_mut(&id).unwrap().subtree_len = len;
+    }
+
+    fn pull_path(&mut self, mut id: Link) {
+        while id != NIL {
+            self.pull(id);
+            id = self.pages[&id].parent;
+        }
+    }
+
+    // Split only at a certified page boundary. The two returned roots
+    // are detached; all untouched nodes keep their original owners.
+    fn split(&mut self, root: Link, index: usize) -> (Link, Link) {
+        if root == NIL {
+            assert_eq!(index, 0);
+            return (NIL, NIL);
+        }
+        let node = &self.pages[&root];
+        let [left, right] = node.children;
+        let left_len = self.weight(left);
+        let end = left_len + node.records.len();
+        if index <= left_len {
+            let (a, b) = self.split(left, index);
+            self.set_child(root, 0, b);
+            self.pull(root);
+            self.parent(root, NIL);
+            self.parent(a, NIL);
+            (a, root)
+        } else {
+            assert!(index >= end, "split must be at a page boundary");
+            let (a, b) = self.split(right, index - end);
+            self.set_child(root, 1, a);
+            self.pull(root);
+            self.parent(root, NIL);
+            self.parent(b, NIL);
+            (root, b)
+        }
+    }
+
+    fn merge(&mut self, left: Link, right: Link) -> Link {
+        if left == NIL || right == NIL {
+            let root = if left == NIL { right } else { left };
+            self.parent(root, NIL);
+            return root;
+        }
+        let root = if priority(left) < priority(right) {
+            let tail = self.pages[&left].children[1];
+            let child = self.merge(tail, right);
+            self.set_child(left, 1, child);
+            self.pull(left);
+            left
+        } else {
+            let head = self.pages[&right].children[0];
+            let child = self.merge(left, head);
+            self.set_child(right, 0, child);
+            self.pull(right);
+            right
+        };
+        self.parent(root, NIL);
+        root
+    }
+
+    fn locate(&self, mut index: usize) -> Option<(Link, usize)> {
         if index >= self.len { return None; }
-        let (page, start) = self.lengths.seek(index);
-        Some((page, index - start))
+        let mut id = self.root;
+        while id != NIL {
+            let node = &self.pages[&id];
+            let left = self.weight(node.children[0]);
+            if index < left {
+                id = node.children[0];
+            } else if index - left < node.records.len() {
+                return Some((id, index - left));
+            } else {
+                index -= left + node.records.len();
+                id = node.children[1];
+            }
+        }
+        unreachable!("live length must resolve")
+    }
+
+    fn page_start(&self, mut id: Link) -> usize {
+        let mut start = self.weight(self.pages[&id].children[0]);
+        loop {
+            let parent = self.pages[&id].parent;
+            if parent == NIL { return start; }
+            let node = &self.pages[&parent];
+            if node.children[1] == id {
+                start += self.weight(node.children[0]) + node.records.len();
+            }
+            id = parent;
+        }
+    }
+
+    fn extreme(&self, mut id: Link, side: usize) -> Link {
+        if id == NIL { return NIL; }
+        loop {
+            let next = self.pages[&id].children[side];
+            if next == NIL { return id; }
+            id = next;
+        }
+    }
+
+    fn neighbor(&self, mut id: Link, side: usize) -> Link {
+        let child = self.pages[&id].children[side];
+        if child != NIL { return self.extreme(child, 1 - side); }
+        loop {
+            let parent = self.pages[&id].parent;
+            if parent == NIL { return NIL; }
+            if self.pages[&parent].children[1 - side] == id { return parent; }
+            id = parent;
+        }
     }
 
     pub(crate) fn identity(&self, index: usize) -> Option<RecordId> {
-        let (page, offset) = self.locate(index)?;
-        Some(RecordId::new(self.pages[page].id, offset))
+        let (id, offset) = self.locate(index)?;
+        Some(RecordId::new(id, offset))
     }
 
     pub(crate) fn resolve(&self, identity: RecordId) -> Option<(usize, &T)> {
         if identity == RecordId::AMBIGUOUS { return None; }
         let bits = identity.0.get();
-        let index = *self.directory.get(&(bits >> PAGE_BITS))?;
-        let page = self.pages.get(index)?;
-        let offset = (bits & SLOT_MASK) as usize;
-        let record = page.records.get(offset)?;
-        Some((self.lengths.prefix(index) + offset, record))
+        let id = bits >> PAGE_BITS;
+        let record = self.pages.get(&id)?.records.get((bits & SLOT_MASK) as usize)?;
+        Some((self.page_start(id) + (bits & SLOT_MASK) as usize, record))
     }
 
     pub(crate) fn position(&self, identity: RecordId) -> Option<usize> {
@@ -145,13 +224,13 @@ impl<T> RecordPages<T> {
     }
 
     pub(crate) fn get(&self, index: usize) -> Option<&T> {
-        let (page, offset) = self.locate(index)?;
-        self.pages[page].records.get(offset)
+        let (id, offset) = self.locate(index)?;
+        self.pages[&id].records.get(offset)
     }
 
     fn get_mut(&mut self, index: usize) -> Option<&mut T> {
-        let (page, offset) = self.locate(index)?;
-        self.pages[page].records.get_mut(offset)
+        let (id, offset) = self.locate(index)?;
+        self.pages.get_mut(&id)?.records.get_mut(offset)
     }
 
     pub(crate) fn contains_range(&self, range: &Range<usize>) -> bool {
@@ -160,43 +239,76 @@ impl<T> RecordPages<T> {
 
     pub(crate) fn range(&self, range: Range<usize>) -> impl Iterator<Item = &T> {
         assert!(self.contains_range(&range));
-        let (first, mut start) = self.lengths.seek(range.start);
-        let end = if range.is_empty() { first } else { self.lengths.seek(range.end - 1).0 + 1 };
-        self.pages[first..end].iter().flat_map(move |page| {
-            let page_start = start;
-            start += page.records.len();
-            let local_start = range.start.saturating_sub(page_start);
-            let local_end = range.end.min(start) - page_start;
-            page.records[local_start..local_end].iter()
-        })
+        let (first, offset) = if range.is_empty() { (NIL, 0) } else {
+            self.locate(range.start).expect("valid range")
+        };
+        std::iter::successors((first != NIL).then_some(first), move |&id| {
+            let next = self.neighbor(id, 1);
+            (next != NIL).then_some(next)
+        }).flat_map(move |id| self.pages[&id].records.iter()).skip(offset).take(range.len())
     }
 
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &T> {
-        self.pages.iter().flat_map(|page| page.records.iter())
+        PageIter {
+            store: self, front: self.extreme(self.root, 0), back: self.extreme(self.root, 1),
+            remaining: self.pages.len(),
+        }.flat_map(|node| node.records.iter())
     }
 
-    pub(crate) fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut T> {
-        self.pages.iter_mut().flat_map(|page| page.records.iter_mut())
+    // Only order-independent invalidation may use this API. Borrow the
+    // native owners directly rather than constructing a mutable order cache.
+    pub(crate) fn iter_mut_unordered(&mut self) -> impl Iterator<Item = &mut T> {
+        self.pages.values_mut().flat_map(|node| node.records.iter_mut())
+    }
+
+    fn insert_page(&mut self, index: usize, page: Page<T>) {
+        assert!(index <= self.len && !page.records.is_empty());
+        let id = page.id;
+        let len = page.records.len();
+        let capacity = page.records.capacity();
+        let root = self.root;
+        let (left, right) = self.split(root, index);
+        let previous = self.pages.insert(id, PageNode {
+            records: page.records, parent: NIL, children: [NIL; 2], subtree_len: len,
+        });
+        assert!(previous.is_none(), "duplicate native page id");
+        let head = self.merge(left, id);
+        self.root = self.merge(head, right);
+        self.len += len;
+        self.live_capacity += capacity;
+    }
+
+    fn remove_page(&mut self, id: Link) -> Page<T> {
+        let node = &self.pages[&id];
+        let parent = node.parent;
+        let [left, right] = node.children;
+        let merged = self.merge(left, right);
+        if parent == NIL {
+            self.root = merged;
+        } else {
+            let side = usize::from(self.pages[&parent].children[1] == id);
+            self.set_child(parent, side, merged);
+            self.pull_path(parent);
+        }
+        let node = self.pages.remove(&id).expect("live page");
+        self.len -= node.records.len();
+        self.live_capacity -= node.records.capacity();
+        Page { id, records: node.records }
     }
 
     fn push_page(&mut self, page: Page<T>) {
-        if page.records.is_empty() { return; }
-        self.len += page.records.len();
-        self.live_capacity += page.records.capacity();
-        self.lengths.push(page.records.len());
-        let previous = self.directory.insert(page.id, self.pages.len());
-        debug_assert!(previous.is_none());
-        self.pages.push(page);
+        if !page.records.is_empty() { self.insert_page(self.len, page); }
     }
 
     pub(crate) fn push(&mut self, record: T) {
-        if let Some(page) = self.pages.last_mut()
-            && page.records.len() < PAGE_SIZE
-            && page.records.len() < page.records.capacity()
+        let tail = self.extreme(self.root, 1);
+        if let Some(node) = self.pages.get_mut(&tail)
+            && node.records.len() < PAGE_SIZE
+            && node.records.len() < node.records.capacity()
         {
-            page.records.push(record);
+            node.records.push(record);
             self.len += 1;
-            self.lengths.extend_last(1);
+            self.pull_path(tail);
             return;
         }
         let mut records = match self.spare.pop() {
@@ -212,27 +324,23 @@ impl<T> RecordPages<T> {
 
     pub(crate) fn truncate(&mut self, len: usize) {
         if len >= self.len { return; }
-        while self.pages.last().is_some_and(|page| self.len - page.records.len() >= len) {
-            let page = self.pages.pop().unwrap();
-            self.len -= page.records.len();
-            self.lengths.truncate(self.pages.len());
-            self.directory.remove(&page.id);
-            let mut records = page.records;
-            self.live_capacity -= records.capacity();
+        while self.len > len {
+            let tail = self.extreme(self.root, 1);
+            let count = self.pages[&tail].records.len();
+            if self.len - count < len {
+                let removed = self.len - len;
+                self.pages.get_mut(&tail).unwrap().records.truncate(count - removed);
+                self.len = len;
+                self.pull_path(tail);
+                break;
+            }
+            let mut records = self.remove_page(tail).records;
             records.clear();
-            // Cut pages are exact-sized. Recycling tiny fragments as
-            // construction pages would permanently fragment the next frame.
             if records.capacity() >= PAGE_SIZE {
                 self.spare_capacity += records.capacity();
                 self.spare.push(records);
             }
         }
-        if let Some(page) = self.pages.last_mut() {
-            let removed = self.len - len;
-            page.records.truncate(page.records.len() - removed);
-            self.lengths.shrink_last(removed);
-        }
-        self.len = len;
     }
 
     pub(crate) fn clear(&mut self) { self.truncate(0); }
@@ -243,14 +351,12 @@ impl<T> RecordPages<T> {
 
     pub(super) fn retained_inline_bytes(&self) -> usize {
         self.capacity().saturating_mul(std::mem::size_of::<T>())
-            .saturating_add(self.pages.capacity().saturating_mul(std::mem::size_of::<Page<T>>()))
-            .saturating_add(self.lengths.sums.capacity().saturating_mul(std::mem::size_of::<usize>()))
+            .saturating_add(self.pages.capacity().saturating_mul(std::mem::size_of::<(Link, PageNode<T>)>()))
             .saturating_add(self.spare.capacity().saturating_mul(std::mem::size_of::<Vec<T>>()))
-            .saturating_add(self.directory.capacity().saturating_mul(std::mem::size_of::<(u64, usize)>()))
     }
 
-    // Only unused construction allocations may be released here. Shrinking
-    // a live page would invalidate its physical identity.
+    // Rehashing can move descriptors, never the owned record allocations
+    // or the globally unique links used to address them.
     pub(crate) fn shrink_to(&mut self, floor: usize) {
         let mut capacity = self.capacity();
         while let Some(last) = self.spare.last() {
@@ -260,8 +366,6 @@ impl<T> RecordPages<T> {
             capacity -= released;
         }
         self.pages.shrink_to_fit();
-        self.lengths.sums.shrink_to_fit();
-        self.directory.shrink_to_fit();
         self.spare.shrink_to_fit();
     }
 
@@ -270,6 +374,35 @@ impl<T> RecordPages<T> {
         if self.capacity() > target.saturating_mul(multiplier) {
             self.shrink_to(target);
         }
+    }
+}
+
+struct PageIter<'a, T> {
+    store: &'a RecordPages<T>,
+    front: Link,
+    back: Link,
+    remaining: usize,
+}
+
+impl<'a, T> Iterator for PageIter<'a, T> {
+    type Item = &'a PageNode<T>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 { return None; }
+        let id = self.front;
+        self.front = self.store.neighbor(id, 1);
+        self.remaining -= 1;
+        Some(&self.store.pages[&id])
+    }
+}
+
+impl<T> DoubleEndedIterator for PageIter<'_, T> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 { return None; }
+        let id = self.back;
+        self.back = self.store.neighbor(id, 0);
+        self.remaining -= 1;
+        Some(&self.store.pages[&id])
     }
 }
 
@@ -300,44 +433,49 @@ impl<T> FromIterator<T> for RecordPages<T> {
 
 struct Transfer<T> {
     replacement: bool,
-    retired: bool,
+    page: Link,
     source_start: usize,
     len: usize,
-    // None transfers the entire original page allocation.
+    // None retires a record. Otherwise insert at this destination.
+    target: Option<usize>,
+    // None transfers an entire physical page.
     cut: Option<Vec<T>>,
 }
 
-#[derive(Default)]
-struct Position { page: usize, offset: usize, logical: usize }
-
-impl Position {
-    fn prepare<T>(
-        &mut self, source: &RecordPages<T>, end: usize, replacement: bool,
-        retired: bool, transfers: &mut Vec<Transfer<T>>,
-    ) -> Option<()> {
-        if end < self.logical || end > source.len { return None; }
-        while self.logical < end {
-            let page = source.pages.get(self.page)?;
-            let available = page.records.len().checked_sub(self.offset)?;
-            let len = available.min(end - self.logical);
-            let cut = if self.offset == 0 && len == available {
-                None
-            } else {
-                let mut records = Vec::new();
-                records.try_reserve_exact(len).ok()?;
-                Some(records)
-            };
-            transfers.try_reserve(1).ok()?;
-            transfers.push(Transfer { replacement, retired, source_start: self.logical, len, cut });
-            self.logical += len;
-            self.offset += len;
-            if self.offset == page.records.len() {
-                self.page += 1;
-                self.offset = 0;
-            }
+/// Prepare only cut or retired old pages and entering scratch ranges.
+/// Whole retained pages are skipped by a pair of native tree seeks.
+fn prepare_range<T>(
+    source: &RecordPages<T>, range: Range<usize>, replacement: bool,
+    target: Option<usize>, transfers: &mut Vec<Transfer<T>>,
+) -> Option<()> {
+    let mut cursor = range.start;
+    while cursor < range.end {
+        let (page, offset) = source.locate(cursor)?;
+        let count = source.pages.get(&page)?.records.len();
+        let len = (count - offset).min(range.end - cursor);
+        let whole = offset == 0 && len == count;
+        if whole && !replacement && target.is_some() {
+            // Jump over the entire stable run, retaining at most the
+            // partial right boundary for physical cutting.
+            let (last, local) = source.locate(range.end - 1)?;
+            let last_count = source.pages.get(&last)?.records.len();
+            cursor = if local + 1 == last_count { range.end } else { range.end - local - 1 };
+            continue;
         }
-        Some(())
+        let cut = if whole { None } else {
+            let mut records = Vec::new();
+            records.try_reserve_exact(len).ok()?;
+            Some(records)
+        };
+        let destination = match target {
+            Some(start) => Some(start.checked_add(cursor - range.start)?),
+            None => None,
+        };
+        transfers.try_reserve(1).ok()?;
+        transfers.push(Transfer { replacement, page, source_start: cursor, len, target: destination, cut });
+        cursor += len;
     }
+    Some(())
 }
 
 struct Source<T> {
@@ -346,33 +484,12 @@ struct Source<T> {
 }
 
 impl<T> Source<T> {
-    fn take(source: &mut RecordPages<T>) -> Self {
-        source.len = 0;
-        source.live_capacity = 0;
-        source.directory.clear();
-        source.lengths.truncate(0);
-        Self { pages: std::mem::take(&mut source.pages).into_iter(), cut: None }
-    }
-
-    /// Detach only descriptors at or after the first edited page. The
-    /// stable prefix keeps its native directory entries and allocations.
-    fn take_suffix(source: &mut RecordPages<T>, prefix_pages: usize, mut scratch: Vec<Page<T>>) -> Self {
-        debug_assert!(scratch.is_empty() && scratch.capacity() >= source.pages.len() - prefix_pages);
-        for page in source.pages.drain(prefix_pages..) {
-            let removed = source.directory.remove(&page.id);
-            debug_assert!(removed.is_some());
-            source.live_capacity -= page.records.capacity();
-            scratch.push(page);
-        }
-        source.lengths.truncate(prefix_pages);
-        source.len = source.lengths.prefix(prefix_pages);
-        Self { pages: scratch.into_iter(), cut: None }
-    }
-
     fn transfer(&mut self, transfer: Transfer<T>) -> Page<T> {
         if let Some(mut records) = transfer.cut {
             if self.cut.is_none() {
-                self.cut = Some(self.pages.next().expect("prepared page").records.into_iter());
+                let page = self.pages.next().expect("prepared page");
+                assert_eq!(page.id, transfer.page);
+                self.cut = Some(page.records.into_iter());
             }
             let source = self.cut.as_mut().unwrap();
             records.extend(source.by_ref().take(transfer.len));
@@ -382,26 +499,24 @@ impl<T> Source<T> {
         } else {
             assert!(self.cut.is_none());
             let page = self.pages.next().expect("prepared whole page");
+            assert_eq!(page.id, transfer.page);
             assert_eq!(page.records.len(), transfer.len);
             page
         }
     }
 }
 
-/// Prepared native adoption. The committed owner is never mutated during
-/// admission, and all cut-page and descriptor allocations precede the
-/// publication lease. Retirement stays in the same owning page format.
+/// Preparation never changes live record ownership. Only affected pages
+/// enter scratch; stable runs are not enumerated, detached or registered.
 pub(in crate::window) struct RecordOwnerSplice<'a, T> {
     plan: &'a RecordSplicePlan,
     in_place: bool,
     transfers: Vec<Transfer<T>>,
-    // Whole pages strictly before the first edit need no transfer or
-    // directory publication. Scratch holds only detached suffix descriptors.
-    prefix_pages: usize,
-    suffix_scratch: Vec<Page<T>>,
-    // Only surviving pieces of physically cut old pages need new slot IDs.
+    old_ids: Vec<Link>,
+    replacement_ids: Vec<Link>,
+    old_scratch: Vec<Page<T>>,
+    replacement_scratch: Vec<Page<T>>,
     relocated: Vec<Range<usize>>,
-    destination: RecordPages<T>,
     retired: RecordPages<T>,
 }
 
@@ -410,65 +525,56 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
         plan: &'a RecordSplicePlan, old: &mut RecordPages<T>, replacement: &RecordPages<T>,
     ) -> Option<Self> {
         if !plan.can_move_owners(old.len(), replacement.len()) { return None; }
-        // Unique replacement ownership was certified above. Even when
-        // scratch contains unused records, equal-length edits can exchange
-        // just their selected slots; the remaining scratch owners retire
-        // with the replaced owners. No committed page changes identity.
-        let in_place = plan.edits.iter().all(|edit|
-            edit.old.len() == edit.replacement.len()
-        );
+        let in_place = plan.edits.iter().all(|edit| edit.old.len() == edit.replacement.len());
         let mut result = Self {
-            plan, in_place, transfers: Vec::new(), prefix_pages: 0,
-            suffix_scratch: Vec::new(), relocated: Vec::new(),
-            destination: RecordPages::default(), retired: RecordPages::default(),
+            plan, in_place, transfers: Vec::new(), old_ids: Vec::new(), replacement_ids: Vec::new(),
+            old_scratch: Vec::new(), replacement_scratch: Vec::new(), relocated: Vec::new(),
+            retired: RecordPages::default(),
         };
-        if in_place || plan.edits.is_empty() { return Some(result); }
-        let first_edit = plan.edits.first()?.old.start;
-        let (prefix_pages, prefix_len) = old.lengths.seek(first_edit);
-        result.prefix_pages = prefix_pages;
-        let mut old_position = Position { page: prefix_pages, offset: 0, logical: prefix_len };
-        let mut new_position = Position::default();
-        let mut valid = Some(());
-        plan.visit_ranges(|source, range| {
-            if valid.is_none() { return; }
-            let (position, store, replacement, range) = match source {
-                SpliceSource::Retained => (
-                    &mut old_position, &*old, false,
-                    range.start.max(prefix_len)..range.end.max(prefix_len),
-                ),
-                SpliceSource::Replacement => (&mut new_position, replacement, true, range),
-            };
-            valid = position.prepare(store, range.start, replacement, true, &mut result.transfers)
-                .and_then(|_| position.prepare(store, range.end, replacement, false, &mut result.transfers));
-        });
-        valid?;
-        old_position.prepare(old, old.len(), false, true, &mut result.transfers)?;
-        new_position.prepare(replacement, replacement.len(), true, true, &mut result.transfers)?;
-        let retired_count = result.transfers.iter().filter(|transfer| transfer.retired).count();
-        let adopted_count = result.transfers.len() - retired_count;
-        if prefix_pages == 0 {
-            result.destination.pages.try_reserve_exact(adopted_count).ok()?;
-            result.destination.lengths.sums.try_reserve_exact(adopted_count).ok()?;
-            result.destination.directory.try_reserve(adopted_count).ok()?;
-        } else {
-            // Reserve before publication. The old directory is retained;
-            // allow for every suffix insertion even if removals leave
-            // tombstones. No allocation is required for the detached pages.
-            result.suffix_scratch.try_reserve_exact(old.pages.len() - prefix_pages).ok()?;
-            let final_pages = prefix_pages.checked_add(adopted_count)?;
-            old.pages.try_reserve(final_pages.saturating_sub(old.pages.len())).ok()?;
-            old.lengths.sums.try_reserve(final_pages.saturating_sub(old.lengths.sums.len())).ok()?;
-            old.directory.try_reserve(adopted_count).ok()?;
-        }
-        result.retired.pages.try_reserve_exact(retired_count).ok()?;
-        result.retired.lengths.sums.try_reserve_exact(retired_count).ok()?;
-        result.retired.directory.try_reserve(retired_count).ok()?;
-        for transfer in &result.transfers {
-            if !transfer.replacement && !transfer.retired && transfer.cut.is_some() {
-                result.relocated.try_reserve(1).ok()?;
-                result.relocated.push(transfer.source_start..transfer.source_start + transfer.len);
+        if in_place { return Some(result); }
+        let mut old_cursor = 0;
+        let mut replacement_cursor = 0;
+        let mut target = 0usize;
+        for edit in &plan.edits {
+            prepare_range(old, old_cursor..edit.old.start, false, Some(target), &mut result.transfers)?;
+            target = target.checked_add(edit.old.start - old_cursor)?;
+            prepare_range(old, edit.old.clone(), false, None, &mut result.transfers)?;
+            old_cursor = edit.old.end;
+            // Empty replacement checkpoints need not be monotonic and
+            // do not consume any scratch owners.
+            if !edit.replacement.is_empty() {
+                prepare_range(replacement, replacement_cursor..edit.replacement.start, true, None, &mut result.transfers)?;
+                prepare_range(replacement, edit.replacement.clone(), true, Some(target), &mut result.transfers)?;
+                replacement_cursor = edit.replacement.end;
+                target = target.checked_add(edit.replacement.len())?;
             }
         }
+        prepare_range(old, old_cursor..old.len(), false, Some(target), &mut result.transfers)?;
+        prepare_range(replacement, replacement_cursor..replacement.len(), true, None, &mut result.transfers)?;
+        let mut retired_count = 0;
+        let mut adopted_count = 0;
+        for transfer in &result.transfers {
+            let ids = if transfer.replacement { &mut result.replacement_ids } else { &mut result.old_ids };
+            if ids.last() != Some(&transfer.page) {
+                ids.try_reserve(1).ok()?;
+                ids.push(transfer.page);
+            }
+            if transfer.target.is_none() {
+                retired_count += 1;
+            } else {
+                adopted_count += 1;
+                if !transfer.replacement && transfer.cut.is_some() {
+                    result.relocated.try_reserve(1).ok()?;
+                    result.relocated.push(transfer.source_start..transfer.source_start + transfer.len);
+                }
+            }
+        }
+        // Overreserve against the pre-removal map so publication does not
+        // allocate, even if hash-table deletion leaves tombstones.
+        old.pages.try_reserve(adopted_count).ok()?;
+        result.retired.pages.try_reserve(retired_count).ok()?;
+        result.old_scratch.try_reserve_exact(result.old_ids.len()).ok()?;
+        result.replacement_scratch.try_reserve_exact(result.replacement_ids.len()).ok()?;
         Some(result)
     }
 
@@ -481,7 +587,7 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
         mut self, old: &mut RecordPages<T>, replacement: &mut RecordPages<T>,
     ) -> RecordPages<T> {
         assert!(self.plan.can_move_owners(old.len(), replacement.len()));
-        if self.in_place || self.plan.edits.is_empty() {
+        if self.in_place {
             for edit in &self.plan.edits {
                 for (old_index, new_index) in edit.old.clone().zip(edit.replacement.clone()) {
                     std::mem::swap(&mut old[old_index], &mut replacement[new_index]);
@@ -489,32 +595,25 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
             }
             return std::mem::take(replacement);
         }
-        let mut old_source = if self.prefix_pages == 0 {
-            Source::take(old)
-        } else {
-            Source::take_suffix(old, self.prefix_pages, std::mem::take(&mut self.suffix_scratch))
-        };
-        let mut new_source = Source::take(replacement);
+        // Remove affected old pages before inserting any new positions.
+        // Remaining pages already have their final relative order.
+        for id in self.old_ids { self.old_scratch.push(old.remove_page(id)); }
+        for id in self.replacement_ids { self.replacement_scratch.push(replacement.remove_page(id)); }
+        let mut old_source = Source { pages: self.old_scratch.into_iter(), cut: None };
+        let mut new_source = Source { pages: self.replacement_scratch.into_iter(), cut: None };
         for transfer in self.transfers {
             let source = if transfer.replacement { &mut new_source } else { &mut old_source };
-            let destination = if transfer.retired {
-                &mut self.retired
-            } else if self.prefix_pages == 0 {
-                &mut self.destination
+            let target = transfer.target;
+            let page = source.transfer(transfer);
+            if let Some(index) = target {
+                old.insert_page(index, page);
             } else {
-                &mut *old
-            };
-            destination.push_page(source.transfer(transfer));
+                self.retired.push_page(page);
+            }
         }
         assert!(old_source.cut.is_none() && old_source.pages.len() == 0);
         assert!(new_source.cut.is_none() && new_source.pages.len() == 0);
-        if self.prefix_pages == 0 {
-            old.pages = self.destination.pages;
-            old.lengths = self.destination.lengths;
-            old.directory = self.destination.directory;
-            old.len = self.destination.len;
-            old.live_capacity = self.destination.live_capacity;
-        }
+        debug_assert!(replacement.is_empty());
         debug_assert_eq!(old.len(), self.plan.len());
         self.retired
     }
@@ -531,52 +630,76 @@ mod tests {
     }
 
     fn assert_capacity<T>(records: &RecordPages<T>) {
-        assert_eq!(records.lengths.sums.len(), records.pages.len());
-        let mut start = 0;
-        for (index, page) in records.pages.iter().enumerate() {
-            assert_eq!(records.lengths.prefix(index), start);
-            assert_eq!(records.lengths.seek(start), (index, start));
-            assert_eq!(records.lengths.seek(start + page.records.len() - 1), (index, start));
-            start += page.records.len();
+        fn validate<T>(store: &RecordPages<T>, id: Link, parent: Link, count: &mut usize) -> usize {
+            if id == NIL { return 0; }
+            *count += 1;
+            assert!(*count <= store.pages.len(), "acyclic owner tree");
+            let node = &store.pages[&id];
+            assert_eq!(node.parent, parent);
+            assert!(!node.records.is_empty());
+            for child in node.children {
+                assert!(child == NIL || priority(id) < priority(child));
+            }
+            let len = node.records.len() + validate(store, node.children[0], id, count)
+                + validate(store, node.children[1], id, count);
+            assert_eq!(node.subtree_len, len);
+            len
         }
-        assert_eq!(records.lengths.prefix(records.pages.len()), records.len());
-        assert_eq!(records.lengths.seek(records.len()), (records.pages.len(), records.len()));
-        assert_eq!(records.capacity(), records.pages.iter()
+        let mut count = 0;
+        assert_eq!(validate(records, records.root, NIL, &mut count), records.len());
+        assert_eq!(count, records.pages.len());
+        for i in 0..records.len() {
+            let id = records.identity(i).unwrap();
+            assert_eq!(records.position(id), Some(i));
+        }
+        assert_eq!(records.capacity(), records.pages.values()
             .map(|page| page.records.capacity()).chain(records.spare.iter().map(Vec::capacity))
             .sum::<usize>());
     }
 
     #[test]
-    fn page_length_aggregates_match_every_checkpoint_and_keep_prefix_unchanged() {
-        let mut tree = PageLengths::default();
-        let mut sizes = Vec::new();
-        for i in 0..130 {
-            let size = (i * 17 % 32) + 1;
-            let before = tree.sums.clone();
-            tree.push(size);
-            assert_eq!(&tree.sums[..i], before.as_slice());
-            sizes.push(size);
-            for count in 0..=sizes.len() {
-                assert_eq!(tree.prefix(count), sizes[..count].iter().sum::<usize>());
-            }
+    fn dynamic_page_insertion_and_removal_preserve_all_unrelated_owners() {
+        let mut records: RecordPages<_> = (0..4096).collect();
+        let ids: Vec<_> = (0..4096).map(|i| records.identity(i).unwrap()).collect();
+        let addresses: Vec<_> = records.iter().map(|value| value as *const i32).collect();
+        let id = next_page_id();
+        records.insert_page(2048, Page { id, records: vec![-1, -2, -3] });
+        assert_capacity(&records);
+        for i in 0..4096 {
+            let position = i + if i >= 2048 { 3 } else { 0 };
+            assert_eq!(records.position(ids[i]), Some(position));
+            assert_eq!(&records[position] as *const i32, addresses[i]);
         }
-        for (index, size) in sizes.iter().copied().enumerate() {
-            let start = tree.prefix(index);
-            for position in start..start + size {
-                assert_eq!(tree.seek(position), (index, start));
-            }
+        assert_eq!(records.range(2046..2053).copied().collect::<Vec<_>>(),
+            vec![2046, 2047, -1, -2, -3, 2048, 2049]);
+        assert_eq!(records.iter().rev().next(), Some(&4095));
+        assert_eq!(records.remove_page(id).records, vec![-1, -2, -3]);
+        assert_eq!(records.iter().copied().collect::<Vec<_>>(), (0..4096).collect::<Vec<_>>());
+        assert_capacity(&records);
+    }
+
+    #[test]
+    fn sparse_splice_never_transfers_stable_middle_or_suffix_pages() {
+        let mut old: RecordPages<_> = (0..8192).collect();
+        let mut new: RecordPages<_> = (9000..9008).collect();
+        let stable: Vec<_> = [0, 1024, 4096, 8191].into_iter()
+            .map(|i| (i, old.identity(i).unwrap(), &old[i] as *const i32)).collect();
+        let plan = RecordSplicePlan::new(8192, 8, &[(35..37, 1..5), (7000..7001, 5..6)]).unwrap();
+        let candidate = RecordOwnerSplice::prepare(&plan, &mut old, &new).unwrap();
+        assert_eq!(candidate.old_ids.len(), 2);
+        assert!(candidate.transfers.len() <= 10);
+        let retired = candidate.adopt(&mut old, &mut new);
+        let expected: Vec<_> = (0..35).chain(9001..9005).chain(37..7000)
+            .chain(9005..9006).chain(7001..8192).collect();
+        assert_eq!(old.iter().copied().collect::<Vec<_>>(), expected);
+        for (i, id, address) in stable {
+            let position = i + if i >= 37 { 2 } else { 0 };
+            assert_eq!(old.position(id), Some(position));
+            assert_eq!(&old[position] as *const i32, address);
         }
-        let count = sizes.len();
-        let prefix = tree.sums[..count - 1].to_vec();
-        tree.extend_last(7);
-        assert_eq!(&tree.sums[..count - 1], prefix.as_slice());
-        assert_eq!(tree.prefix(count), sizes.iter().sum::<usize>() + 7);
-        tree.shrink_last(7);
-        assert_eq!(tree.prefix(count), sizes.iter().sum::<usize>());
-        tree.truncate(65);
-        assert_eq!(tree.prefix(65), sizes[..65].iter().sum::<usize>());
-        tree.push(13);
-        assert_eq!(tree.prefix(66), sizes[..65].iter().sum::<usize>() + 13);
+        assert_capacity(&old);
+        assert_capacity(&retired);
+        assert!(new.is_empty());
     }
 
     #[test]
@@ -627,10 +750,10 @@ mod tests {
         let prefix: Vec<_> = (0..992).map(|index| (old.identity(index).unwrap(), &old[index] as *const Owner)).collect();
         let plan = RecordSplicePlan::new(1024, 8, &[(1000..1002, 1..6)]).unwrap();
         let candidate = RecordOwnerSplice::prepare(&plan, &mut old, &new).unwrap();
-        assert_eq!(candidate.prefix_pages, 31);
+        assert_eq!(candidate.old_ids.len(), 1);
         assert!(candidate.transfers.iter().filter(|transfer| !transfer.replacement)
             .all(|transfer| transfer.source_start >= 992));
-        assert!(candidate.destination.pages.is_empty());
+        assert_eq!(candidate.old_ids[0], old.identity(1000).unwrap().0.get() >> PAGE_BITS);
         drop(candidate);
         assert_eq!(old.len(), 1024);
         assert_eq!(drops.get(), 0);
@@ -658,7 +781,7 @@ mod tests {
         let ids: Vec<_> = (0..67).map(|i| old.identity(i).unwrap()).collect();
         let plan = RecordSplicePlan::new(67, 5, &[(67..67, 1..4)]).unwrap();
         let candidate = RecordOwnerSplice::prepare(&plan, &mut old, &new).unwrap();
-        assert_eq!(candidate.prefix_pages, 3);
+        assert!(candidate.old_ids.is_empty());
         assert!(candidate.transfers.iter().all(|transfer| transfer.replacement));
         let retired = candidate.adopt(&mut old, &mut new);
         assert_eq!(old.iter().copied().collect::<Vec<_>>(), (0..67).chain(101..104).collect::<Vec<_>>());

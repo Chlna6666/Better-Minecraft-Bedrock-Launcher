@@ -276,7 +276,7 @@ impl BoundaryScrollMove {
         view.stale_input = self.member.stale_input;
         // As in ordinary placement, an enclosing View's old position
         // proof may not be used to splice its moved native content.
-        for record in frame.view_retention_records.iter_mut().filter_map(|slot| slot.record.as_mut()) {
+        for record in frame.view_retention_records.iter_mut_unordered().filter_map(|slot| slot.record.as_mut()) {
             if (record.paint_range.start.scene_index..record.paint_range.end.scene_index).contains(&marker) {
                 record.splice_safe = false;
             }
@@ -683,7 +683,7 @@ impl Window {
                 Rc::make_mut(&mut record.context).element_offset += member.delta;
                 record.splice_safe = false;
             } else {
-                for record in frame.view_retention_records.iter_mut().filter_map(|entry| entry.record.as_mut()) {
+                for record in frame.view_retention_records.iter_mut_unordered().filter_map(|entry| entry.record.as_mut()) {
                     if (record.paint_range.start.scene_index..record.paint_range.end.scene_index).contains(&member.marker) {
                         record.splice_safe = false;
                     }
