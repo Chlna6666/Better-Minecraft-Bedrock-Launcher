@@ -5,50 +5,69 @@ use crate::ui::components::dropdown::{Dropdown, DropdownOption};
 use crate::ui::components::scroll::ScrollableElement as _;
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
-use crate::ui::views::download::state::DownloadPageState;
+use crate::ui::views::download::state::{DownloadPageState, ModSort};
 use gpui::*;
 
-type ModPanelRenderSignature = (
-    u64,
-    usize,
-    String,
-    String,
-    SharedString,
-    SharedString,
-    SharedString,
-    usize,
-    usize,
-);
+const STARS_WIDTH: f32 = 76.;
+const DOWNLOADS_WIDTH: f32 = 96.;
+const UPDATED_WIDTH: f32 = 106.;
+const ACTION_WIDTH: f32 = 68.;
+const DOWNLOAD_THRESHOLDS: [u64; 5] = [0, 100, 500, 1000, 10000];
+const STAR_THRESHOLDS: [u32; 5] = [0, 5, 10, 25, 50];
+
+#[derive(Clone, Eq, PartialEq)]
+struct CatalogQuery {
+    revision: u64,
+    search: SharedString,
+    loader: SharedString,
+    loader_version: SharedString,
+    sort: ModSort,
+    descending: bool,
+    min_downloads: u64,
+    min_stars: u32,
+}
 
 #[derive(Default)]
 pub(in crate::ui::views) struct ModPanelRenderCache {
-    last_signature: Option<ModPanelRenderSignature>,
-    total_mods: usize,
-    total_pages: usize,
-    page_index: usize,
-    page_mods: Vec<LeviLaminaModEntry>,
+    query: Option<CatalogQuery>,
+    indices: Vec<usize>,
 }
 
-fn build_mod_panel_render_signature(state: &DownloadPageState) -> ModPanelRenderSignature {
-    (
-        state.levilauncher_catalog_revision,
-        state.levilauncher_all_mods.len(),
-        state
-            .levilauncher_all_mods
-            .first()
-            .map(|m| m.package_id.clone())
-            .unwrap_or_default(),
-        state
-            .levilauncher_all_mods
-            .last()
-            .map(|m| m.package_id.clone())
-            .unwrap_or_default(),
-        state.search_query.clone(),
-        state.levilauncher_selected_loader.clone(),
-        state.levilauncher_selected_loader_version.clone(),
-        state.levilauncher_page_index,
-        state.levilauncher_page_size,
-    )
+impl CatalogQuery {
+    fn from_state(state: &DownloadPageState) -> Self {
+        Self {
+            revision: state.levilauncher_catalog_revision,
+            search: state.search_query.clone(),
+            loader: state.levilauncher_selected_loader.clone(),
+            loader_version: state.levilauncher_selected_loader_version.clone(),
+            sort: state.levilauncher_sort,
+            descending: state.levilauncher_sort_descending,
+            min_downloads: state.levilauncher_min_downloads,
+            min_stars: state.levilauncher_min_stars,
+        }
+    }
+}
+
+fn compare_entries(
+    a: &LeviLaminaModEntry,
+    b: &LeviLaminaModEntry,
+    sort: ModSort,
+    descending: bool,
+) -> std::cmp::Ordering {
+    let order = match sort {
+        ModSort::Name => a.name.cmp(&b.name),
+        ModSort::Stars => a.stargazer_count.cmp(&b.stargazer_count),
+        ModSort::Downloads => a.downloads.cmp(&b.downloads),
+        ModSort::Updated => a.updated_at.cmp(&b.updated_at),
+    };
+    (if descending { order.reverse() } else { order })
+        .then_with(|| a.name.cmp(&b.name))
+        .then_with(|| a.package_id.cmp(&b.package_id))
+}
+
+fn reset_page(state: &mut DownloadPageState) {
+    state.levilauncher_page_index = 0;
+    state.levilauncher_scroll.set_offset(point(px(0.), px(0.)));
 }
 
 fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
@@ -65,61 +84,50 @@ fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
-fn rebuild_mod_panel_render_cache(
-    state: &DownloadPageState,
-    signature: ModPanelRenderSignature,
-) -> ModPanelRenderCache {
-    let query = state.search_query.trim().to_ascii_lowercase();
-    let loader_type = state.levilauncher_selected_loader.as_ref();
-    let loader_ver = state.levilauncher_selected_loader_version.as_ref();
-
-    let matches = |m: &&LeviLaminaModEntry| {
-        if !query.is_empty()
-            && !contains_ignore_ascii_case(&m.name, &query)
-            && !contains_ignore_ascii_case(&m.description, &query)
-            && !contains_ignore_ascii_case(&m.package_id, &query)
-        {
-            return false;
-        }
-        // Index game versions are a broad filter only; actual variant dependencies
-        // are verified when opening the detail. No per-project HTTP fan-out.
-        if !mod_matches_loader_version(m, loader_type, "") {
-            return false;
-        }
-        if loader_ver.is_empty() || matches!(loader_ver, "全部" | "全部版本" | "All") || m.game_versions.is_empty() {
-            return true;
-        }
-        let support = &state.levilamina_support;
-        if !support.versions.values().any(|versions| versions.iter().any(|v| v == loader_ver)) {
-            return true;
-        }
-        m.game_versions.iter().any(|game| support.supports_loader(game, loader_ver))
+fn rebuild_catalog(state: &DownloadPageState, query: &CatalogQuery, indices: &mut Vec<usize>) {
+    let search = query.search.trim().to_ascii_lowercase();
+    let loader = query.loader.as_ref();
+    let version = query.loader_version.as_ref();
+    // Index game versions are hints, not install-time compatibility proofs.
+    // Match their numeric prefix against every exact supported build.
+    let numeric = |value: &str| -> Option<Vec<u32>> {
+        value.split('.').map(|part| part.parse().ok()).collect()
     };
-
-    let total_mods = state.levilauncher_all_mods.iter().filter(matches).count();
-    let page_size = state.levilauncher_page_size.max(1);
-    let total_pages = (total_mods + page_size - 1) / page_size;
-    let page_index = state
-        .levilauncher_page_index
-        .min(total_pages.saturating_sub(1));
-
-    let start_idx = page_index * page_size;
-    let page_mods = state
-        .levilauncher_all_mods
-        .iter()
-        .filter(matches)
-        .skip(start_idx)
-        .take(page_size)
-        .cloned()
-        .collect();
-
-    ModPanelRenderCache {
-        last_signature: Some(signature),
-        total_mods,
-        total_pages,
-        page_index,
-        page_mods,
-    }
+    let supported = state.levilamina_support.versions.iter()
+        .filter(|(_, releases)| releases.iter().any(|release| release == version))
+        .filter_map(|(game, _)| numeric(game))
+        .collect::<Vec<_>>();
+    indices.clear();
+    indices.extend(state.levilauncher_all_mods.iter().enumerate().filter_map(|(index, m)| {
+        if m.downloads < query.min_downloads || m.stargazer_count < query.min_stars {
+            return None;
+        }
+        if !search.is_empty()
+            && !contains_ignore_ascii_case(&m.name, &search)
+            && !contains_ignore_ascii_case(&m.description, &search)
+            && !contains_ignore_ascii_case(&m.package_id, &search)
+            && !m.tags.iter().any(|tag| contains_ignore_ascii_case(tag, &search))
+        {
+            return None;
+        }
+        if !mod_matches_loader_version(m, loader, "") {
+            return None;
+        }
+        if !supported.is_empty() && !m.game_versions.is_empty()
+            && !m.game_versions.iter().filter_map(|game| numeric(game)).any(|game| {
+                supported.iter().any(|build| build.starts_with(&game))
+            })
+        {
+            return None;
+        }
+        Some(index)
+    }));
+    indices.sort_unstable_by(|&a, &b| compare_entries(
+        &state.levilauncher_all_mods[a],
+        &state.levilauncher_all_mods[b],
+        query.sort,
+        query.descending,
+    ));
 }
 
 pub(super) fn render_mod_panel(
@@ -147,46 +155,40 @@ pub(super) fn render_mod_panel(
         }
     }
 
-    let render_signature =
-        cx.read_global(|state: &DownloadPageState, _cx| build_mod_panel_render_signature(state));
-    if cache.last_signature.as_ref() != Some(&render_signature) {
-        *cache = cx.read_global(|state: &DownloadPageState, _cx| {
-            rebuild_mod_panel_render_cache(state, render_signature.clone())
-        });
+    let state = cx.global::<DownloadPageState>();
+    let query = CatalogQuery::from_state(state);
+    if cache.query.as_ref() != Some(&query) {
+        rebuild_catalog(state, &query, &mut cache.indices);
+        cache.query = Some(query);
     }
 
-    let state = cx.global::<DownloadPageState>();
-    let total_mods = cache.total_mods;
-    let total_pages = cache.total_pages;
-    let page_index = cache.page_index;
-    let loader_type = state.levilauncher_selected_loader.as_ref();
-    let loader_ver = state.levilauncher_selected_loader_version.as_ref();
-
+    let total_mods = cache.indices.len();
+    let page_size = state.levilauncher_page_size.max(1);
+    let total_pages = total_mods.div_ceil(page_size);
+    let page_index = state.levilauncher_page_index.min(total_pages.saturating_sub(1));
+    let start = page_index * page_size;
+    let end = (start + page_size).min(total_mods);
     let main_content = if total_mods == 0 {
         render_empty_state(colors, &i18n)
     } else {
-        render_mod_grid(colors, &cache.page_mods, state, &i18n, image_cache)
+        render_list(colors, state, &cache.indices[start..end], image_cache)
     };
-
-    let stats_bar = render_stats_bar(colors, total_mods, loader_type, loader_ver);
-    let pagination = render_pagination(colors, page_index, total_pages, total_mods, &i18n);
 
     div()
         .size_full()
         .flex()
         .flex_col()
-        .child(stats_bar)
+        .child(render_filters(colors, state, total_mods))
+        .child(render_list_header(colors, state))
         .child(
             div()
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scrollbar()
                 .track_scroll(&state.levilauncher_scroll)
-                .px(px(20.))
-                .py(px(12.))
                 .child(main_content),
         )
-        .child(pagination)
+        .child(render_pagination(colors, page_index, total_pages, total_mods, &i18n))
 }
 
 fn render_loading_state(colors: &ThemeColors, _i18n: &I18n) -> Div {
@@ -318,283 +320,208 @@ fn render_empty_state(colors: &ThemeColors, _i18n: &I18n) -> Div {
         )
 }
 
-fn render_stats_bar(
-    colors: &ThemeColors,
-    total_mods: usize,
-    loader_type: &str,
-    loader_ver: &str,
-) -> Div {
-    let all_filter = loader_type.is_empty() || loader_type == "全部" || loader_type == "全部加载器";
-    let all_versions = loader_ver.is_empty() || loader_ver == "全部版本" || loader_ver == "全部";
-    let source_label = if all_filter {
-        t!("common.all")
-    } else {
-        SharedString::from(loader_type.to_owned())
-    };
-    let version_label = (!all_versions).then(|| SharedString::from(loader_ver.to_owned()));
+fn render_filters(colors: &ThemeColors, state: &DownloadPageState, count: usize) -> Div {
+    let downloads = state.levilauncher_min_downloads;
+    let stars = state.levilauncher_min_stars;
+    let download_options = DOWNLOAD_THRESHOLDS.iter().map(|&value| {
+        DropdownOption::from(if value == 0 {
+            t!("common.all")
+        } else {
+            SharedString::from(format!("{value}+"))
+        })
+    }).collect();
+    let star_options = STAR_THRESHOLDS.iter().map(|&value| {
+        DropdownOption::from(if value == 0 {
+            t!("common.all")
+        } else {
+            SharedString::from(format!("{value}+"))
+        })
+    }).collect();
+    let downloads_select = Dropdown::new(
+        "mod-min-downloads", colors, px(94.),
+        if downloads == 0 { t!("common.all") } else { SharedString::from(format!("{downloads}+")) },
+        download_options, DOWNLOAD_THRESHOLDS.iter().position(|&value| value == downloads).unwrap_or(0),
+        true,
+        |index, _window, cx| {
+            if let Some(&value) = DOWNLOAD_THRESHOLDS.get(index) {
+                cx.update_global(|state: &mut DownloadPageState, _cx| {
+                    state.levilauncher_min_downloads = value;
+                    reset_page(state);
+                });
+            }
+        },
+    ).with_height(px(28.));
+    let stars_select = Dropdown::new(
+        "mod-min-stars", colors, px(80.),
+        if stars == 0 { t!("common.all") } else { SharedString::from(format!("{stars}+")) },
+        star_options, STAR_THRESHOLDS.iter().position(|&value| value == stars).unwrap_or(0),
+        true,
+        |index, _window, cx| {
+            if let Some(&value) = STAR_THRESHOLDS.get(index) {
+                cx.update_global(|state: &mut DownloadPageState, _cx| {
+                    state.levilauncher_min_stars = value;
+                    reset_page(state);
+                });
+            }
+        },
+    ).with_height(px(28.));
 
-    super::common::compact_result_header(
-        colors,
-        t!("LeviLaminaMods.count", count = total_mods),
-        source_label,
-        version_label,
-    )
+    div().w_full().flex_none().flex().flex_wrap().items_center().gap(px(8.))
+        .px(px(14.)).py(px(6.))
+        .text_size(px(12.)).text_color(colors.text_secondary)
+        .child(t!("LeviLaminaMods.min_stars"))
+        .child(stars_select)
+        .child(t!("LeviLaminaMods.min_downloads"))
+        .child(downloads_select)
+        .when(stars != 0 || downloads != 0, |element| {
+            element.child(crate::ui::components::button::ghost_button(
+                colors, "mod-reset-metrics", t!("LeviLaminaMods.reset_filters"),
+            ).on_click(|_, _, cx| {
+                cx.update_global(|state: &mut DownloadPageState, _cx| {
+                    state.levilauncher_min_stars = 0;
+                    state.levilauncher_min_downloads = 0;
+                    reset_page(state);
+                });
+            }))
+        })
+        .child(div().ml_auto().text_color(colors.text_muted)
+            .child(t!("LeviLaminaMods.count", count = count)))
 }
 
-fn render_mod_grid(
+fn sort_header(
     colors: &ThemeColors,
-    mods: &[LeviLaminaModEntry],
-    _state: &DownloadPageState,
-    i18n: &I18n,
+    state: &DownloadPageState,
+    sort: ModSort,
+    id: &'static str,
+    label: SharedString,
+    width: Option<f32>,
+) -> AnyElement {
+    let selected = state.levilauncher_sort == sort;
+    let color = if selected { colors.accent } else { colors.text_muted };
+    let mut header = div().id(id).flex().items_center().gap(px(4.))
+        .cursor_pointer().text_size(px(11.)).text_color(color)
+        .child(label)
+        .when(selected, |element| {
+            element.child(if state.levilauncher_sort_descending { "↓" } else { "↑" })
+        })
+        .on_click(move |_, _, cx| {
+            cx.update_global(|state: &mut DownloadPageState, _cx| {
+                if state.levilauncher_sort == sort {
+                    state.levilauncher_sort_descending = !state.levilauncher_sort_descending;
+                } else {
+                    state.levilauncher_sort = sort;
+                    state.levilauncher_sort_descending = sort != ModSort::Name;
+                }
+                reset_page(state);
+            });
+        });
+    header = match width {
+        Some(width) => header.w(px(width)).flex_none().justify_end(),
+        None => header.flex_1().min_w(px(0.)),
+    };
+    header.into_any_element()
+}
+
+fn render_list_header(colors: &ThemeColors, state: &DownloadPageState) -> Div {
+    div().w_full().flex_none().flex().items_center().gap(px(12.))
+        .px(px(14.)).py(px(6.))
+        .border_y_1().border_color(Hsla { a: 0.12, ..colors.border })
+        .bg(Hsla { a: 0.035, ..colors.text_primary })
+        .child(sort_header(colors, state, ModSort::Name, "mod-sort-name", t!("LeviLaminaMods.column_name"), None))
+        .child(sort_header(colors, state, ModSort::Stars, "mod-sort-stars", t!("LeviLaminaMods.column_stars"), Some(STARS_WIDTH)))
+        .child(sort_header(colors, state, ModSort::Downloads, "mod-sort-downloads", t!("LeviLaminaMods.column_downloads"), Some(DOWNLOADS_WIDTH)))
+        .child(sort_header(colors, state, ModSort::Updated, "mod-sort-updated", t!("LeviLaminaMods.column_updated"), Some(UPDATED_WIDTH)))
+        .child(div().w(px(ACTION_WIDTH)).flex_none())
+}
+
+fn render_list(
+    colors: &ThemeColors,
+    state: &DownloadPageState,
+    indices: &[usize],
     image_cache: &Entity<BoundedImageCache>,
 ) -> Div {
-    let mut grid = div()
-        .w_full()
-        .flex()
-        .flex_wrap()
-        .gap(px(16.))
-        .items_stretch();
-
-    for (idx, mod_entry) in mods.iter().enumerate() {
-        grid = grid.child(render_mod_card(colors, mod_entry, idx, i18n, image_cache));
-    }
-
-    grid
+    div().w_full().flex().flex_col().children(indices.iter().map(|&index| {
+        render_row(colors, &state.levilauncher_all_mods[index], index, image_cache)
+    }))
 }
 
-fn render_mod_card(
+fn fallback_icon(colors: &ThemeColors) -> AnyElement {
+    div().size(px(40.)).flex_none()
+        .rounded(px(crate::ui::theme::tokens::radius::SM))
+        .bg(Hsla { a: 0.08, ..colors.accent })
+        .flex().items_center().justify_center()
+        .child(svg().path(lucide_gpui::icon!(layers)).size(px(20.)).text_color(colors.accent))
+        .into_any_element()
+}
+
+fn render_row(
     colors: &ThemeColors,
-    mod_entry: &LeviLaminaModEntry,
-    idx: usize,
-    _i18n: &I18n,
+    entry: &LeviLaminaModEntry,
+    index: usize,
     image_cache: &Entity<BoundedImageCache>,
 ) -> AnyElement {
-    let mod_clone = (*mod_entry).clone();
-    let mod_clone_for_detail = mod_clone.clone();
-
-    let avatar_element = if !mod_entry.avatar_url.trim().is_empty() {
-        img(mod_entry.avatar_url.clone())
-            .w(px(48.))
-            .h(px(48.))
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .object_fit(ObjectFit::Cover)
-            .image_cache(image_cache)
-            .with_loading({
-                let colors = *colors;
-                move || {
-                    div()
-                        .w(px(48.))
-                        .h(px(48.))
-                        .rounded(px(crate::ui::theme::tokens::radius::SM))
-                        .bg(Hsla {
-                            a: 0.08,
-                            ..colors.accent
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg()
-                                .path(lucide_gpui::icon!(layers))
-                                .size(px(22.))
-                                .text_color(colors.accent),
-                        )
-                        .into_any_element()
-                }
-            })
-            .with_fallback({
-                let colors = *colors;
-                move || {
-                    div()
-                        .w(px(48.))
-                        .h(px(48.))
-                        .rounded(px(crate::ui::theme::tokens::radius::SM))
-                        .bg(Hsla {
-                            a: 0.08,
-                            ..colors.accent
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg()
-                                .path(lucide_gpui::icon!(layers))
-                                .size(px(22.))
-                                .text_color(colors.accent),
-                        )
-                        .into_any_element()
-                }
-            })
-            .into_any_element()
+    let palette = *colors;
+    let avatar = if entry.avatar_url.trim().is_empty() {
+        fallback_icon(colors)
     } else {
-        div()
-            .w(px(48.))
-            .h(px(48.))
+        img(entry.avatar_url.clone()).size(px(40.)).flex_none()
             .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .bg(Hsla {
-                a: 0.08,
-                ..colors.accent
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                svg()
-                    .path(lucide_gpui::icon!(layers))
-                    .size(px(24.))
-                    .text_color(colors.accent),
-            )
+            .object_fit(ObjectFit::Cover).image_cache(image_cache)
+            .with_loading(move || fallback_icon(&palette))
+            .with_fallback(move || fallback_icon(&palette))
             .into_any_element()
     };
-
-    let downloads = mod_entry.downloads;
-
-    div()
-        .id(ElementId::NamedInteger("mod-card".into(), idx as u64))
-        .w(px(320.))
-        .flex_grow()
-        .min_h(px(160.))
-        .bg(Hsla {
-            a: 0.72,
-            ..colors.surface
-        })
-        .border_1()
-        .border_color(Hsla {
-            a: 0.22,
-            ..colors.border
-        })
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .shadow(crate::ui::components::page_shell::card_shadow())
-        .p(px(14.))
-        .flex()
-        .flex_col()
-        .justify_between()
-        .gap(px(12.))
-        .hover(move |s| {
-            s.border_color(Hsla {
-                a: 0.35,
-                ..colors.accent
-            })
-            .bg(Hsla {
-                a: 0.85,
-                ..colors.surface
-            })
-        })
+    let versions = entry.game_versions.iter().take(3).map(String::as_str).collect::<Vec<_>>().join(" · ");
+    let versions = if entry.game_versions.len() > 3 {
+        format!("{versions} +{}", entry.game_versions.len() - 3)
+    } else { versions };
+    let id = entry.package_id.clone();
+    let hover = Hsla { a: 0.05, ..colors.accent };
+    div().id(ElementId::NamedInteger("levilamina-row".into(), index as u64))
+        .w_full().min_h(px(80.)).px(px(14.)).py(px(8.))
+        .flex().items_center().gap(px(12.))
+        .border_b_1().border_color(Hsla { a: 0.10, ..colors.border })
+        .cursor_pointer().hover(move |element| element.bg(hover))
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(12.))
-                        .child(avatar_element)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.text_primary)
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .child(mod_entry.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(colors.text_muted)
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .child(mod_entry.package_id.clone()),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(colors.text_secondary)
-                        .line_height(px(17.))
-                        .max_h(px(34.))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(if mod_entry.description.trim().is_empty() {
+            div().flex_1().min_w(px(0.)).flex().items_center().gap(px(10.))
+                .child(avatar)
+                .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
+                    .child(div().flex().items_center().gap(px(8.)).min_w(px(0.))
+                        .child(div().min_w(px(0.)).overflow_hidden().text_ellipsis()
+                            .text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.text_primary).child(entry.name.clone()))
+                        .when(!versions.is_empty(), |element| element.child(
+                            div().flex_none().max_w(px(155.)).overflow_hidden().text_ellipsis()
+                                .text_size(px(10.)).text_color(colors.text_muted).child(versions)
+                        )))
+                    .child(div().text_size(px(11.)).text_color(colors.text_muted)
+                        .overflow_hidden().text_ellipsis().child(entry.package_id.clone()))
+                    .child(div().text_size(px(12.)).text_color(colors.text_secondary)
+                        .overflow_hidden().text_ellipsis().child(if entry.description.is_empty() {
                             t!("LeviLaminaMods.no_description").to_string()
-                        } else {
-                            mod_entry.description.clone()
-                        }),
-                ),
+                        } else { entry.description.clone() })))
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .pt(px(8.))
-                .border_t_1()
-                .border_color(Hsla {
-                    a: 0.06,
-                    ..colors.border
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(crate::ui::theme::tokens::radius::XS))
-                                .bg(Hsla {
-                                    a: 0.08,
-                                    ..colors.accent
-                                })
-                                .text_size(px(10.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors.accent)
-                                .child(format!("↓ {}", downloads)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.))
-                                .child(
-                                    svg()
-                                        .path(lucide_gpui::icon!(star))
-                                        .size(px(12.))
-                                        .text_color(colors.text_muted),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(colors.text_muted)
-                                        .child(mod_entry.stargazer_count.to_string()),
-                                ),
-                        ),
-                )
-                .child(
-                    Button::new(ElementId::NamedInteger("btn-mod-detail".into(), idx as u64))
-                        .label(t!("LeviLaminaMods.details"))
-                        .bg(Hsla {
-                            a: 0.08,
-                            ..colors.accent
-                        })
-                        .text_color(colors.accent)
-                        .on_click(move |_ev, _window, cx| {
-                            let m = mod_clone_for_detail.clone();
-                            super::mod_install::open_modal(m, cx);
-                        }),
-                ),
-        )
+        .child(div().w(px(STARS_WIDTH)).flex_none().flex().justify_end().items_center().gap(px(4.))
+            .text_size(px(12.)).text_color(colors.text_secondary)
+            .child(svg().path(lucide_gpui::icon!(star)).size(px(12.)).text_color(colors.text_muted))
+            .child(entry.stargazer_count.to_string()))
+        .child(div().w(px(DOWNLOADS_WIDTH)).flex_none().flex().justify_end().items_center().gap(px(4.))
+            .text_size(px(12.)).text_color(colors.text_secondary)
+            .child(svg().path(lucide_gpui::icon!(download)).size(px(12.)).text_color(colors.text_muted))
+            .child(entry.downloads.to_string()))
+        .child(div().w(px(UPDATED_WIDTH)).flex_none().flex().justify_end()
+            .text_size(px(11.)).text_color(colors.text_muted).child(entry.updated_at.clone()))
+        .child(div().w(px(ACTION_WIDTH)).flex_none().flex().items_center().justify_end().gap(px(3.))
+            .text_size(px(12.)).text_color(colors.accent).child(t!("LeviLaminaMods.details"))
+            .child(svg().path(lucide_gpui::icon!(chevron_right)).size(px(13.)).text_color(colors.accent)))
+        .on_click(move |_, _, cx| {
+            let entry = cx.read_global(|state: &DownloadPageState, _cx| {
+                state.levilauncher_all_mods.get(index).filter(|entry| entry.package_id == id).cloned()
+            });
+            if let Some(entry) = entry {
+                super::mod_install::open_modal(entry, cx);
+            }
+        })
         .into_any_element()
 }
 
@@ -634,8 +561,8 @@ fn render_pagination(
                 .disabled(prev_disabled)
                 .on_click(move |_ev, _window, cx| {
                     cx.update_global(|s: &mut DownloadPageState, _cx| {
-                        if s.levilauncher_page_index > 0 {
-                            s.levilauncher_page_index -= 1;
+                        if page_index > 0 {
+                            s.levilauncher_page_index = page_index - 1;
                             s.levilauncher_scroll.set_offset(point(px(0.), px(0.)));
                         }
                     });
@@ -660,8 +587,8 @@ fn render_pagination(
                 .disabled(next_disabled)
                 .on_click(move |_ev, _window, cx| {
                     cx.update_global(|s: &mut DownloadPageState, _cx| {
-                        if s.levilauncher_page_index + 1 < total_pages {
-                            s.levilauncher_page_index += 1;
+                        if page_index + 1 < total_pages {
+                            s.levilauncher_page_index = page_index + 1;
                             s.levilauncher_scroll.set_offset(point(px(0.), px(0.)));
                         }
                     });
@@ -1166,4 +1093,28 @@ fn render_dependencies_list(
     }
 
     list.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_metric_sort_uses_exact_values_and_stable_ties() {
+        let a = LeviLaminaModEntry {
+            name: "A".into(), package_id: "github.com/Test/A".into(),
+            stargazer_count: 17, downloads: 1000, updated_at: "2026-11-01".into(),
+            ..Default::default()
+        };
+        let b = LeviLaminaModEntry {
+            name: "B".into(), package_id: "github.com/Test/B".into(),
+            stargazer_count: 20, downloads: 999, updated_at: "2026-11-02".into(),
+            ..Default::default()
+        };
+        assert!(compare_entries(&a, &b, ModSort::Downloads, true).is_lt());
+        assert!(compare_entries(&a, &b, ModSort::Stars, true).is_gt());
+        assert!(compare_entries(&a, &b, ModSort::Updated, true).is_gt());
+        assert!(compare_entries(&a, &b, ModSort::Name, false).is_lt());
+        assert!(compare_entries(&a, &b, ModSort::Downloads, false).is_gt());
+    }
 }

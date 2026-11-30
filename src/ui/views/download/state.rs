@@ -102,6 +102,15 @@ pub struct DownloadOperation {
     pub task_id: SharedString,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ModSort {
+    Name,
+    #[default]
+    Stars,
+    Downloads,
+    Updated,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LeviLaminaModInstallTarget {
     pub(crate) path: SharedString,
@@ -260,6 +269,10 @@ pub struct DownloadPageState {
     pub levilauncher_selected_loader: SharedString,
     pub levilauncher_loader_versions: Vec<SharedString>,
     pub levilauncher_selected_loader_version: SharedString,
+    pub levilauncher_sort: ModSort,
+    pub levilauncher_sort_descending: bool,
+    pub levilauncher_min_downloads: u64,
+    pub levilauncher_min_stars: u32,
     pub levilauncher_page_index: usize,
     pub levilauncher_page_size: usize,
     pub levilauncher_scroll: ScrollHandle,
@@ -400,8 +413,12 @@ impl Default for DownloadPageState {
             levilauncher_selected_loader: SharedString::from("全部"),
             levilauncher_loader_versions: Vec::new(),
             levilauncher_selected_loader_version: SharedString::from("全部版本"),
+            levilauncher_sort: ModSort::Stars,
+            levilauncher_sort_descending: true,
+            levilauncher_min_downloads: 0,
+            levilauncher_min_stars: 0,
             levilauncher_page_index: 0,
-            levilauncher_page_size: 12,
+            levilauncher_page_size: 20,
             levilauncher_scroll: ScrollHandle::new(),
             levilauncher_modal_open: false,
             levilauncher_selected_mod: None,

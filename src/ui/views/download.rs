@@ -111,6 +111,7 @@ type ModPanelObserveSignature = (
     SharedString,
     (
         Option<String>,
+        (u64, state::ModSort, bool, u64, u32),
         (SharedString, bool, bool, usize, SharedString),
         (
             bool,
@@ -143,6 +144,13 @@ fn build_mod_panel_observe_signature(state: &DownloadPageState) -> ModPanelObser
                 .levilauncher_selected_mod
                 .as_ref()
                 .map(|m| m.package_id.clone()),
+            (
+                state.levilauncher_catalog_revision,
+                state.levilauncher_sort,
+                state.levilauncher_sort_descending,
+                state.levilauncher_min_downloads,
+                state.levilauncher_min_stars,
+            ),
             (
                 state
                     .levilauncher_install_target_path
