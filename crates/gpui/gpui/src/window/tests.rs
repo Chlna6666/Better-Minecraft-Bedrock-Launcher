@@ -688,6 +688,35 @@ fn paint_image_reuses_static_atlas_tile_cache(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn dropping_unpainted_image_leaves_live_static_atlas_entries_untouched(cx: &mut TestAppContext) {
+    let window = cx.update(|cx| {
+        cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyTestView))
+            .unwrap()
+    });
+    let painted = Arc::new(
+        RenderImage::from_raw_pixels(1, 1, ImagePixelFormat::Rgba8, vec![255, 0, 0, 255]).unwrap(),
+    );
+    let unpainted = Arc::new(
+        RenderImage::from_raw_pixels(1, 1, ImagePixelFormat::Rgba8, vec![0, 255, 0, 255]).unwrap(),
+    );
+    window.update(cx, |_, window, _| {
+        window.invalidator.set_phase(DrawPhase::Paint);
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1.), px(1.)));
+        window.paint_image(bounds, Corners::all(px(0.)), painted.clone(), 0, false).unwrap();
+        let tile = *window.image_paint_tile_cache.values().next().unwrap();
+        // The scratch set is normally empty; a sentinel proves that this
+        // nonresident drop does not even enter the scene-liveness collector.
+        window.image_paint_live_tiles_scratch.insert((tile.texture_id, tile.tile_id.0));
+        window.drop_image(unpainted).unwrap();
+        assert_eq!(window.image_paint_live_tiles_scratch.len(), 1);
+        assert_eq!(window.image_paint_tile_cache.len(), 1);
+        assert_eq!(window.image_paint_tile_cache.values().next().copied(), Some(tile));
+        window.image_paint_live_tiles_scratch.clear();
+        window.invalidator.set_phase(DrawPhase::None);
+    }).unwrap();
+}
+
+#[gpui::test]
 fn static_image_atlas_residency_follows_two_committed_scene_generations(cx: &mut TestAppContext) {
     let window = cx.update(|cx| {
         cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| EmptyTestView))

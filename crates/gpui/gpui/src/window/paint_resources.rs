@@ -717,49 +717,59 @@ impl Window {
             .animated_image_slots
             .keys()
             .any(|slot_key| slot_key.image_id == image_id);
-        self.animated_image_slots
-            .retain(|slot_key, _| slot_key.image_id != image_id);
+        if had_animated_residency {
+            self.animated_image_slots
+                .retain(|slot_key, _| slot_key.image_id != image_id);
+        }
 
         let had_static_residency = self
             .image_paint_tile_cache
             .keys()
             .any(|cache_key| cache_key.image_id == image_id);
 
-        let mut live_tiles = std::mem::take(&mut self.image_paint_live_tiles_scratch);
-        live_tiles.clear();
-        self.collect_image_paint_live_tiles(&mut live_tiles);
+        // A decoded image that never produced a static tile in this
+        // window has no entry for the liveness scan to protect. Keep the
+        // atlas-wide removal behavior (including animated slots), but do
+        // not visit unrelated Scene/ScrollPaint/presentation records.
+        if had_static_residency {
+            let mut live_tiles = std::mem::take(&mut self.image_paint_live_tiles_scratch);
+            live_tiles.clear();
+            self.collect_image_paint_live_tiles(&mut live_tiles);
 
-        let has_live_static_residency = self.image_paint_tile_cache.iter().any(|(key, tile)| {
-            key.image_id == image_id && live_tiles.contains(&(tile.texture_id, tile.tile_id.0))
-        });
-
-        if has_live_static_residency {
-            // Retire only stale slots for this image. Live slots remain in the lookup so a retained
-            // Scene can continue sampling them until a committed replacement frame removes them.
-            let atlas = self.sprite_atlas.clone();
-            self.image_paint_tile_cache.retain(|key, tile| {
-                if key.image_id != image_id {
-                    return true;
-                }
-                if live_tiles.contains(&(tile.texture_id, tile.tile_id.0)) {
-                    return true;
-                }
-
-                atlas.remove(&crate::AtlasKey::from(RenderImageParams {
-                    image_id: key.image_id,
-                    frame_slot: key.frame_slot,
-                    pixel_format: key.pixel_format,
-                }));
-                false
+            let has_live_static_residency = self.image_paint_tile_cache.iter().any(|(key, tile)| {
+                key.image_id == image_id && live_tiles.contains(&(tile.texture_id, tile.tile_id.0))
             });
+
+            if has_live_static_residency {
+                // Retire only stale slots for this image. Live slots remain in the lookup so a retained
+                // Scene can continue sampling them until a committed replacement frame removes them.
+                let atlas = self.sprite_atlas.clone();
+                self.image_paint_tile_cache.retain(|key, tile| {
+                    if key.image_id != image_id {
+                        return true;
+                    }
+                    if live_tiles.contains(&(tile.texture_id, tile.tile_id.0)) {
+                        return true;
+                    }
+
+                    atlas.remove(&crate::AtlasKey::from(RenderImageParams {
+                        image_id: key.image_id,
+                        frame_slot: key.frame_slot,
+                        pixel_format: key.pixel_format,
+                    }));
+                    false
+                });
+            } else {
+                self.image_paint_tile_cache
+                    .retain(|cache_key, _| cache_key.image_id != image_id);
+                self.sprite_atlas.remove_image(image_id);
+            }
+
+            live_tiles.clear();
+            self.image_paint_live_tiles_scratch = live_tiles;
         } else {
-            self.image_paint_tile_cache
-                .retain(|cache_key, _| cache_key.image_id != image_id);
             self.sprite_atlas.remove_image(image_id);
         }
-
-        live_tiles.clear();
-        self.image_paint_live_tiles_scratch = live_tiles;
 
         let had_window_residency = had_animated_residency || had_static_residency;
         record_image_drop(1);
