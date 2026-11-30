@@ -41,7 +41,7 @@ impl ScrollViews {
         self.views.is_empty() && self.viewport.is_none()
     }
 
-    /// Only unchanged, independent captures can survive a row boundary.
+    /// Only independently mapped captures with validated samples can survive a row boundary.
     /// The original native ranges must map as retained ranges, never as
     /// enclosing edits; a nested or overlapping capture is not independent.
     pub(super) fn prepare_boundary(
@@ -1678,6 +1678,121 @@ mod binding_tests {
             assert!(window.prepare_scroll_placement(app).is_ok());
             window.draw(app).clear();
             assert_eq!(roots.get(), before.0);
+            assert!(window.test_present().is_accepted());
+        });
+    }
+
+    #[gpui::test]
+    fn independent_boundary_and_div_move_share_placement_epoch(cx: &mut crate::TestAppContext) {
+        use crate::{
+            AppContext as _, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+            PlatformInput, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent,
+            StatefulInteractiveElement, Styled, UniformListScrollHandle, div, uniform_list_each,
+        };
+        use std::cell::Cell;
+
+        struct Rows {
+            renders: Rc<Cell<usize>>,
+            builds: Rc<Cell<usize>>,
+            scroll: UniformListScrollHandle,
+        }
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let builds = self.builds.clone();
+                uniform_list_each("mixed-boundary-rows", 100, move |row, _, _| {
+                    builds.set(builds.get() + 1);
+                    div().h(px(24.)).w_full()
+                        .bg(if row % 2 == 0 { crate::blue() } else { crate::red() })
+                })
+                .with_item_height(px(24.))
+                .with_row_revision(|_| 0)
+                .track_scroll(self.scroll.clone())
+                .w(px(200.)).h(px(120.)).flex_shrink_0()
+            }
+        }
+
+        struct Page {
+            renders: Rc<Cell<usize>>,
+            scroll: ScrollHandle,
+        }
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().id("mixed-boundary-page").w(px(160.)).h(px(120.)).flex_shrink_0()
+                    .overflow_y_scroll().track_scroll(&self.scroll)
+                    .children((0..20).map(|row| {
+                        div().id(row).h(px(20.)).w_full().flex_shrink_0().bg(crate::green())
+                    }))
+            }
+        }
+
+        struct Pair {
+            roots: Rc<Cell<usize>>,
+            rows: Entity<Rows>,
+            page: Entity<Page>,
+        }
+        impl Render for Pair {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.roots.set(self.roots.get() + 1);
+                div().flex().flex_row().child(self.rows.clone()).child(self.page.clone())
+            }
+        }
+        let roots = Rc::new(Cell::new(0));
+        let rows = Rc::new(Cell::new(0));
+        let builds = Rc::new(Cell::new(0));
+        let pages = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            window.platform_window.as_test().unwrap().set_deferred_scroll_support(true);
+            Pair {
+                roots: roots.clone(),
+                rows: cx.new(|_| Rows {
+                    renders: rows.clone(), builds: builds.clone(),
+                    scroll: UniformListScrollHandle::new(),
+                }),
+                page: cx.new(|_| Page { renders: pages.clone(), scroll: ScrollHandle::new() }),
+            }
+        });
+        let wheel = |x, delta| PlatformInput::ScrollWheel(ScrollWheelEvent {
+            position: point(px(x), px(48.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+            ..Default::default()
+        });
+        cx.update(|window, app| {
+            window.draw(app).clear();
+            for _ in 0..2 {
+                window.dispatch_event(wheel(8., -1.), app);
+                window.dispatch_event(wheel(208., -1.), app);
+                window.draw(app).clear();
+                assert!(window.test_present().is_accepted());
+            }
+            let (&key, page) = window.rendered_frame.scroll_views.views.iter()
+                .find(|(_, view)| view.content.is_some()).expect("direct page capture");
+            let source = page.source.clone();
+            let old_sample = page.binding.sampled;
+            let before = (roots.get(), rows.get(), pages.get(), builds.get());
+            window.dispatch_event(wheel(8., -120.), app);
+            window.dispatch_event(wheel(208., -20.), app);
+            let (_, owners) = window.invalidator.pending_placement().expect("two pending sources");
+            assert_eq!(owners.len(), 2);
+            let entered = window.rendered_frame.scroll_rows.uniform_boundary_entered_counts();
+            assert_eq!(entered.len(), 1);
+            assert!(entered[0] > 0);
+            assert!(matches!(window.prepare_scroll_placement(app), Err(Outcome::MissingCapture)));
+            window.draw(app).clear();
+            assert_eq!((roots.get(), rows.get(), pages.get()), (before.0, before.1, before.2));
+            assert_eq!(builds.get(), before.3 + entered[0]);
+            let page = &window.rendered_frame.scroll_views.views[&key];
+            assert!(Arc::ptr_eq(&page.source, &source));
+            assert_eq!(page.binding.sampled, old_sample + point(px(0.), px(-20.)));
+            assert!(window.rendered_frame.mounted_scroll_sources.iter().all(|source| source.unchanged()));
+            assert!(window.invalidator.pending_placement().is_none());
+            assert!(window.test_present().is_accepted());
+
+            window.dispatch_event(wheel(208., -1.), app);
+            assert!(window.prepare_scroll_placement(app).is_ok());
+            window.draw(app).clear();
+            assert_eq!((roots.get(), rows.get(), pages.get()), (before.0, before.1, before.2));
             assert!(window.test_present().is_accepted());
         });
     }
