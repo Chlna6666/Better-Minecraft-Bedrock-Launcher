@@ -2538,11 +2538,17 @@ impl Window {
         // epoch. The native owners cannot change between these checks
         // and the swaps on the exclusive UI thread.
         let prepared_states = if states.edit_count() != 0 || !self.element_states.boundary_is_untouched() {
-            Some(self.element_states.prepare_boundary_delta(
-                old.accessed_element_states.keys(0..old.accessed_element_states.len()),
-                states.edited_ranges(false).flat_map(|range| old.accessed_element_states.keys(range)),
-                states.edited_ranges(true).flat_map(|range| fresh.accessed_element_states.keys(range)),
-            )?)
+            let (removed, inserted) = old.accessed_element_states.edited_accesses(
+                &fresh.accessed_element_states, &states)?;
+            if removed.is_empty() && inserted.is_empty() && self.element_states.boundary_is_untouched() {
+                None
+            } else {
+                Some(self.element_states.prepare_boundary_delta(
+                    old.accessed_element_states.keys(0..old.accessed_element_states.len()),
+                    removed.into_iter().flat_map(|range| old.accessed_element_states.keys(range)),
+                    inserted.into_iter().flat_map(|range| fresh.accessed_element_states.keys(range)),
+                )?)
+            }
         } else { None };
         // These plans borrow no mutable Frame payload. Prepare the real
         // native slot/fragment adoption before consuming the common lease.

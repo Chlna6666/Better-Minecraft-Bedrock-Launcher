@@ -109,6 +109,15 @@ impl Block {
     }
 }
 
+/// A transient proof that a normal frame replayed an exact prefix of
+/// the committed access stream, including its tombstones. Physical page
+/// sharing alone cannot prove multiplicity: a page may be replayed twice.
+struct ReplayPrefix {
+    first: Option<AccessIdentity>,
+    source_len: usize,
+    end: usize,
+}
+
 #[derive(Default)]
 pub(in crate::window) struct StateAccessLog {
     blocks: Directory,
@@ -117,10 +126,28 @@ pub(in crate::window) struct StateAccessLog {
     // One allocation per fresh writer; offsets are never rewound on truncate.
     next_identity: Option<AccessIdentity>,
     len: usize,
+    replay_prefix: Option<ReplayPrefix>,
 }
 
 impl StateAccessLog {
     pub(in crate::window) fn len(&self) -> usize { self.len }
+
+    /// Only enabled when the state store already owns authenticated
+    /// reference counts. Cold frames do not build another access index.
+    pub(in crate::window) fn begin_replay(&mut self, source: &Self) {
+        debug_assert_eq!(self.len, 0);
+        self.replay_prefix = Some(ReplayPrefix {
+            first: source.logical_identity(0), source_len: source.len, end: 0,
+        });
+    }
+
+    pub(in crate::window) fn finish_replay(&mut self, source: &Self) -> bool {
+        self.replay_prefix.take().is_some_and(|prefix| {
+            prefix.first == source.logical_identity(0)
+                && prefix.source_len == source.len
+                && prefix.end == source.len && self.len == source.len
+        })
+    }
 
     pub(in crate::window) fn contains(&self, range: Range<usize>) -> bool {
         range.start <= range.end && range.end <= self.len
@@ -228,6 +255,7 @@ impl StateAccessLog {
     }
 
     pub(in crate::window) fn push(&mut self, key: Option<Key>) {
+        self.replay_prefix = None;
         self.pack_sparse_tail();
         self.push_pending(key);
     }
@@ -283,6 +311,14 @@ impl StateAccessLog {
     pub(in crate::window) fn share(&mut self, source: &Self, range: Range<usize>) {
         assert!(source.contains(range.clone()));
         if range.is_empty() { return; }
+        // Keep the proof outside the writer: sharing a pending tail may
+        // internally call push, but is still one exact source replay.
+        let replay = self.replay_prefix.take().filter(|prefix| {
+            prefix.end == self.len && prefix.end == range.start
+                && prefix.source_len == source.len
+                && prefix.first == source.logical_identity(0)
+        });
+        let end = range.end;
         for (start, block) in source.blocks_in(range.clone()) {
             let mut block = block.slice(range.start.saturating_sub(start)..(range.end - start).min(block.len));
             // A tiny fragment must not retain an almost entirely unused old
@@ -313,6 +349,62 @@ impl StateAccessLog {
             ..range.end.saturating_sub(pending_start)] {
             self.push(key.clone());
         }
+        self.replay_prefix = replay.map(|prefix| ReplayPrefix { end, ..prefix });
+    }
+
+    /// Reference counts follow logical access multiplicity, not Rc page
+    /// ownership. Cancel equal aligned physical slices in the edited
+    /// domains before visiting their keys. Repeated replacement ranges
+    /// remain distinct occurrences, and tombstones own no state.
+    pub(in crate::window) fn edited_accesses(
+        &self, replacement: &Self, plan: &super::RecordSplicePlan,
+    ) -> Option<(smallvec::SmallVec<[Range<usize>; 4]>, smallvec::SmallVec<[Range<usize>; 4]>)> {
+        if !self.pending.is_empty() || !replacement.pending.is_empty()
+            || !plan.matches_sources(self.len, replacement.len)
+        { return None; }
+        let mut removed = smallvec::SmallVec::<[Range<usize>; 4]>::new();
+        let mut inserted = smallvec::SmallVec::<[Range<usize>; 4]>::new();
+        fn append(ranges: &mut smallvec::SmallVec<[Range<usize>; 4]>, range: Range<usize>) {
+            if range.is_empty() { return; }
+            if let Some(last) = ranges.last_mut() && last.end == range.start {
+                last.end = range.end;
+            } else {
+                ranges.push(range);
+            }
+        }
+
+        for (old, fresh) in plan.edited_ranges(false).zip(plan.edited_ranges(true)) {
+            let (mut left, mut right) = (old.start, fresh.start);
+            let mut a = self.blocks_in(old.clone()).peekable();
+            let mut b = replacement.blocks_in(fresh.clone()).peekable();
+            while left < old.end && right < fresh.end {
+                let (a_start, a_block) = *a.peek()?;
+                let (b_start, b_block) = *b.peek()?;
+                let a_end = (a_start + a_block.len).min(old.end);
+                let b_end = (b_start + b_block.len).min(fresh.end);
+                let len = (a_end - left).min(b_end - right);
+                debug_assert!(len != 0);
+                let same = match (&a_block.page, &b_block.page) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => Rc::ptr_eq(a, b)
+                        && a_block.start + left - a_start == b_block.start + right - b_start,
+                    _ => false,
+                };
+                if !same {
+                    if a_block.page.is_some() { append(&mut removed, left..left + len); }
+                    if b_block.page.is_some() { append(&mut inserted, right..right + len); }
+                }
+                left += len;
+                right += len;
+                if left == a_end { a.next(); }
+                if right == b_end { b.next(); }
+            }
+            // Unpaired tails still visit only the edited domains.
+            // Tombstone blocks are filtered by keys().
+            append(&mut removed, left..old.end);
+            append(&mut inserted, right..fresh.end);
+        }
+        Some((removed, inserted))
     }
 
     /// Prepare a variable-length state access stream without cloning keys
@@ -350,6 +442,7 @@ impl StateAccessLog {
     pub(in crate::window) fn cancel(&mut self, range: Range<usize>) {
         assert!(self.contains(range.clone()));
         if range.is_empty() { return; }
+        self.replay_prefix = None;
         let pending_start = self.len - self.pending.len();
         if range.start >= pending_start {
             self.pending[range.start - pending_start..range.end - pending_start].fill(None);
@@ -377,6 +470,7 @@ impl StateAccessLog {
 
     pub(in crate::window) fn truncate(&mut self, len: usize) {
         if len >= self.len { return; }
+        if let Some(prefix) = &mut self.replay_prefix { prefix.end = len; }
         let pending_start = self.len - self.pending.len();
         if len >= pending_start {
             self.pending.truncate(len - pending_start);
@@ -390,6 +484,7 @@ impl StateAccessLog {
     }
 
     pub(in crate::window) fn clear(&mut self) {
+        self.replay_prefix = None;
         self.pending.clear();
         self.pending_identity = None;
         self.next_identity = None;
@@ -419,6 +514,72 @@ mod tests {
     use super::*;
     fn key(i: usize) -> Key {
         (GlobalElementId::from_path(&[crate::ElementId::Integer(i as u64)]), TypeId::of::<u64>())
+    }
+
+    #[test]
+    fn exact_replay_prefix_preserves_multiplicity_and_rejects_mutations() {
+        let mut source = StateAccessLog::default();
+        for i in 0..130 { source.push(Some(key(i % 11))); }
+        source.freeze();
+        source.cancel(15..29);
+
+        let mut next = StateAccessLog::default();
+        next.begin_replay(&source);
+        next.share(&source, 0..64);
+        next.truncate(41);
+        next.share(&source, 41..130);
+        next.freeze();
+        assert!(next.finish_replay(&source));
+        assert_eq!(next.keys(0..130).collect::<Vec<_>>(), source.keys(0..130).collect::<Vec<_>>());
+
+        for mutation in 0..4 {
+            next.clear();
+            next.begin_replay(&source);
+            match mutation {
+                0 => { next.share(&source, 0..65); next.share(&source, 0..65); }
+                1 => { next.share(&source, 0..130); next.cancel(15..16); }
+                2 => { next.share(&source, 0..129); next.push(Some(key(8))); }
+                _ => { next.share(&source, 0..130); next.move_to_end(0..1); next.truncate(130); }
+            }
+            assert!(!next.finish_replay(&source));
+        }
+
+        next.clear();
+        next.begin_replay(&source);
+        let mut other = StateAccessLog::default();
+        other.share(&source, 0..130);
+        next.share(&other, 0..130);
+        assert!(!next.finish_replay(&source));
+    }
+
+    #[test]
+    fn access_delta_skips_shared_slices_without_losing_multiplicity() {
+        let mut old = StateAccessLog::default();
+        for i in 0..130 { old.push(Some(key(i % 11))); }
+        old.freeze();
+        old.cancel(64..80);
+        let mut fresh = StateAccessLog::default();
+        fresh.share(&old, 0..130);
+        fresh.freeze();
+        fresh.cancel(8..12);
+
+        let plan = super::super::RecordSplicePlan::new(130, 130, &[(0..130, 0..130)]).unwrap();
+        let (removed, inserted) = old.edited_accesses(&fresh, &plan).unwrap();
+        assert_eq!(removed.as_slice(), &[8..12]);
+        assert!(inserted.is_empty());
+
+        // A repeated physical page in two replacement edits must count
+        // twice; a shared allocation is not a shared logical occurrence.
+        let plan = super::super::RecordSplicePlan::new(130, 130,
+            &[(0..10, 16..37), (48..70, 16..37), (90..92, 100..100)]).unwrap();
+        let (removed, inserted) = old.edited_accesses(&fresh, &plan).unwrap();
+        let next = old.with_spliced_records(&fresh, &plan).unwrap();
+        let mut counts = std::collections::HashMap::<Key, isize>::new();
+        for k in old.keys(0..old.len()) { *counts.entry(k.clone()).or_default() += 1; }
+        for k in removed.into_iter().flat_map(|r| old.keys(r)) { *counts.entry(k.clone()).or_default() -= 1; }
+        for k in inserted.into_iter().flat_map(|r| fresh.keys(r)) { *counts.entry(k.clone()).or_default() += 1; }
+        for k in next.keys(0..next.len()) { *counts.entry(k.clone()).or_default() -= 1; }
+        assert!(counts.values().all(|&count| count == 0));
     }
 
     #[test]

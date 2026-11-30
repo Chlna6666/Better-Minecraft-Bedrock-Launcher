@@ -45,10 +45,28 @@ struct Slot {
 impl ElementStates {
     pub(super) fn begin_frame(&mut self) {
         debug_assert!(self.boundary.is_none());
-        self.access_refs_valid = false;
+        // A normal frame can retain the exact committed access stream.
+        // Direct state access or non-identical publication revokes counts.
         self.boundary_slots_validated = false;
         self.generation += 1;
         self.accessed = 0;
+    }
+
+    pub(super) fn has_access_refs(&self) -> bool { self.access_refs_valid }
+
+    pub(super) fn abandon_frame(&mut self) {
+        self.access_refs_valid = false;
+    }
+
+    /// All slots were authenticated against the same complete access
+    /// multiset. No state callback ran, so neither liveness nor counts
+    /// need a second traversal. Per-slot generation is assigned lazily
+    /// on the next ordinary traversal, not on this replay.
+    pub(super) fn finish_replayed_frame(&mut self) -> bool {
+        debug_assert!(self.boundary.is_none());
+        if !self.access_refs_valid || self.accessed != 0 { return false; }
+        self.boundary_slots_validated = true;
+        true
     }
 
     pub(super) fn take(&mut self, key: &ElementStateKey) -> Option<Box<dyn Any>> {
@@ -247,6 +265,7 @@ impl ElementStates {
         retained_accesses: impl Iterator<Item = &'a ElementStateKey>,
     ) {
         debug_assert!(self.boundary.is_none());
+        self.access_refs_valid = false;
         if self.accessed == self.slots.len() {
             return;
         }
@@ -373,8 +392,8 @@ mod tests {
         assert_eq!(states.slots[&b].access_refs, 1);
         assert!(states.slots.contains_key(&a));
         states.begin_frame();
-        assert!(!states.access_refs_valid);
         let a_value = states.take(&a).unwrap();
+        assert!(!states.access_refs_valid);
         states.store(a.clone(), a_value);
         states.finish_frame([&a, &b, &b].into_iter());
         states.begin_boundary().unwrap();
@@ -390,6 +409,33 @@ mod tests {
         assert!(matches!(&prepared.changes, BoundaryStateChanges::Delta(changes) if changes.is_empty()));
         assert!(states.commit_boundary(prepared).is_empty());
         assert_eq!(states.slots[&b].access_refs, 1);
+    }
+
+    #[test]
+    fn exact_replayed_frame_keeps_native_counts_without_liveness_scan() {
+        let key = (GlobalElementId::default(), TypeId::of::<u64>());
+        let mut states = ElementStates::default();
+        states.begin_frame();
+        states.store(key.clone(), Box::new(8_u64));
+        states.finish_frame(std::iter::empty());
+        states.begin_boundary().unwrap();
+        let prepared = states.prepare_boundary_delta([&key, &key].into_iter(),
+            std::iter::empty(), std::iter::empty()).unwrap();
+        assert!(states.commit_boundary(prepared).is_empty());
+
+        states.begin_frame();
+        assert!(states.finish_replayed_frame());
+        assert_eq!(states.slots[&key].access_refs, 2);
+        states.begin_boundary().unwrap();
+        let prepared = states.prepare_boundary_delta(
+            std::iter::from_fn(|| -> Option<&ElementStateKey> { panic!("replay lost authenticated counts") }),
+            [&key].into_iter(), std::iter::empty()).unwrap();
+        assert!(states.commit_boundary(prepared).is_empty());
+        assert_eq!(states.slots[&key].access_refs, 1);
+
+        states.begin_frame();
+        states.abandon_frame();
+        assert!(!states.finish_replayed_frame());
     }
 
     #[test]

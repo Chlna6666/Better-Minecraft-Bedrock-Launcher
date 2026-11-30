@@ -222,6 +222,9 @@ impl Window {
     }
 
     fn begin_draw_cycle(&mut self, cx: &mut App) -> (Option<usize>, SmallVec<[EntityId; 8]>) {
+        if self.element_states.has_access_refs() {
+            self.next_frame.accessed_element_states.begin_replay(&self.rendered_frame.accessed_element_states);
+        }
         self.element_states.begin_frame();
         let was_dirty = self.invalidator.is_dirty();
         let frame_budget = self.frame_throttle.frame_budget();
@@ -283,6 +286,7 @@ impl Window {
         restored_input_handler_index: Option<usize>,
     ) -> ArenaClearNeeded {
         self.degraded_draw_count = self.degraded_draw_count.saturating_add(1);
+        self.element_states.abandon_frame();
         self.restore_input_handler_after_degraded_draw(restored_input_handler_index);
         self.finish_layout_and_text_frame(false);
         let frame_retained_capacity =
@@ -321,8 +325,11 @@ impl Window {
         self.finish_layout_and_text_frame(true);
         let scene_finish_started_at = Instant::now();
         self.next_frame.finish(&mut self.rendered_frame);
-        let accesses = &self.next_frame.accessed_element_states;
-        self.element_states.finish_frame(accesses.keys(0..accesses.len()));
+        let accesses = &mut self.next_frame.accessed_element_states;
+        let exact_replay = accesses.finish_replay(&self.rendered_frame.accessed_element_states);
+        if !exact_replay || !self.element_states.finish_replayed_frame() {
+            self.element_states.finish_frame(accesses.keys(0..accesses.len()));
+        }
         let scene_finish_time = scene_finish_started_at.elapsed();
         let scene_animation_values = self
             .animation_engine
