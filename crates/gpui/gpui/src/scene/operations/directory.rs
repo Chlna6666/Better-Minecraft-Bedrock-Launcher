@@ -1,6 +1,6 @@
 //! Persistent, weighted operation directory. Full subtrees are shared;
 //! only boundary leaves and AVL join paths are copied by structural edits.
-use super::{OperationIdentity, OperationPage, Segment};
+use super::{OperationIdentity, OperationPage, ScopeChange, ScopeSummary, Segment};
 use std::{ops::Range, sync::Arc};
 use smallvec::SmallVec;
 
@@ -16,6 +16,7 @@ struct Node {
     // These summaries move with the same immutable directory allocation.
     identity_min: OperationIdentity,
     identity_max: OperationIdentity,
+    scope: ScopeSummary,
     kind: Kind,
 }
 
@@ -31,7 +32,10 @@ impl Node {
         let len = items.iter().map(|item| item.range.len()).sum();
         let identity_min = items.iter().map(|item| item.identity_start).min().unwrap();
         let identity_max = items.iter().map(|item| item.identity_start.advance(item.range.len() - 1)).max().unwrap();
-        Arc::new(Self { count: items.len(), len, height: 1, identity_min, identity_max, kind: Kind::Leaf(items) })
+        let scope = items.iter().fold(ScopeSummary::default(), |summary, item| {
+            summary.then(item.owner.scope_summary(item.range.clone()))
+        });
+        Arc::new(Self { count: items.len(), len, height: 1, identity_min, identity_max, scope, kind: Kind::Leaf(items) })
     }
 
     fn branch(left: Tree, right: Tree) -> Tree {
@@ -40,6 +44,7 @@ impl Node {
             height: 1 + left.height.max(right.height),
             identity_min: left.identity_min.min(right.identity_min),
             identity_max: left.identity_max.max(right.identity_max),
+            scope: left.scope.then(right.scope),
             kind: Kind::Branch(left, right),
         })
     }
@@ -151,6 +156,7 @@ impl Node {
         let node = Arc::make_mut(node);
         node.count += 1;
         node.len += item.range.len();
+        node.scope = node.scope.then(item.owner.scope_summary(item.range.clone()));
         node.identity_min = node.identity_min.min(item.identity_start);
         node.identity_max = node.identity_max.max(item.identity_start.advance(item.range.len() - 1));
         match &mut node.kind {
@@ -165,12 +171,37 @@ impl Node {
         match &mut node.kind {
             Kind::Leaf(items) => {
                 let tail = items.last_mut().unwrap();
+                node.scope = node.scope.then(tail.owner.scope_summary(tail.range.end..end));
                 tail.range.end = end;
                 node.identity_max = node.identity_max.max(tail.identity_start.advance(tail.range.len() - 1));
             }
-            Kind::Branch(_, right) => {
+            Kind::Branch(left, right) => {
                 Self::extend_last(right, end, added);
                 node.identity_max = node.identity_max.max(right.identity_max);
+                node.scope = left.scope.then(right.scope);
+            }
+        }
+    }
+
+    fn scope_prefix(&self, count: usize) -> ScopeSummary {
+        if count == 0 || self.scope.flags == 0 { return ScopeSummary::default(); }
+        if count == self.len { return self.scope; }
+        debug_assert!(count < self.len);
+        match &self.kind {
+            Kind::Leaf(items) => {
+                let mut remaining = count;
+                let mut summary = ScopeSummary::default();
+                for item in items {
+                    if remaining == 0 { break; }
+                    let take = remaining.min(item.range.len());
+                    summary = summary.then(item.owner.scope_summary(item.range.start..item.range.start + take));
+                    remaining -= take;
+                }
+                summary
+            }
+            Kind::Branch(left, right) => {
+                if count <= left.len { left.scope_prefix(count) }
+                else { left.scope.then(right.scope_prefix(count - left.len)) }
             }
         }
     }
@@ -363,6 +394,45 @@ impl SegmentTable {
         }
     }
 
+    pub(super) fn scope_prefix(&self, count: usize) -> ScopeSummary {
+        self.0.as_ref().map_or(ScopeSummary::default(), |root| root.scope_prefix(count))
+    }
+
+    /// Lazy traversal skips irrelevant or disjoint subtrees and does not
+    /// seek the tree again for each marker.
+    pub(super) fn scope_events(&self, range: Range<usize>, mask: u8) -> impl Iterator<Item = (usize, ScopeChange)> + '_ {
+        let mut stack: SmallVec<[(&Node, usize); 12]> = SmallVec::new();
+        if let Some(root) = self.0.as_deref() { stack.push((root, 0)); }
+        let mut leaf: std::slice::Iter<'_, Segment> = [].iter();
+        let mut begin = 0;
+        let from = range.start;
+        let to = range.end;
+        std::iter::from_fn(move || {
+            loop {
+                if let Some(item) = leaf.next() {
+                    let start = begin;
+                    begin += item.range.len();
+                    if start < to && from < begin { return Some((start, item)); }
+                    continue;
+                }
+                let (node, start) = stack.pop()?;
+                if node.scope.flags & mask == 0 || start >= to || start + node.len <= from { continue; }
+                match &node.kind {
+                    Kind::Leaf(items) => { leaf = items.iter(); begin = start; }
+                    Kind::Branch(left, right) => {
+                        stack.push((right, start + left.len));
+                        stack.push((left, start));
+                    }
+                }
+            }
+        }).flat_map(move |(start, item)| {
+            let local = item.range.start + from.saturating_sub(start);
+            let end = item.range.start + (to - start).min(item.range.len());
+            item.owner.scope_events(local..end, mask)
+                .map(move |(index, change)| (start + index - item.range.start, change))
+        })
+    }
+
     pub(super) fn resolve_identity(&self, identity: OperationIdentity) -> Option<usize> {
         self.0.as_ref()?.resolve_identity(identity, 0)
     }
@@ -511,6 +581,7 @@ impl SegmentTable {
                     assert_eq!(node.count, items.len());
                     assert_eq!(node.len, items.iter().map(|item| item.range.len()).sum::<usize>());
                     assert_eq!(node.height, 1);
+                    assert_eq!(node.scope, items.iter().fold(ScopeSummary::default(), |summary, item| summary.then(item.owner.scope_summary(item.range.clone()))));
                     assert_eq!(node.identity_min, items.iter().map(|item| item.identity_start).min().unwrap());
                     assert_eq!(node.identity_max, items.iter().map(|item| item.identity_start.advance(item.range.len() - 1)).max().unwrap());
                 }
@@ -519,6 +590,7 @@ impl SegmentTable {
                     assert_eq!(node.height, 1 + left.height.max(right.height));
                     assert_eq!(node.count, left.count + right.count);
                     assert_eq!(node.len, left.len + right.len);
+                    assert_eq!(node.scope, left.scope.then(right.scope));
                     assert_eq!(node.identity_min, left.identity_min.min(right.identity_min));
                     assert_eq!(node.identity_max, left.identity_max.max(right.identity_max));
                     check(left); check(right);

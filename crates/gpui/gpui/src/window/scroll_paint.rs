@@ -943,7 +943,7 @@ mod tests {
         assert_eq!(direct.frames[0].root_static_raster(), next.layers.frames[0].root_static_raster());
         assert!(matches!(paint.scene.paint_operations.view(0), Some(PaintOperationRef::DeferredScroll(marker)) if marker.same_paint(&old)));
         assert!(matches!(next.scene.paint_operations.view(0), Some(PaintOperationRef::DeferredScroll(marker)) if marker.same_paint(&moved)));
-        assert!(next.scene.paint_operations.shares_boundary_storage(&paint.scene.paint_operations));
+        assert!(next.scene.paint_operations.same_scope_events(&paint.scene.paint_operations));
         let expanded = next.owner_fallback().unwrap().unwrap();
         assert_eq!(expanded.scene.quads[0].bounds.origin.y, px(12.).scale(1.));
     }
@@ -992,7 +992,7 @@ mod tests {
         assert!(Arc::ptr_eq(&direct.frames[0].content, &paint.layers.frames[1].content));
         assert!(Arc::ptr_eq(&next.layers.frames[0].content, &paint.layers.frames[1].content));
         assert!(matches!(next.scene.paint_operations.view(3), Some(PaintOperationRef::DeferredScroll(marker)) if marker.same_paint(&old[3])));
-        assert!(next.scene.paint_operations.shares_boundary_storage(&paint.scene.paint_operations));
+        assert!(next.scene.paint_operations.same_scope_events(&paint.scene.paint_operations));
         assert!(paint.layers.with_row_visibility_delta(&replacements, false).is_none());
     }
 
@@ -1100,7 +1100,7 @@ mod tests {
         let batch = publication.with_scroll_placements(&[(1, moved.clone()), (3, sibling_moved.clone())], true)
             .expect("two certified markers");
         assert_eq!(batch.scene.paint_operations.deferred_scroll_indices().collect::<Vec<_>>(), vec![1, 3]);
-        assert!(batch.scene.paint_operations.shares_boundary_storage(&publication.scene.paint_operations));
+        assert!(batch.scene.paint_operations.same_scope_events(&publication.scene.paint_operations));
         assert!(matches!(batch.scene.paint_operations.view(1), Some(PaintOperationRef::DeferredScroll(new)) if new.same_paint(&moved)));
         assert!(matches!(batch.scene.paint_operations.view(3), Some(PaintOperationRef::DeferredScroll(new)) if new.same_paint(&sibling_moved)));
         assert!(matches!(publication.scene.paint_operations.view(3), Some(PaintOperationRef::DeferredScroll(old)) if old.same_paint(&sibling)));
@@ -1122,7 +1122,7 @@ mod tests {
         assert!(publication.layers.with_scroll_placement(1, &moved, false).is_none());
         assert_ne!(next.scene.revision, publication.scene.revision);
         assert_eq!(next.scene.len(), publication.scene.len());
-        assert!(next.scene.paint_operations.shares_boundary_storage(&publication.scene.paint_operations));
+        assert!(next.scene.paint_operations.same_scope_events(&publication.scene.paint_operations));
         assert_eq!(next.scene.paint_operations.placement_storage_matches(&publication.scene.paint_operations), Some(false));
         assert_eq!(next.scene.paint_operations.deferred_scroll_indices().collect::<Vec<_>>(), vec![1, 3]);
         assert!(std::ptr::eq(&next.scene.quads[0], &publication.scene.quads[0]));

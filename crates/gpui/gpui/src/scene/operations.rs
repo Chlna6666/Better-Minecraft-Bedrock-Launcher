@@ -84,8 +84,6 @@ pub(crate) struct Operations {
     // Only a newly allocated instance may extend its coordinate space.
     // A shared snapshot or retained slice must never extend an old identity.
     fresh_tail: bool,
-    // Sparse prefix states belong to the authoritative operation sequence.
-    boundaries: ReplayBoundaries,
 }
 
 /// A bounded logical view that can cross allocation boundaries.
@@ -150,61 +148,10 @@ impl<'a> OperationRun<'a> {
     }
 }
 
-// Immutable placement variants have identical scope tags and prefix
-// states. Share their sparse index, retaining a unique append buffer
-// only for ordinary builds. Empty scenes allocate no boundary table.
-#[derive(Clone, Default)]
-struct ReplayBoundaries(Option<Arc<Vec<ReplayBoundary>>>);
-
-impl std::ops::Deref for ReplayBoundaries {
-    type Target = [ReplayBoundary];
-
-    fn deref(&self) -> &Self::Target {
-        self.0.as_deref().map_or(&[], Vec::as_slice)
-    }
-}
-
-impl ReplayBoundaries {
-    fn push(&mut self, boundary: ReplayBoundary) {
-        Arc::make_mut(self.0.get_or_insert_with(Arc::default)).push(boundary);
-    }
-
-    fn clear(&mut self) {
-        if let Some(boundaries) = self.0.as_mut().and_then(Arc::get_mut) {
-            boundaries.clear();
-        } else {
-            self.0 = None;
-        }
-    }
-
-    fn capacity(&self) -> usize {
-        self.0.as_ref().filter(|owner| Arc::strong_count(owner) == 1)
-            .map_or(0, |owner| owner.capacity())
-    }
-
-    fn shrink_to_fit(&mut self) {
-        if let Some(boundaries) = self.0.as_mut().and_then(Arc::get_mut) {
-            boundaries.shrink_to_fit();
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct ReplayBoundary {
-    after: usize,
-    // Logical operation offsets remain usize. A scope depth has a much
-    // smaller practical bound and is checked on increment.
-    blur_depth: u32,
-    layer_depth: u32,
-    change: ScopeChange,
-    invalid: bool,
-    has_layer: bool,
-    has_deferred: bool,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+/// Physical page scope tags; no logical Scene rank is persisted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
-enum ScopeChange {
+pub(super) enum ScopeChange {
     #[default]
     None,
     DeferredScroll,
@@ -225,36 +172,49 @@ impl ScopeChange {
             PaintOperationRef::EndLayer => Self::EndLayer,
         }
     }
+
+    pub(super) const fn mask(self) -> u8 {
+        if matches!(self, Self::None) { 0 } else { 1 << (self as u8 - 1) }
+    }
 }
 
-impl ReplayBoundary {
-    fn advance(mut self, after: usize, change: ScopeChange) -> Self {
-        self.after = after;
-        self.change = change;
-        match change {
-            ScopeChange::StartBlur => {
-                self.blur_depth = self.blur_depth.checked_add(1).expect("paint blur scope depth overflow");
-            }
-            ScopeChange::StartLayer => {
-                self.layer_depth = self.layer_depth.checked_add(1).expect("paint layer scope depth overflow");
-                self.has_layer = true;
-            }
-            ScopeChange::EndBlur => match self.blur_depth.checked_sub(1) {
-                Some(depth) => self.blur_depth = depth,
-                None => self.invalid = true,
-            },
-            ScopeChange::EndLayer => match self.layer_depth.checked_sub(1) {
-                Some(depth) => self.layer_depth = depth,
-                None => self.invalid = true,
-            },
-            ScopeChange::DeferredScroll => self.has_deferred = true,
-            ScopeChange::None => {}
+/// Concatenation monoid: depth delta and minimum prefix for each scope
+/// kind. Negative prefixes detect unmatched closes even if later opens
+/// restore the total depth. Flags compose by OR.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ScopeSummary {
+    delta: [i64; 2],
+    minimum: [i64; 2],
+    pub(super) flags: u8,
+}
+
+impl ScopeSummary {
+    pub(super) fn append(&mut self, change: ScopeChange) {
+        self.flags |= change.mask();
+        let (axis, delta) = match change {
+            ScopeChange::StartBlur => (0, 1),
+            ScopeChange::EndBlur => (0, -1),
+            ScopeChange::StartLayer => (1, 1),
+            ScopeChange::EndLayer => (1, -1),
+            _ => return,
+        };
+        self.delta[axis] += delta;
+        self.minimum[axis] = self.minimum[axis].min(self.delta[axis]);
+    }
+
+    pub(super) fn then(self, next: Self) -> Self {
+        Self {
+            delta: [self.delta[0] + next.delta[0], self.delta[1] + next.delta[1]],
+            minimum: [
+                self.minimum[0].min(self.delta[0] + next.minimum[0]),
+                self.minimum[1].min(self.delta[1] + next.minimum[1]),
+            ],
+            flags: self.flags | next.flags,
         }
-        self
     }
 
     fn independent(self) -> bool {
-        !self.invalid && self.blur_depth == 0 && self.layer_depth == 0
+        self.minimum == [0; 2] && self.delta == [0; 2]
     }
 }
 
@@ -270,16 +230,19 @@ enum ShareIdentity {
 }
 
 impl Operations {
-    fn record_boundary(&mut self, after: usize, change: ScopeChange) {
-        if change != ScopeChange::None {
-            let state = self.boundaries.last().copied().unwrap_or_default();
-            self.boundaries.push(state.advance(after, change));
-        }
+    fn boundary_at(&self, index: usize) -> ScopeSummary {
+        let sealed = self.len - self.pending.len();
+        self.segments.scope_prefix(index.min(sealed)).then(
+            self.pending.scope_summary(0..index.saturating_sub(sealed)),
+        )
     }
 
-    fn boundary_at(&self, index: usize) -> ReplayBoundary {
-        let end = self.boundaries.partition_point(|boundary| boundary.after <= index);
-        end.checked_sub(1).map_or(ReplayBoundary::default(), |i| self.boundaries[i])
+    fn scope_events(&self, range: Range<usize>, mask: u8) -> impl Iterator<Item = (usize, ScopeChange)> + '_ {
+        debug_assert!(range.start <= range.end && range.end <= self.len);
+        let sealed = self.len - self.pending.len();
+        let pending = range.start.saturating_sub(sealed)..range.end.saturating_sub(sealed);
+        self.segments.scope_events(range.start.min(sealed)..range.end.min(sealed), mask)
+            .chain(self.pending.scope_events(pending, mask).map(move |(index, change)| (sealed + index, change)))
     }
 
     /// A fragment is replayable when neither endpoint inherits an external
@@ -291,37 +254,16 @@ impl Operations {
                     && self.boundary_at(range.end).independent()))
     }
 
-    #[cfg(test)]
-    fn rebuild_boundaries(&mut self) {
-        let mut boundaries = std::mem::take(&mut self.boundaries);
-        boundaries.clear();
-        let mut state = ReplayBoundary::default();
-        for (index, operation) in self.views().enumerate() {
-            let change = ScopeChange::of(operation);
-            if change != ScopeChange::None {
-                state = state.advance(index + 1, change);
-                boundaries.push(state);
-            }
-        }
-        self.boundaries = boundaries;
-    }
-
-    /// Deferred operations participate in the existing sparse prefix
-    /// metadata. Sharing, editing and clearing ranges preserve the proof.
     pub(crate) fn has_deferred_scroll(&self) -> bool {
-        self.boundaries.last().is_some_and(|boundary| boundary.has_deferred)
+        self.boundary_at(self.len).flags & ScopeChange::DeferredScroll.mask() != 0
     }
 
-    /// A flat root's scroll placements have no inherited ordering scope.
-    /// The sparse replay metadata avoids scanning ordinary primitives.
     pub(crate) fn has_layer_scopes(&self) -> bool {
-        self.boundaries.last().is_some_and(|boundary| boundary.has_layer)
+        self.boundary_at(self.len).flags & ScopeChange::StartLayer.mask() != 0
     }
 
     pub(crate) fn deferred_scroll_indices(&self) -> impl Iterator<Item = usize> + '_ {
-        self.boundaries.iter().filter_map(|boundary| {
-            (boundary.change == ScopeChange::DeferredScroll).then_some(boundary.after - 1)
-        })
+        self.scope_events(0..self.len, ScopeChange::DeferredScroll.mask()).map(|(index, _)| index)
     }
 
     pub(crate) fn deferred_scrolls(&self) -> impl Iterator<Item = &crate::window::scroll_paint::ScrollPlacement> {
@@ -343,21 +285,15 @@ impl Operations {
     pub(crate) fn private_capacity_bytes(&self) -> u64 {
         (self.segments.private_bytes() as u64)
             .saturating_add(self.pending.capacity_bytes() as u64)
-            .saturating_add((self.boundaries.capacity() as u64).saturating_mul(std::mem::size_of::<ReplayBoundary>() as u64))
     }
     pub(super) fn account_storage(&self, accounting: &mut crate::diagnostics::frame_storage::Accounting) {
-        use crate::diagnostics::frame_storage::Kind;
         self.segments.account_storage(accounting);
-        if let Some(boundaries) = &self.boundaries.0 {
-            accounting.add(boundaries, Kind::Descriptor);
-        }
         self.pending.account_storage(accounting);
     }
 
     pub(crate) fn shrink_to(&mut self, floor: usize) {
         self.pending.shrink_to(floor);
         self.segments.shrink_to_fit();
-        self.boundaries.shrink_to_fit();
     }
     pub(super) fn collect_pending_poly_tiles(&self, ids: &mut collections::FxHashSet<(crate::AtlasTextureId, u32)>) {
         self.pending.collect_pending_poly_tiles(ids);
@@ -376,7 +312,6 @@ impl Operations {
             self.pending_identity = Some(OperationIdentity::new());
         }
         self.len += 1;
-        self.record_boundary(self.len, change);
         self.pending.push(operation);
     }
 
@@ -409,7 +344,6 @@ impl Operations {
     pub(crate) fn clear(&mut self) {
         self.pending.clear();
         self.pending_identity = None;
-        self.boundaries.clear();
         let pending = &mut self.pending;
         self.segments.clear_unique(|segment| {
             if let Ok(mut owner) = Arc::try_unwrap(segment.owner)
@@ -695,7 +629,7 @@ impl Operations {
             marker_page.push(PaintOperation::DeferredScroll(placement.clone()));
         }
         let marker_page = Arc::new(marker_page);
-        let mut result = Self { boundaries: self.boundaries.clone(), ..Self::default() };
+        let mut result = Self::default();
         let mut cursor = 0;
         for (next, (index, _)) in placements.iter().enumerate() {
             result.segments.append_slice(&self.segments, cursor..*index);
@@ -713,9 +647,9 @@ impl Operations {
     }
 
     #[cfg(test)]
-    pub(crate) fn shares_boundary_storage(&self, other: &Self) -> bool {
-        self.boundaries.0.as_ref().zip(other.boundaries.0.as_ref())
-            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+    pub(crate) fn same_scope_events(&self, other: &Self) -> bool {
+        self.len == other.len && self.scope_events(0..self.len, u8::MAX)
+            .eq(other.scope_events(0..other.len, u8::MAX))
     }
 
     /// A placement-only variant retains exactly the same ordinary storage.
@@ -866,12 +800,9 @@ impl Operations {
     /// ranges. All source coordinates refer to this stream before any edit;
     /// replacement coordinates refer to the independent materialization stream.
     ///
-    /// Retain immutable payload pages, not the old Scene. Sparse replay
-    /// boundaries are reconstructed by `share` at the new logical offsets.
+    /// Retain immutable payload and scope-summary subtrees, not the old Scene.
     /// This prepares operation storage only: the caller must also prepare the
     /// draw streams, input/dispatch ranges and retained records before publishing.
-    /// The existing equal-length scroll placement path deliberately keeps its
-    /// shared boundary table instead of using this more general transaction.
     #[allow(dead_code)] // Boundary publication must adopt the other Frame records first.
     pub(crate) fn with_spliced_ranges(
         &self,
@@ -933,17 +864,9 @@ impl Operations {
         self.finish();
         if identity != ShareIdentity::New && self.len == 0 && range.start == 0 && range.end == previous.len {
             self.segments = previous.segments.clone();
-            self.boundaries = previous.boundaries.clone();
             self.len = previous.len;
             self.fresh_tail = false;
             return;
-        }
-        let destination = self.len;
-        let first_boundary = previous.boundaries.partition_point(|b| b.after <= range.start);
-        for boundary in previous.boundaries[first_boundary..].iter().take_while(|b| b.after <= range.end) {
-            // The immutable sparse record already owns the exact marker
-            // tag. No operation-page lookup or enum dispatch is needed.
-            self.record_boundary(destination + (boundary.after - range.start), boundary.change);
         }
         if identity == ShareIdentity::Retained {
             self.segments.append_slice(&previous.segments, range.clone());
@@ -970,31 +893,25 @@ impl Operations {
     pub(crate) fn tighten_capture(&mut self, start: usize, end: usize, tight: Bounds<ScaledPixels>) {
         debug_assert!(start < end && end <= self.len);
         let pending_start = self.len - self.pending.len();
+        let scopes: smallvec::SmallVec<[(usize, ScopeChange); 8]> = self.scope_events(
+            start..end, ScopeChange::StartBlur.mask() | ScopeChange::StartLayer.mask(),
+        ).filter(|(index, change)| {
+            (*index == start && *change == ScopeChange::StartBlur)
+                || (*index > start && *change == ScopeChange::StartLayer)
+        }).collect();
+        if scopes.is_empty() { return; }
         if start >= pending_start {
-            // Most fresh captures are wholly in the current builder. Keep
-            // that page mutable and visit only its sparse scope records.
-            let first = self.boundaries.partition_point(|boundary| boundary.after <= start);
-            for boundary in self.boundaries[first..].iter().take_while(|b| b.after <= end) {
-                let index = boundary.after - 1;
-                let local = index - pending_start;
-                if index == start && boundary.change == ScopeChange::StartBlur {
-                    self.pending.set_blur_bounds(local, tight);
-                } else if index > start && boundary.change == ScopeChange::StartLayer {
-                    self.pending.clip_layer(local, tight);
+            for (index, change) in scopes {
+                match change {
+                    ScopeChange::StartBlur => self.pending.set_blur_bounds(index - pending_start, tight),
+                    ScopeChange::StartLayer => self.pending.clip_layer(index - pending_start, tight),
+                    _ => unreachable!(),
                 }
             }
             return;
         }
         self.finish();
-        let first = self.boundaries.partition_point(|boundary| boundary.after <= start);
-        for boundary in self.boundaries[first..].iter().take_while(|boundary| boundary.after <= end) {
-            let index = boundary.after - 1;
-            let change = boundary.change;
-            if !((index == start && change == ScopeChange::StartBlur)
-                || (index > start && change == ScopeChange::StartLayer))
-            {
-                continue;
-            }
+        for (index, change) in scopes {
             let clip = |owner: &mut OperationPage, local| match change {
                 ScopeChange::StartBlur => owner.set_blur_bounds(local, tight),
                 ScopeChange::StartLayer => owner.clip_layer(local, tight),
@@ -1052,7 +969,6 @@ impl Operations {
                 self.append_identified(segment.owner, local_end..segment.range.end, identity);
             }
         }
-        self.rebuild_boundaries();
     }
 }
 
@@ -1472,9 +1388,8 @@ mod boundary_splice_tests {
         assert_eq!(next.len(), 5);
         assert_eq!(next.storage_identity(3), old.storage_identity(4));
         assert_eq!(next.storage_identity(4), old.storage_identity(5));
-        assert_eq!(next.boundaries.len(), 2);
-        assert_eq!(next.boundaries[0].after, 4);
-        assert_eq!(next.boundaries[1].after, 5);
+        assert_eq!(next.scope_events(0..next.len(), u8::MAX).collect::<Vec<_>>(),
+            vec![(3, ScopeChange::StartLayer), (4, ScopeChange::EndLayer)]);
         assert!(!next.boundary_at(4).independent());
         assert!(next.range_is_replayable(3..5));
         assert!(old.with_spliced_ranges(&inserted, &[(2..2, 0..1)]).is_none());

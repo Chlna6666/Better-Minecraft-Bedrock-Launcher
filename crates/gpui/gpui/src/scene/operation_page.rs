@@ -1,6 +1,7 @@
 //! Physical ordered operation pages: compact tags plus typed payloads.
 //! Indices are local to their immutable owner, not to the Scene or frame.
 use super::*;
+use super::operations::{ScopeChange, ScopeSummary};
 use crate::{Bounds, ScaledPixels};
 use super::primitive_stream::{DrawPermutation, Ordered};
 use std::{mem::size_of, ops::{Index, Range}, sync::Arc};
@@ -155,6 +156,8 @@ impl OperationIndex {
 #[derive(Clone, Default)]
 pub(super) struct OperationPage {
     indices: Vec<OperationIndex>,
+    scope_offsets: Vec<usize>,
+    scope: ScopeSummary,
     // A compacted logical page may reference only some slots of an original
     // typed allocation. Dense builders need no per-operation coverage walk.
     sparse_typed: u8,
@@ -180,6 +183,36 @@ impl OperationPage {
         self.indices.len() == self.scrolls.len()
     }
     pub(super) fn capacity(&self) -> usize { self.indices.capacity() }
+
+    fn scope_change(&self, index: usize) -> ScopeChange {
+        match self.indices[index].kind() {
+            10 => ScopeChange::DeferredScroll,
+            11 => ScopeChange::StartLayer,
+            12 => ScopeChange::StartBlur,
+            13 => ScopeChange::EndLayer,
+            14 => ScopeChange::EndBlur,
+            _ => ScopeChange::None,
+        }
+    }
+
+    pub(super) fn scope_events(&self, range: Range<usize>, mask: u8) -> impl Iterator<Item = (usize, ScopeChange)> + '_ {
+        debug_assert!(range.start <= range.end && range.end <= self.len());
+        let first = self.scope_offsets.partition_point(|index| *index < range.start);
+        let end = self.scope_offsets.partition_point(|index| *index < range.end);
+        self.scope_offsets[first..end].iter().filter_map(move |&index| {
+            let change = self.scope_change(index);
+            (change.mask() & mask != 0).then_some((index, change))
+        })
+    }
+
+    pub(super) fn scope_summary(&self, range: Range<usize>) -> ScopeSummary {
+        debug_assert!(range.start <= range.end && range.end <= self.len());
+        if range.is_empty() || self.scope.flags == 0 { return ScopeSummary::default(); }
+        if (range.start == 0 && range.end == self.len()) || self.is_scroll_only() { return self.scope; }
+        let mut summary = ScopeSummary::default();
+        for (_, change) in self.scope_events(range, u8::MAX) { summary.append(change); }
+        summary
+    }
 
     /// Publication preserves logical operation order while draw streams borrow
     /// the very same typed allocations in physical sorted order.
@@ -235,6 +268,7 @@ impl OperationPage {
     pub(super) fn account_storage(&self, accounting: &mut crate::diagnostics::frame_storage::Accounting) {
         use crate::diagnostics::frame_storage::Kind;
         accounting.add(&self.indices, Kind::Operation);
+        accounting.add(&self.scope_offsets, Kind::Descriptor);
         accounting.add(&self.layers, Kind::Operation);
         accounting.add(&self.captures, Kind::Operation);
         accounting.add(&self.scrolls, Kind::Operation);
@@ -260,6 +294,7 @@ impl OperationPage {
 
     pub(super) fn capacity_bytes(&self) -> usize {
         self.indices.capacity().saturating_mul(size_of::<OperationIndex>())
+            .saturating_add(self.scope_offsets.capacity().saturating_mul(size_of::<usize>()))
             .saturating_add(self.shadows.capacity().saturating_mul(size_of::<Shadow>()))
             .saturating_add(self.quads.capacity().saturating_mul(size_of::<Quad>()))
             .saturating_add(self.paths.capacity().saturating_mul(size_of::<Path<ScaledPixels>>()))
@@ -277,6 +312,8 @@ impl OperationPage {
 
     pub(super) fn clear(&mut self) {
         self.indices.clear();
+        self.scope_offsets.clear();
+        self.scope = ScopeSummary::default();
         self.sparse_typed = 0;
         self.shadows.clear();
         self.quads.clear();
@@ -295,6 +332,7 @@ impl OperationPage {
 
     pub(super) fn shrink_to(&mut self, floor: usize) {
         self.indices.shrink_to(floor);
+        self.scope_offsets.shrink_to(floor.min(self.scope_offsets.capacity()));
         self.shadows.shrink_to(floor.min(self.shadows.capacity()));
         self.quads.shrink_to(floor.min(self.quads.capacity()));
         self.paths.shrink_to(floor.min(self.paths.capacity()));
@@ -336,6 +374,12 @@ impl OperationPage {
             PaintOperation::EndBlur => OperationIndex::new(14, 0),
         };
         self.indices.push(index);
+        if index.kind() >= 10 {
+            let position = self.indices.len() - 1;
+            let change = self.scope_change(position);
+            self.scope_offsets.push(position);
+            self.scope.append(change);
+        }
     }
 
     /// Rebind committed draw payloads to one enclosing layer. The indices

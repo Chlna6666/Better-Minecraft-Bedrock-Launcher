@@ -332,16 +332,14 @@ fn compact_scope_metadata_tracks_layer_presence_and_marker_identity() {
     assert!(!target.has_layer_scopes());
     target.share(&source, 8..12);
     assert!(target.has_layer_scopes());
-    assert_eq!(target.boundaries.len(), 4);
+    assert_eq!(target.scope_events(0..target.len(), u8::MAX).count(), 4);
     target.edit(8..12, |op| *op = PaintOperation::Primitive(Primitive::Quad(Quad::default())));
     assert!(!target.has_layer_scopes());
-    assert!(target.boundaries.is_empty());
+    assert_eq!(target.scope_events(0..target.len(), u8::MAX).count(), 0);
     target.clear();
     target.push(PaintOperation::EndLayer);
     assert!(!target.has_layer_scopes());
     assert!(!target.range_is_replayable(0..1));
-    #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<ReplayBoundary>(), 24);
 }
 
 #[test]
