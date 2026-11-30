@@ -79,6 +79,7 @@ use directory::SegmentTable;
 pub(crate) struct Operations {
     segments: SegmentTable,
     pending: OperationPage,
+    pending_identity: Option<OperationIdentity>,
     len: usize,
     // Only a newly allocated instance may extend its coordinate space.
     // A shared snapshot or retained slice must never extend an old identity.
@@ -371,6 +372,9 @@ impl Operations {
         {
             self.finish();
         }
+        if self.pending.is_empty() {
+            self.pending_identity = Some(OperationIdentity::new());
+        }
         self.len += 1;
         self.record_boundary(self.len, change);
         self.pending.push(operation);
@@ -380,11 +384,15 @@ impl Operations {
         if !self.pending.is_empty() && self.pending.is_scroll_only() {
             self.finish();
         }
+        let was_empty = self.pending.is_empty();
         let count = self.pending.replay_layer_draws(
             run.owner.expect("nonempty layer replay"),
             run.start..run.end,
             order,
         );
+        if was_empty && count != 0 {
+            self.pending_identity = Some(OperationIdentity::new());
+        }
         // Rebound draws stay within the same layer or blur scope.
         self.len += count;
         count
@@ -400,6 +408,7 @@ impl Operations {
     }
     pub(crate) fn clear(&mut self) {
         self.pending.clear();
+        self.pending_identity = None;
         self.boundaries.clear();
         let pending = &mut self.pending;
         self.segments.clear_unique(|segment| {
@@ -423,8 +432,13 @@ impl Operations {
         })
     }
 
-    /// Mutable pending operations do not yet have sealed occurrence IDs.
+    /// Pending builders own the same logical occurrence before and after sealing.
     pub(crate) fn logical_identity(&self, index: usize) -> Option<OperationIdentity> {
+        if index >= self.len { return None; }
+        let pending_start = self.len - self.pending.len();
+        if index >= pending_start {
+            return Some(self.pending_identity?.advance(index - pending_start));
+        }
         let (_, start, segment) = self.segments.locate(index);
         let segment = segment?;
         Some(segment.identity_at(segment.range.start + index - start))
@@ -434,6 +448,13 @@ impl Operations {
     /// Identity envelopes prune disjoint subtrees; arbitrary interleaving
     /// can still require multiple branches. No separate rank table exists.
     pub(crate) fn resolve_identity(&self, identity: OperationIdentity) -> Option<usize> {
+        if let Some(first) = self.pending_identity
+            && first.instance == identity.instance
+            && let Some(offset) = identity.offset.checked_sub(first.offset)
+            && offset < self.pending.len()
+        {
+            return Some(self.len - self.pending.len() + offset);
+        }
         self.segments.resolve_identity(identity)
     }
 
@@ -441,7 +462,7 @@ impl Operations {
     pub(crate) fn relative_span(
         &self, range: Range<usize>, affinity: SceneBoundaryAffinity,
     ) -> Option<RelativeSceneSpan> {
-        if !self.pending.is_empty() || range.start > range.end || range.end > self.len {
+        if range.start > range.end || range.end > self.len {
             return None;
         }
         if !range.is_empty() {
@@ -462,7 +483,6 @@ impl Operations {
 
     #[allow(dead_code)]
     pub(crate) fn resolve_span(&self, span: RelativeSceneSpan) -> Option<Range<usize>> {
-        if !self.pending.is_empty() { return None; }
         match span {
             RelativeSceneSpan::NonEmpty { first, last, len } => {
                 if len == 0 { return None; }
@@ -591,7 +611,9 @@ impl Operations {
             let pending = std::mem::take(&mut self.pending);
             let count = pending.len();
             self.len -= count;
-            self.append(Arc::new(pending), 0..count);
+            let identity = self.pending_identity.take().expect("live pending occurrence");
+            self.append_identified(Arc::new(pending), 0..count, identity);
+            self.fresh_tail = true;
         }
     }
     fn append(&mut self, owner: Arc<OperationPage>, range: Range<usize>) {
@@ -1331,8 +1353,35 @@ mod boundary_splice_tests {
         assert_eq!(inserted.resolve_span(finish), Some(2..2));
         let mut pending = Operations::default();
         pending.push(PaintOperation::EndLayer);
-        assert!(pending.relative_span(0..0, Before).is_none());
-        assert!(pending.logical_identity(0).is_none());
+        let id = pending.logical_identity(0).unwrap();
+        let span = pending.relative_span(0..1, Before).unwrap();
+        assert_eq!(pending.resolve_span(span), Some(0..1));
+        pending.finish();
+        assert_eq!(pending.logical_identity(0), Some(id));
+        assert_eq!(pending.resolve_span(span), Some(0..1));
+        pending.clear();
+        pending.push(PaintOperation::EndLayer);
+        assert_ne!(pending.logical_identity(0), Some(id));
+        assert_eq!(pending.resolve_identity(id), None);
+    }
+
+    #[test]
+    fn pending_identity_survives_finish_and_growth_without_reusing_retired_ids() {
+        use SceneBoundaryAffinity::{After, Before};
+        let mut stream = primitives(3);
+        stream.push(PaintOperation::StartLayer(Bounds::default()));
+        let first = stream.logical_identity(3).unwrap();
+        let anchor = stream.relative_span(4..4, After).unwrap();
+        stream.push(PaintOperation::EndLayer);
+        let span = stream.relative_span(2..5, Before).unwrap();
+        assert_eq!(stream.logical_identity(4), Some(first.advance(1)));
+        assert_eq!(stream.resolve_span(anchor), Some(4..4));
+        stream.finish();
+        assert_eq!(stream.resolve_span(span), Some(2..5));
+        assert_eq!(stream.resolve_identity(first), Some(3));
+        stream.clear();
+        stream.push(PaintOperation::StartLayer(Bounds::default()));
+        assert_eq!(stream.resolve_identity(first), None);
     }
 
     #[test]
