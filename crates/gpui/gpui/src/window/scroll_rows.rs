@@ -3,6 +3,7 @@
 //! that the prior frame never submitted.
 
 use super::{PaintIndex, PrepaintStateIndex, RetainedPaintContext, scroll_paint::{ScrollPaint, ScrollPaintTarget}};
+use crate::{TextAccessContext, TextAccessSource};
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, GlobalElementId, Pixels, Point,
     ScrollCapture, Size, StateRead, StateReadValidation, StateMutationCursor, RenderDependencies, Window,
@@ -1272,18 +1273,18 @@ struct RowTextDomain {
 }
 
 impl RowTextDomain {
-    fn at_start(row: &RowRecord, generation: u64) -> Option<Self> {
-        let prepaint = row.text_spans(false, generation)?;
-        let paint = row.text_spans(true, generation)?;
+    fn at_start(row: &RowRecord, generation: u64, text: TextAccessContext<'_>) -> Option<Self> {
+        let prepaint = row.text_spans(false, generation, text)?;
+        let paint = row.text_spans(true, generation, text)?;
         Some(Self { generation, spans: [
             prepaint.map(|span| span.start..span.start),
             paint.map(|span| span.start..span.start),
         ] })
     }
 
-    fn append(&mut self, row: &RowRecord) -> Option<()> {
+    fn append(&mut self, row: &RowRecord, text: TextAccessContext<'_>) -> Option<()> {
         for phase in 0..2 {
-            let spans = row.text_spans(phase == 1, self.generation)?;
+            let spans = row.text_spans(phase == 1, self.generation, text)?;
             for (domain, span) in self.spans[phase].iter_mut().zip(spans) {
                 if span.start != domain.end || span.start > span.end { return None; }
                 domain.end = span.end;
@@ -1398,21 +1399,17 @@ impl RowRecord {
     fn static_boundary_checkpoints(&self, frame: &super::Frame) -> Option<(PrepaintStateIndex, PaintIndex, usize)> {
         // This checkpoint deliberately excludes state coordinates.
         // The caller validates the actual state spans separately.
-        let mut prepaint = self.prepaint.records.side.start.clone().with_states(0usize)
-            ..self.prepaint.records.side.end.clone().with_states(0usize);
+        let mut prepaint = self.prepaint.records.side.start.clone().with_states(0usize).with_text(super::LineLayoutIndex::default())
+            ..self.prepaint.records.side.end.clone().with_states(0usize).with_text(super::LineLayoutIndex::default());
         prepaint.start.dispatch_tree_index = 0;
         prepaint.end.dispatch_tree_index = 0;
         prepaint.start.hitboxes_index = 0;
         prepaint.end.hitboxes_index = 0;
-        prepaint.start.line_layout_index = Default::default();
-        prepaint.end.line_layout_index = Default::default();
         let range = self.paint.scene_range(frame.scene())?;
         let marker = range.start;
         let single_marker = range.len() == 1;
-        let mut paint = self.paint.side.start.clone().with_coordinates(0usize, 0usize, 0usize)
-            ..self.paint.side.end.clone().with_coordinates(0usize, 0usize, 0usize);
-        paint.start.line_layout_index = Default::default();
-        paint.end.line_layout_index = Default::default();
+        let paint = self.paint.side.start.clone().with_coordinates(0usize, 0usize, 0usize).with_text(super::LineLayoutIndex::default())
+            ..self.paint.side.end.clone().with_coordinates(0usize, 0usize, 0usize).with_text(super::LineLayoutIndex::default());
         if prepaint.start != prepaint.end || paint.start != paint.end
             || !self.prepaint.fixed_input_clip
             || self.prepaint.layout_claims.is_none()
@@ -1424,14 +1421,11 @@ impl RowRecord {
         Some((prepaint.start, paint.start, marker))
     }
 
-    fn text_spans(&self, paint: bool, generation: u64) -> Option<[Range<usize>; 2]> {
-        let (start, end) = if paint {
-            (&self.paint.side.start.line_layout_index, &self.paint.side.end.line_layout_index)
-        } else {
-            (&self.prepaint.records.side.start.line_layout_index, &self.prepaint.records.side.end.line_layout_index)
-        };
-        let (a, line_start, wrapped_start) = start.components();
-        let (b, line_end, wrapped_end) = end.components();
+    fn text_spans(&self, paint: bool, generation: u64, text: TextAccessContext<'_>) -> Option<[Range<usize>; 2]> {
+        let range = if paint { self.paint.text_range(text)? }
+            else { self.prepaint.records.text_range(text)? };
+        let (a, line_start, wrapped_start) = range.start.components();
+        let (b, line_end, wrapped_end) = range.end.components();
         if a != generation || b != generation || line_start > line_end || wrapped_start > wrapped_end { return None; }
         Some([line_start..line_end, wrapped_start..wrapped_end])
     }
@@ -1796,7 +1790,7 @@ impl Window {
                 fresh_prepaint_end = prepaint.end;
                 fresh_paint_end = paint.end;
                 for (phase, cursors) in text_cursors.iter_mut().enumerate() {
-                    for (cursor, span) in cursors.iter_mut().zip(record.text_spans(phase == 1, generation)?) {
+                    for (cursor, span) in cursors.iter_mut().zip(record.text_spans(phase == 1, generation, self.text_system.text_accesses(TextAccessSource::Current))?) {
                         if *cursor != span.start { return None; }
                         *cursor = span.end;
                     }
@@ -2059,12 +2053,12 @@ impl Window {
                     for (stream, edits) in streams.iter_mut().enumerate() {
                         let at = |row: usize| -> Option<usize> {
                             if row == old_range.end { Some(boundary.text.spans[phase][stream].end) }
-                            else { Some(old.scroll_rows.rows.get(&(key, row))?.text_spans(phase == 1, generation)?[stream].start) }
+                            else { Some(old.scroll_rows.rows.get(&(key, row))?.text_spans(phase == 1, generation, self.text_system.text_accesses(TextAccessSource::Committed))?[stream].start) }
                         };
                         let retired_text = at(retired.start)?..at(retired.end)?;
                         let entering_text = if entered.is_empty() { 0..0 } else {
-                            fresh.scroll_rows.rows.get(&(key, entered.start))?.text_spans(phase == 1, generation)?[stream].start
-                                ..fresh.scroll_rows.rows.get(&(key, entered.end - 1))?.text_spans(phase == 1, generation)?[stream].end
+                            fresh.scroll_rows.rows.get(&(key, entered.start))?.text_spans(phase == 1, generation, self.text_system.text_accesses(TextAccessSource::Current))?[stream].start
+                                ..fresh.scroll_rows.rows.get(&(key, entered.end - 1))?.text_spans(phase == 1, generation, self.text_system.text_accesses(TextAccessSource::Current))?[stream].end
                         };
                         if !retired_text.is_empty() || !entering_text.is_empty() {
                             edits.push((retired_text, entering_text));
@@ -2111,6 +2105,15 @@ impl Window {
         let (_, fresh_lines, fresh_wrapped) = current_text.components();
         let lines = RecordSplicePlan::new(old_lines, fresh_lines, &line_edits)?;
         let wrapped = RecordSplicePlan::new(old_wrapped, fresh_wrapped, &wrapped_edits)?;
+        let adopt_text = lines.edit_count() != 0 || wrapped.edit_count() != 0;
+        if adopt_text {
+            self.text_system.prepare_boundary_layouts(generation, &lines, &wrapped)?;
+        }
+        // All projected persistent ranges below capture from the exact
+        // candidate log, not from the old or independently built ranks.
+        let text = self.text_system.text_accesses(if adopt_text {
+            TextAccessSource::Prepared
+        } else { TextAccessSource::Committed });
         let text_plans = [&lines, &wrapped];
         let text_splits = [line_split, wrapped_split];
         for domain in &mut all_domain_edits {
@@ -2133,7 +2136,7 @@ impl Window {
             fresh, &scene_edits, &hitboxes, &states, &dispatch,
             &attachments, &mouse, &ime, opaque, &input_domains,
         )?;
-        let scroll_view_updates = old.scroll_views.prepare_boundary(old, &maps, moves, &candidate)?;
+        let scroll_view_updates = old.scroll_views.prepare_boundary(old, &maps, moves, &candidate, text)?;
         // Independent row edits may move wheel listeners, but never
         // create or retire mounted scroll sources. Certify the complete
         // carried source sequence before acknowledging any sampled state.
@@ -2275,7 +2278,7 @@ impl Window {
                 paint_start.accessed_element_states_index = paint_states.start;
                 paint_end.accessed_element_states_index = paint_states.end;
                 let mut project_text = |phase: usize| -> Option<Range<super::LineLayoutIndex>> {
-                    let sources = record.text_spans(phase == 1, generation)?;
+                    let sources = record.text_spans(phase == 1, generation, text.with_source(if entering { TextAccessSource::Current } else { TextAccessSource::Committed }))?;
                     let mut target = [0..0, 0..0];
                     for (stream, source) in sources.into_iter().enumerate() {
                         let cursor = &mut text_cursors[phase][stream];
@@ -2298,8 +2301,8 @@ impl Window {
                 end.line_layout_index = prepaint_text.end;
                 paint_start.line_layout_index = paint_text.start;
                 paint_end.line_layout_index = paint_text.end;
-                let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old), candidate.mouse_listeners(old), paint_start..paint_end)?;
-                let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), start..end)?;
+                let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old), candidate.mouse_listeners(old), text, paint_start..paint_end)?;
+                let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), text, start..end)?;
                 // A stable row's root rank may shift without changing
                 // any stored coordinate. Structural slot adoption still
                 // needs the rows owning nonempty reservation intervals.
@@ -2352,7 +2355,7 @@ impl Window {
         if !placements.is_empty() {
             candidate.paint = candidate.paint.with_scroll_placements(&placements, opaque)?;
         }
-        candidate.prepare_view_records(old, fresh, &maps, self.layout_engine.as_ref()?, &view_domains, structural_leaf)?;
+        candidate.prepare_view_records(old, fresh, &maps, self.layout_engine.as_ref()?, &view_domains, structural_leaf, text)?;
         let retired = Vec::with_capacity(retired_keys.len());
         // Every other captured row retains its content and layout claims.
         // The structural edit may nevertheless relocate its native frame
@@ -2360,10 +2363,10 @@ impl Window {
         // the whole candidate rather than silently misbind a sibling.
         for (&row_key, record) in &old.scroll_rows.rows {
             if bindings.iter().any(|(key, _, _)| *key == row_key.0) { continue; }
-            let source_prepaint = record.prepaint.records.resolve(&old.accessed_element_states)?;
-            let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), maps.retained_prepaint(&source_prepaint)?)?;
-            let source_paint = record.paint.resolve(old.scene(), &old.accessed_element_states, &old.mouse_listeners)?;
-            let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old), candidate.mouse_listeners(old), maps.retained_paint(&source_paint)?)?;
+            let source_prepaint = record.prepaint.records.resolve(&old.accessed_element_states, text.with_source(TextAccessSource::Committed))?;
+            let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), text, maps.retained_prepaint(&source_prepaint)?)?;
+            let source_paint = record.paint.resolve(old.scene(), &old.accessed_element_states, &old.mouse_listeners, text.with_source(TextAccessSource::Committed))?;
+            let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old), candidate.mouse_listeners(old), text, maps.retained_paint(&source_paint)?)?;
             if prepaint != record.prepaint.records || paint != record.paint
                 || (structural_leaf && !record.prepaint.view_slots.is_empty())
             {
@@ -2521,15 +2524,10 @@ impl Window {
             || self.force_full_redraw.get() || self.force_view_cache_refresh
         { return None; }
         self.layout_engine.as_mut()?.prepare_detached_boundary_commit()?;
-        let adopt_text = lines.edit_count() != 0 || wrapped.edit_count() != 0;
-        if adopt_text {
-            // A failed placement epoch still leaves the old text log
-            // authoritative; the cancellation path restores current slots.
-            self.text_system.prepare_boundary_layouts(generation, &lines, &wrapped)?;
-        }
         if structural_leaf && state_cursor.visit_since(0, |_| {}).is_none() {
             return None;
         }
+        if !self.text_system.boundary_layouts_ready(generation, adopt_text) { return None; }
         if !self.invalidator.commit_placement(epoch, owners) { return None; }
         self.layout_engine.as_mut().expect("validated layout engine").commit_detached_boundary()
             .expect("reserved detached layout commit");
@@ -2681,7 +2679,7 @@ impl Window {
         let first = rows.rows.get(&(key, binding.captured.start))?;
         let committed_text = self.text_system.committed_layout_index()?;
         let generation = committed_text.components().0;
-        let mut text = RowTextDomain::at_start(first, generation)?;
+        let mut text = RowTextDomain::at_start(first, generation, self.text_system.text_accesses(TextAccessSource::Committed))?;
         let (prepaint_base, paint_base, scene_start) = first.static_boundary_checkpoints(frame)?;
         let dispatch_start = first.dispatch_span().start;
         let hitbox_start = first.hitbox_span().start;
@@ -2757,7 +2755,7 @@ impl Window {
             { return None; }
             prepaint_state_end = prepaint_states.end;
             paint_state_end = paint_states.end;
-            text.append(record)?;
+            text.append(record, self.text_system.text_accesses(TextAccessSource::Committed))?;
             dispatch_end = span.end;
             if !membership.captured.contains(&row) {
                 retired_claims.push(record.prepaint.layout_claims.as_ref()?.clone());
@@ -3319,7 +3317,7 @@ impl Window {
                 return Err(Outcome::CaptureDependencies);
             }
             let pre = &record.prepaint.records.side;
-            let span = record.paint.resolve(&paint.scene, &frame.accessed_element_states, &frame.mouse_listeners).ok_or(Outcome::Marker)?;
+            let span = record.paint.resolve(&paint.scene, &frame.accessed_element_states, &frame.mouse_listeners, self.text_system.text_accesses(TextAccessSource::Committed)).ok_or(Outcome::Marker)?;
             let has_mouse_listeners = span.start.mouse_listeners_index != span.end.mouse_listeners_index;
             if pre.start.tooltips_index != pre.end.tooltips_index
                 || pre.start.deferred_draws_index != pre.end.deferred_draws_index
@@ -3540,9 +3538,9 @@ impl Window {
         let logical_delta = origin - record.prepaint.origin;
         let hitboxes = record.hitbox_span();
         if !record.content.covers(viewport, delta) { miss!(RowCoverage); }
-        let Some(prepaint) = record.prepaint.records.resolve(&self.rendered_frame.accessed_element_states) else { miss!(RowPrepaint); };
+        let Some(prepaint) = record.prepaint.records.resolve(&self.rendered_frame.accessed_element_states, self.text_system.text_accesses(TextAccessSource::Committed)) else { miss!(RowPrepaint); };
         if !self.can_reuse_prepaint(&prepaint) { miss!(RowPrepaint); }
-        let Some(paint) = record.paint.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states, &self.rendered_frame.mouse_listeners) else { miss!(RowPaint); };
+        let Some(paint) = record.paint.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states, &self.rendered_frame.mouse_listeners, self.text_system.text_accesses(TextAccessSource::Committed)) else { miss!(RowPaint); };
         if !self.can_reuse_paint(&paint) { miss!(RowPaint); }
         if !plan.hover_held && self.hits_scroll_row(&self.rendered_frame.hitboxes, hitboxes, logical_delta) {
             miss!(RowHover);
@@ -3557,7 +3555,7 @@ impl Window {
         origin: Point<Pixels>,
     ) -> RowPrepaint {
         let record = &self.rendered_frame.scroll_rows.rows[&(plan.key, row)];
-        let recorded = record.prepaint.records.resolve(&self.rendered_frame.accessed_element_states).expect("admitted row state span");
+        let recorded = record.prepaint.records.resolve(&self.rendered_frame.accessed_element_states, self.text_system.text_accesses(TextAccessSource::Committed).admitted_replay()).expect("admitted row state span");
         let captured_views = record.content.has_captured_views().then(|| record.content.clone());
         let reads = record.prepaint.reads.clone();
         let validation = record.prepaint.validation.clone();
@@ -3673,7 +3671,7 @@ impl Window {
     fn paint_reused_scroll_row(&mut self, plan: &RowPlan, row: usize, prepaint: RowPrepaint, cx: &App) {
         let previous = &self.rendered_frame.scroll_rows.rows[&(plan.key, row)];
         let content = previous.content.clone();
-        let old_paint = previous.paint.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states, &self.rendered_frame.mouse_listeners).expect("admitted row paint span");
+        let old_paint = previous.paint.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states, &self.rendered_frame.mouse_listeners, self.text_system.text_accesses(TextAccessSource::Committed).admitted_replay()).expect("admitted row paint span");
         let same_placement = previous.prepaint.origin == prepaint.origin;
         let mouse_geometry_stale = previous.paint.has_mouse_listeners()
             && (previous.mouse_geometry_stale || !same_placement);
@@ -3710,6 +3708,14 @@ impl Window {
         }
         let paint = start..self.paint_index();
         self.publish_captured_row_damage(&content, &paint);
+        // Font discovery can race an already admitted row between
+        // measurement, prepaint and paint. Keep its visible non-text
+        // replay for this frame, but never retain old glyph content
+        // under the newly published font generation.
+        if old_paint.start.line_layout_index.components().0 != self.text_system.font_generation() {
+            self.refresh();
+            return;
+        }
         self.remember_scroll_row(plan, row, prepaint, paint, content, mouse_geometry_stale);
     }
 
@@ -3762,8 +3768,8 @@ impl Window {
         // A row replay descriptor belongs to the root paint stream,
         // not to the temporary capture's source-local operation stream.
         if self.next_frame.painter.scroll_capture_index().is_some() { return; }
-        let Some(paint) = RetainedPaintRange::capture(self.next_frame.scene(), &self.next_frame.accessed_element_states, &self.next_frame.mouse_listeners, paint) else { return; };
-        let Some(records) = RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, prepaint.records) else { return; };
+        let Some(paint) = RetainedPaintRange::capture(self.next_frame.scene(), &self.next_frame.accessed_element_states, &self.next_frame.mouse_listeners, self.text_system.text_accesses(TextAccessSource::Current), paint) else { return; };
+        let Some(records) = RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, self.text_system.text_accesses(TextAccessSource::Current), prepaint.records) else { return; };
         let mut prepaint = RowPrepaint {
             row_revision: prepaint.row_revision, fixed_input_clip: prepaint.fixed_input_clip,
             origin: prepaint.origin, records, view_slots: prepaint.view_slots,

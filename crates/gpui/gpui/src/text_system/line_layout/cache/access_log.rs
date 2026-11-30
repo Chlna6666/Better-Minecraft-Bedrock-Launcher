@@ -335,7 +335,6 @@ impl AccessLog {
         for id in &mut self.pending { *id = relocate(*id); }
     }
 
-    #[allow(dead_code)] // Native phase descriptors will consume these boundaries.
     fn identity_at(&self, index: usize) -> Option<Identity> {
         if index >= self.len() { return None; }
         let sealed = self.sealed_len();
@@ -343,7 +342,6 @@ impl AccessLog {
         self.root.as_ref()?.identity_at(index)
     }
 
-    #[allow(dead_code)]
     fn resolve_identity(&self, id: Identity) -> Option<usize> {
         if let Some(first) = self.first
             && let Some(local) = first.local(id, self.pending.len())
@@ -351,7 +349,6 @@ impl AccessLog {
         self.root.as_ref()?.resolve(id, 0)
     }
 
-    #[allow(dead_code)]
     pub(super) fn capture_span(&self, range: Range<usize>) -> Option<AccessSpan> {
         if range.start > range.end || range.end > self.len() { return None; }
         if range.is_empty() {
@@ -365,7 +362,6 @@ impl AccessLog {
             last: Some(self.identity_at(range.end - 1)?), len: range.len() })
     }
 
-    #[allow(dead_code)]
     pub(super) fn resolve_span(&self, span: AccessSpan) -> Option<Range<usize>> {
         if span.len == 0 {
             let index = match span.first {

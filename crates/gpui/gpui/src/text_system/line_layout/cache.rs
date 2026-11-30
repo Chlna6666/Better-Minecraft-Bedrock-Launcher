@@ -772,7 +772,114 @@ impl LineLayoutIndex {
     }
 }
 
+/// Select the native text stream explicitly. A prepared read never
+/// silently falls back to committed data when its transaction is absent.
+#[derive(Clone, Copy)]
+pub(crate) enum TextAccessSource {
+    Committed,
+    Current,
+    Prepared,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextAccessRange {
+    generation: u64,
+    lines: access_log::AccessSpan,
+    wrapped: access_log::AccessSpan,
+}
+
+/// A short-lived source selector, not a snapshot or another directory.
+#[derive(Clone, Copy)]
+pub(crate) struct TextAccessContext<'a> {
+    cache: Option<&'a LineLayoutCache>,
+    source: TextAccessSource,
+    admitted_replay: bool,
+}
+
+impl<'a> TextAccessContext<'a> {
+    pub(crate) fn with_source(self, source: TextAccessSource) -> Self {
+        Self { source, admitted_replay: false, ..self }
+    }
+
+    /// Only for a row already admitted before a concurrent font
+    /// generation change. Preserve non-text replay, but make the old
+    /// text checkpoint a no-op and prevent recapture under the new font.
+    pub(crate) fn admitted_replay(self) -> Self {
+        debug_assert!(matches!(self.source, TextAccessSource::Committed));
+        Self { admitted_replay: true, ..self }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self { cache: None, source: TextAccessSource::Committed, admitted_replay: false }
+    }
+
+    fn with_logs<T>(self, f: impl FnOnce(u64, &AccessLog, &AccessLog) -> Option<T>) -> Option<T> {
+        let Some(cache) = self.cache else {
+            #[cfg(test)]
+            { return f(0, &AccessLog::default(), &AccessLog::default()); }
+            #[cfg(not(test))]
+            { return None; }
+        };
+        let generation = cache.font_generation.load(Ordering::Acquire);
+        if cache.cached_font_generation.load(Ordering::Acquire) != generation { return None; }
+        let frame = cache.frame.borrow();
+        let (lines, wrapped) = match self.source {
+            TextAccessSource::Committed => (&frame.lines.previous, &frame.wrapped_lines.previous),
+            TextAccessSource::Current => (&frame.lines.current, &frame.wrapped_lines.current),
+            TextAccessSource::Prepared => {
+                let (lines, wrapped) = frame.prepared_boundary.as_ref()?;
+                (&lines.log, &wrapped.log)
+            }
+        };
+        let result = f(generation, lines, wrapped)?;
+        (cache.font_generation.load(Ordering::Acquire) == generation).then_some(result)
+    }
+
+    pub(crate) fn capture(self, range: Range<LineLayoutIndex>) -> Option<TextAccessRange> {
+        self.with_logs(|generation, lines, wrapped| {
+            if range.start.font_generation != generation || range.end.font_generation != generation {
+                return None;
+            }
+            Some(TextAccessRange {
+                generation,
+                lines: lines.capture_span(range.start.lines_index..range.end.lines_index)?,
+                wrapped: wrapped.capture_span(range.start.wrapped_lines_index..range.end.wrapped_lines_index)?,
+            })
+        })
+    }
+
+    pub(crate) fn resolve(self, span: TextAccessRange) -> Option<Range<LineLayoutIndex>> {
+        let resolved = self.with_logs(|generation, lines, wrapped| {
+            if span.generation != generation { return None; }
+            let lines = lines.resolve_span(span.lines)?;
+            let wrapped = wrapped.resolve_span(span.wrapped)?;
+            Some(LineLayoutIndex::from_components(generation, lines.start, wrapped.start)
+                ..LineLayoutIndex::from_components(generation, lines.end, wrapped.end))
+        });
+        if resolved.is_some() || !self.admitted_replay
+            || !matches!(self.source, TextAccessSource::Committed)
+        { return resolved; }
+        let cache = self.cache?;
+        if cache.font_generation.load(Ordering::Acquire) == span.generation { return None; }
+        // reuse_layouts rejects a stale font generation before visiting
+        // either log. No stale occurrence may resolve into a new stream.
+        let empty = LineLayoutIndex::from_components(span.generation, 0, 0);
+        Some(empty.clone()..empty)
+    }
+}
+
 impl LineLayoutCache {
+    pub(crate) fn text_accesses(&self, source: TextAccessSource) -> TextAccessContext<'_> {
+        TextAccessContext { cache: Some(self), source, admitted_replay: false }
+    }
+
+    pub(crate) fn boundary_layouts_ready(&self, generation: u64, prepared: bool) -> bool {
+        self.cached_font_generation.load(Ordering::Acquire) == generation
+            && self.font_generation.load(Ordering::Acquire) == generation
+            && self.frame.borrow().prepared_boundary.is_some() == prepared
+    }
+
     #[cfg(test)]
     pub fn new(
         platform_text_system: Arc<dyn PlatformTextSystem>,
@@ -1637,6 +1744,63 @@ mod tests {
         store.finish(4, |key, _| assert_eq!(key, &a));
         assert_eq!(store.previous, vec![new_id, new_id]);
         assert!(!store.keys.contains_key(&a));
+    }
+
+    #[test]
+    fn relative_text_phase_ranges_read_candidate_and_survive_atomic_publication() {
+        use crate::window::RecordSplicePlan;
+        let generation = Arc::new(AtomicU64::new(0));
+        let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), generation.clone());
+        let runs = [FontRun { len: 5, font_id: FontId(1) }];
+        let index = |i| LineLayoutIndex::from_components(0, i, i);
+        let current = cache.text_accesses(TextAccessSource::Current);
+        let committed = current.with_source(TextAccessSource::Committed);
+        let prepared = current.with_source(TextAccessSource::Prepared);
+        for text in ["hello", "world", "other"] {
+            cache.layout_wrapped_line(text, px(14.), &runs, Some(px(80.)), None);
+        }
+        assert_eq!(cache.layout_index().components(), (0, 3, 3));
+        let kept = current.capture(index(1)..index(2)).unwrap();
+        let removed = current.capture(index(0)..index(1)).unwrap();
+        let empty = current.capture(index(2)..index(2)).unwrap();
+        cache.finish_frame();
+        assert!(committed.resolve(kept) == Some(index(1)..index(2)));
+        assert!(prepared.resolve(kept).is_none());
+        let plan = RecordSplicePlan::new(3, 2, &[(0..1, 0..2)]).unwrap();
+        let enter = || {
+            for text in ["fresh", "extra"] {
+                cache.layout_wrapped_line(text, px(14.), &runs, Some(px(80.)), None);
+            }
+            assert_eq!(cache.layout_index().components(), (0, 2, 2));
+        };
+        enter();
+        cache.prepare_boundary_layouts(0, &plan, &plan).unwrap();
+        assert!(cache.boundary_layouts_ready(0, true));
+        assert!(committed.resolve(kept) == Some(index(1)..index(2)));
+        assert!(prepared.resolve(kept) == Some(index(2)..index(3)));
+        assert!(prepared.resolve(empty) == Some(index(3)..index(3)));
+        assert!(prepared.resolve(removed).is_none());
+        let abandoned = prepared.capture(index(0)..index(2)).unwrap();
+        cache.cancel_boundary_layouts();
+        assert!(prepared.resolve(abandoned).is_none());
+        assert!(committed.resolve(kept) == Some(index(1)..index(2)));
+
+        enter();
+        cache.prepare_boundary_layouts(0, &plan, &plan).unwrap();
+        let entering = prepared.capture(index(0)..index(2)).unwrap();
+        assert!(entering != abandoned);
+        cache.commit_boundary_layouts();
+        assert!(cache.boundary_layouts_ready(0, false));
+        assert!(committed.resolve(entering) == Some(index(0)..index(2)));
+        assert!(committed.resolve(kept) == Some(index(2)..index(3)));
+        assert!(committed.resolve(removed).is_none());
+        assert!(prepared.resolve(entering).is_none());
+
+        generation.fetch_add(1, Ordering::Release);
+        assert!(!cache.boundary_layouts_ready(0, false));
+        assert!(committed.resolve(kept).is_none());
+        assert!(committed.admitted_replay().resolve(kept) == Some(index(0)..index(0)));
+        assert!(current.capture(index(0)..index(0)).is_none());
     }
 
     #[test]

@@ -882,6 +882,14 @@ impl WindowTextSystem {
         self.line_layout_cache.record_row_accesses()
     }
 
+    pub(crate) fn text_accesses(&self, source: crate::TextAccessSource) -> crate::TextAccessContext<'_> {
+        self.line_layout_cache.text_accesses(source)
+    }
+
+    pub(crate) fn boundary_layouts_ready(&self, generation: u64, prepared: bool) -> bool {
+        self.line_layout_cache.boundary_layouts_ready(generation, prepared)
+    }
+
     pub(crate) fn committed_layout_index(&self) -> Option<LineLayoutIndex> {
         self.line_layout_cache.committed_layout_index()
     }
