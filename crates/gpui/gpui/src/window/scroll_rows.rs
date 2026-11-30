@@ -2359,9 +2359,11 @@ fn clean_owner_path(
     dirty: &FxHashSet<crate::EntityId>,
     direct: &FxHashSet<crate::EntityId>,
     versioned: bool,
+    captured_descendants_only: bool,
 ) -> bool {
     current.last() == Some(&owner)
-        && (!dirty.contains(&owner) || (versioned && direct.contains(&owner)))
+        && (!dirty.contains(&owner) || (versioned && direct.contains(&owner))
+            || captured_descendants_only)
         && current.iter().all(|id| (versioned && *id == owner) || !direct.contains(id))
         && committed.eq(current.iter().rev().copied())
 }
@@ -2454,6 +2456,30 @@ impl Window {
                 || (self.rendered_frame.dispatch_tree.has_view_route(dirty)
                     && !self.rendered_frame.dispatch_tree.view_path_reversed(dirty)
                         .any(|ancestor| ancestor == owner))));
+        // An ancestor marked dirty solely to reach a captured child does
+        // not invalidate the other rows of a versioned list. Prove the
+        // direct descendants against this list's existing capture records.
+        // Do not grant admission for arbitrary dirty descendant views.
+        let captured_descendants_only = !placement_only && versioned
+            && experimental_row_boundary_enabled()
+            && self.dirty_views.contains(&owner)
+            && !self.direct_dirty_views.contains(&owner)
+            && crate::fast::layout_key::prepaint_layout_key(self).is_some_and(|key| {
+                let frame = &self.rendered_frame;
+                let mut found = false;
+                for &dirty in &self.direct_dirty_views {
+                    if !frame.dispatch_tree.has_view_route(dirty) { return false; }
+                    if !frame.dispatch_tree.view_path_reversed(dirty).any(|id| id == owner) {
+                        continue;
+                    }
+                    found = true;
+                    if !frame.scroll_rows.rows.iter().any(|(&(list, _), record)| {
+                        list == key && record.context.owner == owner
+                            && record.content.captured_view_slots().any(|(_, child)| child == dirty)
+                    }) { return false; }
+                }
+                found
+            });
         if !placement_only
             && (!self.has_completed_rendered_frame
                 || self.rendered_frame.focus != self.focus
@@ -2462,7 +2488,7 @@ impl Window {
                     owner, &self.rendered_entity_stack,
                     self.rendered_frame.dispatch_tree.view_path_reversed(owner),
                     &self.dirty_views, &self.direct_dirty_views,
-                    allow_dirty_owner,
+                    allow_dirty_owner, captured_descendants_only,
                 ))
         {
             return None;
@@ -3713,20 +3739,24 @@ mod scoped_row_tests {
         let path = [root, right];
         let mut dirty = FxHashSet::from_iter([root, left]);
         let mut direct = FxHashSet::from_iter([left]);
-        assert!(clean_owner_path(right, &path, [right, root].into_iter(), &dirty, &direct, false));
+        assert!(clean_owner_path(right, &path, [right, root].into_iter(), &dirty, &direct, false, false));
         direct.insert(root);
-        assert!(!clean_owner_path(right, &path, [right, root].into_iter(), &dirty, &direct, false));
+        assert!(!clean_owner_path(right, &path, [right, root].into_iter(), &dirty, &direct, false, false));
         direct.remove(&root);
         dirty.insert(right);
-        assert!(!clean_owner_path(right, &path, [right, root].into_iter(), &dirty, &direct, false));
-        direct.insert(right);
-        assert!(clean_owner_path(right, &path, [right, root].into_iter(), &dirty, &direct, true));
+        assert!(!clean_owner_path(right, &path, [right, root].into_iter(), &dirty, &direct, false, false));
+        assert!(clean_owner_path(right, &path, [right, root].into_iter(), &dirty, &direct, true, true));
         direct.insert(root);
-        assert!(!clean_owner_path(right, &path, [right, root].into_iter(), &dirty, &direct, true));
+        assert!(!clean_owner_path(right, &path, [right, root].into_iter(), &dirty, &direct, true, true));
+        direct.remove(&root);
+        direct.insert(right);
+        assert!(clean_owner_path(right, &path, [right, root].into_iter(), &dirty, &direct, true, false));
+        direct.insert(root);
+        assert!(!clean_owner_path(right, &path, [right, root].into_iter(), &dirty, &direct, true, false));
         direct.remove(&root);
         direct.remove(&right);
         dirty.remove(&right);
-        assert!(!clean_owner_path(right, &path, [right, left, root].into_iter(), &dirty, &direct, false));
-        assert!(!clean_owner_path(right, &path, std::iter::empty(), &dirty, &direct, false));
+        assert!(!clean_owner_path(right, &path, [right, left, root].into_iter(), &dirty, &direct, false, false));
+        assert!(!clean_owner_path(right, &path, std::iter::empty(), &dirty, &direct, false, false));
     }
 }
