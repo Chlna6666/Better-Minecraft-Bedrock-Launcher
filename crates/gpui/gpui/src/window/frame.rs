@@ -414,6 +414,17 @@ impl RecordSplicePlan {
 
     pub(crate) fn len(&self) -> usize { self.new_len }
 
+    /// Certify a closed coverage envelope, including the preceding
+    /// occurrence used by empty relative checkpoints. Edits that merely
+    /// touch either edge are intentionally rejected for sparse adoption.
+    pub(super) fn preserves_closed_coverage(&self, range: Range<usize>, fixed_rank: bool) -> bool {
+        if range.start > range.end || range.end > self.old_len { return false; }
+        let guard_start = range.start.saturating_sub(1);
+        let next = self.edits.partition_point(|edit| edit.old.end < guard_start);
+        if self.edits.get(next).is_some_and(|edit| edit.old.start <= range.end) { return false; }
+        self.retained_span(range.clone()).is_some_and(|mapped| !fixed_rank || mapped == range)
+    }
+
     /// A nonempty retained interval may touch an edit boundary but must
     /// not cross an insertion or own any retired records. The start is
     /// right-affine and the end left-affine. Empty checkpoints require
@@ -699,6 +710,32 @@ pub(super) struct BoundaryIndexSplices<'a> {
 
 #[allow(dead_code)]
 impl BoundaryIndexSplices<'_> {
+    /// A stable aggregate covers all of its constituent phase records.
+    /// Absolute hitbox/dispatch/IME ranks must remain identical; relative
+    /// streams may move as a unit, but no edit may touch their envelope.
+    pub(super) fn preserves_phase_coverage(&self, pre: &Range<PrepaintStateIndex>, paint: &Range<PaintIndex>) -> bool {
+        if !self.hitboxes.preserves_closed_coverage(pre.start.hitboxes_index..pre.end.hitboxes_index, true)
+            || !self.dispatch.preserves_closed_coverage(pre.start.dispatch_tree_index..pre.end.dispatch_tree_index, true)
+            || !self.ime.preserves_closed_coverage(paint.start.input_handlers_index..paint.end.input_handlers_index, true)
+            || !self.scene.preserves_closed_coverage(paint.start.scene_index..paint.end.scene_index, false)
+            || !self.mouse.preserves_closed_coverage(paint.start.mouse_listeners_index..paint.end.mouse_listeners_index, false)
+            || !self.states.preserves_closed_coverage(pre.start.accessed_element_states_index..pre.end.accessed_element_states_index, false)
+            || !self.states.preserves_closed_coverage(paint.start.accessed_element_states_index..paint.end.accessed_element_states_index, false)
+        { return false; }
+        if let Some((generation, lines, wrapped)) = self.text {
+            for (start, end) in [(&pre.start.line_layout_index, &pre.end.line_layout_index),
+                (&paint.start.line_layout_index, &paint.end.line_layout_index)] {
+                let (a, l, w) = start.components();
+                let (b, le, we) = end.components();
+                if a != generation || b != generation
+                    || !lines.preserves_closed_coverage(l..le, false)
+                    || !wrapped.preserves_closed_coverage(w..we, false)
+                { return false; }
+            }
+        }
+        true
+    }
+
     fn scoped_text(
         &self, range: Range<LineLayoutIndex>, edits: &[Range<usize>; 2],
     ) -> Option<Range<LineLayoutIndex>> {
@@ -2007,6 +2044,25 @@ mod publication_tests {
         assert_eq!(drops.get(), 2);
         drop(result);
         assert_eq!(drops.get(), 4);
+    }
+
+    #[test]
+    fn closed_coverage_rejects_interior_edits_and_ambiguous_empty_checkpoints() {
+        let shift = RecordSplicePlan::new(40, 4, &[(2..3, 0..4)]).unwrap();
+        assert!(shift.preserves_closed_coverage(12..20, false));
+        assert!(!shift.preserves_closed_coverage(12..20, true));
+        assert!(shift.preserves_closed_coverage(24..24, false));
+        assert!(!shift.preserves_closed_coverage(24..24, true));
+        let replace = RecordSplicePlan::new(40, 1, &[(14..15, 0..1)]).unwrap();
+        assert!(!replace.preserves_closed_coverage(12..20, false));
+        assert!(replace.preserves_closed_coverage(20..28, true));
+        assert!(!replace.preserves_closed_coverage(15..15, false));
+        let insert = RecordSplicePlan::new(40, 1, &[(12..12, 0..1)]).unwrap();
+        assert!(!insert.preserves_closed_coverage(12..20, false));
+        assert!(!insert.preserves_closed_coverage(4..12, false));
+        assert!(!insert.preserves_closed_coverage(12..12, false));
+        assert!(insert.preserves_closed_coverage(20..22, false));
+        assert!(!insert.preserves_closed_coverage(25..20, false));
     }
 
     #[test]

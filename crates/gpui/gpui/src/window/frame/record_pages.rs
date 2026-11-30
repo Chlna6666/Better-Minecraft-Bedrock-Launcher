@@ -2,7 +2,8 @@
 //! through a dynamic page-length owner tree; moving a descriptor never moves its records.
 use super::RecordSplicePlan;
 use collections::FxHashMap;
-use std::{ops::{Index, IndexMut, Range}, sync::atomic::{AtomicU64, Ordering}};
+use std::{cell::{Cell, RefCell}, ops::{Index, IndexMut, Range}, sync::atomic::{AtomicU64, Ordering}};
+use crate::window::view_retention::BoundaryRecordProof;
 
 const PAGE_BITS: u32 = 5;
 const PAGE_SIZE: usize = 1 << PAGE_BITS;
@@ -119,6 +120,9 @@ struct PageNode<T> {
     parent: Link,
     children: [Link; 2],
     subtree_len: usize,
+    // Lazily certified only by detached boundary admission. This belongs
+    // to the physical native owner node, not a parallel coordinate index.
+    boundary_proof: RefCell<Option<Box<BoundaryRecordProof>>>,
 }
 
 // Deterministically mix monotonic ids into treap priorities. No RNG state
@@ -141,13 +145,14 @@ pub(crate) struct RecordPages<T> {
     len: usize,
     live_capacity: usize,
     spare_capacity: usize,
+    boundary_proof_count: Cell<usize>,
 }
 
 impl<T> Default for RecordPages<T> {
     fn default() -> Self {
         Self {
             pages: FxHashMap::default(), root: NIL, tail: NIL, tail_dirty: false, spare: Vec::new(),
-            len: 0, live_capacity: 0, spare_capacity: 0,
+            len: 0, live_capacity: 0, spare_capacity: 0, boundary_proof_count: Cell::new(0),
         }
     }
 }
@@ -172,7 +177,11 @@ impl<T> RecordPages<T> {
     fn pull(&mut self, id: Link) {
         let node = &self.pages[&id];
         let len = node.records.len() + self.weight(node.children[0]) + self.weight(node.children[1]);
-        self.pages.get_mut(&id).unwrap().subtree_len = len;
+        let node = self.pages.get_mut(&id).unwrap();
+        node.subtree_len = len;
+        if node.boundary_proof.get_mut().take().is_some() {
+            self.boundary_proof_count.set(self.boundary_proof_count.get() - 1);
+        }
     }
 
     fn pull_path(&mut self, mut id: Link) {
@@ -316,7 +325,81 @@ impl<T> RecordPages<T> {
 
     fn get_mut(&mut self, index: usize) -> Option<&mut T> {
         let (id, offset) = self.locate(index)?;
+        self.invalidate_boundary_path(id);
         self.pages.get_mut(&id)?.records.get_mut(offset)
+    }
+
+    fn invalidate_boundary_path(&mut self, mut id: Link) {
+        if self.boundary_proof_count.get() == 0 { return; }
+        while id != NIL {
+            let node = self.pages.get_mut(&id).expect("native proof owner");
+            // An existing parent proof always implies child proof presence.
+            if node.boundary_proof.get_mut().take().is_none() { break; }
+            self.boundary_proof_count.set(self.boundary_proof_count.get() - 1);
+            id = node.parent;
+        }
+    }
+
+    pub(in crate::window) fn clear_boundary_proofs(&self) {
+        if self.boundary_proof_count.get() == 0 { return; }
+        for node in self.pages.values() { node.boundary_proof.borrow_mut().take(); }
+        self.boundary_proof_count.set(0);
+    }
+
+    fn certify_boundary_node(
+        &self, id: Link,
+        build: &mut impl FnMut(&[T], Option<&BoundaryRecordProof>, Option<&BoundaryRecordProof>) -> BoundaryRecordProof,
+    ) {
+        if id == NIL { return; }
+        let node = &self.pages[&id];
+        if node.boundary_proof.borrow().is_some() { return; }
+        let [left, right] = node.children;
+        self.certify_boundary_node(left, build);
+        self.certify_boundary_node(right, build);
+        let left = self.pages.get(&left).map(|node| node.boundary_proof.borrow());
+        let right = self.pages.get(&right).map(|node| node.boundary_proof.borrow());
+        let proof = build(&node.records,
+            left.as_deref().and_then(|proof| proof.as_deref()),
+            right.as_deref().and_then(|proof| proof.as_deref()));
+        *node.boundary_proof.borrow_mut() = Some(Box::new(proof));
+        self.boundary_proof_count.set(self.boundary_proof_count.get() + 1);
+    }
+
+    fn visit_boundary_node(
+        &self, id: Link, base: usize,
+        skip: &mut impl FnMut(&BoundaryRecordProof) -> bool,
+        visit: &mut impl FnMut(usize, &T) -> Option<()>,
+    ) -> Option<()> {
+        if id == NIL { return Some(()); }
+        let node = self.pages.get(&id)?;
+        if node.boundary_proof.borrow().as_deref().is_some_and(&mut *skip) {
+            return Some(());
+        }
+        // The envelope may cross an edit even if none of its individual
+        // records changes. Do not carry a failed aggregate into publication.
+        if node.boundary_proof.borrow_mut().take().is_some() {
+            self.boundary_proof_count.set(self.boundary_proof_count.get() - 1);
+        }
+        let [left, right] = node.children;
+        self.visit_boundary_node(left, base, skip, visit)?;
+        let start = base.checked_add(self.weight(left))?;
+        for (offset, record) in node.records.iter().enumerate() {
+            visit(start.checked_add(offset)?, record)?;
+        }
+        self.visit_boundary_node(right, start.checked_add(node.records.len())?, skip, visit)
+    }
+
+    /// Prune native ownership subtrees before visiting their records.
+    /// The initial certification is lazy; subsequent transactions rebuild
+    /// only invalidated native paths and bounded physical pages.
+    pub(in crate::window) fn visit_boundary_proven(
+        &self,
+        mut build: impl FnMut(&[T], Option<&BoundaryRecordProof>, Option<&BoundaryRecordProof>) -> BoundaryRecordProof,
+        mut skip: impl FnMut(&BoundaryRecordProof) -> bool,
+        mut visit: impl FnMut(usize, &T) -> Option<()>,
+    ) -> Option<()> {
+        self.certify_boundary_node(self.root, &mut build);
+        self.visit_boundary_node(self.root, 0, &mut skip, &mut visit)
     }
 
     pub(crate) fn contains_range(&self, range: &Range<usize>) -> bool {
@@ -344,7 +427,35 @@ impl<T> RecordPages<T> {
     // Only order-independent invalidation may use this API. Borrow the
     // native owners directly rather than constructing a mutable order cache.
     pub(crate) fn iter_mut_unordered(&mut self) -> impl Iterator<Item = &mut T> {
+        self.clear_boundary_proofs();
         self.pages.values_mut().flat_map(|node| node.records.iter_mut())
+    }
+
+    /// Mutate only non-coordinate metadata. The predicate may prune
+    /// already certified subtrees; missing proofs are never created here.
+    /// Do not change identities, owner routes or retained phase ranges.
+    pub(in crate::window) fn visit_boundary_metadata_mut(
+        &mut self,
+        mut skip: impl FnMut(&BoundaryRecordProof) -> bool,
+        mut visit: impl FnMut(&mut T),
+    ) {
+        fn walk<T>(
+            store: &mut RecordPages<T>, id: Link,
+            skip: &mut impl FnMut(&BoundaryRecordProof) -> bool,
+            visit: &mut impl FnMut(&mut T),
+        ) {
+            if id == NIL { return; }
+            let node = &store.pages[&id];
+            if node.boundary_proof.borrow().as_deref().is_some_and(&mut *skip) { return; }
+            let [left, right] = node.children;
+            walk(store, left, skip, visit);
+            for record in &mut store.pages.get_mut(&id).expect("live owner").records {
+                visit(record);
+            }
+            walk(store, right, skip, visit);
+        }
+        let root = self.root;
+        walk(self, root, &mut skip, &mut visit);
     }
 
     fn insert_page(&mut self, index: usize, page: Page<T>) {
@@ -358,6 +469,7 @@ impl<T> RecordPages<T> {
         let (left, right) = if append { (root, NIL) } else { self.split(root, index) };
         let previous = self.pages.insert(id, PageNode {
             records: page.records, parent: NIL, children: [NIL; 2], subtree_len: len,
+            boundary_proof: RefCell::default(),
         });
         assert!(previous.is_none(), "duplicate native page id");
         let head = self.merge(left, id);
@@ -382,6 +494,9 @@ impl<T> RecordPages<T> {
             self.pull_path(parent);
         }
         let node = self.pages.remove(&id).expect("live page");
+        if node.boundary_proof.borrow().is_some() {
+            self.boundary_proof_count.set(self.boundary_proof_count.get() - 1);
+        }
         self.len -= node.records.len();
         self.live_capacity -= node.records.capacity();
         Page { id, records: node.records }
@@ -397,7 +512,9 @@ impl<T> RecordPages<T> {
             && node.records.len() < PAGE_SIZE
             && node.records.len() < node.records.capacity()
         {
+            let had_proof = node.boundary_proof.get_mut().is_some();
             node.records.push(record);
+            if had_proof { self.invalidate_boundary_path(tail); }
             self.len += 1;
             self.tail_dirty = true;
             return;
@@ -424,6 +541,7 @@ impl<T> RecordPages<T> {
             let count = self.pages[&tail].records.len();
             if self.len - count < len {
                 let removed = self.len - len;
+                self.invalidate_boundary_path(tail);
                 self.pages.get_mut(&tail).unwrap().records.truncate(count - removed);
                 self.len = len;
                 self.tail_dirty = true;
@@ -453,6 +571,7 @@ impl<T> RecordPages<T> {
         self.tail_dirty = false;
         self.len = 0;
         self.live_capacity = 0;
+        self.boundary_proof_count.set(0);
         debug_assert!(self.pages.is_empty());
     }
 
@@ -477,6 +596,7 @@ impl<T> RecordPages<T> {
         self.capacity().saturating_mul(std::mem::size_of::<T>())
             .saturating_add(self.pages.capacity().saturating_mul(std::mem::size_of::<(Link, PageNode<T>)>()))
             .saturating_add(self.spare.capacity().saturating_mul(std::mem::size_of::<Vec<T>>()))
+            .saturating_add(self.boundary_proof_count.get().saturating_mul(std::mem::size_of::<BoundaryRecordProof>()))
     }
 
     // Rehashing can move descriptors, never the owned record allocations
@@ -920,6 +1040,55 @@ mod tests {
         assert_eq!(replaced.resolve(&old), Some(40..42));
         assert_eq!(old[40], 200);
         assert_eq!(stable.resolve(&old), Some(70..80));
+    }
+
+    #[test]
+    fn certified_native_subtrees_skip_stable_pages_and_rebuild_only_dirty_paths() {
+        let mut records: RecordPages<usize> = std::iter::repeat_n(0, 32 * 256).collect();
+        fn proof(page: &[usize], left: Option<&BoundaryRecordProof>, right: Option<&BoundaryRecordProof>) -> BoundaryRecordProof {
+            if page.iter().all(|&item| item == 0)
+                && [left, right].into_iter().flatten().all(|p| matches!(p, BoundaryRecordProof::Empty))
+            { BoundaryRecordProof::Empty } else { BoundaryRecordProof::Uncertified }
+        }
+        let mut built = 0;
+        let mut visited = 0;
+        records.visit_boundary_proven(
+            |page, left, right| { built += 1; proof(page, left, right) },
+            |proof| matches!(proof, BoundaryRecordProof::Empty),
+            |_, _| { visited += 1; Some(()) },
+        ).unwrap();
+        assert_eq!(built, records.pages.len());
+        assert_eq!(visited, 0);
+        assert_eq!(records.boundary_proof_count.get(), records.pages.len());
+
+        let dirty = 32 * 113 + 7;
+        records[dirty] = 1;
+        assert!(records.boundary_proof_count.get() < records.pages.len());
+        let invalidated = records.pages.len() - records.boundary_proof_count.get();
+        built = 0;
+        let mut indices = Vec::new();
+        records.visit_boundary_proven(
+            |page, left, right| { built += 1; proof(page, left, right) },
+            |proof| matches!(proof, BoundaryRecordProof::Empty),
+            |index, _| { indices.push(index); Some(()) },
+        ).unwrap();
+        assert_eq!(built, invalidated);
+        assert!(indices.contains(&dirty));
+        assert!(indices.len() <= invalidated * PAGE_SIZE);
+        assert!(indices.len() < records.len() / 4);
+
+        // Metadata-only inspection of a failed subtree must not destroy
+        // the independent certificates on its stable children.
+        let retained = records.boundary_proof_count.get();
+        records.visit_boundary_metadata_mut(
+            |proof| matches!(proof, BoundaryRecordProof::Empty), |_| {},
+        );
+        assert_eq!(records.boundary_proof_count.get(), retained);
+        records.truncate(32 * 200 + 7);
+        assert_eq!(records.boundary_proof_count.get(),
+            records.pages.values().filter(|node| node.boundary_proof.borrow().is_some()).count());
+        records.clear();
+        assert_eq!(records.boundary_proof_count.get(), 0);
     }
 
     #[test]

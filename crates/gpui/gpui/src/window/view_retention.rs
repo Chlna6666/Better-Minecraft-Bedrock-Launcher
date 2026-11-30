@@ -345,6 +345,22 @@ fn register_slot(lookup: &mut FxHashMap<u64, RecordId>, key: u64, identity: Reco
 }
 
 impl Frame {
+    /// Placement changes only the splice eligibility bit. Reuse already
+    /// certified scene coverage without invalidating coordinate proofs.
+    pub(super) fn invalidate_view_splice_for_marker(&mut self, marker: usize) {
+        let (scene, records) = self.scene_and_view_records_mut();
+        records.visit_boundary_metadata_mut(
+            |proof| proof.excludes_scene_marker(scene, marker),
+            |slot| {
+                if let Some(record) = &mut slot.record
+                    && record.paint_range.scene_range(scene).is_none_or(|range| range.contains(&marker))
+                {
+                    record.splice_safe = false;
+                }
+            },
+        );
+    }
+
     pub(super) fn view_record_position(&self, key: u64) -> Option<usize> {
         let (position, slot) = self.view_retention_records.resolve(*self.view_retentions.get(&key)?)?;
         (slot.key == key && slot.record.is_some()).then_some(position)
@@ -711,6 +727,250 @@ struct AncestorDomain {
     last: usize,
 }
 
+/// Derived coverage stored on the existing native RecordPages owner node.
+/// It carries only relative descriptors for migrated streams. The remaining
+/// absolute coordinates are explicitly rank-guarded. No owner map or
+/// independently ordered directory is constructed.
+pub(in crate::window) enum BoundaryRecordProof {
+    Empty,
+    Uncertified,
+    Views(ViewCoverage),
+    Fragments(FragmentCoverage),
+}
+
+pub(in crate::window) struct ViewCoverage {
+    prepaint: RetainedPrepaintRange,
+    paint: RetainedPaintRange,
+    layout: Option<StateBoundarySpan>,
+}
+
+pub(in crate::window) struct FragmentCoverage {
+    scene: super::frame::FragmentSceneSpan,
+    routes: Range<usize>,
+}
+
+struct ViewEnvelope {
+    pre: Range<PrepaintStateIndex>,
+    paint: Range<PaintIndex>,
+    layout: Option<Range<usize>>,
+}
+
+fn cover(a: &mut Range<usize>, b: Range<usize>) {
+    a.start = a.start.min(b.start);
+    a.end = a.end.max(b.end);
+}
+
+fn cover_optional(a: &mut Option<Range<usize>>, b: Option<Range<usize>>) {
+    if let Some(b) = b {
+        if let Some(a) = a { cover(a, b); } else { *a = Some(b); }
+    }
+}
+
+fn cover_text(a: &mut Range<LineLayoutIndex>, b: Range<LineLayoutIndex>) -> Option<()> {
+    let (g, l, w) = a.start.components();
+    let (ge, le, we) = a.end.components();
+    let (h, m, n) = b.start.components();
+    let (he, me, ne) = b.end.components();
+    if g != ge || g != h || g != he { return None; }
+    a.start = LineLayoutIndex::from_components(g, l.min(m), w.min(n));
+    a.end = LineLayoutIndex::from_components(g, le.max(me), we.max(ne));
+    Some(())
+}
+
+impl ViewEnvelope {
+    fn from_record(old: &Frame, text: TextAccessContext<'_>, slot: &ViewRecordSlot, record: &StoredViewRecord) -> Option<Self> {
+        let mut pre = record.prepaint_range.resolve(&old.accessed_element_states, text)?;
+        let paint = record.paint_range.resolve(old.scene(), &old.accessed_element_states, &old.mouse_listeners, text)?;
+        // Validate every source interval before aggregating it. Otherwise
+        // min/max could hide a reversed or out-of-bounds individual rank.
+        let valid = |start: usize, end: usize, limit: usize| start <= end && end <= limit;
+        if !valid(pre.start.hitboxes_index, pre.end.hitboxes_index, old.hitboxes.len())
+            || !valid(pre.start.dispatch_tree_index, pre.end.dispatch_tree_index, old.dispatch_tree.len())
+            || !valid(paint.start.input_handlers_index, paint.end.input_handlers_index, old.input_handlers.len())
+            || !valid(paint.start.scene_index, paint.end.scene_index, old.scene().len())
+        { return None; }
+        // Include the exact owner route even when a View's phase range
+        // does not enclose its registered dispatch node.
+        let route = old.dispatch_tree.unique_view_route_position(slot.owner)?;
+        pre.start.dispatch_tree_index = pre.start.dispatch_tree_index.min(route);
+        pre.end.dispatch_tree_index = pre.end.dispatch_tree_index.max(route.checked_add(1)?);
+        let mut layout = None;
+        for range in record.layout_state_range.resolve(&old.accessed_element_states)?.iter() {
+            cover_optional(&mut layout, Some(range.clone()));
+        }
+        Some(Self { pre, paint, layout })
+    }
+
+    fn merge(&mut self, other: Self) -> Option<()> {
+        macro_rules! extend {
+            ($phase:ident, $field:ident) => {
+                self.$phase.start.$field = self.$phase.start.$field.min(other.$phase.start.$field);
+                self.$phase.end.$field = self.$phase.end.$field.max(other.$phase.end.$field);
+            };
+        }
+        extend!(pre, hitboxes_index);
+        extend!(pre, dispatch_tree_index);
+        extend!(pre, accessed_element_states_index);
+        extend!(paint, scene_index);
+        extend!(paint, mouse_listeners_index);
+        extend!(paint, input_handlers_index);
+        extend!(paint, accessed_element_states_index);
+        cover_optional(&mut self.layout, other.layout);
+        let mut pre = self.pre.start.line_layout_index.clone()..self.pre.end.line_layout_index.clone();
+        let mut paint = self.paint.start.line_layout_index.clone()..self.paint.end.line_layout_index.clone();
+        cover_text(&mut pre, other.pre.start.line_layout_index..other.pre.end.line_layout_index)?;
+        cover_text(&mut paint, other.paint.start.line_layout_index..other.paint.end.line_layout_index)?;
+        self.pre.start.line_layout_index = pre.start;
+        self.pre.end.line_layout_index = pre.end;
+        self.paint.start.line_layout_index = paint.start;
+        self.paint.end.line_layout_index = paint.end;
+        Some(())
+    }
+
+    fn include(target: &mut Option<Self>, next: Self) -> Option<()> {
+        if let Some(target) = target { target.merge(next) } else { *target = Some(next); Some(()) }
+    }
+}
+
+impl ViewCoverage {
+    fn resolve(&self, old: &Frame, text: TextAccessContext<'_>) -> Option<ViewEnvelope> {
+        Some(ViewEnvelope {
+            pre: self.prepaint.resolve(&old.accessed_element_states, text)?,
+            paint: self.paint.resolve(old.scene(), &old.accessed_element_states, &old.mouse_listeners, text)?,
+            layout: match self.layout {
+                Some(span) => Some(span.resolve(&old.accessed_element_states)?),
+                None => None,
+            },
+        })
+    }
+
+    fn capture(old: &Frame, text: TextAccessContext<'_>, envelope: ViewEnvelope) -> Option<Self> {
+        Some(Self {
+            prepaint: RetainedPrepaintRange::capture(&old.accessed_element_states, text, envelope.pre)?,
+            paint: RetainedPaintRange::capture(old.scene(), &old.accessed_element_states, &old.mouse_listeners, text, envelope.paint)?,
+            layout: match envelope.layout {
+                Some(range) => Some(StateBoundarySpan::capture(&old.accessed_element_states, range)?),
+                None => None,
+            },
+        })
+    }
+
+    fn preserved(
+        &self, old: &Frame, target: &crate::scene::Scene,
+        states: &StateAccessLog, mouse: &MouseListenerStore,
+        maps: &super::frame::BoundaryIndexSplices<'_>, text: TextAccessContext<'_>, routes: &[usize],
+    ) -> Option<()> {
+        let envelope = self.resolve(old, text.with_source(TextAccessSource::Committed))?;
+        let dispatch = envelope.pre.start.dispatch_tree_index..envelope.pre.end.dispatch_tree_index;
+        if routes.iter().any(|route| dispatch.contains(route))
+            || !maps.preserves_phase_coverage(&envelope.pre, &envelope.paint)
+        { return None; }
+        // The candidate must still resolve the same relative identities.
+        // The closed coverage guard above separately certifies interior
+        // ownership and empty checkpoints of every enclosed record.
+        if self.prepaint.resolve(states, text)? != maps.retained_prepaint(&envelope.pre)?
+            || self.paint.resolve(target, states, mouse, text)? != maps.retained_paint(&envelope.paint)?
+        { return None; }
+        if let Some(range) = envelope.layout {
+            if !maps.states.preserves_closed_coverage(range.clone(), false)
+                || self.layout?.resolve(states)? != maps.states.retained_span(range)?
+            { return None; }
+        }
+        Some(())
+    }
+}
+
+impl BoundaryRecordProof {
+    fn views(
+        old: &Frame, text: TextAccessContext<'_>, slots: &[ViewRecordSlot],
+        left: Option<&Self>, right: Option<&Self>,
+    ) -> Self {
+        let build = || -> Option<Option<ViewCoverage>> {
+            let mut envelope = None;
+            for child in [left, right].into_iter().flatten() {
+                match child {
+                    Self::Empty => {}
+                    Self::Views(coverage) => ViewEnvelope::include(&mut envelope, coverage.resolve(old, text)?)?,
+                    _ => return None,
+                }
+            }
+            for slot in slots {
+                let Some(record) = &slot.record else { continue; };
+                ViewEnvelope::include(&mut envelope, ViewEnvelope::from_record(old, text, slot, record)?)?;
+            }
+            Some(match envelope {
+                Some(envelope) => Some(ViewCoverage::capture(old, text, envelope)?),
+                None => None,
+            })
+        };
+        match build() {
+            Some(Some(coverage)) => Self::Views(coverage),
+            Some(None) => Self::Empty,
+            None => Self::Uncertified,
+        }
+    }
+
+    fn fragments(
+        old: &Frame, segments: &[RetainedSceneSegment], left: Option<&Self>, right: Option<&Self>,
+    ) -> Self {
+        let build = || -> Option<Option<FragmentCoverage>> {
+            let mut scene = None;
+            let mut routes = None;
+            for child in [left, right].into_iter().flatten() {
+                match child {
+                    Self::Empty => {}
+                    Self::Fragments(coverage) => {
+                        cover_optional(&mut scene, Some(coverage.scene.resolve(old.scene())?));
+                        cover_optional(&mut routes, Some(coverage.routes.clone()));
+                    }
+                    _ => return None,
+                }
+            }
+            for segment in segments {
+                let route = old.dispatch_tree.unique_view_route_position(segment.entity_id)?;
+                let span = segment.scene_range(old.scene())?;
+                if span.start > span.end || span.end > old.scene().len() { return None; }
+                cover_optional(&mut scene, Some(span));
+                cover_optional(&mut routes, Some(route..route.checked_add(1)?));
+            }
+            Some(match (scene, routes) {
+                (Some(scene), Some(routes)) => Some(FragmentCoverage {
+                    scene: super::frame::FragmentSceneSpan::capture(old.scene(), scene)?,
+                    routes,
+                }),
+                (None, None) => None,
+                _ => return None,
+            })
+        };
+        match build() {
+            Some(Some(coverage)) => Self::Fragments(coverage),
+            Some(None) => Self::Empty,
+            None => Self::Uncertified,
+        }
+    }
+
+    pub(super) fn excludes_scene_marker(&self, scene: &crate::scene::Scene, marker: usize) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Views(coverage) => coverage.paint.scene_range(scene)
+                .is_some_and(|range| !range.contains(&marker)),
+            _ => false,
+        }
+    }
+
+    fn preserves_fragments(
+        &self, old: &Frame, target: &crate::scene::Scene,
+        maps: &super::frame::BoundaryIndexSplices<'_>, routes: &[usize],
+    ) -> bool {
+        let Self::Fragments(coverage) = self else { return matches!(self, Self::Empty); };
+        let Some(scene) = coverage.scene.resolve(old.scene()) else { return false; };
+        !routes.iter().any(|route| coverage.routes.contains(route))
+            && maps.dispatch.preserves_closed_coverage(coverage.routes.clone(), true)
+            && maps.scene.preserves_closed_coverage(scene.clone(), false)
+            && coverage.scene.resolve(target) == maps.scene.retained_span(scene)
+    }
+}
+
 pub(super) struct BoundaryViewRecords {
     records: Vec<BoundaryViewUpdate>,
     segments: Vec<(usize, super::frame::FragmentSceneSpan)>,
@@ -779,9 +1039,12 @@ impl BoundaryViewRecords {
         for ancestor in ancestors.values_mut() {
             ancestor.retired.sort_unstable_by_key(|span| span.start);
         }
+        let routes: Option<Vec<_>> = ancestors.keys()
+            .map(|&owner| old.dispatch_tree.unique_view_route_position(owner)).collect();
+        let committed = text.with_source(TextAccessSource::Committed);
         let mut records = Vec::new();
-        for (index, slot) in old.view_retention_records.iter().enumerate() {
-            let Some(record) = slot.record.as_ref() else { continue; };
+        let mut prepare_record = |index: usize, slot: &ViewRecordSlot| -> Option<()> {
+            let Some(record) = slot.record.as_ref() else { return Some(()); };
             let ancestor = ancestors.get(&slot.owner);
             let source_paint = record.paint_range.resolve(old.scene(), &old.accessed_element_states, &old.mouse_listeners, text.with_source(TextAccessSource::Committed))?;
             let source_prepaint = record.prepaint_range.resolve(&old.accessed_element_states, text.with_source(TextAccessSource::Committed))?;
@@ -806,7 +1069,7 @@ impl BoundaryViewRecords {
             let prepaint = (prepaint_range != record.prepaint_range).then_some(prepaint_range);
             let paint = (paint_range != record.paint_range).then_some(paint_range);
             if ancestor.is_none() && prepaint.is_none() && paint.is_none() {
-                continue;
+                return Some(());
             }
             let claims = if let Some(ancestor) = ancestor {
                 Some(engine.detached_boundary_ancestor_claims(
@@ -821,11 +1084,29 @@ impl BoundaryViewRecords {
                 paint,
                 claims,
             });
+            Some(())
+        };
+        if let Some(routes) = routes.as_ref().filter(|_| !structural_leaf) {
+            old.view_retention_records.visit_boundary_proven(
+                |slots, left, right| BoundaryRecordProof::views(old, committed, slots, left, right),
+                |proof| match proof {
+                    BoundaryRecordProof::Empty => true,
+                    BoundaryRecordProof::Views(coverage) =>
+                        coverage.preserved(old, target, target_states, target_mouse, maps, text, routes).is_some(),
+                    _ => false,
+                },
+                &mut prepare_record,
+            )?;
+        } else {
+            // Structural ownership changes and ambiguous routes retain
+            // the complete validation path, never a speculative skip.
+            old.view_retention_records.clear_boundary_proofs();
+            for (index, slot) in old.view_retention_records.iter().enumerate() {
+                prepare_record(index, slot)?;
+            }
         }
         let mut segments = Vec::new();
-        for (index, segment) in old.retained_scene_segments.iter().enumerate() {
-            // The structural owner splice projects all fragments itself.
-            if structural_leaf { break; }
+        let mut prepare_segment = |index: usize, segment: &RetainedSceneSegment| -> Option<()> {
             let enclosing = ancestors.get(&segment.entity_id)
                 .map(|ancestor| (&ancestor.edits.scene, ancestor.damage));
             let range = super::frame::project_retained_segment(segment, old.scene(), maps.scene, enclosing)?;
@@ -833,6 +1114,22 @@ impl BoundaryViewRecords {
             if span != segment.scene_span {
                 segments.try_reserve(1).ok()?;
                 segments.push((index, span));
+            }
+            Some(())
+        };
+        if structural_leaf {
+            // The structural owner splice projects these fragments itself.
+            old.retained_scene_segments.clear_boundary_proofs();
+        } else if let Some(routes) = routes.as_ref() {
+            old.retained_scene_segments.visit_boundary_proven(
+                |segments, left, right| BoundaryRecordProof::fragments(old, segments, left, right),
+                |proof| proof.preserves_fragments(old, target, maps, routes),
+                &mut prepare_segment,
+            )?;
+        } else {
+            old.retained_scene_segments.clear_boundary_proofs();
+            for (index, segment) in old.retained_scene_segments.iter().enumerate() {
+                prepare_segment(index, segment)?;
             }
         }
         Some(Self { records, segments })

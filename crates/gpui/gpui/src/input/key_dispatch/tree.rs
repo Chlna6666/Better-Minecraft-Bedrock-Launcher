@@ -778,6 +778,13 @@ impl DispatchTree {
         self.view_node_ids.contains_key(&view_id)
     }
 
+    /// Exact native owner route used to exclude affected ancestors from a
+    /// certified record subtree. A shadowed route cannot certify coverage.
+    pub(crate) fn unique_view_route_position(&self, view: EntityId) -> Option<usize> {
+        if self.view_routes_may_shadow { return None; }
+        self.view_node_ids.get(&view).map(|node| node.0)
+    }
+
     /// Iterates the view path from the requested view toward the root without allocating.
     pub fn view_path_reversed(&self, view_id: EntityId) -> impl Iterator<Item = EntityId> + '_ {
         let current_node_id = self.view_node_ids.get(&view_id).copied();
