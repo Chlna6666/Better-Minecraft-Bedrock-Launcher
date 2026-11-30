@@ -2,7 +2,7 @@ use crate::ui::theme::ThemeColors;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
-    GlobalElementId, Hsla, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, LayoutId,
+    GlobalElementId, Hsla, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, LayoutId, LineLayout,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels,
     Point, ScrollWheelEvent, ShapedLine, SharedString, Size, StatefulInteractiveElement as _,
     Style, Styled, TextRun, UnderlineStyle, Utf16Selection, Window, actions, black, div, fill,
@@ -157,8 +157,9 @@ pub struct CodeEditorState {
     last_bounds: Option<Bounds<Pixels>>,
     last_line_ranges: Arc<Vec<LineRange>>,
     last_visual_lines: Arc<Vec<VisualLine>>,
-    last_line_layouts: Arc<Vec<ShapedLine>>,
+    last_line_layouts: Arc<Vec<Arc<LineLayout>>>,
     last_diagnostic_ranges: Arc<Vec<DiagnosticRange>>,
+    last_highlights: Arc<Vec<HighlightRange>>,
     layout_revision: u64,
     last_layout_revision: u64,
     last_layout_colors: Option<ThemeColors>,
@@ -227,6 +228,7 @@ impl CodeEditorState {
             last_visual_lines: Arc::new(Vec::new()),
             last_line_layouts: Arc::new(Vec::new()),
             last_diagnostic_ranges: Arc::new(Vec::new()),
+            last_highlights: Arc::new(Vec::new()),
             layout_revision: 1,
             last_layout_revision: 0,
             last_layout_colors: None,
@@ -1375,8 +1377,10 @@ struct PrepaintState {
     line_height: Pixels,
     line_ranges: Arc<Vec<LineRange>>,
     visual_lines: Arc<Vec<VisualLine>>,
-    line_layouts: Arc<Vec<ShapedLine>>,
+    line_layouts: Arc<Vec<Arc<LineLayout>>>,
     diagnostic_ranges: Arc<Vec<DiagnosticRange>>,
+    highlights: Arc<Vec<HighlightRange>>,
+    visible_text: Vec<ShapedLine>,
     line_numbers: Vec<(usize, ShapedLine)>,
     fold_markers: Vec<(usize, ShapedLine)>,
     visible_lines: Range<usize>,
@@ -1388,9 +1392,10 @@ struct PrepaintState {
 }
 
 struct EditorLayoutSnapshot {
+    highlights: Arc<Vec<HighlightRange>>,
     line_ranges: Arc<Vec<LineRange>>,
     visual_lines: Arc<Vec<VisualLine>>,
-    line_layouts: Arc<Vec<ShapedLine>>,
+    line_layouts: Arc<Vec<Arc<LineLayout>>>,
     diagnostic_ranges: Arc<Vec<DiagnosticRange>>,
     gutter_width: Pixels,
     line_height: Pixels,
@@ -1401,6 +1406,7 @@ struct EditorLayoutSnapshot {
 impl Default for EditorLayoutSnapshot {
     fn default() -> Self {
         Self {
+            highlights: Arc::new(Vec::new()),
             line_ranges: Arc::new(Vec::new()),
             visual_lines: Arc::new(Vec::new()),
             line_layouts: Arc::new(Vec::new()),
@@ -1485,6 +1491,7 @@ impl Element for EditorElement {
             line_ranges.len(),
         );
         let diagnostic_ranges = layout_snapshot.diagnostic_ranges;
+        let highlights = layout_snapshot.highlights;
         let scroll_offset = editor.scroll_offset;
         let content_x = bounds.left() + gutter_width + px(GUTTER_GAP) + px(HORIZONTAL_PADDING)
             - scroll_offset.x;
@@ -1518,6 +1525,18 @@ impl Element for EditorElement {
             ),
         ));
 
+        let mut visible_text = Vec::with_capacity(visible_lines.len());
+        // The document retains only native layout geometry. Decorations
+        // are constructed for the current materialization range.
+        let mut next_highlight = 0;
+        let mut line_highlights = Vec::new();
+        if let Some(first) = line_ranges.get(visible_lines.start) {
+            let before = highlights.partition_point(|range| range.start < first.start);
+            line_highlights.extend(highlights[..before].iter().copied()
+                .filter(|range| range.end > first.start));
+            next_highlight = before;
+        }
+        let font = text_style.font();
         let mut line_numbers = Vec::with_capacity(visible_lines.len());
         let mut fold_markers = Vec::new();
         let mut selection = Vec::new();
@@ -1536,6 +1555,16 @@ impl Element for EditorElement {
             let line = line_ranges[index];
             let visual_line = visual_lines[index];
             let layout = &line_layouts[index];
+            line_highlights.retain(|range| range.end > line.start);
+            while let Some(highlight) = highlights.get(next_highlight).copied() {
+                if highlight.start >= line.end { break; }
+                if highlight.end > line.start { line_highlights.push(highlight); }
+                next_highlight += 1;
+            }
+            let line_text = editor_line_text(editor.value.as_ref(), line, visual_line.folded);
+            let runs = line_runs(&line_text, line.start, editor.marked_range.as_ref(),
+                &line_highlights, font.clone(), text_style.color);
+            visible_text.push(window.text_system().shape_line(line_text, font_size, &runs, None));
             if !selection_range.is_empty() {
                 let overlap_start = selection_range.start.max(line.start);
                 let overlap_end = selection_range.end.min(line.end);
@@ -1582,13 +1611,14 @@ impl Element for EditorElement {
             }
 
             let number_text = SharedString::from((visual_line.source_line + 1).to_string());
+            let number_len = number_text.len();
             line_numbers.push((
                 index,
                 window.text_system().shape_line(
                     number_text,
                     font_size,
                     &[TextRun {
-                        len: (visual_line.source_line + 1).to_string().len(),
+                        len: number_len,
                         font: text_style.font(),
                         color: if index == cursor_line {
                             self.colors.text_primary
@@ -1647,9 +1677,11 @@ impl Element for EditorElement {
         ));
 
         let cursor = if editor.selected_range.is_empty() && cursor_visible {
-            editor
-                .position_for_offset(editor.cursor_offset())
-                .map(|position| {
+            line_layouts.get(cursor_line).zip(line_ranges.get(cursor_line))
+                .map(|(layout, line)| {
+                    let local = editor.cursor_offset().saturating_sub(line.start).min(line.end - line.start);
+                    let position = point(content_x + layout.x_for_index(local),
+                        content_y + line_height * cursor_line as f32);
                     fill(
                         Bounds::new(position, size(px(1.5), line_height)),
                         if self.colors.bg.l < 0.5 {
@@ -1676,6 +1708,8 @@ impl Element for EditorElement {
             visual_lines,
             line_layouts,
             diagnostic_ranges,
+            highlights,
+            visible_text,
             line_numbers,
             fold_markers,
             visible_lines,
@@ -1757,8 +1791,7 @@ impl Element for EditorElement {
                 window.paint_quad(quad);
             }
 
-            for index in prepaint.visible_lines.clone() {
-                let layout = &prepaint.line_layouts[index];
+            for (index, layout) in prepaint.visible_lines.clone().zip(&prepaint.visible_text) {
                 let origin_y = content_y + prepaint.line_height * index as f32;
                 let _ = layout.paint(point(content_x, origin_y), prepaint.line_height, window, cx);
             }
@@ -1776,6 +1809,7 @@ impl Element for EditorElement {
             editor.last_visual_lines = prepaint.visual_lines.clone();
             editor.last_line_layouts = prepaint.line_layouts.clone();
             editor.last_diagnostic_ranges = prepaint.diagnostic_ranges.clone();
+            editor.last_highlights = prepaint.highlights.clone();
             editor.last_layout_revision = prepaint.layout_revision;
             editor.last_layout_colors = Some(prepaint.layout_colors);
             editor.last_layout_font = Some(prepaint.layout_font.clone());
@@ -2073,6 +2107,7 @@ fn build_layout_snapshot(
             visual_lines: editor.last_visual_lines.clone(),
             line_layouts: editor.last_line_layouts.clone(),
             diagnostic_ranges: editor.last_diagnostic_ranges.clone(),
+            highlights: editor.last_highlights.clone(),
             gutter_width: editor.last_gutter_width,
             line_height,
             content_width: editor.last_content_width,
@@ -2098,41 +2133,22 @@ fn build_layout_snapshot(
     let palette = syntax_palette(colors);
     let highlights = code_highlights(editor.value.as_ref(), editor.language, &palette);
     let diagnostic_ranges = format_diagnostics(editor.value.as_ref(), editor.language, &palette);
-    let mut next_highlight = 0;
-    let mut line_highlights = Vec::new();
-    let line_layouts = line_ranges
-        .iter()
-        .zip(visual_lines.iter())
-        .map(|line| {
-            let (line, visual_line) = line;
-            line_highlights.retain(|highlight: &HighlightRange| highlight.end > line.start);
-            while let Some(highlight) = highlights.get(next_highlight).copied() {
-                if highlight.start >= line.end {
-                    break;
-                }
-                if highlight.end > line.start {
-                    line_highlights.push(highlight);
-                }
-                next_highlight += 1;
-            }
-            let mut line_string = editor.value[line.start..line.end].to_string();
-            if visual_line.folded {
-                line_string.push_str("  ...");
-            }
-            let line_text = SharedString::from(line_string);
-            let runs = line_runs(
-                &line_text,
-                line.start,
-                editor.marked_range.as_ref(),
-                &line_highlights,
-                font.clone(),
-                text_style.color,
-            );
-            window
-                .text_system()
-                .shape_line(line_text, font_size, &runs, None)
-        })
-        .collect::<Vec<_>>();
+    let line_layouts = line_ranges.iter().zip(&visual_lines).map(|(&line, visual_line)| {
+        let text = editor_line_text(editor.value.as_ref(), line, visual_line.folded);
+        // Syntax and IME runs use the same font, and GPUI coalesces
+        // adjacent equal font IDs. Exact geometry does not need decorations.
+        let run = TextRun {
+            len: text.len(),
+            font: font.clone(),
+            color: text_style.color,
+            background_color: None,
+            background_corner_radius: None,
+            background_padding: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window.text_system().layout_line(&text, font_size, &[run], None)
+    }).collect::<Vec<_>>();
     let widest_line_width = line_layouts
         .iter()
         .map(|layout| layout.width)
@@ -2144,6 +2160,7 @@ fn build_layout_snapshot(
         visual_lines: Arc::new(visual_lines),
         line_layouts: Arc::new(line_layouts),
         diagnostic_ranges: Arc::new(diagnostic_ranges),
+        highlights: Arc::new(highlights),
         gutter_width,
         line_height,
         content_width: (widest_line_width
@@ -2152,6 +2169,14 @@ fn build_layout_snapshot(
         .max(px(MIN_EDITOR_WIDTH)),
         content_height: line_height * line_count as f32 + px(VERTICAL_PADDING * 2.0),
     }
+}
+
+fn editor_line_text(text: &str, line: LineRange, folded: bool) -> SharedString {
+    let mut text = text[line.start..line.end].to_string();
+    if folded {
+        text.push_str("  ...");
+    }
+    SharedString::from(text)
 }
 
 fn collect_line_ranges(text: &str) -> Vec<LineRange> {
