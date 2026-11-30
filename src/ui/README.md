@@ -192,9 +192,10 @@ or update installation internals here.
 | `components/tabs.rs` | Tab UI component. |
 | `components/toast.rs` | Toast state and rendering. |
 | `components/toggle_switch.rs` | Toggle switch component. |
-| `components/virtual_list.rs` | Virtualized list sizing and rendering support. |
 
 Components must stay generic. Page-only components should live near the page.
+
+Use GPUI `List` or `UniformList` for virtualized content. Keep filtering and sorting in the domain model, share immutable data snapshots with native row factories, and avoid application-side viewport estimates, spacer elements, or independent overscan policies. Explicit row revisions must cover all visual, layout and callback inputs.
 
 ## UI State
 
