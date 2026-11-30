@@ -324,6 +324,126 @@ impl<'a> ViewSlotSplice<'a> {
     }
 }
 
+/// Joint structural ownership of View slots and Scene fragments. Native
+/// paint/prepaint, dependency and layout claims are separate admission
+/// obligations of the caller. Neither half is adopted during preparation.
+#[allow(dead_code)]
+pub(super) struct ViewStructureSplice<'a> {
+    slots: ViewSlotSplice<'a>,
+    fragments: super::frame::SegmentSplice<'a>,
+    fragment_ranges: Vec<(usize, Range<usize>)>,
+}
+
+#[allow(dead_code)]
+impl<'a> ViewStructureSplice<'a> {
+    /// Explicit descendant-fragment edit intervals are keyed by old View
+    /// slot, while enclosing operation edits are keyed by old fragment.
+    /// These are different coordinates and must not be inferred from an
+    /// Entity id or a root PaintIndex in a captured scroll source.
+    pub(super) fn prepare(
+        old: &mut Frame,
+        replacement: &Frame,
+        slots: &'a RecordSplicePlan,
+        fragments: &'a RecordSplicePlan,
+        scene: &RecordSplicePlan,
+        slot_ancestors: &[(usize, Range<usize>)],
+        fragment_ancestors: &[(usize, Range<usize>)],
+        enclosing_fragments: &[(usize, Range<usize>, Bounds<ScaledPixels>)],
+    ) -> Option<Self> {
+        if fragment_ancestors.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return None;
+        }
+        for (slot, _) in fragment_ancestors {
+            old.view_retention_records.get(*slot)?.record.as_ref()?;
+            slots.retained_range(*slot..slot.checked_add(1)?)?;
+        }
+        let slot_candidate = ViewSlotSplice::prepare(old, replacement, slots, slot_ancestors)?;
+        let mut fragment_ranges = Vec::new();
+        let mut valid = true;
+        let mut position = 0;
+        slots.visit_ranges(|source, range| {
+            if !valid { return; }
+            let (frame, retained) = match source {
+                SpliceSource::Retained => (&*old, true),
+                SpliceSource::Replacement => (replacement, false),
+            };
+            for index in range {
+                let slot = &frame.view_retention_records[index];
+                if let Some(record) = &slot.record {
+                    let descendants = &record.scene_segments;
+                    if descendants.start > descendants.end
+                        || descendants.end > frame.retained_scene_segments.len()
+                    {
+                        valid = false;
+                        return;
+                    }
+                    let own = record.own_scene_segment(slot.owner, &frame.retained_scene_segments);
+                    let proof = if retained {
+                        fragment_ancestors.binary_search_by_key(&index, |(slot, _)| *slot)
+                            .ok().map(|i| &fragment_ancestors[i].1)
+                    } else { None };
+                    let map = |span: Range<usize>| if retained {
+                        fragments.retained_span(span)
+                    } else {
+                        fragments.replacement_span(span)
+                    };
+                    // A leaf's empty descendant range belongs immediately
+                    // before its own fragment, not an adjacent edit's edge.
+                    let projected = if let Some(edits) = proof {
+                        fragments.enclosing_edit_span(descendants.clone(), edits.clone())
+                    } else if descendants.is_empty() && own.is_some() {
+                        map(descendants.end..descendants.end + 1)
+                            .map(|own| own.start..own.start)
+                    } else {
+                        map(descendants.clone())
+                    };
+                    let Some(projected) = projected else {
+                        valid = false;
+                        return;
+                    };
+                    if own.is_some() && !map(descendants.end..descendants.end + 1)
+                        .is_some_and(|own| own.start == projected.end)
+                    {
+                        valid = false;
+                        return;
+                    }
+                    if projected.end > fragments.len() {
+                        valid = false;
+                        return;
+                    }
+                    if projected != *descendants {
+                        if fragment_ranges.try_reserve(1).is_err() {
+                            valid = false;
+                            return;
+                        }
+                        fragment_ranges.push((position, projected));
+                    }
+                }
+                position += 1;
+            }
+        });
+        if !valid { return None; }
+        let fragment_candidate = super::frame::SegmentSplice::prepare_scoped(
+            old, replacement, fragments, scene, enclosing_fragments,
+        )?;
+        Some(Self { slots: slot_candidate, fragments: fragment_candidate, fragment_ranges })
+    }
+
+    /// Call only after all native coordinates and dependency/layout leases
+    /// are certified. Keep both retired owner sets until publication.
+    pub(super) fn adopt(
+        self, old: &mut Frame, replacement: &mut Frame,
+    ) -> (Vec<ViewRecordSlot>, Vec<RetainedSceneSegment>) {
+        let retired_slots = self.slots.adopt(old, replacement);
+        let retired_fragments = self.fragments.adopt(old, replacement);
+        for (slot, range) in self.fragment_ranges {
+            old.view_retention_records[slot].record.as_mut()
+                .expect("validated view fragment coordinates").scene_segments = range;
+        }
+        (retired_slots, retired_fragments)
+    }
+}
+
 /// The initial detached boundary does not admit new/retired View slots.
 /// Relocate the existing records and scene-segment coordinates without
 /// cloning the entire Frame or reconstructing its entity lookup table.
@@ -558,6 +678,68 @@ mod boundary_update_tests {
         assert_eq!(old.view_retentions[&3], 3);
         assert_eq!(old.view_retentions[&5], usize::MAX);
         assert!(replacement.view_retentions.is_empty());
+    }
+
+    #[test]
+    fn joint_structure_splice_rebases_descendant_fragments_and_lookup() {
+        let keymap = Rc::new(RefCell::new(crate::Keymap::default()));
+        let actions = Rc::new(crate::ActionRegistry::default());
+        let mut old = Frame::new(DispatchTree::new(keymap.clone(), actions.clone()));
+        let mut replacement = Frame::new(DispatchTree::new(keymap, actions));
+        let slot = |key, nested, scene_segments, scene: Range<usize>| {
+            let mut record = record(nested);
+            record.scene_segments = scene_segments;
+            record.paint_range.start.scene_index = scene.start;
+            record.paint_range.end.scene_index = scene.end;
+            ViewRecordSlot { key, owner: EntityId::from(key), record: Some(record) }
+        };
+        old.view_retention_records = vec![
+            slot(1, 1..2, 0..1, 0..2),
+            slot(2, 2..2, 0..0, 0..1),
+            slot(9, 3..3, 2..2, 2..3),
+        ];
+        replacement.view_retention_records = vec![
+            slot(3, 1..2, 0..1, 0..2),
+            slot(4, 2..2, 0..0, 0..1),
+        ];
+        let bounds = old.view_retention_records[0].record.as_ref().unwrap().bounds.scale(1.);
+        for (entity, range) in [(2_u64, 0..1), (1, 0..2), (9, 2..3)] {
+            old.push_retained_scene_segment(RetainedSceneSegment::new(EntityId::from(entity), bounds, range));
+        }
+        for (entity, range) in [(4_u64, 0..1), (3, 0..2)] {
+            replacement.push_retained_scene_segment(RetainedSceneSegment::new(EntityId::from(entity), bounds, range));
+        }
+        for (index, slot) in old.view_retention_records.iter().enumerate() {
+            register_slot(&mut old.view_retentions, slot.key, index);
+        }
+        for (index, slot) in replacement.view_retention_records.iter().enumerate() {
+            register_slot(&mut replacement.view_retentions, slot.key, index);
+        }
+        let slots = RecordSplicePlan::new(3, 2, &[(1..2, 0..2)]).unwrap();
+        let fragments = RecordSplicePlan::new(3, 2, &[(0..1, 0..2)]).unwrap();
+        let scene = RecordSplicePlan::new(3, 2, &[(0..1, 0..2)]).unwrap();
+        assert!(ViewStructureSplice::prepare(&mut old, &replacement,
+            &slots, &fragments, &scene, &[(0, 0..1)], &[], &[(1, 0..1, bounds)]).is_none());
+        assert_eq!(old.view_retention_records.len(), 3);
+        assert_eq!(old.retained_scene_segments.len(), 3);
+        let candidate = ViewStructureSplice::prepare(&mut old, &replacement,
+            &slots, &fragments, &scene, &[(0, 0..1)], &[(0, 0..1)], &[(1, 0..1, bounds)]).unwrap();
+        // The outer transaction is responsible for native paint, layout
+        // and dependency coordinates; this test isolates structural slots.
+        let (retired_slots, retired_fragments) = candidate.adopt(&mut old, &mut replacement);
+        assert_eq!(retired_slots.len(), 1);
+        assert_eq!(retired_fragments.len(), 1);
+        assert_eq!(old.view_retention_records.iter().map(|slot| slot.key).collect::<Vec<_>>(), vec![1, 3, 4, 9]);
+        let parent = old.view_retention_records[0].record.as_ref().unwrap();
+        assert_eq!(parent.nested, 1..3);
+        assert_eq!(parent.scene_segments, 0..2);
+        assert_eq!(old.view_retention_records[3].record.as_ref().unwrap().scene_segments, 3..3);
+        assert_eq!(old.retained_scene_segments[2].scene_range, 0..3);
+        assert_eq!(old.retained_scene_segments[3].scene_range, 3..4);
+        assert_eq!(old.view_retentions[&9], 3);
+        assert!(!old.view_retentions.contains_key(&2));
+        assert!(replacement.view_retention_records.is_empty());
+        assert!(replacement.retained_scene_segments.is_empty());
     }
 
     #[test]
