@@ -1,11 +1,11 @@
 use crate::ui::theme::ThemeColors;
 use gpui::{
-    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DecorationRun, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
     GlobalElementId, Hsla, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, LayoutId, LineLayout,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels,
     Point, ScrollWheelEvent, ShapedLine, SharedString, Size, StatefulInteractiveElement as _,
-    Style, Styled, TextRun, UnderlineStyle, Utf16Selection, Window, actions, black, div, fill,
+    Style, Styled, TextAlign, TextRun, UnderlineStyle, Utf16Selection, Window, actions, black, div, fill,
     hsla, point, px, relative, size,
 };
 use std::collections::BinaryHeap;
@@ -161,6 +161,7 @@ pub struct CodeEditorState {
     last_highlights: Arc<Vec<HighlightRange>>,
     layout_revision: u64,
     last_layout_revision: u64,
+    last_layout_value: SharedString,
     last_layout_colors: Option<ThemeColors>,
     last_layout_font: Option<Font>,
     last_layout_font_size: Pixels,
@@ -230,6 +231,7 @@ impl CodeEditorState {
             last_highlights: Arc::new(Vec::new()),
             layout_revision: 1,
             last_layout_revision: 0,
+            last_layout_value: SharedString::default(),
             last_layout_colors: None,
             last_layout_font: None,
             last_layout_font_size: px(0.0),
@@ -1380,7 +1382,8 @@ struct PrepaintState {
     line_layouts: Arc<Vec<Arc<LineLayout>>>,
     diagnostic_ranges: Arc<Vec<DiagnosticRange>>,
     highlights: Arc<Vec<HighlightRange>>,
-    visible_text: Vec<ShapedLine>,
+    visible_decorations: Vec<DecorationRun>,
+    visible_decoration_ranges: Vec<Range<usize>>,
     line_numbers: Vec<(usize, ShapedLine)>,
     fold_markers: Vec<(usize, ShapedLine)>,
     visible_lines: Range<usize>,
@@ -1525,7 +1528,8 @@ impl Element for EditorElement {
             ),
         ));
 
-        let mut visible_text = Vec::with_capacity(visible_lines.len());
+        let mut visible_decorations = Vec::new();
+        let mut visible_decoration_ranges = Vec::with_capacity(visible_lines.len());
         // The document retains only native layout geometry. Decorations
         // are constructed for the current materialization range.
         let mut next_highlight = 0;
@@ -1536,7 +1540,6 @@ impl Element for EditorElement {
                 .filter(|range| range.end > first.start));
             next_highlight = before;
         }
-        let font = text_style.font();
         let mut line_numbers = Vec::with_capacity(visible_lines.len());
         let mut fold_markers = Vec::new();
         let mut selection = Vec::new();
@@ -1556,10 +1559,11 @@ impl Element for EditorElement {
                 if highlight.end > line.start { line_highlights.push(highlight); }
                 next_highlight += 1;
             }
-            let line_text = editor_line_text(editor.value.as_ref(), line, visual_line.folded);
-            let runs = line_runs(&line_text, line.start, editor.marked_range.as_ref(),
-                &line_highlights, font.clone(), text_style.color);
-            visible_text.push(window.text_system().shape_line(line_text, font_size, &runs, None));
+            let len = line.end - line.start + if visual_line.folded { "  ...".len() } else { 0 };
+            let start = visible_decorations.len();
+            append_line_decorations(len, line.start, editor.marked_range.as_ref(),
+                &line_highlights, text_style.color, &mut visible_decorations);
+            visible_decoration_ranges.push(start..visible_decorations.len());
             if !selection_range.is_empty() {
                 let overlap_start = selection_range.start.max(line.start);
                 let overlap_end = selection_range.end.min(line.end);
@@ -1705,7 +1709,8 @@ impl Element for EditorElement {
             line_layouts,
             diagnostic_ranges,
             highlights,
-            visible_text,
+            visible_decorations,
+            visible_decoration_ranges,
             line_numbers,
             fold_markers,
             visible_lines,
@@ -1787,9 +1792,11 @@ impl Element for EditorElement {
                 window.paint_quad(quad);
             }
 
-            for (index, layout) in prepaint.visible_lines.clone().zip(&prepaint.visible_text) {
+            for (index, decorations) in prepaint.visible_lines.clone().zip(&prepaint.visible_decoration_ranges) {
                 let origin_y = content_y + prepaint.line_height * index as f32;
-                let _ = layout.paint(point(content_x, origin_y), prepaint.line_height, window, cx);
+                let layout = &prepaint.line_layouts[index];
+                let _ = layout.paint(point(content_x, origin_y), prepaint.line_height,
+                    TextAlign::default(), None, &prepaint.visible_decorations[decorations.clone()], window, cx);
             }
 
             if let Some(cursor) = prepaint.cursor.take() {
@@ -1810,6 +1817,7 @@ impl Element for EditorElement {
             editor.last_diagnostic_ranges = prepaint.diagnostic_ranges.clone();
             editor.last_highlights = prepaint.highlights.clone();
             editor.last_layout_revision = prepaint.layout_revision;
+            editor.last_layout_value = editor.value.clone();
             editor.last_layout_colors = Some(prepaint.layout_colors);
             editor.last_layout_font = Some(prepaint.layout_font.clone());
             editor.last_layout_font_size = prepaint.layout_font_size;
@@ -2132,7 +2140,25 @@ fn build_layout_snapshot(
     let palette = syntax_palette(colors);
     let highlights = code_highlights(editor.value.as_ref(), editor.language, &palette);
     let diagnostic_ranges = format_diagnostics(editor.value.as_ref(), editor.language, &palette);
-    let line_layouts = line_ranges.iter().zip(&visual_lines).map(|(&line, visual_line)| {
+    // Geometry is independent of syntax colors and IME decoration.
+    // Match exact visual-line bytes and fold suffixes at both ends; this
+    // also handles line insertion/removal without storing a second map.
+    let reusable = editor.last_layout_font.as_ref() == Some(&font)
+        && editor.last_layout_font_size == font_size
+        && editor.last_visual_lines.len() == editor.last_line_layouts.len();
+    let (prefix, suffix) = if reusable {
+        matching_visual_line_ends(editor.last_layout_value.as_ref(), &editor.last_visual_lines,
+            editor.value.as_ref(), &visual_lines)
+    } else { (0, 0) };
+    let old_count = editor.last_line_layouts.len();
+    let new_count = visual_lines.len();
+    let line_layouts = line_ranges.iter().zip(&visual_lines).enumerate().map(|(index, (&line, visual_line))| {
+        if index < prefix {
+            return Arc::clone(&editor.last_line_layouts[index]);
+        }
+        if index >= new_count - suffix {
+            return Arc::clone(&editor.last_line_layouts[old_count - (new_count - index)]);
+        }
         let text = editor_line_text(editor.value.as_ref(), line, visual_line.folded);
         // Syntax and IME runs use the same font, and GPUI coalesces
         // adjacent equal font IDs. Exact geometry does not need decorations.
@@ -2168,6 +2194,21 @@ fn build_layout_snapshot(
         .max(px(MIN_EDITOR_WIDTH)),
         content_height: line_height * line_count as f32 + px(VERTICAL_PADDING * 2.0),
     }
+}
+
+fn matching_visual_line_ends(
+    old_text: &str, old: &[VisualLine], new_text: &str, new: &[VisualLine],
+) -> (usize, usize) {
+    let equal = |a: &VisualLine, b: &VisualLine| {
+        a.folded == b.folded
+            && old_text.get(a.range.start..a.range.end)
+                .zip(new_text.get(b.range.start..b.range.end))
+                .is_some_and(|(a, b)| a == b)
+    };
+    let prefix = old.iter().zip(new).take_while(|(a, b)| equal(a, b)).count();
+    let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| equal(a, b)).count();
+    (prefix, suffix)
 }
 
 fn editor_line_text(text: &str, line: LineRange, folded: bool) -> SharedString {
@@ -2763,17 +2804,16 @@ fn is_identifier_continue(character: char) -> bool {
     is_identifier_start(character) || character.is_ascii_digit()
 }
 
-fn line_runs(
-    line_text: &SharedString,
+fn append_line_decorations(
+    line_len: usize,
     line_start: usize,
     marked_range: Option<&Range<usize>>,
     highlights: &[HighlightRange],
-    font: gpui::Font,
     text_color: Hsla,
-) -> Vec<TextRun> {
-    let base_run = TextRun {
-        len: line_text.len(),
-        font,
+    runs: &mut Vec<DecorationRun>,
+) {
+    let base_run = DecorationRun {
+        len: line_len as u32,
         color: text_color,
         background_color: None,
         background_corner_radius: None,
@@ -2782,7 +2822,7 @@ fn line_runs(
         strikethrough: None,
     };
 
-    let line_end = line_start + line_text.len();
+    let line_end = line_start + line_len;
     let mut boundaries = vec![line_start, line_end];
     for highlight in highlights {
         let overlap_start = highlight.start.max(line_start);
@@ -2803,11 +2843,12 @@ fn line_runs(
     boundaries.sort_unstable();
     boundaries.dedup();
 
-    if line_text.is_empty() {
-        return vec![base_run];
+    if line_len == 0 || (highlights.is_empty() && marked_range.is_none_or(|range|
+        range.end <= line_start || range.start >= line_end))
+    {
+        runs.push(base_run);
+        return;
     }
-
-    let mut runs = Vec::new();
     let mut active_highlights = BinaryHeap::new();
     let mut next_highlight = 0;
     for range in boundaries.windows(2) {
@@ -2832,9 +2873,8 @@ fn line_runs(
         let highlight = active_highlights.peek().map(|index| &highlights[*index]);
         let marked = marked_range
             .is_some_and(|marked_range| marked_range.start <= start && marked_range.end >= end);
-        runs.push(TextRun {
-            len: end - start,
-            font: base_run.font.clone(),
+        runs.push(DecorationRun {
+            len: (end - start) as u32,
             color: highlight.map_or(base_run.color, |highlight| highlight.color),
             background_color: None,
             background_corner_radius: None,
@@ -2847,12 +2887,24 @@ fn line_runs(
             strikethrough: None,
         });
     }
-    runs
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_geometry_reuse_matches_shifted_suffix_and_folded_text() {
+        let visual = |text: &str| collect_visual_lines(&collect_line_ranges(text), &[], &[]);
+        let old = "alpha\nβeta\nlast";
+        let new = "alpha\ninserted\nβeta\nlast";
+        assert_eq!(matching_visual_line_ends(old, &visual(old), new, &visual(new)), (1, 2));
+        assert_eq!(matching_visual_line_ends(old, &visual(old), old, &visual(old)), (3, 0));
+        let mut folded = visual(old);
+        folded[1].folded = true;
+        assert_eq!(matching_visual_line_ends(old, &visual(old), old, &folded), (1, 1));
+        assert_eq!(matching_visual_line_ends(new, &visual(new), old, &visual(old)), (1, 2));
+    }
 
     #[test]
     fn json_nbt_highlights_keys_and_literals() {
@@ -2920,8 +2972,9 @@ mod tests {
         let base = gpui::rgb(0x000000).into();
         let outer = gpui::rgb(0xff0000).into();
         let inner = gpui::rgb(0x00ff00).into();
-        let runs = line_runs(
-            &SharedString::from("abcdef"),
+        let mut runs = Vec::new();
+        append_line_decorations(
+            6,
             10,
             None,
             &[
@@ -2936,8 +2989,8 @@ mod tests {
                     color: inner,
                 },
             ],
-            gpui::font("test"),
             base,
+            &mut runs,
         );
 
         assert_eq!(
@@ -2949,8 +3002,9 @@ mod tests {
             [outer, inner, outer, base]
         );
 
-        let full_line = line_runs(
-            &SharedString::from("abc"),
+        let mut full_line = Vec::new();
+        append_line_decorations(
+            3,
             0,
             None,
             &[HighlightRange {
@@ -2958,8 +3012,8 @@ mod tests {
                 end: 3,
                 color: outer,
             }],
-            gpui::font("test"),
             base,
+            &mut full_line,
         );
         assert_eq!(full_line.len(), 1);
         assert_eq!(full_line[0].color, outer);
