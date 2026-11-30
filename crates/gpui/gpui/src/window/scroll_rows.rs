@@ -239,6 +239,15 @@ impl RowPlacementBinding {
         }
     }
 
+    fn measurement_unchanged(&self, invalidator: &WindowInvalidator) -> bool {
+        self.measurement().is_none_or(|measurement| {
+            invalidator.row_dependencies_unchanged(
+                measurement.notification_epoch.get(),
+                &measurement.reads,
+            ) && measurement.validation.unchanged(&measurement.reads.states)
+        })
+    }
+
     fn buffered(&self) -> bool {
         self.measurement().is_some()
             || self.row_revision.is_some()
@@ -1179,7 +1188,7 @@ struct RowRecord {
     mouse_geometry_stale: bool,
 }
 
-/// First runtime boundary domain: static, fixed-height independent rows.
+/// Independent uniform rows with a certified fixed or measured height.
 /// The surrounding list may remain interactive. Only the rows being
 /// spliced may own fixed-clip hitboxes, isolated state, text and non-wheel
 /// callbacks under the existing hover-restoration contract.
@@ -2113,7 +2122,10 @@ impl Window {
         } else { None };
         self.rendered_frame.scroll_rows.rows.try_reserve(entered_count).ok()?;
         if !self.global_ids.borrow().can_finish_partial_frame()
-            || boundaries.iter().any(|boundary| boundary.sample_read.status() != crate::StateReadStatus::Unchanged)
+            || boundaries.iter().any(|boundary| {
+                boundary.sample_read.status() != crate::StateReadStatus::Unchanged
+                    || !boundary.binding.measurement_unchanged(&self.invalidator)
+            })
             || self.rendered_frame.scene().revision != source_revision
             || self.focus != self.rendered_frame.focus
             || self.viewport_epoch != self.committed_epoch
@@ -2203,7 +2215,8 @@ impl Window {
         let builder = binding.builder.as_ref()?;
         if binding.revision != epoch.content
             || binding.row_revision.is_none() || builder.paint_context.is_none()
-            || !matches!(&binding.source, RowPlacementSource::Uniform { measurement: None, .. })
+            || !matches!(&binding.source, RowPlacementSource::Uniform { .. })
+            || !binding.measurement_unchanged(&self.invalidator)
             || rows.membership.single_run(key)?.1 != (RowRun {
                 list: key, start: binding.captured.start, end: binding.captured.end,
             })
@@ -2728,12 +2741,8 @@ impl Window {
         if buffered && !hover_held {
             return Err(Outcome::Hover);
         }
-        if let Some(measurement) = binding.measurement() {
-            if !self.invalidator.row_dependencies_unchanged(measurement.notification_epoch.get(), &measurement.reads)
-                || !measurement.validation.unchanged(&measurement.reads.states)
-            {
-                return Err(Outcome::CaptureDependencies);
-            }
+        if !binding.measurement_unchanged(&self.invalidator) {
+            return Err(Outcome::CaptureDependencies);
         }
         let visible_delta = VisibleRangeDelta::between(&binding.visible, &visible);
         let mut placements = Vec::with_capacity(visible_delta.marker_count());

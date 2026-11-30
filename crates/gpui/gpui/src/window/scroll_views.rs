@@ -1338,20 +1338,27 @@ mod binding_tests {
 
     #[gpui::test]
     fn independent_fixed_uniform_boundary_builds_only_entering_rows(cx: &mut crate::TestAppContext) {
-        assert_independent_uniform_boundary(cx, false, false);
+        assert_independent_uniform_boundary(cx, false, false, false);
     }
 
     #[gpui::test]
     fn independent_uniform_text_boundary_preserves_shared_text_accesses(cx: &mut crate::TestAppContext) {
-        assert_independent_uniform_boundary(cx, true, false);
+        assert_independent_uniform_boundary(cx, true, false, false);
     }
 
     #[gpui::test]
     fn independent_uniform_mouse_boundary_restores_positional_callbacks(cx: &mut crate::TestAppContext) {
-        assert_independent_uniform_boundary(cx, false, true);
+        assert_independent_uniform_boundary(cx, false, true, false);
     }
 
-    fn assert_independent_uniform_boundary(cx: &mut crate::TestAppContext, with_text: bool, with_mouse: bool) {
+    #[gpui::test]
+    fn independent_measured_uniform_boundary_builds_only_entering_rows(cx: &mut crate::TestAppContext) {
+        assert_independent_uniform_boundary(cx, false, false, true);
+    }
+
+    fn assert_independent_uniform_boundary(
+        cx: &mut crate::TestAppContext, with_text: bool, with_mouse: bool, measured: bool,
+    ) {
         use crate::{
             Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, PlatformInput, Render, ScrollDelta, ScrollWheelEvent, Styled,
             UniformListScrollHandle, div, uniform_list_each,
@@ -1364,6 +1371,7 @@ mod binding_tests {
             scroll: UniformListScrollHandle,
             with_text: bool,
             with_mouse: bool,
+            measured: bool,
             clicked: Rc<Cell<Option<usize>>>,
         }
         impl Render for Rows {
@@ -1373,7 +1381,7 @@ mod binding_tests {
                 let with_text = self.with_text;
                 let with_mouse = self.with_mouse;
                 let clicked = self.clicked.clone();
-                uniform_list_each("detached-static-rows", 100, move |row, _, _| {
+                let list = uniform_list_each("detached-static-rows", 100, move |row, _, _| {
                     builds.set(builds.get() + 1);
                     let element = div().h(px(24.)).w_full()
                         .bg(if row % 2 == 0 { crate::blue() } else { crate::red() });
@@ -1383,10 +1391,10 @@ mod binding_tests {
                     } else { element };
                     if with_text { element.child("shared text layout") } else { element }
                 })
-                .with_item_height(px(24.))
                 .with_row_revision(|_| 0)
                 .track_scroll(self.scroll.clone())
-                .w(px(200.)).h(px(120.))
+                .w(px(200.)).h(px(120.));
+                if self.measured { list } else { list.with_item_height(px(24.)) }
             }
         }
         let roots = Rc::new(Cell::new(0));
@@ -1394,7 +1402,7 @@ mod binding_tests {
         let clicked = Rc::new(Cell::new(None));
         let (_, cx) = cx.add_window_view(|window, _| {
             window.platform_window.as_test().unwrap().set_deferred_scroll_support(true);
-            Rows { roots: roots.clone(), builds: builds.clone(), scroll: UniformListScrollHandle::new(), with_text, with_mouse, clicked: clicked.clone() }
+            Rows { roots: roots.clone(), builds: builds.clone(), scroll: UniformListScrollHandle::new(), with_text, with_mouse, measured, clicked: clicked.clone() }
         });
         let wheel = |delta| PlatformInput::ScrollWheel(ScrollWheelEvent {
             position: point(px(8.), px(48.)),
