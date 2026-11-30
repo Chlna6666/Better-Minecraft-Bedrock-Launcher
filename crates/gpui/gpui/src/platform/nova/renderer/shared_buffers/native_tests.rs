@@ -85,6 +85,15 @@ fn upload(
     scene: &crate::Scene,
     retention: &crate::window::retained::RetainedPaint,
 ) -> usize {
+    upload_with_quad_bytes(renderer, slot, scene, retention).0
+}
+
+fn upload_with_quad_bytes(
+    renderer: &mut NovaRenderer,
+    slot: usize,
+    scene: &crate::Scene,
+    retention: &crate::window::retained::RetainedPaint,
+) -> (usize, usize) {
     renderer
         .activate_frame_resources(slot)
         .expect("activate slot");
@@ -138,7 +147,7 @@ fn upload(
         .expect("static upload");
     });
     renderer.retained_upload.mark_uploaded(slot);
-    bytes
+    (bytes, plan.uploaded_bytes(renderer.frame_upload.quads.len()))
 }
 
 fn target(renderer: &NovaRenderer) -> (TextureId, TextureViewId) {

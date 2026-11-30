@@ -1138,80 +1138,43 @@ mod retained_root_tests {
     }
 
     #[test]
-    fn retained_quad_batches_receive_independent_bounds_after_single_packing_pass() {
-        let mut scene = crate::window::retained::PaintFixture::default();
-        let paint_quads = |scene: &mut crate::scene::Painter, x: f32, count: usize| {
-            scene.push_layer(crate::bounds(
-                crate::point(crate::ScaledPixels(0.0), crate::ScaledPixels(0.0)),
-                crate::size(crate::ScaledPixels(640.0), crate::ScaledPixels(480.0)),
-            ));
-            let start = scene.len();
-            for _ in 0..count {
-                let bounds = crate::bounds(
-                    crate::point(crate::ScaledPixels(x), crate::ScaledPixels(10.0)),
-                    crate::size(crate::ScaledPixels(8.0), crate::ScaledPixels(8.0)),
-                );
-                scene.insert_primitive(crate::Quad {
-                    bounds,
+    fn native_layer_and_gap_batches_have_independent_bounds() {
+        let mut scene = crate::scene::Painter::default();
+        for (x, count) in [(10., 32), (150., 1), (280., 32)] {
+            let bounds = crate::bounds(
+                crate::point(crate::ScaledPixels(x), crate::ScaledPixels(10.)),
+                crate::size(crate::ScaledPixels(8.), crate::ScaledPixels(8.)),
+            );
+            let quad = crate::Quad { bounds, content_mask: crate::ContentMask::new(bounds), ..Default::default() };
+            if count == 1 {
+                scene.insert_primitive(quad);
+            } else {
+                let mut child = crate::scene::Painter::default();
+                for _ in 0..count { child.insert_primitive(quad); }
+                child.finish();
+                scene.insert_primitive(crate::PaintBlur {
+                    order: 0, animation_id: None, layer_id: None, bounds,
                     content_mask: crate::ContentMask::new(bounds),
-                    ..Default::default()
+                    radius: crate::ScaledPixels(0.), opacity: 1.,
+                    content: Arc::new(child.into_scene()),
                 });
             }
-            let end = scene.len();
-            scene.pop_layer();
-            start..end
-        };
-        let left = paint_quads(&mut scene, 10.0, 32);
-        let gap = paint_quads(&mut scene, 150.0, 1);
-        let right = paint_quads(&mut scene, 280.0, 32);
-        assert_eq!(gap.len(), 1);
-        scene.record(
-            crate::GlobalElementId::from_path(&["left-quad-batch".into()]),
-            1,
-            left,
-        );
-        scene.record(
-            crate::GlobalElementId::from_path(&["right-quad-batch".into()]),
-            1,
-            right,
-        );
+        }
         scene.finish();
-        assert_eq!(scene.chunks().len(), 2);
-
         let mut cache = RetainedChunkCache::default();
         let mut upload = FrameUpload::default();
-        upload.encode(
-            &mut cache,
-            &scene,
-            &scene.retention,
-            &[],
-            DrawableSize {
-                width: 640,
-                height: 480,
-            },
-            DrawableSize {
-                width: 640,
-                height: 480,
-            },
-            &RenderingParameters::system(),
-            false,
-            BackdropBlurQuality::Full,
-        );
-        let quad_bounds: Vec<_> = upload
-            .batches
-            .iter()
-            .zip(&upload.batch_visual_bounds)
+        let size = DrawableSize { width: 640, height: 480 };
+        upload.encode(&mut cache, &scene, &crate::window::retained::RetainedPaint::default(),
+            &[], size, size, &RenderingParameters::system(), false, BackdropBlurQuality::Full);
+        let mut quad_bounds: Vec<_> = upload.batches.iter().zip(&upload.batch_visual_bounds)
             .filter_map(|(batch, bounds)| match batch {
-                UploadedBatch::Quads { .. } | UploadedBatch::SolidQuads { .. } => Some(*bounds),
+                UploadedBatch::Quads { .. } | UploadedBatch::SolidQuads { .. } => Some(bounds.expect("static native batch")),
                 _ => None,
-            })
-            .collect();
+            }).collect();
+        quad_bounds.sort_by(|a, b| a.origin.x.0.total_cmp(&b.origin.x.0));
         assert_eq!(quad_bounds.len(), 3);
-        let left = quad_bounds[0].expect("left packed chunk is static");
-        let center = quad_bounds[1].expect("unretained gap is static");
-        let right = quad_bounds[2].expect("right packed chunk is static");
-        assert!(left.right() < center.origin.x);
-        assert!(center.right() < right.origin.x);
+        assert!(quad_bounds[0].right() < quad_bounds[1].origin.x);
+        assert!(quad_bounds[1].right() < quad_bounds[2].origin.x);
     }
 
     #[test]

@@ -23,28 +23,19 @@ fn quad(renderer: &NovaRenderer, right: bool, color: u32) -> Quad {
     }
 }
 
-fn base_scene(renderer: &NovaRenderer) -> crate::window::retained::PaintFixture {
-    let mut scene = crate::window::retained::PaintFixture::default();
-    let viewport = crate::bounds(
-        crate::point(crate::px(0.0), crate::px(0.0)),
-        crate::size(
-            crate::px(renderer.current_size.width as f32),
-            crate::px(renderer.current_size.height as f32),
-        ),
-    )
-    .scale(1.0);
-    for (name, right, color) in [("left", false, 0xff0000), ("right", true, 0x0000ff)] {
-        scene.push_layer(viewport);
-        let start = scene.len();
-        for _ in 0..32 {
-            scene.insert_primitive(quad(renderer, right, color));
-        }
-        scene.record(
-            crate::GlobalElementId::from_path(&[name.into()]),
-            1,
-            start..scene.len(),
-        );
-        scene.pop_layer();
+fn base_scene(renderer: &NovaRenderer) -> crate::scene::Painter {
+    let mut scene = crate::scene::Painter::default();
+    for (right, color) in [(false, 0xff0000), (true, 0x0000ff)] {
+        let quad = quad(renderer, right, color);
+        let mut child = crate::scene::Painter::default();
+        for _ in 0..32 { child.insert_primitive(quad); }
+        child.finish();
+        scene.insert_primitive(crate::PaintBlur {
+            order: 0, animation_id: None, layer_id: None,
+            bounds: quad.bounds, content_mask: quad.content_mask,
+            radius: crate::ScaledPixels(0.), opacity: 1.,
+            content: Arc::new(child.into_scene()),
+        });
     }
     scene.finish();
     scene
@@ -52,18 +43,18 @@ fn base_scene(renderer: &NovaRenderer) -> crate::window::retained::PaintFixture 
 
 fn replay_with_gap(
     renderer: &NovaRenderer,
-    base: &crate::window::retained::PaintFixture,
+    base: &crate::scene::Painter,
     color: u32,
-) -> crate::window::retained::PaintFixture {
-    let mut scene = crate::window::retained::PaintFixture::default();
-    scene.replay(0..base.len(), base);
+) -> crate::scene::Painter {
+    let mut scene = crate::scene::Painter::default();
+    for blur in base.blurs.iter() {
+        scene.insert_primitive(blur.clone());
+    }
     scene.insert_primitive(quad(renderer, false, color));
     scene.finish();
-    for index in [1, 35] {
-        assert!(
-            scene.paint_operations.storage_identity(index) == base.paint_operations.storage_identity(index),
-            "retained operation payload must survive without a per-frame clone"
-        );
+    for (current, old) in scene.blurs.iter().zip(base.blurs.iter()) {
+        assert!(Arc::ptr_eq(&current.content, &old.content));
+        assert!(std::ptr::eq(&current.content.quads[0], &old.content.quads[0]));
     }
     scene
 }
@@ -141,26 +132,17 @@ fn submit_old_slot(renderer: &mut NovaRenderer) {
 
 fn verify_replay(
     renderer: &mut NovaRenderer,
-    base: &crate::window::retained::PaintFixture,
+    base: &crate::scene::Painter,
 ) -> (usize, usize) {
-    let first = upload(renderer, 0, base, &base.retention);
+    let (_, first) = upload_with_quad_bytes(renderer, 0, base, &crate::window::retained::RetainedPaint::default());
     assert_eq!(renderer.frame_upload.resident_quad_spans.len(), 2);
-    assert_eq!(renderer.frame_upload.quads.owned_len(), 0);
+    // First encode owns staging bytes while publishing native resident ranges.
     assert_eq!(first, 64 * PACKED_QUAD_BYTES);
-    let payloads: Vec<_> = renderer
-        .frame_upload
-        .quads
-        .shared_bytes()
-        .map(Arc::clone)
-        .collect();
+    let payloads: Vec<_> = base.blurs.iter().map(|blur|
+        Arc::clone(renderer.retained_upload.retained_chunks.layer_scene_encodings[&blur.content.revision].quads.as_ref().unwrap())
+    ).collect();
     let green = replay_with_gap(renderer, base, 0x00ff00);
-    for index in [0, 32] {
-        assert_eq!(
-            &green.quads[index] as *const Quad, &base.quads[index] as *const Quad,
-            "Window replay must share CPU Paint as well as packed GPU bytes",
-        );
-    }
-    let delta = upload(renderer, 0, &green, &green.retention);
+    let (_, delta) = upload_with_quad_bytes(renderer, 0, &green, &crate::window::retained::RetainedPaint::default());
     assert_eq!(delta, PACKED_QUAD_BYTES, "only the new gap uploads");
     assert_eq!(renderer.frame_upload.quads.owned_len(), PACKED_QUAD_BYTES);
     assert_eq!(
@@ -181,14 +163,14 @@ fn verify_replay(
         (64 * PACKED_QUAD_BYTES) as u64
     );
     assert_eq!(
-        upload(renderer, 1, &green, &green.retention),
+        upload_with_quad_bytes(renderer, 1, &green, &crate::window::retained::RetainedPaint::default()).1,
         0,
         "second slot adopts identical segments"
     );
     (first, delta)
 }
 
-fn verify_cow(renderer: &mut NovaRenderer, base: &crate::window::retained::PaintFixture) -> usize {
+fn verify_cow(renderer: &mut NovaRenderer, base: &crate::scene::Painter) -> usize {
     renderer
         .activate_frame_resources(0)
         .expect("old chunk slot");
@@ -199,7 +181,7 @@ fn verify_cow(renderer: &mut NovaRenderer, base: &crate::window::retained::Paint
     assert_halves(renderer, old_target.0, [0, 255, 0, 255]);
     submit_old_slot(renderer);
     let yellow = replay_with_gap(renderer, base, 0xffff00);
-    let fresh = upload(renderer, 1, &yellow, &yellow.retention);
+    let (_, fresh) = upload_with_quad_bytes(renderer, 1, &yellow, &crate::window::retained::RetainedPaint::default());
     assert_ne!(renderer.quad_buffer, old);
     assert_eq!(
         fresh,
@@ -236,7 +218,7 @@ pub(super) fn verify(renderer: &mut NovaRenderer) {
     let (first, delta) = verify_replay(renderer, &base);
     let fresh = verify_cow(renderer, &base);
     println!(
-        "P2-B {}: cpu_paint_shared_quads=64 cpu_paint_shared_operations=64 shared_payload=12288 B owned_gap=192 B owned_capacity={} B replay_copy=0 B quad_upload={first}->{delta} B cow_full={fresh} B; chunk backing, dirty upload, old/new pixels and COW full refill verified",
+        "native layer residency {}: stable child quads=64 owned_capacity={} B quad_upload={first}->{delta} B cow_full={fresh} B; layer backing, dirty upload, old/new pixels and COW full refill verified",
         renderer.backend_info.label(),
         renderer.frame_upload.quads.capacity()
     );

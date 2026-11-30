@@ -21,44 +21,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retained_chunks_allow_capture_only_outside_the_split() {
-        let mut source = crate::window::retained::PaintFixture::default();
+    fn static_prefix_requires_an_independent_native_scope() {
         let viewport = crate::bounds(
             crate::point(crate::ScaledPixels(0.), crate::ScaledPixels(0.)),
             crate::size(crate::ScaledPixels(64.), crate::ScaledPixels(64.)),
         );
-        for _ in 0..128 {
-            source.insert_primitive(crate::Quad {
-                bounds: viewport,
-                content_mask: crate::ContentMask::new(viewport),
-                ..Default::default()
-            });
-        }
-        source.record(
-            crate::GlobalElementId::from_path(&["static".into()]),
-            1,
-            0..128,
-        );
-        source.insert_animated_primitive(
-            crate::Quad {
-                bounds: viewport,
-                content_mask: crate::ContentMask::new(viewport),
-                ..Default::default()
-            },
-            crate::SceneAnimationId(1),
-        );
-        source.finish();
-        let chunks = source.chunks();
-        assert_eq!(chunks.len(), 1);
-        let size = DrawableSize {
-            width: 64,
-            height: 64,
+        let quad = crate::Quad { bounds: viewport, content_mask: crate::ContentMask::new(viewport), ..Default::default() };
+        let scene = |scoped: bool| {
+            let mut source = crate::scene::Painter::default();
+            if scoped { source.push_layer(viewport); }
+            for _ in 0..128 { source.insert_primitive(quad); }
+            source.insert_animated_primitive(quad, crate::SceneAnimationId(1));
+            if scoped { source.pop_layer(); }
+            source.finish();
+            source
         };
-        assert!(auto_capture_static_background(&source, chunks, size).is_some());
-        let mut crossing = chunks.to_vec();
-        crossing[0].paint_range.end = source.len();
-        assert!(auto_capture_static_background(&source, &crossing, size).is_none());
+        let size = DrawableSize { width: 64, height: 64 };
+        assert!(auto_capture_static_background(&scene(false), &[], size).is_some());
+        assert!(auto_capture_static_background(&scene(true), &[], size).is_none());
     }
+
 }
 
 pub(super) fn auto_capture_static_background(
