@@ -11,7 +11,7 @@ use crate::{
 };
 use collections::{FxHashMap, FxHashSet};
 use std::{ops::Range, rc::{Rc, Weak}, sync::Arc, time::{Duration, Instant}};
-use super::scroll_dependencies::ScrollOffset;
+use super::scroll_dependencies::{MountedScrollBinding, MountedScrollRouting, MountedScrollSource, ScrollOffset};
 use super::view_retention::{RetainedPaintRange, RetainedPrepaintRange};
 use crate::{TextAccessContext, TextAccessSource};
 use crate::diagnostics::scroll_placement::{self, Outcome};
@@ -33,6 +33,28 @@ pub(super) struct ScrollViews {
 }
 
 impl ScrollViews {
+    pub(super) fn bind_mounted_sources(
+        &self, routing: &mut MountedScrollRouting, sources: &mut [MountedScrollSource],
+    ) -> bool {
+        self.views.iter().all(|(&key, view)| {
+            let Some(direct) = view.binding.direct.as_ref().filter(|direct| direct.child == view.owner)
+                else { return true; };
+            routing.bind(sources, direct.owner, &view.binding.source_read, MountedScrollBinding::View(key))
+        })
+    }
+
+    fn placement_views<'a>(
+        &'a self, exact: bool, sources: impl Iterator<Item = &'a MountedScrollSource> + 'a,
+    ) -> impl Iterator<Item = (u64, &'a ScrollView)> + 'a {
+        (!exact).then_some(&self.views).into_iter()
+            .flat_map(|views| views.iter().map(|(&key, view)| (key, view)))
+            .chain(sources.filter_map(move |source| {
+                if !exact { return None; }
+                let MountedScrollBinding::View(key) = source.binding()? else { return None; };
+                Some((key, self.views.get(&key)?))
+            }))
+    }
+
     pub(super) fn collect_atlas_tile_ids_into(&self, live: &mut FxHashSet<(crate::AtlasTextureId, u32)>) {
         for view in self.views.values() {
             view.source.collect_atlas_tile_ids_into(live);
@@ -134,6 +156,7 @@ impl ScrollViews {
 #[derive(Clone)]
 pub(crate) struct ScrollBinding {
     offset: Weak<ScrollOffset>,
+    source_read: StateRead,
     sampled: Point<Pixels>,
     direct: Option<DirectScroll>,
 }
@@ -166,7 +189,7 @@ impl ScrollBinding {
         {
             return None;
         }
-        Some(Self { offset, sampled, direct: None })
+        Some(Self { offset, source_read: StateRead::new(&current.version), sampled, direct: None })
     }
 
     fn same_source(&self, other: &Self) -> bool {
@@ -288,6 +311,7 @@ impl BoundaryScrollMove {
         let view = frame.scroll_views.views.get_mut(&self.member.key)
             .expect("validated independent scroll movement");
         view.binding.sampled = self.member.sampled;
+        view.binding.source_read = StateRead::new(&self.member.offset.version);
         view.stale_input = self.member.stale_input;
         // As in ordinary placement, an enclosing View's old position
         // proof may not be used to splice its moved native content.
@@ -532,7 +556,10 @@ impl Window {
         changed: &[(usize, &super::scroll_dependencies::MountedScrollSource)],
     ) -> Result<PlacementMember, Outcome> {
         let frame = &self.rendered_frame;
-        let mut moved = frame.scroll_views.views.iter().filter_map(|(&key, view)| {
+        let exact = self.mounted_scroll_routing.borrow().exact_bindings();
+        let sources = changed.iter().filter(|(_, source)| source.owner() == scroll_owner)
+            .map(|&(_, source)| source);
+        let mut moved = frame.scroll_views.placement_views(exact, sources).filter_map(|(key, view)| {
             let direct = view.binding.direct.as_ref()?;
             if direct.owner != scroll_owner || direct.child != view.owner {
                 return None;
@@ -697,6 +724,7 @@ impl Window {
             }
             let view = frame.scroll_views.views.get_mut(&member.key).expect("validated scroll view");
             view.binding.sampled = member.sampled;
+            view.binding.source_read = StateRead::new(&member.offset.version);
             view.stale_input = member.stale_input;
             frame.mounted_scroll_sources[member.mounted_source].acknowledge(&member.offset.version);
         }
@@ -1686,6 +1714,9 @@ mod binding_tests {
             let views = &window.rendered_frame.scroll_views.views;
             let (&key, page) = views.iter().find(|(_, view)| view.content.is_some())
                 .expect("the independent Div owns a captured paint source");
+            assert!(window.mounted_scroll_routing.borrow().exact_bindings());
+            assert_eq!(window.rendered_frame.mounted_scroll_sources.iter()
+                .filter(|source| source.binding() == Some(MountedScrollBinding::View(key))).count(), 1);
             let source = page.source.clone();
             let sample = page.binding.sampled;
             let before = (roots.get(), builds.get());
@@ -1702,6 +1733,9 @@ mod binding_tests {
             window.draw(app).clear();
             assert_eq!(roots.get(), before.0);
             assert_eq!(builds.get(), before.1 + entered.len());
+            assert!(window.mounted_scroll_routing.borrow().exact_bindings());
+            assert_eq!(window.rendered_frame.mounted_scroll_sources.iter()
+                .filter(|source| source.binding() == Some(MountedScrollBinding::View(key))).count(), 1);
             let page = &window.rendered_frame.scroll_views.views[&key];
             assert!(Arc::ptr_eq(&page.source, &source));
             assert_eq!(page.binding.sampled, sample + point(px(0.), px(if moving { -20. } else { 0. })));
@@ -1922,6 +1956,9 @@ mod binding_tests {
                 assert!(window.test_present().is_accepted());
             }
             assert_eq!(window.rendered_frame.scroll_rows.retained_uniform_builder_count(), 2);
+            assert!(window.mounted_scroll_routing.borrow().exact_bindings());
+            assert_eq!(window.rendered_frame.mounted_scroll_sources.iter()
+                .filter(|source| matches!(source.binding(), Some(MountedScrollBinding::Row(_)))).count(), 2);
             let initial = (roots.get(), left.get(), right.get());
             if scenario != BoundaryPairScenario::Alternating {
                 let left_structural = scenario != BoundaryPairScenario::RightStructural;

@@ -12,7 +12,7 @@ use collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::{any::TypeId, cell::{Cell, RefCell}, collections::VecDeque, ops::Range, rc::{Rc, Weak}, sync::Arc};
 use super::lifecycle::{RowNotification, WindowInvalidator};
-use super::scroll_dependencies::{MountedScrollSource, ScrollOffset};
+use super::scroll_dependencies::{MountedScrollBinding, MountedScrollRouting, MountedScrollSource, ScrollOffset};
 use super::scroll_paint::ScrollPlacement;
 use super::view_retention::{RetainedPaintRange, RetainedPrepaintRange, ViewCoverage, ViewEnvelope, ViewStructureSplice};
 use super::frame::{RecordId, RecordPages, RecordSpan, RecordSplicePlan};
@@ -24,6 +24,7 @@ struct RowPlacementBinding {
     owner: crate::EntityId,
     revision: u64,
     source: RowPlacementSource,
+    source_read: Option<StateRead>,
     sampled: Point<Pixels>,
     visible: Range<usize>,
     captured: Range<usize>,
@@ -378,6 +379,7 @@ impl RowPlacementCandidate {
         let binding = frame.scroll_rows.row_placements.get_mut(&self.key)
             .expect("validated row binding");
         binding.sampled = self.sampled;
+        binding.source_read = Some(StateRead::new(&self.version));
         binding.visible = self.visible;
         if binding.proof.is_none() {
             for &id in &self.proof.slots {
@@ -1001,6 +1003,27 @@ pub(super) struct ScrollRows {
 }
 
 impl ScrollRows {
+    pub(super) fn bind_mounted_sources(
+        &self, routing: &mut MountedScrollRouting, sources: &mut [MountedScrollSource],
+    ) -> bool {
+        self.row_placements.iter().all(|(&key, binding)| {
+            binding.source_read.as_ref().is_some_and(|read|
+                routing.bind(sources, binding.owner, read, MountedScrollBinding::Row(key)))
+        })
+    }
+
+    fn placement_bindings<'a>(
+        &'a self, exact: bool, sources: impl Iterator<Item = &'a MountedScrollSource> + 'a,
+    ) -> impl Iterator<Item = (u64, &'a RowPlacementBinding)> + 'a {
+        (!exact).then_some(&self.row_placements).into_iter()
+            .flat_map(|bindings| bindings.iter().map(|(&key, binding)| (key, binding)))
+            .chain(sources.filter_map(move |source| {
+                if !exact { return None; }
+                let MountedScrollBinding::Row(key) = source.binding()? else { return None; };
+                Some((key, self.row_placements.get(&key)?))
+            }))
+    }
+
     #[cfg(test)]
     pub(super) fn retained_uniform_builder_count(&self) -> usize {
         self.row_placements.values().filter(|binding| binding.builder.is_some()).count()
@@ -1151,11 +1174,12 @@ impl RowPlan {
     pub(crate) fn bind_variable_placement(
         &mut self, proof: crate::ListPlacementProof, captured: Range<usize>,
     ) {
-        if self.row_revision.is_none() && let Some((sampled, _, visible)) = proof.sample() {
+        if self.row_revision.is_none() && let Some((sampled, version, visible)) = proof.sample() {
             self.row_placement = Some(RowPlacementBinding {
                 owner: self.context.owner, revision: self.revision,
                 buffered: proof.buffered(),
                 source: RowPlacementSource::Variable(proof), sampled, visible, captured,
+                source_read: Some(StateRead::new(&version)),
                 row_revision: None, proof: None, boundary_coverage: RefCell::default(), builder: None,
             });
         }
@@ -1694,6 +1718,7 @@ impl Window {
             let membership = &boundary.membership;
             let mut binding = boundary.binding.clone();
             binding.sampled = membership.sampled;
+            binding.source_read = Some(StateRead::new(&membership.version));
             binding.visible = membership.visible.clone();
             binding.captured = membership.captured.clone();
             binding.proof = None;
@@ -2710,9 +2735,11 @@ impl Window {
         if !self.scroll_hover_deadline_active(cx) { return None; }
         let mut boundaries = Vec::new();
         let changed = self.changed_mounted_scroll_sources();
+        let exact = self.mounted_scroll_routing.borrow().exact_bindings();
         for &(mounted_source, source) in &changed {
             if moves.iter().any(|movement| movement.mounted_source() == mounted_source) { continue; }
-            let mut candidates = frame.scroll_rows.row_placements.iter().filter_map(|(&key, binding)| {
+            let mut candidates = frame.scroll_rows.placement_bindings(exact, std::iter::once(source))
+                .filter_map(|(key, binding)| {
                 if !owners.contains(&binding.owner) { return None; }
                 let membership = binding.transaction_membership()?;
                 source.changed_for(binding.owner, &membership.version).then_some((key, binding, membership))
@@ -2728,7 +2755,8 @@ impl Window {
             // participate without asking an opaque row factory to run.
             // Any membership change, input geometry or missing marker
             // still rejects the entire mixed transaction.
-            let mut candidates = frame.scroll_rows.row_placements.iter().filter_map(|(&key, binding)| {
+            let mut candidates = frame.scroll_rows.placement_bindings(exact, std::iter::once(source))
+                .filter_map(|(key, binding)| {
                 if !owners.contains(&binding.owner) || binding.buffered()
                     || binding.row_revision.is_none() { return None; }
                 let (sampled, version, visible) = binding.sample()?;
@@ -3019,6 +3047,7 @@ impl Window {
         plan.row_placement = Some(RowPlacementBinding {
             owner: plan.context.owner,
             revision: plan.revision,
+            source_read: (*offset.borrow() == sampled).then(|| StateRead::new(&offset.version)),
             source: RowPlacementSource::Uniform {
                 offset: Rc::downgrade(offset),
                 item_count: plan.context.item_count,
@@ -3384,7 +3413,10 @@ impl Window {
         candidates: &mut SmallVec<[RowPlacementCandidate; 1]>,
     ) -> Result<(), Outcome> {
         let initial = candidates.len();
-        for (&key, binding) in &self.rendered_frame.scroll_rows.row_placements {
+        let exact = self.mounted_scroll_routing.borrow().exact_bindings();
+        let sources = changed.iter().filter(|(_, source)| source.owner() == owner)
+            .map(|&(_, source)| source);
+        for (key, binding) in self.rendered_frame.scroll_rows.placement_bindings(exact, sources) {
             if binding.owner != owner { continue; }
             let Some((sampled, version, visible)) = binding.sample() else {
                 // A sibling of this owner can still have a valid placement.

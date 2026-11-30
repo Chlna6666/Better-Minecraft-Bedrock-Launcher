@@ -59,20 +59,32 @@ impl Drop for OffsetWrite<'_> {
     }
 }
 
+/// The existing native capture key, not a second capture owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MountedScrollBinding {
+    Row(u64),
+    View(u64),
+}
+
 #[derive(Clone)]
 pub(crate) struct MountedScrollSource {
     listener_index: usize,
     owner: EntityId,
     read: StateRead,
+    binding: Option<MountedScrollBinding>,
 }
 
 impl MountedScrollSource {
     fn new(listener_index: usize, owner: EntityId, version: &StateVersion) -> Self {
-        Self { listener_index, owner, read: StateRead::new(version) }
+        Self { listener_index, owner, read: StateRead::new(version), binding: None }
     }
 
     pub(super) fn owner(&self) -> EntityId {
         self.owner
+    }
+
+    pub(super) fn binding(&self) -> Option<MountedScrollBinding> {
+        self.binding
     }
 
     pub(super) fn changed_for(&self, owner: EntityId, version: &StateVersion) -> bool {
@@ -90,6 +102,7 @@ impl MountedScrollSource {
         &self, previous: &Self, mouse: &super::RecordSplicePlan,
     ) -> bool {
         self.owner == previous.owner && self.read.id() == previous.read.id()
+            && self.binding == previous.binding
             && previous.listener_index.checked_add(1)
                 .and_then(|end| mouse.retained_range(previous.listener_index..end))
                 .is_some_and(|range| range.start == self.listener_index)
@@ -109,6 +122,7 @@ pub(super) struct MountedScrollRouting {
     cursor: Option<StateMutationCursor>,
     dirty: SmallVec<[usize; 4]>,
     validation: StateReadValidation,
+    exact_bindings: bool,
 }
 
 impl MountedScrollRouting {
@@ -116,6 +130,7 @@ impl MountedScrollRouting {
 
     pub(super) fn reset_frame(&mut self, source_count: usize) {
         self.index.clear();
+        self.exact_bindings = false;
         self.cursor = None;
         self.dirty.clear();
         self.validation = Default::default();
@@ -128,6 +143,60 @@ impl MountedScrollRouting {
         if self.dirty.capacity() > target.saturating_mul(4) {
             self.dirty.shrink_to_fit();
         }
+    }
+
+    /// Certify the capture-to-source relation on an ordinary Frame commit.
+    /// Partial publication preserves source ordinals and capture keys.
+    pub(super) fn bind_frame(&mut self, frame: &mut super::Frame) {
+        let sources = &mut frame.mounted_scroll_sources;
+        self.reset_frame(sources.len());
+        for source in sources.iter_mut() {
+            // Replay carries native source records, but direct capture
+            // admission must be established for this Frame again.
+            source.binding = None;
+        }
+        let exact = frame.scroll_rows.bind_mounted_sources(self, sources)
+            && frame.scroll_views.bind_mounted_sources(self, sources);
+        self.exact_bindings = exact;
+    }
+
+    pub(super) fn exact_bindings(&self) -> bool {
+        self.exact_bindings
+    }
+
+    /// Require both the native state identity and the actual capture
+    /// snapshot. A listener registered after an intervening write cannot
+    /// certify the earlier geometry. Ambiguous sources use normal discovery.
+    pub(super) fn bind(
+        &mut self, sources: &mut [MountedScrollSource], owner: EntityId,
+        read: &StateRead, binding: MountedScrollBinding,
+    ) -> bool {
+        let mut found = None;
+        let mut consider = |index: usize| {
+            let source = &sources[index];
+            if source.owner == owner && source.read.id() == read.id() {
+                found.replace(index).is_none()
+            } else {
+                true
+            }
+        };
+        let unique = if sources.len() < Self::SPARSE_THRESHOLD {
+            (0..sources.len()).all(&mut consider)
+        } else {
+            if self.index.is_empty() {
+                self.index.extend(sources.iter().enumerate()
+                    .map(|(index, source)| (source.read.id(), index)));
+                self.index.sort_unstable();
+            }
+            let start = self.index.partition_point(|&(identity, _)| identity < read.id());
+            let end = self.index.partition_point(|&(identity, _)| identity <= read.id());
+            self.index[start..end].iter().all(|&(_, index)| consider(index))
+        };
+        if !unique { return false; }
+        let Some(source) = found.and_then(|index| sources.get_mut(index)) else { return false; };
+        if &source.read != read || source.binding.is_some() { return false; }
+        source.binding = Some(binding);
+        true
     }
 
     /// Called only after the placement transaction accounts for every
@@ -196,6 +265,7 @@ pub(crate) fn carry_scroll_sources(
         listener_index: target_start + (entry.listener_index - listeners.start),
         owner: entry.owner,
         read: entry.read.clone(),
+        binding: entry.binding,
     }));
 }
 
@@ -341,6 +411,38 @@ mod tests {
         assert_eq!(routing.changed_indices(&sources), expected.as_slice());
         routing.reset_frame(sources.len());
         assert_eq!(routing.changed_indices(&sources), expected.as_slice());
+    }
+
+    #[test]
+    fn mounted_capture_binding_requires_unique_owner_and_sample() {
+        for count in [4, 64] {
+            let states: Vec<_> = (0..count).map(|_| StateVersion::placement()).collect();
+            let owner = EntityId::from(1);
+            let other = EntityId::from(2);
+            let mut sources: Vec<_> = states.iter().enumerate()
+                .map(|(index, state)| MountedScrollSource::new(index, owner, state)).collect();
+            let read = StateRead::new(&states[1]);
+            let mut routing = MountedScrollRouting::default();
+            assert!(!routing.bind(&mut sources, other, &read, MountedScrollBinding::Row(8)));
+            assert!(routing.bind(&mut sources, owner, &read, MountedScrollBinding::Row(8)));
+            assert_eq!(sources[1].binding(), Some(MountedScrollBinding::Row(8)));
+            assert!(!routing.bind(&mut sources, owner, &read, MountedScrollBinding::View(9)));
+            states[2].bump();
+            assert!(!routing.bind(&mut sources, owner, &StateRead::new(&states[2]),
+                MountedScrollBinding::View(10)));
+            sources.push(MountedScrollSource::new(count, owner, &states[3]));
+            routing.reset_frame(sources.len());
+            assert!(!routing.bind(&mut sources, owner, &StateRead::new(&states[3]),
+                MountedScrollBinding::Row(11)));
+
+            let mut candidate = Vec::new();
+            carry_scroll_sources(&sources, &mut candidate, 0..count + 1, 1);
+            let plan = super::super::RecordSplicePlan::new(count + 1, 1, &[(0..0, 0..1)]).unwrap();
+            assert!(candidate.iter().zip(&sources)
+                .all(|(next, previous)| next.matches_relocated(previous, &plan)));
+            candidate[1].binding = Some(MountedScrollBinding::View(8));
+            assert!(!candidate[1].matches_relocated(&sources[1], &plan));
+        }
     }
 
     #[test]
