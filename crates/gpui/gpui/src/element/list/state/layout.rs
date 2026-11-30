@@ -517,6 +517,9 @@ impl StateInner {
                                         fixed_input_clip: clip_epoch == window.next_frame.input_clip_epoch,
                                         origin: item_origin,
                                         records: start..window.prepaint_index(),
+                                        // Variable List captures do not admit structural View
+                                        // ownership; uniform rows record their native span.
+                                        view_slots: 0..0,
                                         reads,
                                         validation: Default::default(),
                                         layout_claims: None,

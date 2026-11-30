@@ -1184,6 +1184,9 @@ pub(crate) struct RowPrepaint {
     pub(crate) fixed_input_clip: bool,
     pub(crate) origin: Point<Pixels>,
     pub(crate) records: Range<PrepaintStateIndex>,
+    /// Native reservation interval from this row's actual prepaint.
+    /// Empty when no captured View ownership can be published.
+    pub(crate) view_slots: Range<usize>,
     pub(crate) reads: RenderDependencies,
     pub(crate) validation: StateReadValidation,
     /// Native layout ownership is optional: ordinary paint replay remains
@@ -1226,21 +1229,15 @@ struct StaticUniformBoundary {
     leaf_slots: Option<(Range<usize>, Range<usize>, Vec<usize>)>,
 }
 
-/// Scratch lookup for reservation holes in the authoritative View Slot
-/// stream. Completed root records already have their own Frame index.
-/// Build once for a structural transaction, never retain it in Frame.
-fn boundary_view_reservations(
+/// Match the captured owners against their own native reservation interval.
+/// The dispatch forest separately proves global uniqueness of owner routes.
+fn matches_captured_reservations(
     slots: &[super::view_retention::ViewRecordSlot],
-) -> FxHashMap<(u64, crate::EntityId), usize> {
-    let mut lookup = FxHashMap::default();
-    for (index, slot) in slots.iter().enumerate() {
-        if slot.record.is_none() {
-            lookup.entry((slot.key, slot.owner))
-                .and_modify(|position| *position = usize::MAX)
-                .or_insert(index);
-        }
-    }
-    lookup
+    mut captured: impl Iterator<Item = (u64, crate::EntityId)>,
+) -> bool {
+    slots.iter().all(|slot| {
+        slot.record.is_none() && captured.next() == Some((slot.key, slot.owner))
+    }) && captured.next().is_none()
 }
 
 /// Phase-major ranges, with independent plain and wrapped text streams.
@@ -1289,6 +1286,7 @@ struct BoundaryRowUpdate {
     origin: Point<Pixels>,
     prepaint: Range<PrepaintStateIndex>,
     paint: Range<PaintIndex>,
+    view_slots: Range<usize>,
     fresh_claims: Option<(crate::LayoutId, crate::layout::LayoutClaimBlocks)>,
 }
 
@@ -1329,6 +1327,7 @@ impl BoundaryRowAdoption {
             };
             row.move_origin(update.origin);
             row.prepaint.records = update.prepaint;
+            row.prepaint.view_slots = update.view_slots;
             row.paint = update.paint;
         }
         let oldest = RowNotificationRouting::oldest_epoch(&old.rows, now);
@@ -1437,31 +1436,28 @@ impl RowRecord {
     /// reservations. External Entity and Global reads are published by
     /// their scoped owners; state snapshots are validated separately.
     /// Positional input still rejects this visual-only boundary.
-    fn captured_coordinates(
-        &self, frame: &super::Frame,
-        reservations: &FxHashMap<(u64, crate::EntityId), usize>,
-    ) -> Option<(SmallVec<[crate::EntityId; 4]>, Range<usize>, Range<usize>)>
+    fn captured_coordinates(&self, frame: &super::Frame)
+        -> Option<(SmallVec<[crate::EntityId; 4]>, Range<usize>, Range<usize>)>
     {
         if !hitbox_range(&self.prepaint).is_empty() || !self.mouse_span().is_empty()
         { return None; }
         let mut owners = SmallVec::<[crate::EntityId; 4]>::new();
-        let mut slots = 0..0;
+        let slots = self.prepaint.view_slots.clone();
+        if !matches_captured_reservations(
+            frame.view_retention_records.get(slots.clone())?, self.content.captured_view_slots(),
+        ) { return None; }
         let mut fragments = 0..0;
-        for (key, owner) in self.content.captured_view_slots() {
+        for (_, owner) in self.content.captured_view_slots() {
             if owner == self.context.owner || owners.contains(&owner) { return None; }
-            let slot = *reservations.get(&(key, owner))?;
-            if slot == usize::MAX { return None; }
             let fragment = frame.retained_scene_index.get(&owner)?.single_position()?;
             let segment = &frame.retained_scene_segments[fragment];
             if segment.scene_range != (self.paint.start.scene_index..self.paint.end.scene_index) {
                 return None;
             }
             if owners.is_empty() {
-                slots = slot..slot.checked_add(1)?;
                 fragments = fragment..fragment.checked_add(1)?;
             } else {
-                if slots.end != slot || fragments.end != fragment { return None; }
-                slots.end = slot.checked_add(1)?;
+                if fragments.end != fragment { return None; }
                 fragments.end = fragment.checked_add(1)?;
             }
             owners.push(owner);
@@ -1702,7 +1698,6 @@ impl Window {
         let mut fresh_marker = 0;
         let mut fresh_owner_offsets = Vec::new();
         let mut entered_rows = Vec::new();
-        let fresh_reservations = structural_leaf.then(|| boundary_view_reservations(&fresh.view_retention_records));
         if structural_leaf {
             fresh_owner_offsets.push(0);
         }
@@ -1728,8 +1723,7 @@ impl Window {
                 let record = fresh.scroll_rows.rows.get(&(boundary.key, row))?;
                 record.static_boundary_checkpoints()?;
                 if structural_leaf {
-                    let (children, slots, fragments) =
-                        record.captured_coordinates(fresh, fresh_reservations.as_ref()?)?;
+                    let (children, slots, fragments) = record.captured_coordinates(fresh)?;
                     let start = *fresh_owner_offsets.last()?;
                     let end = start.checked_add(children.len())?;
                     let expected = start..end;
@@ -2273,7 +2267,7 @@ impl Window {
                 paint_start.line_layout_index = paint_text.start;
                 paint_end.line_layout_index = paint_text.end;
                 updates.push(BoundaryRowUpdate { key: row_key, origin, prepaint: start..end,
-                    paint: paint_start..paint_end, fresh_claims });
+                    paint: paint_start..paint_end, view_slots: record.prepaint.view_slots.clone(), fresh_claims });
             }
             if dispatch_cursor != dispatch_domain.end || hitbox_cursor != hitbox_domain.end || mouse_cursor != mouse_domain.end
                 || prepaint_state_cursor != prepaint_state_domain.end || paint_state_cursor != paint_state_domain.end
@@ -2326,9 +2320,12 @@ impl Window {
             if bindings.iter().any(|(key, _, _)| *key == row_key.0) { continue; }
             let prepaint = maps.retained_prepaint(&record.prepaint.records)?;
             let paint = maps.retained_paint(&record.paint)?;
-            if prepaint != record.prepaint.records || paint != record.paint {
+            if prepaint != record.prepaint.records || paint != record.paint
+                || (structural_leaf && !record.prepaint.view_slots.is_empty())
+            {
                 updates.push(BoundaryRowUpdate {
-                    key: row_key, origin: record.prepaint.origin, prepaint, paint, fresh_claims: None,
+                    key: row_key, origin: record.prepaint.origin, prepaint, paint,
+                    view_slots: record.prepaint.view_slots.clone(), fresh_claims: None,
                 });
             }
         }
@@ -2341,7 +2338,7 @@ impl Window {
             } else { None };
             sibling_bindings.push((sibling, parent));
         }
-        let rows = BoundaryRowAdoption {
+        let mut rows = BoundaryRowAdoption {
             bindings,
             sibling_bindings, updates, retired_keys, retired,
         };
@@ -2371,6 +2368,17 @@ impl Window {
         let mut enclosing_fragments = Vec::new();
         let mut leaf_bounds = Vec::new();
         if let Some((slot_plan, fragment_plan)) = &structural_plans {
+            // Rebase the native reservation span with the same slot splice
+            // that publishes the authoritative record stream.
+            for update in &mut rows.updates {
+                if !update.view_slots.is_empty() {
+                    update.view_slots = if update.fresh_claims.is_some() {
+                        slot_plan.replacement_span(update.view_slots.clone())?
+                    } else {
+                        slot_plan.retained_range(update.view_slots.clone())?
+                    };
+                }
+            }
             let boundary = boundaries.first()?;
             let (slots, fragments, offsets) = boundary.leaf_slots.as_ref()?;
             let owner = boundary.binding.owner;
@@ -2639,7 +2647,6 @@ impl Window {
         let mut leaf_slots: Option<(Range<usize>, Range<usize>, Vec<usize>)> = None;
         let leaf = !binding.buffered();
         if leaf && (!experimental_row_boundary_enabled() || binding.measurement().is_some()) { return None; }
-        let reservations = leaf.then(|| boundary_view_reservations(&frame.view_retention_records));
         for (index, row) in binding.captured.clone().enumerate() {
             let record = rows.rows.get(&(key, row))?;
             let marker = scene_start.checked_add(index)?;
@@ -2657,8 +2664,7 @@ impl Window {
                 return None;
             }
             if leaf {
-                let (owners, row_slots, row_fragments) =
-                    record.captured_coordinates(frame, reservations.as_ref()?)?;
+                let (owners, row_slots, row_fragments) = record.captured_coordinates(frame)?;
                 if let Some((slots, fragments, offsets)) = &mut leaf_slots {
                     if slots.end != row_slots.start || fragments.end != row_fragments.start {
                         return None;
@@ -3127,7 +3133,7 @@ impl Window {
         }
         let before = capture.then(|| (
             self.prepaint_index(), cx.entities.dependency_read_index(),
-            self.next_frame.input_clip_epoch,
+            self.next_frame.input_clip_epoch, self.next_frame.view_retention_records.len(),
         ));
         // Capture native ownership before buffering first becomes eligible.
         // Otherwise a row replayed from the initial visible-only frame
@@ -3147,7 +3153,7 @@ impl Window {
             if engine.transient_count() != transients { return None; }
             engine.capture_detached_row_range(start..engine.claim_log_len())
         });
-        if let Some((start, read_start, clip_epoch)) = before {
+        if let Some((start, read_start, clip_epoch, slot_start)) = before {
             if view_candidate {
                 let end = self.prepaint_index();
                 if start.hitboxes_index != end.hitboxes_index
@@ -3166,6 +3172,7 @@ impl Window {
                 fixed_input_clip: clip_epoch == self.next_frame.input_clip_epoch,
                 origin,
                 records: start..self.prepaint_index(),
+                view_slots: slot_start..self.next_frame.view_retention_records.len(),
                 reads,
                 validation: Default::default(),
                 layout_claims,
@@ -3513,6 +3520,7 @@ impl Window {
         let parent = self.next_frame.dispatch_tree.active_node_id();
         self.replay_prepaint_records(recorded, |_| parent);
         self.replayed_view_owners.insert(self.current_view());
+        let slot_start = self.next_frame.view_retention_records.len();
         if let Some(content) = captured_views {
             for (key, owner) in content.captured_view_slots() {
                 // Preserve the real owner for dependency publication and
@@ -3526,6 +3534,7 @@ impl Window {
             fixed_input_clip,
             origin,
             records: start..self.prepaint_index(),
+            view_slots: slot_start..self.next_frame.view_retention_records.len(),
             reads,
             validation,
             layout_claims,
@@ -3686,6 +3695,9 @@ impl Window {
         content: Arc<ScrollPaint>,
         mouse_geometry_stale: bool,
     ) {
+        if !content.has_captured_views() {
+            prepaint.view_slots = 0..0;
+        }
         if let Some((_, claims)) = prepaint.layout_claims.as_mut() {
             self.layout_engine.as_ref().expect("native layout engine")
                 .resolve_claim_blocks_in_place(claims);
@@ -4127,21 +4139,18 @@ mod scoped_row_tests {
     }
 
     #[test]
-    fn boundary_reservation_lookup_keeps_exact_owner_and_rejects_duplicates() {
+    fn boundary_reservation_span_requires_exact_capture_order_and_length() {
         use super::super::view_retention::ViewRecordSlot;
         let first = crate::EntityId::from(1_u64);
         let second = crate::EntityId::from(2_u64);
         let slots = [
             ViewRecordSlot { key: 7, owner: first, record: None },
             ViewRecordSlot { key: 7, owner: second, record: None },
-            ViewRecordSlot { key: 9, owner: first, record: None },
-            ViewRecordSlot { key: 7, owner: first, record: None },
         ];
-        let lookup = boundary_view_reservations(&slots);
-        assert_eq!(lookup.len(), 3);
-        assert_eq!(lookup[&(7, first)], usize::MAX);
-        assert_eq!(lookup[&(7, second)], 1);
-        assert_eq!(lookup[&(9, first)], 2);
+        assert!(matches_captured_reservations(&slots, [(7, first), (7, second)].into_iter()));
+        assert!(!matches_captured_reservations(&slots, [(7, second), (7, first)].into_iter()));
+        assert!(!matches_captured_reservations(&slots, [(7, first)].into_iter()));
+        assert!(!matches_captured_reservations(&slots, [(7, first), (7, second), (9, first)].into_iter()));
     }
 
     #[test]
