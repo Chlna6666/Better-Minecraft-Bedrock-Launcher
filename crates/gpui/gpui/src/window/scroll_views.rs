@@ -58,7 +58,7 @@ impl ScrollViews {
             let (prepaint, paint) = if let Some(records) = &view.content {
                 (&records.prepaint, &records.paint)
             } else {
-                let slot = *frame.view_retentions.get(&key)?;
+                let slot = frame.view_record_position(key)?;
                 let entry = frame.view_retention_records.get(slot)?;
                 if entry.key != key || entry.owner != view.owner { return None; }
                 let record = entry.record.as_ref()?;
@@ -566,7 +566,7 @@ impl Window {
         let (slot, origin, pre, paint) = if let Some(records) = &view.content {
             (None, view.binding.sampled, &records.prepaint, &records.paint)
         } else {
-            let slot = *frame.view_retentions.get(&key).ok_or(Outcome::RetentionRecord)?;
+            let slot = frame.view_record_position(key).ok_or(Outcome::RetentionRecord)?;
             let entry = frame.view_retention_records.get(slot).ok_or(Outcome::RetentionRecord)?;
             if entry.key != key || entry.owner != view.owner { return Err(Outcome::RetentionRecord); }
             let record = entry.record.as_ref().ok_or(Outcome::RetentionRecord)?;

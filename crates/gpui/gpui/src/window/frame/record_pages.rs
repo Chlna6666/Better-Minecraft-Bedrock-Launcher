@@ -1,24 +1,57 @@
 //! Physical ownership of unique Frame records. Logical indices are projected
 //! through page ends; moving a page descriptor never moves its records.
 use super::{RecordSplicePlan, SpliceSource};
-use std::ops::{Index, IndexMut, Range};
+use collections::FxHashMap;
+use std::{ops::{Index, IndexMut, Range}, sync::atomic::{AtomicU64, Ordering}};
 
-const PAGE_SIZE: usize = 32;
+const PAGE_BITS: u32 = 5;
+const PAGE_SIZE: usize = 1 << PAGE_BITS;
+const SLOT_MASK: u64 = (PAGE_SIZE - 1) as u64;
+static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
+
+fn next_page_id() -> u64 {
+    let id = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
+    assert!(id < (u64::MAX >> PAGE_BITS), "native record page identity exhausted");
+    id
+}
+
+/// A slot in an owning page, not an absolute frame coordinate. Identities
+/// are internal to the live record store; a replaced slot is re-registered
+/// by its owner even when an equal-length edit preserves the allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RecordId(u64);
+
+impl RecordId {
+    pub(crate) const AMBIGUOUS: Self = Self(u64::MAX);
+
+    fn new(page: u64, offset: usize) -> Self {
+        debug_assert!(offset < PAGE_SIZE);
+        Self((page << PAGE_BITS) | offset as u64)
+    }
+}
 
 struct Page<T> {
+    id: u64,
     end: usize,
     records: Vec<T>,
 }
 
 pub(crate) struct RecordPages<T> {
     pages: Vec<Page<T>>,
+    // Native directory, one entry per owning page, never one per record.
+    directory: FxHashMap<u64, usize>,
     spare: Vec<Vec<T>>,
     len: usize,
+    live_capacity: usize,
+    spare_capacity: usize,
 }
 
 impl<T> Default for RecordPages<T> {
     fn default() -> Self {
-        Self { pages: Vec::new(), spare: Vec::new(), len: 0 }
+        Self {
+            pages: Vec::new(), directory: FxHashMap::default(), spare: Vec::new(),
+            len: 0, live_capacity: 0, spare_capacity: 0,
+        }
     }
 }
 
@@ -31,6 +64,18 @@ impl<T> RecordPages<T> {
         let page = self.pages.partition_point(|page| page.end <= index);
         let start = self.pages[page].end - self.pages[page].records.len();
         Some((page, index - start))
+    }
+
+    pub(crate) fn identity(&self, index: usize) -> Option<RecordId> {
+        let (page, offset) = self.locate(index)?;
+        Some(RecordId::new(self.pages[page].id, offset))
+    }
+
+    pub(crate) fn position(&self, identity: RecordId) -> Option<usize> {
+        if identity == RecordId::AMBIGUOUS { return None; }
+        let page = self.pages.get(*self.directory.get(&(identity.0 >> PAGE_BITS))?)?;
+        let offset = (identity.0 & SLOT_MASK) as usize;
+        (offset < page.records.len()).then(|| page.end - page.records.len() + offset)
     }
 
     pub(crate) fn get(&self, index: usize) -> Option<&T> {
@@ -68,10 +113,14 @@ impl<T> RecordPages<T> {
         self.pages.iter_mut().flat_map(|page| page.records.iter_mut())
     }
 
-    fn push_page(&mut self, records: Vec<T>) {
-        if records.is_empty() { return; }
-        self.len += records.len();
-        self.pages.push(Page { end: self.len, records });
+    fn push_page(&mut self, mut page: Page<T>) {
+        if page.records.is_empty() { return; }
+        self.len += page.records.len();
+        self.live_capacity += page.records.capacity();
+        page.end = self.len;
+        let previous = self.directory.insert(page.id, self.pages.len());
+        debug_assert!(previous.is_none());
+        self.pages.push(page);
     }
 
     pub(crate) fn push(&mut self, record: T) {
@@ -84,19 +133,29 @@ impl<T> RecordPages<T> {
             page.end = self.len;
             return;
         }
-        let mut records = self.spare.pop().unwrap_or_else(|| Vec::with_capacity(PAGE_SIZE));
+        let mut records = match self.spare.pop() {
+            Some(records) => {
+                self.spare_capacity -= records.capacity();
+                records
+            }
+            None => Vec::with_capacity(PAGE_SIZE),
+        };
         records.push(record);
-        self.push_page(records);
+        self.push_page(Page { id: next_page_id(), end: 0, records });
     }
 
     pub(crate) fn truncate(&mut self, len: usize) {
         if len >= self.len { return; }
         while self.pages.last().is_some_and(|page| page.end - page.records.len() >= len) {
-            let mut records = self.pages.pop().unwrap().records;
+            let page = self.pages.pop().unwrap();
+            self.directory.remove(&page.id);
+            let mut records = page.records;
+            self.live_capacity -= records.capacity();
             records.clear();
             // Cut pages are exact-sized. Recycling tiny fragments as
             // construction pages would permanently fragment the next frame.
             if records.capacity() >= PAGE_SIZE {
+                self.spare_capacity += records.capacity();
                 self.spare.push(records);
             }
         }
@@ -111,14 +170,14 @@ impl<T> RecordPages<T> {
     pub(crate) fn clear(&mut self) { self.truncate(0); }
 
     pub(crate) fn capacity(&self) -> usize {
-        self.pages.iter().map(|page| page.records.capacity())
-            .chain(self.spare.iter().map(Vec::capacity)).sum()
+        self.live_capacity + self.spare_capacity
     }
 
     pub(super) fn retained_inline_bytes(&self) -> usize {
         self.capacity().saturating_mul(std::mem::size_of::<T>())
             .saturating_add(self.pages.capacity().saturating_mul(std::mem::size_of::<Page<T>>()))
             .saturating_add(self.spare.capacity().saturating_mul(std::mem::size_of::<Vec<T>>()))
+            .saturating_add(self.directory.capacity().saturating_mul(std::mem::size_of::<(u64, usize)>()))
     }
 
     // Only unused construction allocations may be released here. Shrinking
@@ -127,9 +186,12 @@ impl<T> RecordPages<T> {
         let mut capacity = self.capacity();
         while let Some(last) = self.spare.last() {
             if capacity.saturating_sub(last.capacity()) < floor { break; }
-            capacity -= self.spare.pop().unwrap().capacity();
+            let released = self.spare.pop().unwrap().capacity();
+            self.spare_capacity -= released;
+            capacity -= released;
         }
         self.pages.shrink_to_fit();
+        self.directory.shrink_to_fit();
         self.spare.shrink_to_fit();
     }
 
@@ -169,6 +231,7 @@ impl<T> FromIterator<T> for RecordPages<T> {
 struct Transfer<T> {
     replacement: bool,
     retired: bool,
+    source_start: usize,
     len: usize,
     // None transfers the entire original page allocation.
     cut: Option<Vec<T>>,
@@ -195,7 +258,7 @@ impl Position {
                 Some(records)
             };
             transfers.try_reserve(1).ok()?;
-            transfers.push(Transfer { replacement, retired, len, cut });
+            transfers.push(Transfer { replacement, retired, source_start: self.logical, len, cut });
             self.logical += len;
             self.offset += len;
             if self.offset == page.records.len() {
@@ -215,10 +278,12 @@ struct Source<T> {
 impl<T> Source<T> {
     fn take(source: &mut RecordPages<T>) -> Self {
         source.len = 0;
+        source.live_capacity = 0;
+        source.directory.clear();
         Self { pages: std::mem::take(&mut source.pages).into_iter(), cut: None }
     }
 
-    fn transfer(&mut self, transfer: Transfer<T>) -> Vec<T> {
+    fn transfer(&mut self, transfer: Transfer<T>) -> Page<T> {
         if let Some(mut records) = transfer.cut {
             if self.cut.is_none() {
                 self.cut = Some(self.pages.next().expect("prepared page").records.into_iter());
@@ -227,12 +292,12 @@ impl<T> Source<T> {
             records.extend(source.by_ref().take(transfer.len));
             assert_eq!(records.len(), transfer.len);
             if source.len() == 0 { self.cut = None; }
-            records
+            Page { id: next_page_id(), end: 0, records }
         } else {
             assert!(self.cut.is_none());
-            let records = self.pages.next().expect("prepared whole page").records;
-            assert_eq!(records.len(), transfer.len);
-            records
+            let page = self.pages.next().expect("prepared whole page");
+            assert_eq!(page.records.len(), transfer.len);
+            page
         }
     }
 }
@@ -244,6 +309,8 @@ pub(in crate::window) struct RecordOwnerSplice<'a, T> {
     plan: &'a RecordSplicePlan,
     in_place: bool,
     transfers: Vec<Transfer<T>>,
+    // Only surviving pieces of physically cut old pages need new slot IDs.
+    relocated: Vec<Range<usize>>,
     destination: RecordPages<T>,
     retired: RecordPages<T>,
 }
@@ -262,7 +329,7 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
             true
         }) && consumed == replacement.len();
         let mut result = Self {
-            plan, in_place, transfers: Vec::new(),
+            plan, in_place, transfers: Vec::new(), relocated: Vec::new(),
             destination: RecordPages::default(), retired: RecordPages::default(),
         };
         if in_place || plan.edits.is_empty() { return Some(result); }
@@ -282,9 +349,23 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
         old_position.prepare(old, old.len(), false, true, &mut result.transfers)?;
         new_position.prepare(replacement, replacement.len(), true, true, &mut result.transfers)?;
         let retired_count = result.transfers.iter().filter(|transfer| transfer.retired).count();
-        result.destination.pages.try_reserve_exact(result.transfers.len() - retired_count).ok()?;
+        let adopted_count = result.transfers.len() - retired_count;
+        result.destination.pages.try_reserve_exact(adopted_count).ok()?;
+        result.destination.directory.try_reserve(adopted_count).ok()?;
         result.retired.pages.try_reserve_exact(retired_count).ok()?;
+        result.retired.directory.try_reserve(retired_count).ok()?;
+        for transfer in &result.transfers {
+            if !transfer.replacement && !transfer.retired && transfer.cut.is_some() {
+                result.relocated.try_reserve(1).ok()?;
+                result.relocated.push(transfer.source_start..transfer.source_start + transfer.len);
+            }
+        }
         Some(result)
+    }
+
+    pub(in crate::window) fn relocates_identity(&self, old_position: usize) -> bool {
+        let index = self.relocated.partition_point(|range| range.end <= old_position);
+        self.relocated.get(index).is_some_and(|range| range.contains(&old_position))
     }
 
     pub(in crate::window) fn adopt(
@@ -310,7 +391,9 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
         assert!(new_source.cut.is_none() && new_source.pages.len() == 0);
         debug_assert_eq!(self.destination.len(), self.plan.len());
         old.pages = self.destination.pages;
+        old.directory = self.destination.directory;
         old.len = self.destination.len;
+        old.live_capacity = self.destination.live_capacity;
         self.retired
     }
 }
@@ -325,6 +408,12 @@ mod tests {
         fn drop(&mut self) { self.1.set(self.1.get() + 1); }
     }
 
+    fn assert_capacity<T>(records: &RecordPages<T>) {
+        assert_eq!(records.capacity(), records.pages.iter()
+            .map(|page| page.records.capacity()).chain(records.spare.iter().map(Vec::capacity))
+            .sum::<usize>());
+    }
+
     #[test]
     fn variable_edits_move_only_cut_pages_and_defer_all_retirement() {
         let drops = Rc::new(Cell::new(0));
@@ -332,8 +421,14 @@ mod tests {
         let mut new: RecordPages<_> = (200..240).map(|i| Owner(i, drops.clone())).collect();
         let prefix = &old[0] as *const Owner;
         let suffix = &old[128] as *const Owner;
+        let prefix_id = old.identity(0).unwrap();
+        let suffix_id = old.identity(128).unwrap();
+        let cut_id = old.identity(35).unwrap();
         let plan = RecordSplicePlan::new(160, 40, &[(33..35, 2..7), (96..99, 8..9)]).unwrap();
         let candidate = RecordOwnerSplice::prepare(&plan, &old, &new).unwrap();
+        assert!(!candidate.relocates_identity(0));
+        assert!(candidate.relocates_identity(35));
+        assert!(!candidate.relocates_identity(128));
         drop(candidate);
         assert_eq!(drops.get(), 0);
         assert_eq!(old.len(), 160);
@@ -342,8 +437,16 @@ mod tests {
         assert_eq!(old.iter().map(|owner| owner.0).collect::<Vec<_>>(), expected);
         assert_eq!(&old[0] as *const Owner, prefix);
         assert_eq!(&old[129] as *const Owner, suffix);
+        assert_eq!(old.identity(129), Some(suffix_id));
+        assert_eq!(old.position(suffix_id), Some(129));
+        assert_eq!(old.position(prefix_id), Some(0));
+        assert_eq!(old.position(cut_id), None);
+        assert_eq!(old.identity(38).and_then(|id| old.position(id)), Some(38));
         assert!(new.is_empty());
         assert_eq!(retired.len(), 39);
+        assert_capacity(&old);
+        assert_capacity(&new);
+        assert_capacity(&retired);
         assert_eq!(drops.get(), 0);
         drop(retired);
         assert_eq!(drops.get(), 39);
@@ -359,9 +462,17 @@ mod tests {
         assert_eq!(records.range(100..100).count(), 0);
         let first = &records[0] as *const i32;
         records.truncate(35);
+        assert_capacity(&records);
         records.extend(35..70);
+        assert_capacity(&records);
         assert_eq!(&records[0] as *const i32, first);
         assert_eq!(records.iter().copied().collect::<Vec<_>>(), (0..70).collect::<Vec<_>>());
+        let old_id = records.identity(0).unwrap();
+        records.clear();
+        assert_eq!(records.position(old_id), None);
+        records.push(0);
+        assert_capacity(&records);
+        assert_ne!(records.identity(0), Some(old_id));
         records.clear();
         assert!(records.is_empty());
         records.shrink_to(0);

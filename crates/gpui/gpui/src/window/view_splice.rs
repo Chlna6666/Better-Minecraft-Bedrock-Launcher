@@ -185,7 +185,7 @@ impl Window {
         {
             return None;
         }
-        let index = *self.rendered_frame.view_retentions.get(&key)?;
+        let index = self.rendered_frame.view_record_position(key)?;
         let anchor = self.rendered_frame.view_retention_records.get(index)?.record.as_ref()?;
         let rebuild = anchor.rebuild.as_ref()?;
         if !anchor.splice_safe || !rebuild.splice_supported

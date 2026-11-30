@@ -10,7 +10,7 @@
 //! different answer than last frame, no matter how small the elements are.
 
 use super::draw_reuse::{rebase_paint_range, rebase_prepaint_range};
-use super::frame::RecordPages;
+use super::frame::{RecordId, RecordPages};
 use super::*;
 use crate::layout::{ClaimBlockMap, LayoutClaimBlocks, SpanRelocations};
 
@@ -150,8 +150,16 @@ pub(crate) struct ViewRecordSlot {
 
 /// Register only completed paint records. A duplicate identity remains
 /// ambiguous until the next certified slot publication.
-fn register_slot(lookup: &mut FxHashMap<u64, usize>, key: u64, index: usize) {
-    lookup.entry(key).and_modify(|slot| *slot = usize::MAX).or_insert(index);
+fn register_slot(lookup: &mut FxHashMap<u64, RecordId>, key: u64, identity: RecordId) {
+    lookup.entry(key).and_modify(|slot| *slot = RecordId::AMBIGUOUS).or_insert(identity);
+}
+
+impl Frame {
+    pub(super) fn view_record_position(&self, key: u64) -> Option<usize> {
+        let position = self.view_retention_records.position(*self.view_retentions.get(&key)?)?;
+        let slot = self.view_retention_records.get(position)?;
+        (slot.key == key && slot.record.is_some()).then_some(position)
+    }
 }
 
 /// Structural slot adoption is separate from the view's layout, paint,
@@ -246,8 +254,8 @@ impl<'a> ViewSlotSplice<'a> {
                         }
                         nested.push((position, projected));
                     }
-                    if !retained || (position != source_slot
-                        && old.view_retentions.get(&slot.key).copied() != Some(usize::MAX))
+                    if !retained || (owners.relocates_identity(source_slot)
+                        && old.view_retentions.get(&slot.key).copied() != Some(RecordId::AMBIGUOUS))
                     {
                         lookup_changes.entry(slot.key).or_insert(None);
                     }
@@ -261,12 +269,13 @@ impl<'a> ViewSlotSplice<'a> {
 
         // Unique old keys need only one indexed lookup. Recompute
         // ambiguous keys from the retained source only when their
-        // membership changes; a mere coordinate shift preserves MAX.
+        // membership changes; a mere coordinate shift preserves the sentinel.
         let mut ambiguous = false;
         for (key, target) in &mut lookup_changes {
             match old.view_retentions.get(key).copied() {
-                Some(usize::MAX) => ambiguous = true,
-                Some(source) => {
+                Some(RecordId::AMBIGUOUS) => ambiguous = true,
+                Some(identity) => {
+                    let source = old.view_retention_records.position(identity)?;
                     let end = source.checked_add(1)?;
                     if let Some(mapped) = plan.retained_range(source..end) {
                         *target = Some(mapped.start);
@@ -284,7 +293,7 @@ impl<'a> ViewSlotSplice<'a> {
             if !retained || ambiguous {
                 for (offset, slot) in slots.range(range.clone()).enumerate() {
                     if slot.record.is_none()
-                        || (retained && old.view_retentions.get(&slot.key).copied() != Some(usize::MAX))
+                        || (retained && old.view_retentions.get(&slot.key).copied() != Some(RecordId::AMBIGUOUS))
                     {
                         continue;
                     }
@@ -315,7 +324,12 @@ impl<'a> ViewSlotSplice<'a> {
         }
         for (key, target) in self.lookup_changes {
             if let Some(index) = target {
-                old.view_retentions.insert(key, index);
+                let identity = if index == usize::MAX {
+                    RecordId::AMBIGUOUS
+                } else {
+                    old.view_retention_records.identity(index).expect("validated view record position")
+                };
+                old.view_retentions.insert(key, identity);
             } else {
                 old.view_retentions.remove(&key);
             }
@@ -681,18 +695,21 @@ mod boundary_update_tests {
         ].into_iter().collect();
         replacement.view_retention_records = [slot(5, 1..2), slot(6, 2..2)].into_iter().collect();
         for (index, slot) in old.view_retention_records.iter().enumerate() {
-            register_slot(&mut old.view_retentions, slot.key, index);
+            register_slot(&mut old.view_retentions, slot.key,
+                old.view_retention_records.identity(index).unwrap());
         }
         for (index, slot) in replacement.view_retention_records.iter().enumerate() {
-            register_slot(&mut replacement.view_retentions, slot.key, index);
+            register_slot(&mut replacement.view_retentions, slot.key,
+                replacement.view_retention_records.identity(index).unwrap());
         }
         let context = old.view_retention_records[2].record.as_ref().unwrap().context.clone();
         let plan = RecordSplicePlan::new(5, 2, &[(1..2, 0..2), (3..4, 0..0)]).unwrap();
         assert!(ViewSlotSplice::prepare(&mut old, &replacement, &plan, &[]).is_none());
         let candidate = ViewSlotSplice::prepare(&mut old, &replacement, &plan, &[(0, 0..2)]).unwrap();
-        assert!(!candidate.lookup_changes.contains_key(&1));
+        // The ancestor survives, but its physical page is cut by the edit.
+        assert_eq!(candidate.lookup_changes[&1], Some(0));
         assert_eq!(candidate.lookup_changes[&3], Some(3));
-        assert_eq!(old.view_retentions[&2], 1);
+        assert_eq!(old.view_record_position(2), Some(1));
         let retired = candidate.adopt(&mut old, &mut replacement);
         assert_eq!(retired.iter().map(|slot| slot.key).collect::<Vec<_>>(), vec![2, 4]);
         assert_eq!(old.view_retention_records.iter().map(|slot| slot.key).collect::<Vec<_>>(),
@@ -703,9 +720,46 @@ mod boundary_update_tests {
         assert!(Rc::ptr_eq(&context, &old.view_retention_records[3].record.as_ref().unwrap().context));
         assert!(!old.view_retentions.contains_key(&2));
         assert!(!old.view_retentions.contains_key(&4));
-        assert_eq!(old.view_retentions[&3], 3);
-        assert_eq!(old.view_retentions[&5], usize::MAX);
+        assert_eq!(old.view_record_position(3), Some(3));
+        assert_eq!(old.view_retentions[&5], RecordId::AMBIGUOUS);
         assert!(replacement.view_retentions.is_empty());
+    }
+
+    #[test]
+    fn view_lookup_preserves_whole_page_identity_after_variable_edit() {
+        let keymap = Rc::new(RefCell::new(crate::Keymap::default()));
+        let actions = Rc::new(crate::ActionRegistry::default());
+        let mut old = Frame::new(DispatchTree::new(keymap.clone(), actions.clone()));
+        let mut replacement = Frame::new(DispatchTree::new(keymap, actions));
+        for index in 0..128 {
+            let key = index as u64 + 1;
+            old.view_retention_records.push(ViewRecordSlot {
+                key, owner: EntityId::from(key), record: Some(record(index + 1..index + 1)),
+            });
+            register_slot(&mut old.view_retentions, key, old.view_retention_records.identity(index).unwrap());
+        }
+        for index in 0..2 {
+            let key = 200 + index as u64;
+            replacement.view_retention_records.push(ViewRecordSlot {
+                key, owner: EntityId::from(key), record: Some(record(index + 1..index + 1)),
+            });
+            register_slot(&mut replacement.view_retentions, key, replacement.view_retention_records.identity(index).unwrap());
+        }
+        let suffix = old.view_retentions[&100];
+        let cut = old.view_retentions[&40];
+        let plan = RecordSplicePlan::new(128, 2, &[(33..34, 0..2)]).unwrap();
+        let candidate = ViewSlotSplice::prepare(&mut old, &replacement, &plan, &[]).unwrap();
+        assert!(!candidate.lookup_changes.contains_key(&100));
+        assert!(candidate.lookup_changes.contains_key(&40));
+        let retired = candidate.adopt(&mut old, &mut replacement);
+        assert_eq!(retired.len(), 1);
+        assert_eq!(old.view_retentions[&100], suffix);
+        assert_eq!(old.view_record_position(100), Some(100));
+        assert_ne!(old.view_retentions[&40], cut);
+        assert_eq!(old.view_record_position(40), Some(40));
+        assert_eq!(old.view_record_position(34), None);
+        assert_eq!(old.view_record_position(200), Some(33));
+        assert_eq!(old.view_record_position(201), Some(34));
     }
 
     #[test]
@@ -738,10 +792,12 @@ mod boundary_update_tests {
             replacement.push_retained_scene_segment(RetainedSceneSegment::new(EntityId::from(entity), bounds, range));
         }
         for (index, slot) in old.view_retention_records.iter().enumerate() {
-            register_slot(&mut old.view_retentions, slot.key, index);
+            register_slot(&mut old.view_retentions, slot.key,
+                old.view_retention_records.identity(index).unwrap());
         }
         for (index, slot) in replacement.view_retention_records.iter().enumerate() {
-            register_slot(&mut replacement.view_retentions, slot.key, index);
+            register_slot(&mut replacement.view_retentions, slot.key,
+                replacement.view_retention_records.identity(index).unwrap());
         }
         let slots = RecordSplicePlan::new(3, 2, &[(1..2, 0..2)]).unwrap();
         let fragments = RecordSplicePlan::new(3, 2, &[(0..1, 0..2)]).unwrap();
@@ -767,7 +823,7 @@ mod boundary_update_tests {
         assert_eq!(sibling.paint_range.start.scene_index..sibling.paint_range.end.scene_index, 3..4);
         assert_eq!(old.retained_scene_segments[2].scene_range, 0..3);
         assert_eq!(old.retained_scene_segments[3].scene_range, 3..4);
-        assert_eq!(old.view_retentions[&9], 3);
+        assert_eq!(old.view_record_position(9), Some(3));
         assert!(!old.view_retentions.contains_key(&2));
         assert!(replacement.view_retention_records.is_empty());
         assert!(replacement.retained_scene_segments.is_empty());
@@ -875,7 +931,7 @@ impl Window {
             while ancestors.last().is_some_and(|end| *end == index) { ancestors.pop(); }
             if ancestors.last().is_some_and(|end| record.nested.end > *end)
                 || !owners.insert(owner)
-                || self.rendered_frame.view_retentions.get(&entry.key).copied() != Some(index)
+                || self.rendered_frame.view_record_position(entry.key) != Some(index)
                 || record.nested.start != index + 1 || record.nested.end > anchor.nested.end
                 || record.nested.end < record.nested.start
             {
@@ -1017,7 +1073,7 @@ impl Window {
             }};
         }
         if !self.view_retention_eligible(view_id, cx) { miss!(ViewIneligible); }
-        let Some(&index) = self.rendered_frame.view_retentions.get(&key) else {
+        let Some(index) = self.rendered_frame.view_record_position(key) else {
             miss!(ViewMissing);
         };
         let Some(record) = self.rendered_frame.view_retention_records.get(index)
@@ -1199,8 +1255,9 @@ impl Window {
             }
         }
         record.scene_segments.end = self.next_frame.retained_scene_segments.len();
+        let identity = self.next_frame.view_retention_records.identity(index).expect("reserved view slot");
         let entry = &mut self.next_frame.view_retention_records[index];
-        register_slot(&mut self.next_frame.view_retentions, entry.key, index);
+        register_slot(&mut self.next_frame.view_retentions, entry.key, identity);
         entry.record = Some(record);
     }
 
@@ -1262,8 +1319,9 @@ impl Window {
                 continue;
             };
             let index = target_nested.start + offset;
+            let identity = self.next_frame.view_retention_records.identity(index).expect("reserved nested view slot");
             let entry = &mut self.next_frame.view_retention_records[index];
-            register_slot(&mut self.next_frame.view_retentions, entry.key, index);
+            register_slot(&mut self.next_frame.view_retentions, entry.key, identity);
             entry.record = Some(RetainedViewRecord {
                     prepaint_range: prepaint,
                     paint_range: paint,

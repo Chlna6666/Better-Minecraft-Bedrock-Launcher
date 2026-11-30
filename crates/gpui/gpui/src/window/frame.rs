@@ -8,7 +8,7 @@ mod state_access;
 mod mouse_listeners;
 pub(crate) use mouse_listeners::MouseListenerStore;
 mod record_pages;
-pub(crate) use record_pages::RecordPages;
+pub(crate) use record_pages::{RecordId, RecordPages};
 pub(super) use record_pages::RecordOwnerSplice;
 mod retained_scene_index;
 pub(super) use retained_scene_index::{SegmentSplice, project_retained_segment};
@@ -120,9 +120,9 @@ pub(crate) struct Frame {
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
     pub(crate) retained_scene_segments: RecordPages<RetainedSceneSegment>,
     pub(super) retained_scene_index: FxHashMap<EntityId, Entry>,
-    /// Native key lookup; ambiguous keys use usize::MAX and cannot be admitted.
-    /// The actual records remain in prepaint order.
-    pub(crate) view_retentions: FxHashMap<u64, usize>,
+    /// Native key lookup; ambiguous keys cannot be admitted.
+    /// The actual records remain in prepaint order, with page-local identities.
+    pub(crate) view_retentions: FxHashMap<u64, RecordId>,
     pub(crate) view_retention_records: RecordPages<super::view_retention::ViewRecordSlot>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
@@ -1519,7 +1519,7 @@ impl Frame {
     /// bytes, Arc/Rc allocations, and allocator overhead. This is not RSS.
     pub(super) fn retained_metadata_inline_bytes(&self) -> usize {
         self.view_retentions.capacity()
-            .saturating_mul(std::mem::size_of::<(u64, usize)>())
+            .saturating_mul(std::mem::size_of::<(u64, RecordId)>())
             .saturating_add(self.view_retention_records.retained_inline_bytes())
             .saturating_add(self.retained_scene_segments.retained_inline_bytes())
 
