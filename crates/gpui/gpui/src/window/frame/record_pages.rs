@@ -880,6 +880,49 @@ mod tests {
     }
 
     #[test]
+    fn relative_record_spans_skip_stable_suffix_and_reanchor_cut_pages() {
+        let mut old: RecordPages<_> = (0..160).collect();
+        let mut new: RecordPages<_> = (200..205).collect();
+        let stable = RecordSpan::capture(&old, 100..110).unwrap();
+        let empty = RecordSpan::capture(&old, 100..100).unwrap();
+        let cut = RecordSpan::capture(&old, 35..40).unwrap();
+        let start = RecordSpan::capture(&old, 0..0).unwrap();
+        let plan = RecordSplicePlan::new(160, 5, &[(33..35, 0..5)]).unwrap();
+        let candidate = RecordOwnerSplice::prepare(&plan, &mut old, &new).unwrap();
+        assert!(stable.survives(&old, &(103..113), &plan, &candidate));
+        assert!(empty.survives(&old, &(103..103), &plan, &candidate));
+        assert!(start.survives(&old, &(0..0), &plan, &candidate));
+        assert!(!cut.survives(&old, &(38..43), &plan, &candidate));
+        let retired = candidate.adopt(&mut old, &mut new);
+        assert_eq!(stable.resolve(&old), Some(103..113));
+        assert_eq!(empty.resolve(&old), Some(103..103));
+        assert_eq!(cut.resolve(&old), None);
+        assert_eq!(RecordSpan::capture(&old, 38..43).unwrap().resolve(&old), Some(38..43));
+        assert_eq!(old.range(103..113).copied().collect::<Vec<_>>(), (100..110).collect::<Vec<_>>());
+        assert_eq!(retired.len(), 2);
+    }
+
+    #[test]
+    fn relative_record_span_proof_rejects_reused_equal_length_slots() {
+        let mut old: RecordPages<_> = (0..96).collect();
+        let mut new: RecordPages<_> = (200..202).collect();
+        let replaced = RecordSpan::capture(&old, 40..42).unwrap();
+        let empty = RecordSpan::capture(&old, 42..42).unwrap();
+        let stable = RecordSpan::capture(&old, 70..80).unwrap();
+        let plan = RecordSplicePlan::new(96, 2, &[(40..42, 0..2)]).unwrap();
+        let candidate = RecordOwnerSplice::prepare(&plan, &mut old, &new).unwrap();
+        assert!(!replaced.survives(&old, &(40..42), &plan, &candidate));
+        assert!(!empty.survives(&old, &(42..42), &plan, &candidate));
+        assert!(stable.survives(&old, &(70..80), &plan, &candidate));
+        let _retired = candidate.adopt(&mut old, &mut new);
+        // Physical coordinates can still resolve, but must never by
+        // themselves be interpreted as proof of retained record content.
+        assert_eq!(replaced.resolve(&old), Some(40..42));
+        assert_eq!(old[40], 200);
+        assert_eq!(stable.resolve(&old), Some(70..80));
+    }
+
+    #[test]
     fn sparse_splice_never_transfers_stable_middle_or_suffix_pages() {
         let mut old: RecordPages<_> = (0..8192).collect();
         let mut new: RecordPages<_> = (9000..9008).collect();
