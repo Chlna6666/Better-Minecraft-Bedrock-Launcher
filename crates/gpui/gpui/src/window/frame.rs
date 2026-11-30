@@ -5,6 +5,7 @@ mod paint;
 mod hitboxes;
 pub(super) use hitboxes::HitboxStore;
 mod state_access;
+pub(super) use state_access::{AccessSpan, StateAccessLog};
 mod mouse_listeners;
 pub(crate) use mouse_listeners::MouseListenerStore;
 mod record_pages;
@@ -843,7 +844,9 @@ impl BoundaryRecordCandidate<'_> {
     ) -> Option<()> {
         if old.scene().revision != self.source_revision { return None; }
         self.views = Some(super::view_retention::BoundaryViewRecords::prepare(
-            old, replacement, &self.paint.scene, maps, engine, domains, structural_leaf,
+            old, replacement, &self.paint.scene,
+            self.state_access.as_ref().unwrap_or(&old.accessed_element_states),
+            maps, engine, domains, structural_leaf,
         )?);
         Some(())
     }

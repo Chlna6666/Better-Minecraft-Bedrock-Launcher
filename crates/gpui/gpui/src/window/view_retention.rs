@@ -10,7 +10,7 @@
 //! different answer than last frame, no matter how small the elements are.
 
 use super::draw_reuse::{rebase_paint_range, rebase_prepaint_range};
-use super::frame::{RecordId, RecordPages, RecordSpan};
+use super::frame::{AccessSpan, RecordId, RecordPages, RecordSpan, StateAccessLog};
 use super::*;
 use crate::layout::{ClaimBlockMap, LayoutClaimBlocks, SpanRelocations};
 
@@ -94,6 +94,44 @@ impl StateAccessBlocks {
     }
 }
 
+/// A committed layout access owns logical occurrences, not absolute
+/// StateAccessLog ranks. Builder relocations still use StateAccessBlocks
+/// until the actual request-layout stream has been finalized.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StoredStateAccessBlocks(smallvec::SmallVec<[AccessSpan; 1]>);
+
+impl StoredStateAccessBlocks {
+    fn capture(log: &StateAccessLog, blocks: &StateAccessBlocks) -> Option<Self> {
+        let mut result = Self::default();
+        for range in blocks.iter() {
+            result.0.push(log.capture_span(range.clone())?);
+        }
+        Some(result)
+    }
+
+    fn resolve(&self, log: &StateAccessLog) -> Option<StateAccessBlocks> {
+        let mut result = StateAccessBlocks::default();
+        for &span in &self.0 {
+            result.push(log.resolve_span(span)?);
+        }
+        Some(result)
+    }
+
+    /// Independent row edits must preserve request-layout occurrences.
+    /// Check the splice proof and endpoint identities at its destination
+    /// directly; do not allocate or rebuild an unchanged descriptor list.
+    fn preserved_by(&self, old: &StateAccessLog, target: &StateAccessLog,
+        plan: &RecordSplicePlan,
+    ) -> Option<()> {
+        for &span in &self.0 {
+            let range = old.resolve_span(span)?;
+            let range = plan.retained_range(range)?;
+            if !target.span_matches(span, range) { return None; }
+        }
+        Some(())
+    }
+}
+
 /// Identity and effective inherited values at RequestLayout, distinct from Prepaint.
 pub(crate) struct ViewRebuild {
     pub(super) view: crate::AnyWeakView,
@@ -105,7 +143,7 @@ pub(crate) struct ViewRebuild {
 
 /// Everything needed to draw one view subtree again without building it.
 #[derive(Clone)]
-pub(crate) struct RetainedViewRecord<P = Range<PaintIndex>, F = Range<usize>> {
+pub(crate) struct RetainedViewRecord<P = Range<PaintIndex>, F = Range<usize>, S = StateAccessBlocks> {
     /// The view's committed layout root, still owned by the layered layout engine.
     pub(crate) layout_root: LayoutId,
     /// Every persistent node the subtree claimed, in claim order.
@@ -123,7 +161,7 @@ pub(crate) struct RetainedViewRecord<P = Range<PaintIndex>, F = Range<usize>> {
     /// Descendant damage segments in paint order (the enclosing view's own segment follows).
     pub(crate) scene_segments: F,
     /// Only states taken during request layout. Prepaint and paint replay their own spans.
-    pub(crate) layout_state_range: StateAccessBlocks,
+    pub(crate) layout_state_range: S,
 }
 
 /// Stored root view records use relative Scene identity. The zero-sized
@@ -180,16 +218,16 @@ impl RetainedPaintRange {
     }
 }
 
-pub(crate) type StoredViewRecord = RetainedViewRecord<RetainedPaintRange, RecordSpan>;
+pub(crate) type StoredViewRecord = RetainedViewRecord<RetainedPaintRange, RecordSpan, StoredStateAccessBlocks>;
 
-impl<P, F> RetainedViewRecord<P, F> {
-    fn map_coordinates<Q, G>(self, paint_range: Q, scene_segments: G) -> RetainedViewRecord<Q, G> {
+impl<P, F, S> RetainedViewRecord<P, F, S> {
+    fn map_coordinates<Q, G, A>(self, paint_range: Q, scene_segments: G, layout_state_range: A) -> RetainedViewRecord<Q, G, A> {
         RetainedViewRecord {
             layout_root: self.layout_root, layout_claims: self.layout_claims,
             prepaint_range: self.prepaint_range, paint_range, bounds: self.bounds,
             context: self.context, rebuild: self.rebuild, splice_safe: self.splice_safe,
             descendant_count: self.descendant_count, scene_segments,
-            layout_state_range: self.layout_state_range,
+            layout_state_range,
         }
     }
 
@@ -214,7 +252,7 @@ impl<P, F> RetainedViewRecord<P, F> {
     }
 }
 
-impl RetainedViewRecord<RetainedPaintRange, RecordSpan> {
+impl RetainedViewRecord<RetainedPaintRange, RecordSpan, StoredStateAccessBlocks> {
     pub(super) fn resolved(&self, frame: &Frame) -> Option<RetainedViewRecord> {
         // Resolve and clone the side endpoints only once. The source
         // relative descriptor is not needed in the transient replay plan.
@@ -229,7 +267,7 @@ impl RetainedViewRecord<RetainedPaintRange, RecordSpan> {
             splice_safe: self.splice_safe,
             descendant_count: self.descendant_count,
             scene_segments: self.scene_segments.resolve(&frame.retained_scene_segments)?,
-            layout_state_range: self.layout_state_range.clone(),
+            layout_state_range: self.layout_state_range.resolve(&frame.accessed_element_states)?,
         })
     }
 }
@@ -627,7 +665,6 @@ struct BoundaryViewUpdate {
     slot: usize,
     prepaint: Range<PrepaintStateIndex>,
     paint: RetainedPaintRange,
-    states: StateAccessBlocks,
     claims: Option<LayoutClaimBlocks>,
 }
 
@@ -635,7 +672,6 @@ impl BoundaryViewUpdate {
     fn adopt(&mut self, record: &mut StoredViewRecord) {
         std::mem::swap(&mut record.prepaint_range, &mut self.prepaint);
         std::mem::swap(&mut record.paint_range, &mut self.paint);
-        std::mem::swap(&mut record.layout_state_range, &mut self.states);
         if let Some(claims) = &mut self.claims {
             std::mem::swap(&mut record.layout_claims, claims);
             // Nested dirty-gap splice proofs refer to the old topology.
@@ -649,6 +685,7 @@ impl BoundaryViewRecords {
     pub(super) fn prepare(
         old: &Frame, replacement: &Frame,
         target: &crate::scene::Scene,
+        target_states: &StateAccessLog,
         maps: &super::frame::BoundaryIndexSplices<'_>,
         engine: &crate::layout::TaffyLayoutEngine,
         domains: &[BoundaryViewDomain], structural_leaf: bool,
@@ -702,14 +739,12 @@ impl BoundaryViewRecords {
             let paint_range = record.paint_range.project(target, paint_range)?;
             // Independent lazy row materialization does not own any
             // enclosing View's request-layout state accesses.
-            let mut states = StateAccessBlocks::default();
-            for span in record.layout_state_range.iter() {
-                states.push(maps.states.retained_span(span.clone())?);
-            }
+            record.layout_state_range.preserved_by(
+                &old.accessed_element_states, target_states, maps.states,
+            )?;
             if ancestor.is_none()
                 && prepaint_range == record.prepaint_range
                 && paint_range == record.paint_range
-                && states == record.layout_state_range
             {
                 continue;
             }
@@ -724,7 +759,6 @@ impl BoundaryViewRecords {
                 slot: index,
                 prepaint: prepaint_range,
                 paint: paint_range,
-                states,
                 claims,
             });
         }
@@ -790,7 +824,7 @@ mod boundary_update_tests {
             splice_safe: true,
             descendant_count: nested.len(),
             scene_segments: RecordSpan::Fixture(5..7),
-            layout_state_range: StateAccessBlocks::from_range(1..2),
+            layout_state_range: StoredStateAccessBlocks::default(),
         }
     }
 
@@ -1051,8 +1085,36 @@ mod boundary_update_tests {
     }
 
     #[test]
+    fn stored_layout_accesses_follow_structural_edits_without_descriptor_writes() {
+        let mut old = StateAccessLog::default();
+        for _ in 0..128 { old.push(None); }
+        old.freeze();
+        let mut replacement = StateAccessLog::default();
+        for _ in 0..3 { replacement.push(None); }
+        replacement.freeze();
+        let mut ranges = StateAccessBlocks::from_range(40..45);
+        ranges.push(90..92);
+        let stored = StoredStateAccessBlocks::capture(&old, &ranges).unwrap();
+        let plan = RecordSplicePlan::new(128, 3, &[(10..11, 0..3)]).unwrap();
+        let target = old.with_spliced_records(&replacement, &plan).unwrap();
+        assert!(stored.preserved_by(&old, &target, &plan).is_some());
+        let mut expected = StateAccessBlocks::from_range(42..47);
+        expected.push(92..94);
+        assert_eq!(stored.resolve(&target), Some(expected));
+        let replace = RecordSplicePlan::new(128, 3, &[(40..43, 0..3)]).unwrap();
+        let invalid = old.with_spliced_records(&replacement, &replace).unwrap();
+        assert!(stored.preserved_by(&old, &invalid, &replace).is_none());
+        assert!(stored.resolve(&invalid).is_none());
+    }
+
+    #[test]
     fn coordinate_adoption_keeps_view_identity_and_clean_claims() {
         let mut record = record(2..4);
+        let mut log = StateAccessLog::default();
+        log.push(None);
+        log.push(None);
+        record.layout_state_range = StoredStateAccessBlocks::capture(&log, &StateAccessBlocks::from_range(1..2)).unwrap();
+        let state_identity = record.layout_state_range.clone();
         let context = record.context.clone();
         let old_claims = record.layout_claims.clone();
         let mut update = BoundaryViewUpdate {
@@ -1065,7 +1127,6 @@ mod boundary_update_tests {
                 scene_index: 4,
                 ..Default::default()
             }),
-            states: StateAccessBlocks::from_range(4..5),
             claims: None,
         };
         update.adopt(&mut record);
@@ -1077,8 +1138,8 @@ mod boundary_update_tests {
         assert!(record.splice_safe);
         assert_eq!(record.prepaint_range.end.hitboxes_index, 3);
         assert_eq!(record.paint_range.scene_range(&crate::scene::Scene::default()).unwrap().end, 4);
-        assert_eq!(record.layout_state_range, StateAccessBlocks::from_range(4..5));
-        assert_eq!(update.states, StateAccessBlocks::from_range(1..2));
+        assert_eq!(record.layout_state_range, state_identity);
+        assert_eq!(record.layout_state_range.resolve(&log), Some(StateAccessBlocks::from_range(1..2)));
 
         update.claims = Some(LayoutClaimBlocks::request(6..9));
         update.adopt(&mut record);
@@ -1313,7 +1374,6 @@ impl Window {
         }
         if record.prepaint_range.start.deferred_draws_index != record.prepaint_range.end.deferred_draws_index
             || record.prepaint_range.start.tooltips_index != record.prepaint_range.end.tooltips_index
-            || !record.layout_state_range.iter().all(|range| self.rendered_frame.accessed_element_states.contains(range.clone()))
             || !record.nested_span(index).is_some_and(|span| self.rendered_frame.view_retention_records.contains_range(&span))
         {
             miss!(ViewRecords);
@@ -1487,7 +1547,8 @@ impl Window {
         record.scene_segments.end = self.next_frame.retained_scene_segments.len();
         let fragments = RecordSpan::capture(&self.next_frame.retained_scene_segments, record.scene_segments.clone())
             .expect("committed descendant fragment span");
-        let record = record.map_coordinates(retained_paint, fragments);
+        let Some(states) = StoredStateAccessBlocks::capture(&self.next_frame.accessed_element_states, &record.layout_state_range) else { return; };
+        let record = record.map_coordinates(retained_paint, fragments, states);
         let identity = self.next_frame.view_retention_records.identity(index).expect("reserved view slot");
         let entry = &mut self.next_frame.view_retention_records[index];
         register_slot(&mut self.next_frame.view_retentions, entry.key, identity);
@@ -1530,7 +1591,8 @@ impl Window {
             };
             let mut layout_states = StateAccessBlocks::default();
             let mut valid_states = true;
-            for span in nested.layout_state_range.iter() {
+            let Some(source_states) = nested.layout_state_range.resolve(&self.rendered_frame.accessed_element_states) else { continue; };
+            for span in source_states.iter() {
                 let mut mapped = StateAccessBlocks::default();
                 if state_map.project_range(span, true, |range| mapped.push(range)).is_some() {
                     for range in mapped.iter() { layout_states.push(range.clone()); }
@@ -1543,6 +1605,7 @@ impl Window {
             }
             if !valid_states { continue; }
             layout_states.normalize();
+            let Some(layout_states) = StoredStateAccessBlocks::capture(&self.next_frame.accessed_element_states, &layout_states) else { continue; };
             let Some(source_descendants) = nested.nested_span(source_nested.start + offset) else {
                 continue;
             };
