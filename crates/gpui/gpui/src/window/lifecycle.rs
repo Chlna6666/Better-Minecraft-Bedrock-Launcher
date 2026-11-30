@@ -130,7 +130,10 @@ struct CommittedReads {
 /// larger owner sets pay the indexing cost; no dependency payload is copied.
 #[derive(Default)]
 struct OwnerStateRouting {
-    index: Vec<(usize, Option<EntityId>)>,
+    // One native reverse entry per observed state identity. Common
+    // one/two-owner fanout stays inline; editing one identity no longer
+    // moves the sorted suffix of unrelated owners.
+    index: FxHashMap<usize, SmallVec<[Option<EntityId>; 2]>>,
     cursor: Option<crate::StateMutationCursor>,
     pending: SmallVec<[Option<EntityId>; 4]>,
 }
@@ -156,6 +159,55 @@ impl OwnerStateRouting {
         true
     }
 
+    fn insert_state_owner(
+        index: &mut FxHashMap<usize, SmallVec<[Option<EntityId>; 2]>>,
+        identity: usize, owner: Option<EntityId>,
+    ) {
+        let readers = index.entry(identity).or_default();
+        if !readers.contains(&owner) {
+            readers.push(owner);
+        }
+    }
+
+    fn remove_state_owner(
+        index: &mut FxHashMap<usize, SmallVec<[Option<EntityId>; 2]>>,
+        identity: usize, owner: Option<EntityId>,
+    ) {
+        if let Some(readers) = index.get_mut(&identity) {
+            if let Some(position) = readers.iter().position(|&reader| reader == owner) {
+                readers.swap_remove(position);
+            }
+            if readers.is_empty() {
+                index.remove(&identity);
+            }
+        }
+    }
+
+    // Structural admission certifies new snapshots before publication.
+    // Pending validation is still necessary for a changed observation
+    // whose mutation has already been consumed by the journal cursor.
+    fn replace_boundary_states(
+        &mut self, owner: Option<EntityId>, old: &[crate::StateRead], new: &[crate::StateRead],
+    ) {
+        if self.cursor.is_none() || old == new { return; }
+        for read in old {
+            if !new.iter().any(|next| next.id() == read.id()) {
+                Self::remove_state_owner(&mut self.index, read.id(), owner);
+            }
+        }
+        for read in new {
+            if !old.iter().any(|previous| previous.id() == read.id()) {
+                Self::insert_state_owner(&mut self.index, read.id(), owner);
+            }
+        }
+        if new.is_empty() {
+            self.pending.retain(|&mut reader| reader != owner);
+        } else if !self.revalidate(owner) {
+            // A dense edit keeps the existing bounded fallback.
+            self.reset();
+        }
+    }
+
     fn reset(&mut self) {
         self.index.clear();
         self.cursor = None;
@@ -173,7 +225,7 @@ impl OwnerStateRouting {
     }
 }
 
-fn poll_owner_states(entry: &mut CommittedReads) -> bool {
+fn poll_owner_states(entry: &mut CommittedReads, mut retire: impl FnMut(usize)) -> bool {
     if entry.reads.states.is_empty() {
         return false;
     }
@@ -192,6 +244,7 @@ fn poll_owner_states(entry: &mut CommittedReads) -> bool {
             .filter_map(|(index, read)| {
                 if dead.peek() == Some(&index) {
                     dead.next();
+                    retire(read.id());
                     None
                 } else {
                     Some(read.clone())
@@ -652,8 +705,8 @@ impl WindowInvalidator {
             let route = Some(prepared.owner);
             if prepared.retire_owner {
                 let retired = inner.view_reads.remove(&route);
-                if retired.is_some_and(|entry| !entry.reads.states.is_empty()) {
-                    inner.owner_state_routing.reset();
+                if let Some(entry) = retired {
+                    inner.owner_state_routing.replace_boundary_states(route, &entry.reads.states, &[]);
                 }
                 for global in prepared.removed_globals {
                     remove_dependency_owner(&mut inner.global_read_dependencies, global, route);
@@ -687,7 +740,9 @@ impl WindowInvalidator {
                 && entry.reads.states != prepared.merged.states
             {
                 entry.state_validation = Default::default();
-                inner.owner_state_routing.reset();
+                inner.owner_state_routing.replace_boundary_states(
+                    route, &entry.reads.states, &prepared.merged.states,
+                );
             }
             entry.reads = prepared.merged;
             if let Some(own) = prepared.leaf_own {
@@ -838,7 +893,7 @@ impl WindowInvalidator {
         if owners.len() < OwnerStateRouting::SPARSE_THRESHOLD {
             routing.reset();
             for entry in owners.values_mut() {
-                if poll_owner_states(entry) {
+                if poll_owner_states(entry, |_| {}) {
                     report_state_owner(entry.route, changed, &mut unscoped);
                 }
             }
@@ -849,16 +904,20 @@ impl WindowInvalidator {
             let index = &routing.index;
             let pending = &mut routing.pending;
             if let Some(next) = cursor.visit_since(owners.len() / 2, |id| {
-                let start = index.partition_point(|&(identity, _)| identity < id);
-                let end = index.partition_point(|&(identity, _)| identity <= id);
-                pending.extend(index[start..end].iter().map(|&(_, owner)| owner));
+                if let Some(readers) = index.get(&id) {
+                    pending.extend(readers.iter().copied());
+                }
             }) {
                 routing.cursor = Some(next);
                 pending.sort_unstable();
                 pending.dedup();
+                let index = &mut routing.index;
                 pending.retain(|owner| {
                     let Some(entry) = owners.get_mut(owner) else { return false; };
-                    if poll_owner_states(entry) {
+                    let route = *owner;
+                    if poll_owner_states(entry, |identity| {
+                        OwnerStateRouting::remove_state_owner(index, identity, route);
+                    }) {
                         report_state_owner(entry.route, changed, &mut unscoped);
                         true
                     } else {
@@ -874,13 +933,14 @@ impl WindowInvalidator {
         routing.index.clear();
         routing.pending.clear();
         for (&owner, entry) in owners.iter_mut() {
-            if poll_owner_states(entry) {
+            if poll_owner_states(entry, |_| {}) {
                 report_state_owner(entry.route, changed, &mut unscoped);
                 routing.pending.push(owner);
             }
-            routing.index.extend(entry.reads.states.iter().map(|read| (read.id(), owner)));
+            for read in entry.reads.states.iter() {
+                OwnerStateRouting::insert_state_owner(&mut routing.index, read.id(), owner);
+            }
         }
-        routing.index.sort_unstable();
         routing.cursor = Some(crate::StateMutationCursor::current());
         unscoped
     }
@@ -1682,6 +1742,55 @@ mod view_invalidation_tests {
             assert_eq!(inner.global_read_dependencies[&(global, None)].as_ref().unwrap().as_slice(), &[right]);
             assert!(!inner.render_dependencies.contains_key(&departing));
         }
+    }
+
+    #[test]
+    fn sparse_boundary_state_routes_adopt_and_retire_without_reset() {
+        let invalidator = WindowInvalidator::new();
+        let states: Vec<_> = (0..32).map(|_| crate::StateVersion::default()).collect();
+        let mut log = crate::AppDependencies::default();
+        let scope = log.begin_state_reads();
+        for (index, state) in states.iter().enumerate() {
+            log.set_owner(Some(EntityId::from(index as u64 + 1)));
+            state.read();
+        }
+        drop(scope);
+        invalidator.commit_frame_dependencies(
+            &mut log, &mut FxHashSet::default(), &FxHashSet::default(), |_| true, |_| true,
+        );
+        let mut changed = SmallVec::new();
+        assert!(!invalidator.changed_state_owners(&mut changed));
+        let leaving = EntityId::from(1);
+        let entering = EntityId::from(33);
+        let new_state = crate::StateVersion::default();
+        let old_identity = crate::StateRead::new(&states[0]).id();
+        let new_read = crate::StateRead::new(&new_state);
+        let new_identity = new_read.id();
+        let snapshot = crate::RenderDependencies {
+            states: Rc::from([new_read]), ..Default::default()
+        };
+        let add = invalidator.prepare_boundary_captured_owner(
+            entering, &[entering], Some((snapshot, Default::default())),
+        ).unwrap();
+        let retire = invalidator.prepare_boundary_captured_owner(leaving, &[leaving], None).unwrap();
+        invalidator.commit_boundary_row_reads_batch([add, retire]);
+        {
+            let inner = invalidator.inner.borrow();
+            let routing = &inner.owner_state_routing;
+            assert!(routing.cursor.is_some());
+            assert_eq!(routing.index.len(), 32);
+            assert!(!routing.index.contains_key(&old_identity));
+            assert_eq!(routing.index[&new_identity].as_slice(), &[Some(entering)]);
+        }
+        states[0].bump();
+        new_state.bump();
+        invalidator.changed_state_owners(&mut changed);
+        assert_eq!(changed.as_slice(), &[entering]);
+        drop(new_state);
+        changed.clear();
+        invalidator.changed_state_owners(&mut changed);
+        assert!(changed.is_empty());
+        assert!(!invalidator.inner.borrow().owner_state_routing.index.contains_key(&new_identity));
     }
 
     #[test]
