@@ -39,8 +39,13 @@ pub(crate) struct Accounting {
 impl Accounting {
     pub(crate) fn add<T>(&mut self, values: &Vec<T>, kind: Kind) {
         let bytes = values.capacity().saturating_mul(size_of::<T>());
-        if bytes == 0 || !self.seen.insert(values.as_ptr().cast()) {
-            return;
+        self.add_allocation(values.as_ptr().cast(), bytes, kind);
+    }
+
+    // Also count immutable tree nodes, once across all shared publications.
+    pub(crate) fn add_allocation(&mut self, ptr: *const (), bytes: usize, kind: Kind) -> bool {
+        if bytes == 0 || !self.seen.insert(ptr) {
+            return false;
         }
         let field = match kind {
             Kind::Operation => &mut self.snapshot.operation_bytes,
@@ -50,6 +55,7 @@ impl Accounting {
         };
         *field = field.saturating_add(bytes);
         self.snapshot.allocations += 1;
+        true
     }
 
     pub(crate) fn finish(self) -> FrameStorageSnapshot {

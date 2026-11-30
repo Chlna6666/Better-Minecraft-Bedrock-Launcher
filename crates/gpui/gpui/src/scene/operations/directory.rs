@@ -1,0 +1,479 @@
+//! Persistent, weighted operation directory. Full subtrees are shared;
+//! only boundary leaves and AVL join paths are copied by structural edits.
+use super::Segment;
+use std::{ops::Range, sync::Arc};
+use smallvec::SmallVec;
+
+const LEAF_LIMIT: usize = 16;
+type Tree = Arc<Node>;
+
+#[derive(Clone)]
+struct Node {
+    count: usize,
+    len: usize,
+    height: u8,
+    kind: Kind,
+}
+
+#[derive(Clone)]
+enum Kind {
+    Leaf(Vec<Segment>),
+    Branch(Tree, Tree),
+}
+
+impl Node {
+    fn leaf(items: Vec<Segment>) -> Tree {
+        debug_assert!(!items.is_empty() && items.len() <= LEAF_LIMIT);
+        let len = items.iter().map(|item| item.range.len()).sum();
+        Arc::new(Self { count: items.len(), len, height: 1, kind: Kind::Leaf(items) })
+    }
+
+    fn branch(left: Tree, right: Tree) -> Tree {
+        Arc::new(Self {
+            count: left.count + right.count, len: left.len + right.len,
+            height: 1 + left.height.max(right.height), kind: Kind::Branch(left, right),
+        })
+    }
+
+    fn children(&self) -> (&Tree, &Tree) {
+        match &self.kind {
+            Kind::Branch(left, right) => (left, right),
+            Kind::Leaf(_) => unreachable!("branch required"),
+        }
+    }
+
+    fn balance(left: Tree, right: Tree) -> Tree {
+        if left.height > right.height + 1 {
+            let (a, b) = left.children();
+            if a.height >= b.height {
+                Self::branch(a.clone(), Self::branch(b.clone(), right))
+            } else {
+                let (b1, b2) = b.children();
+                Self::branch(Self::branch(a.clone(), b1.clone()), Self::branch(b2.clone(), right))
+            }
+        } else if right.height > left.height + 1 {
+            let (a, b) = right.children();
+            if b.height >= a.height {
+                Self::branch(Self::branch(left, a.clone()), b.clone())
+            } else {
+                let (a1, a2) = a.children();
+                Self::branch(Self::branch(left, a1.clone()), Self::branch(a2.clone(), b.clone()))
+            }
+        } else {
+            Self::branch(left, right)
+        }
+    }
+
+    fn join(left: Tree, right: Tree) -> Tree {
+        if left.height > right.height + 1 {
+            let (a, b) = left.children();
+            Self::balance(a.clone(), Self::join(b.clone(), right))
+        } else if right.height > left.height + 1 {
+            let (a, b) = right.children();
+            Self::balance(Self::join(left, a.clone()), b.clone())
+        } else if let (Kind::Leaf(a), Kind::Leaf(b)) = (&left.kind, &right.kind)
+            && a.len() + b.len() <= LEAF_LIMIT
+        {
+            Self::leaf(a.iter().chain(b).cloned().collect())
+        } else {
+            Self::branch(left, right)
+        }
+    }
+
+    fn concat(left: Option<Tree>, right: Option<Tree>) -> Option<Tree> {
+        match (left, right) {
+            (Some(left), Some(right)) => Some(Self::join(left, right)),
+            (tree, None) | (None, tree) => tree,
+        }
+    }
+
+    fn slice(node: &Tree, range: Range<usize>) -> Option<Tree> {
+        if range.is_empty() { return None; }
+        debug_assert!(range.end <= node.len);
+        if range.start == 0 && range.end == node.len { return Some(node.clone()); }
+        match &node.kind {
+            Kind::Leaf(items) => {
+                let mut start = 0;
+                let mut selected = Vec::new();
+                for item in items {
+                    let end = start + item.range.len();
+                    let a = start.max(range.start);
+                    let b = end.min(range.end);
+                    if a < b {
+                        let local = item.range.start + a - start;
+                        selected.push(Segment {
+                            owner: item.owner.clone(),
+                            range: local..local + b - a,
+                            identity_start: item.identity_at(local),
+                        });
+                    }
+                    if end >= range.end { break; }
+                    start = end;
+                }
+                Some(Self::leaf(selected))
+            }
+            Kind::Branch(left, right) => {
+                if range.end <= left.len {
+                    Self::slice(left, range)
+                } else if range.start >= left.len {
+                    Self::slice(right, range.start - left.len..range.end - left.len)
+                } else {
+                    Self::concat(Self::slice(left, range.start..left.len), Self::slice(right, 0..range.end - left.len))
+                }
+            }
+        }
+    }
+
+    fn last(&self) -> &Segment {
+        match &self.kind {
+            Kind::Leaf(items) => items.last().unwrap(),
+            Kind::Branch(_, right) => right.last(),
+        }
+    }
+
+    fn tail_count(&self) -> usize {
+        match &self.kind {
+            Kind::Leaf(items) => items.len(),
+            Kind::Branch(_, right) => right.tail_count(),
+        }
+    }
+
+    fn push_tail(node: &mut Tree, item: Segment) {
+        let node = Arc::make_mut(node);
+        node.count += 1;
+        node.len += item.range.len();
+        match &mut node.kind {
+            Kind::Leaf(items) => items.push(item),
+            Kind::Branch(_, right) => Self::push_tail(right, item),
+        }
+    }
+
+    fn extend_last(node: &mut Tree, end: usize, added: usize) {
+        let node = Arc::make_mut(node);
+        node.len += added;
+        match &mut node.kind {
+            Kind::Leaf(items) => items.last_mut().unwrap().range.end = end,
+            Kind::Branch(_, right) => Self::extend_last(right, end, added),
+        }
+    }
+
+    fn for_each_mut(node: &mut Tree, f: &mut impl FnMut(&mut Segment)) {
+        match &mut Arc::make_mut(node).kind {
+            Kind::Leaf(items) => items.iter_mut().for_each(f),
+            Kind::Branch(left, right) => {
+                Self::for_each_mut(left, f);
+                Self::for_each_mut(right, f);
+            }
+        }
+    }
+
+    fn private_bytes(node: &Tree) -> usize {
+        if Arc::strong_count(node) != 1 { return 0; }
+        std::mem::size_of::<Self>() + match &node.kind {
+            Kind::Leaf(items) => items.capacity() * std::mem::size_of::<Segment>(),
+            Kind::Branch(left, right) => Self::private_bytes(left) + Self::private_bytes(right),
+        }
+    }
+
+    fn account(node: &Tree, accounting: &mut crate::diagnostics::frame_storage::Accounting) {
+        use crate::diagnostics::frame_storage::Kind as StorageKind;
+        if !accounting.add_allocation(Arc::as_ptr(node).cast(), std::mem::size_of::<Self>(), StorageKind::Descriptor) {
+            return;
+        }
+        match &node.kind {
+            Kind::Leaf(items) => {
+                accounting.add(items, StorageKind::Descriptor);
+                for segment in items { segment.owner.account_storage(accounting); }
+            }
+            Kind::Branch(left, right) => {
+                Self::account(left, accounting);
+                Self::account(right, accounting);
+            }
+        }
+    }
+
+    fn shrink(node: &mut Tree) {
+        let Some(node) = Arc::get_mut(node) else { return; };
+        match &mut node.kind {
+            Kind::Leaf(items) => items.shrink_to_fit(),
+            Kind::Branch(left, right) => {
+                Self::shrink(left);
+                Self::shrink(right);
+            }
+        }
+    }
+
+    fn clear_unique(node: Tree, f: &mut impl FnMut(Segment)) {
+        let Ok(node) = Arc::try_unwrap(node) else { return; };
+        match node.kind {
+            Kind::Leaf(items) => items.into_iter().for_each(f),
+            Kind::Branch(left, right) => {
+                Self::clear_unique(left, f);
+                Self::clear_unique(right, f);
+            }
+        }
+    }
+
+    fn take(node: Tree, items: &mut Vec<Segment>) {
+        match Arc::try_unwrap(node) {
+            Ok(node) => match node.kind {
+                Kind::Leaf(leaf) => items.extend(leaf),
+                Kind::Branch(left, right) => { Self::take(left, items); Self::take(right, items); }
+            },
+            Err(node) => {
+                let mut cursor = Cursor::new(Some(&node), 0, false);
+                while let Some(item) = cursor.next() { items.push(item.clone()); }
+            }
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+pub(super) struct SegmentTable(Option<Tree>);
+
+impl SegmentTable {
+    pub(super) fn len(&self) -> usize { self.0.as_ref().map_or(0, |node| node.count) }
+    pub(super) fn is_empty(&self) -> bool { self.0.is_none() }
+    pub(super) fn last(&self) -> Option<&Segment> { self.0.as_ref().map(|node| node.last()) }
+
+    pub(super) fn locate(&self, mut index: usize) -> (usize, usize, Option<&Segment>) {
+        let Some(mut node) = self.0.as_deref() else { return (0, 0, None); };
+        if index >= node.len { return (node.count, node.len, None); }
+        let mut ordinal = 0;
+        let mut start = 0;
+        loop {
+            match &node.kind {
+                Kind::Leaf(items) => {
+                    for item in items {
+                        let len = item.range.len();
+                        if index < len { return (ordinal, start, Some(item)); }
+                        ordinal += 1;
+                        start += len;
+                        index -= len;
+                    }
+                    unreachable!("valid logical index");
+                }
+                Kind::Branch(left, right) => {
+                    if index < left.len { node = left; } else {
+                        index -= left.len;
+                        start += left.len;
+                        ordinal += left.count;
+                        node = right;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn seek(&self, index: usize) -> (usize, usize) {
+        let (ordinal, start, _) = self.locate(index);
+        (ordinal, start)
+    }
+
+    pub(super) fn prefix(&self, mut count: usize) -> usize {
+        assert!(count <= self.len());
+        let Some(mut node) = self.0.as_deref() else { return 0; };
+        let mut start = 0;
+        loop {
+            match &node.kind {
+                Kind::Leaf(items) => return start + items[..count].iter().map(|item| item.range.len()).sum::<usize>(),
+                Kind::Branch(left, right) => {
+                    if count <= left.count { node = left; } else {
+                        count -= left.count;
+                        start += left.len;
+                        node = right;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn positioned(&self, range: Range<usize>) -> PositionedSegments<'_> {
+        assert!(range.start <= range.end && range.end <= self.len());
+        let remaining = range.len();
+        PositionedSegments {
+            front: self.prefix(range.start), back: self.prefix(range.end), remaining,
+            forward: Cursor::new(self.0.as_deref(), range.start, false),
+            reverse: Cursor::new(self.0.as_deref(), range.end.saturating_sub(1), true),
+        }
+    }
+
+    pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &Segment> + Clone {
+        self.positioned(0..self.len()).map(|(_, item)| item)
+    }
+
+    pub(super) fn shares_storage(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    pub(super) fn push(&mut self, item: Segment) {
+        if let Some(root) = self.0.as_mut() && root.tail_count() < LEAF_LIMIT {
+            Node::push_tail(root, item);
+        } else {
+            self.0 = Node::concat(self.0.take(), Some(Node::leaf(vec![item])));
+        }
+    }
+
+    pub(super) fn extend_last(&mut self, end: usize) {
+        let added = end - self.last().expect("native tail").range.end;
+        Node::extend_last(self.0.as_mut().unwrap(), end, added);
+    }
+
+    pub(super) fn append_slice(&mut self, source: &Self, range: Range<usize>) {
+        if range.is_empty() { return; }
+        let slice = Node::slice(source.0.as_ref().expect("nonempty range"), range);
+        self.0 = Node::concat(self.0.take(), slice);
+    }
+
+    pub(super) fn for_each_mut(&mut self, mut f: impl FnMut(&mut Segment)) {
+        if let Some(root) = self.0.as_mut() { Node::for_each_mut(root, &mut f); }
+    }
+
+    pub(super) fn take(&mut self) -> Vec<Segment> {
+        let mut items = Vec::with_capacity(self.len());
+        if let Some(root) = self.0.take() { Node::take(root, &mut items); }
+        items
+    }
+
+    pub(super) fn clear_unique(&mut self, mut f: impl FnMut(Segment)) {
+        if let Some(root) = self.0.take() { Node::clear_unique(root, &mut f); }
+    }
+
+    pub(super) fn private_bytes(&self) -> usize { self.0.as_ref().map_or(0, Node::private_bytes) }
+    pub(super) fn shrink_to_fit(&mut self) { if let Some(root) = self.0.as_mut() { Node::shrink(root); } }
+    pub(super) fn account_storage(&self, accounting: &mut crate::diagnostics::frame_storage::Accounting) {
+        if let Some(root) = self.0.as_ref() { Node::account(root, accounting); }
+    }
+
+    #[cfg(test)]
+    pub(super) fn validate(&self) {
+        fn check(node: &Node) {
+            match &node.kind {
+                Kind::Leaf(items) => {
+                    assert!(!items.is_empty() && items.len() <= LEAF_LIMIT);
+                    assert_eq!(node.count, items.len());
+                    assert_eq!(node.len, items.iter().map(|item| item.range.len()).sum::<usize>());
+                    assert_eq!(node.height, 1);
+                }
+                Kind::Branch(left, right) => {
+                    assert!(left.height.abs_diff(right.height) <= 1);
+                    assert_eq!(node.height, 1 + left.height.max(right.height));
+                    assert_eq!(node.count, left.count + right.count);
+                    assert_eq!(node.len, left.len + right.len);
+                    check(left); check(right);
+                }
+            }
+        }
+        if let Some(root) = self.0.as_ref() { check(root); }
+    }
+
+    #[cfg(test)]
+    pub(super) fn shared_nodes(&self, other: &Self) -> usize {
+        fn collect(node: &Tree, nodes: &mut std::collections::HashSet<*const Node>) {
+            if !nodes.insert(Arc::as_ptr(node)) { return; }
+            if let Kind::Branch(left, right) = &node.kind { collect(left, nodes); collect(right, nodes); }
+        }
+        let mut a = std::collections::HashSet::new();
+        let mut b = std::collections::HashSet::new();
+        if let Some(root) = self.0.as_ref() { collect(root, &mut a); }
+        if let Some(root) = other.0.as_ref() { collect(root, &mut b); }
+        a.intersection(&b).count()
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<usize> for SegmentTable {
+    type Output = Segment;
+    fn index(&self, index: usize) -> &Segment {
+        self.positioned(index..index + 1).next().expect("native segment").1
+    }
+}
+
+// A cursor carries only the path to its current leaf and unvisited siblings.
+#[derive(Clone)]
+struct Cursor<'a> {
+    stack: SmallVec<[&'a Node; 12]>,
+    leaf: std::slice::Iter<'a, Segment>,
+    reverse: bool,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(root: Option<&'a Node>, mut index: usize, reverse: bool) -> Self {
+        let mut cursor = Self { stack: SmallVec::new(), leaf: [].iter(), reverse };
+        let Some(mut node) = root else { return cursor; };
+        if index >= node.count { return cursor; }
+        loop {
+            match &node.kind {
+                Kind::Leaf(items) => {
+                    cursor.leaf = if reverse { items[..=index].iter() } else { items[index..].iter() };
+                    return cursor;
+                }
+                Kind::Branch(left, right) => {
+                    if index < left.count {
+                        if !reverse { cursor.stack.push(right); }
+                        node = left;
+                    } else {
+                        if reverse { cursor.stack.push(left); }
+                        index -= left.count;
+                        node = right;
+                    }
+                }
+            }
+        }
+    }
+
+    fn next(&mut self) -> Option<&'a Segment> {
+        loop {
+            let item = if self.reverse { self.leaf.next_back() } else { self.leaf.next() };
+            if item.is_some() { return item; }
+            let mut node = self.stack.pop()?;
+            loop {
+                match &node.kind {
+                    Kind::Leaf(items) => { self.leaf = items.iter(); break; }
+                    Kind::Branch(left, right) => {
+                        if self.reverse { self.stack.push(left); node = right; }
+                        else { self.stack.push(right); node = left; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct PositionedSegments<'a> {
+    forward: Cursor<'a>,
+    reverse: Cursor<'a>,
+    front: usize,
+    back: usize,
+    remaining: usize,
+}
+
+impl<'a> Iterator for PositionedSegments<'a> {
+    type Item = (usize, &'a Segment);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 { return None; }
+        let item = self.forward.next().expect("valid directory cursor");
+        let start = self.front;
+        self.front += item.range.len();
+        self.remaining -= 1;
+        Some((start, item))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) { (self.remaining, Some(self.remaining)) }
+}
+
+impl DoubleEndedIterator for PositionedSegments<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 { return None; }
+        let item = self.reverse.next().expect("valid directory cursor");
+        self.back -= item.range.len();
+        self.remaining -= 1;
+        Some((self.back, item))
+    }
+}
+
+impl ExactSizeIterator for PositionedSegments<'_> {}

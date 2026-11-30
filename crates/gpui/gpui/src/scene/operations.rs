@@ -37,8 +37,6 @@ impl OperationIdentity {
 struct Segment {
     owner: Arc<OperationPage>,
     range: Range<usize>,
-    // Length of the canonical binary interval ending at this descriptor.
-    aggregate_len: usize,
     identity_start: OperationIdentity,
 }
 impl Segment {
@@ -48,97 +46,8 @@ impl Segment {
     }
 }
 
-#[derive(Default)]
-struct SegmentTable(Option<Arc<Vec<Segment>>>);
-
-impl std::ops::Deref for SegmentTable {
-    type Target = [Segment];
-
-    fn deref(&self) -> &Self::Target {
-        self.0.as_deref().map_or(&[], Vec::as_slice)
-    }
-}
-
-impl SegmentTable {
-    fn prefix(segments: &[Segment], mut count: usize) -> usize {
-        let mut len = 0;
-        while count != 0 {
-            len += segments[count - 1].aggregate_len;
-            count &= count - 1;
-        }
-        len
-    }
-
-    fn seek(&self, index: usize) -> (usize, usize) {
-        let n = self.len();
-        if n == 0 { return (0, 0); }
-        let mut step = 1usize << (usize::BITS - 1 - n.leading_zeros());
-        let mut count = 0;
-        let mut prefix = 0;
-        while step != 0 {
-            let next = count + step;
-            if next <= n && self[next - 1].aggregate_len <= index - prefix {
-                prefix += self[next - 1].aggregate_len;
-                count = next;
-            }
-            step >>= 1;
-        }
-        (count, prefix)
-    }
-
-    fn positioned(&self, range: Range<usize>) -> PositionedSegments<'_> {
-        let front = Self::prefix(self, range.start);
-        let back = Self::prefix(self, range.end);
-        PositionedSegments { segments: self[range].iter(), front, back }
-    }
-
-    fn make_mut(&mut self) -> &mut Vec<Segment> {
-        Arc::make_mut(self.0.get_or_insert_with(Arc::default))
-    }
-
-    fn take(&mut self) -> Vec<Segment> {
-        self.0.take().map_or_else(Vec::new, Arc::unwrap_or_clone)
-    }
-
-    fn shares_storage(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        }
-    }
-}
-
-/// Resolve positions sequentially without a second coordinate array.
-#[derive(Clone)]
-struct PositionedSegments<'a> {
-    segments: std::slice::Iter<'a, Segment>,
-    front: usize,
-    back: usize,
-}
-
-impl<'a> Iterator for PositionedSegments<'a> {
-    type Item = (usize, &'a Segment);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let segment = self.segments.next()?;
-        let start = self.front;
-        self.front += segment.range.len();
-        Some((start, segment))
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) { self.segments.size_hint() }
-}
-
-impl DoubleEndedIterator for PositionedSegments<'_> {
-    fn next_back(&mut self) -> Option<Self::Item> {
-        let segment = self.segments.next_back()?;
-        self.back -= segment.range.len();
-        Some((self.back, segment))
-    }
-}
-
-impl ExactSizeIterator for PositionedSegments<'_> {}
+mod directory;
+use directory::SegmentTable;
 
 /// The only ordered operation payload, with immutable retained ranges and new append storage.
 #[derive(Default)]
@@ -406,30 +315,22 @@ impl Operations {
     /// Private backing storage only; immutable shared operation pages
     /// belong to their Arc owners and must not be counted per view.
     pub(crate) fn private_capacity_bytes(&self) -> u64 {
-        (self.segments.0.as_ref().filter(|table| Arc::strong_count(table) == 1)
-            .map_or(0, |table| table.capacity()) as u64).saturating_mul(std::mem::size_of::<Segment>() as u64)
+        (self.segments.private_bytes() as u64)
             .saturating_add(self.pending.capacity_bytes() as u64)
             .saturating_add((self.boundaries.capacity() as u64).saturating_mul(std::mem::size_of::<ReplayBoundary>() as u64))
     }
     pub(super) fn account_storage(&self, accounting: &mut crate::diagnostics::frame_storage::Accounting) {
         use crate::diagnostics::frame_storage::Kind;
-        if let Some(table) = &self.segments.0 {
-            accounting.add(table, Kind::Descriptor);
-        }
+        self.segments.account_storage(accounting);
         if let Some(boundaries) = &self.boundaries.0 {
             accounting.add(boundaries, Kind::Descriptor);
-        }
-        for segment in self.segments.iter() {
-            segment.owner.account_storage(accounting);
         }
         self.pending.account_storage(accounting);
     }
 
     pub(crate) fn shrink_to(&mut self, floor: usize) {
         self.pending.shrink_to(floor);
-        if let Some(table) = self.segments.0.as_mut().and_then(Arc::get_mut) {
-            table.shrink_to_fit();
-        }
+        self.segments.shrink_to_fit();
         self.boundaries.shrink_to_fit();
     }
     pub(super) fn collect_pending_poly_tiles(&self, ids: &mut collections::FxHashSet<(crate::AtlasTextureId, u32)>) {
@@ -475,25 +376,22 @@ impl Operations {
     pub(crate) fn clear(&mut self) {
         self.pending.clear();
         self.boundaries.clear();
-        if let Some(table) = self.segments.0.as_mut().and_then(Arc::get_mut) {
-            for segment in table.drain(..) {
-                if let Ok(mut owner) = Arc::try_unwrap(segment.owner)
-                    && owner.capacity_bytes() > self.pending.capacity_bytes()
-                {
-                    owner.clear();
-                    self.pending = owner;
-                }
+        let pending = &mut self.pending;
+        self.segments.clear_unique(|segment| {
+            if let Ok(mut owner) = Arc::try_unwrap(segment.owner)
+                && owner.capacity_bytes() > pending.capacity_bytes()
+            {
+                owner.clear();
+                *pending = owner;
             }
-        } else {
-            self.segments.0 = None;
-        }
+        });
         self.len = 0;
         self.fresh_tail = false;
     }
     pub(crate) fn view(&self, index: usize) -> Option<PaintOperationRef<'_>> {
         if index >= self.len { return None; }
-        let (segment, start) = self.segments.seek(index);
-        Some(if let Some(segment) = self.segments.get(segment) {
+        let (_, start, segment) = self.segments.locate(index);
+        Some(if let Some(segment) = segment {
             segment.owner.view(segment.range.start + index - start)
         } else {
             self.pending.view(index - (self.len - self.pending.len()))
@@ -502,15 +400,15 @@ impl Operations {
 
     #[cfg(test)]
     fn logical_identity(&self, index: usize) -> Option<OperationIdentity> {
-        let (position, start) = self.segments.seek(index);
-        let segment = self.segments.get(position)?;
+        let (_, start, segment) = self.segments.locate(index);
+        let segment = segment?;
         Some(segment.identity_at(segment.range.start + index - start))
     }
 
     #[cfg(test)]
     pub(crate) fn storage_identity(&self, index: usize) -> *const () {
-        let (segment, start) = self.segments.seek(index);
-        if let Some(segment) = self.segments.get(segment) {
+        let (_, start, segment) = self.segments.locate(index);
+        if let Some(segment) = segment {
             let local = segment.range.start + index - start;
             segment.owner.range_identity(local..local + 1)
         } else {
@@ -624,13 +522,12 @@ impl Operations {
         // Coalesce ordinary replay independently of global instance allocation
         // order. A tail inherited from another stream is not extendable.
         if self.fresh_tail
-            && let Some(previous) = self.segments.make_mut().last_mut()
+            && let Some(previous) = self.segments.last()
             && Arc::ptr_eq(&previous.owner, &owner)
             && previous.range.end == range.start
         {
             self.len += range.len();
-            previous.range.end = range.end;
-            previous.aggregate_len += range.len();
+            self.segments.extend_last(range.end);
             return;
         }
         self.append_identified(owner, range, OperationIdentity::new());
@@ -641,24 +538,15 @@ impl Operations {
         debug_assert!(!range.is_empty());
         self.fresh_tail = false;
         self.len += range.len();
-        let segments = self.segments.make_mut();
-        if let Some(previous) = segments.last_mut()
+        if let Some(previous) = self.segments.last()
             && Arc::ptr_eq(&previous.owner, &owner)
             && previous.range.end == range.start
             && previous.identity_start.advance(previous.range.len()) == identity_start
         {
-            previous.range.end = range.end;
-            previous.aggregate_len += range.len();
+            self.segments.extend_last(range.end);
             return;
         }
-        let count = segments.len();
-        let next = count + 1;
-        let base = next & (next - 1);
-        let inherited = if base == count { 0 } else {
-            SegmentTable::prefix(segments, count) - SegmentTable::prefix(segments, base)
-        };
-        let aggregate_len = inherited + range.len();
-        segments.push(Segment { owner, range, aggregate_len, identity_start });
+        self.segments.push(Segment { owner, range, identity_start });
     }
     /// Release unrelated old page payload when the combined live views are sparse.
     pub(crate) fn compact(&mut self) {
@@ -689,19 +577,12 @@ impl Operations {
             return None;
         }
         let mut marker_page = OperationPage::default();
-        // The replacements are already sorted. Seek once, then advance
-        // across immutable segment boundaries rather than binary searching
-        // the complete table for every visible row.
-        let (first, _) = self.segments.seek(placements[0].0);
-        let mut segments = self.segments.positioned(first..self.segments.len()).peekable();
+        // Seek each changed marker directly. A distant next marker
+        // must not force traversal of an intervening stable subtree.
         for (index, placement) in placements {
-            while segments.peek().is_some_and(|(start, segment)| *start + segment.range.len() <= *index) {
-                segments.next();
-            }
-            let (start, segment) = *segments.peek()?;
-            if !segment.owner.is_scroll_only() {
-                return None;
-            }
+            let (_, start, segment) = self.segments.locate(*index);
+            let segment = segment?;
+            if !segment.owner.is_scroll_only() { return None; }
             let local = segment.range.start + *index - start;
             let PaintOperationRef::DeferredScroll(old) = segment.owner.view(local) else {
                 return None;
@@ -715,32 +596,19 @@ impl Operations {
             marker_page.push(PaintOperation::DeferredScroll(placement.clone()));
         }
         let marker_page = Arc::new(marker_page);
-        let mut result = Self {
-            boundaries: self.boundaries.clone(),
-            ..Self::default()
-        };
-        result.segments.make_mut().reserve(self.segments.len().saturating_add(placements.len().saturating_mul(2)));
-        let mut next = 0;
-        for (start, segment) in self.segments.positioned(0..self.segments.len()) {
-            let end = start + segment.range.len();
-            let mut cursor = segment.range.start;
-            while let Some((index, _)) = placements.get(next) {
-                if *index >= end {
-                    break;
-                }
-                let local = segment.range.start + *index - start;
-                if cursor < local {
-                    result.append_identified(Arc::clone(&segment.owner), cursor..local, segment.identity_at(cursor));
-                }
-                result.append_identified(Arc::clone(&marker_page), next..next + 1, segment.identity_at(local));
-                cursor = local + 1;
-                next += 1;
-            }
-            if cursor < segment.range.end {
-                result.append_identified(Arc::clone(&segment.owner), cursor..segment.range.end, segment.identity_at(cursor));
-            }
+        let mut result = Self { boundaries: self.boundaries.clone(), ..Self::default() };
+        let mut cursor = 0;
+        for (next, (index, _)) in placements.iter().enumerate() {
+            result.segments.append_slice(&self.segments, cursor..*index);
+            result.len += *index - cursor;
+            let (_, start, segment) = self.segments.locate(*index);
+            let segment = segment?;
+            let identity = segment.identity_at(segment.range.start + *index - start);
+            result.append_identified(Arc::clone(&marker_page), next..next + 1, identity);
+            cursor = *index + 1;
         }
-        debug_assert_eq!(next, placements.len());
+        result.segments.append_slice(&self.segments, cursor..self.len);
+        result.len += self.len - cursor;
         debug_assert_eq!(result.len, self.len);
         Some(result)
     }
@@ -845,20 +713,20 @@ impl Operations {
         if compacted.is_empty() { return; }
         stream.remap_pages(&compacted);
         let mut replacements = FxHashMap::default();
-        for segment in self.segments.make_mut() {
+        self.segments.for_each_mut(|segment| {
             let identity = Arc::as_ptr(&segment.owner);
             if let Some(replacement) = replacements.get(&identity) {
                 segment.owner = Arc::clone(replacement);
-                continue;
+                return;
             }
             let Some(page) = segment.owner.draw_owner()
-                .and_then(|owner| compacted.get(&Arc::as_ptr(owner))) else { continue };
+                .and_then(|owner| compacted.get(&Arc::as_ptr(owner))) else { return };
             let mut replacement = (*segment.owner).clone();
             replacement.remap_draw(page);
             let replacement = Arc::new(replacement);
             replacements.insert(identity, Arc::clone(&replacement));
             segment.owner = replacement;
-        }
+        });
     }
 
     fn compact_pages(&mut self, share_draw_payload: bool) {
@@ -884,12 +752,12 @@ impl Operations {
             return;
         }
         // Logical offsets and existing descriptor capacity stay intact.
-        for segment in self.segments.make_mut() {
+        self.segments.for_each_mut(|segment| {
             if let Some(page) = compacted.get(&Arc::as_ptr(&segment.owner)) {
                 segment.range = page.remap(segment.range.clone());
                 segment.owner = Arc::clone(&page.owner);
             }
-        }
+        });
     }
     /// Prepare a variable-length replacement of independent, finalized operation
     /// ranges. All source coordinates refer to this stream before any edit;
@@ -961,7 +829,7 @@ impl Operations {
         }
         self.finish();
         if identity != ShareIdentity::New && self.len == 0 && range.start == 0 && range.end == previous.len {
-            self.segments.0 = previous.segments.0.clone();
+            self.segments = previous.segments.clone();
             self.boundaries = previous.boundaries.clone();
             self.len = previous.len;
             self.fresh_tail = false;
@@ -974,6 +842,12 @@ impl Operations {
             // tag. No operation-page lookup or enum dispatch is needed.
             self.record_boundary(destination + (boundary.after - range.start), boundary.change);
         }
+        if identity == ShareIdentity::Retained {
+            self.segments.append_slice(&previous.segments, range.clone());
+            self.len += range.len();
+            self.fresh_tail = false;
+            return;
+        }
         let (first, _) = previous.segments.seek(range.start);
         for (begin, segment) in previous.segments.positioned(first..previous.segments.len())
             .take_while(|(begin, _)| *begin < range.end)
@@ -983,11 +857,7 @@ impl Operations {
             if start < end {
                 let local = segment.range.start + start - begin;
                 let range = local..local + end - start;
-                if identity == ShareIdentity::Retained {
-                    self.append_identified(Arc::clone(&segment.owner), range, segment.identity_at(local));
-                } else {
-                    self.append(Arc::clone(&segment.owner), range);
-                }
+                self.append(Arc::clone(&segment.owner), range);
             }
         }
     }
@@ -1244,7 +1114,7 @@ mod boundary_splice_tests {
         assert_eq!(scene.segments.len(), expected.len());
         let mut start = 0;
         for (index, len) in expected.iter().copied().enumerate() {
-            assert_eq!(SegmentTable::prefix(&scene.segments, index), start);
+            assert_eq!(scene.segments.prefix(index), start);
             for position in start..start + len {
                 assert_eq!(scene.segments.seek(position), (index, start));
                 assert_eq!(scene.storage_identity(position), source.storage_identity(1 + position - start));
@@ -1256,12 +1126,33 @@ mod boundary_splice_tests {
         assert_eq!(positions.next().unwrap().0, expected[..2].iter().sum::<usize>());
         assert_eq!(positions.next_back().unwrap().0, expected[..63].iter().sum::<usize>());
         assert_eq!(positions.len(), 60);
-        let before = scene.segments.iter().map(|segment| segment.aggregate_len).collect::<Vec<_>>();
+        let before = scene.segments.iter().map(|segment| segment.range.len()).collect::<Vec<_>>();
         scene.compact();
-        assert!(before.into_iter().eq(scene.segments.iter().map(|segment| segment.aggregate_len)));
+        assert!(before.into_iter().eq(scene.segments.iter().map(|segment| segment.range.len())));
         for checkpoint in 0..=scene.len() {
             assert_eq!(scene.range(checkpoint..checkpoint).runs().count(), 0);
         }
+    }
+
+    #[test]
+    fn variable_splice_adopts_stable_directory_subtrees() {
+        let source = primitives(8);
+        let mut old = Operations::default();
+        for _ in 0..1024 { old.share(&source, 1..5); }
+        let inserted = primitives(7);
+        let next = old.with_spliced_ranges(&inserted, &[(5..6, 0..3), (3000..3002, 3..7)]).unwrap();
+        assert!(next.segments.shared_nodes(&old.segments) >= 32);
+        assert_eq!(next.len(), old.len() + 4);
+        assert_eq!(next.logical_identity(1002), old.logical_identity(1000));
+        assert_eq!(next.logical_identity(4004), old.logical_identity(4000));
+        old.segments.validate();
+        next.segments.validate();
+        let snapshot = old.with_spliced_ranges(&inserted, &[]).unwrap();
+        assert!(snapshot.segments.shares_storage(&old.segments));
+        let mut changed = next;
+        changed.edit(100..101, |_| {});
+        changed.segments.validate();
+        assert_eq!(snapshot.logical_identity(1000), old.logical_identity(1000));
     }
 
     #[test]
