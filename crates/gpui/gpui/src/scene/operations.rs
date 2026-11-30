@@ -3,21 +3,39 @@ use super::{DrawOrder, PaintOperation, PaintOperationRef, operation_page::Operat
 use crate::{Bounds, ScaledPixels};
 use std::{
     ops::Range,
-    sync::Arc,
+    sync::{Arc, atomic::{AtomicU64, Ordering}},
 };
 
 #[cfg(test)]
 mod tests;
+
+// A logical occurrence is independent of the physical OperationPage. Reserve
+// a contiguous identity interval once per newly appended range, not per
+// operation. Retained subranges keep their original interval even when split
+// or compacted. Identity proves occurrence, never equality of paint payload.
+static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_operation_ids(len: usize) -> u64 {
+    NEXT_OPERATION_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+        next.checked_add(len as u64)
+    }).expect("logical operation identity overflow")
+}
 
 #[derive(Clone)]
 struct Segment {
     owner: Arc<OperationPage>,
     range: Range<usize>,
     end: usize,
+    identity_start: u64,
 }
 impl Segment {
     fn start(&self) -> usize {
         self.end - self.range.len()
+    }
+
+    fn identity_at(&self, local: usize) -> u64 {
+        debug_assert!(self.range.contains(&local));
+        self.identity_start + (local - self.range.start) as u64
     }
 }
 
@@ -230,6 +248,17 @@ impl ReplayBoundary {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShareIdentity {
+    // Ordinary replay creates new occurrences, except for a whole-stream
+    // snapshot into an empty destination.
+    Snapshot,
+    // A structural splice keeps identities only for the retained source.
+    Retained,
+    // Replacement ranges may alias either source or be replayed repeatedly.
+    New,
+}
+
 impl Operations {
     fn record_boundary(&mut self, after: usize, change: ScopeChange) {
         if change != ScopeChange::None {
@@ -396,6 +425,13 @@ impl Operations {
     }
 
     #[cfg(test)]
+    fn logical_identity(&self, index: usize) -> Option<u64> {
+        let position = self.segments.partition_point(|segment| segment.end <= index);
+        let segment = self.segments.get(position)?;
+        Some(segment.identity_at(segment.range.start + index - segment.start()))
+    }
+
+    #[cfg(test)]
     pub(crate) fn storage_identity(&self, index: usize) -> *const () {
         let segment = self.segments.partition_point(|segment| segment.end <= index);
         if let Some(segment) = self.segments.get(segment) {
@@ -508,11 +544,18 @@ impl Operations {
         }
     }
     fn append(&mut self, owner: Arc<OperationPage>, range: Range<usize>) {
+        let identity_start = allocate_operation_ids(range.len());
+        self.append_identified(owner, range, identity_start);
+    }
+
+    fn append_identified(&mut self, owner: Arc<OperationPage>, range: Range<usize>, identity_start: u64) {
+        debug_assert!(!range.is_empty());
         self.len += range.len();
         let segments = self.segments.make_mut();
         if let Some(previous) = segments.last_mut()
             && Arc::ptr_eq(&previous.owner, &owner)
             && previous.range.end == range.start
+            && previous.identity_start + previous.range.len() as u64 == identity_start
         {
             previous.range.end = range.end;
             previous.end = self.len;
@@ -522,6 +565,7 @@ impl Operations {
             owner,
             range,
             end: self.len,
+            identity_start,
         });
     }
     /// Release unrelated old page payload when the combined live views are sparse.
@@ -593,14 +637,14 @@ impl Operations {
                 }
                 let local = segment.range.start + *index - segment.start();
                 if cursor < local {
-                    result.append(Arc::clone(&segment.owner), cursor..local);
+                    result.append_identified(Arc::clone(&segment.owner), cursor..local, segment.identity_at(cursor));
                 }
-                result.append(Arc::clone(&marker_page), next..next + 1);
+                result.append_identified(Arc::clone(&marker_page), next..next + 1, segment.identity_at(local));
                 cursor = local + 1;
                 next += 1;
             }
             if cursor < segment.range.end {
-                result.append(Arc::clone(&segment.owner), cursor..segment.range.end);
+                result.append_identified(Arc::clone(&segment.owner), cursor..segment.range.end, segment.identity_at(cursor));
             }
         }
         debug_assert_eq!(next, placements.len());
@@ -800,11 +844,11 @@ impl Operations {
             if old.is_empty() && new.is_empty() {
                 continue;
             }
-            result.share(self, cursor..old.start);
-            result.share(replacement, new.clone());
+            result.share_impl(self, cursor..old.start, ShareIdentity::Retained);
+            result.share_impl(replacement, new.clone(), ShareIdentity::New);
             cursor = old.end;
         }
-        result.share(self, cursor..self.len);
+        result.share_impl(self, cursor..self.len, ShareIdentity::Retained);
         debug_assert_eq!(result.len, len);
         debug_assert!(result.pending.is_empty());
         debug_assert!(result.boundary_at(result.len).independent());
@@ -813,13 +857,17 @@ impl Operations {
 
     /// Share a finished range without copying operations or retaining its source Scene.
     pub(crate) fn share(&mut self, previous: &Self, range: Range<usize>) {
+        self.share_impl(previous, range, ShareIdentity::Snapshot);
+    }
+
+    fn share_impl(&mut self, previous: &Self, range: Range<usize>, identity: ShareIdentity) {
         assert!(previous.pending.is_empty(), "shared Paint must be finished");
         assert!(range.start <= range.end && range.end <= previous.len);
         if range.is_empty() {
             return;
         }
         self.finish();
-        if self.len == 0 && range.start == 0 && range.end == previous.len {
+        if identity != ShareIdentity::New && self.len == 0 && range.start == 0 && range.end == previous.len {
             self.segments.0 = previous.segments.0.clone();
             self.boundaries = previous.boundaries.clone();
             self.len = previous.len;
@@ -843,7 +891,12 @@ impl Operations {
             let end = range.end.min(segment.end);
             if start < end {
                 let local = segment.range.start + start - segment.start();
-                self.append(Arc::clone(&segment.owner), local..local + end - start);
+                let range = local..local + end - start;
+                if identity == ShareIdentity::Retained {
+                    self.append_identified(Arc::clone(&segment.owner), range, segment.identity_at(local));
+                } else {
+                    self.append(Arc::clone(&segment.owner), range);
+                }
             }
         }
     }
@@ -889,7 +942,7 @@ impl Operations {
         for mut segment in segments {
             let begin = segment.start();
             if scopes.peek().is_none_or(|(index, _)| *index >= segment.end) {
-                self.append(segment.owner, segment.range);
+                self.append_identified(segment.owner, segment.range, segment.identity_start);
                 continue;
             }
             if let Some(owner) = Arc::get_mut(&mut segment.owner) {
@@ -901,14 +954,14 @@ impl Operations {
                         _ => unreachable!(),
                     }
                 }
-                self.append(segment.owner, segment.range);
+                self.append_identified(segment.owner, segment.range, segment.identity_start);
                 continue;
             }
             let mut cursor = segment.range.start;
             while let Some((index, change)) = scopes.next_if(|(index, _)| *index < segment.end) {
                 let local = segment.range.start + index - begin;
                 if cursor < local {
-                    self.append(Arc::clone(&segment.owner), cursor..local);
+                    self.append_identified(Arc::clone(&segment.owner), cursor..local, segment.identity_at(cursor));
                 }
                 let mut page = OperationPage::default();
                 page.push(segment.owner.view(local).to_operation());
@@ -917,11 +970,12 @@ impl Operations {
                     ScopeChange::StartLayer => page.clip_layer(0, tight),
                     _ => unreachable!(),
                 }
-                self.append(Arc::new(page), 0..1);
+                self.append_identified(Arc::new(page), 0..1, segment.identity_at(local));
                 cursor = local + 1;
             }
             if cursor < segment.range.end {
-                self.append(segment.owner, cursor..segment.range.end);
+                let identity = segment.identity_at(cursor);
+                self.append_identified(segment.owner, cursor..segment.range.end, identity);
             }
         }
         drop(scopes);
@@ -940,13 +994,13 @@ impl Operations {
             let start = range.start.max(segment.start());
             let end = range.end.min(segment.end);
             if start >= end {
-                self.append(segment.owner, segment.range);
+                self.append_identified(segment.owner, segment.range, segment.identity_start);
                 continue;
             }
             let local = segment.range.start + start - segment.start();
             let local_end = local + end - start;
             if segment.range.start < local {
-                self.append(Arc::clone(&segment.owner), segment.range.start..local);
+                self.append_identified(Arc::clone(&segment.owner), segment.range.start..local, segment.identity_start);
             }
             let mut changed = OperationPage::default();
             for index in local..local_end {
@@ -954,9 +1008,10 @@ impl Operations {
                 edit(&mut operation);
                 changed.push(operation);
             }
-            self.append(Arc::new(changed), 0..end - start);
+            self.append_identified(Arc::new(changed), 0..end - start, segment.identity_at(local));
             if local_end < segment.range.end {
-                self.append(segment.owner, local_end..segment.range.end);
+                let identity = segment.identity_at(local_end);
+                self.append_identified(segment.owner, local_end..segment.range.end, identity);
             }
         }
         self.rebuild_boundaries();
@@ -1102,6 +1157,31 @@ mod boundary_splice_tests {
     }
 
     #[test]
+    fn logical_occurrences_survive_splits_and_distinguish_aliased_replacements() {
+        let old = primitives(8);
+        let mut next = old.with_spliced_ranges(&old, &[
+            (1..1, 4..6), (3..5, 4..6),
+        ]).unwrap();
+        let retained = [(0, 0), (1, 3), (2, 4), (5, 7), (6, 8), (7, 9)];
+        for (source, destination) in retained {
+            assert_eq!(old.logical_identity(source), next.logical_identity(destination));
+        }
+        assert_eq!(next.storage_identity(1), next.storage_identity(5));
+        assert_ne!(next.logical_identity(1), next.logical_identity(5));
+        assert_ne!(next.logical_identity(1), old.logical_identity(4));
+        let ids: Vec<_> = (0..next.len()).map(|index| next.logical_identity(index).unwrap()).collect();
+        let unique: std::collections::HashSet<_> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), next.len());
+        next.compact();
+        assert!(ids.into_iter().eq((0..next.len()).map(|index| next.logical_identity(index).unwrap())));
+        let removed = next.with_spliced_ranges(&old, &[(1..3, 0..0)]).unwrap();
+        assert_eq!(removed.logical_identity(1), old.logical_identity(1));
+        let replaced = old.with_spliced_ranges(&old, &[(0..8, 0..8)]).unwrap();
+        assert_eq!(replaced.storage_identity(0), old.storage_identity(0));
+        assert_ne!(replaced.logical_identity(0), old.logical_identity(0));
+    }
+
+    #[test]
     fn variable_splice_rebases_sparse_scope_boundaries() {
         let mut old = primitives(1);
         old.push(PaintOperation::StartLayer(Bounds::default()));
@@ -1172,6 +1252,16 @@ mod boundary_splice_tests {
                                     .chain((0..second).map(|i| replacement.storage_identity(i)))
                                     .chain((d..6).map(|i| old.storage_identity(i)));
                                 assert!(expected.eq((0..next.len()).map(|i| next.storage_identity(i))));
+                                let retained = (0..a).chain(b..c).chain(d..6);
+                                let retained_destinations = (0..a)
+                                    .chain(a + first..a + first + c - b)
+                                    .chain(a + first + c - b + second..next.len());
+                                for (source, destination) in retained.zip(retained_destinations) {
+                                    assert_eq!(old.logical_identity(source), next.logical_identity(destination));
+                                }
+                                let unique: std::collections::HashSet<_> = (0..next.len())
+                                    .map(|index| next.logical_identity(index).unwrap()).collect();
+                                assert_eq!(unique.len(), next.len());
                             }
                         }
                     }
