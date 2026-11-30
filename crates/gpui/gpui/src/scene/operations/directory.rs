@@ -334,6 +334,42 @@ impl SegmentTable {
         self.0.as_ref()?.resolve_identity(identity, 0)
     }
 
+    /// Largest common immutable subtree containing the selected edge at
+    /// the same local coordinate. Compare paths by height, not by ordinal:
+    /// a retained node can be shifted and have different ancestors.
+    pub(super) fn shared_edge(&self, index: usize, other: &Self, other_index: usize, reverse: bool) -> usize {
+        fn path(table: &SegmentTable, mut index: usize) -> SmallVec<[(&Node, usize); 12]> {
+            let mut result = SmallVec::new();
+            let Some(mut node) = table.0.as_deref() else { return result; };
+            if index >= node.len { return result; }
+            loop {
+                result.push((node, index));
+                match &node.kind {
+                    Kind::Leaf(_) => return result,
+                    Kind::Branch(left, right) => {
+                        if index < left.len { node = left; }
+                        else { index -= left.len; node = right; }
+                    }
+                }
+            }
+        }
+        let a = path(self, index);
+        let b = path(other, other_index);
+        let (mut i, mut j) = (0, 0);
+        while let (Some(&(left, local)), Some(&(right, other_local))) = (a.get(i), b.get(j)) {
+            if left.height > right.height { i += 1; }
+            else if left.height < right.height { j += 1; }
+            else {
+                if std::ptr::eq(left, right) && local == other_local {
+                    return if reverse { local + 1 } else { left.len - local };
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+        0
+    }
+
     pub(super) fn seek(&self, index: usize) -> (usize, usize) {
         let (ordinal, start, _) = self.locate(index);
         (ordinal, start)

@@ -1079,14 +1079,40 @@ impl<'a> OperationRange<'a> {
         self, other: OperationRange<'_>,
         compare: impl FnMut(PaintOperationRef<'_>, PaintOperationRef<'_>) -> bool,
     ) -> usize {
-        common_shared_edge(self.runs(), other.runs(), false, compare)
+        let limit = self.len().min(other.len());
+        let mut shared = 0;
+        while shared < limit {
+            let count = self.operations.segments.shared_edge(
+                self.start + shared, &other.operations.segments, other.start + shared, false,
+            ).min(limit - shared);
+            if count == 0 { break; }
+            shared += count;
+        }
+        if shared == limit { return shared; }
+        shared + common_shared_edge(
+            self.range(shared..self.len()).runs(),
+            other.range(shared..other.len()).runs(), false, compare,
+        )
     }
 
     pub(crate) fn common_suffix_views(
         self, other: OperationRange<'_>,
         compare: impl FnMut(PaintOperationRef<'_>, PaintOperationRef<'_>) -> bool,
     ) -> usize {
-        common_shared_edge(self.runs().rev(), other.runs().rev(), true, compare)
+        let limit = self.len().min(other.len());
+        let mut shared = 0;
+        while shared < limit {
+            let count = self.operations.segments.shared_edge(
+                self.end - 1 - shared, &other.operations.segments, other.end - 1 - shared, true,
+            ).min(limit - shared);
+            if count == 0 { break; }
+            shared += count;
+        }
+        if shared == limit { return shared; }
+        shared + common_shared_edge(
+            self.range(0..self.len() - shared).runs().rev(),
+            other.range(0..other.len() - shared).runs().rev(), true, compare,
+        )
     }
 }
 
@@ -1224,6 +1250,29 @@ mod boundary_splice_tests {
         for (index, identity) in expected.into_iter().enumerate() {
             assert_eq!(next.storage_identity(index), identity);
         }
+    }
+
+    #[test]
+    fn shared_directory_edges_skip_shifted_subtrees_and_preserve_range_limits() {
+        let source = primitives(10);
+        let mut old = Operations::default();
+        for _ in 0..512 { old.share(&source, 1..7); }
+        let next = old.with_spliced_ranges(&source, &[(0..0, 0..3)]).unwrap();
+        let shifted = next.range(3..next.len());
+        let all = old.all();
+        assert_eq!(all.common_prefix_views(shifted, |_, _| panic!("shared paint")), old.len());
+        assert_eq!(all.common_suffix_views(shifted, |_, _| panic!("shared paint")), old.len());
+        assert_eq!(all.range(4..20).common_prefix_views(shifted.range(4..9), |_, _| panic!("shared paint")), 5);
+        assert_eq!(all.range(5..20).common_suffix_views(shifted.range(15..20), |_, _| panic!("shared paint")), 5);
+        let mut snapshot = Operations::default();
+        snapshot.share(&old, 0..old.len());
+        assert_eq!(old.segments.shared_edge(3, &snapshot.segments, 3, false), old.len() - 3);
+        assert_eq!(old.segments.shared_edge(3, &snapshot.segments, 3, true), 4);
+        assert_eq!(old.segments.shared_edge(3, &snapshot.segments, 4, false), 0);
+        // Pending operations are not in the immutable tree. Keep the
+        // existing operation comparison for the unsealed suffix.
+        snapshot.push(PaintOperation::EndLayer);
+        assert_eq!(old.all().common_prefix_views(snapshot.all(), |_, _| panic!("shared paint")), old.len());
     }
 
     #[test]
