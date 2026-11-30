@@ -58,6 +58,11 @@ fn priority(mut id: Link) -> u64 {
 pub(crate) struct RecordPages<T> {
     pages: FxHashMap<Link, PageNode<T>>,
     root: Link,
+    tail: Link,
+    // Only ancestors of the rightmost page can have stale weights.
+    // Positional queries read left-subtree weights, which exclude that
+    // page. Flush before changing tree topology, not on every append.
+    tail_dirty: bool,
     spare: Vec<Vec<T>>,
     len: usize,
     live_capacity: usize,
@@ -67,7 +72,7 @@ pub(crate) struct RecordPages<T> {
 impl<T> Default for RecordPages<T> {
     fn default() -> Self {
         Self {
-            pages: FxHashMap::default(), root: NIL, spare: Vec::new(),
+            pages: FxHashMap::default(), root: NIL, tail: NIL, tail_dirty: false, spare: Vec::new(),
             len: 0, live_capacity: 0, spare_capacity: 0,
         }
     }
@@ -100,6 +105,13 @@ impl<T> RecordPages<T> {
         while id != NIL {
             self.pull(id);
             id = self.pages[&id].parent;
+        }
+    }
+
+    fn flush_tail(&mut self) {
+        if self.tail_dirty {
+            self.pull_path(self.tail);
+            self.tail_dirty = false;
         }
     }
 
@@ -250,7 +262,7 @@ impl<T> RecordPages<T> {
 
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &T> {
         PageIter {
-            store: self, front: self.extreme(self.root, 0), back: self.extreme(self.root, 1),
+            store: self, front: self.extreme(self.root, 0), back: self.tail,
             remaining: self.pages.len(),
         }.flat_map(|node| node.records.iter())
     }
@@ -266,19 +278,24 @@ impl<T> RecordPages<T> {
         let id = page.id;
         let len = page.records.len();
         let capacity = page.records.capacity();
+        self.flush_tail();
         let root = self.root;
-        let (left, right) = self.split(root, index);
+        let append = index == self.len;
+        let (left, right) = if append { (root, NIL) } else { self.split(root, index) };
         let previous = self.pages.insert(id, PageNode {
             records: page.records, parent: NIL, children: [NIL; 2], subtree_len: len,
         });
         assert!(previous.is_none(), "duplicate native page id");
         let head = self.merge(left, id);
         self.root = self.merge(head, right);
+        if append { self.tail = id; }
         self.len += len;
         self.live_capacity += capacity;
     }
 
     fn remove_page(&mut self, id: Link) -> Page<T> {
+        self.flush_tail();
+        if self.tail == id { self.tail = self.neighbor(id, 0); }
         let node = &self.pages[&id];
         let parent = node.parent;
         let [left, right] = node.children;
@@ -286,7 +303,7 @@ impl<T> RecordPages<T> {
         if parent == NIL {
             self.root = merged;
         } else {
-            let side = usize::from(self.pages[&parent].children[1] == id);
+            let side = if self.pages[&parent].children[1] == id { 1 } else { 0 };
             self.set_child(parent, side, merged);
             self.pull_path(parent);
         }
@@ -301,14 +318,14 @@ impl<T> RecordPages<T> {
     }
 
     pub(crate) fn push(&mut self, record: T) {
-        let tail = self.extreme(self.root, 1);
+        let tail = self.tail;
         if let Some(node) = self.pages.get_mut(&tail)
             && node.records.len() < PAGE_SIZE
             && node.records.len() < node.records.capacity()
         {
             node.records.push(record);
             self.len += 1;
-            self.pull_path(tail);
+            self.tail_dirty = true;
             return;
         }
         let mut records = match self.spare.pop() {
@@ -325,13 +342,13 @@ impl<T> RecordPages<T> {
     pub(crate) fn truncate(&mut self, len: usize) {
         if len >= self.len { return; }
         while self.len > len {
-            let tail = self.extreme(self.root, 1);
+            let tail = self.tail;
             let count = self.pages[&tail].records.len();
             if self.len - count < len {
                 let removed = self.len - len;
                 self.pages.get_mut(&tail).unwrap().records.truncate(count - removed);
                 self.len = len;
-                self.pull_path(tail);
+                self.tail_dirty = true;
                 break;
             }
             let mut records = self.remove_page(tail).records;
@@ -640,13 +657,25 @@ mod tests {
             for child in node.children {
                 assert!(child == NIL || priority(id) < priority(child));
             }
-            let len = node.records.len() + validate(store, node.children[0], id, count)
+            // A dirty tail's published aggregate describes the previous
+            // length, while its owned records already have the new length.
+            let own = if store.tail_dirty && id == store.tail {
+                node.subtree_len - store.weight(node.children[0])
+            } else { node.records.len() };
+            let len = own + validate(store, node.children[0], id, count)
                 + validate(store, node.children[1], id, count);
             assert_eq!(node.subtree_len, len);
             len
         }
         let mut count = 0;
-        assert_eq!(validate(records, records.root, NIL, &mut count), records.len());
+        assert_eq!(records.tail, records.extreme(records.root, 1));
+        let published = validate(records, records.root, NIL, &mut count);
+        let actual = if records.tail_dirty {
+            let tail = &records.pages[&records.tail];
+            let old_len = tail.subtree_len - records.weight(tail.children[0]);
+            published - old_len + tail.records.len()
+        } else { published };
+        assert_eq!(actual, records.len());
         assert_eq!(count, records.pages.len());
         for i in 0..records.len() {
             let id = records.identity(i).unwrap();
@@ -655,6 +684,35 @@ mod tests {
         assert_eq!(records.capacity(), records.pages.values()
             .map(|page| page.records.capacity()).chain(records.spare.iter().map(Vec::capacity))
             .sum::<usize>());
+    }
+
+    #[test]
+    fn tail_growth_and_shrink_do_not_touch_tree_until_topology_changes() {
+        let mut records: RecordPages<_> = (0..65).collect();
+        let tail = records.tail;
+        let published = records.pages[&records.root].subtree_len;
+        let weights: FxHashMap<_, _> = records.pages.iter()
+            .map(|(&id, node)| (id, node.subtree_len)).collect();
+        for value in 65..85 {
+            records.push(value);
+            assert_eq!(records.tail, tail);
+            assert_eq!(records.get(value as usize), Some(&value));
+        }
+        assert!(records.tail_dirty);
+        assert_eq!(records.pages[&records.root].subtree_len, published);
+        assert!(records.pages.iter().all(|(&id, node)| weights[&id] == node.subtree_len));
+        assert_capacity(&records);
+        records.truncate(71);
+        assert_capacity(&records);
+        let id = next_page_id();
+        records.insert_page(32, Page { id, records: vec![-1] });
+        assert!(!records.tail_dirty);
+        assert_eq!(records.pages[&records.root].subtree_len, records.len());
+        assert_eq!(records.get(32), Some(&-1));
+        assert_capacity(&records);
+        assert_eq!(records.remove_page(id).records, vec![-1]);
+        assert_eq!(records.iter().copied().collect::<Vec<_>>(), (0..71).collect::<Vec<_>>());
+        assert_capacity(&records);
     }
 
     #[test]
