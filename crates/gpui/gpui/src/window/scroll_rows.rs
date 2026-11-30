@@ -1254,11 +1254,11 @@ struct StaticUniformBoundary {
 
 /// Match the captured owners against their own native reservation interval.
 /// The dispatch forest separately proves global uniqueness of owner routes.
-fn matches_captured_reservations(
-    slots: &[super::view_retention::ViewRecordSlot],
+fn matches_captured_reservations<'a>(
+    mut slots: impl Iterator<Item = &'a super::view_retention::ViewRecordSlot>,
     mut captured: impl Iterator<Item = (u64, crate::EntityId)>,
 ) -> bool {
-    slots.iter().all(|slot| {
+    slots.all(|slot| {
         slot.record.is_none() && captured.next() == Some((slot.key, slot.owner))
     }) && captured.next().is_none()
 }
@@ -1472,8 +1472,8 @@ impl RowRecord {
         { return None; }
         let mut owners = SmallVec::<[crate::EntityId; 4]>::new();
         let slots = self.prepaint.view_slots.clone();
-        if !matches_captured_reservations(
-            frame.view_retention_records.get(slots.clone())?, self.content.captured_view_slots(),
+        if !frame.view_retention_records.contains_range(&slots) || !matches_captured_reservations(
+            frame.view_retention_records.range(slots.clone()), self.content.captured_view_slots(),
         ) { return None; }
         let mut fragments = 0..0;
         for (_, owner) in self.content.captured_view_slots() {
@@ -4184,10 +4184,10 @@ mod scoped_row_tests {
             ViewRecordSlot { key: 7, owner: first, record: None },
             ViewRecordSlot { key: 7, owner: second, record: None },
         ];
-        assert!(matches_captured_reservations(&slots, [(7, first), (7, second)].into_iter()));
-        assert!(!matches_captured_reservations(&slots, [(7, second), (7, first)].into_iter()));
-        assert!(!matches_captured_reservations(&slots, [(7, first)].into_iter()));
-        assert!(!matches_captured_reservations(&slots, [(7, first), (7, second), (9, first)].into_iter()));
+        assert!(matches_captured_reservations(slots.iter(), [(7, first), (7, second)].into_iter()));
+        assert!(!matches_captured_reservations(slots.iter(), [(7, second), (7, first)].into_iter()));
+        assert!(!matches_captured_reservations(slots.iter(), [(7, first)].into_iter()));
+        assert!(!matches_captured_reservations(slots.iter(), [(7, first), (7, second), (9, first)].into_iter()));
     }
 
     #[test]

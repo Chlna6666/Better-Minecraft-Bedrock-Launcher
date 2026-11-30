@@ -11,7 +11,7 @@ pub(in crate::window) struct Entry {
 }
 
 struct Segments<'a> {
-    fragments: &'a [RetainedSceneSegment],
+    fragments: &'a RecordPages<RetainedSceneSegment>,
     next: Option<usize>,
     remaining: usize,
 }
@@ -45,7 +45,7 @@ impl Entry {
 
     pub(in crate::window) fn segments<'a>(
         &self,
-        segments: &'a [RetainedSceneSegment],
+        segments: &'a RecordPages<RetainedSceneSegment>,
     ) -> impl ExactSizeIterator<Item = &'a RetainedSceneSegment> {
         Segments {
             fragments: segments,
@@ -58,7 +58,7 @@ impl Entry {
     /// table is needed for structural publication.
     pub(in crate::window) fn positions<'a>(
         &'a self,
-        segments: &'a [RetainedSceneSegment],
+        segments: &'a RecordPages<RetainedSceneSegment>,
     ) -> impl Iterator<Item = usize> + 'a {
         let mut next = Some(self.first);
         (0..self.len).map_while(move |_| {
@@ -72,7 +72,7 @@ impl Entry {
     // Do not duplicate it or calculate it on every fragment insertion.
     pub(in crate::window) fn bounds(
         &self,
-        segments: &[RetainedSceneSegment],
+        segments: &RecordPages<RetainedSceneSegment>,
     ) -> Bounds<ScaledPixels> {
         self.segments(segments)
             .map(|segment| segment.bounds)
@@ -168,14 +168,13 @@ impl<'a> SegmentSplice<'a> {
         for (position, _, _) in enclosing {
             fragments.retained_range(*position..position.checked_add(1)?)?;
         }
-        let owners = fragments.prepare_owners(
-            &mut old.retained_scene_segments,
-            &replacement.retained_scene_segments,
+        let owners = RecordOwnerSplice::prepare(
+            fragments, &old.retained_scene_segments, &replacement.retained_scene_segments,
         )?;
         let mut coordinates = Vec::new();
         let mut affected = FxHashSet::default();
         for range in fragments.edited_ranges(false) {
-            affected.extend(old.retained_scene_segments[range].iter().map(|segment| segment.entity_id));
+            affected.extend(old.retained_scene_segments.range(range).map(|segment| segment.entity_id));
         }
         let mut position = 0;
         let mut valid = true;
@@ -187,8 +186,9 @@ impl<'a> SegmentSplice<'a> {
                 SpliceSource::Retained => (&old.retained_scene_segments, true),
                 SpliceSource::Replacement => (&replacement.retained_scene_segments, false),
             };
-            for source_index in range {
-                let segment = &segments[source_index];
+            let start = range.start;
+            for (offset, segment) in segments.range(range).enumerate() {
+                let source_index = start + offset;
                 let mapped = if retained {
                     let proof = enclosing.binary_search_by_key(&source_index, |(position, _, _)| *position)
                         .ok().map(|index| (&enclosing[index].1, enclosing[index].2));
@@ -260,7 +260,7 @@ impl<'a> SegmentSplice<'a> {
 
     /// Publish records and destination links together. Retired fragments
     /// are returned to the outer transaction instead of dropped here.
-    pub(in crate::window) fn adopt(self, old: &mut Frame, replacement: &mut Frame) -> Vec<RetainedSceneSegment> {
+    pub(in crate::window) fn adopt(self, old: &mut Frame, replacement: &mut Frame) -> RecordPages<RetainedSceneSegment> {
         let retired = self.owners.adopt(
             &mut old.retained_scene_segments,
             &mut replacement.retained_scene_segments,

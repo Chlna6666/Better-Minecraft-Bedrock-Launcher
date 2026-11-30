@@ -226,7 +226,7 @@ impl Window {
                 || (dirty && (!same_splice_geometry(&gap_rebuild.layout, &rebuild.layout)
                     || !same_splice_geometry(&old.context, &anchor.context)
                     || open.iter().any(|ancestor| !ancestor.layout_claims.covers(&old.layout_claims))))
-                || self.rendered_frame.retained_scene_segments.get(old.scene_segments.clone()).is_none()
+                || !self.rendered_frame.retained_scene_segments.contains_range(&old.scene_segments)
                 || !self.splice_fragment_supported(&prepaint, &old.prepaint_range.start, &paint, &old.paint_range.start)
                 || !self.can_reuse_prepaint(&old.prepaint_range)
                 || !self.can_reuse_paint(&old.paint_range)

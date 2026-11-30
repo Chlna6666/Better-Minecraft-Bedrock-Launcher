@@ -10,6 +10,7 @@
 //! different answer than last frame, no matter how small the elements are.
 
 use super::draw_reuse::{rebase_paint_range, rebase_prepaint_range};
+use super::frame::RecordPages;
 use super::*;
 use crate::layout::{ClaimBlockMap, LayoutClaimBlocks, SpanRelocations};
 
@@ -128,7 +129,7 @@ impl RetainedViewRecord {
     fn own_scene_segment<'a>(
         &self,
         owner: EntityId,
-        segments: &'a [RetainedSceneSegment],
+        segments: &'a RecordPages<RetainedSceneSegment>,
     ) -> Option<&'a RetainedSceneSegment> {
         let range = self.paint_range.start.scene_index..self.paint_range.end.scene_index;
         if range.is_empty() {
@@ -174,9 +175,8 @@ impl<'a> ViewSlotSplice<'a> {
         plan: &'a RecordSplicePlan,
         ancestor_edits: &[(usize, Range<usize>)],
     ) -> Option<Self> {
-        let owners = plan.prepare_owners(
-            &mut old.view_retention_records,
-            &replacement.view_retention_records,
+        let owners = super::frame::RecordOwnerSplice::prepare(
+            plan, &old.view_retention_records, &replacement.view_retention_records,
         )?;
         for (index, (slot, _)) in ancestor_edits.iter().enumerate() {
             if index > 0 && ancestor_edits[index - 1].0 >= *slot {
@@ -191,7 +191,7 @@ impl<'a> ViewSlotSplice<'a> {
         // Membership changes affect a key even if its final index does
         // not move. Holes never own a lookup entry.
         for range in plan.edited_ranges(false) {
-            for slot in &old.view_retention_records[range] {
+            for slot in old.view_retention_records.range(range) {
                 if slot.record.is_some() {
                     lookup_changes.insert(slot.key, None);
                 }
@@ -207,8 +207,9 @@ impl<'a> ViewSlotSplice<'a> {
                 SpliceSource::Retained => (&old.view_retention_records, true),
                 SpliceSource::Replacement => (&replacement.view_retention_records, false),
             };
-            for source_slot in range {
-                let slot = &slots[source_slot];
+            let start = range.start;
+            for (offset, slot) in slots.range(range).enumerate() {
+                let source_slot = start + offset;
                 if let Some(record) = &slot.record {
                     if record.nested.start != source_slot + 1
                         || record.nested.end < record.nested.start
@@ -281,7 +282,7 @@ impl<'a> ViewSlotSplice<'a> {
                 SpliceSource::Replacement => (&replacement.view_retention_records, false),
             };
             if !retained || ambiguous {
-                for (offset, slot) in slots[range.clone()].iter().enumerate() {
+                for (offset, slot) in slots.range(range.clone()).enumerate() {
                     if slot.record.is_none()
                         || (retained && old.view_retentions.get(&slot.key).copied() != Some(usize::MAX))
                     {
@@ -303,7 +304,7 @@ impl<'a> ViewSlotSplice<'a> {
         Some(Self { owners, nested, lookup_changes })
     }
 
-    pub(super) fn adopt(self, old: &mut Frame, replacement: &mut Frame) -> Vec<ViewRecordSlot> {
+    pub(super) fn adopt(self, old: &mut Frame, replacement: &mut Frame) -> RecordPages<ViewRecordSlot> {
         let retired = self.owners.adopt(
             &mut old.view_retention_records,
             &mut replacement.view_retention_records,
@@ -368,8 +369,9 @@ impl<'a> ViewStructureSplice<'a> {
                 SpliceSource::Retained => (&*old, true),
                 SpliceSource::Replacement => (replacement, false),
             };
-            for index in range {
-                let slot = &frame.view_retention_records[index];
+            let start = range.start;
+            for (offset, slot) in frame.view_retention_records.range(range).enumerate() {
+                let index = start + offset;
                 if let Some(record) = &slot.record {
                     let descendants = &record.scene_segments;
                     if descendants.start > descendants.end
@@ -454,7 +456,7 @@ impl<'a> ViewStructureSplice<'a> {
     /// are certified. Keep both retired owner sets until publication.
     pub(super) fn adopt(
         self, old: &mut Frame, replacement: &mut Frame,
-    ) -> (Vec<ViewRecordSlot>, Vec<RetainedSceneSegment>) {
+    ) -> (RecordPages<ViewRecordSlot>, RecordPages<RetainedSceneSegment>) {
         let retired_slots = self.slots.adopt(old, replacement);
         let retired_fragments = self.fragments.adopt(old, replacement);
         for (slot, fragments, scene) in self.coordinates {
@@ -673,11 +675,11 @@ mod boundary_update_tests {
             owner: EntityId::from(key),
             record: Some(record(nested)),
         };
-        old.view_retention_records = vec![
+        old.view_retention_records = [
             slot(1, 1..4), slot(2, 2..2), slot(3, 3..3),
             slot(4, 4..4), slot(5, 5..5),
-        ];
-        replacement.view_retention_records = vec![slot(5, 1..2), slot(6, 2..2)];
+        ].into_iter().collect();
+        replacement.view_retention_records = [slot(5, 1..2), slot(6, 2..2)].into_iter().collect();
         for (index, slot) in old.view_retention_records.iter().enumerate() {
             register_slot(&mut old.view_retentions, slot.key, index);
         }
@@ -719,15 +721,15 @@ mod boundary_update_tests {
             record.paint_range.end.scene_index = scene.end;
             ViewRecordSlot { key, owner: EntityId::from(key), record: Some(record) }
         };
-        old.view_retention_records = vec![
+        old.view_retention_records = [
             slot(1, 1..2, 0..1, 0..2),
             slot(2, 2..2, 0..0, 0..1),
             slot(9, 3..3, 2..2, 2..3),
-        ];
-        replacement.view_retention_records = vec![
+        ].into_iter().collect();
+        replacement.view_retention_records = [
             slot(3, 1..2, 0..1, 0..2),
             slot(4, 2..2, 0..0, 0..1),
-        ];
+        ].into_iter().collect();
         let bounds = old.view_retention_records[0].record.as_ref().unwrap().bounds.scale(1.);
         for (entity, range) in [(2_u64, 0..1), (1, 0..2), (9, 2..3)] {
             old.push_retained_scene_segment(RetainedSceneSegment::new(EntityId::from(entity), bounds, range));
@@ -858,13 +860,14 @@ impl Window {
     /// become gaps; traversal ancestors remain open around their descendants.
     pub(super) fn splice_subtrees(&self, anchor: &RetainedViewRecord) -> Option<Vec<(usize, Option<ViewDirtyScope>)>> {
         let table = &self.rendered_frame.view_retention_records;
-        let entries = table.get(anchor.nested.clone())?;
+        if !table.contains_range(&anchor.nested) { return None; }
+        let entries = table.range(anchor.nested.clone());
         let mut owners = FxHashSet::default();
         let mut ancestors = smallvec::SmallVec::<[usize; 8]>::new();
         let mut result = Vec::new();
         let mut skip_until = anchor.nested.start;
         let mut skipped_clean = false;
-        for (offset, entry) in entries.iter().enumerate() {
+        for (offset, entry) in entries.enumerate() {
             let record = entry.record.as_ref()?;
             let rebuild = record.rebuild.as_ref()?;
             let owner = rebuild.view.entity_id();
@@ -924,7 +927,7 @@ impl Window {
         let owner = record.rebuild.as_ref().expect("validated clean subtree").view.entity_id();
         let slot = self.reserve_view_retention(key, owner);
         self.next_frame.view_retention_records.extend(
-            self.rendered_frame.view_retention_records[record.nested.clone()].iter().map(|entry| {
+            self.rendered_frame.view_retention_records.range(record.nested.clone()).map(|entry| {
                 ViewRecordSlot { key: entry.key, owner: entry.owner, record: None }
             }),
         );
@@ -1031,8 +1034,8 @@ impl Window {
         if record.prepaint_range.start.deferred_draws_index != record.prepaint_range.end.deferred_draws_index
             || record.prepaint_range.start.tooltips_index != record.prepaint_range.end.tooltips_index
             || !record.layout_state_range.iter().all(|range| self.rendered_frame.accessed_element_states.contains(range.clone()))
-            || self.rendered_frame.view_retention_records.get(record.nested.clone()).is_none()
-            || self.rendered_frame.retained_scene_segments.get(record.scene_segments.clone()).is_none()
+            || !self.rendered_frame.view_retention_records.contains_range(&record.nested)
+            || !self.rendered_frame.retained_scene_segments.contains_range(&record.scene_segments)
         {
             miss!(ViewRecords);
         }
@@ -1096,7 +1099,7 @@ impl Window {
         // Reserve nested view positions during prepaint, not paint. Ancestors
         // finish collecting their descendant order before paint begins.
         self.next_frame.view_retention_records.extend(
-            self.rendered_frame.view_retention_records[record.nested.clone()].iter().map(|slot| {
+            self.rendered_frame.view_retention_records.range(record.nested.clone()).map(|slot| {
                 ViewRecordSlot { key: slot.key, owner: slot.owner, record: None }
             }),
         );
@@ -1176,14 +1179,14 @@ impl Window {
         record.layout_state_range.normalize();
         let index = slot.0;
         if let Some(source) = reused {
-            let source_slots = &self.rendered_frame.view_retention_records[source.nested.clone()];
+            let source_slots = self.rendered_frame.view_retention_records.range(source.nested.clone());
             for entry in std::iter::once(&self.next_frame.view_retention_records[index]).chain(source_slots) {
                 self.replayed_view_owners.insert(entry.owner);
                 self.next_frame.scroll_views.carry(entry.key, &self.rendered_frame.scroll_views);
             }
             let source_scene = source.paint_range.start.scene_index..source.paint_range.end.scene_index;
             let target_scene = record.paint_range.start.scene_index..record.paint_range.end.scene_index;
-            for segment in &self.rendered_frame.retained_scene_segments[source.scene_segments.clone()] {
+            for segment in self.rendered_frame.retained_scene_segments.range(source.scene_segments.clone()) {
                 if let Some(scene_range) = rebase_span(&segment.scene_range, &source_scene, &target_scene) {
                     self.next_frame.push_retained_scene_segment(RetainedSceneSegment::new(
                         segment.entity_id, segment.bounds, scene_range,
@@ -1217,7 +1220,7 @@ impl Window {
             ..source.prepaint_range.end.accessed_element_states_index;
         let target_prepaint_states = target_prepaint.start.accessed_element_states_index
             ..target_prepaint.end.accessed_element_states_index;
-        for (offset, entry) in self.rendered_frame.view_retention_records[source.nested.clone()].iter().enumerate() {
+        for (offset, entry) in self.rendered_frame.view_retention_records.range(source.nested.clone()).enumerate() {
             let Some(nested) = entry.record.as_ref() else {
                 continue;
             };
