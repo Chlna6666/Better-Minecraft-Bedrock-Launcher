@@ -26,9 +26,9 @@ fn repeated_entity_keeps_noncontiguous_segment_indices_and_union_bounds() {
     frame.push_retained_scene_segment(segment(2, 10.0));
     frame.push_retained_scene_segment(segment(1, 20.0));
     let entry = &frame.retained_scene_index[&EntityId::from(1_u64)];
-    assert_eq!(entry.first, 0);
-    assert_eq!(entry.last, 2);
-    assert_eq!(frame.retained_scene_segments[0].next_for_entity.unwrap().get() - 1, 2);
+    assert_eq!(frame.retained_scene_segments.position(entry.first), Some(0));
+    assert_eq!(frame.retained_scene_segments.position(entry.last), Some(2));
+    assert_eq!(frame.retained_scene_segments.position(frame.retained_scene_segments[0].next_for_entity.unwrap()).unwrap(), 2);
     assert!(frame.retained_scene_segments[2].next_for_entity.is_none());
     assert_eq!(entry.len(), 2);
     assert_eq!(entry.positions(&frame.retained_scene_segments).collect::<Vec<_>>(), vec![0, 2]);
@@ -76,7 +76,8 @@ fn interleaved_fragments_keep_order_without_per_owner_allocations() {
         assert_eq!(fragments.len(), 64 - i);
     }
     assert!(fragments.next().is_none());
-    assert_eq!(std::mem::size_of::<Entry>(), 3 * std::mem::size_of::<usize>());
+    assert_eq!(std::mem::size_of::<Option<RecordId>>(), 8);
+    assert_eq!(std::mem::size_of::<Entry>(), 24);
 }
 
 #[test]
@@ -113,7 +114,7 @@ fn fragment_splice_relinks_interleaved_owners_and_retires_last_reader() {
     let plan = RecordSplicePlan::new(5, 2, &[(1..2, 0..2), (3..4, 0..0)]).unwrap();
     let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
     assert_eq!(old.retained_scene_index[&EntityId::from(1_u64)].len(), 3);
-    assert_eq!(old.retained_scene_segments[0].next_for_entity.unwrap().get() - 1, 2);
+    assert_eq!(old.retained_scene_segments.position(old.retained_scene_segments[0].next_for_entity.unwrap()).unwrap(), 2);
     let retired = candidate.adopt(&mut old, &mut replacement);
     assert_eq!(retired.len(), 2);
     assert!(replacement.retained_scene_segments.is_empty());
@@ -121,14 +122,14 @@ fn fragment_splice_relinks_interleaved_owners_and_retires_last_reader() {
     assert!(!old.retained_scene_index.contains_key(&EntityId::from(2_u64)));
     assert!(!old.retained_scene_index.contains_key(&EntityId::from(3_u64)));
     let entry = &old.retained_scene_index[&EntityId::from(1_u64)];
-    assert_eq!((entry.first, entry.last, entry.len()), (0, 4, 4));
+    assert_eq!((old.retained_scene_segments.position(entry.first).unwrap(), old.retained_scene_segments.position(entry.last).unwrap(), entry.len()), (0, 4, 4));
     assert_eq!(
         entry.segments(&old.retained_scene_segments)
             .map(|fragment| fragment.scene_range.clone())
             .collect::<Vec<_>>(),
         vec![0..1, 1..2, 3..4, 4..5]
     );
-    assert_eq!(old.retained_scene_index[&EntityId::from(4_u64)].first, 2);
+    assert_eq!(old.retained_scene_index[&EntityId::from(4_u64)].single_position(&old.retained_scene_segments), Some(2));
     assert!(old.retained_scene_segments[4].next_for_entity.is_none());
 }
 
@@ -156,8 +157,8 @@ fn fragment_delta_preserves_stable_prefix_and_coordinate_only_links() {
     let retired = candidate.adopt(&mut old, &mut replacement);
     assert_eq!(retired.len(), 1);
     let entry = &old.retained_scene_index[&EntityId::from(1_u64)];
-    assert_eq!((entry.first, entry.last, entry.len()), (1, 3, 2));
-    assert_eq!(old.retained_scene_segments[1].next_for_entity.unwrap().get() - 1, 3);
+    assert_eq!((old.retained_scene_segments.position(entry.first).unwrap(), old.retained_scene_segments.position(entry.last).unwrap(), entry.len()), (1, 3, 2));
+    assert_eq!(old.retained_scene_segments.position(old.retained_scene_segments[1].next_for_entity.unwrap()).unwrap(), 3);
     assert_eq!(old.retained_scene_segments[3].scene_range, 4..5);
     assert_eq!(old.retained_scene_segments[4].scene_range, 5..6);
     assert!(!old.retained_scene_index.contains_key(&EntityId::from(2_u64)));
@@ -204,7 +205,7 @@ fn nested_fragment_splice_requires_exact_enclosing_fragment_proof() {
     assert_eq!(old.retained_scene_segments[2].scene_range, 0..4);
     assert_eq!(old.retained_scene_segments[3].scene_range, 4..5);
     let entry = &old.retained_scene_index[&EntityId::from(1_u64)];
-    assert_eq!((entry.first, entry.last, entry.len()), (2, 3, 2));
+    assert_eq!((old.retained_scene_segments.position(entry.first).unwrap(), old.retained_scene_segments.position(entry.last).unwrap(), entry.len()), (2, 3, 2));
     assert!(!old.retained_scene_index.contains_key(&EntityId::from(2_u64)));
 }
 
@@ -224,12 +225,47 @@ fn affected_fragment_chains_merge_only_adopted_replacement_positions() {
     }
     let plan = RecordSplicePlan::new(5, 3, &[(2..3, 0..1), (4..4, 2..3)]).unwrap();
     let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
-    assert!(!candidate.affected.contains(&EntityId::from(9_u64)));
+    // The first page is cut, so even the stable prefix needs a new identity.
+    assert!(candidate.affected.contains(&EntityId::from(9_u64)));
     assert!(!candidate.index.contains_key(&EntityId::from(7_u64)));
     let retired = candidate.adopt(&mut old, &mut replacement);
     assert_eq!(retired.len(), 2);
     let entry = &old.retained_scene_index[&EntityId::from(1_u64)];
     assert_eq!(entry.positions(&old.retained_scene_segments).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
-    assert_eq!(old.retained_scene_index[&EntityId::from(8_u64)].first, 5);
+    assert_eq!(old.retained_scene_index[&EntityId::from(8_u64)].single_position(&old.retained_scene_segments), Some(5));
     assert!(!old.retained_scene_index.contains_key(&EntityId::from(7_u64)));
+}
+
+#[test]
+fn complete_suffix_pages_keep_fragment_links_after_variable_splice() {
+    let mut old = frame();
+    let mut replacement = frame();
+    for position in 0..128 {
+        let entity = if position == 96 || position == 112 { 900 } else { position as u64 + 1 };
+        let mut item = segment(entity, position as f32);
+        item.scene_range = position..position + 1;
+        old.push_retained_scene_segment(item);
+    }
+    for position in 0..2 {
+        let mut item = segment(200 + position as u64, position as f32);
+        item.scene_range = position..position + 1;
+        replacement.push_retained_scene_segment(item);
+    }
+    let entity = EntityId::from(900_u64);
+    let first = old.retained_scene_index[&entity].first;
+    let last = old.retained_scene_index[&entity].last;
+    let link = old.retained_scene_segments[96].next_for_entity;
+    let plan = RecordSplicePlan::new(128, 2, &[(33..34, 0..2)]).unwrap();
+    let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
+    assert!(!candidate.affected.contains(&entity));
+    assert!(!candidate.index.contains_key(&entity));
+    assert!(candidate.affected.contains(&EntityId::from(40_u64)));
+    let retired = candidate.adopt(&mut old, &mut replacement);
+    assert_eq!(retired.len(), 1);
+    let entry = &old.retained_scene_index[&entity];
+    assert_eq!((entry.first, entry.last), (first, last));
+    assert_eq!(old.retained_scene_segments[97].next_for_entity, link);
+    assert_eq!(entry.positions(&old.retained_scene_segments).collect::<Vec<_>>(), vec![97, 113]);
+    assert_eq!(entry.segments(&old.retained_scene_segments).map(|item| item.scene_range.clone())
+        .collect::<Vec<_>>(), vec![97..98, 113..114]);
 }

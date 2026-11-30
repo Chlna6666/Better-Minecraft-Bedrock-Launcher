@@ -19,14 +19,14 @@ fn next_page_id() -> u64 {
 /// are internal to the live record store; a replaced slot is re-registered
 /// by its owner even when an equal-length edit preserves the allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct RecordId(u64);
+pub(crate) struct RecordId(std::num::NonZeroU64);
 
 impl RecordId {
-    pub(crate) const AMBIGUOUS: Self = Self(u64::MAX);
+    pub(crate) const AMBIGUOUS: Self = Self(std::num::NonZeroU64::MAX);
 
     fn new(page: u64, offset: usize) -> Self {
         debug_assert!(offset < PAGE_SIZE);
-        Self((page << PAGE_BITS) | offset as u64)
+        Self(std::num::NonZeroU64::new((page << PAGE_BITS) | offset as u64).expect("nonzero page identity"))
     }
 }
 
@@ -71,11 +71,17 @@ impl<T> RecordPages<T> {
         Some(RecordId::new(self.pages[page].id, offset))
     }
 
-    pub(crate) fn position(&self, identity: RecordId) -> Option<usize> {
+    pub(crate) fn resolve(&self, identity: RecordId) -> Option<(usize, &T)> {
         if identity == RecordId::AMBIGUOUS { return None; }
-        let page = self.pages.get(*self.directory.get(&(identity.0 >> PAGE_BITS))?)?;
-        let offset = (identity.0 & SLOT_MASK) as usize;
-        (offset < page.records.len()).then(|| page.end - page.records.len() + offset)
+        let bits = identity.0.get();
+        let page = self.pages.get(*self.directory.get(&(bits >> PAGE_BITS))?)?;
+        let offset = (bits & SLOT_MASK) as usize;
+        let record = page.records.get(offset)?;
+        Some((page.end - page.records.len() + offset, record))
+    }
+
+    pub(crate) fn position(&self, identity: RecordId) -> Option<usize> {
+        self.resolve(identity).map(|(position, _)| position)
     }
 
     pub(crate) fn get(&self, index: usize) -> Option<&T> {

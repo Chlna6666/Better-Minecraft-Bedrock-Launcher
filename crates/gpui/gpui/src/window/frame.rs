@@ -38,7 +38,7 @@ pub(crate) struct RetainedSceneSegment {
     pub(crate) bounds: Bounds<ScaledPixels>,
     pub(crate) scene_range: Range<usize>,
     pub(crate) entity_id: EntityId,
-    next_for_entity: Option<std::num::NonZeroUsize>,
+    next_for_entity: Option<RecordId>,
 }
 
 impl RetainedSceneSegment {

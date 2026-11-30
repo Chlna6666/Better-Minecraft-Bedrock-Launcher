@@ -4,15 +4,15 @@
 
 use super::*;
 
-pub(in crate::window) struct Entry {
-    first: usize,
-    last: usize,
+pub(in crate::window) struct Entry<I = RecordId> {
+    first: I,
+    last: I,
     len: usize,
 }
 
 struct Segments<'a> {
     fragments: &'a RecordPages<RetainedSceneSegment>,
-    next: Option<usize>,
+    next: Option<RecordId>,
     remaining: usize,
 }
 
@@ -20,9 +20,9 @@ impl<'a> Iterator for Segments<'a> {
     type Item = &'a RetainedSceneSegment;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let index = self.next?;
-        let segment = &self.fragments[index];
-        self.next = segment.next_for_entity.map(|index| index.get() - 1);
+        let id = self.next?;
+        let (_, segment) = self.fragments.resolve(id).expect("live fragment identity");
+        self.next = segment.next_for_entity;
         self.remaining -= 1;
         Some(segment)
     }
@@ -39,8 +39,9 @@ impl Entry {
         self.len
     }
 
-    pub(in crate::window) fn single_position(&self) -> Option<usize> {
-        (self.len == 1).then_some(self.first)
+    pub(in crate::window) fn single_position(&self, fragments: &RecordPages<RetainedSceneSegment>) -> Option<usize> {
+        if self.len != 1 { return None; }
+        fragments.position(self.first)
     }
 
     pub(in crate::window) fn segments<'a>(
@@ -62,8 +63,9 @@ impl Entry {
     ) -> impl Iterator<Item = usize> + 'a {
         let mut next = Some(self.first);
         (0..self.len).map_while(move |_| {
-            let index = next?;
-            next = segments[index].next_for_entity.map(|position| position.get() - 1);
+            let id = next?;
+            let (index, segment) = segments.resolve(id).expect("live fragment identity");
+            next = segment.next_for_entity;
             Some(index)
         })
     }
@@ -81,12 +83,12 @@ impl Entry {
     }
 }
 
-/// Append one logical fragment position and return its previous tail.
-fn append(
-    index: &mut FxHashMap<EntityId, Entry>,
+/// Append a fragment identity (or a transient destination position).
+fn append<I: Copy>(
+    index: &mut FxHashMap<EntityId, Entry<I>>,
     entity: EntityId,
-    position: usize,
-) -> Option<usize> {
+    position: I,
+) -> Option<I> {
     let entry = index.entry(entity).or_insert(Entry {
         first: position,
         last: position,
@@ -104,11 +106,13 @@ impl Frame {
         // A replayed fragment may have an old frame-local link. Only the
         // destination frame is allowed to link it to another fragment.
         segment.next_for_entity = None;
-        if let Some(previous) = append(&mut self.retained_scene_index, segment.entity_id, index) {
-            self.retained_scene_segments[previous].next_for_entity =
-                std::num::NonZeroUsize::new(index + 1);
-        }
+        let entity = segment.entity_id;
         self.retained_scene_segments.push(segment);
+        let id = self.retained_scene_segments.identity(index).expect("appended fragment identity");
+        if let Some(previous) = append(&mut self.retained_scene_index, entity, id) {
+            let previous = self.retained_scene_segments.position(previous).expect("live fragment tail");
+            self.retained_scene_segments[previous].next_for_entity = Some(id);
+        }
     }
 }
 
@@ -136,9 +140,9 @@ pub(in crate::window) fn project_retained_segment(
 pub(in crate::window) struct SegmentSplice<'a> {
     owners: RecordOwnerSplice<'a, RetainedSceneSegment>,
     coordinates: Vec<(usize, Range<usize>)>,
-    links: Vec<(usize, Option<std::num::NonZeroUsize>)>,
+    links: Vec<(usize, Option<usize>)>,
     affected: FxHashSet<EntityId>,
-    index: FxHashMap<EntityId, Entry>,
+    index: FxHashMap<EntityId, Entry<usize>>,
 }
 
 #[allow(dead_code)]
@@ -204,9 +208,9 @@ impl<'a> SegmentSplice<'a> {
                     coordinates.push((position, mapped));
                 }
                 // A coordinate-only scene change does not affect the
-                // fragment table's entity links. Membership or slot
-                // relocation does, including predecessor links.
-                if !retained || position != source_index {
+                // fragment table's entity links. Only membership or a
+                // physically cut page invalidates identities, not a shift.
+                if !retained || owners.relocates_identity(source_index) {
                     affected.insert(segment.entity_id);
                 }
                 position += 1;
@@ -220,7 +224,7 @@ impl<'a> SegmentSplice<'a> {
         // their embedded links stay resident in the committed index.
         let mut index = FxHashMap::default();
         index.try_reserve(affected.len()).ok()?;
-        let mut links: Vec<(usize, Option<std::num::NonZeroUsize>)> = Vec::new();
+        let mut links: Vec<(usize, Option<usize>)> = Vec::new();
         // Enumerate only affected owner chains. Old retained positions
         // and entering positions are already monotonic within each source.
         // Merge the two projected chains without walking unrelated fragments.
@@ -246,7 +250,7 @@ impl<'a> SegmentSplice<'a> {
                     (None, None) => break,
                 };
                 if let Some(previous) = previous {
-                    links[previous].1 = std::num::NonZeroUsize::new(position + 1);
+                    links[previous].1 = Some(position);
                 }
                 append(&mut index, entity, position);
                 previous = Some(links.len());
@@ -269,12 +273,20 @@ impl<'a> SegmentSplice<'a> {
             old.retained_scene_segments[position].scene_range = range;
         }
         for (position, next) in self.links {
+            let next = next.map(|position| old.retained_scene_segments.identity(position)
+                .expect("validated destination fragment"));
             old.retained_scene_segments[position].next_for_entity = next;
         }
         for entity in self.affected {
             old.retained_scene_index.remove(&entity);
         }
-        old.retained_scene_index.extend(self.index);
+        for (entity, entry) in self.index {
+            let first = old.retained_scene_segments.identity(entry.first)
+                .expect("validated first fragment");
+            let last = old.retained_scene_segments.identity(entry.last)
+                .expect("validated last fragment");
+            old.retained_scene_index.insert(entity, Entry { first, last, len: entry.len });
+        }
         replacement.retained_scene_index.clear();
         retired
     }

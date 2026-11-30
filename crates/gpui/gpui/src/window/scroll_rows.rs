@@ -1478,7 +1478,7 @@ impl RowRecord {
         let mut fragments = 0..0;
         for (_, owner) in self.content.captured_view_slots() {
             if owner == self.context.owner || owners.contains(&owner) { return None; }
-            let fragment = frame.retained_scene_index.get(&owner)?.single_position()?;
+            let fragment = frame.retained_scene_index.get(&owner)?.single_position(&frame.retained_scene_segments)?;
             let segment = &frame.retained_scene_segments[fragment];
             if segment.scene_range != (self.paint.start.scene_index..self.paint.end.scene_index) {
                 return None;
@@ -3390,7 +3390,7 @@ impl Window {
                         || !frame.dispatch_tree.view_path_reversed(child).any(|id| id == owner)
                     { return Err(Outcome::NestedRetention); }
                     let index = frame.retained_scene_index.get(&child)
-                        .and_then(|entry| entry.single_position()).ok_or(Outcome::Damage)?;
+                        .and_then(|entry| entry.single_position(&frame.retained_scene_segments)).ok_or(Outcome::Damage)?;
                     let fragment = &frame.retained_scene_segments[index];
                     if fragment.scene_range != (marker..marker + 1)
                         || fragment.bounds != previous_bounds
