@@ -762,9 +762,8 @@ pub(super) fn render_download_page(
             ..colors.border
         }));
 
-    // ResourcePack 自己维护真实的左侧分类栏、右侧内容壳和结果列表加载态。
-    // 外层统一骨架只负责游戏和模组，避免把 ResourcePack 整个页面替换掉。
-    let show_loading = active_tab != DownloadTab::ResourcePack
+    // Game and CurseForge own their loading geometry inside their actual list panels.
+    let show_loading = active_tab == DownloadTab::Mod
         && cx.read_global(|state: &DownloadPageState, _cx| {
             loading::should_render_loading(state, active_tab)
         });

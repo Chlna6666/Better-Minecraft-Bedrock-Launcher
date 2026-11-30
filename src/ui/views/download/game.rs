@@ -1,6 +1,5 @@
 use crate::tasks::task_manager::{self, TaskSnapshot};
 use crate::ui::views::tasks::task_stage_text;
-use crate::ui::animation::repeating_linear_motion;
 use crate::ui::components::dropdown::{Dropdown, DropdownOption};
 use crate::ui::components::icon::themed_icon;
 use crate::ui::components::input::{Input, InputState};
@@ -17,11 +16,10 @@ use crate::ui::views::download::{
     DownloadTab, GamePanelObserveSignature, build_game_panel_observe_signature,
 };
 use crate::utils::file_ops;
-use gpui::AnimationExt;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tracing::warn;
 
 use super::common::status_card;
@@ -339,245 +337,59 @@ fn rebuild_game_panel_render_cache(
     }
 }
 
-fn render_game_loading_placeholder(colors: &ThemeColors, row_count: usize) -> Div {
-    let skeleton_bar = |width: Pixels, height: Pixels| {
-        div()
-            .w(width)
-            .h(height)
-            .rounded(px(crate::ui::theme::tokens::radius::FULL))
-            .bg(Hsla {
-                a: 0.08,
-                ..colors.text_secondary
-            })
-    };
-
-    let skeleton_shimmer = || {
-        div()
-            .absolute()
-            .top(px(0.))
-            .bottom(px(0.))
-            .left(px(-160.0))
-            .w(px(120.))
-            .bg(Hsla {
-                a: 0.24,
-                ..colors.surface
-            })
-            .with_visual_animation(
-                "game-skeleton-shimmer",
-                repeating_linear_motion(Duration::from_millis(1400)).with_property(
-                    AnimationProperty::translation(Point::default(), point(px(420.0), px(0.0))),
-                ),
-            )
-            .expect("animation declares presentation properties")
-            .into_any_element()
-    };
-
-    let skeleton_row = || {
-        div()
-            .w_full()
-            .min_h(px(77.))
-            .rounded(px(crate::ui::theme::tokens::radius::MD))
-            .px(px(16.))
-            .py(px(14.))
-            .relative()
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .flex_1()
-                    .min_w(px(0.))
-                    .child(skeleton_bar(px(240.), px(16.)))
-                    .child(skeleton_bar(px(340.), px(10.)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(skeleton_bar(px(68.), px(10.)))
-                            .child(skeleton_bar(px(96.), px(12.))),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(skeleton_bar(px(78.), px(16.)))
-                    .child(
-                        div()
-                            .w(px(88.))
-                            .h(px(28.))
-                            .rounded(px(crate::ui::theme::tokens::radius::FULL))
-                            .bg(Hsla {
-                                a: 0.10,
-                                ..colors.accent
-                            }),
-                    ),
-            )
-            .child(skeleton_shimmer())
-    };
-
-    let row_count = row_count.clamp(4, 8);
-
-    let mut placeholder = div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .min_h(px(0.))
-        .min_w(px(0.))
-        .p(px(18.))
-        .gap(px(12.));
-
-    for _ in 0..row_count {
-        placeholder = placeholder.child(skeleton_row());
-    }
-
-    placeholder
-}
-
 fn stable_game_row_element_id(package_id: &SharedString) -> u64 {
     render_fingerprint(package_id)
 }
 
-fn render_loading_placeholder(colors: &ThemeColors, state: &DownloadPageState) -> Div {
-    let skeleton_bar = |width: Pixels, height: Pixels| {
-        div()
-            .w(width)
-            .h(height)
-            .rounded(px(crate::ui::theme::tokens::radius::FULL))
-            .bg(Hsla {
-                a: 0.10,
-                ..colors.text_secondary
-            })
+fn render_loading_placeholder(
+    colors: &ThemeColors,
+    state: &DownloadPageState,
+    window_height: Pixels,
+) -> Div {
+    use super::loading::{skeleton_count, skeleton_text, static_block};
+    use crate::ui::theme::tokens::radius;
+
+    let bar = |width, height| {
+        static_block(px(width), px(height), px(radius::FULL), colors.text_secondary, 0.10)
     };
-
-    let skeleton_shimmer = || {
-        div()
-            .absolute()
-            .top(px(0.))
-            .bottom(px(0.))
-            .left(px(-160.0))
-            .w(px(120.))
-            .bg(Hsla {
-                a: 0.24,
-                ..colors.surface
-            })
-            .with_visual_animation(
-                "game-skeleton-shimmer-aligned",
-                repeating_linear_motion(Duration::from_millis(1400)).with_property(
-                    AnimationProperty::translation(Point::default(), point(px(420.0), px(0.0))),
-                ),
-            )
-            .expect("animation declares presentation properties")
-            .into_any_element()
-    };
-
-    let skeleton_row = || {
-        div()
-            .w_full()
-            .h(px(76.))
-            .px(px(24.))
-            .py(px(12.))
-            .relative()
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .justify_between()
-            .bg(Hsla {
-                a: 0.0,
-                ..colors.surface
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(0.))
-                    .min_w(px(0.))
-                    .flex_1()
-                    .child(
-                        div().w(px(64.)).flex().items_center().child(
-                            div()
-                                .w(px(42.))
-                                .h(px(42.))
-                                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                                .bg(Hsla {
-                                    a: 0.12,
-                                    ..colors.surface
-                                }),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .pr(px(16.))
-                            .flex()
-                            .flex_col()
-                            .justify_center()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.))
-                                    .child(skeleton_bar(px(240.), px(16.)))
-                                    .child(
-                                        div()
-                                            .w(px(74.))
-                                            .h(px(20.))
-                                            .rounded(px(crate::ui::theme::tokens::radius::SM))
-                                            .bg(Hsla {
-                                                a: 0.08,
-                                                ..colors.text_secondary
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(skeleton_bar(px(68.), px(10.)))
-                                    .child(skeleton_bar(px(96.), px(12.))),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(skeleton_bar(px(78.), px(16.)))
-                    .child(
-                        div()
-                            .w(px(88.))
-                            .h(px(28.))
-                            .rounded(px(crate::ui::theme::tokens::radius::FULL))
-                            .bg(Hsla {
-                                a: 0.12,
-                                ..colors.accent
-                            }),
-                    ),
-            )
-            .child(skeleton_shimmer())
-    };
-
-    let row_count = state.page_size.max(1).min(8) as usize;
-
-    let rows = (0..row_count)
-        .map(|_| {
-            div().child(skeleton_row()).child(div().h(px(1.)).bg(Hsla {
-                a: 0.06,
-                ..colors.border
-            }))
-        })
-        .collect::<Vec<_>>();
+    let rows = (0..skeleton_count(window_height, GAME_ROW_PITCH_PX, state.page_size.max(1) as usize))
+        .map(|row| {
+            div()
+                .w_full()
+                .h(px(GAME_ROW_PITCH_PX))
+                .flex_none()
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(GAME_ROW_PITCH_PX - 12.))
+                        .flex_none()
+                        .px(px(20.))
+                        .py(px(12.))
+                        .rounded(px(radius::SM))
+                        .border_1()
+                        .border_color(Hsla { a: 0.14, ..colors.border })
+                        .bg(Hsla { a: 0.45, ..colors.surface })
+                        .flex()
+                        .items_center()
+                        .child(div().w(px(64.)).flex_none().child(static_block(
+                            px(42.), px(42.), px(radius::SM), colors.text_secondary, 0.10,
+                        )))
+                        .child(skeleton_text(
+                            SharedString::from(format!("game-loading-text-{row}")),
+                            div().flex_1().min_w(px(0.)).overflow_hidden().pr(px(16.))
+                                .flex().flex_col().gap(px(6.))
+                                .child(div().flex().gap(px(10.)).items_center()
+                                    .child(bar(160., 16.)).child(bar(68., 20.)))
+                                .child(div().flex().gap(px(8.)).items_center()
+                                    .child(bar(68., 10.)).child(bar(96., 10.))),
+                        ))
+                        .child(div().flex().flex_none().gap(px(10.)).items_center()
+                            .child(bar(78., 14.))
+                            .child(static_block(
+                                px(88.), px(28.), px(radius::FULL), colors.accent, 0.10,
+                            ))),
+                )
+        });
 
     div()
         .size_full()
@@ -587,47 +399,21 @@ fn render_loading_placeholder(colors: &ThemeColors, state: &DownloadPageState) -
         .min_w(px(0.))
         .child(
             div()
-                .id("download-game-rows-scroll")
                 .flex_1()
                 .min_h(px(0.))
                 .min_w(px(0.))
-                .overflow_y_scroll()
-                .scrollbar_width(px(0.))
-                .track_scroll(&state.game_rows_scroll)
-                .child(div().flex().flex_col().min_w(px(0.)).children(rows)),
-        )
-        .child(
-            div()
+                .overflow_hidden()
+                .px(px(20.))
+                .py(px(16.))
                 .flex()
                 .flex_col()
-                .child(div().h(px(1.)).bg(Hsla {
-                    a: 0.12,
-                    ..colors.border
-                }))
-                .child(
-                    div()
-                        .px(px(14.))
-                        .py(px(11.))
-                        .bg(Hsla {
-                            a: 0.30,
-                            ..colors.surface
-                        })
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(32.))
-                                .rounded(px(crate::ui::theme::tokens::radius::MD))
-                                .bg(Hsla {
-                                    a: 0.08,
-                                    ..colors.text_secondary
-                                }),
-                        ),
-                ),
+                .children(rows),
         )
+        .child(div().flex_none().h(px(55.)).bg(Hsla { a: 0.30, ..colors.surface }))
 }
 
 pub(super) fn render_game_panel(
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut App,
     colors: &ThemeColors,
     icon_cache: &Entity<BoundedImageCache>,
@@ -650,8 +436,10 @@ pub(super) fn render_game_panel(
         .min_h(px(0.))
         .min_w(px(0.));
 
-    if (state.loading || state.force_refresh_next) && state.versions.is_empty() {
-        return panel.child(render_loading_placeholder(colors, state));
+    if state.versions.is_empty()
+        && ((state.loading || state.force_refresh_next) || (!state.loaded && state.error.is_none()))
+    {
+        return panel.child(render_loading_placeholder(colors, state, window.bounds().size.height));
     }
 
     if let Some(err) = state.error.clone().filter(|_| state.versions.is_empty()) {

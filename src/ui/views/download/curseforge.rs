@@ -1,4 +1,3 @@
-use crate::ui::animation::repeating_linear_motion;
 use crate::ui::components::dropdown::{Dropdown, DropdownOption};
 use crate::ui::components::html_renderer::render_document;
 use crate::ui::components::icon::themed_icon;
@@ -1472,7 +1471,7 @@ fn render_sidebar(
 }
 
 fn render_content(
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut App,
     colors: &ThemeColors,
     results_list: &Entity<ResultsListView>,
@@ -1480,112 +1479,6 @@ fn render_content(
 ) -> Div {
     let state = cx.global::<DownloadPageState>();
     let i18n = cx.global::<I18n>();
-    let skeleton_bar = |width: Pixels, height: Pixels| {
-        div()
-            .w(width)
-            .h(height)
-            .rounded(px(crate::ui::theme::tokens::radius::FULL))
-            .bg(Hsla {
-                a: 0.08,
-                ..colors.text_secondary
-            })
-    };
-
-    let skeleton_shimmer = || {
-        div()
-            .absolute()
-            .top(px(0.))
-            .bottom(px(0.))
-            .left(px(-180.0))
-            .w(px(140.))
-            .bg(Hsla {
-                a: 0.24,
-                ..colors.surface
-            })
-            .with_visual_animation(
-                "curseforge-skeleton-shimmer",
-                repeating_linear_motion(Duration::from_millis(1400)).with_property(
-                    AnimationProperty::translation(Point::default(), point(px(440.0), px(0.0))),
-                ),
-            )
-            .expect("animation declares presentation properties")
-            .into_any_element()
-    };
-
-    let _skeleton_card = || {
-        div()
-            .w_full()
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .bg(Hsla {
-                a: 0.90,
-                ..colors.surface
-            })
-            .border_1()
-            .border_color(Hsla {
-                a: 0.10,
-                ..colors.border
-            })
-            .px(px(12.))
-            .py(px(10.))
-            .relative()
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .w(px(42.))
-                    .h(px(42.))
-                    .rounded(px(crate::ui::theme::tokens::radius::MD))
-                    .bg(Hsla {
-                        a: 0.10,
-                        ..colors.text_secondary
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(skeleton_bar(px(250.), px(14.)))
-                    .child(skeleton_bar(px(420.), px(10.)))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .min_w(px(0.))
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .child(skeleton_bar(px(112.), px(10.)))
-                                    .child(skeleton_bar(px(84.), px(18.)))
-                                    .child(skeleton_bar(px(76.), px(10.))),
-                            )
-                            .child(skeleton_bar(px(90.), px(10.))),
-                    ),
-            )
-            .child(
-                div()
-                    .w(px(92.))
-                    .h(px(32.))
-                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                    .bg(Hsla {
-                        a: 0.10,
-                        ..colors.accent
-                    }),
-            )
-            .child(skeleton_shimmer())
-    };
-
     let shell = |child: Div| {
         child
             .size_full()
@@ -1657,7 +1550,11 @@ fn render_content(
                 .text_color(colors.accent)
                 .child(if state.curseforge_results_error.is_some() || state.curseforge_error.is_some() {
                     t!("DownloadPage.load_error", error = "")
-                } else if state.curseforge_results_loading || state.curseforge_loading {
+                } else if state.curseforge_results_loading
+                    || state.curseforge_loading
+                    || state.curseforge_pending_page_index.is_some()
+                    || show_initial_loading
+                {
                     t!("common.loading")
                 } else {
                     t!("CurseForge.updated")
@@ -1873,7 +1770,7 @@ fn render_content(
         .min_h(px(0.))
         .overflow_hidden()
         .child(if show_initial_loading {
-            render_aligned_placeholder(colors, state).into_any_element()
+            render_aligned_placeholder(colors, state, window.bounds().size.height).into_any_element()
         } else {
             results_list.clone().into_any_element()
         });
@@ -2032,7 +1929,7 @@ fn render_results_list(
 
     if results_loading && !has_cached_cards {
         let state = cx.global::<DownloadPageState>();
-        return render_aligned_placeholder(colors, state);
+        return render_aligned_placeholder(colors, state, window.bounds().size.height);
     }
 
     if let Some(err) = results_error.as_ref().filter(|_| !has_cached_cards) {
@@ -2094,11 +1991,7 @@ fn render_results_list(
         // actions until the requested filter/page has committed.
         content = content.child(div().absolute().inset_0().occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(div().absolute().top(px(8.)).right(px(16.))
-                .px(px(10.)).py(px(5.)).rounded(px(6.))
-                .bg(colors.surface).text_color(colors.text_secondary)
-                .text_size(px(12.)).child(t!("common.loading"))));
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()));
     } else if let Some(error) = results_error.as_ref() {
         content = content.child(div().absolute().bottom_0().left_0().right_0()
             .child(super::loading::refresh_error(colors, t!("CurseForge.load_failed", error = error))));

@@ -4,22 +4,13 @@ use gpui::{AnimationExt as _, *};
 use std::f32::consts::TAU;
 use std::time::Duration;
 
-const GAME_SHIMMER_DURATION: Duration = Duration::from_millis(1200);
-const RESOURCE_SWEEP_DURATION: Duration = Duration::from_millis(1550);
 const MOD_PULSE_DURATION: Duration = Duration::from_millis(1050);
 
-const GAME_ROW_HEIGHT: f32 = 76.0;
-const RESOURCE_ROW_HEIGHT: f32 = 84.0;
 const MOD_CARD_HEIGHT: f32 = 160.0;
 
 pub(super) fn should_render_loading(state: &DownloadPageState, tab: DownloadTab) -> bool {
     match tab {
-        DownloadTab::Plugin => false,
-        DownloadTab::Game => !state.loaded && state.error.is_none() && state.versions.is_empty(),
-        DownloadTab::ResourcePack => {
-            (!state.curseforge_loaded && state.curseforge_loading)
-                || (state.curseforge_results_loading && state.curseforge_mods.is_empty())
-        }
+        DownloadTab::Plugin | DownloadTab::Game | DownloadTab::ResourcePack => false,
         DownloadTab::Mod => {
             if state.levilauncher_selected_loader == "native" {
                 !state.native_mods_loaded && state.native_mods_error.is_none()
@@ -35,7 +26,7 @@ fn visible_count(viewport_height: Pixels, pitch: f32, min: usize, max: usize) ->
     ((height / pitch).ceil() as usize).clamp(min, max)
 }
 
-fn static_block(width: Pixels, height: Pixels, radius: Pixels, color: Hsla, alpha: f32) -> Div {
+pub(super) fn static_block(width: Pixels, height: Pixels, radius: Pixels, color: Hsla, alpha: f32) -> Div {
     div()
         .w(width)
         .h(height)
@@ -43,99 +34,42 @@ fn static_block(width: Pixels, height: Pixels, radius: Pixels, color: Hsla, alph
         .bg(Hsla { a: alpha, ..color })
 }
 
-fn game_shimmer_block(
-    id: SharedString,
-    width: Pixels,
-    height: Pixels,
-    radius: Pixels,
-    colors: &ThemeColors,
-    accent: bool,
-    phase: f32,
-) -> AnyElement {
-    let base_color = if accent {
-        colors.accent
-    } else {
-        colors.text_secondary
-    };
-    let start = -0.42f32;
-    let end = 1.10f32;
-    let travel = width * (end - start);
-    let band_width = width * 0.32;
-    let phase_offset = travel * phase.rem_euclid(1.0);
-    let first_left = width * start + phase_offset;
-    let band_color = Hsla {
-        a: if accent { 0.14 } else { 0.19 },
-        ..colors.text_primary
-    };
-    let band = |left: Pixels| {
-        div()
-            .absolute()
-            .top(px(0.0))
-            .bottom(px(0.0))
-            .left(left)
-            .w(band_width)
-            .rounded(radius)
-            .bg(band_color)
-    };
-
-    // Two identical bands one period apart make the phase offset periodic. At the repeat boundary
-    // the visible band is exchanged with its twin, so the renderer can own one linear translation
-    // without a layout-side `(t + phase).fract()` callback on every frame.
-    let bands = div()
-        .absolute()
-        .inset_0()
-        .child(band(first_left))
-        .child(band(first_left - travel))
-        .with_visual_animation(
-            id,
-            Animation::new(GAME_SHIMMER_DURATION)
-                .repeat()
-                .with_property(AnimationProperty::translation(
-                    Point::default(),
-                    point(travel, px(0.0)),
-                )),
-        )
-        .expect("animation declares presentation properties");
-
-    div()
-        .w(width)
-        .h(height)
-        .rounded(radius)
-        .bg(Hsla {
-            a: if accent { 0.10 } else { 0.075 },
-            ..base_color
-        })
-        .relative()
-        .overflow_hidden()
-        .child(bands)
-        .into_any_element()
+/// Bound placeholder work by the current window and the requested page size.
+/// The window is a conservative upper bound before the list has a measured scroll extent.
+pub(super) fn skeleton_count(window_height: Pixels, pitch: f32, page_size: usize) -> usize {
+    let height = (window_height / px(1.)).max(0.);
+    ((height / pitch.max(1.)).ceil() as usize).max(1).min(page_size)
 }
 
-fn resource_sweep(id: SharedString, colors: &ThemeColors, row_width: Pixels) -> AnyElement {
-    let start = -0.24f32;
-    let end = 1.08f32;
-    let travel = row_width * (end - start);
-    div()
-        .absolute()
-        .top(px(0.0))
-        .bottom(px(0.0))
-        .left(row_width * start)
-        .w(row_width * 0.20)
-        .bg(Hsla {
-            a: 0.085,
-            ..colors.text_primary
-        })
+/// Only text placeholders pulse; thumbnails and action slots remain static.
+pub(super) fn skeleton_text(id: SharedString, content: Div) -> AnyElement {
+    if crate::core::ui_prefs::reduced_motion() {
+        return content.into_any_element();
+    }
+    content
         .with_visual_animation(
             id,
-            Animation::new(RESOURCE_SWEEP_DURATION)
+            Animation::new(Duration::from_millis(1400))
                 .repeat()
-                .with_property(AnimationProperty::translation(
-                    Point::default(),
-                    point(travel, px(0.0)),
-                )),
+                .with_easing(|t| (0.5 - 0.5 * (TAU * t).cos()).clamp(0.0, 1.0))
+                .with_property(AnimationProperty::opacity(0.70, 1.0)),
         )
         .expect("animation declares presentation properties")
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::skeleton_count;
+    use gpui::px;
+
+    #[test]
+    fn skeleton_count_covers_initial_and_resized_windows() {
+        assert_eq!(skeleton_count(px(600.), 84., 12), 8);
+        assert_eq!(skeleton_count(px(1080.), 84., 12), 12);
+        assert_eq!(skeleton_count(px(600.), 96., 2), 2);
+        assert_eq!(skeleton_count(px(0.), 84., 12), 1);
+    }
 }
 
 fn mod_pulse_block(
@@ -174,418 +108,6 @@ fn mod_pulse_block(
         )
         .expect("animation declares presentation properties")
         .into_any_element()
-}
-
-fn render_game_loading(colors: &ThemeColors, viewport_height: Pixels) -> Div {
-    let row_count = visible_count(viewport_height, GAME_ROW_HEIGHT + 1.0, 4, 8);
-    let rows = (0..row_count)
-        .map(|row| {
-            let id = |name: &str| SharedString::from(format!("game-loading-{row}-{name}"));
-            div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(GAME_ROW_HEIGHT))
-                        .px(px(24.0))
-                        .py(px(12.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .min_w(px(0.0))
-                                .flex_1()
-                                .child(div().w(px(64.0)).child(game_shimmer_block(
-                                    id("icon"),
-                                    px(42.0),
-                                    px(42.0),
-                                    px(crate::ui::theme::tokens::radius::SM),
-                                    colors,
-                                    false,
-                                    0.00,
-                                )))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .pr(px(16.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(10.0))
-                                                .child(game_shimmer_block(
-                                                    id("title"),
-                                                    px(240.0),
-                                                    px(15.0),
-                                                    px(crate::ui::theme::tokens::radius::FULL),
-                                                    colors,
-                                                    false,
-                                                    0.04,
-                                                ))
-                                                .child(game_shimmer_block(
-                                                    id("badge"),
-                                                    px(72.0),
-                                                    px(20.0),
-                                                    px(crate::ui::theme::tokens::radius::SM),
-                                                    colors,
-                                                    false,
-                                                    0.08,
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .child(game_shimmer_block(
-                                                    id("meta-a"),
-                                                    px(68.0),
-                                                    px(10.0),
-                                                    px(crate::ui::theme::tokens::radius::FULL),
-                                                    colors,
-                                                    false,
-                                                    0.12,
-                                                ))
-                                                .child(game_shimmer_block(
-                                                    id("meta-b"),
-                                                    px(96.0),
-                                                    px(10.0),
-                                                    px(crate::ui::theme::tokens::radius::FULL),
-                                                    colors,
-                                                    false,
-                                                    0.16,
-                                                )),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(game_shimmer_block(
-                                    id("status"),
-                                    px(78.0),
-                                    px(14.0),
-                                    px(crate::ui::theme::tokens::radius::FULL),
-                                    colors,
-                                    false,
-                                    0.20,
-                                ))
-                                .child(game_shimmer_block(
-                                    id("action"),
-                                    px(88.0),
-                                    px(28.0),
-                                    px(crate::ui::theme::tokens::radius::FULL),
-                                    colors,
-                                    true,
-                                    0.24,
-                                )),
-                        ),
-                )
-                .child(div().h(px(1.0)).bg(Hsla {
-                    a: 0.055,
-                    ..colors.border
-                }))
-                .into_any_element()
-        })
-        .collect::<Vec<_>>();
-
-    div()
-        .size_full()
-        .min_h(px(0.0))
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .children(rows)
-}
-
-fn render_resource_sidebar_loading(colors: &ThemeColors) -> Div {
-    let rows = (0..8)
-        .map(|index| {
-            div()
-                .w_full()
-                .h(px(36.0))
-                .px(px(12.0))
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .child(static_block(
-                    px(18.0),
-                    px(18.0),
-                    px(crate::ui::theme::tokens::radius::XS),
-                    colors.text_secondary,
-                    0.065,
-                ))
-                .child(static_block(
-                    px(92.0 + (index % 3) as f32 * 12.0),
-                    px(11.0),
-                    px(crate::ui::theme::tokens::radius::FULL),
-                    colors.text_secondary,
-                    0.060,
-                ))
-                .into_any_element()
-        })
-        .collect::<Vec<_>>();
-
-    div()
-        .size_full()
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.12,
-            ..colors.border
-        })
-        .bg(Hsla {
-            a: 0.45,
-            ..colors.settings_field_bg
-        })
-        .p(px(10.0))
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(static_block(
-            px(42.0),
-            px(10.0),
-            px(crate::ui::theme::tokens::radius::FULL),
-            colors.text_secondary,
-            0.055,
-        ))
-        .child(div().flex().flex_col().gap(px(2.0)).children(rows))
-}
-
-fn render_resource_loading(
-    colors: &ThemeColors,
-    viewport_height: Pixels,
-    viewport_width: Pixels,
-) -> Div {
-    // ResourcePack 的真实布局由左侧 220px 分类栏和右侧 CurseForge 内容壳组成。
-    // 加载态必须保留这层结构，只替换右侧结果列表，不能把骨架铺满整个页面。
-    let list_height = (viewport_height - px(170.0)).max(px(RESOURCE_ROW_HEIGHT));
-    let row_count = visible_count(list_height, RESOURCE_ROW_HEIGHT, 3, 8);
-    // outer padding 24 + gap 20 + sidebar 220 + result-list horizontal padding 24
-    let resource_row_width = (viewport_width - px(288.0)).max(px(320.0));
-    let rows = (0..row_count)
-        .map(|row| {
-            div()
-                .w_full()
-                .h(px(78.0))
-                .min_h(px(78.0))
-                .rounded(px(crate::ui::theme::tokens::radius::MD))
-                .bg(Hsla {
-                    a: 0.16,
-                    ..colors.surface
-                })
-                .px(px(12.0))
-                .py(px(9.0))
-                .relative()
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .child(static_block(
-                    px(42.0),
-                    px(42.0),
-                    px(crate::ui::theme::tokens::radius::SM),
-                    colors.text_secondary,
-                    0.085,
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(static_block(
-                            px(220.0),
-                            px(13.0),
-                            px(crate::ui::theme::tokens::radius::FULL),
-                            colors.text_secondary,
-                            0.095,
-                        ))
-                        .child(static_block(
-                            px(360.0),
-                            px(11.0),
-                            px(crate::ui::theme::tokens::radius::FULL),
-                            colors.text_secondary,
-                            0.070,
-                        ))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .child(static_block(
-                                    px(120.0),
-                                    px(10.0),
-                                    px(crate::ui::theme::tokens::radius::FULL),
-                                    colors.text_secondary,
-                                    0.070,
-                                ))
-                                .child(static_block(
-                                    px(80.0),
-                                    px(10.0),
-                                    px(crate::ui::theme::tokens::radius::FULL),
-                                    colors.text_secondary,
-                                    0.070,
-                                ))
-                                .child(static_block(
-                                    px(92.0),
-                                    px(10.0),
-                                    px(crate::ui::theme::tokens::radius::FULL),
-                                    colors.text_secondary,
-                                    0.070,
-                                )),
-                        ),
-                )
-                .child(static_block(
-                    px(92.0),
-                    px(30.0),
-                    px(crate::ui::theme::tokens::radius::SM),
-                    colors.accent,
-                    0.095,
-                ))
-                // Sweep 只存在于右侧真实结果卡内部，所有卡从左向右同步移动。
-                .child(resource_sweep(
-                    SharedString::from(format!("resource-loading-card-sweep-{row}")),
-                    colors,
-                    resource_row_width,
-                ))
-                .into_any_element()
-        })
-        .collect::<Vec<_>>();
-
-    let right_shell = div()
-        .size_full()
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.06,
-            ..colors.border
-        })
-        .bg(Hsla {
-            a: 0.85,
-            ..colors.surface
-        })
-        .overflow_hidden()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .flex_none()
-                .m(px(12.0))
-                .rounded(px(crate::ui::theme::tokens::radius::MD))
-                .bg(Hsla {
-                    a: 0.78,
-                    ..colors.surface
-                })
-                .border_1()
-                .border_color(Hsla {
-                    a: 0.06,
-                    ..colors.border
-                })
-                .px(px(12.0))
-                .py(px(10.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .min_w(px(0.0))
-                        .flex_1()
-                        .child(static_block(
-                            px(86.0),
-                            px(16.0),
-                            px(crate::ui::theme::tokens::radius::FULL),
-                            colors.text_secondary,
-                            0.075,
-                        ))
-                        .child(static_block(
-                            px(82.0),
-                            px(24.0),
-                            px(crate::ui::theme::tokens::radius::FULL),
-                            colors.text_secondary,
-                            0.055,
-                        ))
-                        .child(static_block(
-                            px(64.0),
-                            px(24.0),
-                            px(crate::ui::theme::tokens::radius::FULL),
-                            colors.text_secondary,
-                            0.055,
-                        )),
-                )
-                .child(static_block(
-                    px(72.0),
-                    px(28.0),
-                    px(crate::ui::theme::tokens::radius::FULL),
-                    colors.accent,
-                    0.075,
-                )),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex_1()
-                .min_h(px(0.0))
-                .overflow_hidden()
-                .px(px(12.0))
-                .py(px(12.0))
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .children(rows),
-        )
-        // 分页加载态不绘制任何占位控件/动画，只保留正式 footer 的高度，
-        // 避免数据完成后 footer 出现导致列表区域整体跳动。
-        .child(div().flex_none().h(px(56.0)).bg(Hsla {
-            a: 0.30,
-            ..colors.surface
-        }));
-
-    div()
-        .size_full()
-        .min_h(px(0.0))
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .flex()
-        .gap(px(20.0))
-        .p(px(12.0))
-        .child(
-            div()
-                .w(px(220.0))
-                .flex_none()
-                .min_h(px(0.0))
-                .overflow_hidden()
-                .child(render_resource_sidebar_loading(colors)),
-        )
-        .child(
-            div()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .flex_1()
-                .overflow_hidden()
-                .child(right_shell),
-        )
 }
 
 fn render_mod_loading(colors: &ThemeColors, viewport_height: Pixels) -> Div {
@@ -792,17 +314,8 @@ struct DownloadLoadingPlaceholder {
 }
 
 impl RenderOnce for DownloadLoadingPlaceholder {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        match cx.global::<DownloadPageState>().tab {
-            DownloadTab::Game => render_game_loading(&self.colors, self.viewport_height),
-            DownloadTab::ResourcePack => render_resource_loading(
-                &self.colors,
-                self.viewport_height,
-                window.bounds().size.width,
-            ),
-            DownloadTab::Mod => render_mod_loading(&self.colors, self.viewport_height),
-            DownloadTab::Plugin => div(),
-        }
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        render_mod_loading(&self.colors, self.viewport_height)
     }
 }
 

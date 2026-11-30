@@ -1,5 +1,4 @@
 use super::*;
-use crate::ui::animation::repeating_linear_motion;
 use gpui::{BoundedImageCache, BoundedImageCacheConfig, Task};
 use std::collections::HashSet;
 
@@ -322,433 +321,57 @@ pub(crate) fn render_result_logo_placeholder(colors: ThemeColors) -> AnyElement 
         .into_any_element()
 }
 
-fn skeleton_block(
-    id: SharedString,
-    colors: &ThemeColors,
-    width: Pixels,
-    height: Pixels,
-    radius: Pixels,
-    color: Hsla,
-    base_alpha: f32,
-    highlight_alpha: f32,
-) -> AnyElement {
-    const START: f32 = -0.46;
-    const END: f32 = 1.10;
-    const BAND_WIDTH: f32 = 0.34;
-
-    let highlight = div()
-        .absolute()
-        .top(px(0.))
-        .bottom(px(0.))
-        .left(relative(START))
-        .w(relative(BAND_WIDTH))
-        .rounded(radius)
-        .bg(Hsla {
-            a: highlight_alpha,
-            ..colors.text_primary
-        })
-        .with_visual_animation(
-            id,
-            repeating_linear_motion(Duration::from_millis(1250)).with_property(
-                AnimationProperty::relative_translation(
-                    Point::default(),
-                    point((END - START) / BAND_WIDTH, 0.0),
-                ),
-            ),
-        )
-        .expect("animation declares presentation properties");
-
-    div()
-        .w(width)
-        .h(height)
-        .rounded(radius)
-        .bg(Hsla {
-            a: base_alpha,
-            ..color
-        })
-        .relative()
-        .overflow_hidden()
-        .child(highlight)
-        .into_any_element()
-}
-
-fn skeleton_bar(
-    colors: &ThemeColors,
-    row: usize,
-    name: &str,
-    width: Pixels,
-    height: Pixels,
-) -> AnyElement {
-    skeleton_block(
-        SharedString::from(format!("curseforge-results-loading-{row}-{name}")),
-        colors,
-        width,
-        height,
-        px(crate::ui::theme::tokens::radius::FULL),
-        colors.text_secondary,
-        0.070,
-        0.17,
-    )
-}
-
-fn skeleton_card(colors: &ThemeColors, row: usize) -> Div {
-    div()
-        .w_full()
-        .h(px(78.))
-        .min_h(px(78.))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .px(px(12.))
-        .py(px(9.))
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .child(skeleton_block(
-            SharedString::from(format!("curseforge-results-loading-{row}-icon")),
-            colors,
-            px(42.),
-            px(42.),
-            px(crate::ui::theme::tokens::radius::SM),
-            colors.text_secondary,
-            0.080,
-            0.18,
-        ))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(skeleton_bar(colors, row, "title", px(220.), px(13.)))
-                .child(skeleton_bar(colors, row, "summary", px(360.), px(11.)))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .child(skeleton_bar(colors, row, "meta-author", px(120.), px(10.)))
-                        .child(skeleton_bar(colors, row, "meta-tag", px(80.), px(10.)))
-                        .child(skeleton_bar(
-                            colors,
-                            row,
-                            "meta-downloads",
-                            px(92.),
-                            px(10.),
-                        )),
-                ),
-        )
-        .child(skeleton_block(
-            SharedString::from(format!("curseforge-results-loading-{row}-action")),
-            colors,
-            px(92.),
-            px(30.),
-            px(crate::ui::theme::tokens::radius::SM),
-            colors.accent,
-            0.090,
-            0.15,
-        ))
-}
-
 fn skeleton_row(colors: &ThemeColors, row: usize) -> Div {
+    use crate::ui::theme::tokens::radius;
+    use crate::ui::views::download::loading::{skeleton_text, static_block};
+
+    let bar = |width, height| {
+        static_block(px(width), px(height), px(radius::FULL), colors.text_secondary, 0.10)
+    };
     div()
         .w_full()
         .h(px(super::RESULT_CARD_PITCH_PX))
-        .min_h(px(super::RESULT_CARD_PITCH_PX))
-        .flex()
-        .items_start()
-        .child(skeleton_card(colors, row))
-}
-
-pub(crate) fn render_loading_placeholder(colors: &ThemeColors) -> Div {
-    let skeleton_bar = |width: Pixels, height: Pixels| {
-        div()
-            .w(width)
-            .h(height)
-            .rounded(px(crate::ui::theme::tokens::radius::FULL))
-            .bg(Hsla {
-                a: 0.08,
-                ..colors.text_secondary
-            })
-    };
-
-    let skeleton_shimmer = || {
-        div()
-            .absolute()
-            .top(px(0.))
-            .bottom(px(0.))
-            .left(px(-180.0))
-            .w(px(140.))
-            .bg(Hsla {
-                a: 0.24,
-                ..colors.surface
-            })
-            .with_visual_animation(
-                "curseforge-skeleton-shimmer",
-                repeating_linear_motion(Duration::from_millis(1400)).with_property(
-                    AnimationProperty::relative_translation(
-                        Point::default(),
-                        point(440.0 / 140.0, 0.0),
-                    ),
-                ),
-            )
-            .expect("animation declares presentation properties")
-            .into_any_element()
-    };
-
-    let skeleton_card = || {
-        div()
-            .w_full()
-            .rounded(px(crate::ui::theme::tokens::radius::MD))
-            .px(px(12.))
-            .py(px(10.))
-            .relative()
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .w(px(42.))
-                    .h(px(42.))
-                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                    .bg(Hsla {
-                        a: 0.10,
-                        ..colors.text_secondary
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(skeleton_bar(px(250.), px(14.)))
-                    .child(skeleton_bar(px(420.), px(10.)))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .min_w(px(0.))
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .child(skeleton_bar(px(112.), px(10.)))
-                                    .child(skeleton_bar(px(84.), px(18.)))
-                                    .child(skeleton_bar(px(76.), px(10.))),
-                            )
-                            .child(skeleton_bar(px(90.), px(10.))),
-                    ),
-            )
-            .child(
-                div()
-                    .w(px(92.))
-                    .h(px(30.))
-                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                    .bg(Hsla {
-                        a: 0.10,
-                        ..colors.accent
-                    }),
-            )
-            .child(skeleton_shimmer())
-    };
-
-    div()
-        .size_full()
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.06,
-            ..colors.border
-        })
-        .bg(Hsla {
-            a: 0.85,
-            ..colors.surface
-        })
-        .overflow_hidden()
-        .min_w(px(0.))
-        .min_h(px(0.))
-        .flex()
-        .flex_col()
+        .flex_none()
         .child(
             div()
-                .px(px(16.))
-                .py(px(14.))
-                .border_1()
-                .border_color(Hsla {
-                    a: 0.06,
-                    ..colors.border
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(skeleton_bar(px(84.), px(20.)))
-                                .child(skeleton_bar(px(72.), px(20.)))
-                                .child(skeleton_bar(px(52.), px(20.))),
-                        )
-                        .child(
-                            div()
-                                .w(px(88.))
-                                .h(px(28.))
-                                .rounded(px(crate::ui::theme::tokens::radius::FULL))
-                                .bg(Hsla {
-                                    a: 0.06,
-                                    ..colors.text_secondary
-                                }),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_h(px(0.))
-                .p(px(16.))
+                .w_full()
+                .h(px(super::RESULT_CARD_PITCH_PX - 6.))
+                .flex_none()
+                .rounded(px(radius::MD))
+                .px(px(12.))
+                .py(px(9.))
                 .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(skeleton_card())
-                .child(skeleton_card())
-                .child(skeleton_card())
-                .child(skeleton_card()),
-        )
-        .child(
-            div()
-                .px(px(16.))
-                .py(px(12.))
-                .border_1()
-                .border_color(Hsla {
-                    a: 0.06,
-                    ..colors.border
-                })
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(32.))
-                        .rounded(px(crate::ui::theme::tokens::radius::SM))
-                        .bg(Hsla {
-                            a: 0.05,
-                            ..colors.text_secondary
-                        }),
-                ),
+                .items_center()
+                .gap(px(10.))
+                .child(static_block(
+                    px(42.), px(42.), px(radius::SM), colors.text_secondary, 0.10,
+                ).flex_none())
+                .child(skeleton_text(
+                    SharedString::from(format!("curseforge-loading-text-{row}")),
+                    div().flex_1().min_w(px(0.)).overflow_hidden()
+                        .flex().flex_col().gap(px(4.))
+                        .child(bar(220., 13.))
+                        .child(bar(360., 11.))
+                        .child(div().flex().gap(px(10.)).items_center().overflow_hidden()
+                            .child(bar(120., 10.)).child(bar(80., 10.))
+                            .child(bar(72., 10.)).child(bar(64., 10.))),
+                ))
+                .child(static_block(
+                    px(92.), px(30.), px(radius::SM), colors.accent, 0.10,
+                ).flex_none()),
         )
 }
 
-pub(crate) fn render_results_placeholder(colors: &ThemeColors) -> Div {
-    let skeleton_bar = |width: Pixels, height: Pixels| {
-        div()
-            .w(width)
-            .h(height)
-            .rounded(px(crate::ui::theme::tokens::radius::FULL))
-            .bg(Hsla {
-                a: 0.08,
-                ..colors.text_secondary
-            })
-    };
-
-    let skeleton_card = || {
-        div()
-            .w_full()
-            .rounded(px(crate::ui::theme::tokens::radius::MD))
-            .px(px(12.))
-            .py(px(10.))
-            .relative()
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                div()
-                    .w(px(42.))
-                    .h(px(42.))
-                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                    .bg(Hsla {
-                        a: 0.10,
-                        ..colors.text_secondary
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(skeleton_bar(px(250.), px(14.)))
-                    .child(skeleton_bar(px(420.), px(10.)))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .min_w(px(0.))
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .child(skeleton_bar(px(112.), px(10.)))
-                                    .child(skeleton_bar(px(84.), px(18.)))
-                                    .child(skeleton_bar(px(76.), px(10.))),
-                            )
-                            .child(skeleton_bar(px(90.), px(10.))),
-                    ),
-            )
-            .child(
-                div()
-                    .w(px(92.))
-                    .h(px(32.))
-                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                    .bg(Hsla {
-                        a: 0.10,
-                        ..colors.accent
-                    }),
-            )
-    };
-
-    div()
-        .size_full()
-        .min_h(px(0.))
-        .min_w(px(0.))
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .gap(px(12.))
-        .px(px(16.))
-        .py(px(16.))
-        .child(skeleton_card())
-        .child(skeleton_card())
-        .child(skeleton_card())
-        .child(skeleton_card())
-        .child(skeleton_card())
-}
-
-pub(crate) fn render_aligned_placeholder(colors: &ThemeColors, state: &DownloadPageState) -> Div {
-    let viewport_height_px = state.curseforge_results_scroll.bounds().size.height / px(1.0);
-    let pitch_px = super::RESULT_CARD_PITCH_PX.max(1.0);
-    let skeleton_count = ((viewport_height_px / pitch_px).ceil() as usize)
-        .saturating_add(1)
-        .clamp(3, 8);
+pub(crate) fn render_aligned_placeholder(
+    colors: &ThemeColors,
+    state: &DownloadPageState,
+    window_height: Pixels,
+) -> Div {
+    let skeleton_count = crate::ui::views::download::loading::skeleton_count(
+        window_height,
+        super::RESULT_CARD_PITCH_PX,
+        state.curseforge_page_size.max(1) as usize,
+    );
 
     div()
         .size_full()
