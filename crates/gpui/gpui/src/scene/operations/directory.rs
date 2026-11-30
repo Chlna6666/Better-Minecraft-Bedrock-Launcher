@@ -1,6 +1,6 @@
 //! Persistent, weighted operation directory. Full subtrees are shared;
 //! only boundary leaves and AVL join paths are copied by structural edits.
-use super::{OperationPage, Segment};
+use super::{OperationIdentity, OperationPage, Segment};
 use std::{ops::Range, sync::Arc};
 use smallvec::SmallVec;
 
@@ -12,6 +12,10 @@ struct Node {
     count: usize,
     len: usize,
     height: u8,
+    // Inclusive bounds over logical occurrence coordinates, not scene ranks.
+    // These summaries move with the same immutable directory allocation.
+    identity_min: OperationIdentity,
+    identity_max: OperationIdentity,
     kind: Kind,
 }
 
@@ -25,13 +29,18 @@ impl Node {
     fn leaf(items: Vec<Segment>) -> Tree {
         debug_assert!(!items.is_empty() && items.len() <= LEAF_LIMIT);
         let len = items.iter().map(|item| item.range.len()).sum();
-        Arc::new(Self { count: items.len(), len, height: 1, kind: Kind::Leaf(items) })
+        let identity_min = items.iter().map(|item| item.identity_start).min().unwrap();
+        let identity_max = items.iter().map(|item| item.identity_start.advance(item.range.len() - 1)).max().unwrap();
+        Arc::new(Self { count: items.len(), len, height: 1, identity_min, identity_max, kind: Kind::Leaf(items) })
     }
 
     fn branch(left: Tree, right: Tree) -> Tree {
         Arc::new(Self {
             count: left.count + right.count, len: left.len + right.len,
-            height: 1 + left.height.max(right.height), kind: Kind::Branch(left, right),
+            height: 1 + left.height.max(right.height),
+            identity_min: left.identity_min.min(right.identity_min),
+            identity_max: left.identity_max.max(right.identity_max),
+            kind: Kind::Branch(left, right),
         })
     }
 
@@ -142,6 +151,8 @@ impl Node {
         let node = Arc::make_mut(node);
         node.count += 1;
         node.len += item.range.len();
+        node.identity_min = node.identity_min.min(item.identity_start);
+        node.identity_max = node.identity_max.max(item.identity_start.advance(item.range.len() - 1));
         match &mut node.kind {
             Kind::Leaf(items) => items.push(item),
             Kind::Branch(_, right) => Self::push_tail(right, item),
@@ -152,8 +163,36 @@ impl Node {
         let node = Arc::make_mut(node);
         node.len += added;
         match &mut node.kind {
-            Kind::Leaf(items) => items.last_mut().unwrap().range.end = end,
-            Kind::Branch(_, right) => Self::extend_last(right, end, added),
+            Kind::Leaf(items) => {
+                let tail = items.last_mut().unwrap();
+                tail.range.end = end;
+                node.identity_max = node.identity_max.max(tail.identity_start.advance(tail.range.len() - 1));
+            }
+            Kind::Branch(_, right) => {
+                Self::extend_last(right, end, added);
+                node.identity_max = node.identity_max.max(right.identity_max);
+            }
+        }
+    }
+
+    fn resolve_identity(&self, identity: OperationIdentity, start: usize) -> Option<usize> {
+        if identity < self.identity_min || identity > self.identity_max { return None; }
+        match &self.kind {
+            Kind::Leaf(items) => {
+                let mut position = start;
+                for item in items {
+                    if identity.instance == item.identity_start.instance
+                        && let Some(offset) = identity.offset.checked_sub(item.identity_start.offset)
+                        && offset < item.range.len()
+                    {
+                        return Some(position + offset);
+                    }
+                    position += item.range.len();
+                }
+                None
+            }
+            Kind::Branch(left, right) => left.resolve_identity(identity, start)
+                .or_else(|| right.resolve_identity(identity, start + left.len)),
         }
     }
 
@@ -291,6 +330,10 @@ impl SegmentTable {
         }
     }
 
+    pub(super) fn resolve_identity(&self, identity: OperationIdentity) -> Option<usize> {
+        self.0.as_ref()?.resolve_identity(identity, 0)
+    }
+
     pub(super) fn seek(&self, index: usize) -> (usize, usize) {
         let (ordinal, start, _) = self.locate(index);
         (ordinal, start)
@@ -397,12 +440,16 @@ impl SegmentTable {
                     assert_eq!(node.count, items.len());
                     assert_eq!(node.len, items.iter().map(|item| item.range.len()).sum::<usize>());
                     assert_eq!(node.height, 1);
+                    assert_eq!(node.identity_min, items.iter().map(|item| item.identity_start).min().unwrap());
+                    assert_eq!(node.identity_max, items.iter().map(|item| item.identity_start.advance(item.range.len() - 1)).max().unwrap());
                 }
                 Kind::Branch(left, right) => {
                     assert!(left.height.abs_diff(right.height) <= 1);
                     assert_eq!(node.height, 1 + left.height.max(right.height));
                     assert_eq!(node.count, left.count + right.count);
                     assert_eq!(node.len, left.len + right.len);
+                    assert_eq!(node.identity_min, left.identity_min.min(right.identity_min));
+                    assert_eq!(node.identity_max, left.identity_max.max(right.identity_max));
                     check(left); check(right);
                 }
             }

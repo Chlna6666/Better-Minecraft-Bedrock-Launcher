@@ -14,8 +14,8 @@ mod tests;
 // a fresh tail needs no atomic operation. Splits preserve relative offsets.
 static NEXT_OPERATION_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct OperationIdentity {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct OperationIdentity {
     instance: u64,
     offset: usize,
 }
@@ -31,6 +31,31 @@ impl OperationIdentity {
     fn advance(self, count: usize) -> Self {
         Self { offset: self.offset.checked_add(count).expect("operation identity offset overflow"), ..self }
     }
+}
+
+/// Explicit affinity for a zero-length checkpoint. Stream edges remain
+/// edges; an operation anchor follows its retained logical occurrence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SceneBoundaryAffinity {
+    Before,
+    After,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SceneBoundaryAnchor {
+    Start,
+    End,
+    Before(OperationIdentity),
+    After(OperationIdentity),
+}
+
+/// A coordinate descriptor, not a proof that interior paint is unchanged.
+/// Both endpoint identities must still delimit exactly the recorded length.
+/// Structural admission must independently certify the interior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RelativeSceneSpan {
+    NonEmpty { first: OperationIdentity, last: OperationIdentity, len: usize },
+    Empty(SceneBoundaryAnchor),
 }
 
 #[derive(Clone)]
@@ -398,11 +423,63 @@ impl Operations {
         })
     }
 
-    #[cfg(test)]
-    fn logical_identity(&self, index: usize) -> Option<OperationIdentity> {
+    /// Mutable pending operations do not yet have sealed occurrence IDs.
+    pub(crate) fn logical_identity(&self, index: usize) -> Option<OperationIdentity> {
         let (_, start, segment) = self.segments.locate(index);
         let segment = segment?;
         Some(segment.identity_at(segment.range.start + index - start))
+    }
+
+    /// Resolve against this immutable publication, not a physical page.
+    /// Identity envelopes prune disjoint subtrees; arbitrary interleaving
+    /// can still require multiple branches. No separate rank table exists.
+    pub(crate) fn resolve_identity(&self, identity: OperationIdentity) -> Option<usize> {
+        self.segments.resolve_identity(identity)
+    }
+
+    #[allow(dead_code)] // Retained record migration consumes these descriptors next.
+    pub(crate) fn relative_span(
+        &self, range: Range<usize>, affinity: SceneBoundaryAffinity,
+    ) -> Option<RelativeSceneSpan> {
+        if !self.pending.is_empty() || range.start > range.end || range.end > self.len {
+            return None;
+        }
+        if !range.is_empty() {
+            return Some(RelativeSceneSpan::NonEmpty {
+                first: self.logical_identity(range.start)?,
+                last: self.logical_identity(range.end - 1)?,
+                len: range.len(),
+            });
+        }
+        let anchor = match affinity {
+            SceneBoundaryAffinity::Before if range.start == self.len => SceneBoundaryAnchor::End,
+            SceneBoundaryAffinity::Before => SceneBoundaryAnchor::Before(self.logical_identity(range.start)?),
+            SceneBoundaryAffinity::After if range.start == 0 => SceneBoundaryAnchor::Start,
+            SceneBoundaryAffinity::After => SceneBoundaryAnchor::After(self.logical_identity(range.start - 1)?),
+        };
+        Some(RelativeSceneSpan::Empty(anchor))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn resolve_span(&self, span: RelativeSceneSpan) -> Option<Range<usize>> {
+        if !self.pending.is_empty() { return None; }
+        match span {
+            RelativeSceneSpan::NonEmpty { first, last, len } => {
+                if len == 0 { return None; }
+                let start = self.resolve_identity(first)?;
+                let end = self.resolve_identity(last)?.checked_add(1)?;
+                (end.checked_sub(start)? == len).then_some(start..end)
+            }
+            RelativeSceneSpan::Empty(anchor) => {
+                let position = match anchor {
+                    SceneBoundaryAnchor::Start => 0,
+                    SceneBoundaryAnchor::End => self.len,
+                    SceneBoundaryAnchor::Before(id) => self.resolve_identity(id)?,
+                    SceneBoundaryAnchor::After(id) => self.resolve_identity(id)?.checked_add(1)?,
+                };
+                Some(position..position)
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1146,6 +1223,63 @@ mod boundary_splice_tests {
         inserted.clear();
         for (index, identity) in expected.into_iter().enumerate() {
             assert_eq!(next.storage_identity(index), identity);
+        }
+    }
+
+    #[test]
+    fn relative_spans_follow_retained_occurrences_and_explicit_empty_affinity() {
+        use SceneBoundaryAffinity::{After, Before};
+        let old = primitives(12);
+        let span = old.relative_span(4..8, Before).unwrap();
+        let left = old.relative_span(4..4, After).unwrap();
+        let right = old.relative_span(4..4, Before).unwrap();
+        let start = old.relative_span(0..0, After).unwrap();
+        let end = old.relative_span(12..12, Before).unwrap();
+        let next = old.with_spliced_ranges(&old, &[(4..4, 0..3)]).unwrap();
+        assert_eq!(next.resolve_span(span), Some(7..11));
+        assert_eq!(next.resolve_span(left), Some(4..4));
+        assert_eq!(next.resolve_span(right), Some(7..7));
+        assert_eq!(next.resolve_span(start), Some(0..0));
+        assert_eq!(next.resolve_span(end), Some(15..15));
+        let inside = old.with_spliced_ranges(&old, &[(6..6, 0..1)]).unwrap();
+        assert_eq!(inside.resolve_span(span), None);
+        let deleted = old.with_spliced_ranges(&old, &[(4..8, 0..0)]).unwrap();
+        assert_eq!(deleted.resolve_span(span), None);
+        assert_eq!(deleted.resolve_span(right), None);
+        assert_eq!(deleted.resolve_span(left), Some(4..4));
+        let empty = Operations::default();
+        let begin = empty.relative_span(0..0, After).unwrap();
+        let finish = empty.relative_span(0..0, Before).unwrap();
+        let inserted = empty.with_spliced_ranges(&old, &[(0..0, 0..2)]).unwrap();
+        assert_eq!(inserted.resolve_span(begin), Some(0..0));
+        assert_eq!(inserted.resolve_span(finish), Some(2..2));
+        let mut pending = Operations::default();
+        pending.push(PaintOperation::EndLayer);
+        assert!(pending.relative_span(0..0, Before).is_none());
+        assert!(pending.logical_identity(0).is_none());
+    }
+
+    #[test]
+    fn identity_resolution_prunes_native_subtrees_and_rejects_retired_coordinates() {
+        let source = primitives(10);
+        let mut old = Operations::default();
+        for _ in 0..128 { old.share(&source, 1..7); }
+        let old_ids: Vec<_> = (0..old.len()).map(|i| old.logical_identity(i).unwrap()).collect();
+        let mut next = old.with_spliced_ranges(&old, &[(3..8, 30..34), (257..257, 30..34), (600..610, 0..0)]).unwrap();
+        for i in 0..next.len() {
+            let id = next.logical_identity(i).unwrap();
+            assert_eq!(next.resolve_identity(id), Some(i));
+        }
+        for i in (3..8).chain(600..610) {
+            assert_eq!(next.resolve_identity(old_ids[i]), None);
+        }
+        for (i, id) in old_ids.iter().copied().enumerate() {
+            assert_eq!(old.resolve_identity(id), Some(i));
+        }
+        next.compact();
+        next.segments.validate();
+        for i in 0..next.len() {
+            assert_eq!(next.resolve_identity(next.logical_identity(i).unwrap()), Some(i));
         }
     }
 
