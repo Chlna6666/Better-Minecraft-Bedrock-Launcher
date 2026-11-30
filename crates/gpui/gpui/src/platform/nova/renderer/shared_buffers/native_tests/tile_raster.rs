@@ -90,7 +90,6 @@ fn verify(backend: RendererBackend) {
         &mut renderer,
         0,
         &painter,
-        &crate::window::retained::RetainedPaint::default(),
     );
 
     let source = Extent2d::new(renderer.current_size.width, renderer.current_size.height)
@@ -261,7 +260,7 @@ fn verify(backend: RendererBackend) {
         });
     }
     composite.finish();
-    upload(&mut renderer, 0, &composite, &crate::window::retained::RetainedPaint::default());
+    upload(&mut renderer, 0, &composite);
     let (target, target_view) = super::target(&renderer);
     assert!(source.width() >= 40);
     device!(renderer, device, {
@@ -506,7 +505,7 @@ fn verify_direct_present(backend: RendererBackend, grayscale_glyph: Option<bool>
         painter.insert_primitive(crate::MonochromeSprite { content_mask: viewport.scale(1.), ..glyph });
     }
     painter.finish();
-    let mut paint = crate::window::Paint::new(painter.into_scene(), std::sync::Arc::default(),
+    let mut paint = crate::window::Paint::new(painter.into_scene(),
         crate::window::PaintGeometry { layout_extent: Some((64, 64)), scale_factor: 1., ..Default::default() });
     assert_eq!(paint.scene.len(), 5 + usize::from(with_glyph));
     assert_eq!(paint.scene.quads.len(), if with_extension { 2 } else { 3 });

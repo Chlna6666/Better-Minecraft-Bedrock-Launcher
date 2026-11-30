@@ -78,7 +78,7 @@ fn encode_native_layer_root(
 ) -> FrameUploadSummary {
     let size = DrawableSize { width: 640, height: 480 };
     upload.encode(
-        cache, scene, &crate::window::retained::RetainedPaint::default(), &[], size, size,
+        cache, scene, &[], size, size,
         &RenderingParameters::system(), false, BackdropBlurQuality::Full,
     )
 }
@@ -1004,7 +1004,6 @@ fn frame_upload_globals_follow_surface_alpha_mode() {
     upload.encode(
         &mut chunk_cache,
         &scene,
-        &crate::window::retained::RetainedPaint::default(),
         &[],
         drawable_size,
         drawable_size,
@@ -1017,7 +1016,6 @@ fn frame_upload_globals_follow_surface_alpha_mode() {
     upload.encode(
         &mut chunk_cache,
         &scene,
-        &crate::window::retained::RetainedPaint::default(),
         &[],
         drawable_size,
         drawable_size,
@@ -1089,7 +1087,6 @@ fn sibling_element_blurs_keep_recursive_quad_batch_bounds_aligned() {
     upload.encode(
         &mut cache,
         &root,
-        &crate::window::retained::RetainedPaint::default(),
         &[],
         DrawableSize {
             width: 640,
@@ -1161,7 +1158,6 @@ fn frame_upload_records_scene_animation_bindings() {
     let summary = upload.encode(
         &mut chunk_cache,
         &scene,
-        &crate::window::retained::RetainedPaint::default(),
         &[],
         DrawableSize {
             width: 64,
@@ -1207,7 +1203,6 @@ fn frame_upload_records_scene_animation_values() {
     let summary = upload.encode(
         &mut chunk_cache,
         &scene,
-        &crate::window::retained::RetainedPaint::default(),
         &[],
         DrawableSize {
             width: 64,
@@ -1249,7 +1244,6 @@ fn frame_upload_accepts_presentation_animation_values_outside_scene() {
     let summary = upload.encode(
         &mut chunk_cache,
         &scene,
-        &crate::window::retained::RetainedPaint::default(),
         &[presentation_value],
         DrawableSize {
             width: 64,
@@ -1324,7 +1318,6 @@ fn frame_upload_reuses_static_path_rasterization_bytes() {
     let first = upload.encode(
         &mut chunk_cache,
         &scene,
-        &crate::window::retained::RetainedPaint::default(),
         &[],
         drawable_size,
         drawable_size,
@@ -1348,7 +1341,6 @@ fn frame_upload_reuses_static_path_rasterization_bytes() {
     let second = upload.encode(
         &mut chunk_cache,
         &scene,
-        &crate::window::retained::RetainedPaint::default(),
         &[],
         drawable_size,
         drawable_size,
@@ -1366,7 +1358,6 @@ fn frame_upload_reuses_static_path_rasterization_bytes() {
     let third = upload.encode(
         &mut chunk_cache,
         &scene,
-        &crate::window::retained::RetainedPaint::default(),
         &[],
         drawable_size,
         drawable_size,
@@ -1500,7 +1491,6 @@ fn backdrop_blur_encodes_real_batch_without_tint_fallback() {
     let summary = upload.encode(
         &mut chunk_cache,
         &scene,
-        &crate::window::retained::RetainedPaint::default(),
         &[],
         DrawableSize {
             width: 640,
@@ -1556,7 +1546,6 @@ fn disabled_backdrop_blur_quality_uses_tint_quad_fallback() {
     let summary = upload.encode(
         &mut chunk_cache,
         &scene,
-        &crate::window::retained::RetainedPaint::default(),
         &[],
         DrawableSize {
             width: 640,
@@ -4092,7 +4081,6 @@ fn nested_element_capture_animation_keeps_local_damage_even_with_full_swapchain_
     let mut packet = PresentationPacket::new(
         std::sync::Arc::new(crate::window::Paint::new(
             scene.into_scene(),
-            std::sync::Arc::default(),
             crate::window::PaintGeometry {
                 scale_factor: 1.0,
                 ..Default::default()

@@ -201,7 +201,6 @@ fn queued_resize_scene_compaction_keeps_latest_extent_as_damage_authority() {
     let scene = |extent: (u32, u32), epoch| {
         Arc::new(crate::window::Paint::new(
             crate::Scene::default(),
-            Arc::default(),
             crate::window::PaintGeometry {
                 layout_extent: Some(extent),
                 layout_epoch: epoch,
@@ -519,7 +518,6 @@ fn replaced_scene_keeps_earlier_backdrop_source_damage() {
     let mut intermediate = packet(
         Arc::new(crate::window::Paint::new(
             intermediate.into_scene(),
-            Arc::default(),
             Default::default(),
         )),
         40.0,
@@ -528,7 +526,6 @@ fn replaced_scene_keeps_earlier_backdrop_source_damage() {
     let mut latest = packet(
         Arc::new(crate::window::Paint::new(
             latest.into_scene(),
-            Arc::default(),
             Default::default(),
         )),
         80.0,

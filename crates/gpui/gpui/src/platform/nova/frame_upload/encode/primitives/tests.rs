@@ -28,7 +28,6 @@ fn encode_paint(upload: &mut FrameUpload, painter: &crate::scene::Painter) -> Fr
     upload.encode(
         &mut RetainedChunkCache::default(),
         painter,
-        &crate::window::retained::RetainedPaint::default(),
         &[],
         DrawableSize {
             width: 64,
@@ -198,7 +197,6 @@ fn encode(sprites: &[crate::MonochromeSprite]) -> FrameUpload {
     upload.encode(
         &mut RetainedChunkCache::default(),
         &painter,
-        &crate::window::retained::RetainedPaint::default(),
         &[],
         DrawableSize {
             width: 64,

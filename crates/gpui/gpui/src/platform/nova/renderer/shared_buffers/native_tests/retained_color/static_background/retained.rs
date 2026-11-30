@@ -25,7 +25,7 @@ fn page(
     paint.finish();
     paint.revision = revision;
     let scene = paint.take_scene();
-    (Arc::new(crate::window::Paint::new_native(scene, Default::default())), paint)
+    (Arc::new(crate::window::Paint::new(scene, Default::default())), paint)
 }
 
 pub(super) fn verify(renderer: &mut NovaRenderer, target: (TextureId, TextureViewId)) {

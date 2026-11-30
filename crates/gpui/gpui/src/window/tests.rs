@@ -3259,7 +3259,6 @@ fn deferred_platform_draw_preserves_needs_present_and_active_snapshot(cx: &mut T
         scene.finish();
         let pending_scene = std::sync::Arc::new(crate::window::Paint::new(
             scene.into_scene(),
-            std::sync::Arc::default(),
             crate::window::PaintGeometry {
                 layout_extent: Some((1200, 700)),
                 layout_epoch: 1,

@@ -930,10 +930,8 @@ mod tests {
         let mut painter = Painter::for_frame();
         assert!(painter.push_deferred_scroll(old.clone()));
         painter.finish();
-        let mut scene = painter.into_scene();
-        let mut retention = crate::window::retained::RetainedPaint::default();
-        retention.finish(&mut scene);
-        let mut paint = crate::window::Paint::new(scene, Arc::new(retention), Default::default());
+        let scene = painter.into_scene();
+        let mut paint = crate::window::Paint::new(scene, Default::default());
         paint.layers = crate::window::SceneLayers::capture(&paint.scene, None, true);
         let direct = paint.layers.with_scroll_placements_checked(&[(0, moved.clone())], true, true)
             .expect("flat row without LCD underlay inherits root proof");
@@ -971,10 +969,8 @@ mod tests {
             assert!(painter.push_deferred_scroll(placement.clone()));
         }
         painter.finish();
-        let mut scene = painter.into_scene();
-        let mut retention = crate::window::retained::RetainedPaint::default();
-        retention.finish(&mut scene);
-        let mut paint = crate::window::Paint::new(scene, Arc::new(retention), Default::default());
+        let scene = painter.into_scene();
+        let mut paint = crate::window::Paint::new(scene, Default::default());
         paint.layers = crate::window::SceneLayers::capture(&paint.scene, None, true);
         let delta = point(ScaledPixels(0.), ScaledPixels(-16.));
         let replacements = (0..3).map(|i| {
@@ -1097,10 +1093,8 @@ mod tests {
         painter.insert_primitive(quad);
         assert!(painter.push_deferred_scroll(sibling.clone()));
         painter.finish();
-        let mut old = painter.into_scene();
-        let mut retention = crate::window::retained::RetainedPaint::default();
-        retention.finish(&mut old);
-        let mut publication = crate::window::Paint::new(old, Arc::new(retention), Default::default());
+        let old = painter.into_scene();
+        let mut publication = crate::window::Paint::new(old, Default::default());
         publication.layers = crate::window::SceneLayers::capture(&publication.scene, None, true);
         let publication = Arc::new(publication);
         let batch = publication.with_scroll_placements(&[(1, moved.clone()), (3, sibling_moved.clone())], true)
@@ -1344,7 +1338,7 @@ mod tests {
         painter.insert_primitive(outside(48.));
         painter.finish();
         let scene = painter.into_scene();
-        let paint = crate::window::Paint::new(scene, Arc::default(), Default::default());
+        let paint = crate::window::Paint::new(scene, Default::default());
         let recovered = paint.owner_fallback().unwrap().expect("deferred scroll root");
         let mut eager = Painter::default();
         eager.insert_primitive(outside(0.));
@@ -1686,7 +1680,7 @@ mod tests {
         let conflict_layers = crate::window::SceneLayers::capture_against(&conflict.scene, Some((&scene, &layers)), true);
         assert_eq!(conflict_layers.frames.len(), 1);
         assert!(conflict_layers.frames[0].root_static_span().is_none());
-        let nested_paint = crate::window::Paint::new(nested.into_scene(), Arc::default(), Default::default());
+        let nested_paint = crate::window::Paint::new(nested.into_scene(), Default::default());
         assert!(!nested_paint.owner_fallback().unwrap().unwrap().scene.paint_operations.has_deferred_scroll());
         assert_eq!(scene.bounds_for_range(1..2), Some(viewport.bounds));
         let mut shared = Operations::default();
@@ -1697,7 +1691,7 @@ mod tests {
         assert!(!shared.has_deferred_scroll());
         shared.clear();
         assert!(!shared.has_deferred_scroll());
-        let paint = crate::window::Paint::new(scene, Arc::default(), Default::default());
+        let paint = crate::window::Paint::new(scene, Default::default());
         let recovered = paint.owner_fallback().unwrap().expect("native deferred fallback");
         let retry = paint.owner_fallback().unwrap().expect("same generation");
         assert!(Arc::ptr_eq(&recovered, &retry));

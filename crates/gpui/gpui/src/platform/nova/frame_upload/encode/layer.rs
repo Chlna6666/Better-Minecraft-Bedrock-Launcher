@@ -223,7 +223,7 @@ impl FrameUpload {
             scene.revision,
             CachedLayerSceneEncoding {
                 source: Arc::clone(scene),
-                id: RetainedChunkId::fresh(#[cfg(test)] 0),
+                id: RetainedChunkId::fresh(),
                 atlas_placement_generation: cache.atlas_placement_generation,
                 quads,
                 quad_hash: quad_hasher.finish(),

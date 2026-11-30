@@ -52,7 +52,6 @@ fn packet(extent: (u32, u32)) -> crate::PresentationPacket {
     crate::PresentationPacket::new(
         Arc::new(crate::window::Paint::new(
             scene.into_scene(),
-            Arc::default(),
             crate::window::PaintGeometry {
                 scale_factor: 1.,
                 layout_extent: Some(extent),

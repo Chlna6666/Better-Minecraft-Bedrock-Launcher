@@ -328,7 +328,6 @@ mod tests {
             let mut summary = upload.encode(
                 chunk_cache,
                 &scene,
-                &crate::window::retained::RetainedPaint::default(),
                 &[],
                 DrawableSize {
                     width: 16,

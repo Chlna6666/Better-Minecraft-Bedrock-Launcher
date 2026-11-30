@@ -4,7 +4,7 @@ use std::sync::Arc;
 fn cached_layer(epoch: u64) -> CachedLayerSceneEncoding {
     CachedLayerSceneEncoding {
         source: Arc::new(crate::Scene::default()),
-        id: crate::RetainedChunkId::fresh(0),
+        id: crate::RetainedChunkId::fresh(),
         atlas_placement_generation: 0,
         quads: Some(Arc::new(vec![7; PACKED_QUAD_BYTES])),
         quad_hash: 17,

@@ -134,7 +134,7 @@ fn verify_replay(
     renderer: &mut NovaRenderer,
     base: &crate::scene::Painter,
 ) -> (usize, usize) {
-    let (_, first) = upload_with_quad_bytes(renderer, 0, base, &crate::window::retained::RetainedPaint::default());
+    let (_, first) = upload_with_quad_bytes(renderer, 0, base);
     assert_eq!(renderer.frame_upload.resident_quad_spans.len(), 2);
     // First encode owns staging bytes while publishing native resident ranges.
     assert_eq!(first, 64 * PACKED_QUAD_BYTES);
@@ -142,7 +142,7 @@ fn verify_replay(
         Arc::clone(renderer.retained_upload.retained_chunks.layer_scene_encodings[&blur.content.revision].quads.as_ref().unwrap())
     ).collect();
     let green = replay_with_gap(renderer, base, 0x00ff00);
-    let (_, delta) = upload_with_quad_bytes(renderer, 0, &green, &crate::window::retained::RetainedPaint::default());
+    let (_, delta) = upload_with_quad_bytes(renderer, 0, &green);
     assert_eq!(delta, PACKED_QUAD_BYTES, "only the new gap uploads");
     assert_eq!(renderer.frame_upload.quads.owned_len(), PACKED_QUAD_BYTES);
     assert_eq!(
@@ -163,7 +163,7 @@ fn verify_replay(
         (64 * PACKED_QUAD_BYTES) as u64
     );
     assert_eq!(
-        upload_with_quad_bytes(renderer, 1, &green, &crate::window::retained::RetainedPaint::default()).1,
+        upload_with_quad_bytes(renderer, 1, &green).1,
         0,
         "second slot adopts identical segments"
     );
@@ -181,7 +181,7 @@ fn verify_cow(renderer: &mut NovaRenderer, base: &crate::scene::Painter) -> usiz
     assert_halves(renderer, old_target.0, [0, 255, 0, 255]);
     submit_old_slot(renderer);
     let yellow = replay_with_gap(renderer, base, 0xffff00);
-    let (_, fresh) = upload_with_quad_bytes(renderer, 1, &yellow, &crate::window::retained::RetainedPaint::default());
+    let (_, fresh) = upload_with_quad_bytes(renderer, 1, &yellow);
     assert_ne!(renderer.quad_buffer, old);
     assert_eq!(
         fresh,

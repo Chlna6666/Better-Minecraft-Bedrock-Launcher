@@ -139,7 +139,6 @@ fn changed_scene(color: u32, quad_color: u32, change: PathChange) -> Arc<crate::
     scene.finish();
     Arc::new(crate::window::Paint::new(
         scene.into_scene(),
-        Arc::default(),
         Default::default(),
     ))
 }

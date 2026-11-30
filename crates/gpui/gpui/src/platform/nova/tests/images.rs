@@ -11,7 +11,6 @@ pub(super) fn encode_images(upload: &mut FrameUpload, sprites: &[PolychromeSprit
     upload.encode(
         &mut RetainedChunkCache::default(),
         &painter,
-        &crate::window::retained::RetainedPaint::default(),
         &[],
         DrawableSize {
             width: 256,

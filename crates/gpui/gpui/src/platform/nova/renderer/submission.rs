@@ -756,7 +756,6 @@ mod resource_fence_recovery_tests {
         let extent = (700, 500);
         let paint = std::sync::Arc::new(crate::window::Paint::new(
             crate::Scene::default(),
-            std::sync::Arc::default(),
             crate::window::PaintGeometry {
                 layout_extent: Some(extent),
                 layout_epoch: 15,

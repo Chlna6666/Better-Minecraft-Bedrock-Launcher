@@ -109,7 +109,6 @@ fn verify_root_without_filters(renderer: &mut NovaRenderer, target: (TextureId, 
     scene.finish();
     let scene = Arc::new(crate::window::Paint::new(
         scene.into_scene(),
-        Arc::default(),
         Default::default(),
     ));
     let expected = pixels(renderer, &scene, target, 0.8, [sample(0.8)], true);

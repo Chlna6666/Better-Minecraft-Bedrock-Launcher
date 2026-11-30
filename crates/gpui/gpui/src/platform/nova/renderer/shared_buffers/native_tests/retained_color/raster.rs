@@ -102,7 +102,6 @@ fn page(renderer: &NovaRenderer, isolated: bool) -> Arc<crate::window::Paint> {
     painter.revision = 1;
     Arc::new(crate::window::Paint::new(
         painter.into_scene(),
-        Arc::default(),
         Default::default(),
     ))
 }

@@ -39,7 +39,6 @@ pub(super) fn verify<D>(
     upload.encode(
         &mut RetainedChunkCache::default(),
         &painter,
-        &crate::window::retained::RetainedPaint::default(),
         &[],
         DrawableSize {
             width: 16,

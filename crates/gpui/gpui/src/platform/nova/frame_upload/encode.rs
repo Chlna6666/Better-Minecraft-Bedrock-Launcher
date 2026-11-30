@@ -169,8 +169,6 @@ impl FrameUpload {
         &mut self,
         cache: &mut RetainedChunkCache,
         scene: &crate::Scene,
-        #[cfg(test)]
-        retained_paint: &crate::window::retained::RetainedPaint,
         presentation_animation_values: &[crate::SceneAnimationValue],
         drawable_size: DrawableSize,
         target_size: DrawableSize,
@@ -192,8 +190,6 @@ impl FrameUpload {
         let summary = self.encode_scene(
             cache,
             scene,
-            #[cfg(test)]
-            retained_paint,
             presentation_animation_values,
             drawable_size,
             target_size,
@@ -290,8 +286,6 @@ impl FrameUpload {
         &mut self,
         cache: &mut RetainedChunkCache,
         scene: &crate::Scene,
-        #[cfg(test)]
-        retained_paint: &crate::window::retained::RetainedPaint,
         presentation_animation_values: &[crate::SceneAnimationValue],
         drawable_size: DrawableSize,
         target_size: DrawableSize,
@@ -369,16 +363,6 @@ impl FrameUpload {
         for batch in scene.prepared_batches() {
             match batch {
                 PreparedSceneBatch::Quads(quad_run) => {
-                    #[cfg(test)]
-                    self.encode_retained_quads(
-                        cache,
-                        scene,
-                        retained_paint.chunks_for(scene),
-                        quad_run.range.clone(),
-                        quad_run.is_solid,
-                        &mut summary,
-                    );
-                    #[cfg(not(test))]
                     self.encode_quad_range(
                         scene.quads.slices(quad_run.range.clone()).flatten(),
                         quad_run.is_solid,
@@ -399,27 +383,9 @@ impl FrameUpload {
                         );
                     }
                 }
-                PreparedSceneBatch::MonochromeSprites {
-                    texture_id,
-                    sampling,
-                    range,
-                } => {
-                    #[cfg(test)]
-                    self.encode_retained_monochrome_sprites(
-                        cache,
-                        scene,
-                        retained_paint.monochrome_sprite_chunks_for(scene),
-                        range.clone(),
-                        *texture_id,
-                        *sampling,
-                        &mut summary,
-                    );
-                    #[cfg(not(test))]
-                    {
-                        let _ = (texture_id, sampling);
-                        for sprites in scene.monochrome_sprites.slices(range.clone()) {
-                            self.encode_monochrome_sprites(sprites, &mut summary);
-                        }
+                PreparedSceneBatch::MonochromeSprites { range, .. } => {
+                    for sprites in scene.monochrome_sprites.slices(range.clone()) {
+                        self.encode_monochrome_sprites(sprites, &mut summary);
                     }
                 }
                 PreparedSceneBatch::PolychromeSprites { range, .. } => {
@@ -512,8 +478,6 @@ impl FrameUpload {
                             let child_summary = self.encode_scene(
                                 cache,
                                 &blur.content,
-                                #[cfg(test)]
-                                retained_paint,
                                 &[],
                                 drawable_size,
                                 target_size,
@@ -540,20 +504,8 @@ impl FrameUpload {
                                 );
                                 // The enclosing immutable layer now owns these packed
                                 // ranges; remove redundant child span descriptors.
-                                #[cfg(test)]
-                                {
-                                    for span in self.resident_quad_spans.drain(child_quad_span_start..) {
-                                        cache.quad_payloads.remove(&span.id);
-                                    }
-                                    for span in self.resident_monochrome_sprite_spans.drain(child_mono_sprite_span_start..) {
-                                        cache.retained_monochrome_sprite_chunks.remove(&span.id);
-                                    }
-                                }
-                                #[cfg(not(test))]
-                                {
-                                    self.resident_quad_spans.truncate(child_quad_span_start);
-                                    self.resident_monochrome_sprite_spans.truncate(child_mono_sprite_span_start);
-                                }
+                                self.resident_quad_spans.truncate(child_quad_span_start);
+                                self.resident_monochrome_sprite_spans.truncate(child_mono_sprite_span_start);
                                 if let Some(cached) = cache.layer_scene_encodings.get(&revision)
                                 {
                                     if cached.quads.is_some() {
@@ -607,8 +559,6 @@ impl FrameUpload {
             );
         }
         if reset {
-            #[cfg(test)]
-            cache.observe_chunk_reuse(summary.retained_chunk_hits != 0, summary.retained_chunk_misses != 0);
             cache.prune_retained_chunks();
             self.refresh_backdrop_blur_configs();
             self.rebuild_backdrop_blur_passes();
@@ -689,7 +639,6 @@ mod retained_root_tests {
         let mut summary = upload.encode(
             &mut cache,
             &scene,
-            &crate::window::retained::RetainedPaint::default(),
             &[],
             drawable,
             drawable,
@@ -704,7 +653,6 @@ mod retained_root_tests {
         upload.encode(
             &mut cache,
             &scene,
-            &crate::window::retained::RetainedPaint::default(),
             &[],
             drawable,
             drawable,
@@ -760,7 +708,6 @@ mod retained_root_tests {
             let mut summary = upload.encode(
                 &mut chunk_cache,
                 &scene,
-                &crate::window::retained::RetainedPaint::default(),
                 &[],
                 size,
                 size,
@@ -835,7 +782,6 @@ mod retained_root_tests {
         let mut summary = upload.encode(
             &mut chunk_cache,
             &scene,
-            &crate::window::retained::RetainedPaint::default(),
             &[],
             size,
             size,
@@ -927,7 +873,6 @@ mod retained_root_tests {
         let mut summary = upload.encode(
             &mut chunk_cache,
             &scene,
-            &crate::window::retained::RetainedPaint::default(),
             &[],
             size,
             size,
@@ -1000,7 +945,6 @@ mod retained_root_tests {
         let mut summary = upload.encode(
             &mut chunk_cache,
             &scene,
-            &crate::window::retained::RetainedPaint::default(),
             &[],
             size,
             size,
@@ -1164,8 +1108,7 @@ mod retained_root_tests {
         let mut cache = RetainedChunkCache::default();
         let mut upload = FrameUpload::default();
         let size = DrawableSize { width: 640, height: 480 };
-        upload.encode(&mut cache, &scene, &crate::window::retained::RetainedPaint::default(),
-            &[], size, size, &RenderingParameters::system(), false, BackdropBlurQuality::Full);
+        upload.encode(&mut cache, &scene, &[], size, size, &RenderingParameters::system(), false, BackdropBlurQuality::Full);
         let mut quad_bounds: Vec<_> = upload.batches.iter().zip(&upload.batch_visual_bounds)
             .filter_map(|(batch, bounds)| match batch {
                 UploadedBatch::Quads { .. } | UploadedBatch::SolidQuads { .. } => Some(bounds.expect("static native batch")),
@@ -1201,7 +1144,6 @@ mod retained_root_tests {
         upload.encode(
             &mut cache,
             &scene,
-            &crate::window::retained::RetainedPaint::default(),
             &[],
             DrawableSize {
                 width: 640,

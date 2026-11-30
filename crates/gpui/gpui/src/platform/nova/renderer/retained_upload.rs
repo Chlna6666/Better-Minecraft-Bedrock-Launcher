@@ -88,7 +88,7 @@ fn should_retain_complex_scene_color(scene: &crate::Scene, summary: &FrameUpload
 }
 
 /// AutoStatic admission is a pure function of committed Scene topology,
-/// retained chunk ownership and viewport extent, not of animation time.
+/// native scope boundaries and viewport extent, not of animation time.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AutoStaticRejectionKey {
     scene_revision: u64,
@@ -877,8 +877,6 @@ impl NovaRenderer {
     pub(super) fn pack_scene(
         &mut self,
         scene: &crate::Scene,
-        #[cfg(test)]
-        retained_paint: &crate::window::retained::RetainedPaint,
         presentation_animation_values: &[crate::SceneAnimationValue],
         drawable_size: DrawableSize,
         blur_quality: BackdropBlurQuality,
@@ -963,8 +961,6 @@ impl NovaRenderer {
                     || {
                         auto_capture_static_background(
                             scene,
-                            #[cfg(test)]
-                            retained_paint.chunks_for(scene),
                             render_size,
                         )
                     },
@@ -995,8 +991,6 @@ impl NovaRenderer {
             summary = self.frame_upload.encode(
                 &mut self.retained_upload.retained_chunks,
                 scene,
-                #[cfg(test)]
-                retained_paint,
                 presentation_animation_values,
                 render_size,
                 self.current_size,
@@ -1164,7 +1158,6 @@ mod tests {
         original.revision = 1;
         let captured = auto_capture_static_background(
             &original,
-            &[],
             DrawableSize {
                 width: 640,
                 height: 480,
@@ -1197,7 +1190,7 @@ mod tests {
             width: 640,
             height: 480,
         };
-        let nested_capture = auto_capture_static_background(&nested, &[], size)
+        let nested_capture = auto_capture_static_background(&nested, size)
             .expect("a closed nested prefix retains its layer ordering");
         assert_eq!(nested_capture.quads, 100);
         assert_eq!(nested_capture.content_mask.bounds, viewport);
@@ -1208,13 +1201,12 @@ mod tests {
         split.finish();
         split.revision = 3;
         assert!(
-            auto_capture_static_background(&split, &[], size).is_none(),
+            auto_capture_static_background(&split, size).is_none(),
             "capture cannot cut through an open layer"
         );
         assert!(
             auto_capture_static_background(
                 &crate::scene::Painter::default(),
-                &[],
                 DrawableSize {
                     width: 640,
                     height: 480
@@ -1246,7 +1238,6 @@ mod tests {
         next.revision = 4;
         let changed = auto_capture_static_background(
             &next,
-            &[],
             DrawableSize {
                 width: 640,
                 height: 480,
@@ -1298,7 +1289,7 @@ mod tests {
         scene.end_blur();
         scene.finish();
         scene.revision = 1;
-        let captured = auto_capture_static_background(&scene, &[], size)
+        let captured = auto_capture_static_background(&scene, size)
             .expect("static background can be retained below an isolated popup");
         assert_eq!(captured.quads, 24);
         let mut upload = FrameUpload::default();
@@ -1306,7 +1297,6 @@ mod tests {
         let mut summary = upload.encode(
             &mut cache,
             &scene,
-            &crate::window::retained::RetainedPaint::default(),
             &[],
             size,
             size,
@@ -1364,7 +1354,7 @@ mod tests {
             scene.finish();
             scene
         };
-        assert!(auto_capture_static_background(&build(8.0), &[], size).is_none());
+        assert!(auto_capture_static_background(&build(8.0), size).is_none());
         let mut interleaved = crate::scene::Painter::default();
         interleaved.begin_blur(crate::BlurCapture {
             animation_id: None,
@@ -1384,7 +1374,7 @@ mod tests {
         interleaved.end_blur();
         interleaved.finish();
         assert!(
-            auto_capture_static_background(&interleaved, &[], size).is_none(),
+            auto_capture_static_background(&interleaved, size).is_none(),
             "a prefix inside an open Capture is never independently replayable"
         );
     }

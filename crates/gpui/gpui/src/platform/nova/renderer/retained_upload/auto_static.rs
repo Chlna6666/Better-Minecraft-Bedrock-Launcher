@@ -37,23 +37,20 @@ mod tests {
             source
         };
         let size = DrawableSize { width: 64, height: 64 };
-        assert!(auto_capture_static_background(&scene(false), &[], size).is_some());
-        assert!(auto_capture_static_background(&scene(true), &[], size).is_none());
+        assert!(auto_capture_static_background(&scene(false), size).is_some());
+        assert!(auto_capture_static_background(&scene(true), size).is_none());
     }
 
 }
 
 pub(super) fn auto_capture_static_background(
     scene: &crate::Scene,
-    #[cfg(test)]
-    retained_chunks: &[crate::PreparedRetainedQuadChunk],
     drawable_size: DrawableSize,
 ) -> Option<StaticPrefix> {
     use crate::scene::{PrimitiveRef, PaintOperationRef};
 
-    // Preserve resource/capture guards. Chunk residency does not change source
-    // pixels; its boundary is checked separately below. Atlas inputs, nested
-    // filters and background blur still require their own dependency proofs.
+    // Preserve native resource/capture guards. Atlas inputs, nested filters
+    // and background blur still require their own dependency proofs.
     let rejection = if scene.revision == 0 {
         Some("uncommitted_scene")
     } else if scene.has_backdrop_blurs() {
@@ -180,13 +177,6 @@ pub(super) fn auto_capture_static_background(
     }
     if !saw_dynamic {
         return reject_auto_static_capture(scene, "no_dynamic_foreground");
-    }
-    #[cfg(test)]
-    if retained_chunks
-        .iter()
-        .any(|chunk| chunk.paint_range.start < prefix_end && prefix_end < chunk.paint_range.end)
-    {
-        return reject_auto_static_capture(scene, "prefix_splits_retained_chunk");
     }
     if !scene.paint_operations.range_is_replayable(0..prefix_end) {
         return reject_auto_static_capture(scene, "prefix_not_independently_replayable");

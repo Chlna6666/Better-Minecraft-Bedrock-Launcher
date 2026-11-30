@@ -54,7 +54,6 @@ fn page(scale: f32, scroll: f32, reference: Option<f32>) -> Arc<crate::window::P
     painter.finish();
     Arc::new(crate::window::Paint::new(
         painter.into_scene(),
-        Arc::default(),
         Default::default(),
     ))
 }
@@ -228,7 +227,6 @@ fn horizontal_page(reference: Option<f32>) -> Arc<crate::window::Paint> {
     painter.finish();
     Arc::new(crate::window::Paint::new(
         painter.into_scene(),
-        Arc::default(),
         Default::default(),
     ))
 }

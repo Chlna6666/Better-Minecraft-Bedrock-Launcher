@@ -166,7 +166,6 @@ fn page_with_source(
     scene.revision = 1;
     Arc::new(crate::window::Paint::new(
         scene.into_scene(),
-        Arc::default(),
         Default::default(),
     ))
 }
@@ -287,7 +286,6 @@ fn verify(backend: RendererBackend) {
             let drawable_size = renderer.current_size;
             renderer.pack_scene(
                 &scene,
-                &crate::window::retained::RetainedPaint::default(),
                 &[popup_sample(0., placement), panel_sample(0.5)],
                 drawable_size,
                 BackdropBlurQuality::default(),
@@ -295,7 +293,6 @@ fn verify(backend: RendererBackend) {
             assert!(renderer.frame_upload.root_color.is_none());
             renderer.pack_scene(
                 &scene,
-                &crate::window::retained::RetainedPaint::default(),
                 &[popup_sample(0., placement), panel_sample(1.)],
                 drawable_size,
                 BackdropBlurQuality::default(),

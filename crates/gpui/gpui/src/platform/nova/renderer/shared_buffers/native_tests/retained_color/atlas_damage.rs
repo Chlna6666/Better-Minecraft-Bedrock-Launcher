@@ -62,7 +62,6 @@ fn page(tiles: &[crate::AtlasTile], depth: usize) -> Arc<crate::window::Paint> {
     painter.revision = 1;
     Arc::new(crate::window::Paint::new(
         painter.into_scene(),
-        Arc::default(),
         Default::default(),
     ))
 }

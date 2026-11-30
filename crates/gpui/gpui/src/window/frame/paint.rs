@@ -24,10 +24,6 @@ impl Default for PaintGeometry {
 #[derive(Default)]
 pub(crate) struct Paint {
     pub(crate) scene: Scene,
-    // Historical root chunk fixtures still exercise the encoder, but
-    // application Paint publications do not carry that recorder.
-    #[cfg(test)]
-    pub(crate) retained_paint: Arc<crate::window::retained::RetainedPaint>,
     pub(crate) geometry: PaintGeometry,
     pub(crate) layers: SceneLayers,
     // Created only after an owner-side raster miss. The original logical
@@ -37,34 +33,8 @@ pub(crate) struct Paint {
 }
 
 impl Paint {
-    pub(crate) fn new_native(scene: Scene, geometry: PaintGeometry) -> Self {
-        #[cfg(test)]
-        {
-            let mut scene = scene;
-            let mut retention = crate::window::retained::RetainedPaint::default();
-            retention.finish(&mut scene);
-            Self::new(scene, Arc::new(retention), geometry)
-        }
-        #[cfg(not(test))]
-        {
-            Self { scene, geometry, ..Default::default() }
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new(
-        scene: Scene,
-        retained_paint: Arc<crate::window::retained::RetainedPaint>,
-        geometry: PaintGeometry,
-    ) -> Self {
-        Self {
-            scene,
-            retained_paint,
-            geometry,
-            layers: SceneLayers::default(),
-            materialized_scroll_root: std::sync::OnceLock::new(),
-            fallback_atlas_tiles: Box::default(),
-        }
+    pub(crate) fn new(scene: Scene, geometry: PaintGeometry) -> Self {
+        Self { scene, geometry, ..Default::default() }
     }
 
     /// Create a new GPU-visible immutable Paint while the committed UI
@@ -82,13 +52,7 @@ impl Paint {
         window_opaque: bool,
     ) -> Option<Arc<Self>> {
         let scene = self.scene.with_scroll_placements(placements)?;
-        #[cfg(test)]
-        let mut result = {
-            let retention = Arc::new(self.retained_paint.placement_variant(&self.scene, &scene)?);
-            Self::new(scene, retention, self.geometry)
-        };
-        #[cfg(not(test))]
-        let mut result = Self::new_native(scene, self.geometry);
+        let mut result = Self::new(scene, self.geometry);
         // Compact row bounds move with the row. Flat non-LCD roots can
         // retain their ordering and raster proof; other roots recertify.
         let mut bounds_changed = false;
@@ -122,13 +86,7 @@ impl Paint {
     ) -> Option<Arc<Self>> {
         let _plan = RecordSplicePlan::new(self.scene.len(), replacement.len(), edits)?;
         let scene = self.scene.with_spliced_row_markers(&replacement.paint_operations, edits)?;
-        #[cfg(test)]
-        let mut result = {
-            let retention = Arc::new(self.retained_paint.row_marker_variant(&self.scene, &scene, &_plan)?);
-            Self::new(scene, retention, self.geometry)
-        };
-        #[cfg(not(test))]
-        let mut result = Self::new_native(scene, self.geometry);
+        let mut result = Self::new(scene, self.geometry);
         result.layers = SceneLayers::capture_against(
             &result.scene, Some((&self.scene, &self.layers)), window_opaque,
         );
@@ -146,7 +104,7 @@ impl Paint {
         painter.replay(0..self.scene.len(), &self.scene, std::iter::empty());
         painter.finish();
         let scene = painter.into_scene();
-        let mut materialized = Self::new_native(scene, self.geometry);
+        let mut materialized = Self::new(scene, self.geometry);
         // The expanded visible Scene is not the complete liveness proof:
         // a retry or a later scroll may still need the original overscan.
         let mut live = collections::FxHashSet::default();

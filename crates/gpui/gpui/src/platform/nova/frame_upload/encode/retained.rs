@@ -2,14 +2,6 @@
 mod cache_tests;
 
 use super::*;
-#[cfg(test)]
-use std::hash::Hasher;
-#[cfg(test)]
-use std::ops::Range;
-
-#[cfg(test)]
-const WORKING_SET_TRIM_MULTIPLIER: usize = 4;
-
 /// Do not emit hundreds of native draws when static/animated Quads alternate.
 /// The paint stream itself is the only source of truth: measure the split
 /// heuristic in the encoding pass, then merge at most nine tentative batches
@@ -17,383 +9,7 @@ const WORKING_SET_TRIM_MULTIPLIER: usize = 4;
 const MIN_STATIC_QUAD_RUN: usize = 8;
 const MAX_QUAD_ANIMATION_TRANSITIONS: usize = 8;
 
-/// The display-list producer sorts and deduplicates retained spans into
-/// non-overlapping Quad index ranges. Seek to the first possible overlap
-/// instead of rescanning every retained chunk for each prepared Quad batch.
-/// Keep the paint-order range check at the caller: chunks may not cross a
-/// prepared batch's solid/non-solid draw-state boundary.
-#[cfg(test)]
-fn chunks_overlapping(
-    chunks: &[crate::PreparedRetainedQuadChunk],
-    range: Range<usize>,
-) -> &[crate::PreparedRetainedQuadChunk] {
-    if range.is_empty() {
-        return &chunks[..0];
-    }
-    let start = chunks.partition_point(|chunk| chunk.quad_range.end <= range.start);
-    let end = start + chunks[start..].partition_point(|chunk| chunk.quad_range.start < range.end);
-    &chunks[start..end]
-}
-
-#[cfg(test)]
-fn monochrome_sprite_chunks_overlapping(
-    chunks: &[crate::window::retained::PreparedRetainedMonochromeSpriteChunk],
-    range: Range<usize>,
-) -> &[crate::window::retained::PreparedRetainedMonochromeSpriteChunk] {
-    if range.is_empty() {
-        return &chunks[..0];
-    }
-    let start = chunks.partition_point(|chunk| chunk.sprite_range.end <= range.start);
-    let end = start + chunks[start..].partition_point(|chunk| chunk.sprite_range.start < range.end);
-    &chunks[start..end]
-}
-
-
 impl FrameUpload {
-    #[cfg(test)]
-    pub(super) fn encode_retained_monochrome_sprites(
-        &mut self,
-        cache: &mut RetainedChunkCache,
-        scene: &crate::Scene,
-        retained_chunks: &[crate::window::retained::PreparedRetainedMonochromeSpriteChunk],
-        range: Range<usize>,
-        texture_id: crate::AtlasTextureId,
-        sampling: crate::MonochromeSpriteSampling,
-        summary: &mut FrameUploadSummary,
-    ) {
-        let mut cursor = range.start;
-        for chunk in monochrome_sprite_chunks_overlapping(retained_chunks, range.clone()) {
-            if chunk.sprite_range.start < cursor
-                || chunk.sprite_range.end > range.end
-                || chunk.texture_id != texture_id
-                || chunk.sampling != sampling
-                || !cache.should_pack_chunk(chunk.replayed)
-            {
-                continue;
-            }
-            for sprites in scene.monochrome_sprites.slices(cursor..chunk.sprite_range.start) {
-                self.encode_monochrome_sprites(sprites, summary);
-            }
-            if !self.reuse_monochrome_sprite_chunk(cache, chunk, summary) {
-                summary.retained_chunk_misses = summary.retained_chunk_misses.saturating_add(1);
-                self.encode_monochrome_sprite_chunk(cache, scene, chunk, summary);
-            }
-            cursor = chunk.sprite_range.end;
-        }
-        for sprites in scene.monochrome_sprites.slices(cursor..range.end) {
-            self.encode_monochrome_sprites(sprites, summary);
-        }
-    }
-
-    #[cfg(test)]
-    fn encode_monochrome_sprite_chunk(
-        &mut self,
-        cache: &mut RetainedChunkCache,
-        scene: &crate::Scene,
-        chunk: &crate::window::retained::PreparedRetainedMonochromeSpriteChunk,
-        summary: &mut FrameUploadSummary,
-    ) {
-        let sprites = || scene.monochrome_sprites.slices(chunk.sprite_range.clone());
-        let visible_count = sprites()
-            .flatten()
-            .filter(|sprite| !clip_is_degenerate(&sprite.content_mask))
-            .count();
-        let available =
-            MAX_MONO_SPRITES.saturating_sub(self.mono_sprites.len() / PACKED_MONO_SPRITE_BYTES);
-        if visible_count > available {
-            for slice in sprites() {
-                self.encode_monochrome_sprites(slice, summary);
-            }
-            return;
-        }
-        let byte_start = self.mono_sprites.len();
-        let atlas_start = self.mono_atlas_tiles.len();
-        let mut visual_bounds = None;
-        let mut packed_bytes = Vec::with_capacity(visible_count * PACKED_MONO_SPRITE_BYTES);
-        let first_sprite = (byte_start / PACKED_MONO_SPRITE_BYTES) as u32;
-        let mut sprite_count = 0_u32;
-        for source in sprites().flatten() {
-            let Some((sprite, sprite_bounds)) = self.prepare_monochrome_sprite(source) else {
-                continue;
-            };
-            if sprite_count == 0 {
-                visual_bounds = sprite_bounds;
-            } else {
-                merge_batch_bounds(&mut visual_bounds, sprite_bounds);
-            }
-            let primitive_index = first_sprite + sprite_count;
-            write_monochrome_sprite(&mut packed_bytes, &sprite);
-            self.record_monochrome_sprite(&sprite, primitive_index, sprite_bounds, summary);
-            sprite_count = sprite_count.saturating_add(1);
-        }
-        debug_assert_eq!(sprite_count as usize, visible_count);
-        if sprite_count == 0 {
-            return;
-        }
-        let bytes = Arc::new(packed_bytes);
-        let atlas_tiles = Arc::new(self.mono_atlas_tiles[atlas_start..].to_vec());
-        let mut hasher = collections::FxHasher::default();
-        hasher.write(&bytes);
-        let byte_hash = hasher.finish();
-        self.mono_sprites
-            .append_shared(Arc::clone(&bytes), byte_hash);
-        self.resident_monochrome_sprite_spans
-            .push(RetainedResidentSpan {
-                id: chunk.id.clone(),
-                range: byte_start..byte_start + bytes.len(),
-                byte_hash,
-            });
-        cache.retained_monochrome_sprite_chunks.insert(
-            chunk.id.clone(),
-            PackedRetainedMonochromeSpriteChunk {
-                bytes: Arc::clone(&bytes),
-                byte_hash,
-                atlas_tiles,
-                sprite_count,
-                texture_id: chunk.texture_id,
-                sampling: chunk.sampling,
-                visual_bounds,
-                atlas_placement_generation: cache.atlas_placement_generation,
-                last_used_epoch: cache.frame_epoch,
-            },
-        );
-    }
-
-    #[cfg(test)]
-    fn reuse_monochrome_sprite_chunk(
-        &mut self,
-        cache: &mut RetainedChunkCache,
-        chunk: &crate::window::retained::PreparedRetainedMonochromeSpriteChunk,
-        summary: &mut FrameUploadSummary,
-    ) -> bool {
-        if !chunk.replayed {
-            return false;
-        }
-        let Some(cached) = cache.retained_monochrome_sprite_chunks.get_mut(&chunk.id) else {
-            return false;
-        };
-        if cached.texture_id != chunk.texture_id
-            || cached.sampling != chunk.sampling
-            || cached.atlas_placement_generation != cache.atlas_placement_generation
-            || cached.atlas_tiles.len() != cached.sprite_count as usize
-            || cached.bytes.len() != cached.sprite_count as usize * PACKED_MONO_SPRITE_BYTES
-            || self.mono_sprites.len() / PACKED_MONO_SPRITE_BYTES + cached.sprite_count as usize
-                > MAX_MONO_SPRITES
-        {
-            return false;
-        }
-        cached.last_used_epoch = cache.frame_epoch;
-        let first = (self.mono_sprites.len() / PACKED_MONO_SPRITE_BYTES) as u32;
-        let byte_start = self.mono_sprites.len();
-        self.mono_sprites
-            .append_shared(Arc::clone(&cached.bytes), cached.byte_hash);
-        self.resident_monochrome_sprite_spans
-            .push(RetainedResidentSpan {
-                id: chunk.id.clone(),
-                range: byte_start..self.mono_sprites.len(),
-                byte_hash: cached.byte_hash,
-            });
-        self.mono_atlas_tiles.extend_from_slice(&cached.atlas_tiles);
-        self.append_monochrome_sprite_batch(
-            chunk.texture_id,
-            first,
-            cached.sprite_count,
-            cached.visual_bounds,
-        );
-        summary.mono_sprite_count = summary
-            .mono_sprite_count
-            .saturating_add(cached.sprite_count);
-        summary.retained_chunk_hits = summary.retained_chunk_hits.saturating_add(1);
-        summary.retained_chunk_reused_bytes = summary
-            .retained_chunk_reused_bytes
-            .saturating_add(cached.bytes.len());
-        true
-    }
-
-    #[cfg(test)]
-    pub(super) fn encode_retained_quads(
-        &mut self,
-        cache: &mut RetainedChunkCache,
-        scene: &crate::Scene,
-        retained_chunks: &[crate::PreparedRetainedQuadChunk],
-        range: Range<usize>,
-        is_solid: bool,
-        summary: &mut FrameUploadSummary,
-    ) {
-        let mut cursor = range.start;
-        for chunk in chunks_overlapping(retained_chunks, range.clone()) {
-            if chunk.quad_range.start < cursor
-                || chunk.quad_range.end > range.end
-                || chunk.is_solid != is_solid
-                || !cache.should_pack_chunk(chunk.replayed)
-            {
-                continue;
-            }
-            self.encode_quad_range(
-                scene.quads.slices(cursor..chunk.quad_range.start).flatten(),
-                is_solid,
-                summary,
-            );
-            if !self.reuse_quad_chunk(cache, chunk, summary) {
-                summary.retained_chunk_misses = summary.retained_chunk_misses.saturating_add(1);
-                self.encode_quad_chunk(cache, scene, chunk, summary);
-            }
-            cursor = chunk.quad_range.end;
-        }
-        self.encode_quad_range(
-            scene.quads.slices(cursor..range.end).flatten(),
-            is_solid,
-            summary,
-        );
-    }
-
-    #[cfg(test)]
-    fn encode_quad_chunk(
-        &mut self,
-        cache: &mut RetainedChunkCache,
-        scene: &crate::Scene,
-        chunk: &crate::PreparedRetainedQuadChunk,
-        summary: &mut FrameUploadSummary,
-    ) {
-        let (bytes, count, visual_bounds) = self.encode_chunk_bytes(cache, scene, chunk);
-        if count == 0 {
-            return;
-        }
-        let mut hasher = collections::FxHasher::default();
-        hasher.write(&bytes);
-        let byte_hash = hasher.finish();
-        let bytes = Arc::new(bytes);
-        let start = self.quads.len();
-        self.quads.append_shared(Arc::clone(&bytes), byte_hash);
-        self.append_quad_batch(
-            (start / PACKED_QUAD_BYTES) as u32,
-            count,
-            chunk.is_solid,
-            visual_bounds,
-        );
-        summary.quad_count = summary.quad_count.saturating_add(count);
-        if count == chunk.quad_range.len() as u32 {
-            self.resident_quad_spans.push(RetainedResidentSpan {
-                id: chunk.id.clone(),
-                range: start..self.quads.len(),
-                byte_hash,
-            });
-            cache.quad_payloads.insert(
-                chunk.id.clone(),
-                PackedQuadChunk {
-                    bytes,
-                    byte_hash,
-                    quad_count: count,
-                    is_solid: chunk.is_solid,
-                    visual_bounds,
-                    last_used_epoch: cache.frame_epoch,
-                },
-            );
-        }
-    }
-
-    #[cfg(test)]
-    fn encode_chunk_bytes(
-        &mut self,
-        cache: &mut RetainedChunkCache,
-        scene: &crate::Scene,
-        chunk: &crate::PreparedRetainedQuadChunk,
-    ) -> (Vec<u8>, u32, Option<crate::Bounds<crate::ScaledPixels>>) {
-        // Reset cleared the previous frame's segment references. Reuse a uniquely-owned backing
-        // for dirty content, but never copy an Arc still held by another occurrence.
-        let mut bytes = cache
-            .quad_payloads
-            .remove(&chunk.id)
-            .and_then(|cached| Arc::try_unwrap(cached.bytes).ok())
-            .unwrap_or_default();
-        bytes.clear();
-        let available = MAX_QUADS - self.quads.len() / PACKED_QUAD_BYTES;
-        let byte_target =
-            PACKED_QUAD_BYTES.max(chunk.quad_range.len().min(available) * PACKED_QUAD_BYTES);
-        if bytes.capacity() > byte_target.saturating_mul(WORKING_SET_TRIM_MULTIPLIER) {
-            bytes.shrink_to(byte_target);
-        }
-        bytes.reserve(byte_target);
-        let mut count = 0_u32;
-        let mut visual_bounds = None;
-        let mut cullable = true;
-        for quad in scene.quads.slices(chunk.quad_range.clone()).flatten() {
-            if count as usize == available {
-                break;
-            }
-            if !clip_is_degenerate(&quad.content_mask) {
-                debug_assert!(
-                    quad.animation_id.is_none(),
-                    "retained chunks must be static"
-                );
-                if cullable && !merge_static_quad_bounds(&mut visual_bounds, quad) {
-                    cullable = false;
-                    visual_bounds = None;
-                }
-                write_quad(&mut bytes, quad);
-                count += 1;
-            }
-        }
-        (bytes, count, visual_bounds)
-    }
-
-    #[cfg(test)]
-    fn reuse_quad_chunk(
-        &mut self,
-        cache: &mut RetainedChunkCache,
-        chunk: &crate::PreparedRetainedQuadChunk,
-        summary: &mut FrameUploadSummary,
-    ) -> bool {
-        if !chunk.replayed {
-            return false;
-        }
-        let Some(cached) = cache.quad_payloads.get_mut(&chunk.id) else {
-            return false;
-        };
-        // Generation identity is a retained semantic proof, but the encoded
-        // payload still must describe this exact primitive count. Reject an
-        // incorrectly preserved generation instead of drawing stale bytes.
-        if cached.is_solid != chunk.is_solid
-            || cached.quad_count as usize != chunk.quad_range.len()
-            || cached.bytes.len() != chunk.quad_range.len() * PACKED_QUAD_BYTES
-            || self.quads.len() / PACKED_QUAD_BYTES + cached.quad_count as usize > MAX_QUADS
-        {
-            return false;
-        }
-        // Only a successful accepted replay marks this payload resident in
-        // the current frame. Rejected/fully clipped chunks do not survive trim.
-        cached.last_used_epoch = cache.frame_epoch;
-        let byte_start = self.quads.len();
-        let first = (byte_start / PACKED_QUAD_BYTES) as u32;
-        self.quads
-            .append_shared(Arc::clone(&cached.bytes), cached.byte_hash);
-        self.resident_quad_spans.push(RetainedResidentSpan {
-            id: chunk.id.clone(),
-            range: byte_start..self.quads.len(),
-            byte_hash: cached.byte_hash,
-        });
-        self.batches.push(if cached.is_solid {
-            UploadedBatch::SolidQuads {
-                first,
-                count: cached.quad_count,
-            }
-        } else {
-            UploadedBatch::Quads {
-                first,
-                count: cached.quad_count,
-            }
-        });
-        // The content version and conservative cull proof share the one GPU
-        // owner cache record; replay never rescans the original Quad slice.
-        self.batch_visual_bounds.push(cached.visual_bounds);
-        summary.quad_count = summary.quad_count.saturating_add(cached.quad_count);
-        summary.retained_chunk_hits = summary.retained_chunk_hits.saturating_add(1);
-        summary.retained_chunk_reused_bytes = summary
-            .retained_chunk_reused_bytes
-            .saturating_add(cached.bytes.len());
-        true
-    }
-
     pub(super) fn encode_quad_range<'a>(
         &mut self,
         quads: impl IntoIterator<Item = &'a crate::Quad>,
@@ -495,47 +111,18 @@ impl FrameUpload {
 }
 
 impl RetainedChunkCache {
-    // A cache that repeatedly allocates but never reuses is more expensive
-    // than encoding directly into the frame stream. A replayed candidate
-    // always gets another chance to establish a reusable resident span.
-    #[cfg(test)]
-    fn should_pack_chunk(&self, replayed: bool) -> bool {
-        replayed || self.cold_chunk_streak < 3
-    }
-
-    #[cfg(test)]
-    pub(super) fn observe_chunk_reuse(&mut self, hit: bool, miss: bool) {
-        if hit {
-            self.cold_chunk_streak = 0;
-        } else if miss {
-            self.cold_chunk_streak = self.cold_chunk_streak.saturating_add(1);
-        }
-    }
-
     pub(super) fn begin_frame(&mut self) {
         // Zero is reserved as the never-used marker. On wrap, retire all
         // map entries rather than accidentally validating an ancient epoch.
         self.frame_epoch = self.frame_epoch.wrapping_add(1);
         if self.frame_epoch == 0 {
-            #[cfg(test)]
-            self.quad_payloads.clear();
-            #[cfg(test)]
-            self.retained_monochrome_sprite_chunks.clear();
             self.layer_scene_encodings.clear();
             self.frame_epoch = 1;
-            #[cfg(test)]
-            self.cold_chunk_streak = 0;
         }
     }
 
     pub(super) fn prune_retained_chunks(&mut self) {
         let epoch = self.frame_epoch;
-        #[cfg(test)]
-        self.quad_payloads
-            .retain(|_, chunk| chunk.last_used_epoch == epoch);
-        #[cfg(test)]
-        self.retained_monochrome_sprite_chunks
-            .retain(|_, chunk| chunk.last_used_epoch == epoch);
         self.layer_scene_encodings
             .retain(|_, layer| layer.last_used_epoch == epoch);
     }
@@ -546,20 +133,6 @@ mod static_dynamic_batch_tests {
 
     use super::*;
 
-    #[test]
-    fn cold_chunk_cache_bypasses_fresh_candidates_until_reuse() {
-        let mut cache = RetainedChunkCache::default();
-        for _ in 0..3 {
-            assert!(cache.should_pack_chunk(false));
-            cache.observe_chunk_reuse(false, true);
-        }
-        assert!(!cache.should_pack_chunk(false));
-        assert!(cache.should_pack_chunk(true));
-        cache.observe_chunk_reuse(false, false);
-        assert!(!cache.should_pack_chunk(false));
-        cache.observe_chunk_reuse(true, false);
-        assert!(cache.should_pack_chunk(false));
-    }
 
     #[test]
     fn long_static_runs_near_one_animation_become_separately_cullable_batches() {
@@ -599,40 +172,6 @@ mod static_dynamic_batch_tests {
         ));
     }
 
-    #[test]
-    fn overlapping_retained_chunks_matches_full_scan_for_sliced_batches() {
-        let chunks: Vec<_> = (0..48)
-            .map(|index| crate::PreparedRetainedQuadChunk {
-                id: RetainedChunkId::new(
-                    crate::GlobalElementId::from_path(&[("span", index).into()]),
-                    1,
-                ),
-                quad_range: index * 8..index * 8 + 8,
-                paint_range: index * 8..index * 8 + 8,
-                replayed: true,
-                is_solid: index % 2 == 0,
-            })
-            .collect();
-        // Window retention finalizes sorted, disjoint Chunk ranges after Painter::finish.
-        // Compare against the previous full scan, including adjacent boundaries
-        // and ranges which cross multiple solid/non-solid prepared batches.
-        for start in 0..=(48 * 8) {
-            for width in [1, 2, 7, 8, 9, 31, 64] {
-                let end = (start + width).min(48 * 8);
-                let expected: Vec<_> = chunks
-                    .iter()
-                    .filter(|chunk| chunk.quad_range.end > start && chunk.quad_range.start < end)
-                    .map(|chunk| &chunk.id)
-                    .collect();
-                let actual: Vec<_> = chunks_overlapping(&chunks, start..end)
-                    .iter()
-                    .map(|chunk| &chunk.id)
-                    .collect();
-                assert_eq!(actual, expected, "batch={start}..{end}");
-            }
-        }
-        assert!(chunks_overlapping(&chunks, 16..16).is_empty());
-    }
 
     #[test]
     fn heavily_interleaved_animations_remain_a_single_gpu_draw_batch() {
@@ -831,8 +370,7 @@ mod retained_monochrome_sprite_tests {
         root.finish();
         let size = DrawableSize { width: 128, height: 64 };
         let encode = |upload: &mut FrameUpload, cache: &mut RetainedChunkCache| {
-            upload.encode(cache, &root, &crate::window::retained::RetainedPaint::default(),
-                &[], size, size, &RenderingParameters::system(), false, BackdropBlurQuality::Full)
+            upload.encode(cache, &root, &[], size, size, &RenderingParameters::system(), false, BackdropBlurQuality::Full)
         };
         let mut cache = RetainedChunkCache::default();
         cache.set_atlas_placement_generation(4);

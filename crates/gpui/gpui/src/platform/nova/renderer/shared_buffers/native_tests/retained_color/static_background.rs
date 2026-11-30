@@ -48,7 +48,6 @@ pub(super) fn page(
     scene.revision = revision;
     Arc::new(crate::window::Paint::new(
         scene.into_scene(),
-        Arc::default(),
         Default::default(),
     ))
 }
@@ -155,7 +154,6 @@ fn verify(backend: RendererBackend) {
     );
     let replayed = Arc::new(crate::window::Paint::new(
         painter.into_scene(),
-        Arc::default(),
         Default::default(),
     ));
     let local = pixels(&mut renderer, &replayed, target, 0.8, [sample(0.2)], false);

@@ -74,7 +74,6 @@ fn first_windows_frame_enqueues_without_waiting_for_gpu_completion() {
     let packet = PresentationPacket::new(
         std::sync::Arc::new(crate::window::Paint::new(
             crate::Scene::default(),
-            std::sync::Arc::default(),
             crate::window::PaintGeometry {
                 scale_factor: 1.0,
                 ..Default::default()

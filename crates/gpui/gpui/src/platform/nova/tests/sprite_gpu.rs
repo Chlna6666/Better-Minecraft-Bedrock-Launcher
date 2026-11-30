@@ -274,7 +274,6 @@ fn upload_globals<D: ResourceDevice>(
     upload.encode(
         &mut chunk_cache,
         &crate::scene::Painter::default(),
-        &crate::window::retained::RetainedPaint::default(),
         &[],
         DrawableSize {
             width: extent.width(),

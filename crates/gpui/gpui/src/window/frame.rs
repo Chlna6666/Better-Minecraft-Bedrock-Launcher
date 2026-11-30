@@ -1092,7 +1092,7 @@ impl Frame {
                     self.painter.len() == 0,
                     "cannot publish an unfinished drawing"
                 );
-                Arc::new(Paint::new_native(Scene::default(), PaintGeometry::default()))
+                Arc::new(Paint::new(Scene::default(), PaintGeometry::default()))
             }
         }
     }
@@ -1132,7 +1132,7 @@ impl Frame {
         &mut self, geometry: PaintGeometry, previous: Option<&Self>, window_opaque: bool,
     ) -> Arc<Paint> {
         assert!(self.paint.is_none(), "Paint may only be published once");
-        let mut paint = Paint::new_native(self.painter.take_scene(), geometry);
+        let mut paint = Paint::new(self.painter.take_scene(), geometry);
         paint.layers = SceneLayers::capture_against(
             &paint.scene,
             previous.and_then(|frame| frame.paint.as_ref()).map(|paint| (&paint.scene, &paint.layers)),
@@ -1470,9 +1470,7 @@ impl Frame {
         self.replayed_input_handlers.clear();
         self.mouse_listeners.freeze();
         self.has_continuous_mouse_move_listener = self.mouse_listeners.has_continuous_move();
-        // Native operation pages and SceneLayers already own the replay
-        // and residency proofs. The legacy root chunk recorder has no
-        // production recording path and must not run at Frame finish.
+        // Finish the authoritative native operation stream.
         self.painter.finish_against_with_storage(prev_frame.scene());
     }
 
@@ -1952,15 +1950,12 @@ mod publication_tests {
     }
 
     #[test]
-    fn native_frame_publication_does_not_record_legacy_root_chunks() {
+    fn native_frame_publication_survives_frame_retirement() {
         let keymap = Rc::new(RefCell::new(crate::input::Keymap::default()));
         let actions = Rc::new(crate::input::ActionRegistry::default());
         let mut frame = Frame::new(DispatchTree::new(keymap, actions));
         frame.painter.finish();
         let paint = frame.publish(PaintGeometry::default(), None, true);
-        assert!(paint.retained_paint.chunks_for(&paint.scene).is_empty());
-        assert!(paint.retained_paint.monochrome_sprite_chunks_for(&paint.scene).is_empty());
-        assert_eq!(Arc::strong_count(&paint.retained_paint), 1);
         let proof = Arc::downgrade(&paint);
         frame.clear();
         assert!(proof.upgrade().is_some());

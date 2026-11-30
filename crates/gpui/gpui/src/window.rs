@@ -112,8 +112,6 @@ pub(crate) mod scroll_dependencies;
 pub(crate) mod scroll_paint;
 pub(crate) mod scroll_rows;
 pub(crate) mod scroll_views;
-#[cfg(test)]
-pub(crate) mod retained;
 mod state;
 mod view_retention;
 mod view_splice;

@@ -719,59 +719,24 @@ mod presentation_extent_tests {
     }
 
     #[test]
-    fn latest_pending_paint_keeps_its_retention_owner() {
+    fn latest_pending_paint_preserves_publication_ownership() {
         let mut presentation = PresentationState::default();
-        let active_retention = Arc::default();
-        presentation.publish_pending(
-            std::sync::Arc::new(crate::window::Paint::new(
-                crate::Scene::default(),
-                Arc::clone(&active_retention),
-                crate::window::PaintGeometry {
-                    layout_extent: None,
-                    layout_epoch: 1,
-                    scale_factor: 1.,
-                },
-            )),
-            [],
-        );
-        assert!(presentation.activate_pending());
-        let skipped_retention = Arc::default();
-        let latest_retention = Arc::default();
-        presentation.publish_pending(
-            std::sync::Arc::new(crate::window::Paint::new(
-                crate::Scene::default(),
-                Arc::clone(&skipped_retention),
-                crate::window::PaintGeometry {
-                    layout_extent: None,
-                    layout_epoch: 2,
-                    scale_factor: 1.,
-                },
-            )),
-            [],
-        );
-        presentation.publish_pending(
-            std::sync::Arc::new(crate::window::Paint::new(
-                crate::Scene::default(),
-                Arc::clone(&latest_retention),
-                crate::window::PaintGeometry {
-                    layout_extent: None,
-                    layout_epoch: 3,
-                    scale_factor: 1.,
-                },
-            )),
-            [],
-        );
-        assert!(Arc::ptr_eq(
-            &presentation.active_paint().unwrap().retained_paint,
-            &active_retention
+        let paint = |layout_epoch| Arc::new(crate::window::Paint::new(
+            crate::Scene::default(),
+            crate::window::PaintGeometry { layout_extent: None, layout_epoch, scale_factor: 1. },
         ));
-        assert_eq!(Arc::strong_count(&skipped_retention), 1);
+        let active = paint(1);
+        let skipped = paint(2);
+        let latest = paint(3);
+        presentation.publish_pending(Arc::clone(&active), []);
         assert!(presentation.activate_pending());
-        assert!(Arc::ptr_eq(
-            &presentation.active_paint().unwrap().retained_paint,
-            &latest_retention
-        ));
-        assert_eq!(Arc::strong_count(&active_retention), 1);
+        presentation.publish_pending(Arc::clone(&skipped), []);
+        presentation.publish_pending(Arc::clone(&latest), []);
+        assert!(Arc::ptr_eq(&presentation.active_paint().unwrap(), &active));
+        assert_eq!(Arc::strong_count(&skipped), 1);
+        assert!(presentation.activate_pending());
+        assert!(Arc::ptr_eq(&presentation.active_paint().unwrap(), &latest));
+        assert_eq!(Arc::strong_count(&active), 1);
     }
 
     #[test]
@@ -780,7 +745,6 @@ mod presentation_extent_tests {
         presentation.publish_pending(
             std::sync::Arc::new(crate::window::Paint::new(
                 crate::Scene::default(),
-                std::sync::Arc::default(),
                 crate::window::PaintGeometry {
                     layout_extent: Some((1200, 800)),
                     layout_epoch: 1,
@@ -799,7 +763,6 @@ mod presentation_extent_tests {
         presentation.publish_pending(
             std::sync::Arc::new(crate::window::Paint::new(
                 crate::Scene::default(),
-                std::sync::Arc::default(),
                 crate::window::PaintGeometry {
                     layout_extent: Some((1300, 850)),
                     layout_epoch: 2,
@@ -811,7 +774,6 @@ mod presentation_extent_tests {
         presentation.publish_pending(
             std::sync::Arc::new(crate::window::Paint::new(
                 crate::Scene::default(),
-                std::sync::Arc::default(),
                 crate::window::PaintGeometry {
                     layout_extent: Some((1400, 900)),
                     layout_epoch: 3,

@@ -83,16 +83,14 @@ fn upload(
     renderer: &mut NovaRenderer,
     slot: usize,
     scene: &crate::Scene,
-    retention: &crate::window::retained::RetainedPaint,
 ) -> usize {
-    upload_with_quad_bytes(renderer, slot, scene, retention).0
+    upload_with_quad_bytes(renderer, slot, scene).0
 }
 
 fn upload_with_quad_bytes(
     renderer: &mut NovaRenderer,
     slot: usize,
     scene: &crate::Scene,
-    retention: &crate::window::retained::RetainedPaint,
 ) -> (usize, usize) {
     renderer
         .activate_frame_resources(slot)
@@ -100,7 +98,6 @@ fn upload_with_quad_bytes(
     let drawable_size = renderer.current_size;
     renderer.pack_scene(
         scene,
-        retention,
         &[],
         drawable_size,
         BackdropBlurQuality::Full,
@@ -253,13 +250,11 @@ fn verify(backend: RendererBackend) {
         &mut renderer,
         0,
         &red,
-        &crate::window::retained::RetainedPaint::default(),
     );
     let second_bytes = upload(
         &mut renderer,
         1,
         &red,
-        &crate::window::retained::RetainedPaint::default(),
     );
     assert_eq!(second_bytes, GLOBAL_UPLOAD_BYTES);
     assert!(first_bytes > second_bytes);
@@ -318,7 +313,6 @@ fn verify(backend: RendererBackend) {
     let drawable_size = renderer.current_size;
     renderer.pack_scene(
         &green,
-        &crate::window::retained::RetainedPaint::default(),
         &[],
         drawable_size,
         BackdropBlurQuality::Full,
@@ -342,7 +336,6 @@ fn verify(backend: RendererBackend) {
         &mut renderer,
         0,
         &green,
-        &crate::window::retained::RetainedPaint::default(),
     );
     assert_eq!(changed_bytes, PACKED_QUAD_BYTES);
     assert_ne!(renderer.quad_buffer, old);
@@ -366,8 +359,7 @@ fn verify(backend: RendererBackend) {
         upload(
             &mut renderer,
             1,
-            &green,
-            &crate::window::retained::RetainedPaint::default()
+            &green
         ),
         0,
         "converged content inherits without uploads"
@@ -393,8 +385,7 @@ fn verify(backend: RendererBackend) {
         upload(
             &mut renderer,
             0,
-            &red,
-            &crate::window::retained::RetainedPaint::default()
+            &red
         ),
         PACKED_QUAD_BYTES
     );
@@ -411,8 +402,7 @@ fn verify(backend: RendererBackend) {
         upload(
             &mut renderer,
             1,
-            &green,
-            &crate::window::retained::RetainedPaint::default()
+            &green
         ),
         PACKED_QUAD_BYTES
     );

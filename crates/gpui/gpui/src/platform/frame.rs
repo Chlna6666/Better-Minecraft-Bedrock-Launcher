@@ -481,7 +481,6 @@ mod tests {
         PresentationPacket::new(
             Arc::new(crate::window::Paint::new(
                 crate::Scene::default(),
-                Arc::default(),
                 crate::window::PaintGeometry {
                     layout_extent: Some(extent),
                     layout_epoch: epoch,
@@ -556,7 +555,6 @@ mod tests {
         let committed = PresentationPacket::new(
             Arc::new(crate::window::Paint::new(
                 crate::Scene::default(),
-                Arc::default(),
                 crate::window::PaintGeometry::default(),
             )),
             [],
@@ -699,7 +697,6 @@ mod tests {
         let previous = PresentationPacket::new(
             std::sync::Arc::new(crate::window::Paint::new(
                 crate::Scene::default(),
-                std::sync::Arc::default(),
                 crate::window::PaintGeometry {
                     scale_factor: 1.0,
                     ..Default::default()
@@ -715,7 +712,6 @@ mod tests {
         let mut latest = PresentationPacket::new(
             std::sync::Arc::new(crate::window::Paint::new(
                 crate::Scene::default(),
-                std::sync::Arc::default(),
                 crate::window::PaintGeometry {
                     scale_factor: 1.0,
                     ..Default::default()
@@ -738,7 +734,6 @@ mod tests {
         PresentationPacket::new(
             std::sync::Arc::new(crate::window::Paint::new(
                 crate::Scene::default(),
-                std::sync::Arc::default(),
                 crate::window::PaintGeometry {
                     scale_factor: 1.0,
                     ..Default::default()
@@ -1006,7 +1001,6 @@ mod tests {
         let mut packet = PresentationPacket::new(
             std::sync::Arc::new(crate::window::Paint::new(
                 crate::Scene::default(),
-                std::sync::Arc::default(),
                 crate::window::PaintGeometry {
                     scale_factor: 1.0,
                     ..Default::default()
@@ -1076,7 +1070,7 @@ mod tests {
         }, animation_id);
         let mut packet = PresentationPacket::new(
             std::sync::Arc::new(crate::window::Paint::new(
-                scene.into_scene(), std::sync::Arc::default(),
+                scene.into_scene(),
                 crate::window::PaintGeometry { scale_factor: 1., ..Default::default() },
             )),
             [], engine.presentation_timelines(), started_at,
@@ -1175,7 +1169,6 @@ mod tests {
             let mut packet = PresentationPacket::new(
                 std::sync::Arc::new(crate::window::Paint::new(
                     scene.into_scene(),
-                    std::sync::Arc::default(),
                     crate::window::PaintGeometry {
                         scale_factor: 1.,
                         ..Default::default()
@@ -1263,7 +1256,6 @@ mod tests {
         let mut packet = PresentationPacket::new(
             std::sync::Arc::new(crate::window::Paint::new(
                 scene.into_scene(),
-                std::sync::Arc::default(),
                 crate::window::PaintGeometry {
                     scale_factor: 1.0,
                     ..Default::default()
@@ -1336,7 +1328,6 @@ mod tests {
         let mut packet = PresentationPacket::new(
             std::sync::Arc::new(crate::window::Paint::new(
                 crate::Scene::default(),
-                std::sync::Arc::default(),
                 crate::window::PaintGeometry {
                     scale_factor: 1.0,
                     ..Default::default()
@@ -1406,7 +1397,6 @@ mod tests {
         let mut packet = PresentationPacket::new(
             std::sync::Arc::new(crate::window::Paint::new(
                 crate::Scene::default(),
-                std::sync::Arc::default(),
                 crate::window::PaintGeometry {
                     scale_factor: 1.0,
                     ..Default::default()
@@ -1478,7 +1468,6 @@ mod tests {
         let mut packet = PresentationPacket::new(
             std::sync::Arc::new(crate::window::Paint::new(
                 crate::Scene::default(),
-                std::sync::Arc::default(),
                 crate::window::PaintGeometry {
                     scale_factor: 1.0,
                     ..Default::default()
@@ -1562,7 +1551,6 @@ mod tests {
         let mut packet = PresentationPacket::new(
             std::sync::Arc::new(crate::window::Paint::new(
                 crate::Scene::default(),
-                std::sync::Arc::default(),
                 crate::window::PaintGeometry {
                     scale_factor: 1.0,
                     ..Default::default()
@@ -1590,7 +1578,6 @@ mod tests {
         let completed_packet = PresentationPacket::new(
             std::sync::Arc::new(crate::window::Paint::new(
                 crate::Scene::default(),
-                std::sync::Arc::default(),
                 crate::window::PaintGeometry {
                     scale_factor: 1.0,
                     ..Default::default()
@@ -1638,7 +1625,6 @@ mod tests {
         let mut packet = PresentationPacket::new(
             std::sync::Arc::new(crate::window::Paint::new(
                 crate::Scene::default(),
-                std::sync::Arc::default(),
                 crate::window::PaintGeometry {
                     scale_factor: 1.0,
                     ..Default::default()
