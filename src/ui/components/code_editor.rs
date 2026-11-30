@@ -162,6 +162,7 @@ pub struct CodeEditorState {
     layout_revision: u64,
     last_layout_revision: u64,
     last_layout_value: SharedString,
+    last_layout_language: CodeEditorLanguage,
     last_layout_colors: Option<ThemeColors>,
     last_layout_font: Option<Font>,
     last_layout_font_size: Pixels,
@@ -232,6 +233,7 @@ impl CodeEditorState {
             layout_revision: 1,
             last_layout_revision: 0,
             last_layout_value: SharedString::default(),
+            last_layout_language: CodeEditorLanguage::Auto,
             last_layout_colors: None,
             last_layout_font: None,
             last_layout_font_size: px(0.0),
@@ -1388,6 +1390,7 @@ struct PrepaintState {
     fold_markers: Vec<(usize, ShapedLine)>,
     visible_lines: Range<usize>,
     layout_revision: u64,
+    layout_language: CodeEditorLanguage,
     layout_colors: ThemeColors,
     layout_font: Font,
     layout_font_size: Pixels,
@@ -1715,6 +1718,7 @@ impl Element for EditorElement {
             fold_markers,
             visible_lines,
             layout_revision: editor.layout_revision,
+            layout_language: resolved_language(editor.value.as_ref(), editor.language),
             layout_colors: self.colors,
             layout_font: text_style.font(),
             layout_font_size: font_size,
@@ -1818,6 +1822,7 @@ impl Element for EditorElement {
             editor.last_highlights = prepaint.highlights.clone();
             editor.last_layout_revision = prepaint.layout_revision;
             editor.last_layout_value = editor.value.clone();
+            editor.last_layout_language = prepaint.layout_language;
             editor.last_layout_colors = Some(prepaint.layout_colors);
             editor.last_layout_font = Some(prepaint.layout_font.clone());
             editor.last_layout_font_size = prepaint.layout_font_size;
@@ -2138,8 +2143,25 @@ fn build_layout_snapshot(
         + digits as f32 * MONO_ADVANCE_PX
         + HORIZONTAL_PADDING);
     let palette = syntax_palette(colors);
-    let highlights = code_highlights(editor.value.as_ref(), editor.language, &palette);
-    let diagnostic_ranges = format_diagnostics(editor.value.as_ref(), editor.language, &palette);
+    let language = resolved_language(editor.value.as_ref(), editor.language);
+    let reuse_syntax = editor.last_layout_colors == Some(*colors)
+        && editor.last_layout_language == language;
+    let same_text = reuse_syntax && editor.last_layout_value == editor.value;
+    let highlights = if same_text {
+        editor.last_highlights.clone()
+    } else if reuse_syntax {
+        Arc::new(incremental_highlights(
+            editor.last_layout_value.as_ref(), editor.value.as_ref(),
+            &editor.last_highlights, language, &palette,
+        ))
+    } else {
+        Arc::new(code_highlights(editor.value.as_ref(), language, &palette))
+    };
+    let diagnostic_ranges = if same_text {
+        editor.last_diagnostic_ranges.clone()
+    } else {
+        Arc::new(format_diagnostics(editor.value.as_ref(), language, &palette))
+    };
     // Geometry is independent of syntax colors and IME decoration.
     // Match exact visual-line bytes and fold suffixes at both ends; this
     // also handles line insertion/removal without storing a second map.
@@ -2184,8 +2206,8 @@ fn build_layout_snapshot(
         line_ranges: Arc::new(line_ranges),
         visual_lines: Arc::new(visual_lines),
         line_layouts: Arc::new(line_layouts),
-        diagnostic_ranges: Arc::new(diagnostic_ranges),
-        highlights: Arc::new(highlights),
+        diagnostic_ranges,
+        highlights,
         gutter_width,
         line_height,
         content_width: (widest_line_width
@@ -2519,6 +2541,60 @@ fn looks_like_json(text: &str) -> bool {
     false
 }
 
+// The existing scanner emits non-overlapping lexical tokens in source order.
+// Restart only at an unchanged punctuation token: it is a hard boundary
+// for numeric, identifier, string and comment scanning, including lookahead
+// used to classify JSON keys and function names.
+fn incremental_highlights(
+    old: &str,
+    new: &str,
+    previous: &[HighlightRange],
+    language: CodeEditorLanguage,
+    palette: &SyntaxPalette,
+) -> Vec<HighlightRange> {
+    let prefix = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    let suffix = old.as_bytes()[prefix..].iter().rev()
+        .zip(new.as_bytes()[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b).count();
+    let old_suffix = old.len() - suffix;
+    let new_suffix = new.len() - suffix;
+
+    let anchor_limit = previous.partition_point(|range| range.end <= prefix);
+    let anchor = previous[..anchor_limit].iter().rposition(|range| {
+        range.end == range.start + 1
+            && matches!(old.as_bytes()[range.start],
+                b'{' | b'}' | b'[' | b']' | b'(' | b')' | b':' | b',' | b';')
+    });
+    let (start, kept) = anchor.map_or((0, 0), |index| (previous[index].start, index));
+    let mut ranges = Vec::with_capacity(previous.len());
+    ranges.extend_from_slice(&previous[..kept]);
+
+    let mut suffix_cursor = previous.partition_point(|range| range.start < old_suffix);
+    let mut converged = None;
+    let json = language == CodeEditorLanguage::JsonNbt;
+    scan_highlights(new, json, !json, palette, start, &mut ranges, |index| {
+        if index < new_suffix { return false; }
+        let old_index = old_suffix + (index - new_suffix);
+        while previous.get(suffix_cursor).is_some_and(|range| range.start < old_index) {
+            suffix_cursor += 1;
+        }
+        if previous.get(suffix_cursor).is_some_and(|range| range.start == old_index) {
+            converged = Some(suffix_cursor);
+            true
+        } else {
+            false
+        }
+    });
+    if let Some(index) = converged {
+        ranges.extend(previous[index..].iter().map(|range| HighlightRange {
+            start: new_suffix + (range.start - old_suffix),
+            end: new_suffix + (range.end - old_suffix),
+            color: range.color,
+        }));
+    }
+    ranges
+}
+
 fn syntax_highlights(
     text: &str,
     json_keys: bool,
@@ -2526,9 +2602,22 @@ fn syntax_highlights(
     palette: &SyntaxPalette,
 ) -> Vec<HighlightRange> {
     let mut ranges = Vec::new();
+    scan_highlights(text, json_keys, comments, palette, 0, &mut ranges, |_| false);
+    ranges
+}
+
+fn scan_highlights(
+    text: &str,
+    json_keys: bool,
+    comments: bool,
+    palette: &SyntaxPalette,
+    mut index: usize,
+    ranges: &mut Vec<HighlightRange>,
+    mut stop: impl FnMut(usize) -> bool,
+) {
     let bytes = text.as_bytes();
-    let mut index = 0;
     while index < bytes.len() {
+        if stop(index) { break; }
         if comments && text[index..].starts_with("//") {
             let end = text[index..]
                 .find('\n')
@@ -2651,7 +2740,6 @@ fn syntax_highlights(
 
         index += character.len_utf8();
     }
-    ranges
 }
 
 fn format_diagnostics(
@@ -2904,6 +2992,35 @@ mod tests {
         folded[1].folded = true;
         assert_eq!(matching_visual_line_ends(old, &visual(old), old, &folded), (1, 1));
         assert_eq!(matching_visual_line_ends(new, &visual(new), old, &visual(old)), (1, 2));
+    }
+
+    #[test]
+    fn incremental_highlights_match_full_scanner_across_token_boundaries() {
+        let palette = syntax_palette(&crate::ui::theme::LightColors::theme());
+        let documents = [
+            (CodeEditorLanguage::GenericCode, "fn main() {\nlet x = 1e; /* β */\nfoo (x); // note\n}"),
+            (CodeEditorLanguage::JsonNbt, r#"{"β": 1e2, "nested": ["x", true, null]}"#),
+            (CodeEditorLanguage::GenericCode, "alpha    (\n  \"quoted\\\"value\";\n/* multiline\n */ omega();"),
+        ];
+        for (language, old) in documents {
+            let previous = code_highlights(old, language, &palette);
+            let boundaries = old.char_indices().map(|(index, _)| index)
+                .chain(std::iter::once(old.len())).collect::<Vec<_>>();
+            for (position, &start) in boundaries.iter().enumerate() {
+                for &end in boundaries[position..].iter().take(3) {
+                    for insertion in ["", "β", "\n", "2", "/*", "*/", "\"", ":", "(", "-"] {
+                        let new = format!("{}{}{}", &old[..start], insertion, &old[end..]);
+                        let actual = incremental_highlights(old, &new, &previous, language, &palette);
+                        let expected = code_highlights(&new, language, &palette);
+                        assert_eq!(actual.len(), expected.len(), "{new:?}");
+                        for (actual, expected) in actual.iter().zip(&expected) {
+                            assert_eq!((actual.start, actual.end), (expected.start, expected.end), "{new:?}");
+                            assert_eq!(actual.color, expected.color, "{new:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
