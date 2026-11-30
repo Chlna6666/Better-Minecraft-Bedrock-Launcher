@@ -130,12 +130,12 @@ pub(crate) struct RetainedViewRecord<P = Range<PaintIndex>, F = Range<usize>> {
 /// scene field in side-stream endpoints cannot store an absolute rank.
 #[derive(Clone, PartialEq)]
 pub(crate) struct RetainedPaintRange {
-    side: Range<PaintIndex<()>>,
+    pub(super) side: Range<PaintIndex<()>>,
     scene: super::frame::FragmentSceneSpan,
 }
 
 impl RetainedPaintRange {
-    fn capture(scene: &crate::scene::Scene, paint: Range<PaintIndex>) -> Option<Self> {
+    pub(super) fn capture(scene: &crate::scene::Scene, paint: Range<PaintIndex>) -> Option<Self> {
         let span = super::frame::FragmentSceneSpan::capture(
             scene, paint.start.scene_index..paint.end.scene_index,
         )?;
@@ -168,7 +168,7 @@ impl RetainedPaintRange {
         super::frame::FragmentSceneSpan::capture(target, range)
     }
 
-    fn project(&self, target: &crate::scene::Scene, paint: Range<PaintIndex>) -> Option<Self> {
+    pub(super) fn project(&self, target: &crate::scene::Scene, paint: Range<PaintIndex>) -> Option<Self> {
         let scene = self.project_scene(target, paint.start.scene_index..paint.end.scene_index, true)?;
         Some(Self::with_span(paint, scene))
     }
