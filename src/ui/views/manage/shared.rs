@@ -9,7 +9,6 @@ pub(super) const MANAGE_VERSION_ROW_HEIGHT_PX: f32 = 66.0;
 pub(super) const MANAGE_VERSION_ROW_GAP_PX: f32 = 4.0;
 pub(super) const MANAGE_VERSION_ROW_PITCH_PX: f32 =
     MANAGE_VERSION_ROW_HEIGHT_PX + MANAGE_VERSION_ROW_GAP_PX;
-pub(super) const MANAGE_VERSION_ROW_OVERSCAN: usize = 6;
 
 pub(super) fn render_manage_loading_rows(colors: &ThemeColors, count: usize) -> Div {
     let row_bg = Hsla {
@@ -529,7 +528,7 @@ impl VersionListSignature {
 #[derive(Default)]
 pub(super) struct VersionListRenderCache {
     signature: Option<VersionListSignature>,
-    filtered_indices: Vec<usize>,
+    filtered_indices: Rc<[usize]>,
 }
 
 pub(super) enum VersionListRefresh {
@@ -549,7 +548,7 @@ impl VersionListRenderCache {
             .signature
             .as_ref()
             .is_some_and(|previous| previous.query != signature.query);
-        self.filtered_indices = build_filtered_version_indices(state, &signature);
+        self.filtered_indices = build_filtered_version_indices(state, &signature).into();
         self.signature = Some(signature);
         if query_changed {
             VersionListRefresh::QueryChanged
@@ -558,8 +557,8 @@ impl VersionListRenderCache {
         }
     }
 
-    pub(super) fn filtered_indices(&self) -> &[usize] {
-        &self.filtered_indices
+    pub(super) fn filtered_indices(&self) -> Rc<[usize]> {
+        self.filtered_indices.clone()
     }
 }
 

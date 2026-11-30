@@ -9,7 +9,6 @@ use crate::ui::components::modal;
 use crate::ui::components::scroll::ScrollableElement as _;
 use crate::ui::components::tabs::{AnimatedSegmentTabs, TabItem, UnderlineTabs};
 use crate::ui::components::toast;
-use crate::ui::components::virtual_list::slice_virtual_list;
 use crate::ui::hooks::launcher;
 use crate::ui::hooks::launcher::LaunchVersionDescriptor;
 use crate::ui::hooks::local_versions::{VersionRefresh, ensure_loaded, icon};

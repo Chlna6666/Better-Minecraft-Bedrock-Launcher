@@ -246,7 +246,7 @@ impl ManagePageView {
         &mut self,
         colors: &ThemeColors,
         state: &ManagePageState,
-        window: &Window,
+        _window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let _i18n = cx.global::<I18n>().clone();
@@ -257,26 +257,259 @@ impl ManagePageView {
             self.version_scroll_handle.set_offset(point(px(0.), px(0.)));
         }
         let filtered_version_indices = self.version_list_cache.filtered_indices();
-        let virtual_list_plan = slice_virtual_list(
-            filtered_version_indices.len(),
-            MANAGE_VERSION_ROW_PITCH_PX,
-            self.version_scroll_handle.offset().y,
-            self.version_scroll_handle.bounds().size.height,
-            crate::ui::components::virtual_list::resize_aware_overscan(
-                MANAGE_VERSION_ROW_OVERSCAN,
-                window.is_live_resizing(),
-            ),
-            usize::MAX,
-        );
-        let no_versions =
-            filtered_version_indices.is_empty() && !state.loading && state.error.is_none();
-        let visible_version_indices =
-            &filtered_version_indices[virtual_list_plan.render_slice.start_index
-                ..virtual_list_plan
-                    .render_slice
-                    .end_index
-                    .min(filtered_version_indices.len())];
+        let no_versions = filtered_version_indices.is_empty() && !state.loading && state.error.is_none();
+        let row_count = filtered_version_indices.len();
+        let versions = state.versions.clone();
+        let selected_folder = state.selected_folder.clone();
+        let row_colors = *colors;
         let version_scroll_handle_for_event = self.version_scroll_handle.clone();
+        let list = uniform_list(
+            "manage-version-list",
+            row_count,
+            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                let colors = &row_colors;
+                range.map(|row_index| {
+                    let version = &versions[filtered_version_indices[row_index]];
+            let selected = selected_folder
+                .as_ref()
+                .is_some_and(|folder| folder == &version.folder);
+            let folder = version.folder.clone();
+            let version_badge = if version.is_gdk() { "GDK" } else { "UWP" };
+            let is_preview = version.is_preview();
+            let channel_label =
+                crate::ui::hooks::local_versions::channel_label(
+                    cx.global::<I18n>(),
+                    version.name.as_ref(),
+                );
+            let channel_color = if is_preview {
+                colors.danger
+            } else {
+                colors.accent
+            };
+            let icon = icon(
+                version
+                    .icon_path
+                    .as_ref()
+                    .map(|icon_path| icon_path.as_ref()),
+                version.name.as_ref(),
+            );
+            let (badge_bg, badge_fg): (Hsla, Hsla) = if version.is_gdk() {
+                (
+                    Hsla {
+                        a: 0.15,
+                        ..rgb(0x8b5cf6).into()
+                    },
+                    rgb(0x7c3aed).into(),
+                )
+            } else {
+                (
+                    Hsla {
+                        a: 0.15,
+                        ..rgb(0x06b6d4).into()
+                    },
+                    rgb(0x0891b2).into(),
+                )
+            };
+
+            div()
+                .h(px(MANAGE_VERSION_ROW_PITCH_PX))
+                .pb(px(MANAGE_VERSION_ROW_GAP_PX))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("manage-version-{}", folder)))
+                        .w_full()
+                        .h_full()
+                        .px(px(10.))
+                        .py(px(9.))
+                        .rounded(px(crate::ui::theme::tokens::radius::SM))
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(if selected {
+                            Hsla {
+                                a: 0.34,
+                                ..colors.accent
+                            }
+                        } else {
+                            Hsla {
+                                a: 0.0,
+                                ..colors.border
+                            }
+                        })
+                        .bg(if selected {
+                            Hsla {
+                                a: 0.05,
+                                ..colors.accent
+                            }
+                        } else {
+                            Hsla {
+                                a: 0.0,
+                                ..colors.surface
+                            }
+                        })
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .flex()
+                                .gap(px(10.))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(46.))
+                                        .h(px(46.))
+                                        .rounded(px(crate::ui::theme::tokens::radius::SM))
+                                        .overflow_hidden()
+                                        .border_1()
+                                        .border_color(Hsla {
+                                            a: 0.22,
+                                            ..colors.border
+                                        })
+                                        .shadow(vec![BoxShadow {
+                                            color: Hsla {
+                                                h: 0.0,
+                                                s: 0.0,
+                                                l: 0.0,
+                                                a: 0.10,
+                                            },
+                                            blur_radius: px(8.0),
+                                            spread_radius: px(-4.0),
+                                            offset: point(px(0.), px(2.)),
+                                        }])
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            img(icon)
+                                                .size_full()
+                                                .rounded(px(crate::ui::theme::tokens::radius::SM))
+                                                .object_fit(ObjectFit::Cover),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w(px(0.))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .text_size(px(14.))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(colors.text_primary)
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .child(version.folder.clone()),
+                                                )
+                                                .when(
+                                                    !version.mod_loaders.is_empty(),
+                                                    |this| {
+                                                        this.child(
+                                                            div()
+                                                                .flex_none()
+                                                                .max_w(px(118.))
+                                                                .overflow_hidden()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(4.))
+                                                                .children(
+                                                                    version.mod_loaders.iter().map(
+                                                                        |loader| {
+                                                                            render_mod_loader_badge(
+                                                                                colors, loader, true,
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                        )
+                                                    },
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w(px(0.))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.))
+                                                        .text_size(px(11.))
+                                                        .text_color(
+                                                            colors.text_secondary,
+                                                        )
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .child(version.version.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(crate::ui::theme::tokens::radius::XS))
+                                                        .bg(badge_bg)
+                                                        .text_size(px(9.))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(badge_fg)
+                                                        .child(version_badge),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(crate::ui::theme::tokens::radius::XS))
+                                                        .bg(Hsla {
+                                                            a: 0.14,
+                                                            ..channel_color
+                                                        })
+                                                        .text_size(px(9.))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(channel_color)
+                                                        .child(channel_label),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .hover({
+                            let hover = colors.surface_hover;
+                            move |style| if selected { style } else { style.bg(hover) }
+                        })
+                        .on_mouse_down(MouseButton::Left, {
+                            let folder = folder.clone();
+                            cx.listener(move |this, _, _, cx| {
+                                this.select_version(folder.clone(), cx);
+                            })
+                        }),
+                )
+                }).collect()
+            }),
+        )
+        .with_sizing_behavior(ListSizingBehavior::Auto)
+        .with_item_height(px(MANAGE_VERSION_ROW_PITCH_PX))
+        .track_scroll(UniformListScrollHandle::with_base_handle(self.version_scroll_handle.clone()))
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .on_scroll_wheel(move |event, window, cx| {
+            clamp_scroll_at_edges(&version_scroll_handle_for_event, event, window, cx);
+        });
         crate::ui::components::page_shell::split_sidebar_panel(colors)
             .p(px(10.))
             .flex()
@@ -349,16 +582,6 @@ impl ManagePageView {
                 div()
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scrollbar()
-                    .track_scroll(&self.version_scroll_handle)
-                    .on_scroll_wheel(move |event, window, cx| {
-                        clamp_scroll_at_edges(
-                            &version_scroll_handle_for_event,
-                            event,
-                            window,
-                            cx,
-                        );
-                    })
                     .flex()
                     .flex_col()
                     .when(state.loading && state.versions.is_empty(), |this| {
@@ -389,246 +612,8 @@ impl ManagePageView {
                             .h(px(220.)),
                         )
                     })
-                    .when(virtual_list_plan.render_slice.top_spacer > px(0.), |this| {
-                        this.child(div().h(virtual_list_plan.render_slice.top_spacer))
-                    })
-                    .children(visible_version_indices.iter().filter_map(|&index| {
-                        state.versions.get(index)
-                    }).map(|version| {
-                        let selected = state
-                            .selected_folder
-                            .as_ref()
-                            .is_some_and(|folder| folder == &version.folder);
-                        let folder = version.folder.clone();
-                        let version_badge = if version.is_gdk() { "GDK" } else { "UWP" };
-                        let is_preview = version.is_preview();
-                        let channel_label =
-                            crate::ui::hooks::local_versions::channel_label(
-                                cx.global::<I18n>(),
-                                version.name.as_ref(),
-                            );
-                        let channel_color = if is_preview {
-                            colors.danger
-                        } else {
-                            colors.accent
-                        };
-                        let icon = icon(
-                            version
-                                .icon_path
-                                .as_ref()
-                                .map(|icon_path| icon_path.as_ref()),
-                            version.name.as_ref(),
-                        );
-                        let (badge_bg, badge_fg): (Hsla, Hsla) = if version.is_gdk() {
-                            (
-                                Hsla {
-                                    a: 0.15,
-                                    ..rgb(0x8b5cf6).into()
-                                },
-                                rgb(0x7c3aed).into(),
-                            )
-                        } else {
-                            (
-                                Hsla {
-                                    a: 0.15,
-                                    ..rgb(0x06b6d4).into()
-                                },
-                                rgb(0x0891b2).into(),
-                            )
-                        };
+                    .when(row_count != 0, |this| this.child(list)),
 
-                        div()
-                            .h(px(MANAGE_VERSION_ROW_PITCH_PX))
-                            .pb(px(MANAGE_VERSION_ROW_GAP_PX))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("manage-version-{}", folder)))
-                                    .w_full()
-                                    .h_full()
-                                    .px(px(10.))
-                                    .py(px(9.))
-                                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                                    .cursor_pointer()
-                                    .border_1()
-                                    .border_color(if selected {
-                                        Hsla {
-                                            a: 0.34,
-                                            ..colors.accent
-                                        }
-                                    } else {
-                                        Hsla {
-                                            a: 0.0,
-                                            ..colors.border
-                                        }
-                                    })
-                                    .bg(if selected {
-                                        Hsla {
-                                            a: 0.05,
-                                            ..colors.accent
-                                        }
-                                    } else {
-                                        Hsla {
-                                            a: 0.0,
-                                            ..colors.surface
-                                        }
-                                    })
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .min_w(px(0.))
-                                            .overflow_hidden()
-                                            .flex()
-                                            .gap(px(10.))
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .flex_none()
-                                                    .w(px(46.))
-                                                    .h(px(46.))
-                                                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                                                    .overflow_hidden()
-                                                    .border_1()
-                                                    .border_color(Hsla {
-                                                        a: 0.22,
-                                                        ..colors.border
-                                                    })
-                                                    .shadow(vec![BoxShadow {
-                                                        color: Hsla {
-                                                            h: 0.0,
-                                                            s: 0.0,
-                                                            l: 0.0,
-                                                            a: 0.10,
-                                                        },
-                                                        blur_radius: px(8.0),
-                                                        spread_radius: px(-4.0),
-                                                        offset: point(px(0.), px(2.)),
-                                                    }])
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(
-                                                        img(icon)
-                                                            .size_full()
-                                                            .rounded(px(crate::ui::theme::tokens::radius::SM))
-                                                            .object_fit(ObjectFit::Cover),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.))
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.))
-                                                    .child(
-                                                        div()
-                                                            .w_full()
-                                                            .min_w(px(0.))
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(6.))
-                                                            .overflow_hidden()
-                                                            .child(
-                                                                div()
-                                                                    .flex_1()
-                                                                    .min_w(px(0.))
-                                                                    .text_size(px(14.))
-                                                                    .font_weight(FontWeight::BOLD)
-                                                                    .text_color(colors.text_primary)
-                                                                    .overflow_hidden()
-                                                                    .text_ellipsis()
-                                                                    .child(version.folder.clone()),
-                                                            )
-                                                            .when(
-                                                                !version.mod_loaders.is_empty(),
-                                                                |this| {
-                                                                    this.child(
-                                                                        div()
-                                                                            .flex_none()
-                                                                            .max_w(px(118.))
-                                                                            .overflow_hidden()
-                                                                            .flex()
-                                                                            .items_center()
-                                                                            .gap(px(4.))
-                                                                            .children(
-                                                                                version.mod_loaders.iter().map(
-                                                                                    |loader| {
-                                                                                        render_mod_loader_badge(
-                                                                                            colors, loader, true,
-                                                                                        )
-                                                                                    },
-                                                                                ),
-                                                                            ),
-                                                                    )
-                                                                },
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .w_full()
-                                                            .min_w(px(0.))
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(6.))
-                                                            .overflow_hidden()
-                                                            .child(
-                                                                div()
-                                                                    .flex_1()
-                                                                    .min_w(px(0.))
-                                                                    .text_size(px(11.))
-                                                                    .text_color(
-                                                                        colors.text_secondary,
-                                                                    )
-                                                                    .overflow_hidden()
-                                                                    .text_ellipsis()
-                                                                    .child(version.version.clone()),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .flex_none()
-                                                                    .px(px(5.))
-                                                                    .py(px(1.))
-                                                                    .rounded(px(crate::ui::theme::tokens::radius::XS))
-                                                                    .bg(badge_bg)
-                                                                    .text_size(px(9.))
-                                                                    .font_weight(FontWeight::BOLD)
-                                                                    .text_color(badge_fg)
-                                                                    .child(version_badge),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .flex_none()
-                                                                    .px(px(5.))
-                                                                    .py(px(1.))
-                                                                    .rounded(px(crate::ui::theme::tokens::radius::XS))
-                                                                    .bg(Hsla {
-                                                                        a: 0.14,
-                                                                        ..channel_color
-                                                                    })
-                                                                    .text_size(px(9.))
-                                                                    .font_weight(FontWeight::BOLD)
-                                                                    .text_color(channel_color)
-                                                                    .child(channel_label),
-                                                            ),
-                                                    ),
-                                            ),
-                                    )
-                                    .hover({
-                                        let hover = colors.surface_hover;
-                                        move |style| if selected { style } else { style.bg(hover) }
-                                    })
-                                    .on_mouse_down(MouseButton::Left, {
-                                        let folder = folder.clone();
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.select_version(folder.clone(), cx);
-                                        })
-                                    }),
-                            )
-                    }))
-                    .when(
-                        virtual_list_plan.render_slice.bottom_spacer > px(0.),
-                        |this| this.child(div().h(virtual_list_plan.render_slice.bottom_spacer)),
-                    ),
             )
     }
 
