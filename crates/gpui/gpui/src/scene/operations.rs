@@ -37,14 +37,11 @@ impl OperationIdentity {
 struct Segment {
     owner: Arc<OperationPage>,
     range: Range<usize>,
-    end: usize,
+    // Length of the canonical binary interval ending at this descriptor.
+    aggregate_len: usize,
     identity_start: OperationIdentity,
 }
 impl Segment {
-    fn start(&self) -> usize {
-        self.end - self.range.len()
-    }
-
     fn identity_at(&self, local: usize) -> OperationIdentity {
         debug_assert!(self.range.contains(&local));
         self.identity_start.advance(local - self.range.start)
@@ -63,6 +60,38 @@ impl std::ops::Deref for SegmentTable {
 }
 
 impl SegmentTable {
+    fn prefix(segments: &[Segment], mut count: usize) -> usize {
+        let mut len = 0;
+        while count != 0 {
+            len += segments[count - 1].aggregate_len;
+            count &= count - 1;
+        }
+        len
+    }
+
+    fn seek(&self, index: usize) -> (usize, usize) {
+        let n = self.len();
+        if n == 0 { return (0, 0); }
+        let mut step = 1usize << (usize::BITS - 1 - n.leading_zeros());
+        let mut count = 0;
+        let mut prefix = 0;
+        while step != 0 {
+            let next = count + step;
+            if next <= n && self[next - 1].aggregate_len <= index - prefix {
+                prefix += self[next - 1].aggregate_len;
+                count = next;
+            }
+            step >>= 1;
+        }
+        (count, prefix)
+    }
+
+    fn positioned(&self, range: Range<usize>) -> PositionedSegments<'_> {
+        let front = Self::prefix(self, range.start);
+        let back = Self::prefix(self, range.end);
+        PositionedSegments { segments: self[range].iter(), front, back }
+    }
+
     fn make_mut(&mut self) -> &mut Vec<Segment> {
         Arc::make_mut(self.0.get_or_insert_with(Arc::default))
     }
@@ -79,6 +108,37 @@ impl SegmentTable {
         }
     }
 }
+
+/// Resolve positions sequentially without a second coordinate array.
+#[derive(Clone)]
+struct PositionedSegments<'a> {
+    segments: std::slice::Iter<'a, Segment>,
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for PositionedSegments<'a> {
+    type Item = (usize, &'a Segment);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let segment = self.segments.next()?;
+        let start = self.front;
+        self.front += segment.range.len();
+        Some((start, segment))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) { self.segments.size_hint() }
+}
+
+impl DoubleEndedIterator for PositionedSegments<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let segment = self.segments.next_back()?;
+        self.back -= segment.range.len();
+        Some((self.back, segment))
+    }
+}
+
+impl ExactSizeIterator for PositionedSegments<'_> {}
 
 /// The only ordered operation payload, with immutable retained ranges and new append storage.
 #[derive(Default)]
@@ -432,9 +492,9 @@ impl Operations {
     }
     pub(crate) fn view(&self, index: usize) -> Option<PaintOperationRef<'_>> {
         if index >= self.len { return None; }
-        let segment = self.segments.partition_point(|segment| segment.end <= index);
+        let (segment, start) = self.segments.seek(index);
         Some(if let Some(segment) = self.segments.get(segment) {
-            segment.owner.view(segment.range.start + index - segment.start())
+            segment.owner.view(segment.range.start + index - start)
         } else {
             self.pending.view(index - (self.len - self.pending.len()))
         })
@@ -442,16 +502,16 @@ impl Operations {
 
     #[cfg(test)]
     fn logical_identity(&self, index: usize) -> Option<OperationIdentity> {
-        let position = self.segments.partition_point(|segment| segment.end <= index);
+        let (position, start) = self.segments.seek(index);
         let segment = self.segments.get(position)?;
-        Some(segment.identity_at(segment.range.start + index - segment.start()))
+        Some(segment.identity_at(segment.range.start + index - start))
     }
 
     #[cfg(test)]
     pub(crate) fn storage_identity(&self, index: usize) -> *const () {
-        let segment = self.segments.partition_point(|segment| segment.end <= index);
+        let (segment, start) = self.segments.seek(index);
         if let Some(segment) = self.segments.get(segment) {
-            let local = segment.range.start + index - segment.start();
+            let local = segment.range.start + index - start;
             segment.owner.range_identity(local..local + 1)
         } else {
             let local = index - (self.len - self.pending.len());
@@ -570,7 +630,7 @@ impl Operations {
         {
             self.len += range.len();
             previous.range.end = range.end;
-            previous.end = self.len;
+            previous.aggregate_len += range.len();
             return;
         }
         self.append_identified(owner, range, OperationIdentity::new());
@@ -588,15 +648,17 @@ impl Operations {
             && previous.identity_start.advance(previous.range.len()) == identity_start
         {
             previous.range.end = range.end;
-            previous.end = self.len;
+            previous.aggregate_len += range.len();
             return;
         }
-        segments.push(Segment {
-            owner,
-            range,
-            end: self.len,
-            identity_start,
-        });
+        let count = segments.len();
+        let next = count + 1;
+        let base = next & (next - 1);
+        let inherited = if base == count { 0 } else {
+            SegmentTable::prefix(segments, count) - SegmentTable::prefix(segments, base)
+        };
+        let aggregate_len = inherited + range.len();
+        segments.push(Segment { owner, range, aggregate_len, identity_start });
     }
     /// Release unrelated old page payload when the combined live views are sparse.
     pub(crate) fn compact(&mut self) {
@@ -630,17 +692,17 @@ impl Operations {
         // The replacements are already sorted. Seek once, then advance
         // across immutable segment boundaries rather than binary searching
         // the complete table for every visible row.
-        let first = self.segments.partition_point(|segment| segment.end <= placements[0].0);
-        let mut segments = self.segments[first..].iter().peekable();
+        let (first, _) = self.segments.seek(placements[0].0);
+        let mut segments = self.segments.positioned(first..self.segments.len()).peekable();
         for (index, placement) in placements {
-            while segments.peek().is_some_and(|segment| segment.end <= *index) {
+            while segments.peek().is_some_and(|(start, segment)| *start + segment.range.len() <= *index) {
                 segments.next();
             }
-            let segment = *segments.peek()?;
+            let (start, segment) = *segments.peek()?;
             if !segment.owner.is_scroll_only() {
                 return None;
             }
-            let local = segment.range.start + *index - segment.start();
+            let local = segment.range.start + *index - start;
             let PaintOperationRef::DeferredScroll(old) = segment.owner.view(local) else {
                 return None;
             };
@@ -659,13 +721,14 @@ impl Operations {
         };
         result.segments.make_mut().reserve(self.segments.len().saturating_add(placements.len().saturating_mul(2)));
         let mut next = 0;
-        for segment in self.segments.iter() {
+        for (start, segment) in self.segments.positioned(0..self.segments.len()) {
+            let end = start + segment.range.len();
             let mut cursor = segment.range.start;
             while let Some((index, _)) = placements.get(next) {
-                if *index >= segment.end {
+                if *index >= end {
                     break;
                 }
-                let local = segment.range.start + *index - segment.start();
+                let local = segment.range.start + *index - start;
                 if cursor < local {
                     result.append_identified(Arc::clone(&segment.owner), cursor..local, segment.identity_at(cursor));
                 }
@@ -911,17 +974,14 @@ impl Operations {
             // tag. No operation-page lookup or enum dispatch is needed.
             self.record_boundary(destination + (boundary.after - range.start), boundary.change);
         }
-        let first = previous
-            .segments
-            .partition_point(|segment| segment.end <= range.start);
-        for segment in previous.segments[first..]
-            .iter()
-            .take_while(|segment| segment.start() < range.end)
+        let (first, _) = previous.segments.seek(range.start);
+        for (begin, segment) in previous.segments.positioned(first..previous.segments.len())
+            .take_while(|(begin, _)| *begin < range.end)
         {
-            let start = range.start.max(segment.start());
-            let end = range.end.min(segment.end);
+            let start = range.start.max(begin);
+            let end = range.end.min(begin + segment.range.len());
             if start < end {
-                let local = segment.range.start + start - segment.start();
+                let local = segment.range.start + start - begin;
                 let range = local..local + end - start;
                 if identity == ShareIdentity::Retained {
                     self.append_identified(Arc::clone(&segment.owner), range, segment.identity_at(local));
@@ -971,13 +1031,14 @@ impl Operations {
         let segments = self.segments.take();
         self.len = 0;
         for mut segment in segments {
-            let begin = segment.start();
-            if scopes.peek().is_none_or(|(index, _)| *index >= segment.end) {
+            let begin = self.len;
+            let segment_end = begin + segment.range.len();
+            if scopes.peek().is_none_or(|(index, _)| *index >= segment_end) {
                 self.append_identified(segment.owner, segment.range, segment.identity_start);
                 continue;
             }
             if let Some(owner) = Arc::get_mut(&mut segment.owner) {
-                while let Some((index, change)) = scopes.next_if(|(index, _)| *index < segment.end) {
+                while let Some((index, change)) = scopes.next_if(|(index, _)| *index < segment_end) {
                     let local = segment.range.start + index - begin;
                     match change {
                         ScopeChange::StartBlur => owner.set_blur_bounds(local, tight),
@@ -989,7 +1050,7 @@ impl Operations {
                 continue;
             }
             let mut cursor = segment.range.start;
-            while let Some((index, change)) = scopes.next_if(|(index, _)| *index < segment.end) {
+            while let Some((index, change)) = scopes.next_if(|(index, _)| *index < segment_end) {
                 let local = segment.range.start + index - begin;
                 if cursor < local {
                     self.append_identified(Arc::clone(&segment.owner), cursor..local, segment.identity_at(cursor));
@@ -1022,13 +1083,14 @@ impl Operations {
         let segments = self.segments.take();
         self.len = 0;
         for segment in segments {
-            let start = range.start.max(segment.start());
-            let end = range.end.min(segment.end);
+            let begin = self.len;
+            let start = range.start.max(begin);
+            let end = range.end.min(begin + segment.range.len());
             if start >= end {
                 self.append_identified(segment.owner, segment.range, segment.identity_start);
                 continue;
             }
-            let local = segment.range.start + start - segment.start();
+            let local = segment.range.start + start - begin;
             let local_end = local + end - start;
             if segment.range.start < local {
                 self.append_identified(Arc::clone(&segment.owner), segment.range.start..local, segment.identity_start);
@@ -1063,8 +1125,12 @@ impl<'a> OperationRange<'a> {
     }
 
     pub(crate) fn runs(self) -> impl DoubleEndedIterator<Item = OperationRun<'a>> + Clone {
-        let first = self.operations.segments.partition_point(|segment| segment.end <= self.start);
-        let end = self.operations.segments.partition_point(|segment| segment.start() < self.end);
+        let segments = &self.operations.segments;
+        let (first, _) = segments.seek(self.start);
+        let end = if self.start == self.end { first } else {
+            let (last, _) = segments.seek(self.end - 1);
+            (last + 1).min(segments.len())
+        };
         let pending_start = self.operations.len - self.operations.pending.len();
         let pending = if self.end > pending_start && self.start < self.end {
             OperationRun::new(&self.operations.pending,
@@ -1072,9 +1138,9 @@ impl<'a> OperationRange<'a> {
         } else {
             OperationRun::default()
         };
-        self.operations.segments[first..end].iter().map(move |segment| {
-            let start = segment.range.start + self.start.saturating_sub(segment.start());
-            let end = segment.range.start + self.end.min(segment.end) - segment.start();
+        segments.positioned(first..end).map(move |(begin, segment)| {
+            let start = segment.range.start + self.start.saturating_sub(begin);
+            let end = segment.range.start + self.end.min(begin + segment.range.len()) - begin;
             OperationRun::new(&segment.owner, start..end)
         }).chain(std::iter::once(pending)).filter(|run| !run.is_empty())
     }
@@ -1163,6 +1229,39 @@ mod boundary_splice_tests {
         stream.extend((0..count).map(|_| PaintOperation::Primitive(Primitive::Quad(Quad::default()))));
         stream.finish();
         stream
+    }
+
+    #[test]
+    fn segment_aggregates_resolve_all_boundaries_and_mixed_iteration() {
+        let source = primitives(40);
+        let mut scene = Operations::default();
+        let mut expected = Vec::new();
+        for index in 0..65 {
+            let len = index % 7 + 1;
+            scene.share(&source, 1..1 + len);
+            expected.push(len);
+        }
+        assert_eq!(scene.segments.len(), expected.len());
+        let mut start = 0;
+        for (index, len) in expected.iter().copied().enumerate() {
+            assert_eq!(SegmentTable::prefix(&scene.segments, index), start);
+            for position in start..start + len {
+                assert_eq!(scene.segments.seek(position), (index, start));
+                assert_eq!(scene.storage_identity(position), source.storage_identity(1 + position - start));
+            }
+            start += len;
+        }
+        assert_eq!(scene.segments.seek(start), (expected.len(), start));
+        let mut positions = scene.segments.positioned(2..64);
+        assert_eq!(positions.next().unwrap().0, expected[..2].iter().sum::<usize>());
+        assert_eq!(positions.next_back().unwrap().0, expected[..63].iter().sum::<usize>());
+        assert_eq!(positions.len(), 60);
+        let before = scene.segments.iter().map(|segment| segment.aggregate_len).collect::<Vec<_>>();
+        scene.compact();
+        assert!(before.into_iter().eq(scene.segments.iter().map(|segment| segment.aggregate_len)));
+        for checkpoint in 0..=scene.len() {
+            assert_eq!(scene.range(checkpoint..checkpoint).runs().count(), 0);
+        }
     }
 
     #[test]
