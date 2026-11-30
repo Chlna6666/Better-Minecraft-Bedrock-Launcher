@@ -453,12 +453,9 @@ impl BoundaryViewRecords {
         }
         let mut segments = Vec::new();
         for (index, segment) in old.retained_scene_segments.iter().enumerate() {
-            let range = if let Some(ancestor) = ancestors.get(&segment.entity_id) {
-                if segment.bounds.intersect(&ancestor.damage) != ancestor.damage { return None; }
-                maps.scene.enclosing_edit_span(segment.scene_range.clone(), ancestor.edits.scene.clone())?
-            } else {
-                maps.scene.retained_span(segment.scene_range.clone())?
-            };
+            let enclosing = ancestors.get(&segment.entity_id)
+                .map(|ancestor| (&ancestor.edits.scene, ancestor.damage));
+            let range = super::frame::project_retained_segment(segment, maps.scene, enclosing)?;
             if range != segment.scene_range {
                 segments.push((index, range));
             }

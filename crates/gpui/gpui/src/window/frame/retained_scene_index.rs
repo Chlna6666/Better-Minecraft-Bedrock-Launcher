@@ -94,6 +94,23 @@ impl Frame {
     }
 }
 
+/// Resolve a retained fragment against an explicit enclosing edit proof.
+/// Bounds stay authoritative: a local structural edit cannot expand an
+/// enclosing fragment beyond the damage it already covers.
+pub(in crate::window) fn project_retained_segment(
+    segment: &RetainedSceneSegment,
+    scene: &RecordSplicePlan,
+    enclosing: Option<(&Range<usize>, Bounds<ScaledPixels>)>,
+) -> Option<Range<usize>> {
+    match enclosing {
+        Some((edits, damage)) => {
+            if segment.bounds.intersect(&damage) != damage { return None; }
+            scene.enclosing_edit_span(segment.scene_range.clone(), edits.clone())
+        }
+        None => scene.retained_span(segment.scene_range.clone()),
+    }
+}
+
 /// Prepared structural fragment adoption. Scene operation coordinates are
 /// certified separately from fragment table positions. Enclosing records
 /// crossing an edited operation range still need an explicit owner proof.
@@ -114,6 +131,25 @@ impl<'a> SegmentSplice<'a> {
         fragments: &'a RecordSplicePlan,
         scene: &RecordSplicePlan,
     ) -> Option<Self> {
+        Self::prepare_scoped(old, replacement, fragments, scene, &[])
+    }
+
+    /// Enclosing proofs are keyed by the exact old fragment position,
+    /// not by Entity identity: an Entity may own disjoint fragments.
+    /// A proof never grants ownership of a retired fragment.
+    pub(in crate::window) fn prepare_scoped(
+        old: &mut Frame,
+        replacement: &Frame,
+        fragments: &'a RecordSplicePlan,
+        scene: &RecordSplicePlan,
+        enclosing: &[(usize, Range<usize>, Bounds<ScaledPixels>)],
+    ) -> Option<Self> {
+        if enclosing.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return None;
+        }
+        for (position, _, _) in enclosing {
+            fragments.retained_range(*position..position.checked_add(1)?)?;
+        }
         let owners = fragments.prepare_owners(
             &old.retained_scene_segments,
             &replacement.retained_scene_segments,
@@ -136,7 +172,9 @@ impl<'a> SegmentSplice<'a> {
             for source_index in range {
                 let segment = &segments[source_index];
                 let mapped = if retained {
-                    scene.retained_span(segment.scene_range.clone())
+                    let proof = enclosing.binary_search_by_key(&source_index, |(position, _, _)| *position)
+                        .ok().map(|index| (&enclosing[index].1, enclosing[index].2));
+                    project_retained_segment(segment, scene, proof)
                 } else {
                     scene.replacement_span(segment.scene_range.clone())
                 };

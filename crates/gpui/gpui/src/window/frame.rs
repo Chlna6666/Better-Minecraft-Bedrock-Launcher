@@ -8,6 +8,7 @@ mod state_access;
 mod mouse_listeners;
 pub(crate) use mouse_listeners::MouseListenerStore;
 mod retained_scene_index;
+pub(super) use retained_scene_index::project_retained_segment;
 mod layers;
 pub(crate) use layers::{LayerFrame, SceneLayers};
 pub(super) use layers::{StaticPaintOrder, next_layer_id, static_scroll_raster_operation};

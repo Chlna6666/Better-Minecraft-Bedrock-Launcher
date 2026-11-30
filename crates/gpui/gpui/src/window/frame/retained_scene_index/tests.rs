@@ -161,3 +161,48 @@ fn fragment_delta_preserves_stable_prefix_and_coordinate_only_links() {
     assert_eq!(old.retained_scene_segments[4].scene_range, 5..6);
     assert!(!old.retained_scene_index.contains_key(&EntityId::from(2_u64)));
 }
+
+#[test]
+fn nested_fragment_splice_requires_exact_enclosing_fragment_proof() {
+    let mut old = frame();
+    let mut replacement = frame();
+    let mut leaf = segment(2, 0.);
+    leaf.scene_range = 1..2;
+    old.push_retained_scene_segment(leaf);
+    let mut parent = segment(1, 0.);
+    parent.scene_range = 0..3;
+    old.push_retained_scene_segment(parent);
+    let mut sibling = segment(1, 20.);
+    sibling.scene_range = 3..4;
+    old.push_retained_scene_segment(sibling);
+
+    let mut child = segment(3, 0.);
+    child.scene_range = 0..1;
+    replacement.push_retained_scene_segment(child);
+    let mut child = segment(4, 0.);
+    child.scene_range = 1..2;
+    replacement.push_retained_scene_segment(child);
+
+    let fragments = RecordSplicePlan::new(3, 2, &[(0..1, 0..2)]).unwrap();
+    let scene = RecordSplicePlan::new(4, 2, &[(1..2, 0..2)]).unwrap();
+    let damage = old.retained_scene_segments[1].bounds;
+    assert!(SegmentSplice::prepare(&mut old, &replacement, &fragments, &scene).is_none());
+    assert!(SegmentSplice::prepare_scoped(&mut old, &replacement, &fragments, &scene,
+        &[(0, 0..1, damage)]).is_none(), "retired fragment cannot own the enclosing edit");
+    assert!(SegmentSplice::prepare_scoped(&mut old, &replacement, &fragments, &scene,
+        &[(2, 0..1, damage)]).is_none(), "a sibling of the same Entity is not the parent");
+    let outside = old.retained_scene_segments[2].bounds;
+    assert!(SegmentSplice::prepare_scoped(&mut old, &replacement, &fragments, &scene,
+        &[(1, 0..1, outside)]).is_none(), "damage outside the parent requires fallback");
+    let candidate = SegmentSplice::prepare_scoped(
+        &mut old, &replacement, &fragments, &scene, &[(1, 0..1, damage)],
+    ).unwrap();
+    assert_eq!(old.retained_scene_segments[1].scene_range, 0..3);
+    let retired = candidate.adopt(&mut old, &mut replacement);
+    assert_eq!(retired.len(), 1);
+    assert_eq!(old.retained_scene_segments[2].scene_range, 0..4);
+    assert_eq!(old.retained_scene_segments[3].scene_range, 4..5);
+    let entry = &old.retained_scene_index[&EntityId::from(1_u64)];
+    assert_eq!((entry.first, entry.last, entry.len()), (2, 3, 2));
+    assert!(!old.retained_scene_index.contains_key(&EntityId::from(2_u64)));
+}
