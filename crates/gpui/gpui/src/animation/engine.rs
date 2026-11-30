@@ -166,9 +166,31 @@ impl SceneAnimationTimeline {
         self.animation.id
     }
 
-    /// A capped scene track can sleep between presentation samples.
-    pub(crate) fn presentation_interval(&self) -> Option<Duration> {
-        self.timeline.spec.presentation_interval
+    /// Next autonomous sample after the last sample, not after the last wake.
+    ///
+    /// Repeating time-based tracks retain their original phase across late
+    /// display ticks and unrelated scene submissions. Springs and finite
+    /// tracks keep their existing minimum-interval scheduling semantics.
+    pub(crate) fn presentation_deadline(&self, sampled_at: Instant) -> Option<Instant> {
+        let spec = &self.timeline.spec;
+        let interval = spec.presentation_interval.filter(|interval| !interval.is_zero())?;
+        if self.timeline.spring.is_some()
+            || !matches!(spec.repeat, super::RepeatMode::Forever)
+        {
+            return sampled_at.checked_add(interval);
+        }
+
+        let origin = self.timeline.started_at.checked_add(spec.delay)?;
+        if sampled_at < origin {
+            return Some(origin);
+        }
+        let elapsed = sampled_at.duration_since(origin);
+        let remainder = elapsed.as_nanos() % interval.as_nanos();
+        let remainder = Duration::new(
+            (remainder / 1_000_000_000) as u64,
+            (remainder % 1_000_000_000) as u32,
+        );
+        sampled_at.checked_add(interval - remainder)
     }
 
     pub(crate) fn track_key(&self) -> (SceneAnimationId, TransitionProperty) {

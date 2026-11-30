@@ -1094,6 +1094,37 @@ mod tests {
         assert!(!packet.active_animation_presentation_is_due(started_at + half * 2, None));
         packet.dirty_region.push(local);
         assert!(packet.active_animation_presentation_is_due(started_at + half * 2, None));
+        packet.consume_submitted_damage();
+
+        // An unrelated UI sample before the next edge does not restart the phase.
+        let unrelated = started_at + half * 2 + Duration::from_millis(200);
+        packet.sample_animations(unrelated);
+        packet.consume_submitted_damage();
+        assert_eq!(
+            packet.active_animation_presentation_deadline(),
+            Some(started_at + half * 3),
+        );
+
+        // A late native tick must not shift the following edge.
+        let late = started_at + half * 3 + Duration::from_millis(17);
+        packet.sample_animations(late);
+        packet.consume_submitted_damage();
+        assert_eq!(
+            packet.active_animation_presentation_deadline(),
+            Some(started_at + half * 4),
+        );
+        assert!(!packet.active_animation_presentation_is_due(
+            started_at + half * 4 - Duration::from_millis(1), None,
+        ));
+        assert!(packet.active_animation_presentation_is_due(started_at + half * 4, None));
+
+        // Resume after a long suspension without replaying missed edges.
+        packet.sample_animations(started_at + half * 100 + Duration::from_millis(31));
+        packet.consume_submitted_damage();
+        assert_eq!(
+            packet.active_animation_presentation_deadline(),
+            Some(started_at + half * 101),
+        );
     }
 
     #[test]
@@ -1835,11 +1866,12 @@ impl PresentationPacket {
         if !self.dirty_region.is_empty() || self.has_time_dependent_extensions()
             || self.presentation_animation_timelines.is_empty()
         { return None; }
-        let mut interval = Duration::MAX;
+        let mut deadline = None::<Instant>;
         for timeline in &self.presentation_animation_timelines {
-            interval = interval.min(timeline.presentation_interval()?);
+            let next = timeline.presentation_deadline(self.frame_time)?;
+            deadline = Some(deadline.map_or(next, |current| current.min(next)));
         }
-        self.frame_time.checked_add(interval)
+        deadline
     }
 
     pub(crate) fn presentation_is_due(&self, now: Instant, display_tick: Option<Instant>) -> bool {

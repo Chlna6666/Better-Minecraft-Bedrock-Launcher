@@ -98,10 +98,11 @@ pub struct AnimationSpec {
     pub easing: Easing,
     /// Preferred driver.
     pub driver: AnimationDriver,
-    /// Optional minimum time between renderer-owned visual presentation samples.
+    /// Optional interval for autonomous renderer-owned visual presentation samples.
     ///
-    /// This is a cadence ceiling, not a duration modifier. Layout timelines ignore it. When
-    /// multiple visual timelines are active, the fastest requested cadence wins.
+    /// This does not change animation duration. Repeating time-based scene tracks
+    /// retain their start phase; finite and spring tracks use a minimum interval.
+    /// Layout timelines ignore it. The earliest active track deadline wins.
     pub presentation_interval: Option<Duration>,
 }
 
@@ -156,9 +157,10 @@ impl AnimationSpec {
         self
     }
 
-    /// Set a minimum interval between renderer-owned visual presentation samples.
+    /// Set an interval between autonomous renderer-owned visual presentation samples.
     ///
-    /// A zero interval clears the ceiling and follows the platform presentation cadence.
+    /// Repeating time-based scene tracks align samples to their start phase.
+    /// A zero interval follows the platform presentation cadence.
     pub fn presentation_interval(mut self, interval: Duration) -> Self {
         self.presentation_interval = (!interval.is_zero()).then_some(interval);
         self
