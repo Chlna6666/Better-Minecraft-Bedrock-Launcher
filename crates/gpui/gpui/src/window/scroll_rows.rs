@@ -1221,9 +1221,9 @@ struct StaticUniformBoundary {
     prepaint_base: PrepaintStateIndex,
     paint_base: PaintIndex,
     retired_claims: Vec<(crate::LayoutId, crate::layout::LayoutClaimBlocks)>,
-    // View preorder and Scene Fragment ranges; a fixed owner stride is
-    // the initial structural proof for multi-layer visual rows.
-    leaf_slots: Option<(Range<usize>, Range<usize>, usize)>,
+    // Contiguous native View Slot and Scene Fragment ranges. The offsets
+    // are transient row boundaries, relative to both stream starts.
+    leaf_slots: Option<(Range<usize>, Range<usize>, Vec<usize>)>,
 }
 
 /// Phase-major ranges, with independent plain and wrapped text streams.
@@ -1669,16 +1669,18 @@ impl Window {
         if fresh.scroll_rows.rows.len() != entered_count
             || fresh.painter.len() != entered_count
             || (!structural_leaf && !fresh.dispatch_tree.inert_row_range(0..fresh.dispatch_tree.len()))
-            || (structural_leaf && boundaries.first().and_then(|boundary| boundary.leaf_slots.as_ref())
-                .is_none_or(|(_, _, stride)| entered_count.checked_mul(*stride)
-                    != Some(fresh.view_retention_records.len())
-                    || fresh.view_retention_records.len() != fresh.retained_scene_segments.len()))
+            || (structural_leaf
+                && fresh.view_retention_records.len() != fresh.retained_scene_segments.len())
         { return None; }
 
         let mut fresh_dispatch_end = 0;
         let mut fresh_hitbox_end = 0;
         let mut fresh_mouse_end = 0;
         let mut fresh_marker = 0;
+        let mut fresh_owner_offsets = Vec::new();
+        if structural_leaf {
+            fresh_owner_offsets.push(0);
+        }
         let mut row_reads = RenderDependencies::default();
         let mut owner_reads = FxHashMap::<crate::EntityId, RenderDependencies>::default();
         let mut fresh_prepaint_end = 0;
@@ -1702,12 +1704,13 @@ impl Window {
                 record.static_boundary_checkpoints()?;
                 if structural_leaf {
                     let (children, slots, fragments) = record.captured_coordinates(fresh)?;
-                    let (_, _, stride) = boundary.leaf_slots.as_ref()?;
-                    let start = fresh_marker.checked_mul(*stride)?;
-                    let expected = start..start.checked_add(*stride)?;
+                    let start = *fresh_owner_offsets.last()?;
+                    let end = start.checked_add(children.len())?;
+                    let expected = start..end;
                     if slots != expected || fragments != expected
                         || children.iter().any(|&child| old.dispatch_tree.has_view_route(child))
                     { return None; }
+                    fresh_owner_offsets.push(end);
                 }
                 let (_, local) = record.prepaint.layout_claims.as_ref()?;
                 let [claim_span] = local.prepaint_blocks() else { return None; };
@@ -1760,6 +1763,8 @@ impl Window {
             || fresh_hitbox_end != fresh.hitboxes.len()
             || fresh_mouse_end != fresh.mouse_listeners.len()
             || fresh_marker != entered_count
+            || (structural_leaf && fresh_owner_offsets.last().copied()
+                != Some(fresh.view_retention_records.len()))
             || fresh_prepaint_end != prepaint_end.accessed_element_states_index
             || fresh_paint_end != fresh.accessed_element_states.len()
             || current_generation != generation
@@ -1926,15 +1931,15 @@ impl Window {
                         first.dispatch_span().start..last.dispatch_span().end,
                         hitbox_range(&first.prepaint).start..hitbox_range(&last.prepaint).end)
                 };
-                if let Some((slots, fragments, stride)) = &boundary.leaf_slots {
-                    let offset = retired.start.checked_sub(old_range.start)?.checked_mul(*stride)?;
-                    let count = retired.len().checked_mul(*stride)?;
+                if let Some((slots, fragments, offsets)) = &boundary.leaf_slots {
+                    let start = *offsets.get(retired.start.checked_sub(old_range.start)?)?;
+                    let end = *offsets.get(retired.end.checked_sub(old_range.start)?)?;
                     let fresh_range = if entered.is_empty() { 0..0 } else {
-                        new_scene.start.checked_mul(*stride)?..new_scene.end.checked_mul(*stride)?
+                        *fresh_owner_offsets.get(new_scene.start)?
+                            ..*fresh_owner_offsets.get(new_scene.end)?
                     };
                     let span = |base: usize| -> Option<Range<usize>> {
-                        let start = base.checked_add(offset)?;
-                        Some(start..start.checked_add(count)?)
+                        Some(base.checked_add(start)?..base.checked_add(end)?)
                     };
                     slot_edits.push((span(slots.start)?, fresh_range.clone()));
                     fragment_edits.push((span(fragments.start)?, fresh_range));
@@ -2310,9 +2315,9 @@ impl Window {
         let mut fragment_ancestors = Vec::new();
         let mut enclosing_fragments = Vec::new();
         let mut leaf_bounds = Vec::new();
-        if let Some((_, fragment_plan)) = &structural_plans {
+        if let Some((slot_plan, fragment_plan)) = &structural_plans {
             let boundary = boundaries.first()?;
-            let (slots, fragments, stride) = boundary.leaf_slots.as_ref()?;
+            let (slots, fragments, offsets) = boundary.leaf_slots.as_ref()?;
             let owner = boundary.binding.owner;
             let path = old.dispatch_tree.view_path(owner);
             for (index, slot) in old.view_retention_records.iter().enumerate() {
@@ -2335,18 +2340,45 @@ impl Window {
                 }
             }
             let domain = fragment_plan.enclosing_edit_span(fragments.clone(), 0..fragment_edits.len())?;
+            let slot_domain = slot_plan.enclosing_edit_span(slots.clone(), 0..slot_edits.len())?;
             let scene_domain = scene.enclosing_edit_span(boundary.scene.clone(), 0..scene_edits.len())?;
-            if scene_domain.len().checked_mul(*stride)? != domain.len() { return None; }
-            let mut indices = domain;
-            for marker in scene_domain {
+            let new_rows = boundary.membership.captured.clone();
+            let old_rows = &boundary.binding.captured;
+            if scene_domain.len() != new_rows.len() || domain.len() != slot_domain.len() {
+                return None;
+            }
+            let mut fragment_cursor = domain.start;
+            let mut slot_cursor = slot_domain.start;
+            for (marker, row) in scene_domain.zip(new_rows) {
+                let (next_slots, next_fragments) = if old_rows.contains(&row) {
+                    let index = row.checked_sub(old_rows.start)?;
+                    let start = *offsets.get(index)?;
+                    let end = *offsets.get(index.checked_add(1)?)?;
+                    (
+                        slot_plan.retained_range(slots.start.checked_add(start)?..slots.start.checked_add(end)?)?,
+                        fragment_plan.retained_range(fragments.start.checked_add(start)?..fragments.start.checked_add(end)?)?,
+                    )
+                } else {
+                    let index = fresh.scroll_rows.rows.get(&(boundary.key, row))?.paint.start.scene_index;
+                    let start = *fresh_owner_offsets.get(index)?;
+                    let end = *fresh_owner_offsets.get(index.checked_add(1)?)?;
+                    (
+                        slot_plan.replacement_span(start..end)?,
+                        fragment_plan.replacement_span(start..end)?,
+                    )
+                };
+                if next_slots.start != slot_cursor || next_fragments.start != fragment_cursor
+                    || next_slots.len() != next_fragments.len()
+                { return None; }
+                slot_cursor = next_slots.end;
+                fragment_cursor = next_fragments.end;
                 let Some(crate::scene::PaintOperationRef::DeferredScroll(placement)) =
                     candidate.paint.scene.paint_operations.view(marker) else { return None; };
                 let bounds = placement.visual_bounds();
                 if bounds.is_empty() { return None; }
-                for _ in 0..*stride {
-                    leaf_bounds.push((indices.next()?, bounds));
-                }
+                leaf_bounds.extend(next_fragments.map(|index| (index, bounds)));
             }
+            if fragment_cursor != domain.end || slot_cursor != slot_domain.end { return None; }
         }
         let structure = if let Some((slot_plan, fragment_plan)) = &structural_plans {
             Some(super::view_retention::ViewStructureSplice::prepare(
@@ -2543,7 +2575,7 @@ impl Window {
         let mut prepaint_state_end = prepaint_state_start;
         let mut paint_state_end = paint_state_start;
         let mut retired_claims = Vec::new();
-        let mut leaf_slots: Option<(Range<usize>, Range<usize>, usize)> = None;
+        let mut leaf_slots: Option<(Range<usize>, Range<usize>, Vec<usize>)> = None;
         let leaf = !binding.buffered();
         if leaf && (!experimental_row_boundary_enabled() || binding.measurement().is_some()) { return None; }
         for (index, row) in binding.captured.clone().enumerate() {
@@ -2564,13 +2596,16 @@ impl Window {
             }
             if leaf {
                 let (owners, row_slots, row_fragments) = record.captured_coordinates(frame)?;
-                if let Some((slots, fragments, stride)) = &mut leaf_slots {
-                    if *stride != owners.len() || slots.end != row_slots.start
-                        || fragments.end != row_fragments.start { return None; }
+                if let Some((slots, fragments, offsets)) = &mut leaf_slots {
+                    if slots.end != row_slots.start || fragments.end != row_fragments.start {
+                        return None;
+                    }
+                    let end = offsets.last()?.checked_add(owners.len())?;
+                    offsets.push(end);
                     slots.end = row_slots.end;
                     fragments.end = row_fragments.end;
                 } else {
-                    leaf_slots = Some((row_slots, row_fragments, owners.len()));
+                    leaf_slots = Some((row_slots, row_fragments, vec![0, owners.len()]));
                 }
             }
             let Some(crate::scene::PaintOperationRef::DeferredScroll(old)) = frame.scene().paint_operations.view(marker)
@@ -3881,6 +3916,110 @@ mod scoped_row_tests {
                 assert!(window.test_present().is_accepted());
             }
             let (&key, binding) = window.rendered_frame.scroll_rows.row_placements.iter().next().unwrap();
+            let kept = binding.captured.start + 1;
+            let source = window.rendered_frame.scroll_rows.rows[&(key, kept)].content.clone();
+            assert_eq!(source.captured_view_slots().map(|(_, owner)| owner).collect::<Vec<_>>(), owners[kept].to_vec());
+            let root_before = roots.get();
+            let before: Vec<_> = counts.iter().map(|count| count.get()).collect();
+            window.dispatch_event(wheel(-24.), app);
+            let membership = window.rendered_frame.scroll_rows.row_placements[&key]
+                .boundary_membership().expect("nested visible boundary");
+            let entered: Vec<_> = membership.delta.entered.iter().cloned().flatten().collect();
+            let exited: Vec<_> = membership.delta.exited.iter().cloned().flatten().collect();
+            assert!(!entered.is_empty() && !exited.is_empty());
+            window.draw(app).clear();
+            assert_eq!(roots.get(), root_before);
+            let frame = &window.rendered_frame;
+            assert_eq!(frame.scroll_rows.row_placements[&key].captured, membership.captured);
+            assert!(Arc::ptr_eq(&source, &frame.scroll_rows.rows[&(key, kept)].content));
+            for (row, pair) in owners.iter().enumerate() {
+                assert_eq!(counts[row].get(), before[row] + usize::from(entered.contains(&row)));
+                for &owner in pair {
+                    if entered.contains(&row) || exited.contains(&row) {
+                        let present = entered.contains(&row);
+                        assert_eq!(frame.dispatch_tree.has_view_route(owner), present);
+                        assert_eq!(frame.retained_scene_index.contains_key(&owner), present);
+                        assert_eq!(frame.view_retention_records.iter().any(|slot| slot.owner == owner), present);
+                    }
+                }
+            }
+            assert!(window.test_present().is_accepted());
+        });
+    }
+
+    #[gpui::test]
+    fn variable_owner_boundary_retires_and_adopts_native_ranges(cx: &mut crate::TestAppContext) {
+        use crate::{AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled,
+            UniformListScrollHandle, PlatformInput, ScrollDelta, ScrollWheelEvent, div, point, px,
+            uniform_list_each};
+
+        struct Leaf;
+        impl Render for Leaf {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().h(px(24.)).w_full().bg(crate::blue())
+            }
+        }
+        struct Row {
+            leaf: Option<Entity<Leaf>>,
+            renders: Rc<Cell<usize>>,
+        }
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let row = div().h(px(24.)).w_full();
+                if let Some(leaf) = &self.leaf { row.child(leaf.clone()) } else { row }
+            }
+        }
+        struct Rows {
+            children: Rc<[Entity<Row>]>,
+            scroll: UniformListScrollHandle,
+            renders: Rc<Cell<usize>>,
+        }
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let children = self.children.clone();
+                uniform_list_each("nested-entity-rows", children.len(), move |row, _, _| children[row].clone())
+                    .with_item_height(px(24.)).with_row_revision(|_| 0)
+                    .track_scroll(self.scroll.clone()).w(px(200.)).h(px(120.))
+            }
+        }
+        let roots = Rc::new(Cell::new(0));
+        let counts: Vec<_> = (0..20).map(|_| Rc::new(Cell::new(0))).collect();
+        let (children, owners) = cx.update(|cx| {
+            let mut children = Vec::new();
+            let mut owners = Vec::new();
+            for (index, renders) in counts.iter().enumerate() {
+                let leaf = (index % 2 == 0).then(|| cx.new(|_| Leaf));
+                let leaf_id = leaf.as_ref().map(|leaf| leaf.entity_id());
+                let row = cx.new(|_| Row { leaf, renders: renders.clone() });
+                let mut row_owners = vec![row.entity_id()];
+                row_owners.extend(leaf_id);
+                owners.push(row_owners);
+                children.push(row);
+            }
+            (Rc::<[Entity<Row>]>::from(children), owners)
+        });
+        let (_, cx) = cx.add_window_view(|window, _| {
+            window.platform_window.as_test().unwrap().set_deferred_scroll_support(true);
+            Rows { children: children.clone(), scroll: UniformListScrollHandle::new(), renders: roots.clone() }
+        });
+        cx.update(|window, app| {
+            window.draw(app).clear();
+            assert!(window.test_present().is_accepted());
+            let wheel = |delta| PlatformInput::ScrollWheel(ScrollWheelEvent {
+                position: point(px(8.), px(48.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                ..Default::default()
+            });
+            for _ in 0..2 {
+                window.dispatch_event(wheel(-1.), app);
+                window.draw(app).clear();
+                assert!(window.test_present().is_accepted());
+            }
+            let (&key, binding) = window.rendered_frame.scroll_rows.row_placements.iter().next().unwrap();
+            assert!(binding.captured.clone().any(|row| owners[row].len() == 1));
+            assert!(binding.captured.clone().any(|row| owners[row].len() == 2));
             let kept = binding.captured.start + 1;
             let source = window.rendered_frame.scroll_rows.rows[&(key, kept)].content.clone();
             assert_eq!(source.captured_view_slots().map(|(_, owner)| owner).collect::<Vec<_>>(), owners[kept].to_vec());
