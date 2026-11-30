@@ -1044,6 +1044,59 @@ mod tests {
     }
 
     #[test]
+    fn blinking_quad_samples_only_at_idle_cadence_and_damages_its_bounds() {
+        let started_at = Instant::now();
+        let element_id = GlobalElementId::from_path(&[ElementId::from("caret")]);
+        let animation_id = SceneAnimationId(1 << 31);
+        let mut engine = AnimationEngine::new();
+        let half = Duration::from_millis(500);
+        engine.start_transition(
+            &element_id,
+            TransitionProperty::Opacity,
+            AnimationSpec::new(half * 2)
+                .repeat(crate::RepeatMode::Forever)
+                .ease(Easing::Custom(std::sync::Arc::new(|p| if p < 0.5 { 0. } else { 1. })))
+                .presentation_interval(half)
+                .driver(AnimationDriver::Paint),
+            started_at,
+        );
+        assert!(engine.bind_scene_animation(
+            &element_id, TransitionProperty::Opacity, animation_id,
+            [1., 0., 0., 0.], [0.; 4],
+        ));
+        let local = bounds(
+            crate::point(ScaledPixels(20.), ScaledPixels(20.)),
+            size(ScaledPixels(2.), ScaledPixels(20.)),
+        );
+        let mut scene = crate::scene::Painter::default();
+        scene.insert_animated_primitive(crate::Quad {
+            bounds: local,
+            content_mask: crate::ContentMask::new(local),
+            ..Default::default()
+        }, animation_id);
+        let mut packet = PresentationPacket::new(
+            std::sync::Arc::new(crate::window::Paint::new(
+                scene.into_scene(), std::sync::Arc::default(),
+                crate::window::PaintGeometry { scale_factor: 1., ..Default::default() },
+            )),
+            [], engine.presentation_timelines(), started_at,
+            DirtyRegion::empty(), BackdropBlurDamagePlan::default(),
+            PartialPresentMode::FullRedraw,
+        );
+        assert!(!packet.active_animation_presentation_is_due(started_at + half - Duration::from_millis(1), None));
+        assert_eq!(packet.active_animation_presentation_deadline(), Some(started_at + half));
+        assert!(packet.active_animation_presentation_is_due(started_at + half, None));
+        packet.sample_animations(started_at + half);
+        packet.consume_submitted_damage();
+        packet.sample_animations(started_at + half * 2);
+        assert_eq!(packet.dirty_region.union_bounds(), Some(local));
+        packet.consume_submitted_damage();
+        assert!(!packet.active_animation_presentation_is_due(started_at + half * 2, None));
+        packet.dirty_region.push(local);
+        assert!(packet.active_animation_presentation_is_due(started_at + half * 2, None));
+    }
+
+    #[test]
     fn scene_bound_packet_animation_ignores_viewport_timeline_damage() {
         for property in [
             TransitionProperty::Opacity,

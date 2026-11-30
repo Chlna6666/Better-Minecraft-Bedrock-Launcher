@@ -3813,6 +3813,105 @@ mod scoped_row_tests {
         });
     }
 
+    #[gpui::test]
+    fn nested_entity_boundary_retires_and_adopts_both_owner_routes(cx: &mut crate::TestAppContext) {
+        use crate::{AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled,
+            UniformListScrollHandle, PlatformInput, ScrollDelta, ScrollWheelEvent, div, point, px,
+            uniform_list_each};
+
+        struct Leaf;
+        impl Render for Leaf {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().h(px(24.)).w_full().bg(crate::blue())
+            }
+        }
+        struct Row {
+            leaf: Entity<Leaf>,
+            renders: Rc<Cell<usize>>,
+        }
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().h(px(24.)).w_full().child(self.leaf.clone())
+            }
+        }
+        struct Rows {
+            children: Rc<[Entity<Row>]>,
+            scroll: UniformListScrollHandle,
+            renders: Rc<Cell<usize>>,
+        }
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let children = self.children.clone();
+                uniform_list_each("nested-entity-rows", children.len(), move |row, _, _| children[row].clone())
+                    .with_item_height(px(24.)).with_row_revision(|_| 0)
+                    .track_scroll(self.scroll.clone()).w(px(200.)).h(px(120.))
+            }
+        }
+        let roots = Rc::new(Cell::new(0));
+        let counts: Vec<_> = (0..20).map(|_| Rc::new(Cell::new(0))).collect();
+        let (children, owners) = cx.update(|cx| {
+            let mut children = Vec::new();
+            let mut owners = Vec::new();
+            for renders in &counts {
+                let leaf = cx.new(|_| Leaf);
+                let leaf_id = leaf.entity_id();
+                let row = cx.new(|_| Row { leaf, renders: renders.clone() });
+                owners.push([row.entity_id(), leaf_id]);
+                children.push(row);
+            }
+            (Rc::<[Entity<Row>]>::from(children), owners)
+        });
+        let (_, cx) = cx.add_window_view(|window, _| {
+            window.platform_window.as_test().unwrap().set_deferred_scroll_support(true);
+            Rows { children: children.clone(), scroll: UniformListScrollHandle::new(), renders: roots.clone() }
+        });
+        cx.update(|window, app| {
+            window.draw(app).clear();
+            assert!(window.test_present().is_accepted());
+            let wheel = |delta| PlatformInput::ScrollWheel(ScrollWheelEvent {
+                position: point(px(8.), px(48.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                ..Default::default()
+            });
+            for _ in 0..2 {
+                window.dispatch_event(wheel(-1.), app);
+                window.draw(app).clear();
+                assert!(window.test_present().is_accepted());
+            }
+            let (&key, binding) = window.rendered_frame.scroll_rows.row_placements.iter().next().unwrap();
+            let kept = binding.captured.start + 1;
+            let source = window.rendered_frame.scroll_rows.rows[&(key, kept)].content.clone();
+            assert_eq!(source.captured_view_slots().map(|(_, owner)| owner).collect::<Vec<_>>(), owners[kept].to_vec());
+            let root_before = roots.get();
+            let before: Vec<_> = counts.iter().map(|count| count.get()).collect();
+            window.dispatch_event(wheel(-24.), app);
+            let membership = window.rendered_frame.scroll_rows.row_placements[&key]
+                .boundary_membership().expect("nested visible boundary");
+            let entered: Vec<_> = membership.delta.entered.iter().cloned().flatten().collect();
+            let exited: Vec<_> = membership.delta.exited.iter().cloned().flatten().collect();
+            assert!(!entered.is_empty() && !exited.is_empty());
+            window.draw(app).clear();
+            assert_eq!(roots.get(), root_before);
+            let frame = &window.rendered_frame;
+            assert_eq!(frame.scroll_rows.row_placements[&key].captured, membership.captured);
+            assert!(Arc::ptr_eq(&source, &frame.scroll_rows.rows[&(key, kept)].content));
+            for (row, pair) in owners.iter().enumerate() {
+                assert_eq!(counts[row].get(), before[row] + usize::from(entered.contains(&row)));
+                for &owner in pair {
+                    if entered.contains(&row) || exited.contains(&row) {
+                        let present = entered.contains(&row);
+                        assert_eq!(frame.dispatch_tree.has_view_route(owner), present);
+                        assert_eq!(frame.retained_scene_index.contains_key(&owner), present);
+                        assert_eq!(frame.view_retention_records.iter().any(|slot| slot.owner == owner), present);
+                    }
+                }
+            }
+            assert!(window.test_present().is_accepted());
+        });
+    }
+
     #[test]
     fn visible_range_delta_matches_membership_union_and_difference() {
         for a in 0..8 {

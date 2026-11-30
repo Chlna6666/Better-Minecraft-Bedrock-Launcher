@@ -1675,7 +1675,7 @@ impl Element for EditorElement {
             ),
         ));
 
-        let cursor = if editor.selected_range.is_empty() && cursor_visible {
+        let cursor = if editor.selected_range.is_empty() && cursor_visible && visible_lines.contains(&cursor_line) {
             line_layouts.get(cursor_line).zip(line_ranges.get(cursor_line))
                 .map(|(layout, line)| {
                     let local = editor.cursor_offset().saturating_sub(line.start).min(line.end - line.start);
