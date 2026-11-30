@@ -25,7 +25,20 @@ struct ScrollbarState {
     drag_offset: Option<Pixels>,
 }
 
-#[derive(Clone, Copy)]
+impl ScrollbarState {
+    fn geometry_changed(&self, geometry: Option<ScrollbarGeometry>) -> bool {
+        self.geometry != geometry || (geometry.is_none() && self.drag_offset.is_some())
+    }
+
+    fn set_geometry(&mut self, geometry: Option<ScrollbarGeometry>) {
+        self.geometry = geometry;
+        if geometry.is_none() {
+            self.drag_offset = None;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct ScrollbarGeometry {
     track: Bounds<Pixels>,
     thumb: Bounds<Pixels>,
@@ -195,12 +208,9 @@ impl Scrollbar {
                     handle.max_offset().height,
                     handle.offset().y,
                 );
-                measure_state.update(cx, |state, _| {
-                    state.geometry = geometry;
-                    if geometry.is_none() {
-                        state.drag_offset = None;
-                    }
-                });
+                if measure_state.read(cx).geometry_changed(geometry) {
+                    measure_state.update(cx, |state, _| state.set_geometry(geometry));
+                }
                 geometry
             },
             move |_, geometry, window, _| {
@@ -278,11 +288,27 @@ impl ScrollableElement for Stateful<Div> {
 
 #[cfg(test)]
 mod tests {
-    use super::ScrollbarGeometry;
+    use super::{ScrollbarGeometry, ScrollbarState};
     use gpui::{Bounds, Pixels, point, px, size};
 
     fn track() -> Bounds<Pixels> {
         Bounds::new(point(px(0.), px(20.)), size(px(12.), px(200.)))
+    }
+
+    #[test]
+    fn scrollbar_geometry_changes_only_on_real_updates() {
+        let mut state = ScrollbarState::default();
+        assert!(!state.geometry_changed(None));
+        let geometry = ScrollbarGeometry::new(track(), px(200.), px(600.), px(-300.));
+        assert!(state.geometry_changed(geometry));
+        state.set_geometry(geometry);
+        assert!(!state.geometry_changed(geometry));
+        state.drag_offset = Some(px(10.));
+        assert!(!state.geometry_changed(geometry));
+        assert!(state.geometry_changed(None));
+        state.set_geometry(None);
+        assert!(state.drag_offset.is_none());
+        assert!(!state.geometry_changed(None));
     }
 
     #[test]
