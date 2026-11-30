@@ -117,12 +117,13 @@ impl Render for UpdateMarkdownView {
         }
 
         let items = self.items.clone();
+        let document = self.document.clone();
         let colors = self.colors;
         let is_dark = self.dark;
 
         list(self.list_state.clone(), move |index, _window, _cx| {
             if let Some(item) = items.get(index) {
-                render_item(item, &colors, is_dark)
+                render_item(&document, *item, &colors, is_dark)
             } else {
                 div().into_any_element()
             }

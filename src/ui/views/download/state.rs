@@ -263,7 +263,8 @@ pub struct DownloadPageState {
     pub curseforge_mod_page_mod_id: Option<i32>,
     pub curseforge_mod_page_mod: Option<CurseForgeModEntry>,
     pub curseforge_mod_page_description_len: usize,
-    pub curseforge_mod_page_document: HtmlDocument,
+    pub curseforge_mod_page_document: Arc<HtmlDocument>,
+    pub curseforge_mod_page_document_revision: u64,
     pub curseforge_install_open: bool,
     pub curseforge_install_stage: CurseForgeInstallStage,
     pub curseforge_install_error: Option<SharedString>,
@@ -405,7 +406,8 @@ impl Default for DownloadPageState {
             curseforge_mod_page_mod_id: None,
             curseforge_mod_page_mod: None,
             curseforge_mod_page_description_len: 0,
-            curseforge_mod_page_document: HtmlDocument::default(),
+            curseforge_mod_page_document: Arc::default(),
+            curseforge_mod_page_document_revision: 0,
             curseforge_install_open: false,
             curseforge_install_stage: CurseForgeInstallStage::Idle,
             curseforge_install_error: None,
@@ -527,6 +529,14 @@ impl DownloadPageState {
 
     pub fn set_mod_page_description(&mut self, description: SharedString) {
         let description_len = description.len();
+        if description.is_empty() {
+            if self.curseforge_mod_page_description_len != 0
+                || !self.curseforge_mod_page_document.blocks.is_empty()
+            {
+                self.set_curseforge_mod_page_document(0, HtmlDocument::default());
+            }
+            return;
+        }
         let document = crate::ui::components::html_renderer::parse_document(
             description.as_ref(),
             &HtmlRenderOptions::default(),
@@ -539,7 +549,8 @@ impl DownloadPageState {
         description_len: usize,
         document: HtmlDocument,
     ) {
-        self.curseforge_mod_page_document = document;
+        self.curseforge_mod_page_document = Arc::new(document);
+        self.curseforge_mod_page_document_revision = self.curseforge_mod_page_document_revision.wrapping_add(1);
         self.curseforge_mod_page_description_len = description_len;
     }
 

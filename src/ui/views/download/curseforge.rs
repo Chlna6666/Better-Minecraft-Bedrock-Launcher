@@ -142,7 +142,7 @@ struct ResourcePanelSignature {
     mod_page_error: Option<SharedString>,
     mod_page_mod_id: Option<i32>,
     mod_page_mod: Option<crate::ui::views::download::state::CurseForgeModEntry>,
-    mod_page_description_len: usize,
+    mod_page_document_revision: u64,
 }
 
 impl ResourcePanelSignature {
@@ -158,7 +158,7 @@ impl ResourcePanelSignature {
             && self.mod_page_error == state.curseforge_mod_page_error
             && self.mod_page_mod_id == state.curseforge_mod_page_mod_id
             && self.mod_page_mod == state.curseforge_mod_page_mod
-            && self.mod_page_description_len == state.curseforge_mod_page_description_len
+            && self.mod_page_document_revision == state.curseforge_mod_page_document_revision
     }
 }
 
@@ -175,7 +175,7 @@ fn resource_panel_signature(state: &DownloadPageState) -> ResourcePanelSignature
         mod_page_error: state.curseforge_mod_page_error.clone(),
         mod_page_mod_id: state.curseforge_mod_page_mod_id,
         mod_page_mod: state.curseforge_mod_page_mod.clone(),
-        mod_page_description_len: state.curseforge_mod_page_description_len,
+        mod_page_document_revision: state.curseforge_mod_page_document_revision,
     }
 }
 

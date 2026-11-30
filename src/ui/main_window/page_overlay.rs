@@ -258,7 +258,7 @@ fn download_projection(
         state.curseforge_mod_page_request_id.hash(&mut hasher);
         state.curseforge_mod_page_mod_id.hash(&mut hasher);
         state.curseforge_mod_page_error.hash(&mut hasher);
-        state.curseforge_mod_page_description_len.hash(&mut hasher);
+        state.curseforge_mod_page_document_revision.hash(&mut hasher);
         if let Some(mod_entry) = &state.curseforge_mod_page_mod {
             mod_entry.id.hash(&mut hasher);
             mod_entry.name.hash(&mut hasher);

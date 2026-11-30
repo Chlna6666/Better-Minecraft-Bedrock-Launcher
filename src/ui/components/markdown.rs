@@ -31,75 +31,24 @@ pub enum Block {
     Rule,
 }
 
-#[derive(Debug, Clone)]
-pub enum Item {
-    Heading {
-        level: u8,
-        spans: Vec<Span>,
-    },
-    Paragraph {
-        spans: Vec<Span>,
-    },
-    ListItem {
-        marker: String,
-        spans: Vec<Span>,
-    },
-    CodeBlock {
-        language: Option<String>,
-        code: String,
-    },
-    Quote {
-        spans: Vec<Span>,
-    },
-    Rule,
+/// An index into the immutable parsed document, not a second copy of its
+/// text or span payload. Native List owns the actual row lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Item {
+    block: usize,
+    list_item: Option<usize>,
 }
 
 impl Document {
     pub fn linearize(&self) -> Vec<Item> {
-        let mut items = Vec::with_capacity(self.blocks.len() * 2);
-        for block in &self.blocks {
-            match block {
-                Block::Heading { level, spans } => {
-                    items.push(Item::Heading {
-                        level: *level,
-                        spans: spans.clone(),
-                    });
-                }
-                Block::Paragraph { spans } => {
-                    items.push(Item::Paragraph {
-                        spans: spans.clone(),
-                    });
-                }
-                Block::List {
-                    ordered,
-                    items: list_items,
-                } => {
-                    for (index, item_spans) in list_items.iter().enumerate() {
-                        let marker = if *ordered {
-                            format!("{}.", index + 1)
-                        } else {
-                            "•".to_string()
-                        };
-                        items.push(Item::ListItem {
-                            marker,
-                            spans: item_spans.clone(),
-                        });
-                    }
-                }
-                Block::CodeBlock { language, code } => {
-                    items.push(Item::CodeBlock {
-                        language: language.clone(),
-                        code: code.clone(),
-                    });
-                }
-                Block::Quote { spans } => {
-                    items.push(Item::Quote {
-                        spans: spans.clone(),
-                    });
-                }
-                Block::Rule => {
-                    items.push(Item::Rule);
-                }
+        let mut items = Vec::with_capacity(self.blocks.len());
+        for (block, value) in self.blocks.iter().enumerate() {
+            if let Block::List { items: list, .. } = value {
+                items.extend((0..list.len()).map(|index| Item {
+                    block, list_item: Some(index),
+                }));
+            } else {
+                items.push(Item { block, list_item: None });
             }
         }
         items
@@ -411,12 +360,16 @@ fn flush_unclosed_state(state: &mut ParseState, blocks: &mut Vec<Block>) {
 }
 
 pub fn render_item(
-    item: &Item,
+    document: &Document,
+    item: Item,
     colors: &ThemeColors,
     is_dark: bool,
 ) -> AnyElement {
-    match item {
-        Item::Heading { level, spans } => {
+    let Some(block) = document.blocks.get(item.block) else {
+        return div().into_any_element();
+    };
+    match block {
+        Block::Heading { level, spans } => {
             let (font_size, line_height, padding_bottom, with_divider) = match *level {
                 1 => (px(20.), px(28.), px(8.), true),
                 2 => (px(17.), px(25.), px(6.), true),
@@ -441,7 +394,7 @@ pub fn render_item(
                 ))
                 .into_any_element()
         }
-        Item::Paragraph { spans } => div()
+        Block::Paragraph { spans } => div()
             .w_full()
             .py(px(2.))
             .child(render_inline_styled_text(
@@ -454,7 +407,12 @@ pub fn render_item(
                 true,
             ))
             .into_any_element(),
-        Item::ListItem { marker, spans } => div()
+        Block::List { ordered, items } => {
+            let Some(index) = item.list_item else { return div().into_any_element(); };
+            let Some(spans) = items.get(index) else { return div().into_any_element(); };
+            let marker = if *ordered { SharedString::from(format!("{}.", index + 1)) }
+                else { SharedString::from("•") };
+            div()
             .w_full()
             .py(px(2.))
             .flex()
@@ -468,7 +426,7 @@ pub fn render_item(
                     .line_height(px(21.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(colors.accent)
-                    .child(marker.clone()),
+                    .child(marker),
             )
             .child(
                 div()
@@ -484,8 +442,9 @@ pub fn render_item(
                         true,
                     )),
             )
-            .into_any_element(),
-        Item::CodeBlock { language, code } => div()
+            .into_any_element()
+        }
+        Block::CodeBlock { language, code } => div()
             .w_full()
             .py(px(4.))
             .child(render_code_block(
@@ -495,7 +454,7 @@ pub fn render_item(
                 is_dark,
             ))
             .into_any_element(),
-        Item::Quote { spans } => div()
+        Block::Quote { spans } => div()
             .w_full()
             .py(px(2.))
             .pl(px(10.))
@@ -511,7 +470,7 @@ pub fn render_item(
                 true,
             ))
             .into_any_element(),
-        Item::Rule => div()
+        Block::Rule => div()
             .h(px(1.))
             .my(px(4.))
             .w_full()
@@ -826,6 +785,17 @@ fn soft_wrap_markdown_text(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use crate::ui::components::markdown::{Block, parse_document};
+
+    #[test]
+    fn native_list_items_index_the_original_document() {
+        let document = parse_document("# Heading\n\n- one\n- two\n\nText");
+        let rows = document.linearize();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0], Item { block: 0, list_item: None });
+        assert_eq!(rows[1], Item { block: 1, list_item: Some(0) });
+        assert_eq!(rows[2], Item { block: 1, list_item: Some(1) });
+        assert_eq!(rows[3], Item { block: 2, list_item: None });
+    }
 
     #[test]
     fn parses_complete_markdown_list_items() {
