@@ -317,6 +317,29 @@ fn scope_boundaries_follow_append_share_compact_edit_and_clear() {
 }
 
 #[test]
+fn relative_scope_prefix_preserves_underflow_across_shared_pages() {
+    let mut unit = Operations::default();
+    unit.push(PaintOperation::EndLayer);
+    unit.finish();
+    let mut open = Operations::default();
+    open.push(PaintOperation::StartLayer(Bounds::default()));
+    open.finish();
+    let mut valid = Operations::default();
+    valid.share(&open, 0..1);
+    valid.share(&unit, 0..1);
+    check_ranges(&valid);
+    assert!(valid.range_is_replayable(0..2));
+    let mut invalid = Operations::default();
+    invalid.share(&unit, 0..1);
+    invalid.share(&open, 0..1);
+    check_ranges(&invalid);
+    assert!(!invalid.range_is_replayable(0..2));
+    assert!(!invalid.boundary_at(2).independent());
+    invalid.compact();
+    check_ranges(&invalid);
+}
+
+#[test]
 fn compact_scope_metadata_tracks_layer_presence_and_marker_identity() {
     let mut source = operations(8);
     source.push(PaintOperation::StartLayer(Bounds::default()));

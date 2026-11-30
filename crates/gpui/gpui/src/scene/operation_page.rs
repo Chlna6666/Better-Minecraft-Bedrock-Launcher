@@ -197,12 +197,22 @@ impl OperationPage {
 
     pub(super) fn scope_events(&self, range: Range<usize>, mask: u8) -> impl Iterator<Item = (usize, ScopeChange)> + '_ {
         debug_assert!(range.start <= range.end && range.end <= self.len());
-        let first = self.scope_offsets.partition_point(|index| *index < range.start);
-        let end = self.scope_offsets.partition_point(|index| *index < range.end);
-        self.scope_offsets[first..end].iter().filter_map(move |&index| {
-            let change = self.scope_change(index);
-            (change.mask() & mask != 0).then_some((index, change))
-        })
+        // A dense marker page already encodes all positions implicitly.
+        // Mixed pages alone need a sparse physical offset directory.
+        let dense = if self.is_scroll_only() && mask & ScopeChange::DeferredScroll.mask() != 0 {
+            range.clone()
+        } else { 0..0 };
+        let (first, end) = if self.scope.flags & mask == 0 {
+            (0, 0)
+        } else {
+            (self.scope_offsets.partition_point(|index| *index < range.start),
+                self.scope_offsets.partition_point(|index| *index < range.end))
+        };
+        dense.map(|index| (index, ScopeChange::DeferredScroll))
+            .chain(self.scope_offsets[first..end].iter().filter_map(move |&index| {
+                let change = self.scope_change(index);
+                (change.mask() & mask != 0).then_some((index, change))
+            }))
     }
 
     pub(super) fn scope_summary(&self, range: Range<usize>) -> ScopeSummary {
@@ -356,6 +366,7 @@ impl OperationPage {
                 index
             }};
         }
+        let was_dense = self.is_scroll_only();
         let index = match operation {
             PaintOperation::Primitive(Primitive::Shadow(value)) => store!(0, shadows, value),
             PaintOperation::Primitive(Primitive::Quad(value)) => store!(1, quads, value),
@@ -373,11 +384,16 @@ impl OperationPage {
             PaintOperation::EndLayer => OperationIndex::new(13, 0),
             PaintOperation::EndBlur => OperationIndex::new(14, 0),
         };
+        // Compaction can mix a previously dense marker prefix with
+        // ordinary draws or scopes. Materialize its local offsets once.
+        if was_dense && index.kind() != 10 {
+            self.scope_offsets.extend(0..self.indices.len());
+        }
         self.indices.push(index);
         if index.kind() >= 10 {
             let position = self.indices.len() - 1;
             let change = self.scope_change(position);
-            self.scope_offsets.push(position);
+            if !self.is_scroll_only() { self.scope_offsets.push(position); }
             self.scope.append(change);
         }
     }
@@ -391,6 +407,7 @@ impl OperationPage {
         order: DrawOrder,
     ) -> usize {
         let start = self.indices.len();
+        let was_dense = self.is_scroll_only();
         let mut indices = source.indices[range].iter().peekable();
         macro_rules! append {
             ($kind:literal, $field:ident) => {{
@@ -412,6 +429,9 @@ impl OperationPage {
                 5 => append!(5, poly),
                 _ => break,
             }
+        }
+        if was_dense && self.indices.len() != start {
+            self.scope_offsets.extend(0..start);
         }
         self.indices.len() - start
     }
@@ -464,6 +484,9 @@ impl OperationPage {
                         self.$field.0 = source.$field.0.clone();
                     }
                     self.sparse_typed |= 1 << index.kind();
+                    if self.is_scroll_only() {
+                        self.scope_offsets.extend(0..self.indices.len());
+                    }
                     self.indices.push(index);
                 }};
             }

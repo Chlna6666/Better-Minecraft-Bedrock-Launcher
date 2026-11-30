@@ -203,6 +203,10 @@ impl ScopeSummary {
     }
 
     pub(super) fn then(self, next: Self) -> Self {
+        // Draw-only subtrees are the identity element. Avoid signed
+        // arithmetic on the common no-scope append and join paths.
+        if self.flags == 0 { return next; }
+        if next.flags == 0 { return self; }
         Self {
             delta: [self.delta[0] + next.delta[0], self.delta[1] + next.delta[1]],
             minimum: [
@@ -1371,6 +1375,31 @@ mod boundary_splice_tests {
         snapshot.share(&source, 4..8);
         assert_eq!(snapshot.logical_identity(3), source.logical_identity(3));
         assert_ne!(snapshot.logical_identity(4), source.logical_identity(4));
+    }
+
+    #[test]
+    fn scope_splice_shares_balanced_directory_subtrees() {
+        let mut unit = primitives(1);
+        unit.push(PaintOperation::StartLayer(Bounds::default()));
+        unit.push(PaintOperation::Primitive(Primitive::Quad(Quad::default())));
+        unit.push(PaintOperation::EndLayer);
+        unit.finish();
+        let mut old = Operations::default();
+        for _ in 0..512 { old.share(&unit, 0..4); }
+        let next = old.with_spliced_ranges(&unit, &[(4..8, 0..1), (1000..1000, 0..4)]).unwrap();
+        assert!(next.segments.shared_nodes(&old.segments) >= 16);
+        next.segments.validate();
+        let expected: Vec<_> = next.views().enumerate()
+            .filter_map(|(index, operation)| {
+                let change = ScopeChange::of(operation);
+                (change != ScopeChange::None).then_some((index, change))
+            }).collect();
+        assert_eq!(next.scope_events(0..next.len(), u8::MAX).collect::<Vec<_>>(), expected);
+        assert!(next.boundary_at(next.len()).independent());
+        for (index, change) in expected {
+            assert_eq!(next.boundary_at(index + 1).independent(), change == ScopeChange::EndLayer);
+        }
+        assert_eq!(old.scope_events(0..old.len(), u8::MAX).count(), 1024);
     }
 
     #[test]
