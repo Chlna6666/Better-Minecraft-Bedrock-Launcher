@@ -293,7 +293,9 @@ impl RowPlacementBinding {
         let builder = self.builder.as_ref()?;
         let (sampled, version, visible) = self.sample_uniform()?;
         if builder.context.owner != self.owner
-            || (visible.start >= self.captured.start && visible.end <= self.captured.end)
+            || if self.buffered() {
+                visible.start >= self.captured.start && visible.end <= self.captured.end
+            } else { visible == self.captured }
         {
             return None;
         }
@@ -1420,7 +1422,7 @@ impl RowRecord {
         let (key, owner) = captures.next()?;
         if captures.next().is_some() || owner == self.context.owner
             || !self.prepaint.reads.globals.is_empty() || !self.prepaint.reads.states.is_empty()
-            || self.prepaint.reads.entities.iter().any(|&id| id != owner)
+            || self.prepaint.reads.entities.as_ref() != &[owner]
             || !hitbox_range(&self.prepaint).is_empty() || !self.mouse_span().is_empty()
             || !frame.dispatch_tree.leaf_row_range(self.dispatch_span(), owner)
         { return None; }
@@ -1568,8 +1570,8 @@ impl Window {
                 row_revision: binding.row_revision.clone(), context: builder.context.clone(),
                 previous_context: RefCell::new(None), hover_held: true, prepainted: VecDeque::new(),
             };
-            let structural = binding.captured != boundary.binding.captured;
-            let anchor = structural.then(|| self.next_frame.dispatch_tree.push_node());
+            let has_entering_rows = membership.delta.entered.iter().any(|range| !range.is_empty());
+            let anchor = has_entering_rows.then(|| self.next_frame.dispatch_tree.push_node());
             let claim_start = self.claim_log_len();
             let mut items = Vec::new();
             for row in boundary.membership.delta.entered.iter().cloned().flatten() {
@@ -2256,15 +2258,19 @@ impl Window {
         } else { None };
         // These plans borrow no mutable Frame payload. Prepare the real
         // native slot/fragment adoption before consuming the common lease.
-        let slot_plan = RecordSplicePlan::new(old.view_retention_records.len(),
-            fresh.view_retention_records.len(), &slot_edits)?;
-        let fragment_plan = RecordSplicePlan::new(old.retained_scene_segments.len(),
-            fresh.retained_scene_segments.len(), &fragment_edits)?;
+        let structural_plans = if structural_leaf {
+            Some((
+                RecordSplicePlan::new(old.view_retention_records.len(),
+                    fresh.view_retention_records.len(), &slot_edits)?,
+                RecordSplicePlan::new(old.retained_scene_segments.len(),
+                    fresh.retained_scene_segments.len(), &fragment_edits)?,
+            ))
+        } else { None };
         let mut slot_ancestors = Vec::new();
         let mut fragment_ancestors = Vec::new();
         let mut enclosing_fragments = Vec::new();
         let mut leaf_bounds = Vec::new();
-        if structural_leaf {
+        if let Some((_, fragment_plan)) = &structural_plans {
             let boundary = boundaries.first()?;
             let (slots, fragments) = boundary.leaf_slots.as_ref()?;
             let owner = boundary.binding.owner;
@@ -2299,9 +2305,9 @@ impl Window {
                 leaf_bounds.push((index, bounds));
             }
         }
-        let structure = if structural_leaf {
+        let structure = if let Some((slot_plan, fragment_plan)) = &structural_plans {
             Some(super::view_retention::ViewStructureSplice::prepare(
-                &mut self.rendered_frame, &self.next_frame, &slot_plan, &fragment_plan, &scene,
+                &mut self.rendered_frame, &self.next_frame, slot_plan, fragment_plan, &scene,
                 &slot_ancestors, &fragment_ancestors, &enclosing_fragments,
             )?)
         } else { None };
@@ -3622,9 +3628,11 @@ mod scoped_row_tests {
         struct Rows {
             children: Rc<[Entity<Leaf>]>,
             scroll: UniformListScrollHandle,
+            renders: Rc<Cell<usize>>,
         }
         impl Render for Rows {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
                 let children = self.children.clone();
                 uniform_list_each("entity-content-rows", children.len(), move |row, _, _| {
                     children[row].clone()
@@ -3636,6 +3644,7 @@ mod scoped_row_tests {
             }
         }
 
+        let roots = Rc::new(Cell::new(0));
         let counts: Vec<_> = (0..20).map(|_| Rc::new(Cell::new(0))).collect();
         let children: Rc<[Entity<Leaf>]> = cx.update(|cx| {
             counts.iter().map(|renders| cx.new(|_| Leaf {
@@ -3644,7 +3653,7 @@ mod scoped_row_tests {
         });
         let (_, cx) = cx.add_window_view(|window, _| {
             window.platform_window.as_test().unwrap().set_deferred_scroll_support(true);
-            Rows { children: children.clone(), scroll: UniformListScrollHandle::new() }
+            Rows { children: children.clone(), scroll: UniformListScrollHandle::new(), renders: roots.clone() }
         });
         let first_id = children[0].entity_id();
         let second_id = children[1].entity_id();
@@ -3699,13 +3708,13 @@ mod scoped_row_tests {
         // same visible membership. Revision must not imply buffering.
         cx.update(|window, app| {
             use crate::{PlatformInput, ScrollDelta, ScrollWheelEvent, point};
-            let wheel = || PlatformInput::ScrollWheel(ScrollWheelEvent {
+            let wheel = |delta| PlatformInput::ScrollWheel(ScrollWheelEvent {
                 position: point(px(8.), px(48.)),
-                delta: ScrollDelta::Pixels(point(px(0.), px(-1.))),
+                delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
                 ..Default::default()
             });
             for _ in 0..2 {
-                window.dispatch_event(wheel(), app);
+                window.dispatch_event(wheel(-1.), app);
                 window.draw(app).clear();
                 assert!(window.test_present().is_accepted());
             }
@@ -3715,9 +3724,47 @@ mod scoped_row_tests {
             assert!(!binding.buffered());
             assert_eq!(binding.visible, binding.captured);
             let before = counts.iter().map(|count| count.get()).collect::<Vec<_>>();
-            window.dispatch_event(wheel(), app);
+            let root_before = roots.get();
+            window.dispatch_event(wheel(-1.), app);
             window.draw(app).clear();
             assert_eq!(counts.iter().map(|count| count.get()).collect::<Vec<_>>(), before);
+            assert_eq!(roots.get(), root_before);
+            assert!(window.test_present().is_accepted());
+
+            // Crossing a row boundary must replace real owner routes,
+            // reservations and root fragments without rebuilding the list.
+            let (&key, binding) = window.rendered_frame.scroll_rows.row_placements.iter()
+                .next().expect("committed leaf domain");
+            let previous = binding.captured.clone();
+            let kept = previous.start + 1;
+            let source = window.rendered_frame.scroll_rows.rows[&(key, kept)].content.clone();
+            window.dispatch_event(wheel(-24.), app);
+            let membership = window.rendered_frame.scroll_rows.row_placements[&key]
+                .boundary_membership().expect("independent visible leaf boundary");
+            let entered: Vec<_> = membership.delta.entered.iter().cloned().flatten().collect();
+            let exited: Vec<_> = membership.delta.exited.iter().cloned().flatten().collect();
+            assert!(!entered.is_empty() && !exited.is_empty());
+            window.draw(app).clear();
+            assert_eq!(roots.get(), root_before);
+            let frame = &window.rendered_frame;
+            assert_eq!(frame.scroll_rows.row_placements[&key].captured, membership.captured);
+            assert!(Arc::ptr_eq(&source, &frame.scroll_rows.rows[&(key, kept)].content));
+            for row in 0..children.len() {
+                let owner = children[row].entity_id();
+                if entered.contains(&row) {
+                    assert_eq!(counts[row].get(), before[row] + 1);
+                    assert!(frame.dispatch_tree.has_view_route(owner));
+                    assert!(frame.retained_scene_index.contains_key(&owner));
+                    assert!(frame.view_retention_records.iter().any(|slot| slot.owner == owner));
+                } else {
+                    assert_eq!(counts[row].get(), before[row]);
+                }
+                if exited.contains(&row) {
+                    assert!(!frame.dispatch_tree.has_view_route(owner));
+                    assert!(!frame.retained_scene_index.contains_key(&owner));
+                    assert!(!frame.view_retention_records.iter().any(|slot| slot.owner == owner));
+                }
+            }
             assert!(window.test_present().is_accepted());
         });
     }
