@@ -1430,7 +1430,9 @@ impl Window {
             return false;
         }
         let Some(moves) = self.prepare_boundary_scroll_moves(cx, epoch, &owners) else { return false; };
-        let Some(boundaries) = self.prepare_static_uniform_boundaries(cx, epoch, &owners, &moves) else { return false; };
+        let mut stable_rows = SmallVec::<[RowPlacementCandidate; 1]>::new();
+        let Some(boundaries) = self.prepare_static_uniform_boundaries(cx, epoch, &owners, &moves, &mut stable_rows) else { return false; };
+        let stable_damage: SmallVec<[_; 1]> = stable_rows.iter().map(|row| row.damage).collect();
         let mut row_owners = SmallVec::<[crate::EntityId; 4]>::new();
         for boundary in &boundaries {
             if !row_owners.contains(&boundary.binding.owner) {
@@ -1450,7 +1452,7 @@ impl Window {
         cx.entities.begin_frame_dependencies();
         let result = {
             let _reads = cx.entities.begin_state_reads();
-            self.execute_static_uniform_boundary(boundaries, epoch, &owners, &moves, cx)
+            self.execute_static_uniform_boundary(boundaries, epoch, &owners, &moves, stable_rows, cx)
         };
         cx.entities.discard_frame_dependencies();
         cx.entities.frame_entity_scratch = scratch;
@@ -1464,7 +1466,9 @@ impl Window {
         if let Some((paint, damage, retired_records, retired_rows, retired_states)) = result {
             self.scroll_hover.row_owners.extend(row_owners);
             self.finish_scroll_placement_publication(
-                paint, std::iter::once(damage).chain(moves.iter().map(|movement| movement.damage())),
+                paint, std::iter::once(damage)
+                    .chain(moves.iter().map(|movement| movement.damage()))
+                    .chain(stable_damage),
                 true, started, cx,
             );
             // Do not destroy committed callback, row or scene owners until
@@ -1496,7 +1500,8 @@ impl Window {
     /// any committed CPU/GPU owner can move.
     fn execute_static_uniform_boundary(
         &mut self, boundaries: Vec<StaticUniformBoundary>, epoch: super::lifecycle::PlacementEpoch,
-        owners: &[crate::EntityId], moves: &[super::scroll_views::BoundaryScrollMove], cx: &mut App,
+        owners: &[crate::EntityId], moves: &[super::scroll_views::BoundaryScrollMove],
+        mut stable_rows: SmallVec<[RowPlacementCandidate; 1]>, cx: &mut App,
     ) -> Option<(Arc<super::Paint>, Bounds<crate::ScaledPixels>, super::frame::RetiredBoundaryRecords, Vec<RowRecord>, Vec<Box<dyn std::any::Any>>)> {
         use super::frame::{BoundaryIndexSplices, RecordSplicePlan};
         let source_revision = self.rendered_frame.scene().revision;
@@ -1724,7 +1729,8 @@ impl Window {
             // A mixed owner can own both row reads and direct content.
             // Only owners with no row domain bypass row dependency delta.
             if !owner_retirements.contains_key(&owner)
-                && moves.iter().any(|movement| movement.owner == owner) { continue; }
+                && (moves.iter().any(|movement| movement.owner == owner)
+                    || stable_rows.iter().any(|row| row.owner == owner)) { continue; }
             let entered = owner_reads.remove(&owner)?;
             let retiring_counts = owner_retirements.remove(&owner)?;
             let (retired_reads, kept_reads) = if retiring_counts.is_empty() {
@@ -2101,7 +2107,19 @@ impl Window {
         for movement in moves {
             placements.push(movement.prepare_records(&mut candidate, &maps)?);
         }
-        if !moves.is_empty() {
+        // Stable visible Entity rows do not change View Slot or Fragment
+        // membership. Their markers follow the same structural edit map;
+        // fragment positions stay valid until the common lease is consumed.
+        for row in &mut stable_rows {
+            let source = candidate.callbacks.mounted_sources.get_mut(row.mounted_source)?;
+            if !source.changed_for(row.owner, &row.version) { return None; }
+            source.acknowledge(&row.version);
+            for (marker, placement) in row.placements.drain(..) {
+                let marker = scene.retained_range(marker..marker.checked_add(1)?)?.start;
+                placements.push((marker, placement));
+            }
+        }
+        if !moves.is_empty() || !stable_rows.is_empty() {
             placements.sort_unstable_by_key(|(marker, _)| *marker);
             if placements.windows(2).any(|pair| pair[0].0 == pair[1].0) { return None; }
         }
@@ -2156,6 +2174,7 @@ impl Window {
             })
             || self.rendered_frame.scene().revision != source_revision
             || !self.rendered_frame.scroll_views.boundary_samples_unchanged(moves)
+            || stable_rows.iter().any(|row| row.sample_read.status() != crate::StateReadStatus::Unchanged)
             || self.focus != self.rendered_frame.focus
             || self.viewport_epoch != self.committed_epoch
             || self.scale_factor != self.committed_scale_factor
@@ -2184,6 +2203,9 @@ impl Window {
         for movement in moves { movement.adopt(&mut self.rendered_frame); }
         let retired_rows = rows.adopt(&mut self.rendered_frame.scroll_rows,
             &mut self.next_frame.scroll_rows, self.invalidator.row_notification_epoch());
+        for row in stable_rows {
+            row.commit(&mut self.rendered_frame);
+        }
         self.mounted_scroll_routing.get_mut().reset_frame(self.rendered_frame.mounted_scroll_sources.len());
         self.global_ids.get_mut().finish_partial_frame();
         if adopt_text { self.text_system.commit_boundary_layouts(); }
@@ -2196,28 +2218,55 @@ impl Window {
     fn prepare_static_uniform_boundaries(
         &self, cx: &App, epoch: super::lifecycle::PlacementEpoch, owners: &[crate::EntityId],
         moves: &[super::scroll_views::BoundaryScrollMove],
+        stable_rows: &mut SmallVec<[RowPlacementCandidate; 1]>,
     ) -> Option<Vec<StaticUniformBoundary>> {
         let frame = &self.rendered_frame;
         if !self.scroll_hover_deadline_active(cx) { return None; }
         let mut boundaries = Vec::new();
-        for (mounted_source, source) in frame.mounted_scroll_sources.iter().enumerate().filter(|(_, source)| !source.unchanged()) {
+        let changed: SmallVec<[_; 4]> = frame.mounted_scroll_sources.iter().enumerate()
+            .filter(|(_, source)| !source.unchanged()).collect();
+        for &(mounted_source, source) in &changed {
             if moves.iter().any(|movement| movement.mounted_source() == mounted_source) { continue; }
             let mut candidates = frame.scroll_rows.row_placements.iter().filter_map(|(&key, binding)| {
                 if !owners.contains(&binding.owner) { return None; }
                 let membership = binding.transaction_membership()?;
                 source.changed_for(binding.owner, &membership.version).then_some((key, binding, membership))
             });
-            let (key, binding, membership) = candidates.next()?;
-            if candidates.next().is_some() || boundaries.iter().any(|boundary: &StaticUniformBoundary| boundary.key == key) {
-                return None;
+            if let Some((key, binding, membership)) = candidates.next() {
+                if candidates.next().is_some() || boundaries.iter().any(|boundary: &StaticUniformBoundary| boundary.key == key) {
+                    return None;
+                }
+                boundaries.push(self.prepare_static_uniform_domain(epoch, key, binding, membership, mounted_source)?);
+                continue;
             }
-            boundaries.push(self.prepare_static_uniform_domain(epoch, key, binding, membership, mounted_source)?);
+            // The existing non-buffered Entity placement path can
+            // participate without asking an opaque row factory to run.
+            // Any membership change, input geometry or missing marker
+            // still rejects the entire mixed transaction.
+            let mut candidates = frame.scroll_rows.row_placements.iter().filter_map(|(&key, binding)| {
+                if !owners.contains(&binding.owner) || binding.buffered()
+                    || binding.builder.is_some() || binding.row_revision.is_none() { return None; }
+                let (sampled, version, visible) = binding.sample()?;
+                if sampled == binding.sampled || !source.changed_for(binding.owner, &version) { return None; }
+                Some((key, binding, sampled, version, visible))
+            });
+            let (key, binding, sampled, version, visible) = candidates.next()?;
+            if candidates.next().is_some() { return None; }
+            let row = self.prepare_row_placement(
+                cx, epoch, key, binding, sampled, version, visible, &changed, frame.published_paint_ref()?,
+            ).ok()?;
+            if row.mounted_source != mounted_source || row.stale_input || !row.input_moves.is_empty()
+                || row.entity_damage.len() != binding.captured.len()
+                || stable_rows.iter().any(|other| other.key == key)
+            { return None; }
+            stable_rows.push(row);
         }
         // Stable-only batches use the ordinary placement fast path.
         if !boundaries.iter().any(|boundary| boundary.membership.captured != boundary.binding.captured)
             || owners.iter().any(|owner|
                 !boundaries.iter().any(|boundary| boundary.binding.owner == *owner)
-                    && !moves.iter().any(|movement| movement.owner == *owner))
+                    && !moves.iter().any(|movement| movement.owner == *owner)
+                    && !stable_rows.iter().any(|row| row.owner == *owner))
         { return None; }
         // Scratch follows committed scene order. Reject domains whose
         // native streams require a different order or overlap.
@@ -2238,6 +2287,19 @@ impl Window {
             )) { return None; }
             if boundaries[..index].iter().any(|other|
                 other.binding.builder.as_ref().is_some_and(|builder| !builder.row_mask.bounds.intersect(&bounds).is_empty()))
+            { return None; }
+        }
+        for (index, row) in stable_rows.iter().enumerate() {
+            let overlaps = |span: &Range<usize>| {
+                span.start < row.scene_span.end && row.scene_span.start < span.end
+            };
+            if boundaries.iter().any(|boundary| {
+                overlaps(&boundary.scene) || boundary.binding.builder.as_ref().is_none_or(|builder|
+                    !row.damage.intersect(&builder.row_mask.bounds.scale(self.scale_factor())).is_empty())
+            }) || stable_rows[..index].iter().any(|other|
+                overlaps(&other.scene_span) || !row.damage.intersect(&other.damage).is_empty())
+                || moves.iter().any(|movement|
+                    !movement.disjoint_from(&row.scene_span, &(0..0), row.damage))
             { return None; }
         }
         Some(boundaries)
