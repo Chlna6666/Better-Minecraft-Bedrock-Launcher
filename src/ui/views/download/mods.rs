@@ -5,7 +5,7 @@ use crate::ui::components::dropdown::{Dropdown, DropdownOption};
 use crate::ui::components::scroll::ScrollableElement as _;
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
-use crate::ui::views::download::state::{DownloadPageState, ModSort};
+use crate::ui::views::download::state::{DownloadPageState, ModDetailState, ModSort};
 use gpui::*;
 
 const STARS_WIDTH: f32 = 76.;
@@ -18,6 +18,7 @@ const STAR_THRESHOLDS: [u32; 5] = [0, 5, 10, 25, 50];
 #[derive(Clone, Eq, PartialEq)]
 struct CatalogQuery {
     revision: u64,
+    count: usize,
     search: SharedString,
     loader: SharedString,
     loader_version: SharedString,
@@ -37,6 +38,7 @@ impl CatalogQuery {
     fn from_state(state: &DownloadPageState) -> Self {
         Self {
             revision: state.levilauncher_catalog_revision,
+            count: state.levilauncher_all_mods.len(),
             search: state.search_query.clone(),
             loader: state.levilauncher_selected_loader.clone(),
             loader_version: state.levilauncher_selected_loader_version.clone(),
@@ -425,7 +427,7 @@ fn sort_header(
 fn render_list_header(colors: &ThemeColors, state: &DownloadPageState) -> Div {
     div().w_full().flex_none().flex().items_center().gap(px(12.))
         .px(px(14.)).py(px(6.))
-        .border_y_1().border_color(Hsla { a: 0.12, ..colors.border })
+        .border_t_1().border_b_1().border_color(Hsla { a: 0.12, ..colors.border })
         .bg(Hsla { a: 0.035, ..colors.text_primary })
         .child(sort_header(colors, state, ModSort::Name, "mod-sort-name", t!("LeviLaminaMods.column_name"), None))
         .child(sort_header(colors, state, ModSort::Stars, "mod-sort-stars", t!("LeviLaminaMods.column_stars"), Some(STARS_WIDTH)))
@@ -476,12 +478,15 @@ fn render_row(
         format!("{versions} +{}", entry.game_versions.len() - 3)
     } else { versions };
     let id = entry.package_id.clone();
+    let install_id = id.clone();
     let hover = Hsla { a: 0.05, ..colors.accent };
     div().id(ElementId::NamedInteger("levilamina-row".into(), index as u64))
-        .w_full().min_h(px(80.)).px(px(14.)).py(px(8.))
+        .w_full().min_h(px(68.)).px(px(14.)).py(px(8.))
         .flex().items_center().gap(px(12.))
         .border_b_1().border_color(Hsla { a: 0.10, ..colors.border })
-        .cursor_pointer().hover(move |element| element.bg(hover))
+        .hover(move |element| element.bg(hover))
+        .child(div().id(ElementId::NamedInteger("levilamina-row-detail".into(), index as u64))
+            .flex_1().min_w(px(0.)).flex().items_center().gap(px(12.)).cursor_pointer()
         .child(
             div().flex_1().min_w(px(0.)).flex().items_center().gap(px(10.))
                 .child(avatar)
@@ -511,19 +516,24 @@ fn render_row(
             .child(entry.downloads.to_string()))
         .child(div().w(px(UPDATED_WIDTH)).flex_none().flex().justify_end()
             .text_size(px(11.)).text_color(colors.text_muted).child(entry.updated_at.clone()))
-        .child(div().w(px(ACTION_WIDTH)).flex_none().flex().items_center().justify_end().gap(px(3.))
-            .text_size(px(12.)).text_color(colors.accent).child(t!("LeviLaminaMods.details"))
-            .child(svg().path(lucide_gpui::icon!(chevron_right)).size(px(13.)).text_color(colors.accent)))
-        .on_click(move |_, _, cx| {
-            let entry = cx.read_global(|state: &DownloadPageState, _cx| {
-                state.levilauncher_all_mods.get(index).filter(|entry| entry.package_id == id).cloned()
-            });
-            if let Some(entry) = entry {
-                super::mod_install::open_modal(entry, cx);
-            }
-        })
+        .on_click(move |_, _, cx| open_catalog_entry(cx, index, &id, false)))
+        .child(Button::new(ElementId::NamedInteger("levilamina-row-install".into(), index as u64))
+            .w(px(ACTION_WIDTH)).flex_none().text_size(px(12.))
+            .bg(Hsla { a: 0.08, ..colors.accent }).border_color(Hsla { a: 0.16, ..colors.accent })
+            .text_color(colors.accent).label(t!("common.install"))
+            .on_click(move |_, _, cx| open_catalog_entry(cx, index, &install_id, true)))
         .into_any_element()
 }
+
+fn open_catalog_entry(cx: &mut App, index: usize, id: &str, prepare: bool) {
+    let entry = cx.read_global(|state: &DownloadPageState, _| {
+        state.levilauncher_all_mods.get(index).filter(|entry| entry.package_id == id).cloned()
+    });
+    if let Some(entry) = entry {
+        super::mod_install::open_modal(entry, prepare, cx);
+    }
+}
+
 
 fn render_pagination(
     colors: &ThemeColors,
@@ -608,7 +618,7 @@ pub(super) fn render_detail_modal_content(
     let mod_updated = mod_entry.updated_at.clone();
     let mod_stars = mod_entry.stargazer_count;
 
-    let (targets, targets_loading, selected_target_path, selected_ver, install_busy, install_error) =
+    let (targets, targets_loading, selected_target_path, selected_ver, install_busy, install_error, detail_state, targets_started) =
         cx.read_global(|state: &DownloadPageState, _cx| {
             (
                 state.levilauncher_install_targets.clone(),
@@ -617,6 +627,8 @@ pub(super) fn render_detail_modal_content(
                 state.levilauncher_selected_version.to_string(),
                 state.levilauncher_install_busy,
                 state.levilauncher_install_error.clone(),
+                state.levilauncher_detail_state,
+                state.levilauncher_targets_started,
             )
         });
     let selected_target_index = selected_target_path
@@ -755,6 +767,9 @@ pub(super) fn render_detail_modal_content(
     let mut overview = div().flex_1().min_w(px(0.)).min_h(px(0.))
         .flex().flex_col().gap(px(10.))
         .child(section_title(colors, t!("LeviLaminaMods.overview")))
+        .when(detail_state == ModDetailState::Loading, |element| element.child(
+            div().text_size(px(12.)).text_color(colors.text_muted).child(t!("common.loading"))
+        ))
         .child(div().text_size(px(13.)).line_height(px(19.)).text_color(colors.text_primary)
             .child(if mod_desc.trim().is_empty() {
                 t!("LeviLaminaMods.no_description").to_string()
@@ -791,7 +806,18 @@ pub(super) fn render_detail_modal_content(
     let mut configuration = div().w(px(342.)).flex_none().min_h(px(0.))
         .flex().flex_col().gap(px(10.)).pl(px(16.))
         .border_l_1().border_color(Hsla { a: 0.12, ..colors.border })
-        .child(section_title(colors, t!("LeviLaminaMods.install_configuration")))
+        .child(section_title(colors, t!("LeviLaminaMods.install_configuration")));
+    if detail_state == ModDetailState::Ready && !targets_started {
+        configuration = configuration
+            .child(div().text_size(px(12.)).text_color(colors.text_muted)
+                .child(t!("LeviLaminaMods.prepare_hint")))
+            .child(crate::ui::components::button::primary_button(colors, "mod-prepare-install", t!("LeviLaminaMods.prepare_install"))
+                .on_click(|_, _, cx| super::mod_install::prepare_targets(cx)));
+    } else if detail_state == ModDetailState::Loading {
+        configuration = configuration.child(div().text_size(px(12.)).text_color(colors.text_muted)
+            .child(t!("common.loading")));
+    } else if detail_state == ModDetailState::Ready && targets_started {
+        configuration = configuration
         .child(div().text_size(px(12.)).text_color(colors.text_muted).child(t!("LeviLaminaMods.install_to_game")))
         .child(target_select)
         .child(info_row(colors, t!("LeviLaminaMods.installed_version"), installed_label))
@@ -816,8 +842,16 @@ pub(super) fn render_detail_modal_content(
         .child(render_dependencies_list(colors, deps, i18n))
         .when(unsupported_format, |element| element.child(
             div().text_size(px(12.)).text_color(colors.danger).child(t!("LeviLaminaMods.unsupported_manifest"))
-        ))
-        .children(install_error.map(|error| div().text_size(px(12.)).text_color(colors.danger).child(error)));
+        ));
+        if targets.is_empty() && !targets_loading {
+            configuration = configuration.child(crate::ui::components::button::secondary_button(
+                colors, "mod-retry-targets", t!("LeviLaminaMods.reload"),
+            ).on_click(|_, _, cx| super::mod_install::prepare_targets(cx)));
+        }
+    }
+    configuration = configuration.children(install_error.map(|error| {
+        div().text_size(px(12.)).text_color(colors.danger).child(error)
+    }));
 
     let body = div().flex_1().min_h(px(0.)).overflow_y_scrollbar().px(px(20.)).py(px(14.))
         .child(div().w_full().flex().items_start().gap(px(16.)).child(overview).child(configuration));
@@ -825,7 +859,8 @@ pub(super) fn render_detail_modal_content(
     let install_mod_id = variant.map(|variant| format!("{mod_id}#{}", variant.label)).unwrap_or_default();
     let install_mod_version = current_ver.clone();
     let expected_path = selected_target.map(|target| target.path.clone());
-    let can_install = !install_busy && !targets_loading && !unsupported_format
+    let can_install = detail_state == ModDetailState::Ready && targets_started
+        && !install_busy && !targets_loading && !unsupported_format
         && variant.is_some() && selected_target.is_some() && !current_ver.is_empty();
     let footer = div().flex_none().px(px(20.)).py(px(12.))
         .border_t_1().border_color(Hsla { a: 0.12, ..colors.border })
@@ -834,7 +869,7 @@ pub(super) fn render_detail_modal_content(
             .child(t!("LeviLaminaMods.install_task_hint")))
         .child(crate::ui::components::button::secondary_button(colors, "mod-modal-close", t!("common.close"))
             .on_click(|_, _, cx| super::mod_install::dismiss_modal(cx)))
-        .child(Button::new("mod-modal-install")
+        .when(targets_started, |element| element.child(Button::new("mod-modal-install")
             .label(if install_busy { t!("LeviLaminaMods.installing") } else { install_label })
             .bg(colors.accent).text_color(colors.btn_primary_text)
             .opacity(if can_install { 1. } else { 0.45 })
@@ -842,7 +877,7 @@ pub(super) fn render_detail_modal_content(
                 if can_install {
                     start_mod_install(cx, install_mod_id.clone(), install_mod_version.clone(), expected_path.as_ref());
                 }
-            }));
+            })));
 
     div().w(px(780.)).max_w(relative(0.94)).max_h(relative(0.92))
         .bg(colors.surface).rounded(px(crate::ui::theme::tokens::radius::SM))
@@ -863,7 +898,8 @@ fn info_row(colors: &ThemeColors, label: SharedString, value: impl Into<SharedSt
 
 fn start_mod_install(cx: &mut App, package_id: String, version: String, expected_path: Option<&SharedString>) {
     let valid = cx.read_global(|state: &DownloadPageState, _| {
-        state.levilauncher_modal_open && !state.levilauncher_install_busy
+        state.levilauncher_modal_open && state.levilauncher_detail_state == ModDetailState::Ready
+            && !state.levilauncher_install_busy
             && !state.levilauncher_install_targets_loading
             && state.levilauncher_install_target_path.as_ref() == expected_path
             && state.levilauncher_selected_version.as_ref() == version.as_str()

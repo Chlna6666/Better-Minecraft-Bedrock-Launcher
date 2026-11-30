@@ -111,7 +111,7 @@ type ModPanelObserveSignature = (
     SharedString,
     (
         Option<String>,
-        (u64, state::ModSort, bool, u64, u32),
+        (u64, state::ModSort, bool, u64, u32, state::ModDetailState, bool),
         (SharedString, bool, bool, usize, SharedString),
         (
             bool,
@@ -150,6 +150,8 @@ fn build_mod_panel_observe_signature(state: &DownloadPageState) -> ModPanelObser
                 state.levilauncher_sort_descending,
                 state.levilauncher_min_downloads,
                 state.levilauncher_min_stars,
+                state.levilauncher_detail_state,
+                state.levilauncher_targets_started,
             ),
             (
                 state

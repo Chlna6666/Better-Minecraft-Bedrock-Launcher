@@ -10,7 +10,7 @@ use crate::core::levilamina::{
 };
 use crate::ui::state::local_versions::LocalVersionsState;
 
-use super::state::{DownloadPageState, LeviLaminaModInstallTarget};
+use super::state::{DownloadPageState, LeviLaminaModInstallTarget, ModDetailState};
 
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
@@ -20,81 +20,116 @@ struct InstallCandidate {
     game_version: String,
 }
 
-pub(super) fn open_modal(mod_entry: LeviLaminaModEntry, cx: &mut App) {
-    let candidates = cx.read_global(|versions: &LocalVersionsState, _cx| {
-        versions
-            .versions
-            .iter()
-            .map(|version| InstallCandidate {
-                folder: version.folder.to_string(),
-                path: PathBuf::from(version.path.as_ref()),
-                game_version: version.version.to_string(),
-            })
-            .collect::<Vec<_>>()
-    });
-    let package_id = mod_entry.package_id.clone();
-    let request_id = cx.update_global(|state: &mut DownloadPageState, _cx| {
-        state.levilauncher_install_targets_request_id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+pub(super) fn open_modal(mod_entry: LeviLaminaModEntry, prepare: bool, cx: &mut App) {
+    let request_id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+    cx.update_global(|state: &mut DownloadPageState, _| {
+        state.levilauncher_install_targets_request_id = request_id;
         state.levilauncher_install_busy = false;
         state.levilauncher_selected_mod = Some(mod_entry.clone());
         state.levilauncher_selected_version = SharedString::from("");
         state.levilauncher_modal_open = true;
+        state.levilauncher_detail_state = ModDetailState::Loading;
+        state.levilauncher_targets_started = false;
         state.levilauncher_install_target_path = None;
         state.levilauncher_install_target_version = SharedString::from("");
         state.levilauncher_install_targets.clear();
-        state.levilauncher_install_targets_loading = true;
+        state.levilauncher_install_targets_loading = false;
         state.levilauncher_install_error = None;
-        state.levilauncher_install_targets_request_id
     });
 
     cx.spawn(async move |cx| {
         let task = gpui_tokio::Tokio::spawn_result(cx, async move {
-            let detail = crate::core::levilamina::mod_detail(mod_entry).await.map_err(anyhow::Error::msg)?;
-            let targets = discover_targets(candidates, &detail).await.map_err(anyhow::Error::msg)?;
-            Ok::<_, anyhow::Error>((detail, targets))
+            crate::core::levilamina::mod_detail(mod_entry).await.map_err(anyhow::Error::msg)
         });
         let result = task.await;
-        cx.update_global(|state: &mut DownloadPageState, _cx| {
-            if !state.levilauncher_modal_open || state.levilauncher_install_targets_request_id != request_id
-                || state
-                    .levilauncher_selected_mod
-                    .as_ref()
-                    .is_none_or(|entry| entry.package_id != package_id)
-            {
+        let ready = cx.update_global(|state: &mut DownloadPageState, _| {
+            if !state.levilauncher_modal_open || state.levilauncher_install_targets_request_id != request_id {
+                return false;
+            }
+            match result {
+                Ok(detail) => {
+                    state.levilauncher_selected_mod = Some(detail);
+                    state.levilauncher_detail_state = ModDetailState::Ready;
+                    true
+                }
+                Err(error) => {
+                    state.levilauncher_detail_state = ModDetailState::Error;
+                    state.levilauncher_install_error = Some(SharedString::from(error.to_string()));
+                    false
+                }
+            }
+        })?;
+        if ready && prepare {
+            cx.update(|cx| prepare_targets(cx))?;
+        }
+        Ok::<(), anyhow::Error>(())
+    }).detach_logged(cx);
+}
+
+/// Discover local targets only for an explicit installation action. The
+/// project detail is already available; changing releases does not reread disk.
+pub(super) fn prepare_targets(cx: &mut App) {
+    let request = cx.update_global(|state: &mut DownloadPageState, _| {
+        if !state.levilauncher_modal_open
+            || state.levilauncher_detail_state != ModDetailState::Ready
+            || state.levilauncher_install_targets_loading
+            || state.levilauncher_install_busy
+        {
+            return None;
+        }
+        let detail = state.levilauncher_selected_mod.clone()?;
+        state.levilauncher_targets_started = true;
+        state.levilauncher_install_targets_loading = true;
+        state.levilauncher_install_targets.clear();
+        state.levilauncher_install_target_path = None;
+        state.levilauncher_install_target_version = SharedString::from("");
+        state.levilauncher_selected_version = SharedString::from("");
+        state.levilauncher_install_error = None;
+        Some((state.levilauncher_install_targets_request_id, detail))
+    });
+    let Some((request_id, detail)) = request else {
+        return;
+    };
+    let candidates = cx.read_global(|versions: &LocalVersionsState, _| {
+        versions.versions.iter().map(|version| InstallCandidate {
+            folder: version.folder.to_string(),
+            path: PathBuf::from(version.path.as_ref()),
+            game_version: version.version.to_string(),
+        }).collect::<Vec<_>>()
+    });
+    cx.spawn(async move |cx| {
+        let task = gpui_tokio::Tokio::spawn_result(cx, async move {
+            discover_targets(candidates, &detail).await.map_err(anyhow::Error::msg)
+        });
+        let result = task.await;
+        cx.update_global(|state: &mut DownloadPageState, _| {
+            if !state.levilauncher_modal_open || state.levilauncher_install_targets_request_id != request_id {
                 return;
             }
             state.levilauncher_install_targets_loading = false;
             match result {
-                Ok((detail, targets)) => {
-                    state.levilauncher_selected_mod = Some(detail);
+                Ok(targets) => {
                     state.levilauncher_install_targets = targets;
                     if let Some(target) = state.levilauncher_install_targets.first() {
                         state.levilauncher_install_target_path = Some(target.path.clone());
                         state.levilauncher_install_target_version = target.game_version.clone();
-                        state.levilauncher_selected_version = state
-                            .levilauncher_selected_mod
-                            .as_ref()
-                            .and_then(|entry| {
-                                compatible_releases(entry, target.loader_version.as_ref())
-                                    .into_iter()
-                                    .next()
-                            })
+                        state.levilauncher_selected_version = state.levilauncher_selected_mod.as_ref()
+                            .and_then(|entry| compatible_releases(entry, target.loader_version.as_ref()).into_iter().next())
                             .map_or_else(|| SharedString::from(""), SharedString::from);
                     }
                 }
-                Err(error) => {
-                    state.levilauncher_install_error = Some(SharedString::from(error.to_string()));
-                }
+                Err(error) => state.levilauncher_install_error = Some(SharedString::from(error.to_string())),
             }
         })?;
         Ok::<(), anyhow::Error>(())
-    })
-    .detach_logged(cx);
+    }).detach_logged(cx);
 }
 
 pub(super) fn dismiss_modal(cx: &mut App) {
     cx.update_global(|state: &mut DownloadPageState, _| {
         state.levilauncher_modal_open = false;
+        state.levilauncher_detail_state = ModDetailState::Idle;
+        state.levilauncher_targets_started = false;
         state.levilauncher_selected_mod = None;
         state.levilauncher_selected_version = SharedString::from("");
         state.levilauncher_install_targets_request_id = 0;

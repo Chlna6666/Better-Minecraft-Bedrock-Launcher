@@ -111,6 +111,15 @@ pub enum ModSort {
     Updated,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ModDetailState {
+    #[default]
+    Idle,
+    Loading,
+    Ready,
+    Error,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LeviLaminaModInstallTarget {
     pub(crate) path: SharedString,
@@ -280,6 +289,8 @@ pub struct DownloadPageState {
     pub levilauncher_page_size: usize,
     pub levilauncher_scroll: ScrollHandle,
     pub levilauncher_modal_open: bool,
+    pub(crate) levilauncher_detail_state: ModDetailState,
+    pub(crate) levilauncher_targets_started: bool,
     pub levilauncher_selected_mod: Option<crate::core::levilamina::LeviLaminaModEntry>,
     pub levilauncher_selected_version: SharedString,
     pub levilauncher_install_target_path: Option<SharedString>,
@@ -424,6 +435,8 @@ impl Default for DownloadPageState {
             levilauncher_page_size: 20,
             levilauncher_scroll: ScrollHandle::new(),
             levilauncher_modal_open: false,
+            levilauncher_detail_state: ModDetailState::Idle,
+            levilauncher_targets_started: false,
             levilauncher_selected_mod: None,
             levilauncher_selected_version: SharedString::from(""),
             levilauncher_install_target_path: None,
