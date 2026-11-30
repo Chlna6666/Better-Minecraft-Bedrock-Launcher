@@ -289,6 +289,20 @@ impl<T> Source<T> {
         Self { pages: std::mem::take(&mut source.pages).into_iter(), cut: None }
     }
 
+    /// Detach only descriptors at or after the first edited page. The
+    /// stable prefix keeps its native directory entries and allocations.
+    fn take_suffix(source: &mut RecordPages<T>, prefix_pages: usize, mut scratch: Vec<Page<T>>) -> Self {
+        debug_assert!(scratch.is_empty() && scratch.capacity() >= source.pages.len() - prefix_pages);
+        for page in source.pages.drain(prefix_pages..) {
+            let removed = source.directory.remove(&page.id);
+            debug_assert!(removed.is_some());
+            source.live_capacity -= page.records.capacity();
+            scratch.push(page);
+        }
+        source.len = source.pages.last().map_or(0, |page| page.end);
+        Self { pages: scratch.into_iter(), cut: None }
+    }
+
     fn transfer(&mut self, transfer: Transfer<T>) -> Page<T> {
         if let Some(mut records) = transfer.cut {
             if self.cut.is_none() {
@@ -315,6 +329,10 @@ pub(in crate::window) struct RecordOwnerSplice<'a, T> {
     plan: &'a RecordSplicePlan,
     in_place: bool,
     transfers: Vec<Transfer<T>>,
+    // Whole pages strictly before the first edit need no transfer or
+    // directory publication. Scratch holds only detached suffix descriptors.
+    prefix_pages: usize,
+    suffix_scratch: Vec<Page<T>>,
     // Only surviving pieces of physically cut old pages need new slot IDs.
     relocated: Vec<Range<usize>>,
     destination: RecordPages<T>,
@@ -323,7 +341,7 @@ pub(in crate::window) struct RecordOwnerSplice<'a, T> {
 
 impl<'a, T> RecordOwnerSplice<'a, T> {
     pub(in crate::window) fn prepare(
-        plan: &'a RecordSplicePlan, old: &RecordPages<T>, replacement: &RecordPages<T>,
+        plan: &'a RecordSplicePlan, old: &mut RecordPages<T>, replacement: &RecordPages<T>,
     ) -> Option<Self> {
         if !plan.can_move_owners(old.len(), replacement.len()) { return None; }
         // Unique replacement ownership was certified above. Even when
@@ -334,18 +352,26 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
             edit.old.len() == edit.replacement.len()
         );
         let mut result = Self {
-            plan, in_place, transfers: Vec::new(), relocated: Vec::new(),
+            plan, in_place, transfers: Vec::new(), prefix_pages: 0,
+            suffix_scratch: Vec::new(), relocated: Vec::new(),
             destination: RecordPages::default(), retired: RecordPages::default(),
         };
         if in_place || plan.edits.is_empty() { return Some(result); }
-        let mut old_position = Position::default();
+        let first_edit = plan.edits.first()?.old.start;
+        let prefix_pages = old.pages.partition_point(|page| page.end <= first_edit);
+        let prefix_len = prefix_pages.checked_sub(1).map_or(0, |page| old.pages[page].end);
+        result.prefix_pages = prefix_pages;
+        let mut old_position = Position { page: prefix_pages, offset: 0, logical: prefix_len };
         let mut new_position = Position::default();
         let mut valid = Some(());
         plan.visit_ranges(|source, range| {
             if valid.is_none() { return; }
-            let (position, store, replacement) = match source {
-                SpliceSource::Retained => (&mut old_position, old, false),
-                SpliceSource::Replacement => (&mut new_position, replacement, true),
+            let (position, store, replacement, range) = match source {
+                SpliceSource::Retained => (
+                    &mut old_position, &*old, false,
+                    range.start.max(prefix_len)..range.end.max(prefix_len),
+                ),
+                SpliceSource::Replacement => (&mut new_position, replacement, true, range),
             };
             valid = position.prepare(store, range.start, replacement, true, &mut result.transfers)
                 .and_then(|_| position.prepare(store, range.end, replacement, false, &mut result.transfers));
@@ -355,8 +381,18 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
         new_position.prepare(replacement, replacement.len(), true, true, &mut result.transfers)?;
         let retired_count = result.transfers.iter().filter(|transfer| transfer.retired).count();
         let adopted_count = result.transfers.len() - retired_count;
-        result.destination.pages.try_reserve_exact(adopted_count).ok()?;
-        result.destination.directory.try_reserve(adopted_count).ok()?;
+        if prefix_pages == 0 {
+            result.destination.pages.try_reserve_exact(adopted_count).ok()?;
+            result.destination.directory.try_reserve(adopted_count).ok()?;
+        } else {
+            // Reserve before publication. The old directory is retained;
+            // allow for every suffix insertion even if removals leave
+            // tombstones. No allocation is required for the detached pages.
+            result.suffix_scratch.try_reserve_exact(old.pages.len() - prefix_pages).ok()?;
+            let final_pages = prefix_pages.checked_add(adopted_count)?;
+            old.pages.try_reserve(final_pages.saturating_sub(old.pages.len())).ok()?;
+            old.directory.try_reserve(adopted_count).ok()?;
+        }
         result.retired.pages.try_reserve_exact(retired_count).ok()?;
         result.retired.directory.try_reserve(retired_count).ok()?;
         for transfer in &result.transfers {
@@ -385,20 +421,32 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
             }
             return std::mem::take(replacement);
         }
-        let mut old_source = Source::take(old);
+        let mut old_source = if self.prefix_pages == 0 {
+            Source::take(old)
+        } else {
+            Source::take_suffix(old, self.prefix_pages, std::mem::take(&mut self.suffix_scratch))
+        };
         let mut new_source = Source::take(replacement);
         for transfer in self.transfers {
             let source = if transfer.replacement { &mut new_source } else { &mut old_source };
-            let destination = if transfer.retired { &mut self.retired } else { &mut self.destination };
+            let destination = if transfer.retired {
+                &mut self.retired
+            } else if self.prefix_pages == 0 {
+                &mut self.destination
+            } else {
+                &mut *old
+            };
             destination.push_page(source.transfer(transfer));
         }
         assert!(old_source.cut.is_none() && old_source.pages.len() == 0);
         assert!(new_source.cut.is_none() && new_source.pages.len() == 0);
-        debug_assert_eq!(self.destination.len(), self.plan.len());
-        old.pages = self.destination.pages;
-        old.directory = self.destination.directory;
-        old.len = self.destination.len;
-        old.live_capacity = self.destination.live_capacity;
+        if self.prefix_pages == 0 {
+            old.pages = self.destination.pages;
+            old.directory = self.destination.directory;
+            old.len = self.destination.len;
+            old.live_capacity = self.destination.live_capacity;
+        }
+        debug_assert_eq!(old.len(), self.plan.len());
         self.retired
     }
 }
@@ -430,14 +478,14 @@ mod tests {
         let suffix_id = old.identity(128).unwrap();
         let cut_id = old.identity(35).unwrap();
         let plan = RecordSplicePlan::new(160, 40, &[(33..35, 2..7), (96..99, 8..9)]).unwrap();
-        let candidate = RecordOwnerSplice::prepare(&plan, &old, &new).unwrap();
+        let candidate = RecordOwnerSplice::prepare(&plan, &mut old, &new).unwrap();
         assert!(!candidate.relocates_identity(0));
         assert!(candidate.relocates_identity(35));
         assert!(!candidate.relocates_identity(128));
         drop(candidate);
         assert_eq!(drops.get(), 0);
         assert_eq!(old.len(), 160);
-        let retired = RecordOwnerSplice::prepare(&plan, &old, &new).unwrap().adopt(&mut old, &mut new);
+        let retired = RecordOwnerSplice::prepare(&plan, &mut old, &new).unwrap().adopt(&mut old, &mut new);
         let expected: Vec<_> = (0..33).chain(202..207).chain(35..96).chain(208..209).chain(99..160).collect();
         assert_eq!(old.iter().map(|owner| owner.0).collect::<Vec<_>>(), expected);
         assert_eq!(&old[0] as *const Owner, prefix);
@@ -457,6 +505,57 @@ mod tests {
         assert_eq!(drops.get(), 39);
         drop(old);
         assert_eq!(drops.get(), 200);
+    }
+
+    #[test]
+    fn variable_tail_edits_keep_prefix_out_of_transfers_and_directory_rebuild() {
+        let drops = Rc::new(Cell::new(0));
+        let mut old: RecordPages<_> = (0..1024).map(|i| Owner(i, drops.clone())).collect();
+        let mut new: RecordPages<_> = (2000..2008).map(|i| Owner(i, drops.clone())).collect();
+        let prefix: Vec<_> = (0..992).map(|index| (old.identity(index).unwrap(), &old[index] as *const Owner)).collect();
+        let plan = RecordSplicePlan::new(1024, 8, &[(1000..1002, 1..6)]).unwrap();
+        let candidate = RecordOwnerSplice::prepare(&plan, &mut old, &new).unwrap();
+        assert_eq!(candidate.prefix_pages, 31);
+        assert!(candidate.transfers.iter().filter(|transfer| !transfer.replacement)
+            .all(|transfer| transfer.source_start >= 992));
+        assert!(candidate.destination.pages.is_empty());
+        drop(candidate);
+        assert_eq!(old.len(), 1024);
+        assert_eq!(drops.get(), 0);
+        let retired = RecordOwnerSplice::prepare(&plan, &mut old, &new).unwrap().adopt(&mut old, &mut new);
+        assert_eq!(old.len(), 1027);
+        for (index, (id, address)) in prefix.into_iter().enumerate() {
+            assert_eq!(old.position(id), Some(index));
+            assert_eq!(&old[index] as *const Owner, address);
+        }
+        assert_eq!(old.range(998..1008).map(|owner| owner.0).collect::<Vec<_>>(),
+            vec![998, 999, 2001, 2002, 2003, 2004, 2005, 1002, 1003, 1004]);
+        assert_eq!(retired.len(), 5);
+        assert_capacity(&old);
+        assert_capacity(&retired);
+        assert_capacity(&new);
+        assert_eq!(drops.get(), 0);
+        drop(retired);
+        assert_eq!(drops.get(), 5);
+    }
+
+    #[test]
+    fn append_only_variable_edit_keeps_every_committed_page() {
+        let mut old: RecordPages<_> = (0..67).collect();
+        let mut new: RecordPages<_> = (100..105).collect();
+        let ids: Vec<_> = (0..67).map(|i| old.identity(i).unwrap()).collect();
+        let plan = RecordSplicePlan::new(67, 5, &[(67..67, 1..4)]).unwrap();
+        let candidate = RecordOwnerSplice::prepare(&plan, &mut old, &new).unwrap();
+        assert_eq!(candidate.prefix_pages, 3);
+        assert!(candidate.transfers.iter().all(|transfer| transfer.replacement));
+        let retired = candidate.adopt(&mut old, &mut new);
+        assert_eq!(old.iter().copied().collect::<Vec<_>>(), (0..67).chain(101..104).collect::<Vec<_>>());
+        assert_eq!(retired.iter().copied().collect::<Vec<_>>(), vec![100, 104]);
+        for (index, id) in ids.into_iter().enumerate() {
+            assert_eq!(old.position(id), Some(index));
+        }
+        assert_capacity(&old);
+        assert_capacity(&retired);
     }
 
     #[test]
@@ -492,7 +591,7 @@ mod tests {
         let ids: Vec<_> = (0..old.len()).map(|index| old.identity(index).unwrap()).collect();
         let addresses: Vec<_> = old.iter().map(|owner| owner as *const Owner).collect();
         let plan = RecordSplicePlan::new(160, 12, &[(31..33, 2..4), (100..102, 8..10)]).unwrap();
-        let candidate = RecordOwnerSplice::prepare(&plan, &old, &new).unwrap();
+        let candidate = RecordOwnerSplice::prepare(&plan, &mut old, &new).unwrap();
         assert!(candidate.in_place);
         assert!(candidate.transfers.is_empty());
         let retired = candidate.adopt(&mut old, &mut new);
@@ -519,10 +618,10 @@ mod tests {
         let mut old: RecordPages<_> = (0..80).collect();
         let mut new: RecordPages<_> = (100..104).collect();
         let invalid = RecordSplicePlan::new(80, 4, &[(1..2, 0..2), (3..4, 1..3)]).unwrap();
-        assert!(RecordOwnerSplice::prepare(&invalid, &old, &new).is_none());
+        assert!(RecordOwnerSplice::prepare(&invalid, &mut old, &new).is_none());
         let before = &old[64] as *const i32;
         let plan = RecordSplicePlan::new(80, 4, &[(1..3, 0..2), (40..42, 2..4)]).unwrap();
-        let retired = RecordOwnerSplice::prepare(&plan, &old, &new).unwrap().adopt(&mut old, &mut new);
+        let retired = RecordOwnerSplice::prepare(&plan, &mut old, &new).unwrap().adopt(&mut old, &mut new);
         assert_eq!(&old[64] as *const i32, before);
         assert_eq!(retired.iter().copied().collect::<Vec<_>>(), vec![1, 2, 40, 41]);
         assert_eq!(old[1], 100);

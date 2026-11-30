@@ -173,7 +173,7 @@ impl<'a> SegmentSplice<'a> {
             fragments.retained_range(*position..position.checked_add(1)?)?;
         }
         let owners = RecordOwnerSplice::prepare(
-            fragments, &old.retained_scene_segments, &replacement.retained_scene_segments,
+            fragments, &mut old.retained_scene_segments, &replacement.retained_scene_segments,
         )?;
         let mut coordinates = Vec::new();
         let mut affected = FxHashSet::default();

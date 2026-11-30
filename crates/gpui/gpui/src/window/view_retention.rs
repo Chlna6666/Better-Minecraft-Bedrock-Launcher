@@ -189,7 +189,7 @@ impl<'a> ViewSlotSplice<'a> {
         ancestor_edits: &[(usize, Range<usize>)],
     ) -> Option<Self> {
         let owners = super::frame::RecordOwnerSplice::prepare(
-            plan, &old.view_retention_records, &replacement.view_retention_records,
+            plan, &mut old.view_retention_records, &replacement.view_retention_records,
         )?;
         for (index, (slot, _)) in ancestor_edits.iter().enumerate() {
             if index > 0 && ancestor_edits[index - 1].0 >= *slot {
