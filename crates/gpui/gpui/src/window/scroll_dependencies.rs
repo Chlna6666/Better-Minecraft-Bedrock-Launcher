@@ -71,6 +71,10 @@ impl MountedScrollSource {
         Self { listener_index, owner, read: StateRead::new(version) }
     }
 
+    pub(super) fn owner(&self) -> EntityId {
+        self.owner
+    }
+
     pub(super) fn changed_for(&self, owner: EntityId, version: &StateVersion) -> bool {
         self.owner == owner && self.read.belongs_to(version)
             && self.read.status() == StateReadStatus::Changed

@@ -416,6 +416,7 @@ impl Window {
             }) {
                 return Err(Outcome::NestedRetention);
             }
+            let first = rows.len();
             match self.prepare_placement_member(cx, epoch, owner, old_paint, &changed) {
                 Ok(member) => {
                     spans.push(member.marker..member.marker + 1);
@@ -426,18 +427,26 @@ impl Window {
                         return Err(Outcome::MultipleCaptures);
                     }
                     members.push(member);
-                }
-                Err(Outcome::MissingCapture) => {
-                    let first = rows.len();
-                    self.prepare_row_placements(cx, epoch, owner, &changed, old_paint, &mut rows)?;
-                    for row in &rows[first..] {
-                        spans.push(row.scene_span.clone());
-                        input_moves.extend(row.input_moves.iter().cloned());
-                        damage.push(row.damage);
-                        sources.push(row.mounted_source);
+                    // The ordinary single-source owner path is unchanged.
+                    // A second mounted source can be a row domain owned by
+                    // this same view, not a second notification owner.
+                    if changed.len() > owners.len()
+                        && changed.iter().filter(|(_, source)| source.owner() == owner).take(2).count() == 2
+                        && super::scroll_rows::experimental_row_boundary_enabled()
+                    {
+                        self.prepare_row_placements(cx, epoch, owner, &changed, old_paint, &mut rows)?;
                     }
                 }
+                Err(Outcome::MissingCapture) => {
+                    self.prepare_row_placements(cx, epoch, owner, &changed, old_paint, &mut rows)?;
+                }
                 Err(outcome) => return Err(outcome),
+            }
+            for row in &rows[first..] {
+                spans.push(row.scene_span.clone());
+                input_moves.extend(row.input_moves.iter().cloned());
+                damage.push(row.damage);
+                sources.push(row.mounted_source);
             }
         }
         // Every pending source is consumed once; no partial publication
@@ -473,9 +482,9 @@ impl Window {
         })
     }
 
-    /// Only independently owned direct content captures are admitted.
-    /// A view-slot move or a shared owner with a structural row domain
-    /// still requires the ordinary traversal until its ownership is proven.
+    /// Direct content captures can share a notification owner with a
+    /// structural row domain, but must have distinct mounted sources and
+    /// disjoint native ranges. View-slot moves still require traversal.
     pub(super) fn prepare_boundary_scroll_moves(
         &self, cx: &App, epoch: super::lifecycle::PlacementEpoch, owners: &[EntityId],
     ) -> Option<smallvec::SmallVec<[BoundaryScrollMove; 1]>> {
@@ -1598,6 +1607,15 @@ mod binding_tests {
 
     #[gpui::test]
     fn independent_boundary_preserves_stable_div_scroll_capture(cx: &mut crate::TestAppContext) {
+        assert_same_owner_div_boundary(cx, false);
+    }
+
+    #[gpui::test]
+    fn same_owner_boundary_and_div_move_share_placement_epoch(cx: &mut crate::TestAppContext) {
+        assert_same_owner_div_boundary(cx, true);
+    }
+
+    fn assert_same_owner_div_boundary(cx: &mut crate::TestAppContext, moving: bool) {
         use crate::{
             Context, InteractiveElement, IntoElement, ParentElement, PlatformInput, Render,
             ScrollDelta, ScrollHandle, ScrollWheelEvent, StatefulInteractiveElement, Styled,
@@ -1657,8 +1675,15 @@ mod binding_tests {
             let (&key, page) = views.iter().find(|(_, view)| view.content.is_some())
                 .expect("the independent Div owns a captured paint source");
             let source = page.source.clone();
+            let sample = page.binding.sampled;
             let before = (roots.get(), builds.get());
             window.dispatch_event(wheel(8., -120.), app);
+            if moving {
+                window.dispatch_event(wheel(208., -20.), app);
+                let (_, owners) = window.invalidator.pending_placement().expect("pending mixed sources");
+                assert_eq!(owners.len(), 1);
+                assert!(matches!(window.prepare_scroll_placement(app), Err(Outcome::MissingCapture)));
+            }
             let (_, _, entered, _) = window.rendered_frame.scroll_rows.uniform_boundary_runs()
                 .expect("the list crosses its captured boundary");
             assert!(!entered.is_empty());
@@ -1667,6 +1692,8 @@ mod binding_tests {
             assert_eq!(builds.get(), before.1 + entered.len());
             let page = &window.rendered_frame.scroll_views.views[&key];
             assert!(Arc::ptr_eq(&page.source, &source));
+            assert_eq!(page.binding.sampled, sample + point(px(0.), px(if moving { -20. } else { 0. })));
+            assert!(window.rendered_frame.mounted_scroll_sources.iter().all(|source| source.unchanged()));
             let marker = page.content.as_ref().unwrap().paint.start.scene_index;
             assert!(matches!(window.rendered_frame.scene().paint_operations.view(marker),
                 Some(crate::scene::PaintOperationRef::DeferredScroll(_))));
@@ -1675,9 +1702,13 @@ mod binding_tests {
             // A subsequent scroll must consume the relocated native range,
             // not the former marker or a full application rebuild.
             window.dispatch_event(wheel(208., -20.), app);
+            if moving {
+                window.dispatch_event(wheel(8., -1.), app);
+            }
             assert!(window.prepare_scroll_placement(app).is_ok());
             window.draw(app).clear();
             assert_eq!(roots.get(), before.0);
+            assert_eq!(builds.get(), before.1 + entered.len());
             assert!(window.test_present().is_accepted());
         });
     }

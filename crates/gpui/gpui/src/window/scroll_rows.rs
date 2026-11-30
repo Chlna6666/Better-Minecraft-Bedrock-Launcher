@@ -1427,6 +1427,12 @@ impl Window {
         }
         let Some(moves) = self.prepare_boundary_scroll_moves(cx, epoch, &owners) else { return false; };
         let Some(boundaries) = self.prepare_static_uniform_boundaries(cx, epoch, &owners, &moves) else { return false; };
+        let mut row_owners = SmallVec::<[crate::EntityId; 4]>::new();
+        for boundary in &boundaries {
+            if !row_owners.contains(&boundary.binding.owner) {
+                row_owners.push(boundary.binding.owner);
+            }
+        }
         let retired_claims: Vec<_> = boundaries.iter().flat_map(|boundary| boundary.retired_claims.iter().cloned()).collect();
         if self.element_states.begin_boundary().is_none() { return false; }
         if self.layout_engine.as_mut().and_then(|engine| engine.begin_detached_boundary(&retired_claims)).is_none() {
@@ -1452,8 +1458,7 @@ impl Window {
         self.text_system.cancel_boundary_layouts();
         self.element_states.cancel_boundary();
         if let Some((paint, damage, retired_records, retired_rows, retired_states)) = result {
-            self.scroll_hover.row_owners.extend(owners.iter().copied()
-                .filter(|owner| !moves.iter().any(|movement| movement.owner == *owner)));
+            self.scroll_hover.row_owners.extend(row_owners);
             self.finish_scroll_placement_publication(
                 paint, std::iter::once(damage).chain(moves.iter().map(|movement| movement.damage())),
                 true, started, cx,
@@ -1712,7 +1717,10 @@ impl Window {
         let mut prepared_reads = SmallVec::<[super::lifecycle::BoundaryRowReads; 4]>::new();
         let mut routing = old.scroll_rows.notification_routing.borrow_mut();
         for &owner in owners {
-            if moves.iter().any(|movement| movement.owner == owner) { continue; }
+            // A mixed owner can own both row reads and direct content.
+            // Only owners with no row domain bypass row dependency delta.
+            if !owner_retirements.contains_key(&owner)
+                && moves.iter().any(|movement| movement.owner == owner) { continue; }
             let entered = owner_reads.remove(&owner)?;
             let retiring_counts = owner_retirements.remove(&owner)?;
             let (retired_reads, kept_reads) = if retiring_counts.is_empty() {
@@ -2191,8 +2199,7 @@ impl Window {
         for (mounted_source, source) in frame.mounted_scroll_sources.iter().enumerate().filter(|(_, source)| !source.unchanged()) {
             if moves.iter().any(|movement| movement.mounted_source() == mounted_source) { continue; }
             let mut candidates = frame.scroll_rows.row_placements.iter().filter_map(|(&key, binding)| {
-                if !owners.contains(&binding.owner)
-                    || moves.iter().any(|movement| movement.owner == binding.owner) { return None; }
+                if !owners.contains(&binding.owner) { return None; }
                 let membership = binding.transaction_membership()?;
                 source.changed_for(binding.owner, &membership.version).then_some((key, binding, membership))
             });
