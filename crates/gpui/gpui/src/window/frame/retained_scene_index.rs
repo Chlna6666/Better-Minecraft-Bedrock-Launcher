@@ -3,6 +3,7 @@
 //! replay never copies a per-owner heap allocation.
 
 use super::*;
+use crate::window::view_retention::StructuralRecordProof;
 
 pub(in crate::window) struct Entry<I = RecordId> {
     first: I,
@@ -152,6 +153,10 @@ pub(in crate::window) struct SegmentSplice<'a> {
     links: Vec<(usize, Option<usize>)>,
     affected: FxHashSet<EntityId>,
     index: FxHashMap<EntityId, Entry<usize>>,
+    #[cfg(test)]
+    pub(in crate::window) projected_segments: usize,
+    #[cfg(test)]
+    pub(in crate::window) highest_retained_projection: Option<usize>,
 }
 
 #[allow(dead_code)]
@@ -191,53 +196,65 @@ impl<'a> SegmentSplice<'a> {
         for range in fragments.edited_ranges(false) {
             affected.extend(old.retained_scene_segments.range(range).map(|segment| segment.entity_id));
         }
-        let mut position = 0;
-        let mut valid = true;
-        fragments.visit_ranges(|source, range| {
-            if !valid {
-                return;
+        #[cfg(test)]
+        let (mut projected_segments, mut highest_retained_projection) = (0usize, None::<usize>);
+        let mut prepare_segment = |source_index: usize, position: usize, segment: &RetainedSceneSegment,
+            frame: &Frame, retained: bool| -> Option<()> {
+            #[cfg(test)]
+            {
+                projected_segments += 1;
+                if retained {
+                    highest_retained_projection = Some(highest_retained_projection.map_or(source_index, |rank| rank.max(source_index)));
+                }
             }
-            let (frame, retained) = match source {
-                SpliceSource::Retained => (&*old, true),
-                SpliceSource::Replacement => (replacement, false),
+            let mapped = if retained {
+                let proof = enclosing.binary_search_by_key(&source_index, |(position, _, _)| *position)
+                    .ok().map(|index| (&enclosing[index].1, enclosing[index].2));
+                project_retained_segment(segment, frame.scene(), scene, proof)
+            } else {
+                segment.scene_range(frame.scene()).and_then(|range| scene.replacement_span(range))
             };
-            let segments = &frame.retained_scene_segments;
-            let start = range.start;
-            for (offset, segment) in segments.range(range).enumerate() {
-                let source_index = start + offset;
-                let mapped = if retained {
-                    let proof = enclosing.binary_search_by_key(&source_index, |(position, _, _)| *position)
-                        .ok().map(|index| (&enclosing[index].1, enclosing[index].2));
-                    project_retained_segment(segment, frame.scene(), scene, proof)
-                } else {
-                    segment.scene_range(frame.scene()).and_then(|range| scene.replacement_span(range))
-                };
-                let Some(mapped) = mapped else {
-                    valid = false;
-                    return;
-                };
-                let Some(span) = segment.projected_span(target, mapped, retained) else {
-                    valid = false;
-                    return;
-                };
-                if span != segment.scene_span {
-                    if spans.try_reserve(1).is_err() {
-                        valid = false;
-                        return;
-                    }
-                    spans.push((position, span));
-                }
-                // A coordinate-only scene change does not affect the
-                // fragment table's entity links. Only membership or a
-                // physically cut page invalidates identities, not a shift.
-                if !retained || owners.relocates_identity(source_index) {
-                    affected.insert(segment.entity_id);
-                }
-                position += 1;
+            let Some(mapped) = mapped else {
+                return None;
+            };
+            let Some(span) = segment.projected_span(target, mapped, retained) else {
+                return None;
+            };
+            if span != segment.scene_span {
+                spans.try_reserve(1).ok()?;
+                spans.push((position, span));
             }
-        });
-        if !valid {
-            return None;
+            // A coordinate-only scene change does not affect the
+            // fragment table's entity links. Only membership or a
+            // physically cut page invalidates identities, not a shift.
+            if !retained || owners.relocates_identity(source_index) {
+                affected.insert(segment.entity_id);
+            }
+
+            Some(())
+        };
+        old.retained_scene_segments.visit_structure_proven(true,
+            |base, segments| StructuralRecordProof::fragment_page(old, base, segments),
+            |page, left, right, left_len, page_len| StructuralRecordProof::merge(old, page, left, right, left_len, page_len),
+            |range, proof| {
+                let at = enclosing.partition_point(|(index, _, _)| *index < range.start);
+                fragments.retained_range(range.clone()).is_some()
+                    && enclosing.get(at).is_none_or(|(index, _, _)| *index >= range.end)
+                    && owners.preserves_identities(range)
+                    && proof.preserves_scene(old, target, scene)
+            },
+            |index, segment| {
+                if let Some(mapped) = fragments.retained_range(index..index + 1) {
+                    prepare_segment(index, mapped.start, segment, old, true)?;
+                }
+                Some(())
+            },
+        )?;
+        for range in fragments.edited_ranges(true).filter(|range| !range.is_empty()) {
+            let target = fragments.replacement_span(range.clone())?;
+            for (offset, segment) in replacement.retained_scene_segments.range(range.clone()).enumerate() {
+                prepare_segment(range.start + offset, target.start + offset, segment, replacement, false)?;
+            }
         }
 
         // Only affected entity chains are rebuilt. Unaffected keys and
@@ -279,7 +296,15 @@ impl<'a> SegmentSplice<'a> {
         }
         let added = index.keys().filter(|entity| !old.retained_scene_index.contains_key(*entity)).count();
         old.retained_scene_index.try_reserve(added).ok()?;
-        Some(Self { owners, spans, links, affected, index })
+        Some(Self { owners, spans, links, affected, index,
+            #[cfg(test)] projected_segments,
+            #[cfg(test)] highest_retained_projection,
+        })
+    }
+
+    pub(in crate::window) fn preserves_coverage(&self, range: Range<usize>, plan: &RecordSplicePlan) -> bool {
+        plan.preserves_closed_coverage(range.clone(), false)
+            && self.owners.preserves_identities(range.start.saturating_sub(1)..range.end)
     }
 
     pub(in crate::window) fn preserves_span(&self, span: &RecordSpan, records: &RecordPages<RetainedSceneSegment>, target: &Range<usize>, plan: &RecordSplicePlan) -> bool {

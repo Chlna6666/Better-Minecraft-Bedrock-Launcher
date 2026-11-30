@@ -389,10 +389,201 @@ impl Frame {
 /// dependencies and scene segment coordinates. The outer transaction must
 /// certify those stores before consuming this candidate.
 #[allow(dead_code)]
+// These are native subtree aggregates, not a second ordering or owner
+// index. Relative extents and cross-stream identities survive relocation.
+// Uncertified domains cannot hide a malformed individual record.
+#[derive(Clone)]
+pub(in crate::window) struct StructuralRecordProof {
+    extent: Option<usize>,
+    owners: Option<(u64, u64)>,
+    scene: Option<super::frame::FragmentSceneSpan>,
+    fragments: Option<RecordSpan>,
+}
+
+impl StructuralRecordProof {
+    fn empty() -> Self { Self { extent: Some(0), owners: None, scene: None, fragments: None } }
+
+    fn include_owner(&mut self, owner: EntityId) {
+        let id = owner.as_u64();
+        self.owners = Some(self.owners.map_or((id, id), |(first, last)| (first.min(id), last.max(id))));
+    }
+
+    fn exclude_owners(&self, owners: &[u64]) -> bool {
+        self.owners.is_none_or(|(first, last)| {
+            let index = owners.partition_point(|&owner| owner < first);
+            owners.get(index).is_none_or(|&owner| owner > last)
+        })
+    }
+
+    fn slot_page(frame: &Frame, base: usize, slots: &[ViewRecordSlot]) -> Self {
+        let mut result = Self::empty();
+        let mut scene = None;
+        let mut fragments = None;
+        let mut scene_valid = true;
+        let mut fragments_valid = true;
+        for (offset, slot) in slots.iter().enumerate() {
+            let Some(record) = &slot.record else { continue; };
+            result.include_owner(slot.owner);
+            result.extent = result.extent.and_then(|extent| {
+                let end = offset.checked_add(1)?.checked_add(record.descendant_count)?;
+                (base.checked_add(end)? <= frame.view_retention_records.len()).then_some(extent.max(end))
+            });
+            let source_scene = record.paint_range.scene_range(frame.scene());
+            #[cfg(test)]
+            if matches!(&record.paint_range.scene, super::frame::FragmentSceneSpan::Fixture(_)) {
+                scene_valid = false;
+            }
+            match source_scene {
+                Some(span) if span.start <= span.end && span.end <= frame.scene().len() =>
+                    cover_optional(&mut scene, Some(span)),
+                _ => scene_valid = false,
+            }
+            #[cfg(test)]
+            if matches!(&record.scene_segments, RecordSpan::Fixture(_)) {
+                fragments_valid = false;
+            }
+            match record.scene_segments.resolve(&frame.retained_scene_segments) {
+                Some(mut span) => {
+                    // Include a potential own fragment as well as all
+                    // descendants; own-fragment classification cannot
+                    // change under a skipped structural transaction.
+                    if span.end < frame.retained_scene_segments.len() { span.end += 1; }
+                    cover_optional(&mut fragments, Some(span));
+                }
+                None => fragments_valid = false,
+            }
+        }
+        if scene_valid {
+            result.scene = scene.and_then(|range| super::frame::FragmentSceneSpan::capture(frame.scene(), range));
+        }
+        if fragments_valid {
+            result.fragments = fragments.and_then(|range| RecordSpan::capture(&frame.retained_scene_segments, range));
+        }
+        result
+    }
+
+    pub(in crate::window) fn fragment_page(frame: &Frame, _base: usize, segments: &[RetainedSceneSegment]) -> Self {
+        let mut result = Self::empty();
+        let mut scene = None;
+        let mut valid = true;
+        for segment in segments {
+            result.include_owner(segment.entity_id);
+            #[cfg(test)]
+            if matches!(&segment.scene_span, super::frame::FragmentSceneSpan::Fixture(_)) {
+                valid = false;
+            }
+            match segment.scene_range(frame.scene()) {
+                Some(span) if span.start <= span.end && span.end <= frame.scene().len() =>
+                    cover_optional(&mut scene, Some(span)),
+                _ => valid = false,
+            }
+        }
+        if valid {
+            result.scene = scene.and_then(|range| super::frame::FragmentSceneSpan::capture(frame.scene(), range));
+        }
+        result
+    }
+
+    pub(in crate::window) fn merge(
+        frame: &Frame, page: &Self, left: Option<&Self>, right: Option<&Self>,
+        left_len: usize, page_len: usize,
+    ) -> Self {
+        let mut result = Self::empty();
+        let mut scene = None;
+        let mut fragments = None;
+        let mut scene_valid = true;
+        let mut fragments_valid = true;
+        for (proof, offset) in [(left, 0), (Some(page), left_len), (right, left_len + page_len)] {
+            let Some(proof) = proof else { continue; };
+            if let Some((first, last)) = proof.owners {
+                result.owners = Some(result.owners.map_or((first, last), |(a,b)| (a.min(first), b.max(last))));
+                result.extent = result.extent.zip(proof.extent).and_then(|(extent, next)| {
+                    Some(extent.max(offset.checked_add(next)?))
+                });
+                match proof.scene.as_ref().and_then(|span| span.resolve(frame.scene())) {
+                    Some(span) => cover_optional(&mut scene, Some(span)),
+                    None => scene_valid = false,
+                }
+                match proof.fragments.as_ref().and_then(|span| span.resolve(&frame.retained_scene_segments)) {
+                    Some(span) => cover_optional(&mut fragments, Some(span)),
+                    None => fragments_valid = false,
+                }
+            }
+        }
+        if scene_valid {
+            result.scene = scene.and_then(|range| super::frame::FragmentSceneSpan::capture(frame.scene(), range));
+        }
+        if fragments_valid {
+            result.fragments = fragments.and_then(|range| RecordSpan::capture(&frame.retained_scene_segments, range));
+        }
+        result
+    }
+
+    fn preserves_extent(&self, range: Range<usize>, plan: &RecordSplicePlan) -> bool {
+        self.extent.and_then(|extent| range.start.checked_add(extent))
+            .is_some_and(|end| plan.retained_range(range.start..range.end.max(end)).is_some())
+    }
+
+    pub(in crate::window) fn preserves_scene(
+        &self, old: &Frame, target: &crate::scene::Scene, scene: &RecordSplicePlan,
+    ) -> bool {
+        if self.owners.is_none() { return true; }
+        let Some(span) = &self.scene else { return false; };
+        let Some(range) = span.resolve(old.scene()) else { return false; };
+        scene.preserves_closed_coverage(range.clone(), false)
+            && span.resolve(target).is_some_and(|mapped| Some(mapped) == scene.retained_span(range))
+    }
+
+    fn preserves_fragment_extent(
+        &self, old: &Frame, fragments: &RecordSplicePlan,
+        candidate: &super::frame::SegmentSplice<'_>,
+        enclosing: &[(usize, Range<usize>, Bounds<ScaledPixels>)],
+    ) -> bool {
+        if self.owners.is_none() { return true; }
+        let Some(range) = self.fragments.as_ref().and_then(|span| span.resolve(&old.retained_scene_segments)) else { return false; };
+        let at = enclosing.partition_point(|(index, _, _)| *index < range.start);
+        if enclosing.get(at).is_some_and(|(index, _, _)| *index <= range.end) { return false; }
+        candidate.preserves_coverage(range, fragments)
+    }
+}
+
+fn excludes_structural_ancestors(range: &Range<usize>, ancestors: &[(usize, Range<usize>)]) -> bool {
+    let at = ancestors.partition_point(|(index, _)| *index < range.start);
+    ancestors.get(at).is_none_or(|(index, _)| *index >= range.end)
+}
+
+impl Frame {
+    /// Discover all recorded slots of the exact ancestor owners without
+    /// building another Entity-to-Slot index. Min/max owner summaries
+    /// prune unrelated native pages; interleaved IDs conservatively descend.
+    pub(super) fn structural_ancestor_slots(&self, owners: &[EntityId]) -> Option<Vec<usize>> {
+        let mut keys: Vec<_> = owners.iter().map(|owner| owner.as_u64()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let mut result = Vec::new();
+        self.view_retention_records.visit_structure_proven(false,
+            |base, slots| StructuralRecordProof::slot_page(self, base, slots),
+            |page, left, right, left_len, page_len| StructuralRecordProof::merge(self, page, left, right, left_len, page_len),
+            |_, proof| proof.exclude_owners(&keys),
+            |index, slot| {
+                if slot.record.is_some() && keys.binary_search(&slot.owner.as_u64()).is_ok() {
+                    result.push(index);
+                }
+                Some(())
+            },
+        )?;
+        Some(result)
+    }
+}
+
 pub(super) struct ViewSlotSplice<'a> {
     owners: super::frame::RecordOwnerSplice<'a, ViewRecordSlot>,
     nested: Vec<(usize, usize)>,
     lookup_changes: FxHashMap<u64, Option<usize>>,
+    #[cfg(test)]
+    projected_slots: usize,
+    #[cfg(test)]
+    highest_retained_projection: Option<usize>,
 }
 
 #[allow(dead_code)]
@@ -428,72 +619,79 @@ impl<'a> ViewSlotSplice<'a> {
                 }
             }
         }
-        let mut position = 0;
-        let mut valid = true;
-        plan.visit_ranges(|source, range| {
-            if !valid {
-                return;
-            }
-            let (slots, retained) = match source {
-                SpliceSource::Retained => (&old.view_retention_records, true),
-                SpliceSource::Replacement => (&replacement.view_retention_records, false),
-            };
-            let start = range.start;
-            for (offset, slot) in slots.range(range).enumerate() {
-                let source_slot = start + offset;
-                if let Some(record) = &slot.record {
-                    let Some(source_nested) = record.nested_span(source_slot) else {
-                        valid = false;
-                        return;
-                    };
-                    if !slots.contains_range(&source_nested) {
-                        valid = false;
-                        return;
-                    }
-                    let projected = if retained {
-                        match ancestor_edits.binary_search_by_key(&source_slot, |(slot, _)| *slot) {
-                            Ok(index) => plan.enclosing_edit_span(
-                                source_nested.clone(), ancestor_edits[index].1.clone(),
-                            ),
-                            // Include the owning slot to resolve the zero-length
-                            // leaf checkpoint at an adjacent insertion. An
-                            // insertion inside a nonempty subtree still
-                            // requires the explicit ancestor proof.
-                            Err(_) => plan.retained_range(source_slot..source_nested.end)
-                                .map(|subtree| subtree.start + 1..subtree.end),
-                        }
-                    } else {
-                        // Include the nonempty own slot so a leaf's empty
-                        // descendant checkpoint cannot match a second edit.
-                        plan.replacement_span(source_slot..source_nested.end)
-                            .map(|subtree| subtree.start + 1..subtree.end)
-                    };
-                    let Some(projected) = projected else {
-                        valid = false;
-                        return;
-                    };
-                    if projected.start != position + 1 || projected.end > plan.len() {
-                        valid = false;
-                        return;
-                    }
-                    if projected.len() != record.descendant_count {
-                        if nested.try_reserve(1).is_err() {
-                            valid = false;
-                            return;
-                        }
-                        nested.push((position, projected.len()));
-                    }
-                    if !retained || (owners.relocates_identity(source_slot)
-                        && old.view_retentions.get(&slot.key).copied() != Some(RecordId::AMBIGUOUS))
-                    {
-                        lookup_changes.entry(slot.key).or_insert(None);
+        #[cfg(test)]
+        let (mut projected_slots, mut highest_retained_projection) = (0usize, None::<usize>);
+        let mut prepare_slot = |source_slot: usize, position: usize, slot: &ViewRecordSlot,
+            slots: &RecordPages<ViewRecordSlot>, retained: bool| -> Option<()> {
+            if let Some(record) = &slot.record {
+                #[cfg(test)]
+                {
+                    projected_slots += 1;
+                    if retained {
+                        highest_retained_projection = Some(highest_retained_projection.map_or(source_slot, |rank| rank.max(source_slot)));
                     }
                 }
-                position += 1;
+                let Some(source_nested) = record.nested_span(source_slot) else {
+                    return None;
+                };
+                if !slots.contains_range(&source_nested) {
+                    return None;
+                }
+                let projected = if retained {
+                    match ancestor_edits.binary_search_by_key(&source_slot, |(slot, _)| *slot) {
+                        Ok(index) => plan.enclosing_edit_span(
+                            source_nested.clone(), ancestor_edits[index].1.clone(),
+                        ),
+                        // Include the owning slot to resolve the zero-length
+                        // leaf checkpoint at an adjacent insertion. An
+                        // insertion inside a nonempty subtree still
+                        // requires the explicit ancestor proof.
+                        Err(_) => plan.retained_range(source_slot..source_nested.end)
+                            .map(|subtree| subtree.start + 1..subtree.end),
+                    }
+                } else {
+                    // Include the nonempty own slot so a leaf's empty
+                    // descendant checkpoint cannot match a second edit.
+                    plan.replacement_span(source_slot..source_nested.end)
+                        .map(|subtree| subtree.start + 1..subtree.end)
+                };
+                let Some(projected) = projected else {
+                    return None;
+                };
+                if projected.start != position + 1 || projected.end > plan.len() {
+                    return None;
+                }
+                if projected.len() != record.descendant_count {
+                    nested.try_reserve(1).ok()?;
+                    nested.push((position, projected.len()));
+                }
+                if !retained || (owners.relocates_identity(source_slot)
+                    && old.view_retentions.get(&slot.key).copied() != Some(RecordId::AMBIGUOUS))
+                {
+                    lookup_changes.entry(slot.key).or_insert(None);
+                }
             }
-        });
-        if !valid {
-            return None;
+
+            Some(())
+        };
+        old.view_retention_records.visit_structure_proven(false,
+            |base, slots| StructuralRecordProof::slot_page(old, base, slots),
+            |page, left, right, left_len, page_len| StructuralRecordProof::merge(old, page, left, right, left_len, page_len),
+            |range, proof| proof.preserves_extent(range.clone(), plan)
+                && excludes_structural_ancestors(&range, ancestor_edits)
+                && owners.preserves_identities(range),
+            |index, slot| {
+                if let Some(mapped) = plan.retained_range(index..index + 1) {
+                    prepare_slot(index, mapped.start, slot, &old.view_retention_records, true)?;
+                }
+                Some(())
+            },
+        )?;
+        for range in plan.edited_ranges(true).filter(|range| !range.is_empty()) {
+            let target = plan.replacement_span(range.clone())?;
+            for (offset, slot) in replacement.view_retention_records.range(range.clone()).enumerate() {
+                prepare_slot(range.start + offset, target.start + offset, slot, &replacement.view_retention_records, false)?;
+            }
         }
 
         // Unique old keys need only one indexed lookup. Recompute
@@ -539,7 +737,10 @@ impl<'a> ViewSlotSplice<'a> {
             target.is_some() && !old.view_retentions.contains_key(*key)
         }).count();
         old.view_retentions.try_reserve(added).ok()?;
-        Some(Self { owners, nested, lookup_changes })
+        Some(Self { owners, nested, lookup_changes,
+            #[cfg(test)] projected_slots,
+            #[cfg(test)] highest_retained_projection,
+        })
     }
 
     pub(super) fn adopt(self, old: &mut Frame, replacement: &mut Frame) -> RecordPages<ViewRecordSlot> {
@@ -577,6 +778,10 @@ pub(super) struct ViewStructureSplice<'a> {
     slots: ViewSlotSplice<'a>,
     fragments: super::frame::SegmentSplice<'a>,
     coordinates: Vec<(usize, Option<Range<usize>>, Option<super::frame::FragmentSceneSpan>)>,
+    #[cfg(test)]
+    projected_slots: usize,
+    #[cfg(test)]
+    highest_retained_projection: Option<usize>,
 }
 
 #[allow(dead_code)]
@@ -608,100 +813,112 @@ impl<'a> ViewStructureSplice<'a> {
             old, replacement, fragments, scene, target, enclosing_fragments,
         )?;
         let mut coordinates = Vec::new();
-        let mut valid = true;
-        let mut position = 0;
-        slots.visit_ranges(|source, range| {
-            if !valid { return; }
-            let (frame, retained) = match source {
-                SpliceSource::Retained => (&*old, true),
-                SpliceSource::Replacement => (replacement, false),
-            };
-            let start = range.start;
-            for (offset, slot) in frame.view_retention_records.range(range).enumerate() {
-                let index = start + offset;
-                if let Some(record) = &slot.record {
-                    let Some(descendants) = record.scene_segments.resolve(&frame.retained_scene_segments) else {
-                        valid = false;
-                        return;
-                    };
-                    let Some(source_scene) = record.paint_range.scene_range(frame.scene()) else {
-                        valid = false;
-                        return;
-                    };
-                    let own = record.own_scene_segment(slot.owner, &frame.retained_scene_segments, frame.scene(), source_scene.clone(), descendants.end);
-                    let proof = if retained {
-                        fragment_ancestors.binary_search_by_key(&index, |(slot, _)| *slot)
-                            .ok().map(|i| &fragment_ancestors[i].1)
-                    } else { None };
-                    let map = |span: Range<usize>| if retained {
-                        fragments.retained_span(span)
-                    } else {
-                        fragments.replacement_span(span)
-                    };
-                    // A leaf's empty descendant range belongs immediately
-                    // before its own fragment, not an adjacent edit's edge.
-                    let projected = if let Some(edits) = proof {
-                        fragments.enclosing_edit_span(descendants.clone(), edits.clone())
-                    } else if descendants.is_empty() && own.is_some() {
-                        map(descendants.end..descendants.end + 1)
-                            .map(|own| own.start..own.start)
-                    } else {
-                        map(descendants.clone())
-                    };
-                    let Some(projected) = projected else {
-                        valid = false;
-                        return;
-                    };
-                    if own.is_some() && !map(descendants.end..descendants.end + 1)
-                        .is_some_and(|own| own.start == projected.end)
-                    {
-                        valid = false;
-                        return;
-                    }
-                    if projected.end > fragments.len() {
-                        valid = false;
-                        return;
-                    }
-                    // A root View's own fragment is the authoritative
-                    // operation range proof. Never reinterpret a captured
-                    // source-local range as a root marker.
-                    let projected_scene = if retained {
-                        if let Some(own) = own {
-                            let enclosing = enclosing_fragments
-                                .binary_search_by_key(&descendants.end, |(index, _, _)| *index)
-                                .ok().map(|i| (&enclosing_fragments[i].1, enclosing_fragments[i].2));
-                            super::frame::project_retained_segment(own, frame.scene(), scene, enclosing)
-                        } else {
-                            scene.retained_span(source_scene.clone())
-                        }
-                    } else {
-                        scene.replacement_span(source_scene.clone())
-                    };
-                    let Some(projected_scene) = projected_scene else {
-                        valid = false;
-                        return;
-                    };
-                    let Some(span) = record.paint_range.project_scene(target, projected_scene, retained) else {
-                        valid = false;
-                        return;
-                    };
-                    let fragments = if retained && fragment_candidate.preserves_span(
-                        &record.scene_segments, &frame.retained_scene_segments, &projected, fragments,
-                    ) { None } else { Some(projected) };
-                    let span = (span != record.paint_range.scene).then_some(span);
-                    if fragments.is_some() || span.is_some() {
-                        if coordinates.try_reserve(1).is_err() {
-                            valid = false;
-                            return;
-                        }
-                        coordinates.push((position, fragments, span));
+        #[cfg(test)]
+        let (mut projected_slots, mut highest_retained_projection) = (0usize, None::<usize>);
+        let mut prepare_coordinates = |index: usize, position: usize, slot: &ViewRecordSlot,
+            frame: &Frame, retained: bool| -> Option<()> {
+            if let Some(record) = &slot.record {
+                #[cfg(test)]
+                {
+                    projected_slots += 1;
+                    if retained {
+                        highest_retained_projection = Some(highest_retained_projection.map_or(index, |rank| rank.max(index)));
                     }
                 }
-                position += 1;
+                let Some(descendants) = record.scene_segments.resolve(&frame.retained_scene_segments) else {
+                    return None;
+                };
+                let Some(source_scene) = record.paint_range.scene_range(frame.scene()) else {
+                    return None;
+                };
+                let own = record.own_scene_segment(slot.owner, &frame.retained_scene_segments, frame.scene(), source_scene.clone(), descendants.end);
+                let proof = if retained {
+                    fragment_ancestors.binary_search_by_key(&index, |(slot, _)| *slot)
+                        .ok().map(|i| &fragment_ancestors[i].1)
+                } else { None };
+                let map = |span: Range<usize>| if retained {
+                    fragments.retained_span(span)
+                } else {
+                    fragments.replacement_span(span)
+                };
+                // A leaf's empty descendant range belongs immediately
+                // before its own fragment, not an adjacent edit's edge.
+                let projected = if let Some(edits) = proof {
+                    fragments.enclosing_edit_span(descendants.clone(), edits.clone())
+                } else if descendants.is_empty() && own.is_some() {
+                    map(descendants.end..descendants.end + 1)
+                        .map(|own| own.start..own.start)
+                } else {
+                    map(descendants.clone())
+                };
+                let Some(projected) = projected else {
+                    return None;
+                };
+                if own.is_some() && !map(descendants.end..descendants.end + 1)
+                    .is_some_and(|own| own.start == projected.end)
+                {
+                    return None;
+                }
+                if projected.end > fragments.len() {
+                    return None;
+                }
+                // A root View's own fragment is the authoritative
+                // operation range proof. Never reinterpret a captured
+                // source-local range as a root marker.
+                let projected_scene = if retained {
+                    if let Some(own) = own {
+                        let enclosing = enclosing_fragments
+                            .binary_search_by_key(&descendants.end, |(index, _, _)| *index)
+                            .ok().map(|i| (&enclosing_fragments[i].1, enclosing_fragments[i].2));
+                        super::frame::project_retained_segment(own, frame.scene(), scene, enclosing)
+                    } else {
+                        scene.retained_span(source_scene.clone())
+                    }
+                } else {
+                    scene.replacement_span(source_scene.clone())
+                };
+                let Some(projected_scene) = projected_scene else {
+                    return None;
+                };
+                let Some(span) = record.paint_range.project_scene(target, projected_scene, retained) else {
+                    return None;
+                };
+                let fragments = if retained && fragment_candidate.preserves_span(
+                    &record.scene_segments, &frame.retained_scene_segments, &projected, fragments,
+                ) { None } else { Some(projected) };
+                let span = (span != record.paint_range.scene).then_some(span);
+                if fragments.is_some() || span.is_some() {
+                    coordinates.try_reserve(1).ok()?;
+                    coordinates.push((position, fragments, span));
+                }
             }
-        });
-        if !valid { return None; }
-        Some(Self { slots: slot_candidate, fragments: fragment_candidate, coordinates })
+
+            Some(())
+        };
+        old.view_retention_records.visit_structure_proven(true,
+            |base, slots| StructuralRecordProof::slot_page(old, base, slots),
+            |page, left, right, left_len, page_len| StructuralRecordProof::merge(old, page, left, right, left_len, page_len),
+            |range, proof| slots.retained_range(range.clone()).is_some()
+                && excludes_structural_ancestors(&range, fragment_ancestors)
+                && proof.preserves_scene(old, target, scene)
+                && proof.preserves_fragment_extent(old, fragments, &fragment_candidate, enclosing_fragments),
+            |index, slot| {
+                if let Some(mapped) = slots.retained_range(index..index + 1) {
+                    prepare_coordinates(index, mapped.start, slot, old, true)?;
+                }
+                Some(())
+            },
+        )?;
+        for range in slots.edited_ranges(true).filter(|range| !range.is_empty()) {
+            let target = slots.replacement_span(range.clone())?;
+            for (offset, slot) in replacement.view_retention_records.range(range.clone()).enumerate() {
+                prepare_coordinates(range.start + offset, target.start + offset, slot, replacement, false)?;
+            }
+        }
+        Some(Self { slots: slot_candidate, fragments: fragment_candidate, coordinates,
+            #[cfg(test)] projected_slots,
+            #[cfg(test)] highest_retained_projection,
+        })
     }
 
     /// Call only after all native coordinates and dependency/layout leases
@@ -1413,6 +1630,195 @@ mod boundary_update_tests {
         assert!(!old.view_retentions.contains_key(&2));
         assert!(replacement.view_retention_records.is_empty());
         assert!(replacement.retained_scene_segments.is_empty());
+    }
+
+    // Use actual Scene operation identities and physical native fragment
+    // IDs. Fixtures with synthetic absolute ranges deliberately cannot
+    // qualify for structural pruning.
+    fn structural_leaf_frame(count: usize, first_key: u64) -> Frame {
+        let mut frame = Frame::new(fixture_dispatch());
+        for _ in 0..count { frame.painter.insert_primitive(crate::Quad::default()); }
+        for index in 0..count {
+            let key = first_key + index as u64;
+            frame.record_retained_scene_segment(EntityId::from(key), Bounds::default(), index..index+1);
+        }
+        frame.painter.scene.paint_operations.finish();
+        for index in 0..count {
+            let key = first_key + index as u64;
+            let mut stored = record(index+1..index+1);
+            stored.paint_range.scene = super::super::frame::FragmentSceneSpan::capture(
+                frame.scene(), index..index+1).unwrap();
+            stored.scene_segments = RecordSpan::capture(&frame.retained_scene_segments, index..index).unwrap();
+            frame.view_retention_records.push(ViewRecordSlot {
+                key, owner: EntityId::from(key), record: Some(stored),
+            });
+            register_slot(&mut frame.view_retentions, key, frame.view_retention_records.identity(index).unwrap());
+        }
+        frame
+    }
+
+    fn warm_structure(frame: &mut Frame) {
+        let replacement = structural_leaf_frame(0, 1);
+        let plan = RecordSplicePlan::new(frame.view_retention_records.len(), 0, &[]).unwrap();
+        let target = crate::scene::Scene {
+            paint_operations: frame.scene().paint_operations.with_spliced_ranges(
+                &replacement.scene().paint_operations, &[]).unwrap(),
+            ..Default::default()
+        };
+        let candidate = ViewStructureSplice::prepare(frame, &replacement,
+            &plan, &plan, &plan, &target, &[], &[], &[]).unwrap();
+        assert_eq!(candidate.slots.projected_slots, 0);
+        assert_eq!(candidate.projected_slots, 0);
+        assert_eq!(candidate.fragments.projected_segments, 0);
+    }
+
+    #[test]
+    fn sparse_structure_prunes_whole_suffix_pages_after_variable_prefix_edits() {
+        const COUNT: usize = 4096;
+        let mut old = structural_leaf_frame(COUNT, 1);
+        warm_structure(&mut old);
+        let stable_key = COUNT as u64;
+        let stable_id = old.view_retentions[&stable_key];
+        let stable_fragment = old.retained_scene_segments.identity(COUNT-1).unwrap();
+        let stable_record = old.view_retention_records[COUNT-1].record.as_ref().unwrap();
+        let stable_span = stable_record.scene_segments.clone();
+        let stable_scene = stable_record.paint_range.scene.clone();
+        for (iteration, (removed, entering)) in [(1usize, 3usize), (3, 0), (0, 2)].into_iter().enumerate() {
+            let mut replacement = structural_leaf_frame(entering, 100_000 + iteration as u64 * 16);
+            let source_len = old.view_retention_records.len();
+            let edits = [(33..33+removed, 0..entering)];
+            let plan = RecordSplicePlan::new(source_len, entering, &edits).unwrap();
+            let target = crate::scene::Scene {
+                paint_operations: old.scene().paint_operations.with_spliced_ranges(
+                    &replacement.scene().paint_operations, &edits).unwrap(),
+                ..Default::default()
+            };
+            let candidate = ViewStructureSplice::prepare(&mut old, &replacement,
+                &plan, &plan, &plan, &target, &[], &[], &[]).unwrap();
+            assert!(candidate.slots.projected_slots <= 64 + entering);
+            assert!(candidate.projected_slots <= 96 + entering);
+            assert!(candidate.fragments.projected_segments <= 96 + entering);
+            assert!(candidate.slots.highest_retained_projection.is_none_or(|rank| rank < 128));
+            assert!(candidate.highest_retained_projection.is_none_or(|rank| rank < 128));
+            assert!(candidate.fragments.highest_retained_projection.is_none_or(|rank| rank < 128));
+            assert!(old.view_retention_records.structural_work().record_visits <= 128);
+            assert!(old.retained_scene_segments.structural_work().record_visits <= 128);
+            assert!(old.view_retention_records.structural_work().certified_records <= 128);
+            assert!(old.retained_scene_segments.structural_work().certified_records <= 128);
+            let (retired_slots, retired_fragments) = candidate.adopt(&mut old, &mut replacement);
+            assert_eq!(retired_slots.len(), removed);
+            assert_eq!(retired_fragments.len(), removed);
+            old.painter.scene = target;
+            let rank = old.view_retention_records.len() - 1;
+            assert_eq!(old.view_retentions[&stable_key], stable_id);
+            assert_eq!(old.retained_scene_segments.identity(rank), Some(stable_fragment));
+            let record = old.view_retention_records[rank].record.as_ref().unwrap();
+            assert!(record.scene_segments == stable_span);
+            assert!(record.paint_range.scene == stable_scene);
+            assert_eq!(record.scene_segments.resolve(&old.retained_scene_segments), Some(rank..rank));
+            assert_eq!(record.paint_range.scene_range(old.scene()), Some(rank..rank+1));
+            assert_eq!(old.structural_ancestor_slots(&[EntityId::from(stable_key)]), Some(vec![rank]));
+        }
+    }
+
+    #[test]
+    fn sparse_structure_accepts_captured_holes_without_registering_view_keys() {
+        let mut old = structural_leaf_frame(4096, 1);
+        let mut replacement = structural_leaf_frame(3, 100_000);
+        // Match the captured visual row path: reserved owner slots have
+        // no independently replayable View record, but do own fragments.
+        for frame in [&mut old, &mut replacement] {
+            for slot in frame.view_retention_records.iter_mut_unordered() {
+                slot.record = None;
+            }
+            frame.view_retentions.clear();
+        }
+        warm_structure(&mut old);
+        let stable = old.retained_scene_segments.identity(4095).unwrap();
+        let edits = [(33..34, 0..3)];
+        let plan = RecordSplicePlan::new(4096, 3, &edits).unwrap();
+        let target = crate::scene::Scene {
+            paint_operations: old.scene().paint_operations.with_spliced_ranges(
+                &replacement.scene().paint_operations, &edits).unwrap(),
+            ..Default::default()
+        };
+        let candidate = ViewStructureSplice::prepare(&mut old, &replacement,
+            &plan, &plan, &plan, &target, &[], &[], &[]).unwrap();
+        assert_eq!(candidate.slots.projected_slots, 0);
+        assert_eq!(candidate.projected_slots, 0);
+        assert!(candidate.slots.lookup_changes.is_empty());
+        assert!(candidate.fragments.highest_retained_projection.is_none_or(|rank| rank < 128));
+        drop(candidate.adopt(&mut old, &mut replacement));
+        assert_eq!(old.view_retention_records.len(), 4098);
+        assert_eq!(old.retained_scene_segments.identity(4097), Some(stable));
+        assert!(old.view_retentions.is_empty());
+        assert!(old.view_retention_records[33].record.is_none());
+    }
+
+    #[test]
+    fn native_descendant_extent_cannot_skip_an_unlisted_enclosing_view() {
+        let mut old = structural_leaf_frame(4096, 1);
+        let replacement = structural_leaf_frame(2, 100_000);
+        // The ancestor's physical page is far from the edit. Its native
+        // relative descendant extent, not just its own page range, must
+        // cause descent and rejection without the explicit ancestor proof.
+        old.view_retention_records[0].record.as_mut().unwrap().descendant_count = 2048;
+        let plan = RecordSplicePlan::new(4096, 2, &[(1024..1025, 0..2)]).unwrap();
+        assert!(ViewSlotSplice::prepare(&mut old, &replacement, &plan, &[]).is_none());
+        let candidate = ViewSlotSplice::prepare(&mut old, &replacement, &plan, &[(0, 0..1)]).unwrap();
+        assert_eq!(candidate.nested, vec![(0, 2049)]);
+        assert!(candidate.projected_slots < 256);
+    }
+
+    /// This isolates native View/fragment structural publication, not the
+    /// complete Window Frame or the Scene operation splice itself.
+    #[test]
+    #[ignore = "manual native structural boundary scaling benchmark"]
+    fn sparse_view_structure_scaling() {
+        use std::time::Instant;
+        for count in [1024usize, 4096, 16384, 65536, 262144] {
+            let mut old = structural_leaf_frame(count, 1);
+            warm_structure(&mut old);
+            let stable_key = count as u64;
+            let stable_id = old.view_retentions[&stable_key];
+            let mut timings = Vec::with_capacity(64);
+            let mut max_slot_projections = 0;
+            let mut max_view_projections = 0;
+            let mut max_fragment_projections = 0;
+            let mut max_fragment_certified_records = 0;
+            for iteration in 0..68u64 {
+                let (removed, entering) = if iteration % 2 == 0 { (4,5) } else { (5,4) };
+                let mut replacement = structural_leaf_frame(entering, 1_000_000 + iteration*8);
+                let edits = [(33..33+removed, 0..entering)];
+                let plan = RecordSplicePlan::new(old.view_retention_records.len(), entering, &edits).unwrap();
+                let target = crate::scene::Scene {
+                    paint_operations: old.scene().paint_operations.with_spliced_ranges(
+                        &replacement.scene().paint_operations, &edits).unwrap(),
+                    ..Default::default()
+                };
+                let started = Instant::now();
+                let candidate = ViewStructureSplice::prepare(&mut old, &replacement,
+                    &plan, &plan, &plan, &target, &[], &[], &[]).unwrap();
+                assert!(candidate.slots.highest_retained_projection.is_none_or(|rank| rank < 128));
+                assert!(candidate.highest_retained_projection.is_none_or(|rank| rank < 128));
+                assert!(candidate.fragments.highest_retained_projection.is_none_or(|rank| rank < 128));
+                if iteration >= 4 {
+                    max_slot_projections = max_slot_projections.max(candidate.slots.projected_slots);
+                    max_view_projections = max_view_projections.max(candidate.projected_slots);
+                    max_fragment_projections = max_fragment_projections.max(candidate.fragments.projected_segments);
+                    max_fragment_certified_records = max_fragment_certified_records.max(old.retained_scene_segments.structural_work().certified_records);
+                }
+                drop(candidate.adopt(&mut old, &mut replacement));
+                let elapsed = started.elapsed().as_nanos();
+                old.painter.scene = target;
+                if iteration >= 4 { timings.push(elapsed); }
+                assert_eq!(old.view_retentions[&stable_key], stable_id);
+            }
+            timings.sort_unstable();
+            let percentile = |p: usize| timings[(timings.len()*p).div_ceil(100)-1];
+            eprintln!("views={count} max_slot_projections={max_slot_projections} max_view_projections={max_view_projections} max_fragment_projections={max_fragment_projections} max_fragment_certified_records={max_fragment_certified_records} p50_ns={} p95_ns={} p99_ns={}",
+                percentile(50), percentile(95), percentile(99));
+        }
     }
 
     #[test]

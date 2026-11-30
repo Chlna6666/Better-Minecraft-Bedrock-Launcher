@@ -2426,17 +2426,17 @@ impl Window {
             let (slots, fragments, offsets) = boundary.leaf_slots.as_ref()?;
             let owner = boundary.binding.owner;
             let path = old.dispatch_tree.view_path(owner);
-            for (index, slot) in old.view_retention_records.iter().enumerate() {
-                let Some(record) = &slot.record else { continue; };
-                if slot.owner == owner || path.contains(&slot.owner) {
-                    let nested = record.nested_span(index)?;
-                    let descendants = record.scene_segments.resolve(&old.retained_scene_segments)?;
-                    if nested.start > slots.start || nested.end < slots.end
-                        || descendants.start > fragments.start || descendants.end < fragments.end
-                    { return None; }
-                    slot_ancestors.push((index, 0..slot_edits.len()));
-                    fragment_ancestors.push((index, 0..fragment_edits.len()));
-                }
+            let mut ancestor_owners = path.clone();
+            if !ancestor_owners.contains(&owner) { ancestor_owners.push(owner); }
+            for index in old.structural_ancestor_slots(&ancestor_owners)? {
+                let record = old.view_retention_records.get(index)?.record.as_ref()?;
+                let nested = record.nested_span(index)?;
+                let descendants = record.scene_segments.resolve(&old.retained_scene_segments)?;
+                if nested.start > slots.start || nested.end < slots.end
+                    || descendants.start > fragments.start || descendants.end < fragments.end
+                { return None; }
+                slot_ancestors.push((index, 0..slot_edits.len()));
+                fragment_ancestors.push((index, 0..fragment_edits.len()));
             }
             for entity in path.iter().copied().chain(
                 (!path.contains(&owner)).then_some(owner),

@@ -3,7 +3,7 @@
 use super::RecordSplicePlan;
 use collections::FxHashMap;
 use std::{cell::{Cell, RefCell}, ops::{Index, IndexMut, Range}, sync::atomic::{AtomicU64, Ordering}};
-use crate::window::view_retention::BoundaryRecordProof;
+use crate::window::view_retention::{BoundaryRecordProof, StructuralRecordProof};
 
 const PAGE_BITS: u32 = 5;
 const PAGE_SIZE: usize = 1 << PAGE_BITS;
@@ -123,6 +123,10 @@ struct PageNode<T> {
     // Lazily certified only by detached boundary admission. This belongs
     // to the physical native owner node, not a parallel coordinate index.
     boundary_proof: RefCell<Option<Box<BoundaryRecordProof>>>,
+    // Native structural coverage is independent of text/phase admission.
+    // A rotation invalidates the subtree, not its physical page proof.
+    structural_page: RefCell<Option<Box<StructuralRecordProof>>>,
+    structural_subtree: RefCell<Option<Box<StructuralRecordProof>>>,
 }
 
 // Deterministically mix monotonic ids into treap priorities. No RNG state
@@ -131,6 +135,15 @@ fn priority(mut id: Link) -> u64 {
     id = (id ^ (id >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     id = (id ^ (id >> 27)).wrapping_mul(0x94d049bb133111eb);
     id ^ (id >> 31)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::window) struct StructuralTraversalWork {
+    pub(in crate::window) certified_records: usize,
+    pub(in crate::window) record_visits: usize,
+    pub(in crate::window) subtree_checks: usize,
+    pub(in crate::window) page_checks: usize,
 }
 
 pub(crate) struct RecordPages<T> {
@@ -146,13 +159,18 @@ pub(crate) struct RecordPages<T> {
     live_capacity: usize,
     spare_capacity: usize,
     boundary_proof_count: Cell<usize>,
+    structural_proof_count: Cell<usize>,
+    #[cfg(test)]
+    structural_work: Cell<StructuralTraversalWork>,
 }
 
 impl<T> Default for RecordPages<T> {
     fn default() -> Self {
         Self {
             pages: FxHashMap::default(), root: NIL, tail: NIL, tail_dirty: false, spare: Vec::new(),
-            len: 0, live_capacity: 0, spare_capacity: 0, boundary_proof_count: Cell::new(0),
+            len: 0, live_capacity: 0, spare_capacity: 0, boundary_proof_count: Cell::new(0), structural_proof_count: Cell::new(0),
+            #[cfg(test)]
+            structural_work: Cell::new(StructuralTraversalWork::default()),
         }
     }
 }
@@ -181,6 +199,9 @@ impl<T> RecordPages<T> {
         node.subtree_len = len;
         if node.boundary_proof.get_mut().take().is_some() {
             self.boundary_proof_count.set(self.boundary_proof_count.get() - 1);
+        }
+        if node.structural_subtree.get_mut().take().is_some() {
+            self.structural_proof_count.set(self.structural_proof_count.get() - 1);
         }
     }
 
@@ -330,6 +351,7 @@ impl<T> RecordPages<T> {
     }
 
     fn invalidate_boundary_path(&mut self, mut id: Link) {
+        self.invalidate_structural_path(id);
         if self.boundary_proof_count.get() == 0 { return; }
         while id != NIL {
             let node = self.pages.get_mut(&id).expect("native proof owner");
@@ -338,6 +360,126 @@ impl<T> RecordPages<T> {
             self.boundary_proof_count.set(self.boundary_proof_count.get() - 1);
             id = node.parent;
         }
+    }
+
+    fn invalidate_structural_path(&mut self, mut id: Link) {
+        if self.structural_proof_count.get() == 0 { return; }
+        if let Some(node) = self.pages.get_mut(&id)
+            && node.structural_page.get_mut().take().is_some()
+        {
+            self.structural_proof_count.set(self.structural_proof_count.get() - 1);
+        }
+        while id != NIL {
+            let node = self.pages.get_mut(&id).expect("native structural owner");
+            if node.structural_subtree.get_mut().take().is_none() { break; }
+            self.structural_proof_count.set(self.structural_proof_count.get() - 1);
+            id = node.parent;
+        }
+    }
+
+    fn clear_structural_proofs(&self) {
+        if self.structural_proof_count.get() == 0 { return; }
+        for node in self.pages.values() {
+            node.structural_page.borrow_mut().take();
+            node.structural_subtree.borrow_mut().take();
+        }
+        self.structural_proof_count.set(0);
+    }
+
+    fn certify_structure(
+        &self, id: Link, base: usize,
+        build: &mut impl FnMut(usize, &[T]) -> StructuralRecordProof,
+        merge: &mut impl FnMut(&StructuralRecordProof, Option<&StructuralRecordProof>,
+            Option<&StructuralRecordProof>, usize, usize) -> StructuralRecordProof,
+    ) {
+        if id == NIL { return; }
+        let node = &self.pages[&id];
+        if node.structural_subtree.borrow().is_some() { return; }
+        let [left, right] = node.children;
+        let left_len = self.weight(left);
+        let start = base + left_len;
+        self.certify_structure(left, base, build, merge);
+        self.certify_structure(right, start + node.records.len(), build, merge);
+        if node.structural_page.borrow().is_none() {
+            #[cfg(test)]
+            self.record_structural_work(|work| work.certified_records += node.records.len());
+            *node.structural_page.borrow_mut() = Some(Box::new(build(start, &node.records)));
+            self.structural_proof_count.set(self.structural_proof_count.get() + 1);
+        }
+        let page = node.structural_page.borrow();
+        let left = self.pages.get(&left).map(|node| node.structural_subtree.borrow());
+        let right = self.pages.get(&right).map(|node| node.structural_subtree.borrow());
+        let proof = merge(page.as_deref().expect("native page proof"),
+            left.as_deref().and_then(|proof| proof.as_deref()),
+            right.as_deref().and_then(|proof| proof.as_deref()),
+            left_len, node.records.len());
+        *node.structural_subtree.borrow_mut() = Some(Box::new(proof));
+        self.structural_proof_count.set(self.structural_proof_count.get() + 1);
+    }
+
+    fn visit_structural_node(
+        &self, id: Link, range: Range<usize>, invalidate: bool,
+        skip: &mut impl FnMut(Range<usize>, &StructuralRecordProof) -> bool,
+        visit: &mut impl FnMut(usize, &T) -> Option<()>,
+    ) -> Option<()> {
+        if id == NIL { return Some(()); }
+        let node = self.pages.get(&id)?;
+        #[cfg(test)]
+        self.record_structural_work(|work| work.subtree_checks += 1);
+        if node.structural_subtree.borrow().as_deref().is_some_and(|proof| skip(range.clone(), proof)) {
+            return Some(());
+        }
+        // Failed envelopes may include retired endpoints even when their
+        // records are unchanged. Re-certify only these paths next time.
+        if invalidate && node.structural_subtree.borrow_mut().take().is_some() {
+            self.structural_proof_count.set(self.structural_proof_count.get() - 1);
+        }
+        let [left, right] = node.children;
+        let start = range.start + self.weight(left);
+        let end = start + node.records.len();
+        self.visit_structural_node(left, range.start..start, invalidate, skip, visit)?;
+        #[cfg(test)]
+        self.record_structural_work(|work| work.page_checks += 1);
+        if !node.structural_page.borrow().as_deref().is_some_and(|proof| skip(start..end, proof)) {
+            if invalidate && node.structural_page.borrow_mut().take().is_some() {
+                self.structural_proof_count.set(self.structural_proof_count.get() - 1);
+            }
+            for (offset, record) in node.records.iter().enumerate() {
+                #[cfg(test)]
+                self.record_structural_work(|work| work.record_visits += 1);
+                visit(start + offset, record)?;
+            }
+        }
+        self.visit_structural_node(right, end..range.end, invalidate, skip, visit)
+    }
+
+    /// Traverse the native owner tree, with an independent admission for
+    /// each physical page on a descended path. The first pass is lazy;
+    /// repeated structural transactions only rebuild invalidated paths.
+    pub(in crate::window) fn visit_structure_proven(
+        &self, invalidate: bool,
+        mut build: impl FnMut(usize, &[T]) -> StructuralRecordProof,
+        mut merge: impl FnMut(&StructuralRecordProof, Option<&StructuralRecordProof>,
+            Option<&StructuralRecordProof>, usize, usize) -> StructuralRecordProof,
+        mut skip: impl FnMut(Range<usize>, &StructuralRecordProof) -> bool,
+        mut visit: impl FnMut(usize, &T) -> Option<()>,
+    ) -> Option<()> {
+        #[cfg(test)]
+        self.structural_work.set(StructuralTraversalWork::default());
+        self.certify_structure(self.root, 0, &mut build, &mut merge);
+        self.visit_structural_node(self.root, 0..self.len, invalidate, &mut skip, &mut visit)
+    }
+
+    #[cfg(test)]
+    fn record_structural_work(&self, update: impl FnOnce(&mut StructuralTraversalWork)) {
+        let mut work = self.structural_work.get();
+        update(&mut work);
+        self.structural_work.set(work);
+    }
+
+    #[cfg(test)]
+    pub(in crate::window) fn structural_work(&self) -> StructuralTraversalWork {
+        self.structural_work.get()
     }
 
     pub(in crate::window) fn clear_boundary_proofs(&self) {
@@ -428,6 +570,7 @@ impl<T> RecordPages<T> {
     // native owners directly rather than constructing a mutable order cache.
     pub(crate) fn iter_mut_unordered(&mut self) -> impl Iterator<Item = &mut T> {
         self.clear_boundary_proofs();
+        self.clear_structural_proofs();
         self.pages.values_mut().flat_map(|node| node.records.iter_mut())
     }
 
@@ -470,6 +613,7 @@ impl<T> RecordPages<T> {
         let previous = self.pages.insert(id, PageNode {
             records: page.records, parent: NIL, children: [NIL; 2], subtree_len: len,
             boundary_proof: RefCell::default(),
+            structural_page: RefCell::default(), structural_subtree: RefCell::default(),
         });
         assert!(previous.is_none(), "duplicate native page id");
         let head = self.merge(left, id);
@@ -497,6 +641,9 @@ impl<T> RecordPages<T> {
         if node.boundary_proof.borrow().is_some() {
             self.boundary_proof_count.set(self.boundary_proof_count.get() - 1);
         }
+        let structural = node.structural_page.borrow().is_some() as usize
+            + node.structural_subtree.borrow().is_some() as usize;
+        self.structural_proof_count.set(self.structural_proof_count.get() - structural);
         self.len -= node.records.len();
         self.live_capacity -= node.records.capacity();
         Page { id, records: node.records }
@@ -512,7 +659,8 @@ impl<T> RecordPages<T> {
             && node.records.len() < PAGE_SIZE
             && node.records.len() < node.records.capacity()
         {
-            let had_proof = node.boundary_proof.get_mut().is_some();
+            let had_proof = node.boundary_proof.get_mut().is_some()
+                || node.structural_page.get_mut().is_some() || node.structural_subtree.get_mut().is_some();
             node.records.push(record);
             if had_proof { self.invalidate_boundary_path(tail); }
             self.len += 1;
@@ -572,6 +720,7 @@ impl<T> RecordPages<T> {
         self.len = 0;
         self.live_capacity = 0;
         self.boundary_proof_count.set(0);
+        self.structural_proof_count.set(0);
         debug_assert!(self.pages.is_empty());
     }
 
@@ -597,6 +746,7 @@ impl<T> RecordPages<T> {
             .saturating_add(self.pages.capacity().saturating_mul(std::mem::size_of::<(Link, PageNode<T>)>()))
             .saturating_add(self.spare.capacity().saturating_mul(std::mem::size_of::<Vec<T>>()))
             .saturating_add(self.boundary_proof_count.get().saturating_mul(std::mem::size_of::<BoundaryRecordProof>()))
+            .saturating_add(self.structural_proof_count.get().saturating_mul(std::mem::size_of::<StructuralRecordProof>()))
     }
 
     // Rehashing can move descriptors, never the owned record allocations
@@ -820,6 +970,13 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
         result.old_scratch.try_reserve_exact(result.old_ids.len()).ok()?;
         result.replacement_scratch.try_reserve_exact(result.replacement_ids.len()).ok()?;
         Some(result)
+    }
+
+    /// Retained positions that belong to physically cut pages must be
+    /// registered again; complete stable pages keep their native IDs.
+    pub(in crate::window) fn preserves_identities(&self, range: Range<usize>) -> bool {
+        let index = self.relocated.partition_point(|cut| cut.end <= range.start);
+        !self.relocated.get(index).is_some_and(|cut| cut.start < range.end)
     }
 
     pub(in crate::window) fn relocates_identity(&self, old_position: usize) -> bool {
