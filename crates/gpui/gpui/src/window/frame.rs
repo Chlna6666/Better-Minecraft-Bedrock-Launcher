@@ -899,7 +899,7 @@ pub(super) struct BoundaryRecordCandidate<'a> {
     layer_inputs: Vec<LayerInput>,
     // None means the authoritative stream is unchanged, not empty.
     state_access: Option<state_access::StateAccessLog>,
-    pub(super) dispatch: DispatchTree,
+    pub(super) dispatch: crate::PreparedDispatch,
 }
 
 /// Old storage remains alive until the caller has published all associated
@@ -941,7 +941,7 @@ impl BoundaryRecordCandidate<'_> {
         if old.scene().revision != self.source_revision { return None; }
         self.views = Some(super::view_retention::BoundaryViewRecords::prepare(
             old, replacement, &self.paint.scene,
-            self.state_access(old), self.mouse_listeners(old), &self.hitboxes, &self.dispatch,
+            self.state_access(old), self.mouse_listeners(old), &self.hitboxes, self.dispatch.tree(),
             maps, engine, domains, structural_leaf, text,
         )?);
         Some(())
@@ -976,7 +976,7 @@ impl BoundaryRecordCandidate<'_> {
             layer_inputs: std::mem::replace(&mut old.layer_inputs, self.layer_inputs),
             state_access: self.state_access.map_or_else(Default::default, |states|
                 std::mem::replace(&mut old.accessed_element_states, states)),
-            dispatch: std::mem::replace(&mut old.dispatch_tree, self.dispatch),
+            dispatch: self.dispatch.adopt(&mut old.dispatch_tree),
             mouse: mouse.map_or_else(Default::default, |mouse|
                 std::mem::replace(&mut old.mouse_listeners, mouse)),
             mounted_sources: std::mem::replace(&mut old.mounted_scroll_sources, mounted_sources),
@@ -1099,7 +1099,7 @@ impl Frame {
         let callbacks = BoundaryCallbackCandidate::prepare(self, replacement, mouse, ime)?;
         // Validate the structural and route constraints first. The three
         // other candidates own only new descriptors and shared payloads.
-        let dispatch = self.dispatch_tree.with_spliced_forests(
+        let dispatch = self.dispatch_tree.prepare_spliced_forests(
             &replacement.dispatch_tree, dispatch, attachments,
         )?;
         // Replacement rows with their own moving clips are not admitted.
@@ -1826,12 +1826,12 @@ mod publication_tests {
         let next = old.prepare_boundary_records(
             &replacement, &[], &empty, &empty, &plan, root, &empty, &empty, true,
         ).expect("independent child replacement");
-        assert_eq!(next.dispatch.len(), 5);
-        assert_eq!(next.dispatch.dispatch_path(DispatchNodeId(2)).as_slice(),
+        assert_eq!(next.dispatch.tree().len(), 5);
+        assert_eq!(next.dispatch.tree().dispatch_path(DispatchNodeId(2)).as_slice(),
             &[root, DispatchNodeId(1), DispatchNodeId(2)]);
-        assert_eq!(next.dispatch.dispatch_path(DispatchNodeId(4)).as_slice(),
+        assert_eq!(next.dispatch.tree().dispatch_path(DispatchNodeId(4)).as_slice(),
             &[root, DispatchNodeId(3), DispatchNodeId(4)]);
-        assert!(next.dispatch.has_view_route(owner));
+        assert!(next.dispatch.has_view_route(&old.dispatch_tree, owner));
         assert_eq!(next.hitboxes.len(), 0);
         assert!(next.state_access.is_none());
         assert!(next.callbacks.mouse.is_none());

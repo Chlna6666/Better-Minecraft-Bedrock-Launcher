@@ -59,4 +59,4 @@ mod key_dispatch_tests;
 
 pub(crate) use actions::DispatchActionListener;
 pub(crate) use dispatch::Replay;
-pub(crate) use tree::{DispatchNodeId, DispatchTree};
+pub(crate) use tree::{DispatchNodeId, DispatchTree, PreparedDispatch};

@@ -2298,7 +2298,7 @@ impl Window {
                 paint_start.line_layout_index = paint_text.start;
                 paint_end.line_layout_index = paint_text.end;
                 let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old), candidate.mouse_listeners(old), text, paint_start..paint_end)?;
-                let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), &candidate.hitboxes, &candidate.dispatch, text, start..end)?;
+                let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), &candidate.hitboxes, candidate.dispatch.tree(), text, start..end)?;
                 // A stable row's root rank may shift without changing
                 // any stored coordinate. Structural slot adoption still
                 // needs the rows owning nonempty reservation intervals.
@@ -2360,7 +2360,7 @@ impl Window {
         for (&row_key, record) in &old.scroll_rows.rows {
             if bindings.iter().any(|(key, _, _)| *key == row_key.0) { continue; }
             let source_prepaint = record.prepaint.records.resolve(&old.accessed_element_states, &old.hitboxes, &old.dispatch_tree, text.with_source(TextAccessSource::Committed))?;
-            let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), &candidate.hitboxes, &candidate.dispatch, text, maps.retained_prepaint(&source_prepaint)?)?;
+            let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), &candidate.hitboxes, candidate.dispatch.tree(), text, maps.retained_prepaint(&source_prepaint)?)?;
             let source_paint = record.paint.resolve(old.scene(), &old.accessed_element_states, &old.mouse_listeners, text.with_source(TextAccessSource::Committed))?;
             let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old), candidate.mouse_listeners(old), text, maps.retained_paint(&source_paint)?)?;
             if prepaint != record.prepaint.records || paint != record.paint

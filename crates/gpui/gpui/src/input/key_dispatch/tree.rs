@@ -7,7 +7,7 @@ use crate::{
     ActionRegistry, App, DispatchPhase, EntityId, FocusId, KeyContext, Keymap,
     ModifiersChangedEvent, Window,
 };
-use collections::FxHashMap;
+use collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use crate::window::native_occurrences::{OccurrenceDirectory, OccurrenceId, OccurrencePage, OccurrenceSpan, OccurrenceWriter};
 use std::{
@@ -27,11 +27,12 @@ pub(crate) struct DispatchTree {
     nodes: NodeStore,
     // Dense topology is independent of immutable listener/context payload.
     parents: ParentStore,
-    // Only nodes that actually own a focus or view route. Ordered by
-    // logical node index, independent of immutable payload page placement.
-    route_nodes: Vec<u32>,
-    pub(super) focusable_node_ids: FxHashMap<FocusId, DispatchNodeId>,
-    pub(super) view_node_ids: FxHashMap<EntityId, DispatchNodeId>,
+    // The sparse route stream owns occurrence runs in dispatch order.
+    // The two authoritative maps use stable logical identities, never
+    // ranks. No route is re-registered solely because its rank shifts.
+    route_nodes: RouteOrder,
+    focusable_node_ids: FxHashMap<FocusId, OccurrenceId>,
+    view_node_ids: FxHashMap<EntityId, OccurrenceId>,
     // The normal unique-route case can undo a suffix without rebuilding
     // either map. Collisions (including deferred registrations) retain the
     // original logical-order restoration semantics.
@@ -263,6 +264,153 @@ impl Index<usize> for NodeStore {
     }
 }
 
+/// Sparse, ordered runs of routed native nodes. This replaces the old
+/// absolute rank vector; it is not an additional index of every node.
+#[derive(Clone)]
+struct RouteRun {
+    first: OccurrenceId,
+    len: usize,
+}
+
+impl OccurrencePage for RouteRun {
+    fn len(&self) -> usize { self.len }
+    fn first(&self) -> OccurrenceId { self.first }
+    fn slice(&self, range: Range<usize>) -> Self {
+        Self { first: self.first.advance(range.start), len: range.len() }
+    }
+}
+
+#[derive(Default)]
+struct RouteOrder(OccurrenceDirectory<RouteRun>);
+
+impl RouteOrder {
+    fn len(&self) -> usize { self.0.weight() }
+    fn last_id(&self) -> Option<OccurrenceId> {
+        self.0.last().map(|run| run.first.advance(run.len - 1))
+    }
+    fn capacity(&self) -> usize { self.0.capacity() }
+    fn clear(&mut self) { self.0.clear(|_| {}); }
+
+    fn lower_bound(&self, nodes: &NodeStore, rank: usize) -> usize {
+        let mut lo = 0;
+        let mut hi = self.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let id = self.0.identity_at(mid).expect("live route occurrence");
+            let at = nodes.resolve_identity(id).expect("live routed node");
+            if at < rank { lo = mid + 1; } else { hi = mid; }
+        }
+        lo
+    }
+
+    fn ordered_range(&self, nodes: &NodeStore, range: Range<usize>) -> Range<usize> {
+        self.lower_bound(nodes, range.start)..self.lower_bound(nodes, range.end)
+    }
+
+    // A run certifies consecutive occurrence IDs *and* consecutive
+    // logical node ranks. Fresh writer blocks can resume after adopting
+    // an unrelated retained partition, so ID adjacency alone is not proof.
+    fn append(&mut self, id: OccurrenceId, adjacent_rank: bool) {
+        if adjacent_rank && self.0.last().is_some_and(|run| run.first.advance(run.len) == id) {
+            self.0.extend_last(|run| run.len += 1);
+        } else {
+            self.0.push(RouteRun { first: id, len: 1 });
+        }
+    }
+
+    fn register(&mut self, nodes: &NodeStore, rank: usize, id: OccurrenceId) {
+        let previous = rank.checked_sub(1).and_then(|rank| nodes.identity_at(rank));
+        let last = self.last_id();
+        if rank + 1 == nodes.len()
+            || last.is_none_or(|last| nodes.resolve_identity(last).expect("live route tail") < rank)
+        {
+            self.append(id, last.is_some() && last == previous);
+            return;
+        }
+        // Deferred prepaint may register a route on an earlier node.
+        let at = self.lower_bound(nodes, rank);
+        if self.0.identity_at(at) != Some(id) {
+            self.0.insert(at, RouteRun { first: id, len: 1 });
+        }
+    }
+
+    fn append_retained(&mut self, source: &Self, nodes: &NodeStore, range: Range<usize>) {
+        let ordered = source.ordered_range(nodes, range);
+        self.0.append_slice(&source.0, ordered);
+    }
+
+    fn positions<'a>(&'a self, nodes: &'a NodeStore, range: Range<usize>) -> impl Iterator<Item = usize> + 'a {
+        let ordered = self.ordered_range(nodes, range);
+        self.0.range(ordered.clone()).flat_map(move |(base, run)| {
+            let start = ordered.start.max(base) - base;
+            let end = ordered.end.min(base + run.len) - base;
+            let rank = nodes.resolve_identity(run.first.advance(start)).expect("live routed run");
+            rank..rank + end - start
+        })
+    }
+
+    fn truncate(&mut self, len: usize) { self.0.truncate(len); }
+
+    #[cfg(test)]
+    fn ranks(&self, nodes: &NodeStore) -> Vec<u32> {
+        self.positions(nodes, 0..nodes.len()).map(|rank| rank as u32).collect()
+    }
+}
+
+/// A detached boundary owns candidate topology and only entering routes.
+/// Stable maps remain with the live frame until the publication lease
+/// succeeds. No stable hash table is cloned, visited, or retained twice.
+pub(crate) struct PreparedDispatch {
+    tree: DispatchTree,
+    retired_focus: FxHashSet<FocusId>,
+    retired_views: FxHashSet<EntityId>,
+}
+
+impl PreparedDispatch {
+    /// Candidate node/parent stores are complete. Route queries must use
+    /// the committed tree until the delta has been adopted.
+    pub(crate) fn tree(&self) -> &DispatchTree { &self.tree }
+
+    pub(crate) fn adopt(mut self, old: &mut DispatchTree) -> DispatchTree {
+        let mut focus = std::mem::take(&mut old.focusable_node_ids);
+        let mut views = std::mem::take(&mut old.view_node_ids);
+        for key in self.retired_focus { focus.remove(&key); }
+        for key in self.retired_views { views.remove(&key); }
+        focus.extend(self.tree.focusable_node_ids.drain());
+        views.extend(self.tree.view_node_ids.drain());
+        self.tree.focusable_node_ids = focus;
+        self.tree.view_node_ids = views;
+        std::mem::replace(old, self.tree)
+    }
+
+    #[cfg(test)]
+    fn route_updates(&self) -> usize {
+        self.retired_focus.len() + self.retired_views.len()
+            + self.tree.focusable_node_ids.len() + self.tree.view_node_ids.len()
+    }
+
+    #[cfg(test)]
+    fn into_test_tree(mut self, old: &DispatchTree) -> DispatchTree {
+        // Only the compatibility test helper materializes a standalone
+        // candidate with an independent complete route table.
+        let mut focus = old.focusable_node_ids.clone();
+        let mut views = old.view_node_ids.clone();
+        for key in self.retired_focus { focus.remove(&key); }
+        for key in self.retired_views { views.remove(&key); }
+        focus.extend(self.tree.focusable_node_ids.drain());
+        views.extend(self.tree.view_node_ids.drain());
+        self.tree.focusable_node_ids = focus;
+        self.tree.view_node_ids = views;
+        self.tree
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_view_route(&self, old: &DispatchTree, owner: EntityId) -> bool {
+        self.tree.view_node_ids.contains_key(&owner)
+            || (!self.retired_views.contains(&owner) && old.has_view_route(owner))
+    }
+}
+
 pub(crate) struct ReusedSubtree {
     pub(super) contains_focus: bool,
 }
@@ -288,7 +436,7 @@ impl DispatchTree {
             view_stack: Vec::new(),
             nodes: NodeStore::default(),
             parents: ParentStore::default(),
-            route_nodes: Vec::new(),
+            route_nodes: RouteOrder::default(),
             focusable_node_ids: FxHashMap::default(),
             view_node_ids: FxHashMap::default(),
             focus_routes_may_shadow: false,
@@ -336,7 +484,6 @@ impl DispatchTree {
         trim_vec!(context_stack);
         trim_vec!(view_stack);
         self.parents.trim_for_reuse(&current.parents);
-        trim_vec!(route_nodes);
         self.nodes.trim_for_reuse(&current.nodes);
 
         let focusable_target = Self::MIN_RETAINED_CAPACITY.max(current.focusable_node_ids.len());
@@ -362,7 +509,6 @@ impl DispatchTree {
             .shrink_to(floor.max(self.context_stack.len()));
         self.view_stack.shrink_to(floor.max(self.view_stack.len()));
         self.parents.trim(aggressive);
-        self.route_nodes.shrink_to(floor.max(self.route_nodes.len()));
         self.nodes.trim(aggressive);
         self.focusable_node_ids
             .shrink_to(floor.max(self.focusable_node_ids.len()));
@@ -428,13 +574,16 @@ impl DispatchTree {
     }
 
     fn record_route_node(&mut self, node_id: DispatchNodeId) {
-        let slot = node_id.0 as u32;
-        if self.route_nodes.last().is_none_or(|&last| last < slot) {
-            self.route_nodes.push(slot);
-        } else if let Err(index) = self.route_nodes.binary_search(&slot) {
-            // Deferred prepaint may activate an earlier node.
-            self.route_nodes.insert(index, slot);
-        }
+        let id = self.nodes.identity_at(node_id.0).expect("live dispatch node");
+        self.route_nodes.register(&self.nodes, node_id.0, id);
+    }
+
+    fn view_node_id(&self, view: EntityId) -> Option<DispatchNodeId> {
+        self.nodes.resolve_identity(*self.view_node_ids.get(&view)?).map(DispatchNodeId)
+    }
+
+    fn focus_node_id(&self, focus: FocusId) -> Option<DispatchNodeId> {
+        self.nodes.resolve_identity(*self.focusable_node_ids.get(&focus)?).map(DispatchNodeId)
     }
 
     pub fn set_focus_id(&mut self, focus_id: FocusId) {
@@ -444,8 +593,9 @@ impl DispatchTree {
         self.focus_routes_may_shadow |= node.focus_id.is_some_and(|old| old != focus_id);
         node.focus_id = Some(focus_id);
         if new_route { self.record_route_node(node_id); }
+        let id = self.nodes.identity_at(node_id.0).expect("live focus node");
         self.focus_routes_may_shadow |= self.focusable_node_ids
-            .insert(focus_id, node_id).is_some_and(|old| old != node_id);
+            .insert(focus_id, id).is_some_and(|old| old != id);
     }
 
     pub fn set_view_id(&mut self, view_id: EntityId) {
@@ -456,8 +606,9 @@ impl DispatchTree {
             self.view_routes_may_shadow |= node.view_id.is_some_and(|old| old != view_id);
             node.view_id = Some(view_id);
             if new_route { self.record_route_node(node_id); }
+            let id = self.nodes.identity_at(node_id.0).expect("live view node");
             self.view_routes_may_shadow |= self.view_node_ids
-                .insert(view_id, node_id).is_some_and(|old| old != node_id);
+                .insert(view_id, id).is_some_and(|old| old != id);
             self.view_stack.push(view_id);
         }
     }
@@ -487,7 +638,7 @@ impl DispatchTree {
             }
             let wrapper = DispatchNodeId(gap.start - 1);
             if self.nodes[wrapper.0].view_id != Some(*owner)
-                || self.view_node_ids.get(owner) != Some(&wrapper)
+                || self.view_node_id(*owner) != Some(wrapper)
             {
                 return false;
             }
@@ -520,7 +671,7 @@ impl DispatchTree {
     /// listener ownership. The new forest must have no parents outside each
     /// replacement range; its roots are attached to an explicit retained node.
     /// Retained external edges must still resolve after all edits.
-    #[allow(dead_code)] // Boundary Frame transaction supplies the materialized forest.
+    #[cfg(test)]
     pub(crate) fn with_spliced_records(
         &self,
         replacement: &Self,
@@ -533,12 +684,22 @@ impl DispatchTree {
     /// Each detached forest attaches to its own retained parent. Anchors
     /// belong to the scratch tree and must never appear in the published
     /// tree. The same validation and replay path handles a single forest.
+    #[cfg(test)]
     pub(crate) fn with_spliced_forests(
         &self,
         replacement: &Self,
         plan: &crate::window::RecordSplicePlan,
         attachments: &[(Option<DispatchNodeId>, DispatchNodeId)],
     ) -> Option<Self> {
+        Some(self.prepare_spliced_forests(replacement, plan, attachments)?.into_test_tree(self))
+    }
+
+    pub(crate) fn prepare_spliced_forests(
+        &self,
+        replacement: &Self,
+        plan: &crate::window::RecordSplicePlan,
+        attachments: &[(Option<DispatchNodeId>, DispatchNodeId)],
+    ) -> Option<PreparedDispatch> {
         use crate::window::SpliceSource;
         if !self.node_stack.is_empty() || !replacement.node_stack.is_empty()
             || !self.nodes.pending.is_empty() || !replacement.nodes.pending.is_empty()
@@ -574,7 +735,7 @@ impl DispatchTree {
         plan.visit_ranges(|source, range| {
             if !valid { return; }
             valid = match source {
-                SpliceSource::Retained => self.parents.all_external_parents(range.clone(), |old| {
+                SpliceSource::Retained => self.parents.all_external_parents_boundary(range.clone(), |old| {
                     old.is_none_or(|old| remap(old).is_some_and(|new| new.0 < offset))
                 }),
                 SpliceSource::Replacement => {
@@ -586,7 +747,7 @@ impl DispatchTree {
                             && !attachments.iter().any(|(anchor, _)| {
                                 anchor.is_some_and(|anchor| range.contains(&anchor.0))
                             })
-                            && replacement.parents.all_external_parents(range.clone(), |old| {
+                            && replacement.parents.all_external_parents_boundary(range.clone(), |old| {
                                 old == anchor
                             });
                         if admitted {
@@ -602,14 +763,29 @@ impl DispatchTree {
         });
         if !valid { return None; }
 
+        // Resolve only routes in retired source ranges. The retained map
+        // entries are never iterated. Deletion keys also certify which
+        // entering routes may legitimately replace an existing key.
+        let mut retired_focus = FxHashSet::default();
+        let mut retired_views = FxHashSet::default();
+        for range in plan.edited_ranges(false) {
+            for rank in self.route_nodes.positions(&self.nodes, range) {
+                let node = &self.nodes[rank];
+                if let Some(id) = node.focus_id { retired_focus.insert(id); }
+                if let Some(id) = node.view_id { retired_views.insert(id); }
+            }
+        }
         let mut result = Self::new(Rc::clone(&self.keymap), Rc::clone(&self.action_registry));
         let mut replacement_parents = replacement_parents.into_iter();
         plan.visit_ranges(|source, range| {
             match source {
                 SpliceSource::Retained => {
-                    result.replay_segment_with_identity(range, self, None, true, |old| old.map(|old| {
+                    result.parents.replay_boundary(&self.parents, range.clone(), |old| old.map(|old| {
                         remap(old).expect("validated retained parent")
                     }));
+                    result.nodes.seal_pending();
+                    result.nodes.share_boundary(&self.nodes, range.clone());
+                    result.route_nodes.append_retained(&self.route_nodes, &self.nodes, range);
                 }
                 SpliceSource::Replacement => {
                     let parent = replacement_parents.next().expect("validated forest attachment");
@@ -620,12 +796,17 @@ impl DispatchTree {
         debug_assert!(replacement_parents.next().is_none());
         // Do not silently change focus or view route precedence when an
         // independently materialized subtree conflicts with a retained one.
-        if result.focus_routes_may_shadow || result.view_routes_may_shadow {
-            return None;
-        }
+        if result.focus_routes_may_shadow || result.view_routes_may_shadow
+            || result.focusable_node_ids.keys().any(|key| {
+                self.focusable_node_ids.contains_key(key) && !retired_focus.contains(key)
+            })
+            || result.view_node_ids.keys().any(|key| {
+                self.view_node_ids.contains_key(key) && !retired_views.contains(key)
+            })
+        { return None; }
         result.freeze();
         debug_assert_eq!(result.len(), plan.len());
-        Some(result)
+        Some(PreparedDispatch { tree: result, retired_focus, retired_views })
     }
 
     /// Append a contiguous dispatch segment, translating in-segment parents
@@ -640,29 +821,24 @@ impl DispatchTree {
         focus: Option<FocusId>,
         external_parent: impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>,
     ) -> ReusedSubtree {
-        self.replay_segment_with_identity(old_range, source, focus, false, external_parent)
-    }
-
-    fn replay_segment_with_identity(
-        &mut self,
-        old_range: Range<usize>,
-        source: &Self,
-        focus: Option<FocusId>,
-        preserve: bool,
-        mut external_parent: impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>,
-    ) -> ReusedSubtree {
+        let mut external_parent = external_parent;
         let start = self.nodes.len();
         let new_range = start..start + old_range.len();
         let mut contains_focus = false;
         assert!(new_range.end <= NO_PARENT as usize, "dispatch node index overflow");
         self.parents.replay(&source.parents, old_range.clone(), &mut external_parent);
-        let first_route = source.route_nodes.partition_point(|&id| (id as usize) < old_range.start);
-        let routes = source.route_nodes[first_route..].iter()
-            .copied().take_while(|&id| (id as usize) < old_range.end);
-        for old_id in routes {
-            let id = DispatchNodeId(start + old_id as usize - old_range.start);
-            let node = source.node(DispatchNodeId(old_id as usize));
-            self.route_nodes.push(id.0 as u32);
+        // Ordinary replay generates distinct identities. The payload must
+        // be installed before registering the sparse route occurrences.
+        self.nodes.share(&source.nodes, old_range.clone());
+        let mut previous_route = start.checked_sub(1).filter(|&rank| {
+            self.route_nodes.last_id().is_some_and(|last| self.nodes.identity_at(rank) == Some(last))
+        });
+        for old_rank in source.route_nodes.positions(&source.nodes, old_range.clone()) {
+            let rank = start + old_rank - old_range.start;
+            let id = self.nodes.identity_at(rank).expect("replayed route occurrence");
+            let node = &source.nodes[old_rank];
+            self.route_nodes.append(id, previous_route.is_some_and(|previous: usize| previous + 1 == rank));
+            previous_route = Some(rank);
             if let Some(focus_id) = node.focus_id {
                 self.focus_routes_may_shadow |= self.focusable_node_ids
                     .insert(focus_id, id).is_some_and(|old| old != id);
@@ -672,12 +848,6 @@ impl DispatchTree {
                 self.view_routes_may_shadow |= self.view_node_ids
                     .insert(view_id, id).is_some_and(|old| old != id);
             }
-        }
-        if preserve {
-            self.nodes.seal_pending();
-            self.nodes.share_boundary(&source.nodes, old_range);
-        } else {
-            self.nodes.share(&source.nodes, old_range);
         }
         ReusedSubtree { contains_focus }
     }
@@ -697,11 +867,11 @@ impl DispatchTree {
         while self.active_node_id().is_some_and(|node| node.0 >= index) {
             self.pop_node();
         }
-        let first_removed = self.route_nodes.partition_point(|&id| (id as usize) < index);
+        let first_removed = self.route_nodes.lower_bound(&self.nodes, index);
         let mut restore_focus = false;
         let mut restore_views = false;
-        for &id in &self.route_nodes[first_removed..] {
-            let node = &self.nodes[id as usize];
+        for rank in self.route_nodes.positions(&self.nodes, index..self.nodes.len()) {
+            let node = &self.nodes[rank];
             if let Some(focus) = node.focus_id {
                 if self.focus_routes_may_shadow {
                     restore_focus = true;
@@ -732,9 +902,9 @@ impl DispatchTree {
             self.view_routes_may_shadow = false;
         }
         if restore_focus || restore_views {
-            for &index in &self.route_nodes {
-                let node = &self.nodes[index as usize];
-                let node_id = DispatchNodeId(index as usize);
+            for rank in self.route_nodes.positions(&self.nodes, 0..self.nodes.len()) {
+                let node = &self.nodes[rank];
+                let node_id = self.nodes.identity_at(rank).expect("retained route occurrence");
                 if restore_focus && let Some(id) = node.focus_id {
                     self.focus_routes_may_shadow |= self.focusable_node_ids.insert(id, node_id).is_some();
                 }
@@ -773,10 +943,10 @@ impl DispatchTree {
             return true;
         }
 
-        if let Some(parent_node_id) = self.focusable_node_ids.get(&parent) {
-            let mut current_node_id = self.focusable_node_ids.get(&child).copied();
+        if let Some(parent_node_id) = self.focus_node_id(parent) {
+            let mut current_node_id = self.focus_node_id(child);
             while let Some(node_id) = current_node_id {
-                if node_id == *parent_node_id {
+                if node_id == parent_node_id {
                     return true;
                 }
                 current_node_id = self.parent(node_id);
@@ -798,7 +968,7 @@ impl DispatchTree {
 
     pub fn focus_path(&self, focus_id: FocusId) -> SmallVec<[FocusId; 8]> {
         let mut focus_path: SmallVec<[FocusId; 8]> = SmallVec::new();
-        let mut current_node_id = self.focusable_node_ids.get(&focus_id).copied();
+        let mut current_node_id = self.focus_node_id(focus_id);
         while let Some(node_id) = current_node_id {
             let node = self.node(node_id);
             if let Some(focus_id) = node.focus_id {
@@ -827,12 +997,12 @@ impl DispatchTree {
     /// certified record subtree. A shadowed route cannot certify coverage.
     pub(crate) fn unique_view_route_position(&self, view: EntityId) -> Option<usize> {
         if self.view_routes_may_shadow { return None; }
-        self.view_node_ids.get(&view).map(|node| node.0)
+        self.view_node_id(view).map(|node| node.0)
     }
 
     /// Iterates the view path from the requested view toward the root without allocating.
     pub fn view_path_reversed(&self, view_id: EntityId) -> impl Iterator<Item = EntityId> + '_ {
-        let current_node_id = self.view_node_ids.get(&view_id).copied();
+        let current_node_id = self.view_node_id(view_id);
         std::iter::successors(current_node_id, |node_id| self.parent(*node_id))
             .filter_map(|node_id| self.node(node_id).view_id)
     }
@@ -869,7 +1039,7 @@ impl DispatchTree {
     }
 
     pub fn focusable_node_id(&self, target: FocusId) -> Option<DispatchNodeId> {
-        self.focusable_node_ids.get(&target).copied()
+        self.focus_node_id(target)
     }
 
     pub fn root_node_id(&self) -> DispatchNodeId {
@@ -1149,15 +1319,15 @@ mod sparse_route_tests {
         source.set_view_id(owner);
         source.pop_node();
         source.freeze();
-        assert_eq!(source.route_nodes, vec![0, last.0 as u32]);
+        assert_eq!(source.route_nodes.ranks(&source.nodes), vec![0, last.0 as u32]);
         let mut target = DispatchTree::new(keymap, actions);
         target.push_node();
         target.replay_segment(0..source.len(), &source, None, |_| Some(DispatchNodeId(0)));
-        assert_eq!(target.route_nodes, vec![1, last.0 as u32 + 1]);
-        assert_eq!(target.view_node_ids.get(&owner), Some(&DispatchNodeId(last.0 + 1)));
+        assert_eq!(target.route_nodes.ranks(&target.nodes), vec![1, last.0 as u32 + 1]);
+        assert_eq!(target.view_node_id(owner), Some(DispatchNodeId(last.0 + 1)));
         target.truncate(last.0 + 1);
-        assert_eq!(target.view_node_ids.get(&owner), Some(&DispatchNodeId(1)));
-        assert_eq!(target.route_nodes, vec![1]);
+        assert_eq!(target.view_node_id(owner), Some(DispatchNodeId(1)));
+        assert_eq!(target.route_nodes.ranks(&target.nodes), vec![1]);
     }
 
     #[test]
@@ -1175,7 +1345,7 @@ mod sparse_route_tests {
         assert_eq!(tree.view_node_ids.len(), 1022);
         assert_eq!(tree.route_nodes.len(), 1022);
         for id in 1..=1022_u64 {
-            assert_eq!(tree.view_node_ids.get(&EntityId::from(id)), Some(&DispatchNodeId(id as usize - 1)));
+            assert_eq!(tree.view_node_id(EntityId::from(id)), Some(DispatchNodeId(id as usize - 1)));
         }
         assert!(!tree.view_node_ids.contains_key(&EntityId::from(1023_u64)));
         tree.clear();
@@ -1195,10 +1365,199 @@ mod sparse_route_tests {
         assert!(tree.view_routes_may_shadow);
         tree.truncate(2);
         assert!(!tree.view_routes_may_shadow);
-        assert_eq!(tree.view_node_ids.get(&owner), Some(&DispatchNodeId(0)));
+        assert_eq!(tree.view_node_id(owner), Some(DispatchNodeId(0)));
         tree.truncate(1);
         assert_eq!(tree.view_node_ids.len(), 1);
-        assert_eq!(tree.view_node_ids.get(&owner), Some(&DispatchNodeId(0)));
+        assert_eq!(tree.view_node_id(owner), Some(DispatchNodeId(0)));
+    }
+
+    fn routed_siblings(count: usize) -> DispatchTree {
+        let mut tree = DispatchTree::new(
+            Rc::new(RefCell::new(Keymap::default())), Rc::new(ActionRegistry::default()));
+        tree.push_node();
+        for index in 0..count {
+            tree.push_node();
+            tree.set_view_id(EntityId::from((index + 1) as u64));
+            tree.pop_node();
+        }
+        tree.pop_node();
+        tree.freeze();
+        tree
+    }
+
+    fn replacement_routes(old: &DispatchTree, keys: impl IntoIterator<Item = u64>) -> DispatchTree {
+        let mut fresh = DispatchTree::new(old.keymap.clone(), old.action_registry.clone());
+        for key in keys {
+            fresh.push_node();
+            fresh.set_view_id(EntityId::from(key));
+            fresh.pop_node();
+        }
+        fresh.freeze();
+        fresh
+    }
+
+    #[test]
+    fn variable_boundary_routes_adopt_only_changed_keys_and_keep_old_map_until_commit() {
+        use crate::window::RecordSplicePlan;
+        let mut old = routed_siblings(4096);
+        let owner = EntityId::from(4000_u64);
+        let original = old.view_node_ids[&owner];
+        let fresh = replacement_routes(&old, [2, 5000, 5001, 5002, 5003]);
+        let plan = RecordSplicePlan::new(old.len(), fresh.len(), &[(2..6, 0..5)]).unwrap();
+
+        // A candidate can be discarded without consuming any committed route.
+        let prepared = old.prepare_spliced_forests(&fresh, &plan, &[(None, DispatchNodeId(0))]).unwrap();
+        assert_eq!(prepared.route_updates(), 9);
+        assert_eq!(prepared.tree.view_node_ids.len(), 5);
+        assert_eq!(old.view_node_ids.len(), 4096);
+        assert_eq!(old.view_node_id(owner), Some(DispatchNodeId(4000)));
+        assert_eq!(prepared.tree.nodes.resolve_identity(original), Some(4001));
+        drop(prepared);
+        assert_eq!(old.view_node_id(EntityId::from(3_u64)), Some(DispatchNodeId(3)));
+
+        let duplicate = replacement_routes(&old, [4000, 5000, 5001, 5002, 5003]);
+        assert!(old.prepare_spliced_forests(&duplicate, &plan, &[(None, DispatchNodeId(0))]).is_none());
+        assert_eq!(old.view_node_ids[&owner], original);
+
+        let prepared = old.prepare_spliced_forests(&fresh, &plan, &[(None, DispatchNodeId(0))]).unwrap();
+        let retired = prepared.adopt(&mut old);
+        assert!(retired.view_node_ids.is_empty());
+        assert_eq!(old.view_node_ids[&owner], original);
+        assert_eq!(old.view_node_id(owner), Some(DispatchNodeId(4001)));
+        assert_eq!(old.view_node_ids.len(), 4097);
+        assert_eq!(old.route_nodes.len(), 4097);
+        // Hash-table capacity may reflect tombstones even when the
+        // original allocation survives; no capacity equality assumption.
+        assert!(!old.has_view_route(EntityId::from(3_u64)));
+        assert_eq!(old.view_node_id(EntityId::from(2_u64)), Some(DispatchNodeId(2)));
+
+        // A second boundary is prepared against the adopted sparse order.
+        let empty = replacement_routes(&old, []);
+        let delete = RecordSplicePlan::new(old.len(), 0, &[(2..7, 0..0)]).unwrap();
+        let candidate = old.prepare_spliced_forests(&empty, &delete, &[]).unwrap();
+        assert_eq!(candidate.route_updates(), 5);
+        drop(candidate.adopt(&mut old));
+        assert_eq!(old.view_node_id(owner), Some(DispatchNodeId(3996)));
+        assert_eq!(old.view_node_ids[&owner], original);
+        assert_eq!(old.route_nodes.ranks(&old.nodes), (1..old.len() as u32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn sparse_boundary_focus_routes_preserve_stable_occurrences_and_reject_shadowing() {
+        use crate::window::RecordSplicePlan;
+        let mut keys = slotmap::SlotMap::<FocusId, ()>::with_key();
+        let root_focus = keys.insert(());
+        let removed_focus = keys.insert(());
+        let stable_focus = keys.insert(());
+        let entered_focus = keys.insert(());
+        let mut old = DispatchTree::new(
+            Rc::new(RefCell::new(Keymap::default())), Rc::new(ActionRegistry::default()));
+        let root = old.push_node();
+        old.set_focus_id(root_focus);
+        old.push_node();
+        old.set_focus_id(removed_focus);
+        old.pop_node();
+        old.push_node();
+        old.set_focus_id(stable_focus);
+        old.pop_node();
+        old.pop_node();
+        old.freeze();
+        let stable_id = old.focusable_node_ids[&stable_focus];
+        let mut fresh = DispatchTree::new(old.keymap.clone(), old.action_registry.clone());
+        fresh.push_node();
+        fresh.set_focus_id(entered_focus);
+        fresh.pop_node();
+        fresh.push_node();
+        fresh.set_focus_id(removed_focus);
+        fresh.pop_node();
+        fresh.freeze();
+        let plan = RecordSplicePlan::new(3, 2, &[(1..2, 0..2)]).unwrap();
+        let prepared = old.prepare_spliced_forests(&fresh, &plan, &[(None, root)]).unwrap();
+        assert_eq!(prepared.route_updates(), 3);
+        assert_eq!(old.focus_node_id(stable_focus), Some(DispatchNodeId(2)));
+        drop(prepared.adopt(&mut old));
+        assert_eq!(old.focus_node_id(stable_focus), Some(DispatchNodeId(3)));
+        assert_eq!(old.focusable_node_ids[&stable_focus], stable_id);
+        assert_eq!(old.focus_node_id(entered_focus), Some(DispatchNodeId(1)));
+        assert_eq!(old.focus_node_id(removed_focus), Some(DispatchNodeId(2)));
+        assert!(old.focus_contains(root_focus, stable_focus));
+        assert_eq!(old.focus_path(stable_focus).as_slice(), &[root_focus, stable_focus]);
+
+        let mut collision = DispatchTree::new(old.keymap.clone(), old.action_registry.clone());
+        collision.push_node();
+        collision.set_focus_id(stable_focus);
+        collision.pop_node();
+        collision.freeze();
+        let plan = RecordSplicePlan::new(4, 1, &[(1..2, 0..1)]).unwrap();
+        assert!(old.prepare_spliced_forests(&collision, &plan, &[(None, root)]).is_none());
+        assert_eq!(old.focusable_node_ids[&stable_focus], stable_id);
+    }
+
+    #[test]
+    fn fresh_route_ids_do_not_merge_across_unrouted_retained_partition() {
+        use crate::window::RecordSplicePlan;
+        let mut old = routed_siblings(4);
+        // Build a route-free gap with its own node occurrence between
+        // two independently inserted forests.
+        old.clear();
+        old.push_node();
+        for _ in 0..4 { old.push_node(); old.pop_node(); }
+        old.pop_node();
+        old.freeze();
+        let fresh = replacement_routes(&old, [10, 11]);
+        let plan = RecordSplicePlan::new(5, 2, &[(1..1, 0..1), (4..4, 1..2)]).unwrap();
+        let prepared = old.prepare_spliced_forests(&fresh, &plan, &[(None, DispatchNodeId(0))]).unwrap();
+        drop(prepared.adopt(&mut old));
+        assert_eq!(old.route_nodes.ranks(&old.nodes), vec![1, 5]);
+        assert_eq!(old.view_node_id(EntityId::from(10_u64)), Some(DispatchNodeId(1)));
+        assert_eq!(old.view_node_id(EntityId::from(11_u64)), Some(DispatchNodeId(5)));
+        old.truncate(5);
+        assert_eq!(old.route_nodes.ranks(&old.nodes), vec![1]);
+        assert!(!old.has_view_route(EntityId::from(11_u64)));
+    }
+
+    /// Run in an optimized native test build with --ignored --nocapture.
+    /// Root-owned sibling edges exercise uniform native parent adoption.
+    #[test]
+    #[ignore = "manual native dispatch boundary scaling benchmark"]
+    fn sparse_dispatch_route_scaling() {
+        use crate::window::RecordSplicePlan;
+        use std::time::Instant;
+        for count in [1024usize, 4096, 16384, 65536, 262144] {
+            let mut old = routed_siblings(count);
+            let stable_owner = EntityId::from(count as u64);
+            let stable_id = old.view_node_ids[&stable_owner];
+            let mut samples = Vec::with_capacity(64);
+            let mut capacity_changes = 0;
+            let mut max_stable_parent_edge_visits = 0;
+            let mut max_parent_uniform_runs = 0;
+            for iteration in 0..68u64 {
+                // Alternate +1 and -1 while changing only a fixed prefix.
+                let (removed, entered) = if iteration % 2 == 0 { (4, 5) } else { (5, 4) };
+                let fresh = replacement_routes(&old,
+                    (0..entered).map(|index| 1_000_000 + iteration * 8 + index as u64));
+                let plan = RecordSplicePlan::new(old.len(), fresh.len(), &[(2..2+removed, 0..entered)]).unwrap();
+                let capacity = old.view_node_ids.capacity();
+                let started = Instant::now();
+                let prepared = old.prepare_spliced_forests(&fresh, &plan, &[(None, DispatchNodeId(0))]).unwrap();
+                assert_eq!(prepared.route_updates(), removed + entered);
+                let parent_work = prepared.tree.parents.boundary_work();
+                max_stable_parent_edge_visits = max_stable_parent_edge_visits.max(parent_work.visited_edges);
+                max_parent_uniform_runs = max_parent_uniform_runs.max(parent_work.uniform_runs);
+                assert!(parent_work.visited_edges <= 512, "stable sibling suffix must not require per-edge replay");
+                drop(prepared.adopt(&mut old));
+                let elapsed = started.elapsed().as_nanos();
+                if iteration >= 4 {
+                    samples.push(elapsed);
+                    capacity_changes += usize::from(old.view_node_ids.capacity() != capacity);
+                }
+                assert_eq!(old.view_node_ids[&stable_owner], stable_id);
+            }
+            samples.sort_unstable();
+            let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
+            eprintln!("views={count} dispatch_route_updates=9 stable_route_updates=0 p50_ns={} p95_ns={} p99_ns={} route_capacity_changes={capacity_changes} max_parent_edge_visits={max_stable_parent_edge_visits} max_parent_uniform_runs={max_parent_uniform_runs}",
+                percentile(50), percentile(95), percentile(99));
+        }
     }
 
     #[test]
@@ -1214,6 +1573,6 @@ mod sparse_route_tests {
         tree.set_active_node(first);
         tree.set_view_id(EntityId::from(7_u64));
         tree.set_active_node(root);
-        assert_eq!(tree.route_nodes, vec![1, 2]);
+        assert_eq!(tree.route_nodes.ranks(&tree.nodes), vec![1, 2]);
     }
 }

@@ -71,7 +71,7 @@ impl ScrollViews {
             let next_prepaint = maps.retained_prepaint(&prepaint)?;
             let next_paint = maps.retained_paint(&paint)?;
             if let Some(records) = &view.content {
-                let prepaint = RetainedPrepaintRange::capture(candidate.state_access(frame), &candidate.hitboxes, &candidate.dispatch, text, next_prepaint)?;
+                let prepaint = RetainedPrepaintRange::capture(candidate.state_access(frame), &candidate.hitboxes, candidate.dispatch.tree(), text, next_prepaint)?;
                 let paint = records.paint.project(&candidate.paint.scene, candidate.state_access(frame),
                     candidate.mouse_listeners(frame), text, next_paint)?;
                 if prepaint != records.prepaint || paint != records.paint {

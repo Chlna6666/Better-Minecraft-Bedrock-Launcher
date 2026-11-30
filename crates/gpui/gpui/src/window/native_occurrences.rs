@@ -322,6 +322,16 @@ impl<P: OccurrencePage> OccurrenceDirectory<P> {
         self.0 = Node::concat(self.0.take(), selected);
     }
 
+    /// Insert one native run without shifting the stable directory suffix.
+    pub(crate) fn insert(&mut self, index: usize, item: P) {
+        assert!(index <= self.weight());
+        if index == self.weight() { self.push(item); return; }
+        let root = self.0.take().expect("native insertion source");
+        let left = Node::slice(&root, 0..index);
+        let right = Node::slice(&root, index..root.weight);
+        self.0 = Node::concat(Node::concat(left, Some(Node::leaf(vec![item]))), right);
+    }
+
     pub(crate) fn truncate(&mut self, len: usize) {
         if len >= self.weight() { return; }
         self.0 = self.0.as_ref().and_then(|root| Node::slice(root, 0..len));

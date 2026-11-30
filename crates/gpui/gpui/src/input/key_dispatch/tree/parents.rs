@@ -1,10 +1,12 @@
-//! Relative parent edges survive relocation of an entire retained segment.
-//! Share certified immutable pages; only boundary edges require remapping.
-
+//! Native relative parent topology. Internal forests share immutable
+//! owner subtrees; a uniform external-parent run needs only one remap.
 use super::{DispatchNodeId, NO_PARENT};
+use crate::window::NativeDirectoryNode;
 use std::{ops::Range, rc::Rc};
 
 const PAGE_LEN: usize = 512;
+const LEAF_LIMIT: usize = 16;
+const ROOT_FLOOR: i64 = i64::MIN / 2;
 
 fn encode(index: usize, parent: Option<DispatchNodeId>) -> u32 {
     parent.map_or(NO_PARENT, |parent| {
@@ -17,277 +19,481 @@ fn decode(index: usize, distance: u32) -> Option<DispatchNodeId> {
     (distance != NO_PARENT).then(|| DispatchNodeId(index - distance as usize))
 }
 
-struct Page {
-    edges: Vec<u32>,
-    // Earliest parent relative to the physical page's first child.
-    // A root/no-parent edge deliberately prevents wholesale certification.
-    min_parent: i64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Anchor {
+    Root,
+    Relative(i64),
 }
 
-impl Page {
-    fn new(edges: Vec<u32>) -> Self {
-        let min_parent = edges.iter().enumerate().map(|(index, &distance)| {
-            if distance == NO_PARENT {
-                i64::MIN / 2
-            } else {
-                index as i64 - i64::from(distance)
-            }
-        }).min().expect("nonempty parent page");
-        Self { edges, min_parent }
+impl Anchor {
+    fn from_distance(index: usize, distance: u32) -> Self {
+        if distance == NO_PARENT { Self::Root }
+        else { Self::Relative(index as i64 - i64::from(distance)) }
+    }
+    fn shift(self, offset: i64) -> Self {
+        match self { Self::Root => Self::Root, Self::Relative(parent) => Self::Relative(parent + offset) }
+    }
+    fn floor(self) -> i64 {
+        match self { Self::Root => ROOT_FLOOR, Self::Relative(parent) => parent }
+    }
+    fn parent(self, base: usize) -> Option<DispatchNodeId> {
+        match self {
+            Self::Root => None,
+            Self::Relative(parent) => Some(DispatchNodeId(
+                usize::try_from(base as i64 + parent).expect("live relative parent"))),
+        }
     }
 }
 
+#[derive(Clone, Copy)]
+struct Summary {
+    // Minimum parent rank relative to the first child. A root edge
+    // prevents an internal-forest proof.
+    minimum: i64,
+    uniform: Option<Anchor>,
+}
+
+impl Summary {
+    fn single(anchor: Anchor) -> Self {
+        Self { minimum: anchor.floor(), uniform: Some(anchor) }
+    }
+    fn from_distances(edges: impl Iterator<Item = u32>) -> Self {
+        let mut summary: Option<Self> = None;
+        for (index, distance) in edges.enumerate() {
+            let next = Self::single(Anchor::from_distance(index, distance));
+            summary = Some(match summary {
+                None => next,
+                Some(previous) => Self::merge(previous, next, 0),
+            });
+        }
+        summary.expect("nonempty parent range")
+    }
+    fn shift(self, offset: i64) -> Self {
+        Self {
+            minimum: if self.minimum == ROOT_FLOOR { ROOT_FLOOR } else { self.minimum + offset },
+            uniform: self.uniform.map(|anchor| anchor.shift(offset)),
+        }
+    }
+    fn merge(left: Self, right: Self, right_base: i64) -> Self {
+        let right = right.shift(right_base);
+        Self {
+            minimum: left.minimum.min(right.minimum),
+            uniform: left.uniform.filter(|anchor| Some(*anchor) == right.uniform),
+        }
+    }
+    fn internal(self, base: usize, start: usize) -> bool {
+        self.minimum != ROOT_FLOOR && self.minimum + base as i64 >= start as i64
+    }
+}
+
+enum Payload {
+    Distances(Vec<u32>),
+    // One physical edge descriptor represents any number of siblings.
+    Uniform(Anchor),
+}
+
+struct Page {
+    payload: Payload,
+    len: usize,
+}
+
+impl Page {
+    fn distance(&self, index: usize) -> u32 {
+        match &self.payload {
+            Payload::Distances(edges) => edges[index],
+            Payload::Uniform(Anchor::Root) => NO_PARENT,
+            Payload::Uniform(Anchor::Relative(parent)) => {
+                u32::try_from(index as i64 - parent).expect("relative parent distance")
+            }
+        }
+    }
+    fn from_edges(edges: Vec<u32>) -> Span {
+        let summary = Summary::from_distances(edges.iter().copied());
+        Self::from_edges_with_summary(edges, summary)
+    }
+    fn from_edges_with_summary(edges: Vec<u32>, summary: Summary) -> Span {
+        let len = edges.len();
+        let payload = match summary.uniform {
+            Some(anchor) => Payload::Uniform(anchor),
+            None => Payload::Distances(edges),
+        };
+        Span { page: Rc::new(Self { payload, len }), start: 0, len, summary }
+    }
+}
+
+#[derive(Clone)]
 struct Span {
     page: Rc<Page>,
     start: usize,
     len: usize,
-    end: usize,
+    summary: Summary,
 }
 
 impl Span {
-    fn begin(&self) -> usize {
-        self.end - self.len
+    fn uniform(anchor: Anchor, len: usize) -> Self {
+        Self {
+            page: Rc::new(Page { payload: Payload::Uniform(anchor), len }),
+            start: 0, len, summary: Summary::single(anchor),
+        }
     }
+    fn slice(&self, range: Range<usize>) -> Self {
+        if range.start == 0 && range.end == self.len { return self.clone(); }
+        let start = self.start + range.start;
+        let len = range.len();
+        if let Some(anchor) = self.summary.uniform {
+            return Self {
+                page: self.page.clone(), start, len,
+                summary: Summary::single(anchor.shift(-(range.start as i64))),
+            };
+        }
+        // Only a cut boundary may inspect a dense bounded physical page.
+        // Tiny fragments do not retain an unrelated backing allocation.
+        if len * 4 < self.page.len {
+            return Page::from_edges((start..start+len).map(|index| self.page.distance(index)).collect());
+        }
+        let summary = Summary::from_distances((start..start+len).map(|index| self.page.distance(index)));
+        Self { page: self.page.clone(), start, len, summary }
+    }
+    fn distance(&self, offset: usize) -> u32 { self.page.distance(self.start + offset) }
+}
 
-    // The minimum covers the entire physical page, so it is also a
-    // conservative proof for sliced and relocated spans.
-    fn certifies_parents_from(&self, start: usize) -> bool {
-        self.begin() as i64 - self.start as i64 + self.page.min_parent >= start as i64
-    }
+type Tree = Rc<Node>;
 
-    fn slice(&self, range: &Range<usize>) -> (usize, &[u32]) {
-        let begin = self.begin().max(range.start);
-        let end = self.end.min(range.end);
-        let start = self.start + begin - self.begin();
-        (begin, &self.page.edges[start..start + end - begin])
+#[derive(Clone)]
+struct Node {
+    len: usize,
+    capacity: usize,
+    height: u8,
+    summary: Summary,
+    kind: Kind,
+}
+
+#[derive(Clone)]
+enum Kind {
+    Leaf(Vec<Span>),
+    Branch(Tree, Tree),
+}
+
+impl Node {
+    fn leaf(spans: Vec<Span>) -> Tree {
+        let (len, summary) = Self::leaf_summary(&spans);
+        Rc::new(Self { len, capacity: spans.capacity(), height: 1, summary, kind: Kind::Leaf(spans) })
     }
+    fn leaf_summary(spans: &[Span]) -> (usize, Summary) {
+        let mut len = spans[0].len;
+        let mut summary = spans[0].summary;
+        for span in &spans[1..] {
+            summary = Summary::merge(summary, span.summary, len as i64);
+            len += span.len;
+        }
+        (len, summary)
+    }
+    fn branch(left: Tree, right: Tree) -> Tree {
+        Rc::new(Self {
+            len: left.len + right.len,
+            capacity: left.capacity + right.capacity,
+            height: 1 + left.height.max(right.height),
+            summary: Summary::merge(left.summary, right.summary, left.len as i64),
+            kind: Kind::Branch(left, right),
+        })
+    }
+    fn push_tail(node: &mut Tree, span: Span) {
+        let node = Rc::make_mut(node);
+        match &mut node.kind {
+            Kind::Leaf(spans) => {
+                spans.push(span);
+                (node.len, node.summary) = Self::leaf_summary(spans);
+                node.capacity = spans.capacity();
+            }
+            Kind::Branch(left, right) => {
+                Self::push_tail(right, span);
+                node.len = left.len + right.len;
+                node.capacity = left.capacity + right.capacity;
+                node.summary = Summary::merge(left.summary, right.summary, left.len as i64);
+            }
+        }
+    }
+    fn validate(&self, base: usize, start: usize, batch: bool,
+        valid: &mut impl FnMut(Option<DispatchNodeId>) -> bool) -> bool {
+        if self.summary.internal(base, start) { return true; }
+        if batch && let Some(anchor) = self.summary.uniform {
+            return valid(anchor.parent(base));
+        }
+        match &self.kind {
+            Kind::Leaf(spans) => {
+                let mut base = base;
+                for span in spans {
+                    if !span.summary.internal(base, start) {
+                        if batch && let Some(anchor) = span.summary.uniform {
+                            if !valid(anchor.parent(base)) { return false; }
+                        } else {
+                            for offset in 0..span.len {
+                                let parent = decode(base+offset, span.distance(offset));
+                                if parent.is_none_or(|parent| parent.0 < start) && !valid(parent) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    base += span.len;
+                }
+                true
+            }
+            Kind::Branch(left, right) => left.validate(base, start, batch, valid)
+                && right.validate(base + left.len, start, batch, valid),
+        }
+    }
+    fn recycle(node: Tree, pending: &mut Vec<u32>) {
+        let Ok(node) = Rc::try_unwrap(node) else { return; };
+        match node.kind {
+            Kind::Leaf(spans) => for span in spans {
+                if let Ok(page) = Rc::try_unwrap(span.page)
+                    && let Payload::Distances(mut edges) = page.payload
+                    && edges.capacity() > pending.capacity()
+                {
+                    edges.clear();
+                    *pending = edges;
+                }
+            },
+            Kind::Branch(left, right) => {
+                Self::recycle(left, pending);
+                Self::recycle(right, pending);
+            }
+        }
+    }
+    #[cfg(test)]
+    fn physical_pages<'a>(&'a self, pages: &mut Vec<&'a Rc<Page>>) {
+        match &self.kind {
+            Kind::Leaf(spans) => pages.extend(spans.iter().map(|span| &span.page)),
+            Kind::Branch(left, right) => { left.physical_pages(pages); right.physical_pages(pages); }
+        }
+    }
+}
+
+impl NativeDirectoryNode for Node {
+    type Entry = Span;
+    type Owner = Tree;
+    fn weight(&self) -> usize { self.len }
+    fn height(&self) -> u8 { self.height }
+    fn entries(&self) -> Option<&[Span]> {
+        match &self.kind { Kind::Leaf(spans) => Some(spans), _ => None }
+    }
+    fn children(&self) -> (&Tree, &Tree) {
+        match &self.kind { Kind::Branch(left, right) => (left, right), _ => unreachable!("parent branch") }
+    }
+    fn leaf(entries: Vec<Span>) -> Tree { Node::leaf(entries) }
+    fn branch(left: Tree, right: Tree) -> Tree { Node::branch(left, right) }
+    fn entry_len(entry: &Span) -> usize { entry.len }
+    fn entry_slice(entry: &Span, range: Range<usize>) -> Span { entry.slice(range) }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct BoundaryParentWork {
+    pub(super) shared_subtrees: usize,
+    pub(super) uniform_runs: usize,
+    pub(super) visited_edges: usize,
 }
 
 #[derive(Default)]
 pub(super) struct ParentStore {
-    spans: Vec<Span>,
+    root: Option<Tree>,
     pending: Vec<u32>,
     len: usize,
+    #[cfg(test)]
+    boundary_work: BoundaryParentWork,
 }
 
 impl ParentStore {
-    pub(super) fn len(&self) -> usize {
-        self.len
-    }
-
+    pub(super) fn len(&self) -> usize { self.len }
     pub(super) fn capacity(&self) -> usize {
-        self.spans.capacity() + self.pending.capacity()
+        self.root.as_ref().map_or(0, |root| root.capacity) + self.pending.capacity()
     }
-
+    fn sealed_len(&self) -> usize { self.len - self.pending.len() }
+    fn push_span(&mut self, span: Span) {
+        if let Some(root) = self.root.as_mut() && root.tail_count() < LEAF_LIMIT {
+            Node::push_tail(root, span);
+        } else {
+            self.root = Node::concat(self.root.take(), Some(Node::leaf(vec![span])));
+        }
+    }
     pub(super) fn push(&mut self, parent: Option<DispatchNodeId>) {
         self.push_encoded(encode(self.len, parent));
     }
-
     fn push_encoded(&mut self, distance: u32) {
         self.pending.push(distance);
         self.len += 1;
-        if self.pending.len() == PAGE_LEN {
-            self.freeze();
-        }
+        if self.pending.len() == PAGE_LEN { self.freeze(); }
     }
-
-    fn append_encoded(&mut self, mut edges: &[u32]) {
-        while !edges.is_empty() {
-            let count = (PAGE_LEN - self.pending.len()).min(edges.len());
-            self.pending.extend_from_slice(&edges[..count]);
-            self.len += count;
-            edges = &edges[count..];
-            if self.pending.len() == PAGE_LEN {
-                self.freeze();
-            }
-        }
-    }
-
     pub(super) fn freeze(&mut self) {
-        if self.pending.is_empty() {
-            return;
-        }
-        let edges = std::mem::take(&mut self.pending);
-        let len = edges.len();
-        self.spans.push(Span { page: Rc::new(Page::new(edges)), start: 0, len, end: self.len });
-    }
-
-    fn spans_in(&self, range: &Range<usize>) -> &[Span] {
-        let start = self.spans.partition_point(|span| span.end <= range.start);
-        let end = self.spans.partition_point(|span| span.begin() < range.end);
-        &self.spans[start..end.max(start)]
-    }
-
-    pub(super) fn parent(&self, index: usize) -> Option<DispatchNodeId> {
-        if index >= self.len {
-            return None;
-        }
-        let pending_start = self.len - self.pending.len();
-        let distance = if index >= pending_start {
-            self.pending[index - pending_start]
+        if self.pending.is_empty() { return; }
+        let summary = Summary::from_distances(self.pending.iter().copied());
+        // Uniform sibling pages do not need to allocate or retain an
+        // edge array. Keep the construction buffer for the next page.
+        let span = if let Some(anchor) = summary.uniform {
+            let len = self.pending.len();
+            self.pending.clear();
+            Span::uniform(anchor, len)
         } else {
-            let span = &self.spans[self.spans.partition_point(|span| span.end <= index)];
-            span.page.edges[span.start + index - span.begin()]
+            Page::from_edges_with_summary(std::mem::take(&mut self.pending), summary)
         };
+        self.push_span(span);
+    }
+    pub(super) fn parent(&self, index: usize) -> Option<DispatchNodeId> {
+        if index >= self.len { return None; }
+        let sealed = self.sealed_len();
+        let distance = if index >= sealed { self.pending[index-sealed] }
+            else {
+                let (span, offset) = self.root.as_ref()?.locate(index)?;
+                span.distance(offset)
+            };
         decode(index, distance)
     }
-
     #[cfg(test)]
     pub(super) fn iter(&self, range: Range<usize>) -> impl Iterator<Item = Option<DispatchNodeId>> + '_ {
         assert!(range.start <= range.end && range.end <= self.len);
-        let pending_start = self.len - self.pending.len();
-        let tail_start = range.start.max(pending_start);
-        let tail = &self.pending[range.start.saturating_sub(pending_start)..range.end.saturating_sub(pending_start)];
-        self.spans_in(&range).iter()
-            .map(move |span| span.slice(&range))
-            .chain(std::iter::once((tail_start, tail)))
-            .flat_map(|(start, edges)| edges.iter().enumerate().map(move |(offset, &distance)| decode(start + offset, distance)))
+        range.map(|index| self.parent(index))
     }
-
-    /// Check only edges leaving a retained partition. Internal edges on
-    /// certified pages need neither decoding nor per-node validation.
-    pub(super) fn all_external_parents(
-        &self,
-        range: Range<usize>,
-        mut valid: impl FnMut(Option<DispatchNodeId>) -> bool,
-    ) -> bool {
+    fn selected(&self, range: &Range<usize>) -> Option<Tree> {
+        let sealed = self.sealed_len();
+        self.root.as_ref().and_then(|root| Node::slice(root,
+            range.start.min(sealed)..range.end.min(sealed)))
+    }
+    fn validate_range(&self, range: Range<usize>, batch: bool,
+        mut valid: impl FnMut(Option<DispatchNodeId>) -> bool) -> bool {
         assert!(range.start <= range.end && range.end <= self.len);
-        if range.is_empty() {
-            return true;
+        if range.is_empty() { return true; }
+        if let Some(selected) = self.selected(&range)
+            && !selected.validate(range.start, range.start, batch, &mut valid)
+        { return false; }
+        let sealed = self.sealed_len();
+        for index in range.start.max(sealed)..range.end {
+            let parent = decode(index, self.pending[index-sealed]);
+            if parent.is_none_or(|parent| parent.0 < range.start) && !valid(parent) { return false; }
         }
-
-        let mut check_slice = |begin: usize, edges: &[u32]| {
-            edges.iter().enumerate().all(|(offset, &distance)| {
-                let index = begin + offset;
-                if distance != NO_PARENT && distance as usize <= index - range.start {
-                    true
-                } else {
-                    valid(decode(index, distance))
-                }
-            })
-        };
-
-        for span in self.spans_in(&range) {
-            if !span.certifies_parents_from(range.start) {
-                let (begin, edges) = span.slice(&range);
-                if !check_slice(begin, edges) {
-                    return false;
-                }
-            }
-        }
-        let pending_start = self.len - self.pending.len();
-        let tail = &self.pending[range.start.saturating_sub(pending_start)
-            ..range.end.saturating_sub(pending_start)];
-        check_slice(range.start.max(pending_start), tail)
+        true
     }
-
-    fn share(&mut self, span: &Span, start: usize, edges: &[u32]) {
-        if self.pending.is_empty()
-            && let Some(last) = self.spans.last_mut()
-            && Rc::ptr_eq(&last.page, &span.page)
-            && last.start + last.len == start
-        {
-            self.len += edges.len();
-            last.len += edges.len();
-            last.end = self.len;
-            return;
-        }
-        // Small fragments must not pin large physical allocations.
-        if edges.len() * 4 < span.page.edges.len() {
-            self.append_encoded(edges);
-            return;
-        }
+    pub(super) fn all_external_parents(&self, range: Range<usize>,
+        valid: impl FnMut(Option<DispatchNodeId>) -> bool) -> bool {
+        self.validate_range(range, false, valid)
+    }
+    /// Boundary predicates are pure parent checks. Identical external
+    /// parents in a uniform run are certified once, not once per child.
+    pub(super) fn all_external_parents_boundary(&self, range: Range<usize>,
+        valid: impl FnMut(Option<DispatchNodeId>) -> bool) -> bool {
+        self.validate_range(range, true, valid)
+    }
+    fn append_tree(&mut self, node: &Tree, batch: bool) {
         self.freeze();
-        self.len += edges.len();
-        self.spans.push(Span {
-            page: span.page.clone(), start, len: edges.len(), end: self.len,
-        });
+        self.len += node.len;
+        self.root = Node::concat(self.root.take(), Some(node.clone()));
+        #[cfg(test)]
+        if batch { self.boundary_work.shared_subtrees += 1; }
+        #[cfg(not(test))]
+        let _ = batch;
     }
-
-    fn replay_slice(
-        &mut self,
-        begin: usize,
-        edges: &[u32],
-        range: &Range<usize>,
-        external_parent: &mut impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>,
-    ) {
-        for (offset, &distance) in edges.iter().enumerate() {
-            let parent = decode(begin + offset, distance);
-            if parent.is_some_and(|parent| range.contains(&parent.0)) {
-                self.push_encoded(distance);
-            } else {
-                self.push(external_parent(parent));
-            }
-        }
+    fn append_span(&mut self, span: Span) {
+        self.freeze();
+        self.len += span.len;
+        self.push_span(span);
     }
-
-    /// Rebase a retained range without walking internal edges on certified pages.
-    pub(super) fn replay(
-        &mut self,
-        source: &Self,
-        range: Range<usize>,
-        mut external_parent: impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>,
-    ) {
-        assert!(range.start <= range.end && range.end <= source.len);
-        if range.is_empty() {
+    fn append_uniform(&mut self, parent: Option<DispatchNodeId>, len: usize) {
+        let anchor = Anchor::from_distance(0, encode(self.len, parent));
+        self.append_span(Span::uniform(anchor, len));
+        #[cfg(test)]
+        { self.boundary_work.uniform_runs += 1; }
+    }
+    fn replay_edge(&mut self, index: usize, distance: u32, start: usize, batch: bool,
+        external: &mut impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>) {
+        #[cfg(test)]
+        if batch { self.boundary_work.visited_edges += 1; }
+        #[cfg(not(test))]
+        let _ = batch;
+        let parent = decode(index, distance);
+        if parent.is_some_and(|parent| parent.0 >= start) { self.push_encoded(distance); }
+        else { self.push(external(parent)); }
+    }
+    fn replay_tree(&mut self, node: &Tree, base: usize, start: usize, batch: bool,
+        external: &mut impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>) {
+        if node.summary.internal(base, start) {
+            self.append_tree(node, batch);
             return;
         }
-        for span in source.spans_in(&range) {
-            let (begin, edges) = span.slice(&range);
-            if span.certifies_parents_from(range.start) {
-                // Every edge in the physical page stays inside the retained
-                // range. Distances remain valid after a logical relocation.
-                self.share(span, span.start + begin - span.begin(), edges);
-            } else {
-                self.replay_slice(begin, edges, &range, &mut external_parent);
+        if batch && let Some(anchor) = node.summary.uniform {
+            self.append_uniform(external(anchor.parent(base)), node.len);
+            return;
+        }
+        match &node.kind {
+            Kind::Leaf(spans) => {
+                let mut base = base;
+                for span in spans {
+                    if span.summary.internal(base, start) {
+                        self.append_span(span.clone());
+                    } else if batch && let Some(anchor) = span.summary.uniform {
+                        self.append_uniform(external(anchor.parent(base)), span.len);
+                    } else {
+                        for offset in 0..span.len {
+                            self.replay_edge(base+offset, span.distance(offset), start, batch, external);
+                        }
+                    }
+                    base += span.len;
+                }
+            }
+            Kind::Branch(left, right) => {
+                self.replay_tree(left, base, start, batch, external);
+                self.replay_tree(right, base+left.len, start, batch, external);
             }
         }
-        let pending_start = source.len - source.pending.len();
-        let tail = &source.pending[range.start.saturating_sub(pending_start)..range.end.saturating_sub(pending_start)];
-        self.replay_slice(range.start.max(pending_start), tail, &range, &mut external_parent);
     }
-
+    fn replay_range(&mut self, source: &Self, range: Range<usize>, batch: bool,
+        mut external: impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>) {
+        assert!(range.start <= range.end && range.end <= source.len);
+        if range.is_empty() { return; }
+        if let Some(selected) = source.selected(&range) {
+            self.replay_tree(&selected, range.start, range.start, batch, &mut external);
+        }
+        let sealed = source.sealed_len();
+        for index in range.start.max(sealed)..range.end {
+            self.replay_edge(index, source.pending[index-sealed], range.start, batch, &mut external);
+        }
+    }
+    pub(super) fn replay(&mut self, source: &Self, range: Range<usize>,
+        external: impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>) {
+        self.replay_range(source, range, false, external);
+    }
+    pub(super) fn replay_boundary(&mut self, source: &Self, range: Range<usize>,
+        external: impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>) {
+        self.replay_range(source, range, true, external);
+    }
     pub(super) fn truncate(&mut self, len: usize) {
         assert!(len <= self.len);
-        let pending_start = self.len - self.pending.len();
-        if len >= pending_start {
-            self.pending.truncate(len - pending_start);
+        let sealed = self.sealed_len();
+        if len >= sealed {
+            self.pending.truncate(len-sealed);
         } else {
             self.pending.clear();
-            self.spans.truncate(self.spans.partition_point(|span| span.begin() < len));
-            if let Some(last) = self.spans.last_mut() && last.end > len {
-                last.len -= last.end - len;
-                last.end = len;
-            }
+            self.root = self.root.as_ref().and_then(|root| Node::slice(root, 0..len));
         }
         self.len = len;
     }
-
     pub(super) fn clear(&mut self) {
         self.pending.clear();
-        for span in self.spans.drain(..) {
-            if let Ok(mut page) = Rc::try_unwrap(span.page)
-                && page.edges.capacity() > self.pending.capacity()
-            {
-                page.edges.clear();
-                self.pending = page.edges;
-            }
-        }
+        if let Some(root) = self.root.take() { Node::recycle(root, &mut self.pending); }
         self.len = 0;
+        #[cfg(test)]
+        { self.boundary_work = BoundaryParentWork::default(); }
     }
-
-    pub(super) fn trim_for_reuse(&mut self, current: &Self) {
-        let target = current.spans.len().max(4);
-        if self.spans.capacity() > target.saturating_mul(4) {
-            self.spans.shrink_to(target);
-        }
-    }
-
+    pub(super) fn trim_for_reuse(&mut self, _current: &Self) {}
     pub(super) fn trim(&mut self, aggressive: bool) {
-        self.spans.shrink_to(self.spans.len().max(if aggressive { 0 } else { 4 }));
-        if aggressive {
-            self.pending.shrink_to_fit();
-        }
+        if aggressive { self.pending.shrink_to_fit(); }
+    }
+    #[cfg(test)]
+    pub(super) fn boundary_work(&self) -> BoundaryParentWork { self.boundary_work }
+    #[cfg(test)]
+    fn physical_pages(&self) -> Vec<&Rc<Page>> {
+        let mut pages = Vec::new();
+        if let Some(root) = &self.root { root.physical_pages(&mut pages); }
+        pages
     }
 }
 
@@ -316,7 +522,7 @@ mod tests {
         assert_eq!(external, 1);
         assert_eq!(target.parent(2), Some(DispatchNodeId(1)));
         assert_eq!(target.parent(PAGE_LEN * 2 + 1), Some(DispatchNodeId(2)));
-        assert!(target.spans.iter().any(|span| Rc::ptr_eq(&span.page, &source.spans[1].page)));
+        assert!(target.physical_pages().iter().any(|page| Rc::ptr_eq(page, source.physical_pages()[1])));
         assert_eq!(target.iter(3..target.len()).collect::<Vec<_>>(),
             vec![Some(DispatchNodeId(2)); source.len() - 1]);
 
@@ -342,6 +548,67 @@ mod tests {
             store.all_external_parents(range, |_| false),
             expected.is_empty()
         );
+    }
+
+    #[test]
+    fn uniform_parent_boundary_replay_skips_stable_sibling_edges() {
+        let mut source = ParentStore::default();
+        source.push(None);
+        for _ in 1..262_145 { source.push(Some(DispatchNodeId(0))); }
+        source.freeze();
+        let range = 9..source.len();
+        let mut validations = 0;
+        assert!(source.all_external_parents_boundary(range.clone(), |parent| {
+            assert_eq!(parent, Some(DispatchNodeId(0)));
+            validations += 1;
+            true
+        }));
+        assert!(validations < 64);
+        let mut target = ParentStore::default();
+        target.push(None);
+        target.push(Some(DispatchNodeId(0)));
+        target.replay_boundary(&source, range.clone(), |_| Some(DispatchNodeId(1)));
+        let work = target.boundary_work();
+        assert_eq!(work.visited_edges, 0);
+        assert!(work.uniform_runs < 64);
+        assert_eq!(target.len(), range.len() + 2);
+        assert!(target.iter(2..target.len()).all(|parent| parent == Some(DispatchNodeId(1))));
+    }
+
+    #[test]
+    fn mixed_boundary_parent_replay_matches_scalar_for_cut_and_relocated_subtrees() {
+        let mut source = ParentStore::default();
+        source.push(None);
+        // Deliberately mix uniform sibling runs, chains, and disjoint
+        // ancestor depths. Internal and external parents must both survive.
+        for index in 1..PAGE_LEN * 40 + 71 {
+            let parent = if index % 1031 == 0 { 0 }
+                else if index % 8 < 4 { index - 1 }
+                else { index - (index % 8) };
+            source.push(Some(DispatchNodeId(parent)));
+        }
+        source.freeze();
+        for start in [1, 7, PAGE_LEN-1, PAGE_LEN+19, PAGE_LEN*20+3] {
+            let range = start..source.len()-7;
+            let mut external = Vec::new();
+            assert!(source.all_external_parents_boundary(range.clone(), |parent| {
+                external.push(parent);
+                true
+            }));
+            let expected = source.iter(range.clone()).map(|parent| {
+                Some(parent.filter(|parent| range.contains(&parent.0))
+                    .map_or(DispatchNodeId(0), |parent| DispatchNodeId(1+parent.0-range.start)))
+            }).collect::<Vec<_>>();
+            let mut target = ParentStore::default();
+            target.push(None);
+            target.replay_boundary(&source, range.clone(), |_| Some(DispatchNodeId(0)));
+            assert_eq!(target.iter(1..target.len()).collect::<Vec<_>>(), expected);
+            // The batched predicate must reject any external parent that
+            // the scalar path would reject, irrespective of multiplicity.
+            for parent in external {
+                assert!(!source.all_external_parents_boundary(range.clone(), |candidate| candidate != parent));
+            }
+        }
     }
 
     #[test]
