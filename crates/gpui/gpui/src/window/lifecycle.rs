@@ -581,8 +581,9 @@ impl WindowInvalidator {
     }
 
     /// A visual row owner is independent of the list's aggregate reads.
-    /// Reads may refer to other captured owners of that exact row, but
-    /// cannot escape to external globals, state or other rows.
+    /// Entity and Global routes belong to the exact captured owner, even
+    /// when their source is external to the row. State snapshots still
+    /// require their own validation transaction.
     pub(super) fn prepare_boundary_captured_owner(
         &self, owner: EntityId, row_owners: &[EntityId],
         entered: Option<(crate::RenderDependencies, crate::OwnerOwnReads)>,
@@ -591,24 +592,25 @@ impl WindowInvalidator {
         let inner = self.inner.borrow();
         let old = inner.view_reads.get(&Some(owner));
         if let Some((reads, own)) = entered {
-            if old.is_some() || !reads.states.is_empty() || !reads.globals.is_empty()
-                || reads.entities.iter().any(|id| !row_owners.contains(id))
-                || !own.globals.is_empty() || own.entities.iter().any(|id| !row_owners.contains(id))
+            if old.is_some() || !reads.states.is_empty()
+                || own.entities.iter().any(|id| reads.entities.binary_search(id).is_err())
+                || own.globals.iter().any(|key| reads.globals.binary_search(key).is_err())
             { return None; }
             Some(BoundaryRowReads {
-                owner, added_entities: reads.entities.to_vec(), merged: reads,
-                removed_entities: Vec::new(), added_globals: Vec::new(), removed_globals: Vec::new(),
+                owner, added_entities: reads.entities.to_vec(), added_globals: reads.globals.to_vec(),
+                merged: reads,
+                removed_entities: Vec::new(), removed_globals: Vec::new(),
                 leaf_own: Some(own), retire_owner: false,
             })
         } else {
-            if old.is_some_and(|old| old.route != Some(owner) || !old.reads.states.is_empty()
-                || !old.reads.globals.is_empty()
-                || old.reads.entities.iter().any(|id| !row_owners.contains(id)))
-            { return None; }
+            if old.is_some_and(|old| old.route != Some(owner) || !old.reads.states.is_empty()) {
+                return None;
+            }
             Some(BoundaryRowReads {
                 owner, merged: Default::default(), added_entities: Vec::new(),
                 removed_entities: old.map_or_else(Vec::new, |old| old.reads.entities.to_vec()),
-                added_globals: Vec::new(), removed_globals: Vec::new(),
+                added_globals: Vec::new(),
+                removed_globals: old.map_or_else(Vec::new, |old| old.reads.globals.to_vec()),
                 leaf_own: None, retire_owner: true,
             })
         }
@@ -650,6 +652,9 @@ impl WindowInvalidator {
             let route = Some(prepared.owner);
             if prepared.retire_owner {
                 inner.view_reads.remove(&route);
+                for global in prepared.removed_globals {
+                    remove_dependency_owner(&mut inner.global_read_dependencies, global, route);
+                }
                 for entity in prepared.removed_entities {
                     remove_dependency_owner(&mut inner.render_dependencies, entity, route);
                     removed.push(entity);
@@ -1669,6 +1674,53 @@ mod view_invalidation_tests {
             assert_eq!(inner.render_dependencies[&entity].as_ref().unwrap().as_slice(), &[right]);
             assert_eq!(inner.global_read_dependencies[&(global, None)].as_ref().unwrap().as_slice(), &[right]);
             assert!(!inner.render_dependencies.contains_key(&departing));
+        }
+    }
+
+    #[test]
+    fn captured_owner_external_routes_transfer_and_retire_atomically() {
+        for reverse in [false, true] {
+            let invalidator = WindowInvalidator::new();
+            let departing = EntityId::from(1);
+            let entering = EntityId::from(2);
+            let shared = EntityId::from(3);
+            let exclusive = EntityId::from(4);
+            let global = (TypeId::of::<u32>(), None);
+            let presence = (TypeId::of::<u32>(), Some(true));
+            let reads = |entities: Vec<EntityId>, globals: Vec<(TypeId, Option<bool>)>| {
+                crate::RenderDependencies {
+                    entities: Rc::from(entities), globals: Rc::from(globals),
+                    ..Default::default()
+                }
+            };
+            let before = reads(vec![shared, exclusive], vec![global, presence]);
+            let own = crate::OwnerOwnReads {
+                entities: before.entities.clone(), globals: before.globals.clone(),
+            };
+            let first = invalidator.prepare_boundary_captured_owner(
+                departing, &[departing], Some((before, own)),
+            ).unwrap();
+            invalidator.commit_boundary_row_reads_batch([first]);
+            let after = reads(vec![shared], vec![global]);
+            let own = crate::OwnerOwnReads {
+                entities: after.entities.clone(), globals: after.globals.clone(),
+            };
+            let add = invalidator.prepare_boundary_captured_owner(
+                entering, &[entering], Some((after, own)),
+            ).unwrap();
+            let retire = invalidator.prepare_boundary_captured_owner(departing, &[departing], None).unwrap();
+            let batch = if reverse { [add, retire] } else { [retire, add] };
+            assert_eq!(invalidator.commit_boundary_row_reads_batch(batch), vec![exclusive]);
+            {
+                let inner = invalidator.inner.borrow();
+                assert!(!inner.view_reads.contains_key(&Some(departing)));
+                assert_eq!(inner.render_dependencies[&shared].as_ref().unwrap().as_slice(), &[entering]);
+                assert_eq!(inner.global_read_dependencies[&global].as_ref().unwrap().as_slice(), &[entering]);
+                assert!(!inner.global_read_dependencies.contains_key(&presence));
+            }
+            let retire = invalidator.prepare_boundary_captured_owner(entering, &[entering], None).unwrap();
+            assert_eq!(invalidator.commit_boundary_row_reads_batch([retire]), vec![shared]);
+            assert!(!invalidator.inner.borrow().global_read_dependencies.contains_key(&global));
         }
     }
 

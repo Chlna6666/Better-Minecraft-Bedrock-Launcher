@@ -1417,11 +1417,12 @@ impl RowRecord {
     }
 
     /// Certify the exact captured owner forest and contiguous native
-    /// reservations. No external reads or positional input may escape it.
+    /// reservations. External Entity and Global reads are published by
+    /// their scoped owners; positional input and state still reject.
     fn captured_coordinates(&self, frame: &super::Frame)
         -> Option<(SmallVec<[crate::EntityId; 4]>, Range<usize>, Range<usize>)>
     {
-        if !self.prepaint.reads.globals.is_empty() || !self.prepaint.reads.states.is_empty()
+        if !self.prepaint.reads.states.is_empty()
             || !hitbox_range(&self.prepaint).is_empty() || !self.mouse_span().is_empty()
         { return None; }
         let mut owners = SmallVec::<[crate::EntityId; 4]>::new();
@@ -1448,8 +1449,8 @@ impl RowRecord {
             }
             owners.push(owner);
         }
-        if owners.is_empty() || self.prepaint.reads.entities.len() != owners.len()
-            || self.prepaint.reads.entities.iter().any(|id| !owners.contains(id))
+        if owners.is_empty()
+            || owners.iter().any(|id| self.prepaint.reads.entities.binary_search(id).is_err())
             || !frame.dispatch_tree.visual_row_range(self.dispatch_span(), &owners)
         { return None; }
         Some((owners, slots, fragments))
@@ -1832,6 +1833,11 @@ impl Window {
             for children in entered_rows {
                 for &child in &children {
                     let (reads, own) = scoped.remove(&Some(child)).unwrap_or_default();
+                    // Do not admit a new cross-row edge to an owner being
+                    // retired by this same transaction.
+                    if reads.entities.iter().any(|id| retired_leaves.contains(id)) {
+                        return None;
+                    }
                     prepared_reads.push(self.invalidator.prepare_boundary_captured_owner(
                         child, &children, Some((reads, own)))?);
                 }
