@@ -17,6 +17,9 @@ pub(in crate::window) struct ScrollPaint {
     captured_views: Box<[CapturedViewRange]>,
     replayable: bool,
     static_order: bool,
+    // Flat static sources have no scope boundary whose change could
+    // affect pixels outside a changed primitive's own bounds.
+    flat_order: bool,
     scoped_order: bool,
     // Optional compact, immutable row texture in captured physical pixels.
     row_raster_bounds: Option<Bounds<ScaledPixels>>,
@@ -157,6 +160,7 @@ impl ScrollPaint {
         let mut has_paths = false;
         let mut order = super::frame::StaticPaintOrder::default();
         let mut static_order = true;
+        let mut flat_order = true;
         let mut scoped = super::frame::StaticPaintOrder::default();
         let mut scoped_order = scoped.accept(PaintOperationRef::StartLayer(&coverage));
         let mut visual: Option<PaintBlockBounds> = None;
@@ -186,6 +190,7 @@ impl ScrollPaint {
             raster_eligible = raster_eligible
                 && super::frame::static_scroll_raster_operation(operation, coverage);
             static_order = static_order && order.accept(operation);
+            flat_order &= matches!(operation, PaintOperationRef::Primitive(_));
             scoped_order = scoped_order && scoped.accept(operation);
             if replayable
                 && let PaintOperationRef::Primitive(primitive) = operation
@@ -214,6 +219,7 @@ impl ScrollPaint {
             captured_views: Box::default(),
             replayable,
             static_order,
+            flat_order: static_order && flat_order,
             scoped_order,
             row_raster_bounds,
             native_id: std::sync::OnceLock::new(),
@@ -565,6 +571,47 @@ impl ScrollPlacement {
             .map_or(self.viewport.bounds, |row| moved(row, self.delta).intersect(&self.viewport.bounds))
     }
 
+    /// Refine an aligned, stationary row marker by comparing its immutable
+    /// flat source operations. Do not infer local damage across a scroll,
+    /// clip change, scope reordering or raster extent change.
+    pub(crate) fn visit_changed_source_bounds(
+        &self,
+        previous: &Self,
+        mut visit: impl FnMut(Bounds<ScaledPixels>),
+    ) -> bool {
+        if !self.visible || !previous.visible
+            || !self.source.flat_order || !previous.source.flat_order
+            || self.native.row_bounds.is_none()
+            || self.native.row_bounds != previous.native.row_bounds
+            || self.viewport != previous.viewport
+            || self.delta != previous.delta
+            || self.native.scale != previous.native.scale
+            || self.source.coverage != previous.source.coverage
+            || self.buffered_row != previous.buffered_row
+        {
+            return false;
+        }
+        if Arc::ptr_eq(&self.source, &previous.source) {
+            return true;
+        }
+        let root_bounds = self.visual_bounds();
+        let coverage = self.source.coverage;
+        crate::paint::collect_paint_operation_damage(
+            self.source.operations.all(),
+            previous.source.operations.all(),
+            coverage,
+            |bounds| {
+                let guarded = compact_row_raster(PaintBlockBounds::new(bounds), coverage)
+                    .unwrap_or(coverage);
+                let projected = moved(guarded, self.delta).intersect(&root_bounds);
+                if !projected.is_empty() {
+                    visit(projected);
+                }
+            },
+        );
+        true
+    }
+
     /// Project the original per-view coverage through this marker's actual
     /// translation and viewport. Guard antialiasing exactly like row raster
     /// coverage. Unprovable or empty coverage retains the conservative marker.
@@ -759,6 +806,54 @@ mod tests {
         assert_ne!(before[1].1, before[0].1);
         assert_eq!(after[1], (child, moved(before[1].1, delta)));
         assert_eq!(after[0], (parent, next.visual_bounds()));
+    }
+
+    #[test]
+    fn stationary_flat_row_damage_refines_changed_child_and_rejects_movement() {
+        let coverage = Bounds::new(point(px(0.), px(-40.)), size(px(100.), px(120.))).scale(1.);
+        let viewport = ContentMask::new(Bounds::new(point(px(0.), px(0.)), size(px(100.), px(40.))));
+        let parent = Bounds::new(point(px(5.), px(5.)), size(px(80.), px(24.))).scale(1.);
+        let child = Bounds::new(point(px(10.), px(12.)), size(px(8.), px(6.))).scale(1.);
+        let make_source = |color: crate::Hsla| {
+            let mut painter = Painter::default();
+            painter.begin_scroll_capture();
+            painter.insert_primitive(Quad {
+                bounds: parent, content_mask: ContentMask::new(coverage),
+                background: crate::blue().into(), ..Default::default()
+            });
+            painter.insert_primitive(Quad {
+                bounds: child, content_mask: ContentMask::new(coverage),
+                background: color.into(), ..Default::default()
+            });
+            let (operations, _) = painter.end_scroll_capture();
+            Arc::new(ScrollPaint::new(Point::default(), coverage, operations))
+        };
+        let old = make_source(crate::red());
+        let new = make_source(crate::green());
+        let before = old.native_row_placement(viewport, 1., Point::default()).unwrap();
+        let after = new.native_row_placement(viewport, 1., Point::default()).unwrap();
+        let expected = compact_row_raster(PaintBlockBounds::new(child), coverage).unwrap();
+        let mut damage = Vec::new();
+        assert!(after.visit_changed_source_bounds(&before, |bounds| damage.push(bounds)));
+        assert!(!damage.is_empty());
+        assert!(damage.iter().all(|bounds| *bounds == expected));
+        assert_ne!(expected, after.visual_bounds());
+
+        // The root Scene diff must use the same refinement, not fall back
+        // to the whole DeferredScroll marker on a child color change.
+        let mut old_scene = Painter::default();
+        let mut new_scene = Painter::default();
+        assert!(old_scene.push_deferred_scroll(before.clone()));
+        assert!(new_scene.push_deferred_scroll(after.clone()));
+        let mut root_damage = Vec::new();
+        assert!(crate::paint::for_each_changed_bounds(
+            &new_scene, 0..1, &old_scene, 0..1, |bounds| root_damage.push(bounds),
+        ));
+        assert!(!root_damage.is_empty());
+        assert!(root_damage.iter().all(|bounds| *bounds == expected));
+
+        let moved = new.native_row_placement(viewport, 1., point(ScaledPixels(0.), ScaledPixels(1.))).unwrap();
+        assert!(!moved.visit_changed_source_bounds(&before, |_| panic!("moving marker must fall back")));
     }
 
     #[test]

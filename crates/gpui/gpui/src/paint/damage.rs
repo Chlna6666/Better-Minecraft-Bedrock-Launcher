@@ -127,6 +127,12 @@ fn visit_changed_bounds(
                 if unchanged_static_quad(current_operation, previous_operation) {
                     continue;
                 }
+                if let (PaintOperationRef::DeferredScroll(current), PaintOperationRef::DeferredScroll(previous)) =
+                    (current_operation, previous_operation)
+                    && current.visit_changed_source_bounds(previous, &mut visit)
+                {
+                    continue;
+                }
                 if let Some(bounds) = previous_operation.visual_bounds() {
                     visit(bounds);
                 }
