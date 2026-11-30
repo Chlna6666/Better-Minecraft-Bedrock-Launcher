@@ -846,7 +846,8 @@ pub(super) struct BoundaryRecordCandidate<'a> {
     pub(super) paint: Arc<Paint>,
     pub(super) hitboxes: HitboxStore,
     layer_inputs: Vec<LayerInput>,
-    pub(super) state_access: state_access::StateAccessLog,
+    // None means the authoritative stream is unchanged, not empty.
+    state_access: Option<state_access::StateAccessLog>,
     pub(super) dispatch: DispatchTree,
 }
 
@@ -903,7 +904,8 @@ impl BoundaryRecordCandidate<'_> {
         // Unique owner admission occurs before changing any of the shared
         // stores. take_input_handlers cannot reject after taking a slot.
         let (ime, mouse, mounted_sources) = self.callbacks.take_input_handlers(old, replacement)?;
-        let continuous = mouse.has_continuous_move();
+        let continuous = mouse.as_ref().map_or(old.has_continuous_mouse_move_listener,
+            MouseListenerStore::has_continuous_move);
         let retained_paint = Arc::clone(&self.paint.retained_paint);
         if let Some(views) = self.views.as_mut() { views.adopt(old); }
         let retired = RetiredBoundaryRecords {
@@ -913,11 +915,14 @@ impl BoundaryRecordCandidate<'_> {
             retained_paint: std::mem::replace(&mut old.retained_paint, retained_paint),
             hitboxes: std::mem::replace(&mut old.hitboxes, self.hitboxes),
             layer_inputs: std::mem::replace(&mut old.layer_inputs, self.layer_inputs),
-            state_access: std::mem::replace(&mut old.accessed_element_states, self.state_access),
+            state_access: self.state_access.map_or_else(Default::default, |states|
+                std::mem::replace(&mut old.accessed_element_states, states)),
             dispatch: std::mem::replace(&mut old.dispatch_tree, self.dispatch),
-            mouse: std::mem::replace(&mut old.mouse_listeners, mouse),
+            mouse: mouse.map_or_else(Default::default, |mouse|
+                std::mem::replace(&mut old.mouse_listeners, mouse)),
             mounted_sources: std::mem::replace(&mut old.mounted_scroll_sources, mounted_sources),
-            ime: std::mem::replace(&mut old.input_handlers, ime),
+            ime: ime.map_or_else(Vec::new, |ime|
+                std::mem::replace(&mut old.input_handlers, ime)),
         };
         old.has_continuous_mouse_move_listener = continuous;
         old.input_clip_epoch = old.input_clip_epoch.wrapping_add(1);
@@ -930,10 +935,10 @@ impl BoundaryRecordCandidate<'_> {
 /// all remaining Frame admission and epoch checks have succeeded.
 #[allow(dead_code)]
 pub(super) struct BoundaryCallbackCandidate<'a> {
-    pub(super) mouse: MouseListenerStore,
+    mouse: Option<MouseListenerStore>,
     pub(super) mounted_sources: Vec<super::scroll_dependencies::MountedScrollSource>,
     ime_plan: &'a RecordSplicePlan,
-    ime: Vec<Option<PlatformInputHandler>>,
+    ime: Option<Vec<Option<PlatformInputHandler>>>,
 }
 
 #[allow(dead_code)]
@@ -949,7 +954,7 @@ impl BoundaryCallbackCandidate<'_> {
         {
             return None;
         }
-        let mut mouse = MouseListenerStore::default();
+        let mut mouse = (mouse_plan.edit_count() != 0).then(MouseListenerStore::default);
         let mut mounted_sources = Vec::new();
         mounted_sources.try_reserve_exact(
             old.mounted_scroll_sources.len().checked_add(replacement.mounted_scroll_sources.len())?,
@@ -959,15 +964,25 @@ impl BoundaryCallbackCandidate<'_> {
                 SpliceSource::Retained => old,
                 SpliceSource::Replacement => replacement,
             };
+            let start = mouse.as_ref().map_or(range.start, MouseListenerStore::len);
             super::scroll_dependencies::carry_scroll_sources(
-                &source.mounted_scroll_sources, &mut mounted_sources, range.clone(), mouse.len(),
+                &source.mounted_scroll_sources, &mut mounted_sources, range.clone(), start,
             );
-            mouse.share(&source.mouse_listeners, range);
+            if let Some(mouse) = &mut mouse {
+                mouse.share_boundary(&source.mouse_listeners, range);
+            }
         });
-        mouse.freeze();
-        if mouse.len() != mouse_plan.len() { return None; }
-        let mut ime = Vec::new();
-        ime.try_reserve_exact(ime_plan.len()).ok()?;
+        if let Some(mouse) = &mut mouse {
+            mouse.freeze();
+            if mouse.len() != mouse_plan.len() { return None; }
+        }
+        let ime = if ime_plan.edit_count() == 0 {
+            None
+        } else {
+            let mut slots = Vec::new();
+            slots.try_reserve_exact(ime_plan.len()).ok()?;
+            Some(slots)
+        };
         Some(BoundaryCallbackCandidate { mouse, mounted_sources, ime_plan, ime })
     }
 
@@ -977,7 +992,7 @@ impl BoundaryCallbackCandidate<'_> {
     /// Retired handlers remain in source slots until post-publication cleanup.
     pub(super) fn take_input_handlers(
         self, old: &mut Frame, replacement: &mut Frame,
-    ) -> Option<(Vec<Option<PlatformInputHandler>>, MouseListenerStore,
+    ) -> Option<(Option<Vec<Option<PlatformInputHandler>>>, Option<MouseListenerStore>,
         Vec<super::scroll_dependencies::MountedScrollSource>)> {
         if !self.ime_plan.can_move_owners(old.input_handlers.len(), replacement.input_handlers.len())
             || !old.replayed_input_handlers.is_empty()
@@ -985,9 +1000,9 @@ impl BoundaryCallbackCandidate<'_> {
         {
             return None;
         }
-        let ime = self.ime_plan.take_option_owners_into(
-            &mut old.input_handlers, &mut replacement.input_handlers, self.ime,
-        );
+        let ime = self.ime.map(|slots| self.ime_plan.take_option_owners_into(
+            &mut old.input_handlers, &mut replacement.input_handlers, slots,
+        ));
         Some((ime, self.mouse, self.mounted_sources))
     }
 }
@@ -1042,9 +1057,15 @@ impl Frame {
             });
         }
         let hitboxes = self.hitboxes.with_spliced_records(&replacement.hitboxes, hitboxes)?;
-        let state_access = self.accessed_element_states.with_spliced_records(
-            &replacement.accessed_element_states, states,
-        )?;
+        let state_access = if states.edit_count() == 0 {
+            if !states.matches_sources(self.accessed_element_states.len(),
+                replacement.accessed_element_states.len()) { return None; }
+            None
+        } else {
+            Some(self.accessed_element_states.with_spliced_records(
+                &replacement.accessed_element_states, states,
+            )?)
+        };
         let paint = self.published_paint_ref()?.with_spliced_row_markers(
             replacement.scene(), scene_edits, window_opaque,
         )?;
@@ -1783,7 +1804,9 @@ mod publication_tests {
             &[root, DispatchNodeId(3), DispatchNodeId(4)]);
         assert!(next.dispatch.has_view_route(owner));
         assert_eq!(next.hitboxes.len(), 0);
-        assert_eq!(next.state_access.len(), 0);
+        assert!(next.state_access.is_none());
+        assert!(next.callbacks.mouse.is_none());
+        assert!(next.callbacks.ime.is_none());
         assert_eq!(next.paint.scene.len(), old.scene().len());
         assert!(std::ptr::eq(&next.paint.scene.quads[0], &old_paint.scene.quads[0]));
         assert_ne!(next.paint.scene.revision, old_paint.scene.revision);

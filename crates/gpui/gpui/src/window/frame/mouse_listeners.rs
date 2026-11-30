@@ -66,11 +66,21 @@ impl MouseListenerStore {
     }
 
     pub(crate) fn share(&mut self, source: &Self, range: Range<usize>) {
+        self.share_pages(source, range, false);
+    }
+
+    /// Structural adoption must keep even short, complete native pages.
+    /// Only an actually cut page clones bounded surviving callback handles.
+    pub(in crate::window) fn share_boundary(&mut self, source: &Self, range: Range<usize>) {
+        self.share_pages(source, range, true);
+    }
+
+    fn share_pages(&mut self, source: &Self, range: Range<usize>, preserve_complete: bool) {
         assert!(source.contains(&range));
         if range.is_empty() { return; }
         for page in source.pages_in(&range) {
             if range.start <= page.start() && range.end >= page.end
-                && page.items.len() >= PAGE_SIZE / 2
+                && (preserve_complete || page.items.len() >= PAGE_SIZE / 2)
             {
                 self.freeze();
                 self.len += page.items.len();
@@ -116,6 +126,21 @@ impl MouseListenerStore {
 mod tests {
     use super::*;
     use crate::MouseDownEvent;
+
+    #[test]
+    fn structural_mouse_adoption_preserves_short_complete_pages() {
+        let mut old = MouseListenerStore::default();
+        for _ in 0..3 {
+            old.push(MouseListener::new::<MouseDownEvent>(Box::new(|_, _, _, _| {})));
+        }
+        old.freeze();
+        let original = Rc::clone(&old.pages[0].items);
+        let mut next = MouseListenerStore::default();
+        next.share_boundary(&old, 0..3);
+        next.freeze();
+        assert_eq!(next.len(), 3);
+        assert!(Rc::ptr_eq(&next.pages[0].items, &original));
+    }
 
     #[test]
     fn mouse_boundary_shares_full_pages_and_releases_partial_retirements() {
