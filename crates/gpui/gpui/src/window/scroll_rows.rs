@@ -3288,6 +3288,99 @@ mod scoped_row_tests {
     use super::*;
     use crate::EntityId;
 
+    #[gpui::test]
+    fn visible_entity_rows_keep_content_and_owner_routes_on_sibling_updates(cx: &mut crate::TestAppContext) {
+        use crate::{AppContext as _, Context, Entity, IntoElement, Render, Styled,
+            UniformListScrollHandle, div, px, uniform_list_each};
+
+        struct Leaf {
+            renders: Rc<Cell<usize>>,
+            changed: bool,
+        }
+        impl Render for Leaf {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().h(px(24.)).w_full().bg(if self.changed { crate::red() } else { crate::blue() })
+            }
+        }
+
+        struct Rows {
+            children: Rc<[Entity<Leaf>]>,
+            scroll: UniformListScrollHandle,
+        }
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let children = self.children.clone();
+                uniform_list_each("entity-content-rows", children.len(), move |row, _, _| {
+                    children[row].clone()
+                })
+                .with_item_height(px(24.))
+                .with_row_revision(|_| 0)
+                .track_scroll(self.scroll.clone())
+                .w(px(200.)).h(px(120.))
+            }
+        }
+
+        let counts: Vec<_> = (0..20).map(|_| Rc::new(Cell::new(0))).collect();
+        let children: Rc<[Entity<Leaf>]> = cx.update(|cx| {
+            counts.iter().map(|renders| cx.new(|_| Leaf {
+                renders: renders.clone(), changed: false,
+            })).collect::<Vec<_>>().into()
+        });
+        let (_, cx) = cx.add_window_view(|window, _| {
+            window.platform_window.as_test().unwrap().set_deferred_scroll_support(true);
+            Rows { children: children.clone(), scroll: UniformListScrollHandle::new() }
+        });
+        let first_id = children[0].entity_id();
+        let second_id = children[1].entity_id();
+        let old_source = cx.update(|window, app| {
+            window.draw(app).clear();
+            let captured = &window.rendered_frame.scroll_rows.rows;
+            let row = captured.values().find(|row|
+                row.content.captured_view_slots().any(|(_, owner)| owner == second_id)
+            ).expect("visible leaf Entity captured in its row source");
+            assert!(window.rendered_frame.dispatch_tree.has_view_route(first_id));
+            assert!(window.rendered_frame.dispatch_tree.has_view_route(second_id));
+            assert!(window.rendered_frame.retained_scene_index.contains_key(&second_id));
+            assert!(!window.rendered_frame.view_retention_records.iter().any(|slot|
+                slot.owner == second_id && slot.record.is_some()));
+            row.content.clone()
+        });
+        let before = (counts[0].get(), counts[1].get());
+        cx.update(|_, app| {
+            children[0].update(app, |leaf, cx| {
+                leaf.changed = true;
+                cx.notify();
+            });
+        });
+        cx.update(|window, app| {
+            window.draw(app).clear();
+            assert!(counts[0].get() > before.0);
+            assert_eq!(counts[1].get(), before.1);
+            let row = window.rendered_frame.scroll_rows.rows.values().find(|row|
+                row.content.captured_view_slots().any(|(_, owner)| owner == second_id)
+            ).expect("unaffected sibling row remains captured");
+            assert!(Arc::ptr_eq(&old_source, &row.content));
+            assert!(window.rendered_frame.dispatch_tree.has_view_route(second_id));
+            assert!(window.rendered_frame.view_retention_records.iter().any(|slot|
+                slot.owner == second_id && slot.record.is_none()));
+        });
+
+        // The replayed child must keep its own dependency route: notify
+        // after a sibling replay and verify it is actually rebuilt.
+        cx.update(|_, app| {
+            children[1].update(app, |leaf, cx| {
+                leaf.changed = true;
+                cx.notify();
+            });
+        });
+        cx.update(|window, app| {
+            window.draw(app).clear();
+            assert!(counts[1].get() > before.1);
+            assert!(window.rendered_frame.retained_scene_index.contains_key(&second_id));
+        });
+    }
+
     #[test]
     fn visible_range_delta_matches_membership_union_and_difference() {
         for a in 0..8 {
