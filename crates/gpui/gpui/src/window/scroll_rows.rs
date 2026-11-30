@@ -1226,6 +1226,23 @@ struct StaticUniformBoundary {
     leaf_slots: Option<(Range<usize>, Range<usize>, Vec<usize>)>,
 }
 
+/// Scratch lookup for reservation holes in the authoritative View Slot
+/// stream. Completed root records already have their own Frame index.
+/// Build once for a structural transaction, never retain it in Frame.
+fn boundary_view_reservations(
+    slots: &[super::view_retention::ViewRecordSlot],
+) -> FxHashMap<(u64, crate::EntityId), usize> {
+    let mut lookup = FxHashMap::default();
+    for (index, slot) in slots.iter().enumerate() {
+        if slot.record.is_none() {
+            lookup.entry((slot.key, slot.owner))
+                .and_modify(|position| *position = usize::MAX)
+                .or_insert(index);
+        }
+    }
+    lookup
+}
+
 /// Phase-major ranges, with independent plain and wrapped text streams.
 struct RowTextDomain {
     generation: u64,
@@ -1420,8 +1437,10 @@ impl RowRecord {
     /// reservations. External Entity and Global reads are published by
     /// their scoped owners; state snapshots are validated separately.
     /// Positional input still rejects this visual-only boundary.
-    fn captured_coordinates(&self, frame: &super::Frame)
-        -> Option<(SmallVec<[crate::EntityId; 4]>, Range<usize>, Range<usize>)>
+    fn captured_coordinates(
+        &self, frame: &super::Frame,
+        reservations: &FxHashMap<(u64, crate::EntityId), usize>,
+    ) -> Option<(SmallVec<[crate::EntityId; 4]>, Range<usize>, Range<usize>)>
     {
         if !hitbox_range(&self.prepaint).is_empty() || !self.mouse_span().is_empty()
         { return None; }
@@ -1430,10 +1449,8 @@ impl RowRecord {
         let mut fragments = 0..0;
         for (key, owner) in self.content.captured_view_slots() {
             if owner == self.context.owner || owners.contains(&owner) { return None; }
-            let mut reservations = frame.view_retention_records.iter().enumerate()
-                .filter(|(_, slot)| slot.key == key && slot.owner == owner && slot.record.is_none());
-            let (slot, _) = reservations.next()?;
-            if reservations.next().is_some() { return None; }
+            let slot = *reservations.get(&(key, owner))?;
+            if slot == usize::MAX { return None; }
             let fragment = frame.retained_scene_index.get(&owner)?.single_position()?;
             let segment = &frame.retained_scene_segments[fragment];
             if segment.scene_range != (self.paint.start.scene_index..self.paint.end.scene_index) {
@@ -1684,6 +1701,8 @@ impl Window {
         let mut fresh_mouse_end = 0;
         let mut fresh_marker = 0;
         let mut fresh_owner_offsets = Vec::new();
+        let mut entered_rows = Vec::new();
+        let fresh_reservations = structural_leaf.then(|| boundary_view_reservations(&fresh.view_retention_records));
         if structural_leaf {
             fresh_owner_offsets.push(0);
         }
@@ -1709,7 +1728,8 @@ impl Window {
                 let record = fresh.scroll_rows.rows.get(&(boundary.key, row))?;
                 record.static_boundary_checkpoints()?;
                 if structural_leaf {
-                    let (children, slots, fragments) = record.captured_coordinates(fresh)?;
+                    let (children, slots, fragments) =
+                        record.captured_coordinates(fresh, fresh_reservations.as_ref()?)?;
                     let start = *fresh_owner_offsets.last()?;
                     let end = start.checked_add(children.len())?;
                     let expected = start..end;
@@ -1717,6 +1737,7 @@ impl Window {
                         || children.iter().any(|&child| old.dispatch_tree.has_view_route(child))
                     { return None; }
                     fresh_owner_offsets.push(end);
+                    entered_rows.push(children);
                 }
                 let (_, local) = record.prepaint.layout_claims.as_ref()?;
                 let [claim_span] = local.prepaint_blocks() else { return None; };
@@ -1763,7 +1784,9 @@ impl Window {
                 || scoped_reads.states != actual_reads.states
             { return None; }
             row_reads.merge_replayed(&scoped_reads);
-            owner_reads.entry(binding.owner).or_default().merge_replayed(&scoped_reads);
+            if !structural_leaf {
+                owner_reads.entry(binding.owner).or_default().merge_replayed(&scoped_reads);
+            }
         }
         let current_text = self.text_system.layout_index();
         let (current_generation, current_lines, current_wrapped) = current_text.components();
@@ -1785,6 +1808,7 @@ impl Window {
         { return None; }
         let mut owner_retirements = FxHashMap::<crate::EntityId, FxHashMap<RowDependencyKey, usize>>::default();
         for boundary in &boundaries {
+            if structural_leaf { continue; }
             let owner = boundary.binding.owner;
             let retiring_counts = owner_retirements.entry(owner).or_default();
             for row in boundary.membership.delta.exited.iter().cloned().flatten() {
@@ -1803,26 +1827,40 @@ impl Window {
         // first retirement may build it; subsequent boundary adoptions
         // already maintain it in place. No surviving row union is needed.
         let mut prepared_reads = SmallVec::<[super::lifecycle::BoundaryRowReads; 4]>::new();
+        let mut routing = old.scroll_rows.notification_routing.borrow_mut();
         if structural_leaf {
             let boundary = boundaries.first()?;
             let owner = boundary.binding.owner;
             let mut entered_leaves = FxHashSet::default();
             let mut retired_leaves = Vec::new();
-            let mut entered_rows = Vec::new();
-            for row in boundary.membership.delta.entered.iter().cloned().flatten() {
-                let (children, _, _) = fresh.scroll_rows.rows.get(&(boundary.key, row))?.captured_coordinates(fresh)?;
-                for &child in &children {
+            // The scratch rows were certified in the native stream pass.
+            // Reuse their actual owner lists rather than resolving all
+            // reservation coordinates a second time.
+            for children in &entered_rows {
+                for &child in children {
                     if !entered_leaves.insert(child) { return None; }
                 }
-                entered_rows.push(children);
             }
             for row in boundary.membership.delta.exited.iter().cloned().flatten() {
-                let (children, _, _) = old.scroll_rows.rows.get(&(boundary.key, row))?.captured_coordinates(old)?;
+                let row_key = (boundary.key, row);
+                let record = old.scroll_rows.rows.get(&row_key)?;
+                // All old row coordinates were certified before executing
+                // any scratch callbacks; the committed Frame is unchanged.
+                let children: SmallVec<[crate::EntityId; 4]> =
+                    record.content.captured_view_slots().map(|(_, owner)| owner).collect();
+                if routing.cursor.is_none() {
+                    routing.build(&old.scroll_rows.rows, self.invalidator.row_notification_epoch());
+                }
                 for &child in &children {
-                    if retired_leaves.contains(&child) || old.scroll_rows.rows.iter().any(|(&(list, index), record)|
-                        !(list == boundary.key && index == row)
-                            && record.prepaint.reads.entities.binary_search(&child).is_ok())
-                    { return None; }
+                    let readers = routing.edges.get(&RowDependencyKey::Entity(child))?;
+                    // The captured owner is already proven to occur in
+                    // this row's reads. A second reader rejects retirement.
+                    if retired_leaves.contains(&child) || readers.len() != 1 {
+                        return None;
+                    }
+                    let mut exact = false;
+                    readers.visit(|reader| exact = reader == row_key);
+                    if !exact { return None; }
                     retired_leaves.push(child);
                     prepared_reads.push(self.invalidator.prepare_boundary_captured_owner(child, &children, None)?);
                 }
@@ -1858,10 +1896,7 @@ impl Window {
                 || reads.states.iter().any(|read| !child_states.states.contains(read))
             { return None; }
             prepared_reads.push(self.invalidator.prepare_boundary_leaf_parent(owner, &parent, &retired_leaves)?);
-            owner_reads.clear();
-            owner_retirements.clear();
         }
-        let mut routing = old.scroll_rows.notification_routing.borrow_mut();
         for &owner in owners {
             if structural_leaf { continue; }
             // A mixed owner can own both row reads and direct content.
@@ -2604,6 +2639,7 @@ impl Window {
         let mut leaf_slots: Option<(Range<usize>, Range<usize>, Vec<usize>)> = None;
         let leaf = !binding.buffered();
         if leaf && (!experimental_row_boundary_enabled() || binding.measurement().is_some()) { return None; }
+        let reservations = leaf.then(|| boundary_view_reservations(&frame.view_retention_records));
         for (index, row) in binding.captured.clone().enumerate() {
             let record = rows.rows.get(&(key, row))?;
             let marker = scene_start.checked_add(index)?;
@@ -2621,7 +2657,8 @@ impl Window {
                 return None;
             }
             if leaf {
-                let (owners, row_slots, row_fragments) = record.captured_coordinates(frame)?;
+                let (owners, row_slots, row_fragments) =
+                    record.captured_coordinates(frame, reservations.as_ref()?)?;
                 if let Some((slots, fragments, offsets)) = &mut leaf_slots {
                     if slots.end != row_slots.start || fragments.end != row_fragments.start {
                         return None;
@@ -4087,6 +4124,24 @@ mod scoped_row_tests {
             }
             assert!(window.test_present().is_accepted());
         });
+    }
+
+    #[test]
+    fn boundary_reservation_lookup_keeps_exact_owner_and_rejects_duplicates() {
+        use super::super::view_retention::ViewRecordSlot;
+        let first = crate::EntityId::from(1_u64);
+        let second = crate::EntityId::from(2_u64);
+        let slots = [
+            ViewRecordSlot { key: 7, owner: first, record: None },
+            ViewRecordSlot { key: 7, owner: second, record: None },
+            ViewRecordSlot { key: 9, owner: first, record: None },
+            ViewRecordSlot { key: 7, owner: first, record: None },
+        ];
+        let lookup = boundary_view_reservations(&slots);
+        assert_eq!(lookup.len(), 3);
+        assert_eq!(lookup[&(7, first)], usize::MAX);
+        assert_eq!(lookup[&(7, second)], 1);
+        assert_eq!(lookup[&(9, first)], 2);
     }
 
     #[test]
