@@ -340,6 +340,10 @@ impl<T> RecordPages<T> {
     }
 
     pub(crate) fn truncate(&mut self, len: usize) {
+        if len == 0 {
+            self.clear();
+            return;
+        }
         if len >= self.len { return; }
         while self.len > len {
             let tail = self.tail;
@@ -360,7 +364,36 @@ impl<T> RecordPages<T> {
         }
     }
 
-    pub(crate) fn clear(&mut self) { self.truncate(0); }
+    /// Retire all owners in the same reverse page order as truncation,
+    /// without rebalancing or refreshing aggregates for a dying tree.
+    /// Keep the native hash allocation and reusable construction pages.
+    pub(crate) fn clear(&mut self) {
+        if self.root == NIL { return; }
+        // Reserve the recycling table before detaching any owners.
+        // Traversal removes each descriptor exactly once.
+        self.spare.reserve(self.pages.len());
+        let root = self.root;
+        self.clear_subtree(root);
+        self.root = NIL;
+        self.tail = NIL;
+        self.tail_dirty = false;
+        self.len = 0;
+        self.live_capacity = 0;
+        debug_assert!(self.pages.is_empty());
+    }
+
+    fn clear_subtree(&mut self, id: Link) {
+        if id == NIL { return; }
+        let [left, right] = self.pages[&id].children;
+        self.clear_subtree(right);
+        let mut records = self.pages.remove(&id).expect("live retiring page").records;
+        records.clear();
+        if records.capacity() >= PAGE_SIZE {
+            self.spare_capacity += records.capacity();
+            self.spare.push(records);
+        }
+        self.clear_subtree(left);
+    }
 
     pub(crate) fn capacity(&self) -> usize {
         self.live_capacity + self.spare_capacity
@@ -712,6 +745,42 @@ mod tests {
         assert_capacity(&records);
         assert_eq!(records.remove_page(id).records, vec![-1]);
         assert_eq!(records.iter().copied().collect::<Vec<_>>(), (0..71).collect::<Vec<_>>());
+        assert_capacity(&records);
+    }
+
+    #[test]
+    fn bulk_clear_recycles_pages_and_preserves_reverse_page_retirement() {
+        struct OrderedDrop(usize, Rc<std::cell::RefCell<Vec<usize>>>);
+        impl Drop for OrderedDrop {
+            fn drop(&mut self) { self.1.borrow_mut().push(self.0); }
+        }
+        let drops = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut records: RecordPages<_> = (0..100).map(|i| OrderedDrop(i, drops.clone())).collect();
+        let first = records.identity(0).unwrap();
+        let capacity = records.capacity();
+        assert!(records.tail_dirty);
+        records.truncate(0);
+        let expected: Vec<_> = (96..100).chain(64..96).chain(32..64).chain(0..32).collect();
+        // Page retirement order is preserved; element drop order inside a
+        // Vec is not part of its contract.
+        let observed = drops.borrow();
+        let mut cursor = 0;
+        for count in [4, 32, 32, 32] {
+            let mut page = observed[cursor..cursor + count].to_vec();
+            page.sort_unstable();
+            assert_eq!(page, expected[cursor..cursor + count]);
+            cursor += count;
+        }
+        assert_eq!(observed.len(), expected.len());
+        drop(observed);
+        assert_eq!(records.root, NIL);
+        assert_eq!(records.tail, NIL);
+        assert!(!records.tail_dirty);
+        assert_eq!(records.capacity(), capacity);
+        assert_eq!(records.position(first), None);
+        assert_capacity(&records);
+        records.push(OrderedDrop(100, drops.clone()));
+        assert_ne!(records.identity(0), Some(first));
         assert_capacity(&records);
     }
 
