@@ -6,6 +6,9 @@ use std::{any::TypeId, mem, ops::Range, rc::Rc, sync::atomic::{AtomicU64, Orderi
 type Key = (GlobalElementId, TypeId);
 type Page = Rc<Vec<Option<Key>>>;
 
+mod directory;
+use directory::Directory;
+
 // Bound the amount of unrelated ownership retained by a shared subrange.
 const PAGE_LEN: usize = 64;
 
@@ -37,35 +40,40 @@ struct Block {
     identity: AccessIdentity,
     start: usize,
     len: usize,
-    end: usize,
 }
 
 impl Block {
-    fn begin(&self) -> usize { self.end - self.len }
     fn slice(&self, range: Range<usize>) -> Self {
-        debug_assert!(range.start >= self.begin() && range.end <= self.end);
-        Self { page: self.page.clone(), identity: self.identity.advance(range.start - self.begin()),
-            start: self.start + range.start - self.begin(),
-            len: range.len(), end: range.end }
+        debug_assert!(range.start < range.end && range.end <= self.len);
+        Self { page: self.page.clone(), identity: self.identity.advance(range.start),
+            start: self.start + range.start, len: range.len() }
     }
+
     fn keys(&self, range: Range<usize>) -> &[Option<Key>] {
         let Some(page) = &self.page else { return &[]; };
-        let start = self.start + range.start.max(self.begin()) - self.begin();
-        let end = self.start + range.end.min(self.end) - self.begin();
-        &page[start..end]
+        &page[self.start + range.start..self.start + range.end]
+    }
+
+    fn physically_adjacent(&self, next: &Self) -> bool {
+        match (&self.page, &next.page) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b) && self.start + self.len == next.start,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    fn contiguous_with(&self, next: &Self) -> bool {
+        self.identity.advance(self.len) == next.identity && self.physically_adjacent(next)
     }
 }
 
 #[derive(Default)]
 pub(in crate::window) struct StateAccessLog {
-    blocks: Vec<Block>,
+    blocks: Directory,
     pending: Vec<Option<Key>>,
     pending_identity: Option<AccessIdentity>,
     // One allocation per fresh writer; offsets are never rewound on truncate.
     next_identity: Option<AccessIdentity>,
-    // Structural edits may interleave writer instances. Ordinary builds
-    // stay ordered and can use the existing block directory for lookup.
-    unordered: bool,
     len: usize,
 }
 
@@ -93,8 +101,8 @@ impl StateAccessLog {
         if index >= pending_start {
             return Some(self.pending_identity?.advance(index - pending_start));
         }
-        let block = &self.blocks[self.blocks.partition_point(|block| block.end <= index)];
-        Some(block.identity.advance(index - block.begin()))
+        let (block, local) = self.blocks.locate(index)?;
+        Some(block.identity.advance(local))
     }
 
     pub(in crate::window) fn resolve_identity(&self, identity: AccessIdentity) -> Option<usize> {
@@ -107,15 +115,7 @@ impl StateAccessLog {
         {
             return Some(self.len - self.pending.len() + local);
         }
-        let resolve = |block: &Block| {
-            Some(block.begin() + offset(block.identity, block.len)?)
-        };
-        if self.unordered {
-            self.blocks.iter().find_map(resolve)
-        } else {
-            let index = self.blocks.partition_point(|block| block.identity <= identity);
-            self.blocks.get(index.checked_sub(1)?).and_then(resolve)
-        }
+        self.blocks.resolve(identity)
     }
 
     pub(in crate::window) fn capture_span(&self, range: Range<usize>) -> Option<AccessSpan> {
@@ -138,10 +138,8 @@ impl StateAccessLog {
         self.capture_span(range) == Some(span)
     }
 
-    fn blocks_in(&self, range: Range<usize>) -> &[Block] {
-        let start = self.blocks.partition_point(|block| block.end <= range.start);
-        let end = self.blocks.partition_point(|block| block.begin() < range.end);
-        &self.blocks[start..end.max(start)]
+    fn blocks_in(&self, range: Range<usize>) -> impl Iterator<Item = (usize, &Block)> {
+        self.blocks.range(range)
     }
 
     pub(in crate::window) fn keys(&self, range: Range<usize>) -> impl Iterator<Item = &Key> {
@@ -149,8 +147,10 @@ impl StateAccessLog {
         let pending_start = self.len - self.pending.len();
         let tail = &self.pending[range.start.saturating_sub(pending_start)
             ..range.end.saturating_sub(pending_start)];
-        self.blocks_in(range.clone()).iter()
-            .flat_map(move |block| block.keys(range.clone()))
+        self.blocks_in(range.clone())
+            .flat_map(move |(start, block)| {
+                block.keys(range.start.saturating_sub(start)..(range.end - start).min(block.len))
+            })
             .chain(tail.iter()).flatten()
     }
 
@@ -182,8 +182,8 @@ impl StateAccessLog {
         assert!(index < self.len);
         let pending_start = self.len - self.pending.len();
         if index >= pending_start { return self.pending[index - pending_start].as_ref(); }
-        let block = &self.blocks[self.blocks.partition_point(|block| block.end <= index)];
-        block.page.as_ref()?.get(block.start + index - block.begin())?.as_ref()
+        let (block, local) = self.blocks.locate(index)?;
+        block.page.as_ref()?.get(block.start + local)?.as_ref()
     }
 
     pub(in crate::window) fn push(&mut self, key: Option<Key>) {
@@ -231,43 +231,24 @@ impl StateAccessLog {
         let len = pending.len();
         let identity = self.pending_identity.take().expect("nonempty pending access run");
         self.len -= len;
-        self.append(Block { page: Some(Rc::new(pending)), identity, start: 0, len, end: self.len });
+        self.append(Block { page: Some(Rc::new(pending)), identity, start: 0, len });
     }
 
-    fn append(&mut self, mut block: Block) {
+    fn append(&mut self, block: Block) {
         self.len += block.len;
-        block.end = self.len;
-        if let Some(last) = self.blocks.last_mut() {
-            let contiguous = match (&last.page, &block.page) {
-                (Some(a), Some(b)) => Rc::ptr_eq(a, b) && last.start + last.len == block.start,
-                (None, None) => true,
-                _ => false,
-            };
-            let next = last.identity.advance(last.len);
-            if next > block.identity { self.unordered = true; }
-            if contiguous && next == block.identity {
-                last.len += block.len;
-                last.end = block.end;
-                return;
-            }
-        }
         self.blocks.push(block);
     }
 
     pub(in crate::window) fn share(&mut self, source: &Self, range: Range<usize>) {
         assert!(source.contains(range.clone()));
         if range.is_empty() { return; }
-        for block in source.blocks_in(range.clone()) {
-            let mut block = block.slice(range.start.max(block.begin())..range.end.min(block.end));
+        for (start, block) in source.blocks_in(range.clone()) {
+            let mut block = block.slice(range.start.saturating_sub(start)..(range.end - start).min(block.len));
             // A tiny fragment must not retain an almost entirely unused old
             // page. Pack it together with fresh accesses instead. Large or
             // contiguous fragments keep the zero-key-copy sharing path.
             let adjacent = self.pending.is_empty() && self.blocks.last().is_some_and(|last|
-                match (&last.page, &block.page) {
-                    (Some(a), Some(b)) => Rc::ptr_eq(a, b) && last.start + last.len == block.start,
-                    (None, None) => true,
-                    _ => false,
-                });
+                last.physically_adjacent(&block));
             if adjacent {
                 block.identity = self.allocate(block.len);
                 self.append(block);
@@ -307,16 +288,18 @@ impl StateAccessLog {
         }
         let mut result = Self::default();
         plan.visit_ranges(|source, range| {
-            let (source, entering) = match source {
-                super::SpliceSource::Retained => (self, false),
-                super::SpliceSource::Replacement => (replacement, true),
-            };
-            for block in source.blocks_in(range.clone()) {
-                let mut block = block.slice(range.start.max(block.begin())..range.end.min(block.end));
-                // Replacement ranges may be repeated or refer to self.
-                // Only retained old occurrences keep their identity.
-                if entering { block.identity = result.allocate(block.len); }
-                result.append(block);
+            match source {
+                super::SpliceSource::Retained => {
+                    result.blocks.append_slice(&self.blocks, range.clone());
+                    result.len += range.len();
+                }
+                super::SpliceSource::Replacement => {
+                    for (start, block) in replacement.blocks_in(range.clone()) {
+                        let mut block = block.slice(range.start.saturating_sub(start)..(range.end - start).min(block.len));
+                        block.identity = result.allocate(block.len);
+                        result.append(block);
+                    }
+                }
             }
         });
         debug_assert_eq!(result.len, plan.len());
@@ -332,38 +315,15 @@ impl StateAccessLog {
             return;
         }
         self.freeze();
-        let first = self.blocks.partition_point(|block| block.end <= range.start);
-        let end = self.blocks.partition_point(|block| block.begin() < range.end);
-        let mut replacement = smallvec::SmallVec::<[Block; 3]>::new();
-        let left = &self.blocks[first];
-        if left.begin() < range.start { replacement.push(left.slice(left.begin()..range.start)); }
-        // Cancel contents, not logical coordinates. Coalesce adjacent
-        // tombstones only when their original identities are consecutive.
-        for block in &self.blocks[first..end] {
-            let mut cancelled = block.slice(range.start.max(block.begin())..range.end.min(block.end));
-            cancelled.page = None;
-            cancelled.start = 0;
-            if let Some(last) = replacement.last_mut()
-                && last.page.is_none()
-                && last.identity.advance(last.len) == cancelled.identity
-            {
-                last.len += cancelled.len;
-                last.end = cancelled.end;
-            } else {
-                replacement.push(cancelled);
-            }
-        }
-        let right = &self.blocks[end - 1];
-        if range.end < right.end { replacement.push(right.slice(range.end..right.end)); }
-        self.blocks.splice(first..end, replacement);
+        self.blocks.cancel(range);
     }
 
     pub(in crate::window) fn move_to_end(&mut self, range: Range<usize>) {
         assert!(self.contains(range.clone()));
         if range.is_empty() { return; }
         self.freeze();
-        let blocks: smallvec::SmallVec<[Block; 4]> = self.blocks_in(range.clone()).iter()
-            .map(|block| block.slice(range.start.max(block.begin())..range.end.min(block.end)))
+        let blocks: smallvec::SmallVec<[Block; 4]> = self.blocks_in(range.clone())
+            .map(|(start, block)| block.slice(range.start.saturating_sub(start)..(range.end - start).min(block.len)))
             .collect();
         self.cancel(range);
         for mut block in blocks {
@@ -383,13 +343,7 @@ impl StateAccessLog {
         } else {
             self.pending.clear();
             self.pending_identity = None;
-            self.blocks.truncate(self.blocks.partition_point(|block| block.begin() < len));
-            if let Some(last) = self.blocks.last_mut() {
-                if last.end > len {
-                    last.len -= last.end - len;
-                    last.end = len;
-                }
-            }
+            self.blocks.truncate(len);
         }
         self.len = len;
     }
@@ -398,16 +352,7 @@ impl StateAccessLog {
         self.pending.clear();
         self.pending_identity = None;
         self.next_identity = None;
-        self.unordered = false;
-        for block in self.blocks.drain(..) {
-            if let Some(page) = block.page
-                && let Ok(mut keys) = Rc::try_unwrap(page)
-                && keys.capacity() > self.pending.capacity()
-            {
-                keys.clear();
-                self.pending = keys;
-            }
-        }
+        self.blocks.clear(&mut self.pending);
         self.len = 0;
     }
 
@@ -418,15 +363,13 @@ impl StateAccessLog {
     }
 
     pub(in crate::window) fn trim(&mut self, force: bool) {
-        if force || self.blocks.capacity() > self.blocks.len().max(4) * 4 {
-            self.blocks.shrink_to(self.blocks.len().max(if force { 0 } else { 4 }));
-        }
+        // Leaf slack is bounded; do not detach shared directories merely
+        // to trim them. Clear releases the native tree without a spare Vec.
         if force { self.pending.shrink_to_fit(); }
     }
 
-    pub(in crate::window) fn trim_for_reuse(&mut self, current: &Self) {
-        let target = current.blocks.len().max(4);
-        if self.blocks.capacity() > target * 4 { self.blocks.shrink_to(target); }
+    pub(in crate::window) fn trim_for_reuse(&mut self, _current: &Self) {
+        if self.pending.capacity() > PAGE_LEN { self.pending.shrink_to(PAGE_LEN); }
     }
 }
 
@@ -460,9 +403,9 @@ mod tests {
         let mut next = old.with_spliced_records(&replacement, &plan).unwrap();
         assert_eq!(next.len(), expected.len());
         assert!(next.pending.is_empty());
-        assert!(next.blocks.iter().all(|block| block.page.as_ref().is_none_or(|page|
-            old.blocks.iter().chain(replacement.blocks.iter())
-                .any(|source| source.page.as_ref().is_some_and(|source| Rc::ptr_eq(page, source))))));
+        assert!(next.blocks_in(0..next.len()).all(|(_, block)| block.page.as_ref().is_none_or(|page|
+            old.blocks_in(0..old.len()).chain(replacement.blocks_in(0..replacement.len()))
+                .any(|(_, source)| source.page.as_ref().is_some_and(|source| Rc::ptr_eq(page, source))))));
         for (index, expected) in expected.iter().enumerate() {
             assert_eq!(next.key(index), expected.as_ref());
         }
@@ -483,7 +426,7 @@ mod tests {
         source.freeze();
         let mut candidate = StateAccessLog::default();
         candidate.share(&source, 10..120);
-        assert!(Rc::ptr_eq(source.blocks[0].page.as_ref().unwrap(), candidate.blocks[0].page.as_ref().unwrap()));
+        assert!(Rc::ptr_eq(source.blocks.locate(0).unwrap().0.page.as_ref().unwrap(), candidate.blocks.locate(0).unwrap().0.page.as_ref().unwrap()));
         assert_eq!(candidate.keys(0..110).cloned().collect::<Vec<_>>(), (10..120).map(key).collect::<Vec<_>>());
         candidate.cancel(20..90);
         assert_eq!(candidate.len(), 110);
@@ -532,8 +475,8 @@ mod tests {
             assert_eq!(target.len(), i+1);
         }
         target.freeze();
-        assert_eq!(target.blocks.len(), 1);
-        assert!(Rc::ptr_eq(source.blocks[0].page.as_ref().unwrap(), target.blocks[0].page.as_ref().unwrap()));
+        assert_eq!(target.blocks_in(0..target.len()).count(), 1);
+        assert!(Rc::ptr_eq(source.blocks.locate(0).unwrap().0.page.as_ref().unwrap(), target.blocks.locate(0).unwrap().0.page.as_ref().unwrap()));
         assert_eq!(target.keys(0..PAGE_LEN).cloned().collect::<Vec<_>>(), (0..PAGE_LEN).map(key).collect::<Vec<_>>());
         target.cancel(3..5);
         assert_eq!(source.key(3), Some(&key(3)));
@@ -553,9 +496,9 @@ mod tests {
             target.share(&source, i * PAGE_LEN..i * PAGE_LEN + 1);
         }
         target.freeze();
-        assert_eq!(target.blocks.len(), 1);
-        assert_eq!(target.blocks[0].page.as_ref().unwrap().len(), 8);
-        assert!(source.blocks.iter().all(|block| Rc::strong_count(block.page.as_ref().unwrap()) == 1));
+        assert_eq!(target.blocks_in(0..target.len()).count(), 1);
+        assert_eq!(target.blocks.locate(0).unwrap().0.page.as_ref().unwrap().len(), 8);
+        assert!(source.blocks_in(0..source.len()).all(|(_, block)| Rc::strong_count(block.page.as_ref().unwrap()) == 1));
         assert_eq!(target.keys(0..8).cloned().collect::<Vec<_>>(),
             (0..8).map(|i| key(i * PAGE_LEN)).collect::<Vec<_>>());
     }
@@ -574,7 +517,7 @@ mod tests {
         let span = target.capture_span(0..2).unwrap();
         target.freeze();
         assert_eq!(target.resolve_span(span), Some(0..2));
-        assert_eq!(target.blocks.len(), 1);
+        assert_eq!(target.blocks_in(0..target.len()).count(), 1);
         target.cancel(0..1);
         assert_eq!(target.resolve_identity(first), Some(0));
         assert!(target.key(0).is_none());
@@ -614,6 +557,36 @@ mod tests {
         next.push(Some(key(500)));
         next.freeze();
         assert_eq!(next.resolve_identity(last), Some(134));
+    }
+
+    #[test]
+    fn persistent_directory_splices_share_stable_subtrees_and_prune_retired_identities() {
+        let mut old = StateAccessLog::default();
+        for i in 0..PAGE_LEN * 512 { old.push(Some(key(i))); }
+        old.freeze();
+        old.blocks.validate();
+        let stable = old.capture_span(20000..20080).unwrap();
+        let removed = old.logical_identity(17).unwrap();
+        let mut replacement = StateAccessLog::default();
+        for i in 0..5 { replacement.push(Some(key(40000+i))); }
+        replacement.freeze();
+        let plan = super::super::RecordSplicePlan::new(old.len(), 5, &[(16..19, 0..5)]).unwrap();
+        let mut next = old.with_spliced_records(&replacement, &plan).unwrap();
+        next.blocks.validate();
+        assert!(next.blocks.shared_nodes(&old.blocks) >= 32);
+        assert_eq!(next.resolve_span(stable), Some(20002..20082));
+        assert!(next.resolve_identity(removed).is_none());
+        assert_eq!(next.key(20002), Some(&key(20000)));
+        next.cancel(300..400);
+        next.blocks.validate();
+        assert!(next.blocks.shared_nodes(&old.blocks) >= 24);
+        assert_eq!(old.key(300), Some(&key(300)));
+        assert!(next.key(300).is_none());
+        next.truncate(21000);
+        next.blocks.validate();
+        assert_eq!(next.resolve_span(stable), Some(20002..20082));
+        old.clear();
+        assert_eq!(next.key(20002), Some(&key(20000)));
     }
 
     #[test]
