@@ -37,6 +37,61 @@ impl ScrollViews {
         }
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.views.is_empty() && self.viewport.is_none()
+    }
+
+    /// Only unchanged, independent captures can survive a row boundary.
+    /// The original native ranges must map as retained ranges, never as
+    /// enclosing edits; a nested or overlapping capture is not independent.
+    pub(super) fn prepare_boundary(
+        &self,
+        frame: &super::Frame,
+        maps: &super::frame::BoundaryIndexSplices<'_>,
+    ) -> Option<Vec<(u64, Range<PrepaintStateIndex>, Range<PaintIndex>)>> {
+        if self.viewport.is_some() { return None; }
+        let mut updates = Vec::new();
+        for (&key, view) in &self.views {
+            if !view.binding.sample_still_current()
+                || view.reads.iter().any(|read| read.status() != StateReadStatus::Unchanged)
+            {
+                return None;
+            }
+            let (prepaint, paint) = if let Some(records) = &view.content {
+                (&records.prepaint, &records.paint)
+            } else {
+                let slot = *frame.view_retentions.get(&key)?;
+                let entry = frame.view_retention_records.get(slot)?;
+                if entry.key != key || entry.owner != view.owner { return None; }
+                let record = entry.record.as_ref()?;
+                (&record.prepaint_range, &record.paint_range)
+            };
+            let next_prepaint = maps.retained_prepaint(prepaint)?;
+            let next_paint = maps.retained_paint(paint)?;
+            if view.content.is_some() && (&next_prepaint != prepaint || &next_paint != paint) {
+                updates.push((key, next_prepaint, next_paint));
+            }
+        }
+        Some(updates)
+    }
+
+    pub(super) fn adopt_boundary(
+        &mut self,
+        updates: Vec<(u64, Range<PrepaintStateIndex>, Range<PaintIndex>)>,
+    ) {
+        for (key, prepaint, paint) in updates {
+            let records = self.views.get_mut(&key).and_then(|view| view.content.as_mut())
+                .expect("validated independent scroll capture");
+            records.prepaint = prepaint;
+            records.paint = paint;
+        }
+    }
+
+    pub(super) fn boundary_samples_unchanged(&self) -> bool {
+        self.views.values().all(|view| view.binding.sample_still_current()
+            && view.reads.iter().all(|read| read.status() == StateReadStatus::Unchanged))
+    }
+
     pub(super) fn clear(&mut self) {
         self.viewport = None;
         self.views.clear();
@@ -499,7 +554,6 @@ impl Window {
                 // opt-in until native cross-platform regressions pass.
                 // The fixed-membership fast path above stays unchanged.
                 if matches!(outcome, Outcome::MissingCapture)
-                    && self.rendered_frame.scroll_views.views.is_empty()
                     && super::scroll_rows::experimental_row_boundary_enabled()
                     && self.try_commit_uniform_boundary(cx, started)
                 {

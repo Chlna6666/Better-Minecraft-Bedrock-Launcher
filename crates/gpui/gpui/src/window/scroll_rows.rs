@@ -1416,6 +1416,8 @@ impl Window {
         if self.next_frame.scene().len() != 0
             || self.next_frame.dispatch_tree.len() != 0
             || !self.next_frame.scroll_rows.rows.is_empty()
+            || !self.next_frame.scroll_views.is_empty()
+            || !self.rendered_frame.scroll_views.boundary_samples_unchanged()
             || !self.fast_layout.is_empty()
             || self.element_id_stack.len() != 0
             || !self.rendered_entity_stack.is_empty()
@@ -1520,7 +1522,7 @@ impl Window {
             let anchor = structural.then(|| self.next_frame.dispatch_tree.push_node());
             let claim_start = self.claim_log_len();
             let mut items = Vec::new();
-            for row in binding.captured.clone().filter(|row| !boundary.binding.captured.contains(row)) {
+            for row in boundary.membership.delta.entered.iter().cloned().flatten() {
                 let origin = binding.origin(row, membership.sampled, Point::default());
                 let item = builder.materialize(self, anchor?, row, &membership.visible, origin, &mut plan, cx)?;
                 items.push((row, item));
@@ -1581,6 +1583,7 @@ impl Window {
             || !self.next_frame.view_retention_records.is_empty()
             || !self.next_frame.retained_scene_segments.is_empty()
             || !self.next_frame.scroll_rows.row_placements.is_empty()
+            || !self.next_frame.scroll_views.is_empty()
             || !self.next_input_readers.borrow().is_empty()
         {
             return None;
@@ -1590,7 +1593,7 @@ impl Window {
         let old = &self.rendered_frame;
         let fresh = &self.next_frame;
         let entered_count = boundaries.iter().map(|boundary| {
-            boundary.membership.captured.clone().filter(|row| !boundary.binding.captured.contains(row)).count()
+            boundary.membership.delta.entered.iter().map(Range::len).sum::<usize>()
         }).sum::<usize>();
         if fresh.scroll_rows.rows.len() != entered_count
             || fresh.painter.len() != entered_count
@@ -1619,7 +1622,7 @@ impl Window {
                 fresh_dispatch_end = anchor.0.checked_add(1)?;
             }
             let viewport = builder.context.inherited.visual_content_mask;
-            for row in binding.captured.clone().filter(|row| !boundary.binding.captured.contains(row)) {
+            for row in boundary.membership.delta.entered.iter().cloned().flatten() {
                 let record = fresh.scroll_rows.rows.get(&(boundary.key, row))?;
                 record.static_boundary_checkpoints()?;
                 let (_, local) = record.prepaint.layout_claims.as_ref()?;
@@ -1883,6 +1886,7 @@ impl Window {
             state_prepaint_edits: Some(state_split), mouse: &mouse, ime: &ime,
             text: Some((generation, &lines, &wrapped)), text_prepaint_edits: Some((line_split, wrapped_split)),
         };
+        let scroll_view_updates = old.scroll_views.prepare_boundary(old, &maps)?;
         let attachments: Vec<_> = scratch.iter().filter_map(|(_, builder, anchor, _, _)|
             anchor.map(|anchor| (Some(anchor), builder.dispatch_parent))).collect();
         let input_domains: Vec<_> = boundaries.iter().zip(&all_domain_edits).map(|(boundary, edits)|
@@ -2065,7 +2069,7 @@ impl Window {
             let parent_index = builder.dispatch_parent.0;
             binding.builder.as_mut()?.dispatch_parent = crate::DispatchNodeId(
                 dispatch.retained_range(parent_index..parent_index.checked_add(1)?)?.start);
-            retired_keys.extend(old_range.clone().filter(|row| !new_range.contains(row)).map(|row| (key, row)));
+            retired_keys.extend(membership.delta.exited.iter().cloned().flatten().map(|row| (key, row)));
             let membership_slot = old.scroll_rows.membership.single_run(key)?.0;
             let domain_damage = domain_damage?;
             damage = Some(damage.map_or(domain_damage, |old| old.union(&domain_damage)));
@@ -2127,6 +2131,7 @@ impl Window {
                     || !boundary.binding.measurement_unchanged(&self.invalidator)
             })
             || self.rendered_frame.scene().revision != source_revision
+            || !self.rendered_frame.scroll_views.boundary_samples_unchanged()
             || self.focus != self.rendered_frame.focus
             || self.viewport_epoch != self.committed_epoch
             || self.scale_factor != self.committed_scale_factor
@@ -2151,6 +2156,7 @@ impl Window {
         let paint = candidate.paint.clone();
         let retired_records = candidate.adopt(&mut self.rendered_frame, &mut self.next_frame)
             .expect("validated exclusive Frame adoption");
+        self.rendered_frame.scroll_views.adopt_boundary(scroll_view_updates);
         let retired_rows = rows.adopt(&mut self.rendered_frame.scroll_rows,
             &mut self.next_frame.scroll_rows, self.invalidator.row_notification_epoch());
         self.mounted_scroll_routing.get_mut().reset_frame(self.rendered_frame.mounted_scroll_sources.len());
