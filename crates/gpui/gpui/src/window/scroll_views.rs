@@ -622,13 +622,13 @@ impl Window {
         if let Some(slot) = slot {
             let record = frame.view_retention_records[slot].record.as_ref().expect("validated view");
             let segment = frame.retained_scene_segments.get(record.scene_segments.end).ok_or(Outcome::Damage)?;
-            if segment.entity_id != view.owner || segment.scene_range != (marker..marker + 1)
+            if segment.entity_id != view.owner || segment.scene_range(frame.scene()) != Some(marker..marker + 1)
                 || segment.bounds != damage
             {
                 return Err(Outcome::Damage);
             }
         } else if frame.retained_scene_segments.iter().any(|segment| {
-            segment.scene_range.contains(&marker) && segment.bounds.intersect(&damage) != damage
+            segment.scene_range(frame.scene()).is_none_or(|range| range.contains(&marker) && segment.bounds.intersect(&damage) != damage)
         }) {
             return Err(Outcome::Damage);
         }

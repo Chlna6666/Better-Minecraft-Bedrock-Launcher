@@ -33,17 +33,63 @@ pub(crate) struct DeferredDraw {
     pub(super) paint_range: Range<PaintIndex>,
 }
 
+/// Production fragments own a single relative span. Synthetic unit
+/// fixtures without a Scene can still exercise the ownership transaction.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum FragmentSceneSpan {
+    Relative(crate::scene::RelativeSceneSpan),
+    #[cfg(test)]
+    Fixture(Range<usize>),
+}
+
+impl FragmentSceneSpan {
+    fn resolve(&self, scene: &Scene) -> Option<Range<usize>> {
+        match self {
+            Self::Relative(span) => scene.paint_operations.resolve_span(*span),
+            #[cfg(test)]
+            Self::Fixture(range) => Some(range.clone()),
+        }
+    }
+
+    fn capture(scene: &Scene, range: Range<usize>) -> Option<Self> {
+        // A real damage fragment is nonempty. For an empty synthetic
+        // checkpoint choose the preceding occurrence, not the moving end.
+        scene.paint_operations.relative_span(range, crate::scene::SceneBoundaryAffinity::After)
+            .map(Self::Relative)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RetainedSceneSegment {
     pub(crate) bounds: Bounds<ScaledPixels>,
-    pub(crate) scene_range: Range<usize>,
+    pub(super) scene_span: FragmentSceneSpan,
     pub(crate) entity_id: EntityId,
     next_for_entity: Option<RecordId>,
 }
 
 impl RetainedSceneSegment {
-    pub(crate) fn new(entity_id: EntityId, bounds: Bounds<ScaledPixels>, scene_range: Range<usize>) -> Self {
-        Self { entity_id, bounds, scene_range, next_for_entity: None }
+    pub(crate) fn from_scene(entity_id: EntityId, bounds: Bounds<ScaledPixels>, scene: &Scene, range: Range<usize>) -> Option<Self> {
+        Some(Self { entity_id, bounds, scene_span: FragmentSceneSpan::capture(scene, range)?, next_for_entity: None })
+    }
+
+    pub(crate) fn scene_range(&self, scene: &Scene) -> Option<Range<usize>> {
+        self.scene_span.resolve(scene)
+    }
+
+    pub(super) fn projected_span(&self, scene: &Scene, range: Range<usize>, retained: bool) -> Option<FragmentSceneSpan> {
+        #[cfg(test)]
+        if matches!(&self.scene_span, FragmentSceneSpan::Fixture(_)) {
+            return Some(FragmentSceneSpan::Fixture(range));
+        }
+        if retained && self.scene_range(scene).as_ref() == Some(&range) {
+            return Some(self.scene_span.clone());
+        }
+        FragmentSceneSpan::capture(scene, range)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(entity_id: EntityId, bounds: Bounds<ScaledPixels>, range: Range<usize>) -> Self {
+        Self { entity_id, bounds, scene_span: FragmentSceneSpan::Fixture(range), next_for_entity: None }
     }
 }
 
@@ -779,7 +825,7 @@ impl BoundaryRecordCandidate<'_> {
     ) -> Option<()> {
         if old.scene().revision != self.source_revision { return None; }
         self.views = Some(super::view_retention::BoundaryViewRecords::prepare(
-            old, replacement, maps, engine, domains, structural_leaf,
+            old, replacement, &self.paint.scene, maps, engine, domains, structural_leaf,
         )?);
         Some(())
     }

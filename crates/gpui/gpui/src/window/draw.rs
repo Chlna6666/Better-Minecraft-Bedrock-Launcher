@@ -47,12 +47,15 @@ fn for_each_changed_fragment_count_bounds(
         if previous.bounds != current.bounds {
             return false;
         }
+        let (Some(current_range), Some(previous_range)) =
+            (current.scene_range(current_scene), previous.scene_range(previous_scene))
+        else { return false; };
         let mut changed = false;
         crate::paint::for_each_changed_bounds(
             current_scene,
-            current.scene_range.clone(),
+            current_range,
             previous_scene,
-            previous.scene_range.clone(),
+            previous_range,
             |_| changed = true,
         ) && !changed
     }
@@ -86,13 +89,19 @@ fn for_each_changed_fragment_count_bounds(
     // Scene::bounds_for_range includes isolated blur groups and filter margins;
     // empty paint fragments do not contribute pixel damage.
     for fragment in &previous_segments[prefix..previous_segments.len() - suffix] {
-        if let Some(bounds) = previous_scene.bounds_for_range(fragment.scene_range.clone()) {
-            visit(bounds);
+        match fragment.scene_range(previous_scene) {
+            Some(range) => {
+                if let Some(bounds) = previous_scene.bounds_for_range(range) { visit(bounds); }
+            }
+            None => visit(fragment.bounds),
         }
     }
     for fragment in &current_segments[prefix..current_segments.len() - suffix] {
-        if let Some(bounds) = current_scene.bounds_for_range(fragment.scene_range.clone()) {
-            visit(bounds);
+        match fragment.scene_range(current_scene) {
+            Some(range) => {
+                if let Some(bounds) = current_scene.bounds_for_range(range) { visit(bounds); }
+            }
+            None => visit(fragment.bounds),
         }
     }
 }
@@ -802,11 +811,15 @@ impl Window {
                     .segments(&self.rendered_frame.retained_scene_segments)
                     .zip(current.segments(&self.next_frame.retained_scene_segments))
                     .all(|(previous_segment, current_segment)| {
+                        let (Some(current_range), Some(previous_range)) = (
+                            current_segment.scene_range(self.next_frame.scene()),
+                            previous_segment.scene_range(self.rendered_frame.scene()),
+                        ) else { return false; };
                         crate::paint::for_each_changed_bounds(
                             self.next_frame.scene(),
-                            current_segment.scene_range.clone(),
+                            current_range,
                             self.rendered_frame.scene(),
-                            previous_segment.scene_range.clone(),
+                            previous_range,
                             |bounds| dirty_region.push(bounds),
                         )
                     })
@@ -1263,7 +1276,7 @@ mod fragment_count_damage_tests {
             content_mask: crate::ContentMask::new(bounds),
             ..Quad::default()
         });
-        RetainedSceneSegment::new(EntityId::from(1_u64), bounds, start..scene.len())
+        RetainedSceneSegment::from_scene(EntityId::from(1_u64), bounds, scene, start..scene.len()).unwrap()
     }
 
     #[test]

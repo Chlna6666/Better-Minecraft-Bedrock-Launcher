@@ -101,6 +101,14 @@ fn append<I: Copy>(
 }
 
 impl Frame {
+    pub(in crate::window) fn record_retained_scene_segment(
+        &mut self, entity: EntityId, bounds: Bounds<ScaledPixels>, range: Range<usize>,
+    ) {
+        let segment = RetainedSceneSegment::from_scene(entity, bounds, self.scene(), range)
+            .expect("retained fragment belongs to the root paint stream");
+        self.push_retained_scene_segment(segment);
+    }
+
     pub(in crate::window) fn push_retained_scene_segment(&mut self, mut segment: RetainedSceneSegment) {
         let index = self.retained_scene_segments.len();
         // A replayed fragment may have an old frame-local link. Only the
@@ -121,15 +129,16 @@ impl Frame {
 /// enclosing fragment beyond the damage it already covers.
 pub(in crate::window) fn project_retained_segment(
     segment: &RetainedSceneSegment,
+    source: &Scene,
     scene: &RecordSplicePlan,
     enclosing: Option<(&Range<usize>, Bounds<ScaledPixels>)>,
 ) -> Option<Range<usize>> {
     match enclosing {
         Some((edits, damage)) => {
             if segment.bounds.intersect(&damage) != damage { return None; }
-            scene.enclosing_edit_span(segment.scene_range.clone(), edits.clone())
+            scene.enclosing_edit_span(segment.scene_range(source)?, edits.clone())
         }
-        None => scene.retained_span(segment.scene_range.clone()),
+        None => scene.retained_span(segment.scene_range(source)?),
     }
 }
 
@@ -139,7 +148,7 @@ pub(in crate::window) fn project_retained_segment(
 #[allow(dead_code)]
 pub(in crate::window) struct SegmentSplice<'a> {
     owners: RecordOwnerSplice<'a, RetainedSceneSegment>,
-    coordinates: Vec<(usize, Range<usize>)>,
+    spans: Vec<(usize, FragmentSceneSpan)>,
     links: Vec<(usize, Option<usize>)>,
     affected: FxHashSet<EntityId>,
     index: FxHashMap<EntityId, Entry<usize>>,
@@ -147,13 +156,14 @@ pub(in crate::window) struct SegmentSplice<'a> {
 
 #[allow(dead_code)]
 impl<'a> SegmentSplice<'a> {
+    #[cfg(test)]
     pub(in crate::window) fn prepare(
         old: &mut Frame,
         replacement: &Frame,
         fragments: &'a RecordSplicePlan,
         scene: &RecordSplicePlan,
     ) -> Option<Self> {
-        Self::prepare_scoped(old, replacement, fragments, scene, &[])
+        Self::prepare_scoped(old, replacement, fragments, scene, &Scene::default(), &[])
     }
 
     /// Enclosing proofs are keyed by the exact old fragment position,
@@ -164,6 +174,7 @@ impl<'a> SegmentSplice<'a> {
         replacement: &Frame,
         fragments: &'a RecordSplicePlan,
         scene: &RecordSplicePlan,
+        target: &Scene,
         enclosing: &[(usize, Range<usize>, Bounds<ScaledPixels>)],
     ) -> Option<Self> {
         if enclosing.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
@@ -175,7 +186,7 @@ impl<'a> SegmentSplice<'a> {
         let owners = RecordOwnerSplice::prepare(
             fragments, &mut old.retained_scene_segments, &replacement.retained_scene_segments,
         )?;
-        let mut coordinates = Vec::new();
+        let mut spans = Vec::new();
         let mut affected = FxHashSet::default();
         for range in fragments.edited_ranges(false) {
             affected.extend(old.retained_scene_segments.range(range).map(|segment| segment.entity_id));
@@ -186,26 +197,35 @@ impl<'a> SegmentSplice<'a> {
             if !valid {
                 return;
             }
-            let (segments, retained) = match source {
-                SpliceSource::Retained => (&old.retained_scene_segments, true),
-                SpliceSource::Replacement => (&replacement.retained_scene_segments, false),
+            let (frame, retained) = match source {
+                SpliceSource::Retained => (&*old, true),
+                SpliceSource::Replacement => (replacement, false),
             };
+            let segments = &frame.retained_scene_segments;
             let start = range.start;
             for (offset, segment) in segments.range(range).enumerate() {
                 let source_index = start + offset;
                 let mapped = if retained {
                     let proof = enclosing.binary_search_by_key(&source_index, |(position, _, _)| *position)
                         .ok().map(|index| (&enclosing[index].1, enclosing[index].2));
-                    project_retained_segment(segment, scene, proof)
+                    project_retained_segment(segment, frame.scene(), scene, proof)
                 } else {
-                    scene.replacement_span(segment.scene_range.clone())
+                    segment.scene_range(frame.scene()).and_then(|range| scene.replacement_span(range))
                 };
                 let Some(mapped) = mapped else {
                     valid = false;
                     return;
                 };
-                if mapped != segment.scene_range {
-                    coordinates.push((position, mapped));
+                let Some(span) = segment.projected_span(target, mapped, retained) else {
+                    valid = false;
+                    return;
+                };
+                if span != segment.scene_span {
+                    if spans.try_reserve(1).is_err() {
+                        valid = false;
+                        return;
+                    }
+                    spans.push((position, span));
                 }
                 // A coordinate-only scene change does not affect the
                 // fragment table's entity links. Only membership or a
@@ -259,7 +279,7 @@ impl<'a> SegmentSplice<'a> {
         }
         let added = index.keys().filter(|entity| !old.retained_scene_index.contains_key(*entity)).count();
         old.retained_scene_index.try_reserve(added).ok()?;
-        Some(Self { owners, coordinates, links, affected, index })
+        Some(Self { owners, spans, links, affected, index })
     }
 
     /// Publish records and destination links together. Retired fragments
@@ -269,8 +289,8 @@ impl<'a> SegmentSplice<'a> {
             &mut old.retained_scene_segments,
             &mut replacement.retained_scene_segments,
         );
-        for (position, range) in self.coordinates {
-            old.retained_scene_segments[position].scene_range = range;
+        for (position, span) in self.spans {
+            old.retained_scene_segments[position].scene_span = span;
         }
         for (position, next) in self.links {
             let next = next.map(|position| old.retained_scene_segments.identity(position)

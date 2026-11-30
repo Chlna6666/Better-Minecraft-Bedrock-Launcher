@@ -2486,7 +2486,7 @@ impl Window {
         }
         let structure = if let Some((slot_plan, fragment_plan)) = &structural_plans {
             Some(super::view_retention::ViewStructureSplice::prepare(
-                &mut self.rendered_frame, &self.next_frame, slot_plan, fragment_plan, &scene,
+                &mut self.rendered_frame, &self.next_frame, slot_plan, fragment_plan, &scene, &candidate.paint.scene,
                 &slot_ancestors, &fragment_ancestors, &enclosing_fragments,
             )?)
         } else { None };
@@ -3712,8 +3712,7 @@ impl Window {
             }
             self.fold_view_bounds(range.clone(), Some(bounds));
             for (owner, owner_bounds) in owners {
-                self.next_frame.push_retained_scene_segment(super::RetainedSceneSegment::new(
-                    owner, owner_bounds, range.clone()));
+                self.next_frame.record_retained_scene_segment(owner, owner_bounds, range.clone());
             }
         }
     }
