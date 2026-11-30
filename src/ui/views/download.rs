@@ -702,10 +702,7 @@ impl Render for DownloadPageView {
                         (s.levilauncher_modal_open, s.game_dialog.is_some())
                     });
                 if mod_modal_open {
-                    cx.update_global(|s: &mut DownloadPageState, _cx| {
-                        s.levilauncher_modal_open = false;
-                        s.levilauncher_selected_mod = None;
-                    });
+                    mod_install::dismiss_modal(cx);
                 } else if game_dialog_open {
                     dismiss_game_dialog(cx);
                 } else if cx.global::<DownloadPageState>().tab == DownloadTab::ResourcePack {
@@ -931,10 +928,7 @@ pub fn render_download_overlay(
 
     if levilauncher_modal_open && let Some(mod_entry) = levilauncher_selected_mod {
         let dismiss_fn = Rc::new(|cx: &mut App| {
-            cx.update_global(|s: &mut DownloadPageState, _cx| {
-                s.levilauncher_modal_open = false;
-                s.levilauncher_selected_mod = None;
-            });
+            mod_install::dismiss_modal(cx);
         });
 
         return Some(

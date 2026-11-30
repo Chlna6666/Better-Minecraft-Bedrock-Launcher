@@ -623,7 +623,8 @@ pub(super) fn render_detail_modal_content(
         .as_ref()
         .and_then(|path| targets.iter().position(|target| &target.path == path))
         .unwrap_or(0);
-    let selected_target = targets.get(selected_target_index);
+    let selected_target = selected_target_path.as_ref()
+        .and_then(|path| targets.get(selected_target_index).filter(|target| &target.path == path));
     let versions = selected_target.map_or_else(Vec::new, |target| {
         super::mod_install::compatible_releases(mod_entry, target.loader_version.as_ref())
     });
@@ -637,7 +638,16 @@ pub(super) fn render_detail_modal_content(
     let variant = selected_target.and_then(|target| {
         crate::core::levilamina::client_variant_for_loader(mod_entry, &current_ver, target.loader_version.as_ref())
     });
-    let deps = variant.map(|variant| variant.dependencies.clone()).unwrap_or_default();
+    let empty_dependencies = std::collections::HashMap::new();
+    let deps = variant.map_or(&empty_dependencies, |variant| &variant.dependencies);
+    let registration = selected_target.and_then(|target| target.registrations.as_ref())
+        .and_then(|records| variant.and_then(|variant| records.iter().find(|record| record.variant == variant.label)));
+    let install_label = match registration {
+        Some(record) if record.version == current_ver => t!("LeviLaminaMods.reinstall"),
+        Some(record) if crate::core::levilamina::compare_version_desc(&current_ver, &record.version).is_lt() => t!("LeviLaminaMods.update"),
+        Some(_) => t!("LeviLaminaMods.downgrade"),
+        None => t!("common.install"),
+    };
     let unsupported_format = mod_entry.release_formats.get(&current_ver).is_some_and(|format| !matches!(*format, 3 | 4));
 
     let mut version_options: Vec<DropdownOption> = Vec::with_capacity(versions.len());
@@ -668,6 +678,7 @@ pub(super) fn render_detail_modal_content(
                 let ver_str = ver.clone();
                 cx.update_global(|s: &mut DownloadPageState, _cx| {
                     s.levilauncher_selected_version = SharedString::from(ver_str);
+                    s.levilauncher_install_error = None;
                 });
             }
         },
@@ -695,7 +706,7 @@ pub(super) fn render_detail_modal_content(
     let target_select = Dropdown::new(
         "mod-modal-target-dropdown",
         colors,
-        px(260.),
+        px(300.),
         target_label,
         target_options,
         selected_target_index,
@@ -722,282 +733,149 @@ pub(super) fn render_detail_modal_content(
     .rounded(px(crate::ui::theme::tokens::radius::SM))
     .into_any_element();
 
-    let header = div()
-        .w_full()
-        .p(px(20.))
-        .border_b_1()
-        .border_color(Hsla {
-            a: 0.08,
-            ..colors.border
+    let header = div().w_full().flex_none().px(px(20.)).py(px(14.))
+        .border_b_1().border_color(Hsla { a: 0.12, ..colors.border })
+        .flex().items_center().gap(px(12.))
+        .child(if mod_entry.avatar_url.trim().is_empty() {
+            fallback_icon(colors)
+        } else {
+            img(mod_entry.avatar_url.clone()).size(px(44.)).flex_none()
+                .rounded(px(crate::ui::theme::tokens::radius::SM))
+                .object_fit(ObjectFit::Cover).into_any_element()
         })
-        .flex()
-        .items_start()
-        .justify_between()
-        .child(
-            div()
-                .flex()
-                .items_start()
-                .gap(px(16.))
-                .child(if !mod_entry.avatar_url.trim().is_empty() {
-                    img(mod_entry.avatar_url.clone())
-                        .w(px(52.))
-                        .h(px(52.))
-                        .rounded(px(crate::ui::theme::tokens::radius::SM))
-                        .object_fit(ObjectFit::Cover)
-                        .into_any_element()
-                } else {
-                    div()
-                        .w(px(52.))
-                        .h(px(52.))
-                        .rounded(px(crate::ui::theme::tokens::radius::SM))
-                        .bg(Hsla {
-                            a: 0.1,
-                            ..colors.accent
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg()
-                                .path(lucide_gpui::icon!(layers))
-                                .size(px(26.))
-                                .text_color(colors.accent),
-                        )
-                        .into_any_element()
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(17.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(colors.text_primary)
-                                .child(mod_name),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(colors.text_muted)
-                                .child(mod_id.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(12.))
-                                .pt(px(2.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .child(
-                                            svg()
-                                                .path(lucide_gpui::icon!(star))
-                                                .size(px(13.))
-                                                .text_color(colors.accent),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(colors.text_secondary)
-                                                .child(t!(
-                                                    "LeviLaminaMods.stars",
-                                                    count = &mod_stars
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(colors.text_muted)
-                                        .child(t!("LeviLaminaMods.updated", date = &mod_updated)),
-                                ),
-                        ),
-                ),
-        )
-        .child(
-            IconButton::new("mod-modal-header-close", lucide_gpui::icon!(x))
-                .icon_color(colors.text_muted)
-                .w(px(28.))
-                .h(px(28.))
-                .on_click(|_ev, _window, cx| {
-                    cx.update_global(|s: &mut DownloadPageState, _cx| {
-                        s.levilauncher_modal_open = false;
-                        s.levilauncher_selected_mod = None;
-                    });
-                }),
-        );
+        .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(3.))
+            .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD)
+                .text_color(colors.text_primary).overflow_hidden().text_ellipsis().child(mod_name))
+            .child(div().text_size(px(11.)).text_color(colors.text_muted)
+                .overflow_hidden().text_ellipsis().child(mod_id.clone())))
+        .child(IconButton::new("mod-modal-header-close", lucide_gpui::icon!(x))
+            .icon_color(colors.text_muted).w(px(28.)).h(px(28.))
+            .on_click(|_, _, cx| super::mod_install::dismiss_modal(cx)));
 
-    let body = div()
-        .flex_1()
-        .overflow_y_scrollbar()
-        .p(px(20.))
-        .flex()
-        .flex_col()
-        .gap(px(16.))
-        .when(!mod_entry.author.is_empty() || !mod_entry.license.is_empty(), |element| {
-            let metadata = [
-                (!mod_entry.author.is_empty()).then(|| format!("{}: {}", t!("CurseForge.author"), mod_entry.author)),
-                (!mod_entry.license.is_empty()).then(|| format!("{}: {}", t!("AboutSection.dependencies.license"), mod_entry.license)),
-            ].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-            element.child(div().text_size(px(12.)).text_color(colors.text_secondary).child(metadata))
-        })
-        .child(
-            div()
-                .p(px(12.))
-                .rounded(px(crate::ui::theme::tokens::radius::MD))
-                .bg(Hsla {
-                    a: 0.04,
-                    ..colors.text_primary
-                })
-                .text_size(px(13.))
-                .text_color(colors.text_primary)
-                .line_height(px(19.))
-                .child(if mod_desc.trim().is_empty() {
-                    t!("LeviLaminaMods.no_description").to_string()
-                } else {
-                    mod_desc
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_primary)
-                        .child(t!("LeviLaminaMods.version_dependencies")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(colors.text_muted)
-                                .child(t!("LeviLaminaMods.select_version")),
-                        )
-                        .child(version_select),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_primary)
-                        .child(t!("LeviLaminaMods.install_to_game")),
-                )
-                .child(target_select)
-                .children(install_error.map(|error| {
-                    div()
-                        .text_size(px(12.))
-                        .text_color(colors.danger)
-                        .child(error)
-                        .into_any_element()
-                })),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors.text_muted)
-                        .child(t!("LeviLaminaMods.dependencies")),
-                )
-                .child(render_dependencies_list(colors, &deps, i18n))
-                .when(unsupported_format, |element| {
-                    element.child(div().text_size(px(12.)).text_color(colors.danger).child(t!("LeviLaminaMods.unsupported_manifest")))
-                }),
-        );
+    let mut overview = div().flex_1().min_w(px(0.)).min_h(px(0.))
+        .flex().flex_col().gap(px(10.))
+        .child(section_title(colors, t!("LeviLaminaMods.overview")))
+        .child(div().text_size(px(13.)).line_height(px(19.)).text_color(colors.text_primary)
+            .child(if mod_desc.trim().is_empty() {
+                t!("LeviLaminaMods.no_description").to_string()
+            } else { mod_desc }))
+        .child(info_row(colors, t!("LeviLaminaMods.column_stars"), mod_stars.to_string()))
+        .child(info_row(colors, t!("LeviLaminaMods.column_downloads"), mod_entry.downloads.to_string()))
+        .child(info_row(colors, t!("LeviLaminaMods.column_updated"), mod_updated))
+        .when(!mod_entry.author.is_empty(), |element| element.child(
+            info_row(colors, t!("CurseForge.author"), mod_entry.author.clone())
+        ))
+        .when(!mod_entry.license.is_empty(), |element| element.child(
+            info_row(colors, t!("AboutSection.dependencies.license"), mod_entry.license.clone())
+        ))
+        .when(!mod_entry.game_versions.is_empty(), |element| element.child(
+            info_row(colors, t!("LeviLaminaMods.column_name"), mod_entry.game_versions.join(" · "))
+        ))
+        .when(!mod_entry.tags.is_empty(), |element| element.child(
+            div().flex().flex_wrap().gap(px(5.)).children(mod_entry.tags.iter().map(|tag| {
+                div().px(px(6.)).py(px(2.)).text_size(px(11.)).text_color(colors.text_muted)
+                    .bg(Hsla { a: 0.04, ..colors.text_primary })
+                    .rounded(px(crate::ui::theme::tokens::radius::XS)).child(tag.clone())
+            }))
+        ));
+    if !mod_entry.readmes.is_empty() {
+        overview = overview.child(info_row(colors, SharedString::from("README"),
+            mod_entry.readmes.iter().map(|readme| readme.file.as_str()).collect::<Vec<_>>().join(" · ")));
+    }
+    let installed_label = match (selected_target, registration) {
+        (Some(_), Some(record)) => format!("v{} · {}", record.version,
+            if record.enabled { t!("LeviLaminaMods.enabled") } else { t!("LeviLaminaMods.disabled") }),
+        (Some(target), None) if target.registrations.is_some() => t!("LeviLaminaMods.not_registered").to_string(),
+        _ => t!("LeviLaminaMods.status_unknown").to_string(),
+    };
+    let mut configuration = div().w(px(342.)).flex_none().min_h(px(0.))
+        .flex().flex_col().gap(px(10.)).pl(px(16.))
+        .border_l_1().border_color(Hsla { a: 0.12, ..colors.border })
+        .child(section_title(colors, t!("LeviLaminaMods.install_configuration")))
+        .child(div().text_size(px(12.)).text_color(colors.text_muted).child(t!("LeviLaminaMods.install_to_game")))
+        .child(target_select)
+        .child(info_row(colors, t!("LeviLaminaMods.installed_version"), installed_label))
+        .child(div().text_size(px(12.)).text_color(colors.text_muted).child(t!("LeviLaminaMods.select_version")))
+        .child(version_select);
+    if let Some(target) = selected_target {
+        configuration = configuration
+            .child(info_row(colors, SharedString::from("Minecraft"), target.game_version.clone()))
+            .child(info_row(colors, SharedString::from("LeviLamina"), target.loader_version.clone()))
+            .child(div().text_size(px(11.)).text_color(colors.text_muted)
+                .child(target.path.clone()));
+    }
+    if let Some(variant) = variant {
+        configuration = configuration.child(info_row(colors, t!("LeviLaminaMods.variant"),
+            if variant.label.is_empty() { t!("LeviLaminaMods.default_variant").to_string() } else { format!("#{}", variant.label) }));
+    }
+    if let Some(format) = mod_entry.release_formats.get(&current_ver) {
+        configuration = configuration.child(info_row(colors, SharedString::from("Lip"), format!("Format {format} · win-x64")));
+    }
+    configuration = configuration
+        .child(section_title(colors, t!("LeviLaminaMods.dependencies")))
+        .child(render_dependencies_list(colors, deps, i18n))
+        .when(unsupported_format, |element| element.child(
+            div().text_size(px(12.)).text_color(colors.danger).child(t!("LeviLaminaMods.unsupported_manifest"))
+        ))
+        .children(install_error.map(|error| div().text_size(px(12.)).text_color(colors.danger).child(error)));
+
+    let body = div().flex_1().min_h(px(0.)).overflow_y_scrollbar().px(px(20.)).py(px(14.))
+        .child(div().w_full().flex().items_start().gap(px(16.)).child(overview).child(configuration));
 
     let install_mod_id = variant.map(|variant| format!("{mod_id}#{}", variant.label)).unwrap_or_default();
     let install_mod_version = current_ver.clone();
-    let can_install =
-        !install_busy && !targets_loading && !unsupported_format && variant.is_some() && !current_ver.is_empty();
-    let footer = div()
-        .px(px(20.))
-        .py(px(14.))
-        .border_t_1()
-        .border_color(Hsla {
-            a: 0.08,
-            ..colors.border
-        })
-        .bg(Hsla {
-            a: 0.02,
-            ..colors.surface
-        })
-        .flex()
-        .items_center()
-        .justify_end()
-        .gap(px(10.))
-        .child(
-            Button::new("mod-modal-close")
-                .label(t!("common.close"))
-                .bg(Hsla {
-                    a: 0.08,
-                    ..colors.text_primary
-                })
-                .text_color(colors.text_primary)
-                .on_click(|_ev, _window, cx| {
-                    cx.update_global(|s: &mut DownloadPageState, _cx| {
-                        s.levilauncher_modal_open = false;
-                        s.levilauncher_selected_mod = None;
-                    });
-                }),
-        )
-        .child(
-            Button::new("mod-modal-install")
-                .label(if install_busy {
-                    t!("LeviLaminaMods.installing")
-                } else {
-                    t!("common.install")
-                })
-                .bg(colors.accent)
-                .text_color(colors.btn_primary_text)
-                .opacity(if can_install { 1.0 } else { 0.5 })
-                .on_click(move |_ev, _window, cx| {
-                    if can_install {
-                        start_mod_install(cx, install_mod_id.clone(), install_mod_version.clone());
-                    }
-                }),
-        );
+    let expected_path = selected_target.map(|target| target.path.clone());
+    let can_install = !install_busy && !targets_loading && !unsupported_format
+        && variant.is_some() && selected_target.is_some() && !current_ver.is_empty();
+    let footer = div().flex_none().px(px(20.)).py(px(12.))
+        .border_t_1().border_color(Hsla { a: 0.12, ..colors.border })
+        .flex().items_center().gap(px(10.))
+        .child(div().flex_1().min_w(px(0.)).text_size(px(11.)).text_color(colors.text_muted)
+            .child(t!("LeviLaminaMods.install_task_hint")))
+        .child(crate::ui::components::button::secondary_button(colors, "mod-modal-close", t!("common.close"))
+            .on_click(|_, _, cx| super::mod_install::dismiss_modal(cx)))
+        .child(Button::new("mod-modal-install")
+            .label(if install_busy { t!("LeviLaminaMods.installing") } else { install_label })
+            .bg(colors.accent).text_color(colors.btn_primary_text)
+            .opacity(if can_install { 1. } else { 0.45 })
+            .on_click(move |_, _, cx| {
+                if can_install {
+                    start_mod_install(cx, install_mod_id.clone(), install_mod_version.clone(), expected_path.as_ref());
+                }
+            }));
 
-    div()
-        .w(px(540.))
-        .max_h(px(560.))
-        .bg(colors.surface)
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1()
-        .border_color(colors.border)
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .child(header)
-        .child(body)
-        .child(footer)
+    div().w(px(780.)).max_w(relative(0.94)).max_h(relative(0.92))
+        .bg(colors.surface).rounded(px(crate::ui::theme::tokens::radius::SM))
+        .border_1().border_color(colors.border).flex().flex_col().overflow_hidden()
+        .child(header).child(body).child(footer)
 }
 
-fn start_mod_install(cx: &mut App, package_id: String, version: String) {
-    let _i18n = cx.global::<I18n>().clone();
+fn section_title(colors: &ThemeColors, label: SharedString) -> Div {
+    div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
+        .text_color(colors.text_primary).child(label)
+}
+
+fn info_row(colors: &ThemeColors, label: SharedString, value: impl Into<SharedString>) -> Div {
+    div().w_full().flex().items_start().gap(px(10.))
+        .child(div().flex_none().text_size(px(11.)).text_color(colors.text_muted).child(label))
+        .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(colors.text_primary).child(value.into()))
+}
+
+fn start_mod_install(cx: &mut App, package_id: String, version: String, expected_path: Option<&SharedString>) {
+    let valid = cx.read_global(|state: &DownloadPageState, _| {
+        state.levilauncher_modal_open && !state.levilauncher_install_busy
+            && !state.levilauncher_install_targets_loading
+            && state.levilauncher_install_target_path.as_ref() == expected_path
+            && state.levilauncher_selected_version.as_ref() == version.as_str()
+            && state.levilauncher_selected_mod.as_ref().is_some_and(|entry| {
+                state.levilauncher_install_targets.iter().find(|target| Some(&target.path) == expected_path)
+                    .and_then(|target| crate::core::levilamina::client_variant_for_loader(entry, &version, target.loader_version.as_ref()))
+                    .is_some_and(|variant| package_id == format!("{}#{}", entry.package_id, variant.label))
+            })
+    });
+    if !valid {
+        return;
+    }
     if version.trim().is_empty() {
         cx.update_global(|state: &mut DownloadPageState, _cx| {
             state.levilauncher_install_error = Some(t!("LeviLaminaMods.no_version"));
@@ -1027,13 +905,7 @@ fn start_mod_install(cx: &mut App, package_id: String, version: String) {
         version,
     };
     match crate::core::levilamina::start_install(request) {
-        Ok(_handle) => {
-            cx.update_global(|state: &mut DownloadPageState, _cx| {
-                state.levilauncher_install_busy = false;
-                state.levilauncher_modal_open = false;
-                state.levilauncher_selected_mod = None;
-            });
-        }
+        Ok(_handle) => super::mod_install::dismiss_modal(cx),
         Err(error) => {
             cx.update_global(|state: &mut DownloadPageState, _cx| {
                 state.levilauncher_install_busy = false;
@@ -1059,11 +931,11 @@ fn render_dependencies_list(
     let mut list = div()
         .flex()
         .flex_col()
-        .gap(px(4.))
-        .max_h(px(180.))
-        .overflow_y_scrollbar();
+        .gap(px(4.));
 
-    for (dep_name, dep_req) in deps {
+    let mut ordered = deps.iter().collect::<Vec<_>>();
+    ordered.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    for (dep_name, dep_req) in ordered {
         list = list.child(
             div()
                 .flex()
@@ -1080,6 +952,7 @@ fn render_dependencies_list(
                     div()
                         .text_size(px(12.))
                         .text_color(colors.text_primary)
+                        .flex_1().min_w(px(0.))
                         .child(dep_name.clone()),
                 )
                 .child(

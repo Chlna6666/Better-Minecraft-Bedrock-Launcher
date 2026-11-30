@@ -117,6 +117,9 @@ pub(crate) struct LeviLaminaModInstallTarget {
     pub(crate) game_version: SharedString,
     pub(crate) loader_version: SharedString,
     pub(crate) label: SharedString,
+    /// None means the local registration query failed; an empty vector
+    /// means no registered variant of this project was found.
+    pub(crate) registrations: Option<Vec<crate::core::levilamina::PackageRegistration>>,
 }
 
 #[derive(Clone, Debug)]
