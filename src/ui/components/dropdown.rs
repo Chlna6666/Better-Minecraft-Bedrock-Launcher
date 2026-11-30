@@ -750,7 +750,6 @@ impl RenderOnce for Dropdown {
             dropdown = ?id,
             "dropdown trigger render"
         );
-        let options = Rc::new(options);
         let selected_index = normalize_selected_index(selected_index, options.len());
 
         let state = window.use_keyed_state(id.clone(), cx, |_, _| DropdownState {
@@ -765,8 +764,6 @@ impl RenderOnce for Dropdown {
 
         let parent_view_id = window.current_view();
         let owner_window_id = window.window_handle().window_id().as_u64();
-        let scroll_id: SharedString = SharedString::from(format!("dropdown-scroll-{:?}", id));
-
         let snapshot = state.read(cx);
         let phase = snapshot.phase;
         let trigger_bounds = snapshot.trigger_bounds.clone();
@@ -894,6 +891,7 @@ impl RenderOnce for Dropdown {
             return trigger;
         }
 
+        let scroll_id: SharedString = SharedString::from(format!("dropdown-scroll-{:?}", id));
         let (scroll_bound_generation, open_generation, menu_scroll_handle) = {
             let snapshot = state.read(cx);
             (
@@ -922,15 +920,20 @@ impl RenderOnce for Dropdown {
         // element_offset again here; doing so double-translates dropdowns rendered inside
         // deferred/modal subtrees and can move the popup outside the visible modal.
         let window_size = window.bounds().size;
-        let cached_width = state
+        // The measurement and overlay share one immutable option snapshot.
+        // Closed triggers allocate neither an Rc option owner nor a scroll id.
+        let cached = state
             .read(cx)
             .label_measurement
             .as_ref()
-            .and_then(|cache| cache.cached_width(window, &options));
-        let widest_label = cached_width.unwrap_or_else(|| {
+            .and_then(|cache| cache.cached(window, &options));
+        let (options, widest_label) = cached.unwrap_or_else(|| {
+            let measurement = measurement::LabelMeasurement::measure(window, options);
+            let snapshot = measurement.snapshot();
             state.update(cx, |state, _| {
-                measurement::LabelMeasurement::width(&mut state.label_measurement, window, &options)
-            })
+                state.label_measurement = Some(measurement);
+            });
+            snapshot
         });
         let menu_width = desired_dropdown_menu_width(widest_label, width, window_size.width);
         let max_h = px(MENU_MAX_HEIGHT);
@@ -1012,7 +1015,8 @@ impl RenderOnce for Dropdown {
                         || active.menu_h != overlay_snapshot.menu_h
                         || active.width != overlay_snapshot.width
                         || active.selected_index != overlay_snapshot.selected_index
-                        || active.options != overlay_snapshot.options
+                        || (!Rc::ptr_eq(&active.options, &overlay_snapshot.options)
+                            && active.options != overlay_snapshot.options)
                         || active.trigger_bounds != overlay_snapshot.trigger_bounds
                 }
                 (true, None) => true,

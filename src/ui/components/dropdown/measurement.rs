@@ -9,35 +9,29 @@ pub(super) struct LabelMeasurement {
 }
 
 impl LabelMeasurement {
-    pub(super) fn width(
-        cache: &mut Option<Self>,
-        window: &Window,
-        options: &Rc<Vec<DropdownOption>>,
-    ) -> Pixels {
+    pub(super) fn measure(window: &Window, options: Vec<DropdownOption>) -> Self {
         let font = Self::measurement_font(window);
-        if let Some(measurement) = cache {
-            if measurement.matches(&font, options) {
-                return measurement.width;
-            }
-        }
         let width = options.iter().fold(px(0.0), |widest, option| {
             widest.max(measure_label(window, &font, &option.label))
         });
-        *cache = Some(Self {
+        Self {
             font,
-            options: options.clone(),
+            options: Rc::new(options),
             width,
-        });
-        width
+        }
     }
 
-    pub(super) fn cached_width(
+    pub(super) fn cached(
         &self,
         window: &Window,
         options: &[DropdownOption],
-    ) -> Option<Pixels> {
+    ) -> Option<(Rc<Vec<DropdownOption>>, Pixels)> {
         self.matches(&Self::measurement_font(window), options)
-            .then_some(self.width)
+            .then(|| self.snapshot())
+    }
+
+    pub(super) fn snapshot(&self) -> (Rc<Vec<DropdownOption>>, Pixels) {
+        (Rc::clone(&self.options), self.width)
     }
 
     fn measurement_font(window: &Window) -> Font {
@@ -92,6 +86,9 @@ mod tests {
             options: Rc::new(vec!["first".into(), "second".into()]),
             width: px(42.0),
         };
+        let (options, width) = measurement.snapshot();
+        assert!(Rc::ptr_eq(&options, &measurement.options));
+        assert_eq!(width, px(42.0));
         assert!(measurement.matches(&font, &["first".into(), "second".into()]));
         assert!(!measurement.matches(&font, &["other".into(), "second".into()]));
         assert!(!measurement.matches(&font, &["second".into(), "first".into()]));
