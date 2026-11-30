@@ -12,6 +12,8 @@ struct Node {
     len: usize,
     slots: usize,
     height: u8,
+    // All logical identities are consecutive and in stream order.
+    dense: bool,
     min: AccessIdentity,
     max: AccessIdentity,
     kind: Kind,
@@ -29,13 +31,15 @@ impl Node {
         let len = items.iter().map(|item| item.len).sum();
         let min = items.iter().map(|item| item.identity).min().unwrap();
         let max = items.iter().map(|item| item.identity.advance(item.len - 1)).max().unwrap();
-        Rc::new(Self { len, slots: items.capacity(), height: 1, min, max, kind: Kind::Leaf(items) })
+        let dense = items.windows(2).all(|pair| pair[0].identity.advance(pair[0].len) == pair[1].identity);
+        Rc::new(Self { len, slots: items.capacity(), height: 1, dense, min, max, kind: Kind::Leaf(items) })
     }
 
     fn branch(left: Tree, right: Tree) -> Tree {
         Rc::new(Self {
             len: left.len + right.len, slots: left.slots + right.slots + 1,
             height: 1 + left.height.max(right.height),
+            dense: left.dense && right.dense && left.max.advance(1) == right.min,
             min: left.min.min(right.min), max: left.max.max(right.max),
             kind: Kind::Branch(left, right),
         })
@@ -141,12 +145,14 @@ impl Node {
             Kind::Leaf(items) => {
                 self.len = items.iter().map(|item| item.len).sum();
                 self.slots = items.capacity();
+                self.dense = items.windows(2).all(|pair| pair[0].identity.advance(pair[0].len) == pair[1].identity);
                 self.min = items.iter().map(|item| item.identity).min().unwrap();
                 self.max = items.iter().map(|item| item.identity.advance(item.len - 1)).max().unwrap();
             }
             Kind::Branch(left, right) => {
                 self.len = left.len + right.len;
                 self.slots = left.slots + right.slots + 1;
+                self.dense = left.dense && right.dense && left.max.advance(1) == right.min;
                 self.min = left.min.min(right.min);
                 self.max = left.max.max(right.max);
             }
@@ -181,8 +187,26 @@ impl Node {
         }
     }
 
+    fn identity_at(&self, index: usize) -> Option<AccessIdentity> {
+        if index >= self.len { return None; }
+        if self.dense { return Some(self.min.advance(index)); }
+        match &self.kind {
+            Kind::Leaf(_) => {
+                let (item, local) = self.locate(index)?;
+                Some(item.identity.advance(local))
+            }
+            Kind::Branch(left, right) => {
+                if index < left.len { left.identity_at(index) } else { right.identity_at(index - left.len) }
+            }
+        }
+    }
+
     fn resolve(&self, id: AccessIdentity, base: usize) -> Option<usize> {
         if id < self.min || id > self.max { return None; }
+        if self.dense {
+            debug_assert_eq!(id.instance, self.min.instance);
+            return Some(base + (id.offset - self.min.offset));
+        }
         match &self.kind {
             Kind::Leaf(items) => {
                 let mut pos = base;
@@ -197,6 +221,40 @@ impl Node {
             }
             Kind::Branch(left, right) => left.resolve(id, base)
                 .or_else(|| right.resolve(id, base + left.len)),
+        }
+    }
+
+    // A dense logical interval needs only one tombstone descriptor,
+    // regardless of how many physical key pages it used to own.
+    fn append_cancelled(&self, range: Range<usize>, output: &mut Directory) {
+        if range.is_empty() { return; }
+        debug_assert!(range.end <= self.len);
+        if self.dense {
+            output.push(Block { page: None, identity: self.min.advance(range.start), start: 0, len: range.len() });
+            return;
+        }
+        match &self.kind {
+            Kind::Leaf(items) => {
+                let mut start = 0;
+                for item in items {
+                    let end = start + item.len;
+                    let a = start.max(range.start);
+                    let b = end.min(range.end);
+                    if a < b {
+                        output.push(Block { page: None, identity: item.identity.advance(a - start), start: 0, len: b - a });
+                    }
+                    if end >= range.end { break; }
+                    start = end;
+                }
+            }
+            Kind::Branch(left, right) => {
+                if range.start < left.len {
+                    left.append_cancelled(range.start..range.end.min(left.len), output);
+                }
+                if range.end > left.len {
+                    right.append_cancelled(range.start.saturating_sub(left.len)..range.end - left.len, output);
+                }
+            }
         }
     }
 
@@ -232,6 +290,7 @@ impl Directory {
     pub(super) fn last(&self) -> Option<&Block> { Some(self.0.as_ref()?.last()) }
     pub(super) fn locate(&self, index: usize) -> Option<(&Block, usize)> { self.0.as_ref()?.locate(index) }
     pub(super) fn resolve(&self, id: AccessIdentity) -> Option<usize> { self.0.as_ref()?.resolve(id, 0) }
+    pub(super) fn identity_at(&self, index: usize) -> Option<AccessIdentity> { self.0.as_ref()?.identity_at(index) }
 
     pub(super) fn push(&mut self, item: Block) {
         if let Some(root) = self.0.as_mut() {
@@ -264,13 +323,10 @@ impl Directory {
     pub(super) fn cancel(&mut self, range: Range<usize>) {
         let mut result = Self::default();
         result.append_slice(self, 0..range.start);
-        // Only the cancelled interval is enumerated. Keep logical IDs
-        // and coalesce compatible tombstones, but drop physical keys.
-        for (start, item) in self.range(range.clone()) {
-            let mut block = item.slice(range.start.saturating_sub(start)..(range.end - start).min(item.len));
-            block.page = None;
-            block.start = 0;
-            result.push(block);
+        // Skip entire consecutive identity subtrees, even if their key
+        // payload spans thousands of physical pages.
+        if let Some(root) = &self.0 {
+            root.append_cancelled(range.clone(), &mut result);
         }
         result.append_slice(self, range.end..self.len());
         *self = result;
@@ -327,6 +383,7 @@ impl Directory {
                 Kind::Leaf(items) => {
                     assert!(!items.is_empty() && items.len() <= LEAF_LIMIT);
                     assert_eq!(node.height, 1);
+                    assert_eq!(node.dense, items.windows(2).all(|pair| pair[0].identity.advance(pair[0].len) == pair[1].identity));
                     assert_eq!(node.len, items.iter().map(|item| item.len).sum::<usize>());
                     assert_eq!(node.slots, items.capacity());
                     assert_eq!(node.min, items.iter().map(|item| item.identity).min().unwrap());
@@ -335,6 +392,7 @@ impl Directory {
                 Kind::Branch(a, b) => {
                     assert!(a.height.abs_diff(b.height) <= 1);
                     assert_eq!(node.height, 1 + a.height.max(b.height));
+                    assert_eq!(node.dense, a.dense && b.dense && a.max.advance(1) == b.min);
                     assert_eq!(node.len, a.len + b.len);
                     assert_eq!(node.slots, a.slots + b.slots + 1);
                     assert_eq!(node.min, a.min.min(b.min));

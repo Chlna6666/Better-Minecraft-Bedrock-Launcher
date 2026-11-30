@@ -101,8 +101,7 @@ impl StateAccessLog {
         if index >= pending_start {
             return Some(self.pending_identity?.advance(index - pending_start));
         }
-        let (block, local) = self.blocks.locate(index)?;
-        Some(block.identity.advance(local))
+        self.blocks.identity_at(index)
     }
 
     pub(in crate::window) fn resolve_identity(&self, identity: AccessIdentity) -> Option<usize> {
@@ -557,6 +556,21 @@ mod tests {
         next.push(Some(key(500)));
         next.freeze();
         assert_eq!(next.resolve_identity(last), Some(134));
+    }
+
+    #[test]
+    fn dense_identity_subtree_cancels_to_one_tombstone_without_retiring_ids() {
+        let mut source = StateAccessLog::default();
+        for _ in 0..PAGE_LEN * 128 { source.push(None); }
+        source.freeze();
+        let span = source.capture_span(0..source.len()).unwrap();
+        let last = source.logical_identity(source.len() - 1).unwrap();
+        source.cancel(0..source.len());
+        source.blocks.validate();
+        assert_eq!(source.blocks_in(0..source.len()).count(), 1);
+        assert!(source.blocks.locate(0).unwrap().0.page.is_none());
+        assert_eq!(source.resolve_span(span), Some(0..source.len()));
+        assert_eq!(source.resolve_identity(last), Some(source.len() - 1));
     }
 
     #[test]
