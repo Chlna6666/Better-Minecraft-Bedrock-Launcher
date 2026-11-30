@@ -10,7 +10,7 @@ are no longer part of the main UI path.
 
 > Platform status: Windows 10/11 is the primary supported platform. Linux is in testing
 > (GDK games can run through Proton/Wine, but Xbox achievements and presence are incomplete).
-> macOS is not supported now or in the planned future.
+> macOS support is in the planning and technical specification phase; application support is not yet available.
 
 ## Status
 
@@ -19,6 +19,7 @@ are no longer part of the main UI path.
 | UI | Native GPUI, no WebView |
 | Primary platform | Windows 10 / Windows 11 |
 | Linux | Testing: Proton/Wine GDK launch works; achievements/presence incomplete |
+| macOS | Planning and technical specification phase; application support not yet available |
 | Rendering | GPUI nova-gfx path: DX11, DX12, Vulkan, OpenGL 4.5 on Windows (default DX11); Vulkan + OpenGL on Linux (default Vulkan) |
 | Plugins | WASM sandbox, plugin API `1.0.0`, manifest schema `1` |
 | License | GPL-3.0 |

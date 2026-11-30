@@ -170,8 +170,9 @@ channels. MERS alpha represents subsurface scattering, not opacity, and must not
 - Windows default build: DX11 (target dependency) + DX12 + Vulkan + OpenGL; the application
   default backend is `dx11` and can be changed in settings.
 - Linux: Vulkan (default) + OpenGL 4.5; Wayland/X11 is selected by the gpui platform layer.
-- macOS: not supported by the application; gpui keeps Metal code as a target-platform
-  implementation only.
+- macOS: application support is in the planning and technical specification phase and is not
+  yet available; GPUI maintains its Metal target implementation, which does not imply that
+  the launcher or GDK game launch is available.
 - WebGL is a stub and `gfx-metal` still has unimplemented offscreen paths; see each crate README.
 
 ## 6. Runtime and threading

@@ -189,7 +189,7 @@ platform input -> gpui window/entity update
 - Windows 默认构建：DX11（target 依赖）+ DX12 + Vulkan + OpenGL；应用默认后端 `dx11`，
   可在设置中切换。
 - Linux：Vulkan（默认）+ OpenGL 4.5；Wayland/X11 由 gpui 平台层选择。
-- macOS：应用不支持；gpui 的 Metal 代码仅作为目标平台实现维护。
+- macOS：应用支持处于规划与技术规范设计阶段，尚未提供；gpui 的 Metal 代码作为目标平台实现维护，不代表启动器或 GDK 游戏已可用。
 - WebGL 后端为 stub，`gfx-metal` 的离屏路径仍有未实现能力，详见各 crate README。
 
 ## 5. 运行时与线程

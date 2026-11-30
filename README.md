@@ -11,7 +11,7 @@ Minecraft Bedrock Edition 桌面启动器。当前版本已经从 Tauri / WebVie
 
 > 当前状态：Windows 是主要支持平台；Linux 的 GDK 游戏启动链路处于测试阶段，已经可以
 > 通过 Proton / Wine 正常运行 GDK 游戏，但 Xbox 成就、在线状态等在线能力仍存在问题。
-> macOS 现在和后续都不在支持计划内。
+> macOS 支持处于规划与技术规范设计阶段，目前尚未提供应用支持。
 
 ## 项目状态
 
@@ -20,6 +20,7 @@ Minecraft Bedrock Edition 桌面启动器。当前版本已经从 Tauri / WebVie
 | UI 框架 | GPUI 原生界面，非 WebView |
 | 主要平台 | Windows 10 / Windows 11（主要支持平台） |
 | Linux | 测试阶段：支持通过 Proton / Wine 运行 GDK 游戏；成就、在线状态等不完整 |
+| macOS | 规划与技术规范设计阶段，尚未提供应用支持 |
 | Minecraft 版本类型 | UWP、GDK，含正式版 / 预览版 / 教育版相关分支 |
 | 渲染后端 | GPUI nova-gfx 路径，Windows 提供 DX11、DX12、Vulkan、OpenGL 4.5，默认 DX11；Linux 提供 Vulkan、OpenGL 4.5，默认 Vulkan |
 | 插件系统 | WASM 沙箱插件，API 版本 `1.0.0` |
@@ -45,7 +46,7 @@ Minecraft Bedrock Edition 桌面启动器。当前版本已经从 Tauri / WebVie
 | BMCBL 托管账号的新版本云存档 | ⚠️ 不可用 | 新版本游戏的云存档不支持；系统本地账号走微软官方登录路径 |
 | 插件工具 | ✅ Windows / 🧪 Linux | 启用插件注册页面后显示「工具」入口 |
 | WASM 插件 | ✅ Windows / 🧪 Linux | 沙箱插件、页面/窗口注入、权限和任务能力 |
-| macOS | ❌ 不支持 | 当前及后续都不在支持计划内 |
+| macOS | 📋 规划阶段 | 正在制定技术规范，尚未提供可用的启动器与 GDK 游戏启动支持 |
 
 ### 登录、账号与在线服务限制
 

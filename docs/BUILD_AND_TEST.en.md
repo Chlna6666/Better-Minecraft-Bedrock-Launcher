@@ -50,14 +50,14 @@ default = ["gpui-windows-dx12", "gpui-windows-vulkan", "gpui-opengl"]
 ```
 
 Target-specific gpui dependencies provide the platform baseline: `nova-gfx-dx11` on Windows,
-`nova-gfx-vulkan` (plus Wayland/X11) on Linux, and `nova-gfx-metal` on macOS (the application
-does not support macOS).
+`nova-gfx-vulkan` (plus Wayland/X11) on Linux, and `nova-gfx-metal` on macOS (application support is in the planning and
+technical specification phase and is not yet available).
 
 | Platform | Included by default | Default backend | Optional |
 | --- | --- | --- | --- |
 | Windows | DX11 + DX12 + Vulkan + OpenGL | DX11 | switch to any compiled backend in settings |
 | Linux | Vulkan + OpenGL 4.5 | Vulkan | `gpui-opengl` is enabled by default |
-| macOS | Metal | — | not supported by the application |
+| macOS | Metal | — | application support planned; technical specification phase |
 
 `--no-default-features` keeps only the target-specific backend (Windows: DX11; Linux: Vulkan);
 re-enable features as needed:

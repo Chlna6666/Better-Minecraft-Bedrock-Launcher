@@ -49,13 +49,13 @@ default = ["gpui-windows-dx12", "gpui-windows-vulkan", "gpui-opengl"]
 ```
 
 target 专属 gpui 依赖负责各平台的基础后端：Windows 为 `nova-gfx-dx11`，Linux 为
-`nova-gfx-vulkan`（同时启用 Wayland/X11），macOS 为 `nova-gfx-metal`（应用不支持 macOS）。
+`nova-gfx-vulkan`（同时启用 Wayland/X11），macOS 为 `nova-gfx-metal`（macOS 应用支持处于规划与技术规范设计阶段，尚未提供）。
 
 | 平台 | 默认包含 | 默认首选后端 | 可选 |
 | --- | --- | --- | --- |
 | Windows | DX11 + DX12 + Vulkan + OpenGL | DX11 | 设置中切换任意已编译后端 |
 | Linux | Vulkan + OpenGL 4.5 | Vulkan | `gpui-opengl` 已默认启用 |
-| macOS | Metal | — | 应用不提供支持 |
+| macOS | Metal | — | 应用支持处于规划与技术规范设计阶段，尚未提供 |
 
 `--no-default-features` 只保留 target 专属后端（Windows：DX11；Linux：Vulkan），
 可按需重新打开：
