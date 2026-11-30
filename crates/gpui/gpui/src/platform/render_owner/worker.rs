@@ -549,6 +549,19 @@ impl Entry {
         {
             return;
         }
+        // An early compositor callback is not a reason to poll the swapchain,
+        // arm a resource continuation or report a deferred GPU submission.
+        // A real producer packet or readiness continuation takes precedence.
+        #[cfg(not(target_os = "windows"))]
+        if self.scene.is_none()
+            && self.ready_registration.load(Ordering::Acquire) == 0
+            && !self.ready_poll_required
+            && self.schedule.defer_animation_until(
+                Instant::now(), self.renderer.autonomous_animation_deadline(),
+            )
+        {
+            return;
+        }
         // Claim a due retry only after the queue/visibility guards accepted
         // this attempt. The native-callback guard above still needs to see it.
         self.schedule.begin_submission_retry(now);
@@ -603,15 +616,18 @@ impl Entry {
     #[cfg(any(test, not(target_os = "windows")))]
     fn update_schedule(&mut self, retry: bool, submitted: bool) {
         let pending = self.scene.is_some() || self.renderer.has_active_presentation_animations();
+        let now = Instant::now();
+        let waiting = self.ready_registration.load(Ordering::Acquire) != 0
+            || (!submitted && self.schedule.is_retrying_submission()
+                && (self.ready_poll_required || self.renderer.has_submission_retry()));
         self.schedule.after_frame(
-            Instant::now(),
-            pending && retry,
-            self.ready_registration.load(Ordering::Acquire) != 0
-                || (!submitted && self.schedule.is_retrying_submission()
-                    && (self.ready_poll_required || self.renderer.has_submission_retry())),
-            self.renderer.presentation_deadline(),
-            submitted,
+            now, pending && retry, waiting,
+            self.renderer.presentation_deadline(), submitted,
         );
+        #[cfg(not(target_os = "windows"))]
+        if pending && retry && !waiting && !self.ready_poll_required && self.scene.is_none() {
+            self.schedule.defer_animation_until(now, self.renderer.autonomous_animation_deadline());
+        }
     }
 
     fn present_scene(&mut self) -> Result<bool> {

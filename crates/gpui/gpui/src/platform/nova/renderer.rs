@@ -1435,6 +1435,19 @@ impl NovaRenderer {
         }
     }
 
+    /// A clean active Scene with exclusively interval-limited tracks can
+    /// sleep without waiting for an otherwise unnecessary native callback.
+    /// Pending producer packets must never use this animation-only gate.
+    #[cfg(not(target_os = "windows"))]
+    pub(crate) fn autonomous_animation_deadline(&self) -> Option<Instant> {
+        if self.pending_presentation_packet.is_some() || self.has_submission_retry() {
+            return None;
+        }
+        let packet = self.active_presentation_packet.as_ref()?;
+        packet.animation_sample_deadline()?;
+        packet.active_animation_presentation_deadline()
+    }
+
     #[cfg(any(test, not(target_os = "windows")))]
     pub(crate) fn presentation_deadline(&self) -> Option<Instant> {
         if let Some(packet) = self.pending_presentation_packet.as_ref() {

@@ -155,6 +155,22 @@ impl Schedule {
         self.submission_deadline.is_some()
     }
 
+    /// A discrete animation is already phase-aligned by its native Scene.
+    /// Arm the existing owner wait, including immediately after submission,
+    /// instead of relying on a second compositor callback to discover it.
+    #[cfg(any(test, not(target_os = "windows")))]
+    pub(super) fn defer_animation_until(&mut self, now: Instant, deadline: Option<Instant>) -> bool {
+        if !self.native_callbacks || !self.is_enabled() {
+            return false;
+        }
+        let Some(deadline) = deadline.filter(|deadline| *deadline > now) else {
+            return false;
+        };
+        self.deadline = Some(deadline);
+        self.retry_delay = Duration::ZERO;
+        true
+    }
+
     #[cfg(any(test, not(target_os = "windows")))]
     pub(super) fn after_frame(
         &mut self,

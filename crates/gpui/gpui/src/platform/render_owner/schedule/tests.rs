@@ -89,6 +89,28 @@ fn native_callbacks_wait_after_submission_and_respect_explicit_limits() {
 }
 
 #[test]
+fn discrete_animation_arms_absolute_wait_after_native_submission() {
+    let now = Instant::now();
+    let deadline = now + Duration::from_millis(500);
+    let mut schedule = Schedule::default();
+    schedule.set_native_callbacks();
+    schedule.set_native_visible(true);
+    schedule.after_frame(now, true, false, None, true);
+    assert_eq!(schedule.deadline(), None);
+    assert!(schedule.defer_animation_until(now, Some(deadline)));
+    assert_eq!(schedule.deadline(), Some(deadline));
+    // A compositor callback between edges cannot restart the interval.
+    assert!(schedule.defer_animation_until(now + Duration::from_millis(17), Some(deadline)));
+    assert_eq!(schedule.deadline(), Some(deadline));
+    assert!(!schedule.defer_animation_until(deadline, Some(deadline)));
+    // Fence retirement remains independent and may wake sooner.
+    schedule.retry_work(now, false, true, None);
+    assert_eq!(schedule.deadline(), Some(now + Duration::from_millis(4)));
+    schedule.set_native_visible(false);
+    assert!(!schedule.defer_animation_until(now, Some(deadline)));
+}
+
+#[test]
 fn deferred_native_acquire_backs_off_and_stops_on_hide_or_completion() {
     let now = Instant::now();
     let mut schedule = Schedule::default();

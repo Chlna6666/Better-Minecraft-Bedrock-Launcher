@@ -1862,7 +1862,7 @@ impl PresentationPacket {
 
     // This is a cadence ceiling for autonomous animation-only work,
     // never a delay for damage, explicit UI commits or new drawable epochs.
-    fn animation_sample_deadline(&self) -> Option<Instant> {
+    pub(crate) fn animation_sample_deadline(&self) -> Option<Instant> {
         if !self.dirty_region.is_empty() || self.has_time_dependent_extensions()
             || self.presentation_animation_timelines.is_empty()
         { return None; }
