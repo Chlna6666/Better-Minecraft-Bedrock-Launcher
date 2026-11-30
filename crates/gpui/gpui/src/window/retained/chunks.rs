@@ -1,6 +1,10 @@
 use super::{PreparedChunks, RetainedChunkId, RetainedPaint};
-use crate::paint::retention::{MIN_RETAINED_OPERATIONS, RetainedChunkPlanner, RetainedChunkProof};
-use crate::{GlobalElementId, Scene};
+use crate::paint::retention::{RetainedChunkPlanner, RetainedChunkProof};
+#[cfg(test)]
+use crate::paint::retention::MIN_RETAINED_OPERATIONS;
+use crate::Scene;
+#[cfg(test)]
+use crate::GlobalElementId;
 use std::{ops::Range, sync::Arc};
 
 #[derive(Clone, Debug)]
@@ -290,6 +294,7 @@ impl RetainedPaint {
         self.finished = false;
     }
 
+    #[cfg(test)]
     pub(crate) fn record(
         &mut self,
         identity: GlobalElementId,

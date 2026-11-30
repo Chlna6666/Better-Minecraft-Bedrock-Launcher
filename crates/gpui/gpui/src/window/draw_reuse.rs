@@ -493,23 +493,12 @@ impl Window {
     /// Replay only the visual fragment; the independent record carry is
     /// responsible for input, element states, tab stops and text layouts.
     pub(super) fn replay_validated_scene(&mut self, old_scene_range: Range<usize>) {
-        let replay_start = self.next_frame.painter.len();
-        let spans = self
-            .rendered_frame
-            .retained_paint()
-            .replay_quads(self.rendered_frame.scene(), old_scene_range.clone());
-        if self.next_frame.painter.replay_with_ordering(
-            old_scene_range.clone(),
+        self.next_frame.painter.replay_with_ordering(
+            old_scene_range,
             self.rendered_frame.scene(),
-            spans,
+            std::iter::empty(),
             Some(&self.rendered_frame.painter),
-        ) {
-            self.next_frame.scratch_retention_mut().replay(
-                old_scene_range,
-                self.rendered_frame.retained_paint(),
-                replay_start,
-            );
-        }
+        );
     }
 
     pub(crate) fn current_retained_paint_context(&self) -> RetainedPaintContext {

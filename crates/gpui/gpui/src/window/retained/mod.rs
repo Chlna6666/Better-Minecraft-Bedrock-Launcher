@@ -1,4 +1,5 @@
-//! Window-owned Paint retention metadata derived from the authoritative display list.
+//! Legacy root chunk qualification used by renderer fixtures.
+//! Native Window publication no longer records these candidates.
 mod chunks;
 pub(crate) use chunks::PreparedRetainedMonochromeSpriteChunk;
 pub(crate) use chunks::PreparedRetainedQuadChunk;
@@ -19,6 +20,17 @@ pub(crate) struct RetainedPaint {
     finished: bool,
     revision: u64,
 }
+
+/// The root encoder still accepts the old fixture argument. Production
+/// borrows one immutable empty value; no per-frame metadata is allocated.
+#[cfg(not(test))]
+pub(crate) static EMPTY_ROOT_CHUNKS: RetainedPaint = RetainedPaint {
+    retained_chunk_candidates: None,
+    has_fresh_candidates: false,
+    prepared: None,
+    finished: false,
+    revision: 0,
+};
 
 /// Immutable qualification results and their operation-order index have a
 /// single owner. Consecutive replay-only publications can share the table.

@@ -103,9 +103,6 @@ pub(crate) struct Frame {
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) painter: crate::scene::Painter,
     paint: Option<Arc<Paint>>,
-    // Construction-only owner. Once published, the Paint is the sole
-    // authority for its retention metadata, just as for its Scene.
-    scratch_retention: Option<Arc<crate::window::retained::RetainedPaint>>,
     pub(crate) hitboxes: HitboxStore,
     pub(super) layer_inputs: Vec<LayerInput>,
     pub(super) scroll_rows: super::scroll_rows::ScrollRows,
@@ -1082,21 +1079,6 @@ impl Frame {
             .map_or(&self.painter.scene, |paint| &paint.scene)
     }
 
-    /// The committed Paint owns its retention proof. The scratch proof
-    /// is only accessible while recording an unpublished frame.
-    pub(in crate::window) fn retained_paint(&self) -> &crate::window::retained::RetainedPaint {
-        match &self.paint {
-            Some(paint) => &paint.retained_paint,
-            None => self.scratch_retention.as_deref().expect("unpublished paint retention"),
-        }
-    }
-
-    pub(in crate::window) fn scratch_retention_mut(&mut self) -> &mut crate::window::retained::RetainedPaint {
-        assert!(self.paint.is_none(), "cannot mutate a published Paint");
-        Arc::get_mut(self.scratch_retention.as_mut().expect("unpublished paint retention"))
-            .expect("unique paint construction owner")
-    }
-
     /// Borrow a completed publication without allocating or cloning its Arc.
     pub(super) fn published_paint_ref(&self) -> Option<&Paint> {
         self.paint.as_deref()
@@ -1111,11 +1093,7 @@ impl Frame {
                     self.painter.len() == 0,
                     "cannot publish an unfinished drawing"
                 );
-                Arc::new(Paint::new(
-                    Scene::default(),
-                    Arc::default(),
-                    PaintGeometry::default(),
-                ))
+                Arc::new(Paint::new_native(Scene::default(), PaintGeometry::default()))
             }
         }
     }
@@ -1147,8 +1125,6 @@ impl Frame {
             }
             self.input_clip_epoch = self.input_clip_epoch.wrapping_add(1);
         }
-        // The published Paint already owns the matching proof.
-        self.scratch_retention = None;
         self.paint = Some(paint);
     }
 
@@ -1157,11 +1133,7 @@ impl Frame {
         &mut self, geometry: PaintGeometry, previous: Option<&Self>, window_opaque: bool,
     ) -> Arc<Paint> {
         assert!(self.paint.is_none(), "Paint may only be published once");
-        let mut paint = Paint::new(
-            self.painter.take_scene(),
-            self.scratch_retention.take().expect("unpublished paint retention"),
-            geometry,
-        );
+        let mut paint = Paint::new_native(self.painter.take_scene(), geometry);
         paint.layers = SceneLayers::capture_against(
             &paint.scene,
             previous.and_then(|frame| frame.paint.as_ref()).map(|paint| (&paint.scene, &paint.layers)),
@@ -1189,7 +1161,6 @@ impl Frame {
             dispatch_tree,
             painter: crate::scene::Painter::for_frame(),
             paint: None,
-            scratch_retention: Some(Arc::default()),
             hitboxes: HitboxStore::default(),
             layer_inputs: Vec::new(),
             scroll_rows: super::scroll_rows::ScrollRows::default(),
@@ -1234,25 +1205,10 @@ impl Frame {
         self.has_continuous_mouse_move_listener = false;
         self.dispatch_tree.clear();
         if let Some(paint) = self.paint.take() {
-            // Recover scratch allocations together only after the last
-            // presentation reference releases the authoritative Paint.
-            match Arc::try_unwrap(paint) {
-                Ok(paint) => {
-                    self.painter.scene = paint.scene;
-                    self.scratch_retention = Some(paint.retained_paint);
-                }
-                Err(_) => {
-                    self.painter.scene = Scene::default();
-                    self.scratch_retention = None;
-                }
-            }
+            self.painter.scene = Arc::try_unwrap(paint)
+                .ok().map(|paint| paint.scene).unwrap_or_default();
         }
         self.painter.clear();
-        if let Some(retained) = self.scratch_retention.as_mut().and_then(Arc::get_mut) {
-            retained.clear();
-        } else {
-            self.scratch_retention = Some(Arc::default());
-        }
         self.input_handlers.clear();
         self.replayed_input_handlers.clear();
         self.tooltip_requests.clear();
@@ -1515,21 +1471,10 @@ impl Frame {
         self.replayed_input_handlers.clear();
         self.mouse_listeners.freeze();
         self.has_continuous_mouse_move_listener = self.mouse_listeners.has_continuous_move();
-        let (same_paint, placement_only) = self.painter.finish_against_with_storage(prev_frame.scene());
-        let retention = Arc::get_mut(self.scratch_retention.as_mut()
-            .expect("unpublished paint retention")).expect("unique paint construction owner");
-        let previous_scene = prev_frame.scene();
-        if previous_scene.revision == 0 {
-            retention.finish(&mut self.painter.scene);
-        } else {
-            retention.finish_against(
-                &mut self.painter.scene,
-                previous_scene,
-                prev_frame.retained_paint(),
-                same_paint,
-                placement_only,
-            );
-        }
+        // Native operation pages and SceneLayers already own the replay
+        // and residency proofs. The legacy root chunk recorder has no
+        // production recording path and must not run at Frame finish.
+        self.painter.finish_against_with_storage(prev_frame.scene());
     }
 
     /// Restore IME handlers transferred from the still-committed frame.
@@ -1543,7 +1488,6 @@ impl Frame {
 
     pub(super) fn retained_capacity(&self) -> usize {
         self.painter.construction_capacity()
-            + self.retained_paint().retained_capacity()
             + self.accessed_element_states.capacity()
             + self.dispatch_tree.retained_capacity()
             + self.mouse_listeners.capacity()
@@ -1637,9 +1581,6 @@ impl Frame {
         self.scroll_rows.trim_for_reuse(&current.scroll_rows);
         self.painter
             .trim_for_reuse(&current.painter, current.scene());
-        if let Some(retained) = self.scratch_retention.as_mut().and_then(Arc::get_mut) {
-            retained.trim_for_reuse(current.retained_paint());
-        }
 
         macro_rules! trim_vec_against {
             ($field:ident) => {{
@@ -1812,7 +1753,6 @@ mod publication_tests {
             bounds, content_mask: ContentMask::new(bounds), ..Default::default()
         });
         old.painter.finish();
-        Arc::get_mut(old.scratch_retention.as_mut().unwrap()).unwrap().finish(&mut old.painter.scene);
         let old_paint = old.publish(PaintGeometry::default(), None, true);
         replacement.painter.finish();
         let empty = RecordSplicePlan::new(0, 0, &[]).unwrap();
@@ -1871,7 +1811,6 @@ mod publication_tests {
         replacement.dispatch_tree.pop_node();
         replacement.dispatch_tree.freeze();
         old.painter.finish();
-        Arc::get_mut(old.scratch_retention.as_mut().unwrap()).unwrap().finish(&mut old.painter.scene);
         let previous = old.publish(PaintGeometry::default(), None, true);
         replacement.painter.finish();
         let empty = RecordSplicePlan::new(0, 0, &[]).unwrap();
@@ -2014,23 +1953,17 @@ mod publication_tests {
     }
 
     #[test]
-    fn published_paint_is_the_only_frame_retention_owner() {
+    fn native_frame_publication_does_not_record_legacy_root_chunks() {
         let keymap = Rc::new(RefCell::new(crate::input::Keymap::default()));
         let actions = Rc::new(crate::input::ActionRegistry::default());
         let mut frame = Frame::new(DispatchTree::new(keymap, actions));
-        // Even the empty publication must not borrow mutable scratch.
-        let empty = frame.published_paint();
-        assert_eq!(Arc::strong_count(frame.scratch_retention.as_ref().unwrap()), 1);
-        drop(empty);
         frame.painter.finish();
-        Arc::get_mut(frame.scratch_retention.as_mut().unwrap()).unwrap()
-            .finish(&mut frame.painter.scene);
         let paint = frame.publish(PaintGeometry::default(), None, true);
-        assert!(frame.scratch_retention.is_none());
+        assert!(paint.retained_paint.chunks_for(&paint.scene).is_empty());
+        assert!(paint.retained_paint.monochrome_sprite_chunks_for(&paint.scene).is_empty());
         assert_eq!(Arc::strong_count(&paint.retained_paint), 1);
-        let proof = Arc::downgrade(&paint.retained_paint);
+        let proof = Arc::downgrade(&paint);
         frame.clear();
-        assert!(frame.scratch_retention.is_some());
         assert!(proof.upgrade().is_some());
         drop(paint);
         assert!(proof.upgrade().is_none());
