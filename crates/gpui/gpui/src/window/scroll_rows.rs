@@ -1417,7 +1417,6 @@ impl Window {
             || self.next_frame.dispatch_tree.len() != 0
             || !self.next_frame.scroll_rows.rows.is_empty()
             || !self.next_frame.scroll_views.is_empty()
-            || !self.rendered_frame.scroll_views.boundary_samples_unchanged()
             || !self.fast_layout.is_empty()
             || self.element_id_stack.len() != 0
             || !self.rendered_entity_stack.is_empty()
@@ -1426,7 +1425,8 @@ impl Window {
         {
             return false;
         }
-        let Some(boundaries) = self.prepare_static_uniform_boundaries(cx, epoch, &owners) else { return false; };
+        let Some(moves) = self.prepare_boundary_scroll_moves(cx, epoch, &owners) else { return false; };
+        let Some(boundaries) = self.prepare_static_uniform_boundaries(cx, epoch, &owners, &moves) else { return false; };
         let retired_claims: Vec<_> = boundaries.iter().flat_map(|boundary| boundary.retired_claims.iter().cloned()).collect();
         if self.element_states.begin_boundary().is_none() { return false; }
         if self.layout_engine.as_mut().and_then(|engine| engine.begin_detached_boundary(&retired_claims)).is_none() {
@@ -1440,7 +1440,7 @@ impl Window {
         cx.entities.begin_frame_dependencies();
         let result = {
             let _reads = cx.entities.begin_state_reads();
-            self.execute_static_uniform_boundary(boundaries, epoch, &owners, cx)
+            self.execute_static_uniform_boundary(boundaries, epoch, &owners, &moves, cx)
         };
         cx.entities.discard_frame_dependencies();
         cx.entities.frame_entity_scratch = scratch;
@@ -1452,8 +1452,12 @@ impl Window {
         self.text_system.cancel_boundary_layouts();
         self.element_states.cancel_boundary();
         if let Some((paint, damage, retired_records, retired_rows, retired_states)) = result {
-            self.scroll_hover.row_owners.extend(owners.iter().copied());
-            self.finish_scroll_placement_publication(paint, std::iter::once(damage), true, started, cx);
+            self.scroll_hover.row_owners.extend(owners.iter().copied()
+                .filter(|owner| !moves.iter().any(|movement| movement.owner == *owner)));
+            self.finish_scroll_placement_publication(
+                paint, std::iter::once(damage).chain(moves.iter().map(|movement| movement.damage())),
+                true, started, cx,
+            );
             // Do not destroy committed callback, row or scene owners until
             // the replacement CPU records and GPU publication are visible.
             drop(retired_records);
@@ -1483,7 +1487,7 @@ impl Window {
     /// any committed CPU/GPU owner can move.
     fn execute_static_uniform_boundary(
         &mut self, boundaries: Vec<StaticUniformBoundary>, epoch: super::lifecycle::PlacementEpoch,
-        owners: &[crate::EntityId], cx: &mut App,
+        owners: &[crate::EntityId], moves: &[super::scroll_views::BoundaryScrollMove], cx: &mut App,
     ) -> Option<(Arc<super::Paint>, Bounds<crate::ScaledPixels>, super::frame::RetiredBoundaryRecords, Vec<RowRecord>, Vec<Box<dyn std::any::Any>>)> {
         use super::frame::{BoundaryIndexSplices, RecordSplicePlan};
         let source_revision = self.rendered_frame.scene().revision;
@@ -1708,6 +1712,7 @@ impl Window {
         let mut prepared_reads = SmallVec::<[super::lifecycle::BoundaryRowReads; 4]>::new();
         let mut routing = old.scroll_rows.notification_routing.borrow_mut();
         for &owner in owners {
+            if moves.iter().any(|movement| movement.owner == owner) { continue; }
             let entered = owner_reads.remove(&owner)?;
             let retiring_counts = owner_retirements.remove(&owner)?;
             let (retired_reads, kept_reads) = if retiring_counts.is_empty() {
@@ -1886,7 +1891,7 @@ impl Window {
             state_prepaint_edits: Some(state_split), mouse: &mouse, ime: &ime,
             text: Some((generation, &lines, &wrapped)), text_prepaint_edits: Some((line_split, wrapped_split)),
         };
-        let scroll_view_updates = old.scroll_views.prepare_boundary(old, &maps)?;
+        let scroll_view_updates = old.scroll_views.prepare_boundary(old, &maps, moves)?;
         let attachments: Vec<_> = scratch.iter().filter_map(|(_, builder, anchor, _, _)|
             anchor.map(|anchor| (Some(anchor), builder.dispatch_parent))).collect();
         let input_domains: Vec<_> = boundaries.iter().zip(&all_domain_edits).map(|(boundary, edits)|
@@ -2081,6 +2086,13 @@ impl Window {
             bindings.push((key, membership_slot, binding));
         }
         let damage = damage?;
+        for movement in moves {
+            placements.push(movement.prepare_records(&mut candidate, &maps)?);
+        }
+        if !moves.is_empty() {
+            placements.sort_unstable_by_key(|(marker, _)| *marker);
+            if placements.windows(2).any(|pair| pair[0].0 == pair[1].0) { return None; }
+        }
         if !placements.is_empty() {
             candidate.paint = candidate.paint.with_scroll_placements(&placements, opaque)?;
         }
@@ -2131,7 +2143,7 @@ impl Window {
                     || !boundary.binding.measurement_unchanged(&self.invalidator)
             })
             || self.rendered_frame.scene().revision != source_revision
-            || !self.rendered_frame.scroll_views.boundary_samples_unchanged()
+            || !self.rendered_frame.scroll_views.boundary_samples_unchanged(moves)
             || self.focus != self.rendered_frame.focus
             || self.viewport_epoch != self.committed_epoch
             || self.scale_factor != self.committed_scale_factor
@@ -2157,6 +2169,7 @@ impl Window {
         let retired_records = candidate.adopt(&mut self.rendered_frame, &mut self.next_frame)
             .expect("validated exclusive Frame adoption");
         self.rendered_frame.scroll_views.adopt_boundary(scroll_view_updates);
+        for movement in moves { movement.adopt(&mut self.rendered_frame); }
         let retired_rows = rows.adopt(&mut self.rendered_frame.scroll_rows,
             &mut self.next_frame.scroll_rows, self.invalidator.row_notification_epoch());
         self.mounted_scroll_routing.get_mut().reset_frame(self.rendered_frame.mounted_scroll_sources.len());
@@ -2170,13 +2183,16 @@ impl Window {
     /// the old domain and all retired rows has been certified.
     fn prepare_static_uniform_boundaries(
         &self, cx: &App, epoch: super::lifecycle::PlacementEpoch, owners: &[crate::EntityId],
+        moves: &[super::scroll_views::BoundaryScrollMove],
     ) -> Option<Vec<StaticUniformBoundary>> {
         let frame = &self.rendered_frame;
         if !self.scroll_hover_deadline_active(cx) { return None; }
         let mut boundaries = Vec::new();
         for (mounted_source, source) in frame.mounted_scroll_sources.iter().enumerate().filter(|(_, source)| !source.unchanged()) {
+            if moves.iter().any(|movement| movement.mounted_source() == mounted_source) { continue; }
             let mut candidates = frame.scroll_rows.row_placements.iter().filter_map(|(&key, binding)| {
-                if !owners.contains(&binding.owner) { return None; }
+                if !owners.contains(&binding.owner)
+                    || moves.iter().any(|movement| movement.owner == binding.owner) { return None; }
                 let membership = binding.transaction_membership()?;
                 source.changed_for(binding.owner, &membership.version).then_some((key, binding, membership))
             });
@@ -2189,7 +2205,8 @@ impl Window {
         // Stable-only batches use the ordinary placement fast path.
         if !boundaries.iter().any(|boundary| boundary.membership.captured != boundary.binding.captured)
             || owners.iter().any(|owner|
-                !boundaries.iter().any(|boundary| boundary.binding.owner == *owner))
+                !boundaries.iter().any(|boundary| boundary.binding.owner == *owner)
+                    && !moves.iter().any(|movement| movement.owner == *owner))
         { return None; }
         // Scratch follows committed scene order. Reject domains whose
         // native streams require a different order or overlap.
@@ -2205,6 +2222,9 @@ impl Window {
         }
         for (index, current) in boundaries.iter().enumerate() {
             let bounds = current.binding.builder.as_ref()?.row_mask.bounds;
+            if moves.iter().any(|movement| !movement.disjoint_from(
+                &current.scene, &current.hitboxes, bounds.scale(self.scale_factor()),
+            )) { return None; }
             if boundaries[..index].iter().any(|other|
                 other.binding.builder.as_ref().is_some_and(|builder| !builder.row_mask.bounds.intersect(&bounds).is_empty()))
             { return None; }

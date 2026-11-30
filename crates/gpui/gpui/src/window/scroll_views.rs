@@ -48,15 +48,13 @@ impl ScrollViews {
         &self,
         frame: &super::Frame,
         maps: &super::frame::BoundaryIndexSplices<'_>,
+        moves: &[BoundaryScrollMove],
     ) -> Option<Vec<(u64, Range<PrepaintStateIndex>, Range<PaintIndex>)>> {
-        if self.viewport.is_some() { return None; }
+        if self.viewport.is_some() || !self.boundary_samples_unchanged(moves) {
+            return None;
+        }
         let mut updates = Vec::new();
         for (&key, view) in &self.views {
-            if !view.binding.sample_still_current()
-                || view.reads.iter().any(|read| read.status() != StateReadStatus::Unchanged)
-            {
-                return None;
-            }
             let (prepaint, paint) = if let Some(records) = &view.content {
                 (&records.prepaint, &records.paint)
             } else {
@@ -87,9 +85,17 @@ impl ScrollViews {
         }
     }
 
-    pub(super) fn boundary_samples_unchanged(&self) -> bool {
-        self.views.values().all(|view| view.binding.sample_still_current()
-            && view.reads.iter().all(|read| read.status() == StateReadStatus::Unchanged))
+    pub(super) fn boundary_samples_unchanged(&self, moves: &[BoundaryScrollMove]) -> bool {
+        self.views.iter().all(|(&key, view)| {
+            let sample_valid = match moves.iter().find(|movement| movement.member.key == key) {
+                Some(movement) => movement.sample_read.status() == StateReadStatus::Unchanged
+                    && *movement.member.offset.borrow() == movement.member.sampled
+                    && view.binding.direct.as_ref().and_then(|direct| direct.range.as_ref())
+                        .is_none_or(|range| range.geometry.status() == StateReadStatus::Unchanged),
+                None => view.binding.sample_still_current(),
+            };
+            sample_valid && view.reads.iter().all(|read| read.status() == StateReadStatus::Unchanged)
+        })
     }
 
     pub(super) fn clear(&mut self) {
@@ -222,6 +228,60 @@ struct PlacementMember {
     hitboxes: Range<usize>,
     damage: Bounds<crate::ScaledPixels>,
     stale_input: bool,
+}
+
+/// A direct native content capture can share the row boundary lease
+/// without changing View slot membership or constructing a second Frame.
+pub(super) struct BoundaryScrollMove {
+    member: PlacementMember,
+    pub(super) owner: EntityId,
+    sample_read: StateRead,
+}
+
+impl BoundaryScrollMove {
+    pub(super) fn mounted_source(&self) -> usize { self.member.mounted_source }
+
+    pub(super) fn damage(&self) -> Bounds<crate::ScaledPixels> { self.member.damage }
+
+    pub(super) fn disjoint_from(
+        &self, scene: &Range<usize>, input: &Range<usize>, damage: Bounds<crate::ScaledPixels>,
+    ) -> bool {
+        !scene.contains(&self.member.marker)
+            && (input.is_empty() || self.member.hitboxes.is_empty()
+                || input.end <= self.member.hitboxes.start || self.member.hitboxes.end <= input.start)
+            && self.damage().intersect(&damage).is_empty()
+    }
+
+    pub(super) fn prepare_records(
+        &self, candidate: &mut super::frame::BoundaryRecordCandidate<'_>,
+        maps: &super::frame::BoundaryIndexSplices<'_>,
+    ) -> Option<(usize, super::scroll_paint::ScrollPlacement)> {
+        let member = &self.member;
+        let marker = maps.scene.retained_range(member.marker..member.marker.checked_add(1)?)?.start;
+        let input = maps.hitboxes.retained_span(member.hitboxes.clone())?;
+        let source = candidate.callbacks.mounted_sources.get_mut(member.mounted_source)?;
+        if !source.changed_for(self.owner, &member.offset.version) { return None; }
+        source.acknowledge(&member.offset.version);
+        if !input.is_empty() {
+            candidate.hitboxes.translate_committed(input, member.delta);
+        }
+        Some((marker, member.placement.clone()))
+    }
+
+    pub(super) fn adopt(&self, frame: &mut super::Frame) {
+        let view = frame.scroll_views.views.get_mut(&self.member.key)
+            .expect("validated independent scroll movement");
+        let marker = view.content.as_ref().expect("direct content capture").paint.start.scene_index;
+        view.binding.sampled = self.member.sampled;
+        view.stale_input = self.member.stale_input;
+        // As in ordinary placement, an enclosing View's old position
+        // proof may not be used to splice its moved native content.
+        for record in frame.view_retention_records.iter_mut().filter_map(|slot| slot.record.as_mut()) {
+            if (record.paint_range.start.scene_index..record.paint_range.end.scene_index).contains(&marker) {
+                record.splice_safe = false;
+            }
+        }
+    }
 }
 
 struct PlacementTransaction {
@@ -411,6 +471,39 @@ impl Window {
         Ok(PlacementTransaction {
             epoch, owners, source_revision: old_paint.scene.revision, members, rows, input_moves, paint,
         })
+    }
+
+    /// Only independently owned direct content captures are admitted.
+    /// A view-slot move or a shared owner with a structural row domain
+    /// still requires the ordinary traversal until its ownership is proven.
+    pub(super) fn prepare_boundary_scroll_moves(
+        &self, cx: &App, epoch: super::lifecycle::PlacementEpoch, owners: &[EntityId],
+    ) -> Option<smallvec::SmallVec<[BoundaryScrollMove; 1]>> {
+        let frame = &self.rendered_frame;
+        let paint = frame.published_paint_ref()?;
+        let changed: smallvec::SmallVec<[_; 4]> = frame.mounted_scroll_sources.iter().enumerate()
+            .filter(|(_, source)| !source.unchanged()).collect();
+        let mut moves = smallvec::SmallVec::<[BoundaryScrollMove; 1]>::new();
+        for (index, &owner) in owners.iter().enumerate() {
+            if owners[..index].iter().any(|&other| {
+                frame.dispatch_tree.view_path_reversed(owner).any(|id| id == other)
+                    || frame.dispatch_tree.view_path_reversed(other).any(|id| id == owner)
+            }) { return None; }
+            match self.prepare_placement_member(cx, epoch, owner, paint, &changed) {
+                Ok(member) => {
+                    if member.slot.is_some() || moves.iter().any(|previous| {
+                        previous.mounted_source() == member.mounted_source
+                            || !previous.disjoint_from(&(member.marker..member.marker + 1),
+                                &member.hitboxes, member.damage)
+                    }) { return None; }
+                    let sample_read = StateRead::new(&member.offset.version);
+                    moves.push(BoundaryScrollMove { member, owner, sample_read });
+                }
+                Err(Outcome::MissingCapture) => {}
+                Err(_) => return None,
+            }
+        }
+        frame.scroll_views.boundary_samples_unchanged(&moves).then_some(moves)
     }
 
     fn prepare_placement_member(
