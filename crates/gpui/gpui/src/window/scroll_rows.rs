@@ -1418,12 +1418,12 @@ impl RowRecord {
 
     /// Certify the exact captured owner forest and contiguous native
     /// reservations. External Entity and Global reads are published by
-    /// their scoped owners; positional input and state still reject.
+    /// their scoped owners; state snapshots are validated separately.
+    /// Positional input still rejects this visual-only boundary.
     fn captured_coordinates(&self, frame: &super::Frame)
         -> Option<(SmallVec<[crate::EntityId; 4]>, Range<usize>, Range<usize>)>
     {
-        if !self.prepaint.reads.states.is_empty()
-            || !hitbox_range(&self.prepaint).is_empty() || !self.mouse_span().is_empty()
+        if !hitbox_range(&self.prepaint).is_empty() || !self.mouse_span().is_empty()
         { return None; }
         let mut owners = SmallVec::<[crate::EntityId; 4]>::new();
         let mut slots = 0..0;
@@ -1456,8 +1456,9 @@ impl RowRecord {
         Some((owners, slots, fragments))
     }
 
-    fn boundary_dependencies_unchanged(&self, invalidator: &WindowInvalidator) -> bool {
-        self.prepaint.reads.states.is_empty()
+    fn boundary_dependencies_unchanged(&self, invalidator: &WindowInvalidator, nested: bool) -> bool {
+        (self.prepaint.reads.states.is_empty()
+            || (nested && self.prepaint.validation.unchanged(&self.prepaint.reads.states)))
             && invalidator.row_dependencies_unchanged(self.notification_epoch, &self.prepaint.reads)
     }
 }
@@ -1558,6 +1559,9 @@ impl Window {
         use super::frame::{BoundaryIndexSplices, RecordSplicePlan};
         let source_revision = self.rendered_frame.scene().revision;
         let structural_leaf = boundaries.iter().any(|boundary| boundary.leaf_slots.is_some());
+        // Retained rows were validated before entering the scratch frame.
+        // A recorded state mutation during materialization revokes that proof.
+        let state_cursor = StateMutationCursor::current();
         let scale = self.scale_factor();
         let opaque = self.platform_window.background_appearance() == crate::WindowBackgroundAppearance::Opaque;
         let committed_text = self.text_system.committed_layout_index()?;
@@ -1637,7 +1641,8 @@ impl Window {
         // Preserve other committed owners and conservatively add the new
         // entity/global reverse routes after the final placement lease.
         let reads = cx.entities.dependency_reads_since(read_start);
-        if !reads.states.is_empty()
+        if (!reads.states.is_empty()
+                && (!structural_leaf || !StateReadValidation::default().unchanged(&reads.states)))
             || !cx.entities.frame_entity_scratch.iter().all(|entity| reads.entities.binary_search(entity).is_ok())
             || !reads.entities.iter().all(|&entity| cx.entities.type_name_for_id(entity).is_some())
             || self.rendered_frame.scene().revision != source_revision
@@ -1694,7 +1699,7 @@ impl Window {
         {
             let mut claim_cursor = claims.start;
             let mut scoped_reads = RenderDependencies::default();
-            if !actual_reads.states.is_empty() { return None; }
+            if !structural_leaf && !actual_reads.states.is_empty() { return None; }
             if let Some(anchor) = anchor {
                 if anchor.0 != fresh_dispatch_end { return None; }
                 fresh_dispatch_end = anchor.0.checked_add(1)?;
@@ -1720,7 +1725,7 @@ impl Window {
                 { return None; }
                 claim_cursor = claim_span.end;
                 let span = record.dispatch_span();
-                if !record.boundary_dependencies_unchanged(&self.invalidator)
+                if !record.boundary_dependencies_unchanged(&self.invalidator, structural_leaf)
                     || record.paint.start.scene_index != fresh_marker || span.start != fresh_dispatch_end
                     || record.prepaint.origin != binding.origin(row, binding.sampled, Point::default())
                     || binding.row_revision.as_ref()?(row) != record.prepaint.row_revision
@@ -1754,7 +1759,9 @@ impl Window {
                 fresh_dispatch_end = span.end;
                 fresh_marker += 1;
             }
-            if claim_cursor != claims.end || !scoped_reads.same_routes(actual_reads) { return None; }
+            if claim_cursor != claims.end || !scoped_reads.same_routes(actual_reads)
+                || scoped_reads.states != actual_reads.states
+            { return None; }
             row_reads.merge_replayed(&scoped_reads);
             owner_reads.entry(binding.owner).or_default().merge_replayed(&scoped_reads);
         }
@@ -1772,7 +1779,7 @@ impl Window {
             || text_cursors != [[prepaint_lines, prepaint_wrapped], [current_lines, current_wrapped]]
         { return None; }
 
-        if !row_reads.same_routes(&reads)
+        if !row_reads.same_routes(&reads) || row_reads.states != reads.states
             || owners.iter().any(|&owner| !self.rendered_frame.dispatch_tree.has_view_route(owner))
             || !self.invalidator.row_dependencies_unchanged(notification_epoch, &reads)
         { return None; }
@@ -1783,7 +1790,7 @@ impl Window {
             for row in boundary.membership.delta.exited.iter().cloned().flatten() {
                 let record = old.scroll_rows.rows.get(&(boundary.key, row))?;
                 let reads = &record.prepaint.reads;
-                if record.context.owner != owner || !reads.states.is_empty() { return None; }
+                if record.context.owner != owner || (!structural_leaf && !reads.states.is_empty()) { return None; }
                 for &entity in reads.entities.iter() {
                     *retiring_counts.entry(RowDependencyKey::Entity(entity)).or_insert(0) += 1;
                 }
@@ -1830,6 +1837,7 @@ impl Window {
             if !parent.globals.is_empty() || !parent.states.is_empty()
                 || parent.entities.iter().any(|id| !entered_leaves.contains(id))
             { return None; }
+            let mut child_states = RenderDependencies::default();
             for children in entered_rows {
                 for &child in &children {
                     let (reads, own) = scoped.remove(&Some(child)).unwrap_or_default();
@@ -1838,11 +1846,17 @@ impl Window {
                     if reads.entities.iter().any(|id| retired_leaves.contains(id)) {
                         return None;
                     }
+                    child_states.merge_replayed(&RenderDependencies {
+                        states: reads.states.clone(), ..Default::default()
+                    });
                     prepared_reads.push(self.invalidator.prepare_boundary_captured_owner(
                         child, &children, Some((reads, own)))?);
                 }
             }
-            if !scoped.is_empty() { return None; }
+            if !scoped.is_empty()
+                || child_states.states.len() != reads.states.len()
+                || reads.states.iter().any(|read| !child_states.states.contains(read))
+            { return None; }
             prepared_reads.push(self.invalidator.prepare_boundary_leaf_parent(owner, &parent, &retired_leaves)?);
             owner_reads.clear();
             owner_retirements.clear();
@@ -2416,6 +2430,9 @@ impl Window {
             // authoritative; the cancellation path restores current slots.
             self.text_system.prepare_boundary_layouts(generation, &lines, &wrapped)?;
         }
+        if structural_leaf && state_cursor.visit_since(0, |_| {}).is_none() {
+            return None;
+        }
         if !self.invalidator.commit_placement(epoch, owners) { return None; }
         self.layout_engine.as_mut().expect("validated layout engine").commit_detached_boundary()
             .expect("reserved detached layout commit");
@@ -2596,7 +2613,7 @@ impl Window {
                 || record.revision != epoch.content
                 || binding.row_revision.as_ref()?(row) != record.prepaint.row_revision
                 || record.prepaint.origin != binding.origin(row, binding.sampled, record.prepaint.origin)
-                || !record.boundary_dependencies_unchanged(&self.invalidator)
+                || !record.boundary_dependencies_unchanged(&self.invalidator, leaf)
                 || record.paint.start.scene_index != marker
                 || span.start != dispatch_end
                 || (!leaf && !frame.dispatch_tree.inert_row_range(span.clone()))

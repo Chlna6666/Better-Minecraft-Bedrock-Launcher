@@ -582,8 +582,8 @@ impl WindowInvalidator {
 
     /// A visual row owner is independent of the list's aggregate reads.
     /// Entity and Global routes belong to the exact captured owner, even
-    /// when their source is external to the row. State snapshots still
-    /// require their own validation transaction.
+    /// when their source is external to the row. State snapshots must
+    /// be live and unchanged at the structural publication boundary.
     pub(super) fn prepare_boundary_captured_owner(
         &self, owner: EntityId, row_owners: &[EntityId],
         entered: Option<(crate::RenderDependencies, crate::OwnerOwnReads)>,
@@ -592,7 +592,7 @@ impl WindowInvalidator {
         let inner = self.inner.borrow();
         let old = inner.view_reads.get(&Some(owner));
         if let Some((reads, own)) = entered {
-            if old.is_some() || !reads.states.is_empty()
+            if old.is_some() || !crate::StateReadValidation::default().unchanged(&reads.states)
                 || own.entities.iter().any(|id| reads.entities.binary_search(id).is_err())
                 || own.globals.iter().any(|key| reads.globals.binary_search(key).is_err())
             { return None; }
@@ -603,7 +603,7 @@ impl WindowInvalidator {
                 leaf_own: Some(own), retire_owner: false,
             })
         } else {
-            if old.is_some_and(|old| old.route != Some(owner) || !old.reads.states.is_empty()) {
+            if old.is_some_and(|old| old.route != Some(owner)) {
                 return None;
             }
             Some(BoundaryRowReads {
@@ -651,7 +651,10 @@ impl WindowInvalidator {
         for prepared in prepared {
             let route = Some(prepared.owner);
             if prepared.retire_owner {
-                inner.view_reads.remove(&route);
+                let retired = inner.view_reads.remove(&route);
+                if retired.is_some_and(|entry| !entry.reads.states.is_empty()) {
+                    inner.owner_state_routing.reset();
+                }
                 for global in prepared.removed_globals {
                     remove_dependency_owner(&mut inner.global_read_dependencies, global, route);
                 }
@@ -659,7 +662,6 @@ impl WindowInvalidator {
                     remove_dependency_owner(&mut inner.render_dependencies, entity, route);
                     removed.push(entity);
                 }
-                inner.owner_state_routing.reset();
                 continue;
             }
             let entry = inner.view_reads.entry(route).or_insert_with(|| CommittedReads {
@@ -681,10 +683,15 @@ impl WindowInvalidator {
                 remove_dependency_owner(&mut inner.render_dependencies, entity, route);
                 removed.push(entity);
             }
+            if !Rc::ptr_eq(&entry.reads.states, &prepared.merged.states)
+                && entry.reads.states != prepared.merged.states
+            {
+                entry.state_validation = Default::default();
+                inner.owner_state_routing.reset();
+            }
             entry.reads = prepared.merged;
             if let Some(own) = prepared.leaf_own {
                 entry.own_reads = own;
-                inner.owner_state_routing.reset();
             }
             entry.keep = true;
         }
@@ -1675,6 +1682,35 @@ mod view_invalidation_tests {
             assert_eq!(inner.global_read_dependencies[&(global, None)].as_ref().unwrap().as_slice(), &[right]);
             assert!(!inner.render_dependencies.contains_key(&departing));
         }
+    }
+
+    #[test]
+    fn captured_owner_state_publication_rejects_stale_and_retires_exact_owner() {
+        let invalidator = WindowInvalidator::new();
+        let owner = EntityId::from(1);
+        let other = EntityId::from(2);
+        let state = crate::StateVersion::default();
+        let snapshot = crate::RenderDependencies {
+            states: Rc::from([crate::StateRead::new(&state)]), ..Default::default()
+        };
+        let first = invalidator.prepare_boundary_captured_owner(
+            owner, &[owner], Some((snapshot.clone(), Default::default())),
+        ).unwrap();
+        let second = invalidator.prepare_boundary_captured_owner(
+            other, &[other], Some((snapshot.clone(), Default::default())),
+        ).unwrap();
+        invalidator.commit_boundary_row_reads_batch([first, second]);
+        let mut changed = SmallVec::new();
+        assert!(!invalidator.changed_state_owners(&mut changed));
+        assert!(changed.is_empty());
+        state.bump();
+        assert!(invalidator.prepare_boundary_captured_owner(
+            EntityId::from(3), &[EntityId::from(3)], Some((snapshot, Default::default())),
+        ).is_none());
+        let retire = invalidator.prepare_boundary_captured_owner(owner, &[owner], None).unwrap();
+        invalidator.commit_boundary_row_reads_batch([retire]);
+        invalidator.changed_state_owners(&mut changed);
+        assert_eq!(changed.as_slice(), &[other]);
     }
 
     #[test]
