@@ -135,6 +135,24 @@ struct OwnerStateRouting {
 
 impl OwnerStateRouting {
     const SPARSE_THRESHOLD: usize = 16;
+    // Match the inline pending storage. Dense publication keeps the
+    // existing bulk rebuild rather than growing or quadratically searching
+    // a new queue on the frame publication path.
+    const PUBLICATION_PENDING_LIMIT: usize = 4;
+
+    fn revalidate(&mut self, owner: Option<EntityId>) -> bool {
+        if self.cursor.is_none() || self.pending.len() > Self::PUBLICATION_PENDING_LIMIT {
+            return false;
+        }
+        if self.pending.contains(&owner) {
+            return true;
+        }
+        if self.pending.len() == Self::PUBLICATION_PENDING_LIMIT {
+            return false;
+        }
+        self.pending.push(owner);
+        true
+    }
 
     fn reset(&mut self) {
         self.index.clear();
@@ -655,17 +673,12 @@ impl WindowInvalidator {
                         // identity index. Revalidate this owner even if the
                         // journal cursor already consumed its mutation.
                         let routing = &mut inner.owner_state_routing;
-                        if !state_routes_changed
-                            && routing.cursor.is_some()
-                            && entry.reads.states.len() == reads.states.len()
-                            && entry.reads.states.iter().zip(reads.states.iter())
-                                .all(|(old, new)| old.id() == new.id())
-                        {
-                            if !routing.pending.contains(&owner) {
-                                routing.pending.push(owner);
-                            }
-                        } else {
-                            state_routes_changed = true;
+                        if !state_routes_changed {
+                            state_routes_changed = !(routing.cursor.is_some()
+                                && entry.reads.states.len() == reads.states.len()
+                                && entry.reads.states.iter().zip(reads.states.iter())
+                                    .all(|(old, new)| old.id() == new.id())
+                                && routing.revalidate(owner));
                         }
                         entry.state_validation = Default::default();
                     }
@@ -1847,6 +1860,20 @@ mod view_invalidation_tests {
         assert!(!invalidator.changed_state_owners(&mut changed));
         assert!(changed.is_empty());
         assert!(invalidator.inner.borrow().owner_state_routing.pending.is_empty());
+
+        // Dense publication must not allocate a larger pending queue.
+        for state in states.iter().take(OwnerStateRouting::PUBLICATION_PENDING_LIMIT + 1) {
+            state.bump();
+        }
+        publish(record());
+        {
+            let inner = invalidator.inner.borrow();
+            assert!(inner.owner_state_routing.cursor.is_none());
+            assert!(inner.owner_state_routing.pending.is_empty());
+            assert!(!inner.owner_state_routing.pending.spilled());
+        }
+        assert!(!invalidator.changed_state_owners(&mut changed));
+        assert!(changed.is_empty());
     }
 
     #[test]
