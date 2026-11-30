@@ -34,6 +34,48 @@ pub(in crate::window) struct AccessSpan {
     len: usize,
 }
 
+/// Empty phase checkpoints have a distinct affinity. They follow the
+/// preceding logical occurrence, or the fixed beginning of the stream.
+/// A transaction may recapture them at its certified destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) enum StateBoundarySpan {
+    Accesses(AccessSpan),
+    EmptyAfter(Option<AccessIdentity>),
+}
+
+impl StateBoundarySpan {
+    pub(in crate::window) fn capture(log: &StateAccessLog, range: Range<usize>) -> Option<Self> {
+        if !log.contains(range.clone()) { return None; }
+        if range.is_empty() {
+            return Some(Self::EmptyAfter(match range.start.checked_sub(1) {
+                Some(index) => Some(log.logical_identity(index)?),
+                None => None,
+            }));
+        }
+        Some(Self::Accesses(log.capture_span(range)?))
+    }
+
+    pub(in crate::window) fn resolve(self, log: &StateAccessLog) -> Option<Range<usize>> {
+        match self {
+            Self::Accesses(span) => log.resolve_span(span),
+            Self::EmptyAfter(previous) => {
+                let position = match previous {
+                    Some(id) => log.resolve_identity(id)?.checked_add(1)?,
+                    None => 0,
+                };
+                Some(position..position)
+            }
+        }
+    }
+
+    /// The splice planner has already certified ownership of the target
+    /// range. Capture by forward rank rather than reverse-searching the
+    /// old descriptor in the potentially interleaved candidate stream.
+    pub(in crate::window) fn project(self, log: &StateAccessLog, range: Range<usize>) -> Option<Self> {
+        Self::capture(log, range)
+    }
+}
+
 #[derive(Clone)]
 struct Block {
     page: Option<Page>,
@@ -556,6 +598,33 @@ mod tests {
         next.push(Some(key(500)));
         next.freeze();
         assert_eq!(next.resolve_identity(last), Some(134));
+    }
+
+    #[test]
+    fn phase_boundary_anchors_follow_retained_accesses_and_reanchor_at_insertions() {
+        let mut old = StateAccessLog::default();
+        for i in 0..16 { old.push(Some(key(i))); }
+        let start = StateBoundarySpan::capture(&old, 0..0).unwrap();
+        let empty = StateBoundarySpan::capture(&old, 6..6).unwrap();
+        let span = StateBoundarySpan::capture(&old, 6..9).unwrap();
+        old.freeze();
+        let mut replacement = StateAccessLog::default();
+        replacement.push(None);
+        replacement.push(None);
+        replacement.freeze();
+        let plan = super::super::RecordSplicePlan::new(16, 2, &[(6..6, 0..2)]).unwrap();
+        let next = old.with_spliced_records(&replacement, &plan).unwrap();
+        assert_eq!(start.resolve(&next), Some(0..0));
+        assert_eq!(empty.resolve(&next), Some(6..6));
+        assert_eq!(span.resolve(&next), Some(8..11));
+        assert_eq!(span.project(&next, 8..11), Some(span));
+        let after = empty.project(&next, 8..8).unwrap();
+        assert_ne!(empty, after);
+        assert_eq!(after.resolve(&next), Some(8..8));
+        let plan = super::super::RecordSplicePlan::new(16, 2, &[(5..6, 0..0)]).unwrap();
+        let next = old.with_spliced_records(&replacement, &plan).unwrap();
+        assert!(empty.resolve(&next).is_none());
+        assert_eq!(empty.project(&next, 5..5).unwrap().resolve(&next), Some(5..5));
     }
 
     #[test]

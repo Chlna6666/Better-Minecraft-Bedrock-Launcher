@@ -10,7 +10,7 @@
 //! different answer than last frame, no matter how small the elements are.
 
 use super::draw_reuse::{rebase_paint_range, rebase_prepaint_range};
-use super::frame::{AccessSpan, RecordId, RecordPages, RecordSpan, StateAccessLog};
+use super::frame::{AccessSpan, RecordId, RecordPages, RecordSpan, StateAccessLog, StateBoundarySpan};
 use super::*;
 use crate::layout::{ClaimBlockMap, LayoutClaimBlocks, SpanRelocations};
 
@@ -143,12 +143,12 @@ pub(crate) struct ViewRebuild {
 
 /// Everything needed to draw one view subtree again without building it.
 #[derive(Clone)]
-pub(crate) struct RetainedViewRecord<P = Range<PaintIndex>, F = Range<usize>, S = StateAccessBlocks> {
+pub(crate) struct RetainedViewRecord<P = Range<PaintIndex>, F = Range<usize>, S = StateAccessBlocks, R = Range<PrepaintStateIndex>> {
     /// The view's committed layout root, still owned by the layered layout engine.
     pub(crate) layout_root: LayoutId,
     /// Every persistent node the subtree claimed, in claim order.
     pub(crate) layout_claims: LayoutClaimBlocks,
-    pub(crate) prepaint_range: Range<PrepaintStateIndex>,
+    pub(crate) prepaint_range: R,
     pub(crate) paint_range: P,
     pub(crate) bounds: Bounds<Pixels>,
     /// The inherited context the ranges were recorded under.
@@ -164,33 +164,65 @@ pub(crate) struct RetainedViewRecord<P = Range<PaintIndex>, F = Range<usize>, S 
     pub(crate) layout_state_range: S,
 }
 
+/// Committed phase coordinates contain no absolute state stream rank.
+#[derive(Clone, PartialEq)]
+pub(crate) struct RetainedPrepaintRange {
+    pub(super) side: Range<PrepaintStateIndex<()>>,
+    states: StateBoundarySpan,
+}
+
+impl RetainedPrepaintRange {
+    pub(super) fn capture(log: &StateAccessLog, range: Range<PrepaintStateIndex>) -> Option<Self> {
+        let states = StateBoundarySpan::capture(log,
+            range.start.accessed_element_states_index..range.end.accessed_element_states_index)?;
+        Some(Self { side: range.start.with_states(())..range.end.with_states(()), states })
+    }
+
+    pub(super) fn state_span(&self, log: &StateAccessLog) -> Option<Range<usize>> {
+        self.states.resolve(log)
+    }
+
+    pub(super) fn resolve(&self, log: &StateAccessLog) -> Option<Range<PrepaintStateIndex>> {
+        let states = self.state_span(log)?;
+        Some(self.side.start.clone().with_states(states.start)..self.side.end.clone().with_states(states.end))
+    }
+}
+
 /// Stored root view records use relative Scene identity. The zero-sized
 /// scene field in side-stream endpoints cannot store an absolute rank.
 #[derive(Clone, PartialEq)]
 pub(crate) struct RetainedPaintRange {
-    pub(super) side: Range<PaintIndex<()>>,
+    pub(super) side: Range<PaintIndex<(), ()>>,
     scene: super::frame::FragmentSceneSpan,
+    states: StateBoundarySpan,
 }
 
 impl RetainedPaintRange {
-    pub(super) fn capture(scene: &crate::scene::Scene, paint: Range<PaintIndex>) -> Option<Self> {
+    pub(super) fn capture(scene: &crate::scene::Scene, log: &StateAccessLog, paint: Range<PaintIndex>) -> Option<Self> {
         let span = super::frame::FragmentSceneSpan::capture(
             scene, paint.start.scene_index..paint.end.scene_index,
         )?;
-        Some(Self::with_span(paint, span))
+        let states = StateBoundarySpan::capture(log, paint.start.accessed_element_states_index..paint.end.accessed_element_states_index)?;
+        Some(Self::with_span(paint, span, states))
     }
 
-    fn with_span(paint: Range<PaintIndex>, scene: super::frame::FragmentSceneSpan) -> Self {
-        Self { side: paint.start.with_scene(())..paint.end.with_scene(()), scene }
+    fn with_span(paint: Range<PaintIndex>, scene: super::frame::FragmentSceneSpan, states: StateBoundarySpan) -> Self {
+        Self { side: paint.start.with_coordinates((), ())..paint.end.with_coordinates((), ()), scene, states }
+    }
+
+    pub(super) fn state_span(&self, log: &StateAccessLog) -> Option<Range<usize>> {
+        self.states.resolve(log)
     }
 
     pub(super) fn scene_range(&self, scene: &crate::scene::Scene) -> Option<Range<usize>> {
         self.scene.resolve(scene)
     }
 
-    pub(super) fn resolve(&self, scene: &crate::scene::Scene) -> Option<Range<PaintIndex>> {
+    pub(super) fn resolve(&self, scene: &crate::scene::Scene, log: &StateAccessLog) -> Option<Range<PaintIndex>> {
         let range = self.scene_range(scene)?;
-        Some(self.side.start.clone().with_scene(range.start)..self.side.end.clone().with_scene(range.end))
+        let states = self.state_span(log)?;
+        Some(self.side.start.clone().with_coordinates(range.start, states.start)
+            ..self.side.end.clone().with_coordinates(range.end, states.end))
     }
 
     fn project_scene(
@@ -206,25 +238,27 @@ impl RetainedPaintRange {
         super::frame::FragmentSceneSpan::capture(target, range)
     }
 
-    pub(super) fn project(&self, target: &crate::scene::Scene, paint: Range<PaintIndex>) -> Option<Self> {
+    pub(super) fn project(&self, target: &crate::scene::Scene, log: &StateAccessLog, paint: Range<PaintIndex>) -> Option<Self> {
         let scene = self.project_scene(target, paint.start.scene_index..paint.end.scene_index, true)?;
-        Some(Self::with_span(paint, scene))
+        let states = self.states.project(log, paint.start.accessed_element_states_index..paint.end.accessed_element_states_index)?;
+        Some(Self::with_span(paint, scene, states))
     }
 
     #[cfg(test)]
     fn fixture(paint: Range<PaintIndex>) -> Self {
         let scene = super::frame::FragmentSceneSpan::Fixture(paint.start.scene_index..paint.end.scene_index);
-        Self::with_span(paint, scene)
+        let states = StateBoundarySpan::capture(&StateAccessLog::default(), 0..0).unwrap();
+        Self::with_span(paint, scene, states)
     }
 }
 
-pub(crate) type StoredViewRecord = RetainedViewRecord<RetainedPaintRange, RecordSpan, StoredStateAccessBlocks>;
+pub(crate) type StoredViewRecord = RetainedViewRecord<RetainedPaintRange, RecordSpan, StoredStateAccessBlocks, RetainedPrepaintRange>;
 
-impl<P, F, S> RetainedViewRecord<P, F, S> {
-    fn map_coordinates<Q, G, A>(self, paint_range: Q, scene_segments: G, layout_state_range: A) -> RetainedViewRecord<Q, G, A> {
+impl<P, F, S, R> RetainedViewRecord<P, F, S, R> {
+    fn map_coordinates<Q, G, A, B>(self, prepaint_range: B, paint_range: Q, scene_segments: G, layout_state_range: A) -> RetainedViewRecord<Q, G, A, B> {
         RetainedViewRecord {
             layout_root: self.layout_root, layout_claims: self.layout_claims,
-            prepaint_range: self.prepaint_range, paint_range, bounds: self.bounds,
+            prepaint_range, paint_range, bounds: self.bounds,
             context: self.context, rebuild: self.rebuild, splice_safe: self.splice_safe,
             descendant_count: self.descendant_count, scene_segments,
             layout_state_range,
@@ -252,15 +286,15 @@ impl<P, F, S> RetainedViewRecord<P, F, S> {
     }
 }
 
-impl RetainedViewRecord<RetainedPaintRange, RecordSpan, StoredStateAccessBlocks> {
+impl RetainedViewRecord<RetainedPaintRange, RecordSpan, StoredStateAccessBlocks, RetainedPrepaintRange> {
     pub(super) fn resolved(&self, frame: &Frame) -> Option<RetainedViewRecord> {
         // Resolve and clone the side endpoints only once. The source
         // relative descriptor is not needed in the transient replay plan.
         Some(RetainedViewRecord {
             layout_root: self.layout_root,
             layout_claims: self.layout_claims.clone(),
-            prepaint_range: self.prepaint_range.clone(),
-            paint_range: self.paint_range.resolve(frame.scene())?,
+            prepaint_range: self.prepaint_range.resolve(&frame.accessed_element_states)?,
+            paint_range: self.paint_range.resolve(frame.scene(), &frame.accessed_element_states)?,
             bounds: self.bounds,
             context: self.context.clone(),
             rebuild: self.rebuild.clone(),
@@ -663,15 +697,15 @@ pub(super) struct BoundaryViewRecords {
 /// inherited context in the committed slot, even when its ranges move.
 struct BoundaryViewUpdate {
     slot: usize,
-    prepaint: Range<PrepaintStateIndex>,
-    paint: RetainedPaintRange,
+    prepaint: Option<RetainedPrepaintRange>,
+    paint: Option<RetainedPaintRange>,
     claims: Option<LayoutClaimBlocks>,
 }
 
 impl BoundaryViewUpdate {
     fn adopt(&mut self, record: &mut StoredViewRecord) {
-        std::mem::swap(&mut record.prepaint_range, &mut self.prepaint);
-        std::mem::swap(&mut record.paint_range, &mut self.paint);
+        if let Some(prepaint) = &mut self.prepaint { std::mem::swap(&mut record.prepaint_range, prepaint); }
+        if let Some(paint) = &mut self.paint { std::mem::swap(&mut record.paint_range, paint); }
         if let Some(claims) = &mut self.claims {
             std::mem::swap(&mut record.layout_claims, claims);
             // Nested dirty-gap splice proofs refer to the old topology.
@@ -724,28 +758,29 @@ impl BoundaryViewRecords {
         for (index, slot) in old.view_retention_records.iter().enumerate() {
             let Some(record) = slot.record.as_ref() else { continue; };
             let ancestor = ancestors.get(&slot.owner);
-            let source_paint = record.paint_range.resolve(old.scene())?;
+            let source_paint = record.paint_range.resolve(old.scene(), &old.accessed_element_states)?;
+            let source_prepaint = record.prepaint_range.resolve(&old.accessed_element_states)?;
             let (prepaint_range, paint_range) = if let Some(ancestor) = ancestor {
                 (
-                    maps.scoped_prepaint(&record.prepaint_range, &ancestor.edits)?,
+                    maps.scoped_prepaint(&source_prepaint, &ancestor.edits)?,
                     maps.scoped_paint(&source_paint, &ancestor.edits)?,
                 )
             } else {
                 (
-                    maps.retained_prepaint(&record.prepaint_range)?,
+                    maps.retained_prepaint(&source_prepaint)?,
                     maps.retained_paint(&source_paint)?,
                 )
             };
-            let paint_range = record.paint_range.project(target, paint_range)?;
+            let prepaint_range = RetainedPrepaintRange::capture(target_states, prepaint_range)?;
+            let paint_range = record.paint_range.project(target, target_states, paint_range)?;
             // Independent lazy row materialization does not own any
             // enclosing View's request-layout state accesses.
             record.layout_state_range.preserved_by(
                 &old.accessed_element_states, target_states, maps.states,
             )?;
-            if ancestor.is_none()
-                && prepaint_range == record.prepaint_range
-                && paint_range == record.paint_range
-            {
+            let prepaint = (prepaint_range != record.prepaint_range).then_some(prepaint_range);
+            let paint = (paint_range != record.paint_range).then_some(paint_range);
+            if ancestor.is_none() && prepaint.is_none() && paint.is_none() {
                 continue;
             }
             let claims = if let Some(ancestor) = ancestor {
@@ -757,8 +792,8 @@ impl BoundaryViewRecords {
             };
             records.push(BoundaryViewUpdate {
                 slot: index,
-                prepaint: prepaint_range,
-                paint: paint_range,
+                prepaint,
+                paint,
                 claims,
             });
         }
@@ -816,7 +851,7 @@ mod boundary_update_tests {
         RetainedViewRecord {
             layout_root: LayoutId::from(taffy::NodeId::from(1_u64)),
             layout_claims: LayoutClaimBlocks::request(1..3),
-            prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
+            prepaint_range: RetainedPrepaintRange::capture(&StateAccessLog::default(), PrepaintStateIndex::default()..PrepaintStateIndex::default()).unwrap(),
             paint_range: RetainedPaintRange::fixture(PaintIndex::default()..PaintIndex::default()),
             bounds,
             context: context.clone(),
@@ -1027,9 +1062,9 @@ mod boundary_update_tests {
         }
         let start = PaintIndex { scene_index: 4, mouse_listeners_index: 2, ..Default::default() };
         let end = PaintIndex { scene_index: 7, mouse_listeners_index: 5, ..Default::default() };
-        let stored = RetainedPaintRange::capture(&source, start.clone()..end.clone()).unwrap();
-        let empty = RetainedPaintRange::capture(&source, start.clone()..start.clone()).unwrap();
-        assert!(stored.resolve(&source) == Some(start.clone()..end.clone()));
+        let stored = RetainedPaintRange::capture(&source, &StateAccessLog::default(), start.clone()..end.clone()).unwrap();
+        let empty = RetainedPaintRange::capture(&source, &StateAccessLog::default(), start.clone()..start.clone()).unwrap();
+        assert!(stored.resolve(&source, &StateAccessLog::default()) == Some(start.clone()..end.clone()));
         source.paint_operations.finish();
         let target = Scene {
             paint_operations: source.paint_operations.with_spliced_ranges(
@@ -1039,17 +1074,17 @@ mod boundary_update_tests {
         };
         assert_eq!(stored.scene_range(&target), Some(6..9));
         assert_eq!(empty.scene_range(&target), Some(6..6));
-        let projected = stored.resolve(&target).unwrap();
+        let projected = stored.resolve(&target, &StateAccessLog::default()).unwrap();
         assert_eq!(projected.start.mouse_listeners_index, 2);
         assert_eq!(projected.end.mouse_listeners_index, 5);
-        assert!(stored.project(&target, projected).unwrap() == stored);
+        assert!(stored.project(&target, &StateAccessLog::default(), projected).unwrap() == stored);
         let removed = Scene {
             paint_operations: source.paint_operations.with_spliced_ranges(
                 &source.paint_operations, &[(4..7, 0..0)],
             ).unwrap(),
             ..Scene::default()
         };
-        assert!(stored.resolve(&removed).is_none());
+        assert!(stored.resolve(&removed, &StateAccessLog::default()).is_none());
     }
 
     #[test]
@@ -1062,7 +1097,7 @@ mod boundary_update_tests {
         }
         let start = PaintIndex { scene_index: 4, mouse_listeners_index: 2, ..Default::default() };
         let end = PaintIndex { scene_index: 5, mouse_listeners_index: 3, ..Default::default() };
-        let stored = RetainedPaintRange::capture(&source, start..end).unwrap();
+        let stored = RetainedPaintRange::capture(&source, &StateAccessLog::default(), start..end).unwrap();
         source.paint_operations.finish();
         let shifted = Scene {
             paint_operations: source.paint_operations.with_spliced_ranges(
@@ -1071,17 +1106,44 @@ mod boundary_update_tests {
             ..Scene::default()
         };
         assert_eq!(stored.scene_range(&shifted), Some(6..7));
-        let resolved = stored.resolve(&shifted).unwrap();
+        let resolved = stored.resolve(&shifted, &StateAccessLog::default()).unwrap();
         assert_eq!(resolved.start.mouse_listeners_index, 2);
         assert_eq!(resolved.end.mouse_listeners_index, 3);
-        assert!(stored.project(&shifted, resolved).unwrap() == stored);
+        assert!(stored.project(&shifted, &StateAccessLog::default(), resolved).unwrap() == stored);
         let replaced = Scene {
             paint_operations: source.paint_operations.with_spliced_ranges(
                 &source.paint_operations, &[(4..5, 0..1)],
             ).unwrap(),
             ..Scene::default()
         };
-        assert!(stored.resolve(&replaced).is_none());
+        assert!(stored.resolve(&replaced, &StateAccessLog::default()).is_none());
+    }
+
+    #[test]
+    fn retained_phase_ranges_preserve_state_descriptors_on_prefix_edit() {
+        let scene = crate::scene::Scene::default();
+        let mut old = StateAccessLog::default();
+        for _ in 0..32 { old.push(None); }
+        let pre = PrepaintStateIndex { accessed_element_states_index: 8, hitboxes_index: 2, ..Default::default() }
+            ..PrepaintStateIndex { accessed_element_states_index: 12, hitboxes_index: 4, ..Default::default() };
+        let paint = PaintIndex { accessed_element_states_index: 20, mouse_listeners_index: 3, ..Default::default() }
+            ..PaintIndex { accessed_element_states_index: 24, mouse_listeners_index: 7, ..Default::default() };
+        let pre = RetainedPrepaintRange::capture(&old, pre).unwrap();
+        let paint = RetainedPaintRange::capture(&scene, &old, paint).unwrap();
+        old.freeze();
+        let mut incoming = StateAccessLog::default();
+        for _ in 0..3 { incoming.push(None); }
+        incoming.freeze();
+        let plan = RecordSplicePlan::new(32, 3, &[(1..2, 0..3)]).unwrap();
+        let target = old.with_spliced_records(&incoming, &plan).unwrap();
+        let next_pre = pre.resolve(&target).unwrap();
+        let next_paint = paint.resolve(&scene, &target).unwrap();
+        assert_eq!(next_pre.start.accessed_element_states_index..next_pre.end.accessed_element_states_index, 10..14);
+        assert_eq!(next_paint.start.accessed_element_states_index..next_paint.end.accessed_element_states_index, 22..26);
+        assert_eq!(next_pre.start.hitboxes_index, 2);
+        assert_eq!(next_paint.end.mouse_listeners_index, 7);
+        assert!(RetainedPrepaintRange::capture(&target, next_pre).unwrap() == pre);
+        assert!(paint.project(&scene, &target, next_paint).unwrap() == paint);
     }
 
     #[test]
@@ -1119,14 +1181,14 @@ mod boundary_update_tests {
         let old_claims = record.layout_claims.clone();
         let mut update = BoundaryViewUpdate {
             slot: 1,
-            prepaint: PrepaintStateIndex::default()..PrepaintStateIndex {
+            prepaint: Some(RetainedPrepaintRange::capture(&log, PrepaintStateIndex::default()..PrepaintStateIndex {
                 hitboxes_index: 3,
                 ..Default::default()
-            },
-            paint: RetainedPaintRange::fixture(PaintIndex::default()..PaintIndex {
+            }).unwrap()),
+            paint: Some(RetainedPaintRange::fixture(PaintIndex::default()..PaintIndex {
                 scene_index: 4,
                 ..Default::default()
-            }),
+            })),
             claims: None,
         };
         update.adopt(&mut record);
@@ -1136,7 +1198,7 @@ mod boundary_update_tests {
         assert_eq!(record.descendant_count, 2);
         assert_eq!(record.scene_segments, RecordSpan::Fixture(5..7));
         assert!(record.splice_safe);
-        assert_eq!(record.prepaint_range.end.hitboxes_index, 3);
+        assert_eq!(record.prepaint_range.side.end.hitboxes_index, 3);
         assert_eq!(record.paint_range.scene_range(&crate::scene::Scene::default()).unwrap().end, 4);
         assert_eq!(record.layout_state_range, state_identity);
         assert_eq!(record.layout_state_range.resolve(&log), Some(StateAccessBlocks::from_range(1..2)));
@@ -1372,8 +1434,8 @@ impl Window {
         {
             miss!(ViewContext);
         }
-        if record.prepaint_range.start.deferred_draws_index != record.prepaint_range.end.deferred_draws_index
-            || record.prepaint_range.start.tooltips_index != record.prepaint_range.end.tooltips_index
+        if record.prepaint_range.side.start.deferred_draws_index != record.prepaint_range.side.end.deferred_draws_index
+            || record.prepaint_range.side.start.tooltips_index != record.prepaint_range.side.end.tooltips_index
             || !record.nested_span(index).is_some_and(|span| self.rendered_frame.view_retention_records.contains_range(&span))
         {
             miss!(ViewRecords);
@@ -1515,7 +1577,8 @@ impl Window {
         if self.next_frame.painter.scroll_capture_index().is_some() {
             return;
         }
-        let Some(retained_paint) = RetainedPaintRange::capture(self.next_frame.scene(), record.paint_range.clone()) else { return; };
+        let Some(retained_paint) = RetainedPaintRange::capture(self.next_frame.scene(), &self.next_frame.accessed_element_states, record.paint_range.clone()) else { return; };
+        let Some(retained_prepaint) = RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, record.prepaint_range.clone()) else { return; };
         self.layout_engine.as_ref().expect("layout engine installed")
             .resolve_claim_blocks_in_place(&mut record.layout_claims);
         record.layout_claims.normalize();
@@ -1548,7 +1611,7 @@ impl Window {
         let fragments = RecordSpan::capture(&self.next_frame.retained_scene_segments, record.scene_segments.clone())
             .expect("committed descendant fragment span");
         let Some(states) = StoredStateAccessBlocks::capture(&self.next_frame.accessed_element_states, &record.layout_state_range) else { return; };
-        let record = record.map_coordinates(retained_paint, fragments, states);
+        let record = record.map_coordinates(retained_prepaint, retained_paint, fragments, states);
         let identity = self.next_frame.view_retention_records.identity(index).expect("reserved view slot");
         let entry = &mut self.next_frame.view_retention_records[index];
         register_slot(&mut self.next_frame.view_retentions, entry.key, identity);
@@ -1576,16 +1639,17 @@ impl Window {
             let Some(nested) = entry.record.as_ref() else {
                 continue;
             };
+            let Some(nested_prepaint) = nested.prepaint_range.resolve(&self.rendered_frame.accessed_element_states) else { continue; };
             let Some(prepaint) = rebase_prepaint_range(
-                &nested.prepaint_range,
+                &nested_prepaint,
                 &source.prepaint_range,
                 target_prepaint,
-            ) else {
+            ).and_then(|range| RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, range)) else {
                 continue;
             };
-            let Some(nested_paint) = nested.paint_range.resolve(self.rendered_frame.scene()) else { continue; };
+            let Some(nested_paint) = nested.paint_range.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states) else { continue; };
             let Some(paint) = rebase_paint_range(&nested_paint, &source.paint_range, target_paint)
-                .and_then(|paint| RetainedPaintRange::capture(self.next_frame.scene(), paint))
+                .and_then(|paint| RetainedPaintRange::capture(self.next_frame.scene(), &self.next_frame.accessed_element_states, paint))
             else {
                 continue;
             };

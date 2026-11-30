@@ -5,7 +5,7 @@ mod paint;
 mod hitboxes;
 pub(super) use hitboxes::HitboxStore;
 mod state_access;
-pub(super) use state_access::{AccessSpan, StateAccessLog};
+pub(super) use state_access::{AccessSpan, StateAccessLog, StateBoundarySpan};
 mod mouse_listeners;
 pub(crate) use mouse_listeners::MouseListenerStore;
 mod record_pages;
@@ -190,13 +190,26 @@ pub(super) const WINDOW_STRONG_TRIM_IDLE_FRAMES: u16 = 900;
 pub(super) const DIRTY_REGION_FULL_REDRAW_RATIO: f32 = 0.6;
 
 #[derive(Clone, Default, PartialEq)]
-pub(crate) struct PrepaintStateIndex {
+pub(crate) struct PrepaintStateIndex<A = usize> {
     pub(super) hitboxes_index: usize,
     pub(super) tooltips_index: usize,
     pub(super) deferred_draws_index: usize,
     pub(super) dispatch_tree_index: usize,
-    pub(super) accessed_element_states_index: usize,
+    pub(super) accessed_element_states_index: A,
     pub(super) line_layout_index: LineLayoutIndex,
+}
+
+impl<A> PrepaintStateIndex<A> {
+    pub(super) fn with_states<B>(self, accessed_element_states_index: B) -> PrepaintStateIndex<B> {
+        PrepaintStateIndex {
+            hitboxes_index: self.hitboxes_index,
+            tooltips_index: self.tooltips_index,
+            deferred_draws_index: self.deferred_draws_index,
+            dispatch_tree_index: self.dispatch_tree_index,
+            accessed_element_states_index,
+            line_layout_index: self.line_layout_index,
+        }
+    }
 }
 
 impl PrepaintStateIndex {
@@ -235,7 +248,7 @@ impl PrepaintStateIndex {
 }
 
 #[derive(Clone, Default, PartialEq)]
-pub(crate) struct PaintIndex<S = usize> {
+pub(crate) struct PaintIndex<S = usize, A = usize> {
     pub(super) scene_index: S,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) debug_bounds_index: usize,
@@ -243,14 +256,14 @@ pub(crate) struct PaintIndex<S = usize> {
     pub(super) input_handlers_index: usize,
     pub(super) cursor_styles_index: usize,
     pub(super) window_control_hitboxes_index: usize,
-    pub(super) accessed_element_states_index: usize,
+    pub(super) accessed_element_states_index: A,
     pub(super) tab_handle_index: usize,
     pub(super) line_layout_index: LineLayoutIndex,
 }
 
-impl<S> PaintIndex<S> {
-    /// Convert only the scene coordinate; all side-stream cursors stay intact.
-    pub(super) fn with_scene<T>(self, scene_index: T) -> PaintIndex<T> {
+impl<S, A> PaintIndex<S, A> {
+    /// Convert the independently owned scene and state coordinates.
+    pub(super) fn with_coordinates<T, B>(self, scene_index: T, accessed_element_states_index: B) -> PaintIndex<T, B> {
         PaintIndex {
             scene_index,
             #[cfg(any(test, feature = "test-support"))]
@@ -259,7 +272,7 @@ impl<S> PaintIndex<S> {
             input_handlers_index: self.input_handlers_index,
             cursor_styles_index: self.cursor_styles_index,
             window_control_hitboxes_index: self.window_control_hitboxes_index,
-            accessed_element_states_index: self.accessed_element_states_index,
+            accessed_element_states_index,
             tab_handle_index: self.tab_handle_index,
             line_layout_index: self.line_layout_index,
         }
@@ -833,6 +846,10 @@ pub(super) struct RetiredBoundaryRecords {
 }
 
 impl BoundaryRecordCandidate<'_> {
+    pub(super) fn state_access<'b>(&'b self, old: &'b Frame) -> &'b StateAccessLog {
+        self.state_access.as_ref().unwrap_or(&old.accessed_element_states)
+    }
+
     /// Add actual retained view and scene segment ownership before final
     /// adoption. This is performed while the native layout transaction
     /// remains open and all source coordinates are still committed.

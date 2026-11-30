@@ -56,17 +56,17 @@ impl ScrollViews {
         let mut updates = Vec::new();
         for (&key, view) in &self.views {
             let (prepaint, paint) = if let Some(records) = &view.content {
-                (&records.prepaint, records.paint.clone())
+                (records.prepaint.clone(), records.paint.clone())
             } else {
                 let slot = frame.view_record_position(key)?;
                 let entry = frame.view_retention_records.get(slot)?;
                 if entry.key != key || entry.owner != view.owner { return None; }
                 let record = entry.record.as_ref()?;
-                (&record.prepaint_range, record.paint_range.resolve(frame.scene())?)
+                (record.prepaint_range.resolve(&frame.accessed_element_states)?, record.paint_range.resolve(frame.scene(), &frame.accessed_element_states)?)
             };
-            let next_prepaint = maps.retained_prepaint(prepaint)?;
+            let next_prepaint = maps.retained_prepaint(&prepaint)?;
             let next_paint = maps.retained_paint(&paint)?;
-            if view.content.is_some() && (&next_prepaint != prepaint || next_paint != paint) {
+            if view.content.is_some() && (next_prepaint != prepaint || next_paint != paint) {
                 updates.push((key, next_prepaint, next_paint));
             }
         }
@@ -565,7 +565,7 @@ impl Window {
         }
 
         let (slot, origin, pre, paint) = if let Some(records) = &view.content {
-            (None, view.binding.sampled, &records.prepaint, records.paint.clone())
+            (None, view.binding.sampled, records.prepaint.clone(), records.paint.clone())
         } else {
             let slot = frame.view_record_position(key).ok_or(Outcome::RetentionRecord)?;
             let entry = frame.view_retention_records.get(slot).ok_or(Outcome::RetentionRecord)?;
@@ -578,9 +578,9 @@ impl Window {
             if record.context.visual_content_mask != view.viewport {
                 return Err(Outcome::InputRecords);
             }
-            (Some(slot), record.context.element_offset, &record.prepaint_range, record.paint_range.resolve(frame.scene()).ok_or(Outcome::RetentionRecord)?)
+            (Some(slot), record.context.element_offset, record.prepaint_range.resolve(&frame.accessed_element_states).ok_or(Outcome::RetentionRecord)?, record.paint_range.resolve(frame.scene(), &frame.accessed_element_states).ok_or(Outcome::RetentionRecord)?)
         };
-        let input = hitboxes(pre);
+        let input = hitboxes(&pre);
         if !frame.hitboxes.contains(&input)
             || pre.start.tooltips_index != pre.end.tooltips_index
             || pre.start.deferred_draws_index != pre.end.deferred_draws_index
@@ -639,7 +639,7 @@ impl Window {
             marker, placement, key, slot,
             mounted_source, offset, sampled, delta, hitboxes: input,
             damage,
-            stale_input: view.stale_input || listeners || (hover_held && !hitboxes(pre).is_empty()),
+            stale_input: view.stale_input || listeners || (hover_held && !hitboxes(&pre).is_empty()),
         })
     }
 
