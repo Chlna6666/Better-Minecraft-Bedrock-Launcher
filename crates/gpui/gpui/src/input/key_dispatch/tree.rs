@@ -846,6 +846,25 @@ impl DispatchTree {
             })
     }
 
+    /// A detached visual leaf has one real View route and no independent
+    /// input/focus semantics. The route must lie inside the row's forest.
+    pub(crate) fn leaf_row_range(&self, range: Range<usize>, owner: EntityId) -> bool {
+        if range.start >= range.end || range.end > self.len() { return false; }
+        let mut found = false;
+        for index in range {
+            let node = &self.nodes[index];
+            if node.focus_id.is_some() || node.context.is_some()
+                || !node.key_listeners.is_empty() || !node.action_listeners.is_empty()
+                || !node.modifiers_changed_listeners.is_empty()
+            { return false; }
+            if let Some(view) = node.view_id {
+                if found || view != owner { return false; }
+                found = true;
+            }
+        }
+        found
+    }
+
     pub fn active_node_id(&self) -> Option<DispatchNodeId> {
         self.node_stack.last().copied()
     }

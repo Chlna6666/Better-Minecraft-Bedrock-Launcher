@@ -828,6 +828,7 @@ pub(super) struct BoundaryRecordCandidate<'a> {
 /// particular dropping a callback can execute an application destructor.
 #[allow(dead_code)]
 pub(super) struct RetiredBoundaryRecords {
+    pub(super) structure: Option<(Vec<super::view_retention::ViewRecordSlot>, Vec<RetainedSceneSegment>)>,
     views: Option<super::view_retention::BoundaryViewRecords>,
     paint: Option<Arc<Paint>>,
     retained_paint: Arc<crate::window::retained::RetainedPaint>,
@@ -848,10 +849,11 @@ impl BoundaryRecordCandidate<'_> {
     pub(super) fn prepare_view_records(
         &mut self, old: &Frame, replacement: &Frame, maps: &BoundaryIndexSplices<'_>,
         engine: &crate::layout::TaffyLayoutEngine, domains: &[super::view_retention::BoundaryViewDomain],
+        structural_leaf: bool,
     ) -> Option<()> {
         if old.scene().revision != self.source_revision { return None; }
         self.views = Some(super::view_retention::BoundaryViewRecords::prepare(
-            old, replacement, maps, engine, domains,
+            old, replacement, maps, engine, domains, structural_leaf,
         )?);
         Some(())
     }
@@ -878,6 +880,7 @@ impl BoundaryRecordCandidate<'_> {
         let retained_paint = Arc::clone(&self.paint.retained_paint);
         if let Some(views) = self.views.as_mut() { views.adopt(old); }
         let retired = RetiredBoundaryRecords {
+            structure: None,
             views: self.views,
             paint: old.paint.replace(self.paint),
             retained_paint: std::mem::replace(&mut old.retained_paint, retained_paint),

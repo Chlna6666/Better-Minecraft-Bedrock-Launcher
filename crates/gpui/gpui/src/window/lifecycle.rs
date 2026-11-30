@@ -114,6 +114,8 @@ pub(super) struct BoundaryRowReads {
     removed_entities: Vec<EntityId>,
     added_globals: Vec<(TypeId, Option<bool>)>,
     removed_globals: Vec<(TypeId, Option<bool>)>,
+    leaf_own: Option<crate::OwnerOwnReads>,
+    retire_owner: bool,
 }
 
 struct CommittedReads {
@@ -537,6 +539,7 @@ impl WindowInvalidator {
         Some(BoundaryRowReads {
             owner, merged, added_entities, added_globals,
             removed_entities: Vec::new(), removed_globals: Vec::new(),
+            leaf_own: None, retire_owner: false,
         })
     }
 
@@ -577,6 +580,60 @@ impl WindowInvalidator {
         Some(prepared)
     }
 
+    /// A visual leaf's owner is independent of the list's aggregate row
+    /// reads. Admission is intentionally limited to self-only dependencies.
+    /// The caller has proved exclusive entering/departing dispatch routes.
+    pub(super) fn prepare_boundary_leaf_owner(
+        &self, owner: EntityId, entered: Option<(crate::RenderDependencies, crate::OwnerOwnReads)>,
+    ) -> Option<BoundaryRowReads> {
+        let inner = self.inner.borrow();
+        let old = inner.view_reads.get(&Some(owner));
+        if let Some((reads, own)) = entered {
+            if old.is_some() || !reads.states.is_empty() || !reads.globals.is_empty()
+                || reads.entities.iter().any(|&id| id != owner)
+                || !own.globals.is_empty() || own.entities.iter().any(|&id| id != owner)
+            { return None; }
+            Some(BoundaryRowReads {
+                owner, added_entities: reads.entities.to_vec(), merged: reads,
+                removed_entities: Vec::new(), added_globals: Vec::new(), removed_globals: Vec::new(),
+                leaf_own: Some(own), retire_owner: false,
+            })
+        } else {
+            if old.is_some_and(|old| old.route != Some(owner) || !old.reads.states.is_empty()
+                || !old.reads.globals.is_empty() || old.reads.entities.iter().any(|&id| id != owner))
+            { return None; }
+            Some(BoundaryRowReads {
+                owner, merged: Default::default(), added_entities: Vec::new(),
+                removed_entities: old.map_or_else(Vec::new, |old| old.reads.entities.to_vec()),
+                added_globals: Vec::new(), removed_globals: Vec::new(),
+                leaf_own: None, retire_owner: true,
+            })
+        }
+    }
+
+    /// The row capture includes nested reads, but the list owner only owns
+    /// its actual scoped reads. A retired leaf may never remove an own
+    /// read of the list or a read by a different owner.
+    pub(super) fn prepare_boundary_leaf_parent(
+        &self, owner: EntityId, entered: &crate::RenderDependencies,
+        retired: &[EntityId],
+    ) -> Option<BoundaryRowReads> {
+        let mut prepared = self.prepare_boundary_row_reads(owner, entered)?;
+        let inner = self.inner.borrow();
+        if let Some(old) = inner.view_reads.get(&Some(owner)) {
+            prepared.removed_entities = retired.iter().copied().filter(|key|
+                old.reads.entities.binary_search(key).is_ok()
+                    && old.own_reads.entities.binary_search(key).is_err()
+                    && entered.entities.binary_search(key).is_err()
+            ).collect();
+            prepared.removed_entities.sort_unstable();
+            prepared.removed_entities.dedup();
+            prepared.merged.entities = prepared.merged.entities.iter().copied().filter(|key|
+                prepared.removed_entities.binary_search(key).is_err()).collect();
+        }
+        Some(prepared)
+    }
+
     /// Commit all certified owner deltas under one borrow. An Entity
     /// moving from one owner to another must not be reported as retired
     /// just because the removal happened before the addition.
@@ -588,6 +645,15 @@ impl WindowInvalidator {
         let mut removed = Vec::new();
         for prepared in prepared {
             let route = Some(prepared.owner);
+            if prepared.retire_owner {
+                inner.view_reads.remove(&route);
+                for entity in prepared.removed_entities {
+                    remove_dependency_owner(&mut inner.render_dependencies, entity, route);
+                    removed.push(entity);
+                }
+                inner.owner_state_routing.reset();
+                continue;
+            }
             let entry = inner.view_reads.entry(route).or_insert_with(|| CommittedReads {
                 reads: Default::default(), own_reads: Default::default(),
                 state_validation: Default::default(), route, keep: true,
@@ -608,6 +674,10 @@ impl WindowInvalidator {
                 removed.push(entity);
             }
             entry.reads = prepared.merged;
+            if let Some(own) = prepared.leaf_own {
+                entry.own_reads = own;
+                inner.owner_state_routing.reset();
+            }
             entry.keep = true;
         }
         // Decide App-level retirement only after the final owner route

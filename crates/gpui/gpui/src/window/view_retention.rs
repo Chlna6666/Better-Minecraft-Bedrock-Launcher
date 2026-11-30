@@ -523,10 +523,10 @@ impl BoundaryViewRecords {
         old: &Frame, replacement: &Frame,
         maps: &super::frame::BoundaryIndexSplices<'_>,
         engine: &crate::layout::TaffyLayoutEngine,
-        domains: &[BoundaryViewDomain],
+        domains: &[BoundaryViewDomain], structural_leaf: bool,
     ) -> Option<Self> {
-        if !replacement.view_retention_records.is_empty()
-            || !replacement.retained_scene_segments.is_empty()
+        if !structural_leaf && (!replacement.view_retention_records.is_empty()
+            || !replacement.retained_scene_segments.is_empty())
         {
             return None;
         }
@@ -600,6 +600,8 @@ impl BoundaryViewRecords {
         }
         let mut segments = Vec::new();
         for (index, segment) in old.retained_scene_segments.iter().enumerate() {
+            // The structural owner splice projects all fragments itself.
+            if structural_leaf { break; }
             let enclosing = ancestors.get(&segment.entity_id)
                 .map(|ancestor| (&ancestor.edits.scene, ancestor.damage));
             let range = super::frame::project_retained_segment(segment, maps.scene, enclosing)?;
