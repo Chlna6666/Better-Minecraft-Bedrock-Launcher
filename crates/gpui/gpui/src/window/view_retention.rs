@@ -10,7 +10,7 @@
 //! different answer than last frame, no matter how small the elements are.
 
 use super::draw_reuse::{rebase_paint_range, rebase_prepaint_range};
-use super::frame::{AccessSpan, RecordId, RecordPages, RecordSpan, StateAccessLog, StateBoundarySpan};
+use super::frame::{AccessSpan, RecordId, RecordPages, RecordSpan, StateAccessLog, StateBoundarySpan, MouseListenerStore, MouseSpan};
 use super::*;
 use crate::layout::{ClaimBlockMap, LayoutClaimBlocks, SpanRelocations};
 
@@ -192,23 +192,31 @@ impl RetainedPrepaintRange {
 /// scene field in side-stream endpoints cannot store an absolute rank.
 #[derive(Clone, PartialEq)]
 pub(crate) struct RetainedPaintRange {
-    pub(super) side: Range<PaintIndex<(), ()>>,
+    pub(super) side: Range<PaintIndex<(), (), ()>>,
     scene: super::frame::FragmentSceneSpan,
     states: StateBoundarySpan,
+    mouse: MouseSpan,
 }
 
 impl RetainedPaintRange {
-    pub(super) fn capture(scene: &crate::scene::Scene, log: &StateAccessLog, paint: Range<PaintIndex>) -> Option<Self> {
+    pub(super) fn capture(scene: &crate::scene::Scene, log: &StateAccessLog, mouse: &MouseListenerStore, paint: Range<PaintIndex>) -> Option<Self> {
         let span = super::frame::FragmentSceneSpan::capture(
             scene, paint.start.scene_index..paint.end.scene_index,
         )?;
         let states = StateBoundarySpan::capture(log, paint.start.accessed_element_states_index..paint.end.accessed_element_states_index)?;
-        Some(Self::with_span(paint, span, states))
+        let mouse = mouse.capture_span(paint.start.mouse_listeners_index..paint.end.mouse_listeners_index)?;
+        Some(Self::with_span(paint, span, states, mouse))
     }
 
-    fn with_span(paint: Range<PaintIndex>, scene: super::frame::FragmentSceneSpan, states: StateBoundarySpan) -> Self {
-        Self { side: paint.start.with_coordinates((), ())..paint.end.with_coordinates((), ()), scene, states }
+    fn with_span(paint: Range<PaintIndex>, scene: super::frame::FragmentSceneSpan, states: StateBoundarySpan, mouse: MouseSpan) -> Self {
+        Self { side: paint.start.with_coordinates((), (), ())..paint.end.with_coordinates((), (), ()), scene, states, mouse }
     }
+
+    pub(super) fn mouse_span(&self, store: &MouseListenerStore) -> Option<Range<usize>> {
+        store.resolve_span(self.mouse)
+    }
+
+    pub(super) fn has_mouse_listeners(&self) -> bool { !self.mouse.is_empty() }
 
     pub(super) fn state_span(&self, log: &StateAccessLog) -> Option<Range<usize>> {
         self.states.resolve(log)
@@ -218,11 +226,12 @@ impl RetainedPaintRange {
         self.scene.resolve(scene)
     }
 
-    pub(super) fn resolve(&self, scene: &crate::scene::Scene, log: &StateAccessLog) -> Option<Range<PaintIndex>> {
+    pub(super) fn resolve(&self, scene: &crate::scene::Scene, log: &StateAccessLog, mouse: &MouseListenerStore) -> Option<Range<PaintIndex>> {
         let range = self.scene_range(scene)?;
         let states = self.state_span(log)?;
-        Some(self.side.start.clone().with_coordinates(range.start, states.start)
-            ..self.side.end.clone().with_coordinates(range.end, states.end))
+        let mouse = self.mouse_span(mouse)?;
+        Some(self.side.start.clone().with_coordinates(range.start, states.start, mouse.start)
+            ..self.side.end.clone().with_coordinates(range.end, states.end, mouse.end))
     }
 
     fn project_scene(
@@ -238,17 +247,19 @@ impl RetainedPaintRange {
         super::frame::FragmentSceneSpan::capture(target, range)
     }
 
-    pub(super) fn project(&self, target: &crate::scene::Scene, log: &StateAccessLog, paint: Range<PaintIndex>) -> Option<Self> {
+    pub(super) fn project(&self, target: &crate::scene::Scene, log: &StateAccessLog, mouse: &MouseListenerStore, paint: Range<PaintIndex>) -> Option<Self> {
         let scene = self.project_scene(target, paint.start.scene_index..paint.end.scene_index, true)?;
         let states = self.states.project(log, paint.start.accessed_element_states_index..paint.end.accessed_element_states_index)?;
-        Some(Self::with_span(paint, scene, states))
+        let mouse = mouse.capture_span(paint.start.mouse_listeners_index..paint.end.mouse_listeners_index)?;
+        Some(Self::with_span(paint, scene, states, mouse))
     }
 
     #[cfg(test)]
     fn fixture(paint: Range<PaintIndex>) -> Self {
         let scene = super::frame::FragmentSceneSpan::Fixture(paint.start.scene_index..paint.end.scene_index);
         let states = StateBoundarySpan::capture(&StateAccessLog::default(), 0..0).unwrap();
-        Self::with_span(paint, scene, states)
+        let mouse = MouseListenerStore::default().capture_span(0..0).unwrap();
+        Self::with_span(paint, scene, states, mouse)
     }
 }
 
@@ -294,7 +305,7 @@ impl RetainedViewRecord<RetainedPaintRange, RecordSpan, StoredStateAccessBlocks,
             layout_root: self.layout_root,
             layout_claims: self.layout_claims.clone(),
             prepaint_range: self.prepaint_range.resolve(&frame.accessed_element_states)?,
-            paint_range: self.paint_range.resolve(frame.scene(), &frame.accessed_element_states)?,
+            paint_range: self.paint_range.resolve(frame.scene(), &frame.accessed_element_states, &frame.mouse_listeners)?,
             bounds: self.bounds,
             context: self.context.clone(),
             rebuild: self.rebuild.clone(),
@@ -720,6 +731,7 @@ impl BoundaryViewRecords {
         old: &Frame, replacement: &Frame,
         target: &crate::scene::Scene,
         target_states: &StateAccessLog,
+        target_mouse: &MouseListenerStore,
         maps: &super::frame::BoundaryIndexSplices<'_>,
         engine: &crate::layout::TaffyLayoutEngine,
         domains: &[BoundaryViewDomain], structural_leaf: bool,
@@ -758,7 +770,7 @@ impl BoundaryViewRecords {
         for (index, slot) in old.view_retention_records.iter().enumerate() {
             let Some(record) = slot.record.as_ref() else { continue; };
             let ancestor = ancestors.get(&slot.owner);
-            let source_paint = record.paint_range.resolve(old.scene(), &old.accessed_element_states)?;
+            let source_paint = record.paint_range.resolve(old.scene(), &old.accessed_element_states, &old.mouse_listeners)?;
             let source_prepaint = record.prepaint_range.resolve(&old.accessed_element_states)?;
             let (prepaint_range, paint_range) = if let Some(ancestor) = ancestor {
                 (
@@ -772,7 +784,7 @@ impl BoundaryViewRecords {
                 )
             };
             let prepaint_range = RetainedPrepaintRange::capture(target_states, prepaint_range)?;
-            let paint_range = record.paint_range.project(target, target_states, paint_range)?;
+            let paint_range = record.paint_range.project(target, target_states, target_mouse, paint_range)?;
             // Independent lazy row materialization does not own any
             // enclosing View's request-layout state accesses.
             record.layout_state_range.preserved_by(
@@ -1054,6 +1066,10 @@ mod boundary_update_tests {
 
     #[test]
     fn retained_root_paint_coordinates_follow_identity_without_rewriting_side_streams() {
+        let mut mouse = MouseListenerStore::default();
+        for _ in 0..8 {
+            mouse.push(crate::window::hitbox::MouseListener::new::<crate::MouseDownEvent>(Box::new(|_, _, _, _| {})));
+        }
         use crate::scene::{PaintOperation, Scene};
         use crate::{Primitive, Quad};
         let mut source = Scene::default();
@@ -1062,9 +1078,9 @@ mod boundary_update_tests {
         }
         let start = PaintIndex { scene_index: 4, mouse_listeners_index: 2, ..Default::default() };
         let end = PaintIndex { scene_index: 7, mouse_listeners_index: 5, ..Default::default() };
-        let stored = RetainedPaintRange::capture(&source, &StateAccessLog::default(), start.clone()..end.clone()).unwrap();
-        let empty = RetainedPaintRange::capture(&source, &StateAccessLog::default(), start.clone()..start.clone()).unwrap();
-        assert!(stored.resolve(&source, &StateAccessLog::default()) == Some(start.clone()..end.clone()));
+        let stored = RetainedPaintRange::capture(&source, &StateAccessLog::default(), &mouse, start.clone()..end.clone()).unwrap();
+        let empty = RetainedPaintRange::capture(&source, &StateAccessLog::default(), &mouse, start.clone()..start.clone()).unwrap();
+        assert!(stored.resolve(&source, &StateAccessLog::default(), &mouse) == Some(start.clone()..end.clone()));
         source.paint_operations.finish();
         let target = Scene {
             paint_operations: source.paint_operations.with_spliced_ranges(
@@ -1074,21 +1090,25 @@ mod boundary_update_tests {
         };
         assert_eq!(stored.scene_range(&target), Some(6..9));
         assert_eq!(empty.scene_range(&target), Some(6..6));
-        let projected = stored.resolve(&target, &StateAccessLog::default()).unwrap();
+        let projected = stored.resolve(&target, &StateAccessLog::default(), &mouse).unwrap();
         assert_eq!(projected.start.mouse_listeners_index, 2);
         assert_eq!(projected.end.mouse_listeners_index, 5);
-        assert!(stored.project(&target, &StateAccessLog::default(), projected).unwrap() == stored);
+        assert!(stored.project(&target, &StateAccessLog::default(), &mouse, projected).unwrap() == stored);
         let removed = Scene {
             paint_operations: source.paint_operations.with_spliced_ranges(
                 &source.paint_operations, &[(4..7, 0..0)],
             ).unwrap(),
             ..Scene::default()
         };
-        assert!(stored.resolve(&removed, &StateAccessLog::default()).is_none());
+        assert!(stored.resolve(&removed, &StateAccessLog::default(), &mouse).is_none());
     }
 
     #[test]
     fn single_operation_retained_paint_span_reuses_coordinates_after_prefix_edit() {
+        let mut mouse = MouseListenerStore::default();
+        for _ in 0..8 {
+            mouse.push(crate::window::hitbox::MouseListener::new::<crate::MouseDownEvent>(Box::new(|_, _, _, _| {})));
+        }
         use crate::scene::{PaintOperation, Scene};
         use crate::{Primitive, Quad};
         let mut source = Scene::default();
@@ -1097,7 +1117,7 @@ mod boundary_update_tests {
         }
         let start = PaintIndex { scene_index: 4, mouse_listeners_index: 2, ..Default::default() };
         let end = PaintIndex { scene_index: 5, mouse_listeners_index: 3, ..Default::default() };
-        let stored = RetainedPaintRange::capture(&source, &StateAccessLog::default(), start..end).unwrap();
+        let stored = RetainedPaintRange::capture(&source, &StateAccessLog::default(), &mouse, start..end).unwrap();
         source.paint_operations.finish();
         let shifted = Scene {
             paint_operations: source.paint_operations.with_spliced_ranges(
@@ -1106,21 +1126,44 @@ mod boundary_update_tests {
             ..Scene::default()
         };
         assert_eq!(stored.scene_range(&shifted), Some(6..7));
-        let resolved = stored.resolve(&shifted, &StateAccessLog::default()).unwrap();
+        let resolved = stored.resolve(&shifted, &StateAccessLog::default(), &mouse).unwrap();
         assert_eq!(resolved.start.mouse_listeners_index, 2);
         assert_eq!(resolved.end.mouse_listeners_index, 3);
-        assert!(stored.project(&shifted, &StateAccessLog::default(), resolved).unwrap() == stored);
+        assert!(stored.project(&shifted, &StateAccessLog::default(), &mouse, resolved).unwrap() == stored);
         let replaced = Scene {
             paint_operations: source.paint_operations.with_spliced_ranges(
                 &source.paint_operations, &[(4..5, 0..1)],
             ).unwrap(),
             ..Scene::default()
         };
-        assert!(stored.resolve(&replaced, &StateAccessLog::default()).is_none());
+        assert!(stored.resolve(&replaced, &StateAccessLog::default(), &mouse).is_none());
+    }
+
+    #[test]
+    fn retained_paint_mouse_span_follows_native_callback_prefix_edit() {
+        let scene = crate::scene::Scene::default();
+        let states = StateAccessLog::default();
+        let mut mouse = MouseListenerStore::default();
+        for _ in 0..8 {
+            mouse.push(crate::window::hitbox::MouseListener::new::<crate::MouseDownEvent>(Box::new(|_, _, _, _| {})));
+        }
+        let paint = PaintIndex { mouse_listeners_index: 3, ..Default::default() }
+            ..PaintIndex { mouse_listeners_index: 6, ..Default::default() };
+        let stored = RetainedPaintRange::capture(&scene, &states, &mouse, paint).unwrap();
+        let mut target = MouseListenerStore::default();
+        target.share_boundary_replacement(&mouse, 0..2);
+        target.share_boundary(&mouse, 0..8);
+        let resolved = stored.resolve(&scene, &states, &target).unwrap();
+        assert_eq!(resolved.start.mouse_listeners_index..resolved.end.mouse_listeners_index, 5..8);
+        assert!(stored.project(&scene, &states, &target, resolved).unwrap() == stored);
     }
 
     #[test]
     fn retained_phase_ranges_preserve_state_descriptors_on_prefix_edit() {
+        let mut mouse = MouseListenerStore::default();
+        for _ in 0..8 {
+            mouse.push(crate::window::hitbox::MouseListener::new::<crate::MouseDownEvent>(Box::new(|_, _, _, _| {})));
+        }
         let scene = crate::scene::Scene::default();
         let mut old = StateAccessLog::default();
         for _ in 0..32 { old.push(None); }
@@ -1129,7 +1172,7 @@ mod boundary_update_tests {
         let paint = PaintIndex { accessed_element_states_index: 20, mouse_listeners_index: 3, ..Default::default() }
             ..PaintIndex { accessed_element_states_index: 24, mouse_listeners_index: 7, ..Default::default() };
         let pre = RetainedPrepaintRange::capture(&old, pre).unwrap();
-        let paint = RetainedPaintRange::capture(&scene, &old, paint).unwrap();
+        let paint = RetainedPaintRange::capture(&scene, &old, &mouse, paint).unwrap();
         old.freeze();
         let mut incoming = StateAccessLog::default();
         for _ in 0..3 { incoming.push(None); }
@@ -1137,13 +1180,13 @@ mod boundary_update_tests {
         let plan = RecordSplicePlan::new(32, 3, &[(1..2, 0..3)]).unwrap();
         let target = old.with_spliced_records(&incoming, &plan).unwrap();
         let next_pre = pre.resolve(&target).unwrap();
-        let next_paint = paint.resolve(&scene, &target).unwrap();
+        let next_paint = paint.resolve(&scene, &target, &mouse).unwrap();
         assert_eq!(next_pre.start.accessed_element_states_index..next_pre.end.accessed_element_states_index, 10..14);
         assert_eq!(next_paint.start.accessed_element_states_index..next_paint.end.accessed_element_states_index, 22..26);
         assert_eq!(next_pre.start.hitboxes_index, 2);
         assert_eq!(next_paint.end.mouse_listeners_index, 7);
         assert!(RetainedPrepaintRange::capture(&target, next_pre).unwrap() == pre);
-        assert!(paint.project(&scene, &target, next_paint).unwrap() == paint);
+        assert!(paint.project(&scene, &target, &mouse, next_paint).unwrap() == paint);
     }
 
     #[test]
@@ -1577,7 +1620,7 @@ impl Window {
         if self.next_frame.painter.scroll_capture_index().is_some() {
             return;
         }
-        let Some(retained_paint) = RetainedPaintRange::capture(self.next_frame.scene(), &self.next_frame.accessed_element_states, record.paint_range.clone()) else { return; };
+        let Some(retained_paint) = RetainedPaintRange::capture(self.next_frame.scene(), &self.next_frame.accessed_element_states, &self.next_frame.mouse_listeners, record.paint_range.clone()) else { return; };
         let Some(retained_prepaint) = RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, record.prepaint_range.clone()) else { return; };
         self.layout_engine.as_ref().expect("layout engine installed")
             .resolve_claim_blocks_in_place(&mut record.layout_claims);
@@ -1647,9 +1690,9 @@ impl Window {
             ).and_then(|range| RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, range)) else {
                 continue;
             };
-            let Some(nested_paint) = nested.paint_range.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states) else { continue; };
+            let Some(nested_paint) = nested.paint_range.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states, &self.rendered_frame.mouse_listeners) else { continue; };
             let Some(paint) = rebase_paint_range(&nested_paint, &source.paint_range, target_paint)
-                .and_then(|paint| RetainedPaintRange::capture(self.next_frame.scene(), &self.next_frame.accessed_element_states, paint))
+                .and_then(|paint| RetainedPaintRange::capture(self.next_frame.scene(), &self.next_frame.accessed_element_states, &self.next_frame.mouse_listeners, paint))
             else {
                 continue;
             };

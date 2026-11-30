@@ -1387,7 +1387,7 @@ impl BoundaryRowAdoption {
 
 impl RowRecord {
     fn move_origin(&mut self, origin: Point<Pixels>) {
-        if self.prepaint.origin != origin && !self.mouse_span().is_empty() {
+        if self.prepaint.origin != origin && self.paint.has_mouse_listeners() {
             self.mouse_geometry_stale = true;
         }
         self.prepaint.origin = origin;
@@ -1409,10 +1409,8 @@ impl RowRecord {
         let range = self.paint.scene_range(frame.scene())?;
         let marker = range.start;
         let single_marker = range.len() == 1;
-        let mut paint = self.paint.side.start.clone().with_coordinates(0usize, 0usize)
-            ..self.paint.side.end.clone().with_coordinates(0usize, 0usize);
-        paint.start.mouse_listeners_index = 0;
-        paint.end.mouse_listeners_index = 0;
+        let mut paint = self.paint.side.start.clone().with_coordinates(0usize, 0usize, 0usize)
+            ..self.paint.side.end.clone().with_coordinates(0usize, 0usize, 0usize);
         paint.start.line_layout_index = Default::default();
         paint.end.line_layout_index = Default::default();
         if prepaint.start != prepaint.end || paint.start != paint.end
@@ -1438,15 +1436,15 @@ impl RowRecord {
         Some([line_start..line_end, wrapped_start..wrapped_end])
     }
 
-    fn mouse_span(&self) -> Range<usize> {
-        self.paint.side.start.mouse_listeners_index..self.paint.side.end.mouse_listeners_index
+    fn mouse_span(&self, frame: &super::Frame) -> Option<Range<usize>> {
+        self.paint.mouse_span(&frame.mouse_listeners)
     }
 
     /// The existing scroll-hover lifecycle refreshes positional callbacks
     /// before dispatching non-wheel input. Wheel handlers must remain
     /// live throughout scrolling, so they cannot use that contract.
     fn boundary_mouse_is_safe(&self, frame: &super::Frame) -> bool {
-        let range = self.mouse_span();
+        let Some(range) = self.mouse_span(frame) else { return false; };
         frame.mouse_listeners.contains(&range)
             && frame.mouse_listeners.range(range)
                 .all(|listener| !listener.handles(TypeId::of::<crate::ScrollWheelEvent>(), false))
@@ -1472,7 +1470,7 @@ impl RowRecord {
     fn captured_coordinates(&self, frame: &super::Frame)
         -> Option<(SmallVec<[crate::EntityId; 4]>, Range<usize>, Range<usize>)>
     {
-        if !self.hitbox_span().is_empty() || !self.mouse_span().is_empty()
+        if !self.hitbox_span().is_empty() || self.paint.has_mouse_listeners()
         { return None; }
         let mut owners = SmallVec::<[crate::EntityId; 4]>::new();
         let slots = self.prepaint.view_slots.clone();
@@ -1786,7 +1784,7 @@ impl Window {
                     })
                 { return None; }
                 fresh_hitbox_end = hitboxes.end;
-                let mouse = record.mouse_span();
+                let mouse = record.mouse_span(fresh)?;
                 if mouse.start != fresh_mouse_end || !record.boundary_mouse_is_safe(fresh) { return None; }
                 fresh_mouse_end = mouse.end;
                 let prepaint = record.state_span(false, fresh)?;
@@ -1997,7 +1995,7 @@ impl Window {
             };
             let old_mouse_at = |row: usize| -> Option<usize> {
                 if row == old_range.end { Some(boundary.mouse.end) }
-                else { Some(old.scroll_rows.rows.get(&(key, row))?.mouse_span().start) }
+                else { Some(old.scroll_rows.rows.get(&(key, row))?.mouse_span(old)?.start) }
             };
             for (retired, entered) in groups {
                 if retired.is_empty() && entered.is_empty() { continue; }
@@ -2034,8 +2032,8 @@ impl Window {
                 }
                 let retired_mouse = old_mouse_at(retired.start)?..old_mouse_at(retired.end)?;
                 let entered_mouse = if entered.is_empty() { 0..0 } else {
-                    fresh.scroll_rows.rows.get(&(key, entered.start))?.mouse_span().start
-                        ..fresh.scroll_rows.rows.get(&(key, entered.end - 1))?.mouse_span().end
+                    fresh.scroll_rows.rows.get(&(key, entered.start))?.mouse_span(fresh)?.start
+                        ..fresh.scroll_rows.rows.get(&(key, entered.end - 1))?.mouse_span(fresh)?.end
                 };
                 if !retired_mouse.is_empty() || !entered_mouse.is_empty() {
                     mouse_edits.push((retired_mouse, entered_mouse));
@@ -2125,7 +2123,6 @@ impl Window {
             state_prepaint_edits: Some(state_split), mouse: &mouse, ime: &ime,
             text: Some((generation, &lines, &wrapped)), text_prepaint_edits: Some((line_split, wrapped_split)),
         };
-        let scroll_view_updates = old.scroll_views.prepare_boundary(old, &maps, moves)?;
         let attachments: Vec<_> = scratch.iter().filter_map(|(_, builder, anchor, _, _)|
             anchor.map(|anchor| (Some(anchor), builder.dispatch_parent))).collect();
         let input_domains: Vec<_> = boundaries.iter().zip(&all_domain_edits).map(|(boundary, edits)|
@@ -2136,6 +2133,7 @@ impl Window {
             fresh, &scene_edits, &hitboxes, &states, &dispatch,
             &attachments, &mouse, &ime, opaque, &input_domains,
         )?;
+        let scroll_view_updates = old.scroll_views.prepare_boundary(old, &maps, moves, &candidate)?;
         // Independent row edits may move wheel listeners, but never
         // create or retire mounted scroll sources. Certify the complete
         // carried source sequence before acknowledging any sampled state.
@@ -2264,7 +2262,7 @@ impl Window {
                 let mut paint_end = paint_start.clone();
                 paint_start.scene_index = marker;
                 paint_end.scene_index = marker.checked_add(1)?;
-                let source_mouse = record.mouse_span();
+                let source_mouse = record.mouse_span(if entering { fresh } else { old })?;
                 let target_mouse = mouse_cursor..mouse_cursor.checked_add(source_mouse.len())?;
                 if !source_mouse.is_empty() {
                     let projected = if entering { mouse.replacement_span(source_mouse)? }
@@ -2300,7 +2298,7 @@ impl Window {
                 end.line_layout_index = prepaint_text.end;
                 paint_start.line_layout_index = paint_text.start;
                 paint_end.line_layout_index = paint_text.end;
-                let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old), paint_start..paint_end)?;
+                let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old), candidate.mouse_listeners(old), paint_start..paint_end)?;
                 let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), start..end)?;
                 // A stable row's root rank may shift without changing
                 // any stored coordinate. Structural slot adoption still
@@ -2364,8 +2362,8 @@ impl Window {
             if bindings.iter().any(|(key, _, _)| *key == row_key.0) { continue; }
             let source_prepaint = record.prepaint.records.resolve(&old.accessed_element_states)?;
             let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), maps.retained_prepaint(&source_prepaint)?)?;
-            let source_paint = record.paint.resolve(old.scene(), &old.accessed_element_states)?;
-            let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old), maps.retained_paint(&source_paint)?)?;
+            let source_paint = record.paint.resolve(old.scene(), &old.accessed_element_states, &old.mouse_listeners)?;
+            let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old), candidate.mouse_listeners(old), maps.retained_paint(&source_paint)?)?;
             if prepaint != record.prepaint.records || paint != record.paint
                 || (structural_leaf && !record.prepaint.view_slots.is_empty())
             {
@@ -2687,7 +2685,7 @@ impl Window {
         let (prepaint_base, paint_base, scene_start) = first.static_boundary_checkpoints(frame)?;
         let dispatch_start = first.dispatch_span().start;
         let hitbox_start = first.hitbox_span().start;
-        let mouse_start = first.mouse_span().start;
+        let mouse_start = first.mouse_span(frame)?.start;
         let prepaint_state_start = first.state_span(false, frame)?.start;
         let paint_state_start = first.state_span(true, frame)?.start;
         if builder.dispatch_parent.0 >= dispatch_start { return None; }
@@ -2748,7 +2746,7 @@ impl Window {
                 })
             { return None; }
             hitbox_end = input.end;
-            let mouse = record.mouse_span();
+            let mouse = record.mouse_span(frame)?;
             if mouse.start != mouse_end || !record.boundary_mouse_is_safe(frame) { return None; }
             mouse_end = mouse.end;
             let prepaint_states = record.state_span(false, frame)?;
@@ -3321,7 +3319,7 @@ impl Window {
                 return Err(Outcome::CaptureDependencies);
             }
             let pre = &record.prepaint.records.side;
-            let span = record.paint.resolve(&paint.scene, &frame.accessed_element_states).ok_or(Outcome::Marker)?;
+            let span = record.paint.resolve(&paint.scene, &frame.accessed_element_states, &frame.mouse_listeners).ok_or(Outcome::Marker)?;
             let has_mouse_listeners = span.start.mouse_listeners_index != span.end.mouse_listeners_index;
             if pre.start.tooltips_index != pre.end.tooltips_index
                 || pre.start.deferred_draws_index != pre.end.deferred_draws_index
@@ -3505,7 +3503,7 @@ impl Window {
         // wheel hold ends, never replay it even if the row is not under
         // the pointer yet. The synchronous input restoration draw must
         // regenerate all such callbacks before the next positional event.
-        if !plan.hover_held && !record.mouse_span().is_empty()
+        if !plan.hover_held && record.paint.has_mouse_listeners()
             && (record.mouse_geometry_stale || origin != record.prepaint.origin)
         { miss!(RowMouseGeometry); }
         if plan.placement_only && record.revision != plan.revision { miss!(RowContentRevision); }
@@ -3544,7 +3542,7 @@ impl Window {
         if !record.content.covers(viewport, delta) { miss!(RowCoverage); }
         let Some(prepaint) = record.prepaint.records.resolve(&self.rendered_frame.accessed_element_states) else { miss!(RowPrepaint); };
         if !self.can_reuse_prepaint(&prepaint) { miss!(RowPrepaint); }
-        let Some(paint) = record.paint.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states) else { miss!(RowPaint); };
+        let Some(paint) = record.paint.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states, &self.rendered_frame.mouse_listeners) else { miss!(RowPaint); };
         if !self.can_reuse_paint(&paint) { miss!(RowPaint); }
         if !plan.hover_held && self.hits_scroll_row(&self.rendered_frame.hitboxes, hitboxes, logical_delta) {
             miss!(RowHover);
@@ -3675,9 +3673,9 @@ impl Window {
     fn paint_reused_scroll_row(&mut self, plan: &RowPlan, row: usize, prepaint: RowPrepaint, cx: &App) {
         let previous = &self.rendered_frame.scroll_rows.rows[&(plan.key, row)];
         let content = previous.content.clone();
-        let old_paint = previous.paint.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states).expect("admitted row paint span");
+        let old_paint = previous.paint.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states, &self.rendered_frame.mouse_listeners).expect("admitted row paint span");
         let same_placement = previous.prepaint.origin == prepaint.origin;
-        let mouse_geometry_stale = !previous.mouse_span().is_empty()
+        let mouse_geometry_stale = previous.paint.has_mouse_listeners()
             && (previous.mouse_geometry_stale || !same_placement);
         let start = self.paint_index();
         let scale = self.scale_factor();
@@ -3764,7 +3762,7 @@ impl Window {
         // A row replay descriptor belongs to the root paint stream,
         // not to the temporary capture's source-local operation stream.
         if self.next_frame.painter.scroll_capture_index().is_some() { return; }
-        let Some(paint) = RetainedPaintRange::capture(self.next_frame.scene(), &self.next_frame.accessed_element_states, paint) else { return; };
+        let Some(paint) = RetainedPaintRange::capture(self.next_frame.scene(), &self.next_frame.accessed_element_states, &self.next_frame.mouse_listeners, paint) else { return; };
         let Some(records) = RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, prepaint.records) else { return; };
         let mut prepaint = RowPrepaint {
             row_revision: prepaint.row_revision, fixed_input_clip: prepaint.fixed_input_clip,

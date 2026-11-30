@@ -8,6 +8,7 @@ mod state_access;
 pub(super) use state_access::{AccessSpan, StateAccessLog, StateBoundarySpan};
 mod mouse_listeners;
 pub(crate) use mouse_listeners::MouseListenerStore;
+pub(super) use mouse_listeners::MouseSpan;
 mod record_pages;
 pub(crate) use record_pages::{RecordId, RecordPages, RecordSpan};
 pub(super) use record_pages::RecordOwnerSplice;
@@ -248,11 +249,11 @@ impl PrepaintStateIndex {
 }
 
 #[derive(Clone, Default, PartialEq)]
-pub(crate) struct PaintIndex<S = usize, A = usize> {
+pub(crate) struct PaintIndex<S = usize, A = usize, M = usize> {
     pub(super) scene_index: S,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) debug_bounds_index: usize,
-    pub(super) mouse_listeners_index: usize,
+    pub(super) mouse_listeners_index: M,
     pub(super) input_handlers_index: usize,
     pub(super) cursor_styles_index: usize,
     pub(super) window_control_hitboxes_index: usize,
@@ -261,14 +262,14 @@ pub(crate) struct PaintIndex<S = usize, A = usize> {
     pub(super) line_layout_index: LineLayoutIndex,
 }
 
-impl<S, A> PaintIndex<S, A> {
+impl<S, A, M> PaintIndex<S, A, M> {
     /// Convert the independently owned scene and state coordinates.
-    pub(super) fn with_coordinates<T, B>(self, scene_index: T, accessed_element_states_index: B) -> PaintIndex<T, B> {
+    pub(super) fn with_coordinates<T, B, N>(self, scene_index: T, accessed_element_states_index: B, mouse_listeners_index: N) -> PaintIndex<T, B, N> {
         PaintIndex {
             scene_index,
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds_index: self.debug_bounds_index,
-            mouse_listeners_index: self.mouse_listeners_index,
+            mouse_listeners_index,
             input_handlers_index: self.input_handlers_index,
             cursor_styles_index: self.cursor_styles_index,
             window_control_hitboxes_index: self.window_control_hitboxes_index,
@@ -850,6 +851,10 @@ impl BoundaryRecordCandidate<'_> {
         self.state_access.as_ref().unwrap_or(&old.accessed_element_states)
     }
 
+    pub(super) fn mouse_listeners<'b>(&'b self, old: &'b Frame) -> &'b MouseListenerStore {
+        self.callbacks.mouse.as_ref().unwrap_or(&old.mouse_listeners)
+    }
+
     /// Add actual retained view and scene segment ownership before final
     /// adoption. This is performed while the native layout transaction
     /// remains open and all source coordinates are still committed.
@@ -862,7 +867,7 @@ impl BoundaryRecordCandidate<'_> {
         if old.scene().revision != self.source_revision { return None; }
         self.views = Some(super::view_retention::BoundaryViewRecords::prepare(
             old, replacement, &self.paint.scene,
-            self.state_access.as_ref().unwrap_or(&old.accessed_element_states),
+            self.state_access(old), self.mouse_listeners(old),
             maps, engine, domains, structural_leaf,
         )?);
         Some(())
@@ -940,6 +945,7 @@ impl BoundaryCallbackCandidate<'_> {
             old.mounted_scroll_sources.len().checked_add(replacement.mounted_scroll_sources.len())?,
         ).ok()?;
         mouse_plan.visit_ranges(|source, range| {
+            let retained = matches!(source, SpliceSource::Retained);
             let source = match source {
                 SpliceSource::Retained => old,
                 SpliceSource::Replacement => replacement,
@@ -949,7 +955,8 @@ impl BoundaryCallbackCandidate<'_> {
                 &source.mounted_scroll_sources, &mut mounted_sources, range.clone(), start,
             );
             if let Some(mouse) = &mut mouse {
-                mouse.share_boundary(&source.mouse_listeners, range);
+                if retained { mouse.share_boundary(&source.mouse_listeners, range); }
+                else { mouse.share_boundary_replacement(&source.mouse_listeners, range); }
             }
         });
         if let Some(mouse) = &mut mouse {

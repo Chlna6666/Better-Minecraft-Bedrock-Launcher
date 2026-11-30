@@ -12,6 +12,7 @@ use crate::{
 use collections::{FxHashMap, FxHashSet};
 use std::{ops::Range, rc::{Rc, Weak}, sync::Arc, time::{Duration, Instant}};
 use super::scroll_dependencies::ScrollOffset;
+use super::view_retention::{RetainedPaintRange, RetainedPrepaintRange};
 use crate::diagnostics::scroll_placement::{self, Outcome};
 
 const SCROLL_HOVER_DELAY: Duration = Duration::from_millis(100);
@@ -49,25 +50,31 @@ impl ScrollViews {
         frame: &super::Frame,
         maps: &super::frame::BoundaryIndexSplices<'_>,
         moves: &[BoundaryScrollMove],
-    ) -> Option<Vec<(u64, Range<PrepaintStateIndex>, Range<PaintIndex>)>> {
+        candidate: &super::frame::BoundaryRecordCandidate<'_>,
+    ) -> Option<Vec<(u64, RetainedPrepaintRange, RetainedPaintRange)>> {
         if self.viewport.is_some() || !self.boundary_samples_unchanged(moves) {
             return None;
         }
         let mut updates = Vec::new();
         for (&key, view) in &self.views {
             let (prepaint, paint) = if let Some(records) = &view.content {
-                (records.prepaint.clone(), records.paint.clone())
+                (records.prepaint.resolve(&frame.accessed_element_states)?, records.paint.resolve(frame.scene(), &frame.accessed_element_states, &frame.mouse_listeners)?)
             } else {
                 let slot = frame.view_record_position(key)?;
                 let entry = frame.view_retention_records.get(slot)?;
                 if entry.key != key || entry.owner != view.owner { return None; }
                 let record = entry.record.as_ref()?;
-                (record.prepaint_range.resolve(&frame.accessed_element_states)?, record.paint_range.resolve(frame.scene(), &frame.accessed_element_states)?)
+                (record.prepaint_range.resolve(&frame.accessed_element_states)?, record.paint_range.resolve(frame.scene(), &frame.accessed_element_states, &frame.mouse_listeners)?)
             };
             let next_prepaint = maps.retained_prepaint(&prepaint)?;
             let next_paint = maps.retained_paint(&paint)?;
-            if view.content.is_some() && (next_prepaint != prepaint || next_paint != paint) {
-                updates.push((key, next_prepaint, next_paint));
+            if let Some(records) = &view.content {
+                let prepaint = RetainedPrepaintRange::capture(candidate.state_access(frame), next_prepaint)?;
+                let paint = records.paint.project(&candidate.paint.scene, candidate.state_access(frame),
+                    candidate.mouse_listeners(frame), next_paint)?;
+                if prepaint != records.prepaint || paint != records.paint {
+                    updates.push((key, prepaint, paint));
+                }
             }
         }
         Some(updates)
@@ -75,13 +82,13 @@ impl ScrollViews {
 
     pub(super) fn adopt_boundary(
         &mut self,
-        updates: Vec<(u64, Range<PrepaintStateIndex>, Range<PaintIndex>)>,
+        updates: Vec<(u64, RetainedPrepaintRange, RetainedPaintRange)>,
     ) {
         for (key, prepaint, paint) in updates {
             let records = self.views.get_mut(&key).and_then(|view| view.content.as_mut())
                 .expect("validated independent scroll capture");
-            records.prepaint = prepaint;
-            records.paint = paint;
+            if records.prepaint != prepaint { records.prepaint = prepaint; }
+            if records.paint != paint { records.paint = paint; }
         }
     }
 
@@ -105,6 +112,10 @@ impl ScrollViews {
 
     pub(super) fn carry(&mut self, key: u64, previous: &Self) {
         if let Some(source) = previous.views.get(&key) {
+            // Direct content ranges belong to a particular Frame. A
+            // whole-view replay does not re-establish those ranges or
+            // direct scroller ownership. Do not carry stale identities.
+            if source.content.is_some() { return; }
             self.views.entry(key).or_insert_with(|| {
                 let mut source = source.clone();
                 // Whole-view replay has not re-established sole-child
@@ -196,8 +207,8 @@ struct ScrollView {
 
 #[derive(Clone)]
 struct ScrollContentRecords {
-    prepaint: Range<PrepaintStateIndex>,
-    paint: Range<PaintIndex>,
+    prepaint: RetainedPrepaintRange,
+    paint: RetainedPaintRange,
 }
 
 pub(crate) struct ScrollContentCapture {
@@ -269,9 +280,11 @@ impl BoundaryScrollMove {
     }
 
     pub(super) fn adopt(&self, frame: &mut super::Frame) {
+        let marker = frame.scroll_views.views[&self.member.key].content.as_ref()
+            .expect("direct content capture").paint.scene_range(frame.scene())
+            .expect("validated adopted direct content span").start;
         let view = frame.scroll_views.views.get_mut(&self.member.key)
             .expect("validated independent scroll movement");
-        let marker = view.content.as_ref().expect("direct content capture").paint.start.scene_index;
         view.binding.sampled = self.member.sampled;
         view.stale_input = self.member.stale_input;
         // As in ordinary placement, an enclosing View's old position
@@ -565,7 +578,7 @@ impl Window {
         }
 
         let (slot, origin, pre, paint) = if let Some(records) = &view.content {
-            (None, view.binding.sampled, records.prepaint.clone(), records.paint.clone())
+            (None, view.binding.sampled, records.prepaint.resolve(&frame.accessed_element_states).ok_or(Outcome::RetentionRecord)?, records.paint.resolve(frame.scene(), &frame.accessed_element_states, &frame.mouse_listeners).ok_or(Outcome::RetentionRecord)?)
         } else {
             let slot = frame.view_record_position(key).ok_or(Outcome::RetentionRecord)?;
             let entry = frame.view_retention_records.get(slot).ok_or(Outcome::RetentionRecord)?;
@@ -578,7 +591,7 @@ impl Window {
             if record.context.visual_content_mask != view.viewport {
                 return Err(Outcome::InputRecords);
             }
-            (Some(slot), record.context.element_offset, record.prepaint_range.resolve(&frame.accessed_element_states).ok_or(Outcome::RetentionRecord)?, record.paint_range.resolve(frame.scene(), &frame.accessed_element_states).ok_or(Outcome::RetentionRecord)?)
+            (Some(slot), record.context.element_offset, record.prepaint_range.resolve(&frame.accessed_element_states).ok_or(Outcome::RetentionRecord)?, record.paint_range.resolve(frame.scene(), &frame.accessed_element_states, &frame.mouse_listeners).ok_or(Outcome::RetentionRecord)?)
         };
         let input = hitboxes(&pre);
         if !frame.hitboxes.contains(&input)
@@ -1014,6 +1027,12 @@ impl Window {
             }
             return;
         }
+        // The outer capture may itself be nested; never publish its local
+        // operation coordinate as a root retained range.
+        if self.next_frame.painter.scroll_capture_index().is_some() { return; }
+        let Some(prepaint) = RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, prepaint) else { return; };
+        let Some(paint) = RetainedPaintRange::capture(self.next_frame.scene(),
+            &self.next_frame.accessed_element_states, &self.next_frame.mouse_listeners, paint) else { return; };
         self.next_frame.scroll_views.views.insert(capture.key, ScrollView {
             capture_revision: self.invalidator.scroll_content_revision().0,
             owner,
@@ -1698,7 +1717,7 @@ mod binding_tests {
             assert!(Arc::ptr_eq(&page.source, &source));
             assert_eq!(page.binding.sampled, sample + point(px(0.), px(if moving { -20. } else { 0. })));
             assert!(window.rendered_frame.mounted_scroll_sources.iter().all(|source| source.unchanged()));
-            let marker = page.content.as_ref().unwrap().paint.start.scene_index;
+            let marker = page.content.as_ref().unwrap().paint.scene_range(window.rendered_frame.scene()).unwrap().start;
             assert!(matches!(window.rendered_frame.scene().paint_operations.view(marker),
                 Some(crate::scene::PaintOperationRef::DeferredScroll(_))));
             assert!(window.test_present().is_accepted());
