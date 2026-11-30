@@ -9,6 +9,7 @@ use crate::{
 };
 use collections::FxHashMap;
 use smallvec::SmallVec;
+use crate::window::native_occurrences::{OccurrenceDirectory, OccurrenceId, OccurrencePage, OccurrenceSpan, OccurrenceWriter};
 use std::{
     any::{Any, TypeId},
     cell::RefCell,
@@ -60,23 +61,33 @@ struct NodeSpan {
     owner: Rc<Vec<DispatchNode>>,
     start: usize,
     len: usize,
-    end: usize,
+    first: OccurrenceId,
+}
+
+impl OccurrencePage for NodeSpan {
+    fn len(&self) -> usize { self.len }
+    fn first(&self) -> OccurrenceId { self.first }
+    fn slice(&self, range: Range<usize>) -> Self {
+        Self { owner: self.owner.clone(), start: self.start + range.start,
+            len: range.len(), first: self.first.advance(range.start) }
+    }
 }
 
 impl NodeSpan {
-    fn begin(&self) -> usize { self.end - self.len }
     #[cfg(test)]
-    fn slice(&self, range: Range<usize>) -> &[DispatchNode] {
-        let start = self.start + range.start.max(self.begin()) - self.begin();
-        let end = self.start + range.end.min(self.end) - self.begin();
+    fn records(&self, base: usize, range: Range<usize>) -> &[DispatchNode] {
+        let start = self.start + range.start.max(base) - base;
+        let end = self.start + range.end.min(base+self.len) - base;
         &self.owner[start..end]
     }
 }
 
 #[derive(Default)]
 struct NodeStore {
-    spans: Vec<NodeSpan>,
+    spans: OccurrenceDirectory<NodeSpan>,
     pending: Vec<DispatchNode>,
+    pending_first: Option<OccurrenceId>,
+    writer: OccurrenceWriter,
     len: usize,
 }
 
@@ -85,6 +96,20 @@ impl NodeStore {
     fn is_empty(&self) -> bool { self.len == 0 }
     fn capacity(&self) -> usize { self.spans.capacity() + self.pending.capacity() }
 
+    fn identity_at(&self, index: usize) -> Option<OccurrenceId> {
+        if index >= self.len { return None; }
+        let sealed = self.spans.weight();
+        if index >= sealed { return Some(self.pending_first?.advance(index - sealed)); }
+        self.spans.identity_at(index)
+    }
+
+    fn resolve_identity(&self, id: OccurrenceId) -> Option<usize> {
+        if let Some(first) = self.pending_first {
+            if let Some(local) = first.local(id, self.pending.len()) { return Some(self.spans.weight() + local); }
+        }
+        self.spans.resolve(id)
+    }
+
     fn push(&mut self, node: DispatchNode) {
         self.pack_sparse_tail();
         self.push_pending(node);
@@ -92,6 +117,11 @@ impl NodeStore {
 
     #[inline]
     fn push_pending(&mut self, node: DispatchNode) {
+        let id = self.writer.reserve(1);
+        if self.pending_first.is_some_and(|first| first.advance(self.pending.len()) != id) {
+            self.seal_pending();
+        }
+        if self.pending.is_empty() { self.pending_first = Some(id); }
         self.pending.push(node);
         self.len += 1;
         if self.pending.len() == NODE_PAGE_LEN { self.seal_pending(); }
@@ -100,9 +130,10 @@ impl NodeStore {
     fn pack_sparse_tail(&mut self) {
         if !self.pending.is_empty() { return; }
         let Some(last) = self.spans.last() else { return; };
-        if last.len * 4 >= last.owner.len() { return; }
-        let last = self.spans.pop().unwrap();
-        self.pending.extend_from_slice(&last.owner[last.start..last.start + last.len]);
+        if last.len * 4 >= last.owner.len() || !self.writer.can_append(last.first.advance(last.len), 1) { return; }
+        let last = self.spans.pop_last().unwrap();
+        self.pending_first = Some(last.first);
+        self.pending.extend_from_slice(&last.owner[last.start..last.start+last.len]);
     }
 
     fn freeze(&mut self) {
@@ -114,13 +145,8 @@ impl NodeStore {
         if self.pending.is_empty() { return; }
         let nodes = std::mem::take(&mut self.pending);
         let len = nodes.len();
-        self.spans.push(NodeSpan { owner: Rc::new(nodes), start: 0, len, end: self.len });
-    }
-
-    fn spans_in(&self, range: Range<usize>) -> &[NodeSpan] {
-        let start = self.spans.partition_point(|span| span.end <= range.start);
-        let end = self.spans.partition_point(|span| span.begin() < range.end);
-        &self.spans[start..end.max(start)]
+        self.spans.push(NodeSpan { owner: Rc::new(nodes), start: 0, len,
+            first: self.pending_first.take().expect("pending dispatch identity") });
     }
 
     #[cfg(test)]
@@ -128,9 +154,8 @@ impl NodeStore {
         assert!(range.start <= range.end && range.end <= self.len);
         let pending_start = self.len - self.pending.len();
         let tail = &self.pending[range.start.saturating_sub(pending_start)..range.end.saturating_sub(pending_start)];
-        self.spans_in(range.clone()).iter().map(move |span| span.slice(range.clone()))
-            .chain(std::iter::once(tail))
-            .filter(|slice| !slice.is_empty())
+        self.spans.range(range.clone()).map(move |(base, span)| span.records(base, range.clone()))
+            .chain(std::iter::once(tail)).filter(|slice| !slice.is_empty())
     }
 
     #[cfg(test)]
@@ -141,28 +166,28 @@ impl NodeStore {
     fn share(&mut self, source: &Self, range: Range<usize>) {
         assert!(range.start <= range.end && range.end <= source.len);
         if range.is_empty() { return; }
-        for span in source.spans_in(range.clone()) {
-            let begin = range.start.max(span.begin());
-            let end = range.end.min(span.end);
-            let start = span.start + begin - span.begin();
+        for (base, span) in source.spans.range(range.clone()) {
+            let begin = range.start.max(base);
+            let end = range.end.min(base+span.len);
+            let start = span.start + begin - base;
             let len = end - begin;
             let adjacent = self.pending.is_empty() && self.spans.last().is_some_and(|last|
-                Rc::ptr_eq(&last.owner, &span.owner) && last.start + last.len == start);
+                Rc::ptr_eq(&last.owner, &span.owner) && last.start + last.len == start
+                    && self.writer.can_append(last.first.advance(last.len), len));
             if adjacent {
+                self.writer.reserve(len);
                 self.len += len;
-                let last = self.spans.last_mut().unwrap();
-                last.len += len;
-                last.end = self.len;
+                self.spans.extend_last(|last| last.len += len);
                 continue;
             }
             self.pack_sparse_tail();
             if !self.pending.is_empty() && len * 4 < span.owner.len() {
-                for node in &span.owner[start..start + len] { self.push_pending(node.clone()); }
+                for node in &span.owner[start..start+len] { self.push_pending(node.clone()); }
                 continue;
             }
             self.seal_pending();
             self.len += len;
-            self.spans.push(NodeSpan { owner: span.owner.clone(), start, len, end: self.len });
+            self.spans.push(NodeSpan { owner: span.owner.clone(), start, len, first: self.writer.reserve(len) });
         }
         let pending_start = source.len - source.pending.len();
         for node in &source.pending[range.start.saturating_sub(pending_start)..range.end.saturating_sub(pending_start)] {
@@ -170,67 +195,63 @@ impl NodeStore {
         }
     }
 
+    fn share_boundary(&mut self, source: &Self, range: Range<usize>) {
+        debug_assert!(self.pending.is_empty() && source.pending.is_empty());
+        self.len += range.len();
+        self.spans.append_slice(&source.spans, range);
+    }
+
     fn get(&self, index: usize) -> Option<&DispatchNode> {
         if index >= self.len { return None; }
-        let pending_start = self.len - self.pending.len();
+        let pending_start = self.spans.weight();
         if index >= pending_start { return self.pending.get(index - pending_start); }
-        let span = &self.spans[self.spans.partition_point(|span| span.end <= index)];
-        span.owner.get(span.start + index - span.begin())
+        let (span, offset) = self.spans.locate(index)?;
+        span.owner.get(span.start + offset)
     }
 
     fn get_mut(&mut self, index: usize) -> &mut DispatchNode {
         assert!(index < self.len);
-        let pending_start = self.len - self.pending.len();
+        let pending_start = self.spans.weight();
         if index >= pending_start { return &mut self.pending[index - pending_start]; }
-        let span_index = self.spans.partition_point(|span| span.end <= index);
-        let span = &mut self.spans[span_index];
-        let local = span.start + index - span.begin();
-        // Deferred paint can register listeners on an earlier node. Detach
-        // at most one bounded page; committed callbacks remain untouched.
-        &mut Rc::make_mut(&mut span.owner)[local]
+        let (span, offset) = self.spans.payload_mut(index).expect("dispatch occurrence");
+        // Detach just the owning native directory path and one payload page.
+        &mut Rc::make_mut(&mut span.owner)[span.start + offset]
     }
 
     fn truncate(&mut self, len: usize) {
         assert!(len <= self.len);
-        let pending_start = self.len - self.pending.len();
+        if len == self.len { return; }
+        let pending_start = self.spans.weight();
         if len >= pending_start {
             self.pending.truncate(len - pending_start);
+            if self.pending.is_empty() { self.pending_first = None; }
+            else { self.seal_pending(); }
         } else {
             self.pending.clear();
-            self.spans.truncate(self.spans.partition_point(|span| span.begin() < len));
-            if let Some(last) = self.spans.last_mut() && last.end > len {
-                last.len -= last.end - len;
-                last.end = len;
-            }
+            self.pending_first = None;
+            self.spans.truncate(len);
         }
         self.len = len;
     }
 
     fn clear(&mut self) {
         self.pending.clear();
-        // Retain one uniquely owned construction page, not a second set of
-        // immutable pages. The other frame may still hold shared callbacks.
-        for span in self.spans.drain(..) {
+        let pending = &mut self.pending;
+        self.spans.clear(|span| {
             if let Ok(mut nodes) = Rc::try_unwrap(span.owner)
-                && nodes.capacity() > self.pending.capacity()
+                && nodes.capacity() > pending.capacity()
             {
                 nodes.clear();
-                self.pending = nodes;
+                *pending = nodes;
             }
-        }
+        });
+        self.pending_first = None;
+        self.writer.clear();
         self.len = 0;
     }
 
-    fn trim_for_reuse(&mut self, current: &Self) {
-        let target = current.spans.len().max(4);
-        if self.spans.capacity() > target.saturating_mul(4) {
-            self.spans.shrink_to(target);
-        }
-    }
-
+    fn trim_for_reuse(&mut self, _current: &Self) {}
     fn trim(&mut self, aggressive: bool) {
-        let floor = if aggressive { 0 } else { 4 };
-        self.spans.shrink_to(self.spans.len().max(floor));
         if aggressive { self.pending.shrink_to_fit(); }
     }
 }
@@ -586,7 +607,7 @@ impl DispatchTree {
         plan.visit_ranges(|source, range| {
             match source {
                 SpliceSource::Retained => {
-                    result.replay_segment(range, self, None, |old| old.map(|old| {
+                    result.replay_segment_with_identity(range, self, None, true, |old| old.map(|old| {
                         remap(old).expect("validated retained parent")
                     }));
                 }
@@ -617,6 +638,17 @@ impl DispatchTree {
         old_range: Range<usize>,
         source: &Self,
         focus: Option<FocusId>,
+        external_parent: impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>,
+    ) -> ReusedSubtree {
+        self.replay_segment_with_identity(old_range, source, focus, false, external_parent)
+    }
+
+    fn replay_segment_with_identity(
+        &mut self,
+        old_range: Range<usize>,
+        source: &Self,
+        focus: Option<FocusId>,
+        preserve: bool,
         mut external_parent: impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>,
     ) -> ReusedSubtree {
         let start = self.nodes.len();
@@ -641,7 +673,12 @@ impl DispatchTree {
                     .insert(view_id, id).is_some_and(|old| old != id);
             }
         }
-        self.nodes.share(&source.nodes, old_range.clone());
+        if preserve {
+            self.nodes.seal_pending();
+            self.nodes.share_boundary(&source.nodes, old_range);
+        } else {
+            self.nodes.share(&source.nodes, old_range);
+        }
         ReusedSubtree { contains_focus }
     }
 
@@ -776,6 +813,14 @@ impl DispatchTree {
     /// A retained owner has a route iff its view node is in this frame.
     pub(crate) fn has_view_route(&self, view_id: EntityId) -> bool {
         self.view_node_ids.contains_key(&view_id)
+    }
+
+    pub(crate) fn capture_span(&self, range: Range<usize>) -> Option<OccurrenceSpan> {
+        OccurrenceSpan::capture(self.nodes.len(), range, |index| self.nodes.identity_at(index))
+    }
+
+    pub(crate) fn resolve_span(&self, span: OccurrenceSpan) -> Option<Range<usize>> {
+        span.resolve(|id| self.nodes.resolve_identity(id))
     }
 
     /// Exact native owner route used to exclude affected ancestors from a
@@ -1028,6 +1073,33 @@ mod node_page_tests {
         assert_eq!(target.iter().count(), NODE_PAGE_LEN + 2);
         source.clear();
         assert_eq!(target[1].view_id, Some(EntityId::from(7_u64)));
+    }
+
+    #[test]
+    fn boundary_node_payloads_preserve_native_identity_and_normal_replay_does_not() {
+        let mut old = NodeStore::default();
+        for _ in 0..NODE_PAGE_LEN * 4 { old.push(DispatchNode::default()); }
+        old.freeze();
+        let saved = OccurrenceSpan::capture(old.len(), NODE_PAGE_LEN*2..NODE_PAGE_LEN*2+2,
+            |index| old.identity_at(index)).unwrap();
+        let retired = OccurrenceSpan::capture(old.len(), 1..2, |index| old.identity_at(index)).unwrap();
+        let mut next = NodeStore::default();
+        next.share_boundary(&old, 0..1);
+        next.share(&old, 1..4);
+        next.seal_pending();
+        next.share_boundary(&old, 2..old.len());
+        next.freeze();
+        assert_eq!(saved.resolve(|id| next.resolve_identity(id)), Some(NODE_PAGE_LEN*2+2..NODE_PAGE_LEN*2+4));
+        assert!(retired.resolve(|id| next.resolve_identity(id)).is_none());
+        let mut whole = NodeStore::default();
+        whole.share_boundary(&old, 0..old.len());
+        assert!(whole.spans.shared_root(&old.spans));
+        let end = next.len();
+        next.push(DispatchNode::default());
+        let removed = next.identity_at(end).unwrap();
+        next.truncate(end);
+        next.push(DispatchNode::default());
+        assert_ne!(next.identity_at(end), Some(removed));
     }
 
     #[test]

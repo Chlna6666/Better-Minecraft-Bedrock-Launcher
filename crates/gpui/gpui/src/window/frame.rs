@@ -192,17 +192,17 @@ pub(super) const WINDOW_STRONG_TRIM_IDLE_FRAMES: u16 = 900;
 pub(super) const DIRTY_REGION_FULL_REDRAW_RATIO: f32 = 0.6;
 
 #[derive(Clone, Default, PartialEq)]
-pub(crate) struct PrepaintStateIndex<A = usize, T = LineLayoutIndex> {
-    pub(super) hitboxes_index: usize,
+pub(crate) struct PrepaintStateIndex<A = usize, T = LineLayoutIndex, H = usize, D = usize> {
+    pub(super) hitboxes_index: H,
     pub(super) tooltips_index: usize,
     pub(super) deferred_draws_index: usize,
-    pub(super) dispatch_tree_index: usize,
+    pub(super) dispatch_tree_index: D,
     pub(super) accessed_element_states_index: A,
     pub(super) line_layout_index: T,
 }
 
-impl<A, T> PrepaintStateIndex<A, T> {
-    pub(super) fn with_states<B>(self, accessed_element_states_index: B) -> PrepaintStateIndex<B, T> {
+impl<A, T, H, D> PrepaintStateIndex<A, T, H, D> {
+    pub(super) fn with_states<B>(self, accessed_element_states_index: B) -> PrepaintStateIndex<B, T, H, D> {
         PrepaintStateIndex {
             hitboxes_index: self.hitboxes_index,
             tooltips_index: self.tooltips_index,
@@ -214,12 +214,23 @@ impl<A, T> PrepaintStateIndex<A, T> {
     }
 }
 
-impl<A, T> PrepaintStateIndex<A, T> {
-    pub(super) fn with_text<U>(self, line_layout_index: U) -> PrepaintStateIndex<A, U> {
+impl<A, T, H, D> PrepaintStateIndex<A, T, H, D> {
+    pub(super) fn with_text<U>(self, line_layout_index: U) -> PrepaintStateIndex<A, U, H, D> {
         PrepaintStateIndex {
             hitboxes_index: self.hitboxes_index, tooltips_index: self.tooltips_index,
             deferred_draws_index: self.deferred_draws_index, dispatch_tree_index: self.dispatch_tree_index,
             accessed_element_states_index: self.accessed_element_states_index, line_layout_index,
+        }
+    }
+}
+
+impl<A, T, H, D> PrepaintStateIndex<A, T, H, D> {
+    pub(super) fn with_input<I, N>(self, hitboxes_index: I, dispatch_tree_index: N) -> PrepaintStateIndex<A, T, I, N> {
+        PrepaintStateIndex {
+            hitboxes_index, dispatch_tree_index,
+            tooltips_index: self.tooltips_index, deferred_draws_index: self.deferred_draws_index,
+            accessed_element_states_index: self.accessed_element_states_index,
+            line_layout_index: self.line_layout_index,
         }
     }
 }
@@ -711,11 +722,11 @@ pub(super) struct BoundaryIndexSplices<'a> {
 #[allow(dead_code)]
 impl BoundaryIndexSplices<'_> {
     /// A stable aggregate covers all of its constituent phase records.
-    /// Absolute hitbox/dispatch/IME ranks must remain identical; relative
+    /// Only absolute IME ranks must remain identical; relative
     /// streams may move as a unit, but no edit may touch their envelope.
     pub(super) fn preserves_phase_coverage(&self, pre: &Range<PrepaintStateIndex>, paint: &Range<PaintIndex>) -> bool {
-        if !self.hitboxes.preserves_closed_coverage(pre.start.hitboxes_index..pre.end.hitboxes_index, true)
-            || !self.dispatch.preserves_closed_coverage(pre.start.dispatch_tree_index..pre.end.dispatch_tree_index, true)
+        if !self.hitboxes.preserves_closed_coverage(pre.start.hitboxes_index..pre.end.hitboxes_index, false)
+            || !self.dispatch.preserves_closed_coverage(pre.start.dispatch_tree_index..pre.end.dispatch_tree_index, false)
             || !self.ime.preserves_closed_coverage(paint.start.input_handlers_index..paint.end.input_handlers_index, true)
             || !self.scene.preserves_closed_coverage(paint.start.scene_index..paint.end.scene_index, false)
             || !self.mouse.preserves_closed_coverage(paint.start.mouse_listeners_index..paint.end.mouse_listeners_index, false)
@@ -924,13 +935,13 @@ impl BoundaryRecordCandidate<'_> {
     pub(super) fn prepare_view_records(
         &mut self, old: &Frame, replacement: &Frame, maps: &BoundaryIndexSplices<'_>,
         engine: &crate::layout::TaffyLayoutEngine, domains: &[super::view_retention::BoundaryViewDomain],
-        text: crate::TextAccessContext<'_>,
         structural_leaf: bool,
+        text: crate::TextAccessContext<'_>,
     ) -> Option<()> {
         if old.scene().revision != self.source_revision { return None; }
         self.views = Some(super::view_retention::BoundaryViewRecords::prepare(
             old, replacement, &self.paint.scene,
-            self.state_access(old), self.mouse_listeners(old),
+            self.state_access(old), self.mouse_listeners(old), &self.hitboxes, &self.dispatch,
             maps, engine, domains, structural_leaf, text,
         )?);
         Some(())

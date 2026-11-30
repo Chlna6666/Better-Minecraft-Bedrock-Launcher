@@ -87,6 +87,7 @@ mod elements;
 mod focus;
 mod frame;
 pub(crate) use frame::native_directory::NativeDirectoryNode;
+pub(crate) mod native_occurrences;
 mod frame_clock;
 mod frame_lifecycle;
 mod frame_scheduling;

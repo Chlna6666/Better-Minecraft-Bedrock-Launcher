@@ -14,6 +14,8 @@ use super::frame::{AccessSpan, RecordId, RecordPages, RecordSpan, StateAccessLog
 use super::*;
 use crate::layout::{ClaimBlockMap, LayoutClaimBlocks, SpanRelocations};
 use crate::{TextAccessContext, TextAccessRange, TextAccessSource};
+use super::native_occurrences::OccurrenceSpan;
+use super::frame::HitboxStore;
 
 /// State values remain uniquely owned by the frame map. These blocks only
 /// describe which access-log entries keep those values alive on publication.
@@ -165,20 +167,25 @@ pub(crate) struct RetainedViewRecord<P = Range<PaintIndex>, F = Range<usize>, S 
     pub(crate) layout_state_range: S,
 }
 
-/// Committed phase coordinates contain no absolute state or text stream rank.
+/// Committed prepaint ranges carry native identities for all spliced streams.
 #[derive(Clone, PartialEq)]
 pub(crate) struct RetainedPrepaintRange {
-    pub(super) side: Range<PrepaintStateIndex<(), ()>>,
+    pub(super) side: Range<PrepaintStateIndex<(), (), (), ()>>,
+    hitboxes: OccurrenceSpan,
+    dispatch: OccurrenceSpan,
     states: StateBoundarySpan,
     text: TextAccessRange,
 }
 
 impl RetainedPrepaintRange {
-    pub(super) fn capture(log: &StateAccessLog, text: TextAccessContext<'_>, range: Range<PrepaintStateIndex>) -> Option<Self> {
+    pub(super) fn capture(log: &StateAccessLog, hitboxes: &HitboxStore, dispatch: &DispatchTree, text: TextAccessContext<'_>, range: Range<PrepaintStateIndex>) -> Option<Self> {
         let states = StateBoundarySpan::capture(log,
             range.start.accessed_element_states_index..range.end.accessed_element_states_index)?;
         let text = text.capture(range.start.line_layout_index.clone()..range.end.line_layout_index.clone())?;
-        Some(Self { side: range.start.with_states(()).with_text(())..range.end.with_states(()).with_text(()), states, text })
+        let hitboxes = hitboxes.capture_span(range.start.hitboxes_index..range.end.hitboxes_index)?;
+        let dispatch = dispatch.capture_span(range.start.dispatch_tree_index..range.end.dispatch_tree_index)?;
+        Some(Self { side: range.start.with_states(()).with_text(()).with_input((), ())
+            ..range.end.with_states(()).with_text(()).with_input((), ()), hitboxes, dispatch, states, text })
     }
 
     pub(super) fn state_span(&self, log: &StateAccessLog) -> Option<Range<usize>> {
@@ -187,10 +194,21 @@ impl RetainedPrepaintRange {
 
     pub(super) fn text_range(&self, text: TextAccessContext<'_>) -> Option<Range<LineLayoutIndex>> { text.resolve(self.text) }
 
-    pub(super) fn resolve(&self, log: &StateAccessLog, text: TextAccessContext<'_>) -> Option<Range<PrepaintStateIndex>> {
+    pub(super) fn hitbox_span(&self, store: &HitboxStore) -> Option<Range<usize>> {
+        store.resolve_span(self.hitboxes)
+    }
+
+    pub(super) fn dispatch_span(&self, tree: &DispatchTree) -> Option<Range<usize>> {
+        tree.resolve_span(self.dispatch)
+    }
+
+    pub(super) fn resolve(&self, log: &StateAccessLog, hitboxes: &HitboxStore, dispatch: &DispatchTree, text: TextAccessContext<'_>) -> Option<Range<PrepaintStateIndex>> {
         let states = self.state_span(log)?;
         let text = self.text_range(text)?;
-        Some(self.side.start.clone().with_states(states.start).with_text(text.start)..self.side.end.clone().with_states(states.end).with_text(text.end))
+        let hitboxes = self.hitbox_span(hitboxes)?;
+        let dispatch = self.dispatch_span(dispatch)?;
+        Some(self.side.start.clone().with_states(states.start).with_text(text.start).with_input(hitboxes.start, dispatch.start)
+            ..self.side.end.clone().with_states(states.end).with_text(text.end).with_input(hitboxes.end, dispatch.end))
     }
 }
 
@@ -317,7 +335,7 @@ impl RetainedViewRecord<RetainedPaintRange, RecordSpan, StoredStateAccessBlocks,
         Some(RetainedViewRecord {
             layout_root: self.layout_root,
             layout_claims: self.layout_claims.clone(),
-            prepaint_range: self.prepaint_range.resolve(&frame.accessed_element_states, text)?,
+            prepaint_range: self.prepaint_range.resolve(&frame.accessed_element_states, &frame.hitboxes, &frame.dispatch_tree, text)?,
             paint_range: self.paint_range.resolve(frame.scene(), &frame.accessed_element_states, &frame.mouse_listeners, text)?,
             bounds: self.bounds,
             context: self.context.clone(),
@@ -746,7 +764,7 @@ pub(in crate::window) struct ViewCoverage {
 
 pub(in crate::window) struct FragmentCoverage {
     scene: super::frame::FragmentSceneSpan,
-    routes: Range<usize>,
+    routes: OccurrenceSpan,
 }
 
 struct ViewEnvelope {
@@ -779,7 +797,7 @@ fn cover_text(a: &mut Range<LineLayoutIndex>, b: Range<LineLayoutIndex>) -> Opti
 
 impl ViewEnvelope {
     fn from_record(old: &Frame, text: TextAccessContext<'_>, slot: &ViewRecordSlot, record: &StoredViewRecord) -> Option<Self> {
-        let mut pre = record.prepaint_range.resolve(&old.accessed_element_states, text)?;
+        let mut pre = record.prepaint_range.resolve(&old.accessed_element_states, &old.hitboxes, &old.dispatch_tree, text)?;
         let paint = record.paint_range.resolve(old.scene(), &old.accessed_element_states, &old.mouse_listeners, text)?;
         // Validate every source interval before aggregating it. Otherwise
         // min/max could hide a reversed or out-of-bounds individual rank.
@@ -835,7 +853,7 @@ impl ViewEnvelope {
 impl ViewCoverage {
     fn resolve(&self, old: &Frame, text: TextAccessContext<'_>) -> Option<ViewEnvelope> {
         Some(ViewEnvelope {
-            pre: self.prepaint.resolve(&old.accessed_element_states, text)?,
+            pre: self.prepaint.resolve(&old.accessed_element_states, &old.hitboxes, &old.dispatch_tree, text)?,
             paint: self.paint.resolve(old.scene(), &old.accessed_element_states, &old.mouse_listeners, text)?,
             layout: match self.layout {
                 Some(span) => Some(span.resolve(&old.accessed_element_states)?),
@@ -846,7 +864,7 @@ impl ViewCoverage {
 
     fn capture(old: &Frame, text: TextAccessContext<'_>, envelope: ViewEnvelope) -> Option<Self> {
         Some(Self {
-            prepaint: RetainedPrepaintRange::capture(&old.accessed_element_states, text, envelope.pre)?,
+            prepaint: RetainedPrepaintRange::capture(&old.accessed_element_states, &old.hitboxes, &old.dispatch_tree, text, envelope.pre)?,
             paint: RetainedPaintRange::capture(old.scene(), &old.accessed_element_states, &old.mouse_listeners, text, envelope.paint)?,
             layout: match envelope.layout {
                 Some(range) => Some(StateBoundarySpan::capture(&old.accessed_element_states, range)?),
@@ -858,6 +876,7 @@ impl ViewCoverage {
     fn preserved(
         &self, old: &Frame, target: &crate::scene::Scene,
         states: &StateAccessLog, mouse: &MouseListenerStore,
+        hitboxes: &HitboxStore, dispatch_tree: &DispatchTree,
         maps: &super::frame::BoundaryIndexSplices<'_>, text: TextAccessContext<'_>, routes: &[usize],
     ) -> Option<()> {
         let envelope = self.resolve(old, text.with_source(TextAccessSource::Committed))?;
@@ -868,7 +887,7 @@ impl ViewCoverage {
         // The candidate must still resolve the same relative identities.
         // The closed coverage guard above separately certifies interior
         // ownership and empty checkpoints of every enclosed record.
-        if self.prepaint.resolve(states, text)? != maps.retained_prepaint(&envelope.pre)?
+        if self.prepaint.resolve(states, hitboxes, dispatch_tree, text)? != maps.retained_prepaint(&envelope.pre)?
             || self.paint.resolve(target, states, mouse, text)? != maps.retained_paint(&envelope.paint)?
         { return None; }
         if let Some(range) = envelope.layout {
@@ -921,7 +940,7 @@ impl BoundaryRecordProof {
                     Self::Empty => {}
                     Self::Fragments(coverage) => {
                         cover_optional(&mut scene, Some(coverage.scene.resolve(old.scene())?));
-                        cover_optional(&mut routes, Some(coverage.routes.clone()));
+                        cover_optional(&mut routes, Some(old.dispatch_tree.resolve_span(coverage.routes)?));
                     }
                     _ => return None,
                 }
@@ -936,7 +955,7 @@ impl BoundaryRecordProof {
             Some(match (scene, routes) {
                 (Some(scene), Some(routes)) => Some(FragmentCoverage {
                     scene: super::frame::FragmentSceneSpan::capture(old.scene(), scene)?,
-                    routes,
+                    routes: old.dispatch_tree.capture_span(routes)?,
                 }),
                 (None, None) => None,
                 _ => return None,
@@ -960,12 +979,15 @@ impl BoundaryRecordProof {
 
     fn preserves_fragments(
         &self, old: &Frame, target: &crate::scene::Scene,
+        target_dispatch: &DispatchTree,
         maps: &super::frame::BoundaryIndexSplices<'_>, routes: &[usize],
     ) -> bool {
         let Self::Fragments(coverage) = self else { return matches!(self, Self::Empty); };
         let Some(scene) = coverage.scene.resolve(old.scene()) else { return false; };
-        !routes.iter().any(|route| coverage.routes.contains(route))
-            && maps.dispatch.preserves_closed_coverage(coverage.routes.clone(), true)
+        let Some(route_span) = old.dispatch_tree.resolve_span(coverage.routes) else { return false; };
+        !routes.iter().any(|route| route_span.contains(route))
+            && maps.dispatch.preserves_closed_coverage(route_span.clone(), false)
+            && target_dispatch.resolve_span(coverage.routes) == maps.dispatch.retained_span(route_span)
             && maps.scene.preserves_closed_coverage(scene.clone(), false)
             && coverage.scene.resolve(target) == maps.scene.retained_span(scene)
     }
@@ -1005,6 +1027,8 @@ impl BoundaryViewRecords {
         target: &crate::scene::Scene,
         target_states: &StateAccessLog,
         target_mouse: &MouseListenerStore,
+        target_hitboxes: &HitboxStore,
+        target_dispatch: &DispatchTree,
         maps: &super::frame::BoundaryIndexSplices<'_>,
         engine: &crate::layout::TaffyLayoutEngine,
         domains: &[BoundaryViewDomain], structural_leaf: bool, text: TextAccessContext<'_>,
@@ -1047,7 +1071,7 @@ impl BoundaryViewRecords {
             let Some(record) = slot.record.as_ref() else { return Some(()); };
             let ancestor = ancestors.get(&slot.owner);
             let source_paint = record.paint_range.resolve(old.scene(), &old.accessed_element_states, &old.mouse_listeners, text.with_source(TextAccessSource::Committed))?;
-            let source_prepaint = record.prepaint_range.resolve(&old.accessed_element_states, text.with_source(TextAccessSource::Committed))?;
+            let source_prepaint = record.prepaint_range.resolve(&old.accessed_element_states, &old.hitboxes, &old.dispatch_tree, text.with_source(TextAccessSource::Committed))?;
             let (prepaint_range, paint_range) = if let Some(ancestor) = ancestor {
                 (
                     maps.scoped_prepaint(&source_prepaint, &ancestor.edits)?,
@@ -1059,7 +1083,7 @@ impl BoundaryViewRecords {
                     maps.retained_paint(&source_paint)?,
                 )
             };
-            let prepaint_range = RetainedPrepaintRange::capture(target_states, text, prepaint_range)?;
+            let prepaint_range = RetainedPrepaintRange::capture(target_states, target_hitboxes, target_dispatch, text, prepaint_range)?;
             let paint_range = record.paint_range.project(target, target_states, target_mouse, text, paint_range)?;
             // Independent lazy row materialization does not own any
             // enclosing View's request-layout state accesses.
@@ -1086,20 +1110,20 @@ impl BoundaryViewRecords {
             });
             Some(())
         };
-        if let Some(routes) = routes.as_ref().filter(|_| !structural_leaf) {
+        if let Some(routes) = routes.as_ref() {
             old.view_retention_records.visit_boundary_proven(
                 |slots, left, right| BoundaryRecordProof::views(old, committed, slots, left, right),
                 |proof| match proof {
                     BoundaryRecordProof::Empty => true,
                     BoundaryRecordProof::Views(coverage) =>
-                        coverage.preserved(old, target, target_states, target_mouse, maps, text, routes).is_some(),
+                        coverage.preserved(old, target, target_states, target_mouse, target_hitboxes, target_dispatch, maps, text, routes).is_some(),
                     _ => false,
                 },
                 &mut prepare_record,
             )?;
         } else {
-            // Structural ownership changes and ambiguous routes retain
-            // the complete validation path, never a speculative skip.
+            // Ambiguous or missing routes retain complete phase validation.
+            // Structural ownership is certified separately by the slot transaction.
             old.view_retention_records.clear_boundary_proofs();
             for (index, slot) in old.view_retention_records.iter().enumerate() {
                 prepare_record(index, slot)?;
@@ -1123,7 +1147,7 @@ impl BoundaryViewRecords {
         } else if let Some(routes) = routes.as_ref() {
             old.retained_scene_segments.visit_boundary_proven(
                 |segments, left, right| BoundaryRecordProof::fragments(old, segments, left, right),
-                |proof| proof.preserves_fragments(old, target, maps, routes),
+                |proof| proof.preserves_fragments(old, target, target_dispatch, maps, routes),
                 &mut prepare_segment,
             )?;
         } else {
@@ -1155,6 +1179,23 @@ impl BoundaryViewRecords {
 mod boundary_update_tests {
     use super::*;
 
+    fn fixture_dispatch() -> DispatchTree {
+        DispatchTree::new(Rc::new(RefCell::new(crate::Keymap::default())), Rc::new(crate::ActionRegistry::default()))
+    }
+
+    fn fixture_hitboxes(count: usize) -> HitboxStore {
+        let mut hitboxes = HitboxStore::default();
+        for index in 0..count {
+            let bounds = Bounds::new(point(px(0.), px(index as f32)), size(px(10.), px(1.)));
+            hitboxes.push(Hitbox {
+                id: crate::window::hitbox::HitboxId(index as u64), bounds,
+                content_mask: ContentMask::new(bounds), behavior: crate::HitboxBehavior::Normal,
+            });
+        }
+        hitboxes.freeze();
+        hitboxes
+    }
+
     fn record(nested: Range<usize>) -> StoredViewRecord {
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(16.), px(16.)));
         let mask = ContentMask::new(bounds);
@@ -1173,7 +1214,7 @@ mod boundary_update_tests {
         RetainedViewRecord {
             layout_root: LayoutId::from(taffy::NodeId::from(1_u64)),
             layout_claims: LayoutClaimBlocks::request(1..3),
-            prepaint_range: RetainedPrepaintRange::capture(&StateAccessLog::default(), TextAccessContext::fixture(), PrepaintStateIndex::default()..PrepaintStateIndex::default()).unwrap(),
+            prepaint_range: RetainedPrepaintRange::capture(&StateAccessLog::default(), &HitboxStore::default(), &fixture_dispatch(), TextAccessContext::fixture(), PrepaintStateIndex::default()..PrepaintStateIndex::default()).unwrap(),
             paint_range: RetainedPaintRange::fixture(PaintIndex::default()..PaintIndex::default()),
             bounds,
             context: context.clone(),
@@ -1481,7 +1522,9 @@ mod boundary_update_tests {
             ..PrepaintStateIndex { accessed_element_states_index: 12, hitboxes_index: 4, ..Default::default() };
         let paint = PaintIndex { accessed_element_states_index: 20, mouse_listeners_index: 3, ..Default::default() }
             ..PaintIndex { accessed_element_states_index: 24, mouse_listeners_index: 7, ..Default::default() };
-        let pre = RetainedPrepaintRange::capture(&old, TextAccessContext::fixture(), pre).unwrap();
+        let hitboxes = fixture_hitboxes(8);
+        let dispatch = fixture_dispatch();
+        let pre = RetainedPrepaintRange::capture(&old, &hitboxes, &dispatch, TextAccessContext::fixture(), pre).unwrap();
         let paint = RetainedPaintRange::capture(&scene, &old, &mouse, TextAccessContext::fixture(), paint).unwrap();
         old.freeze();
         let mut incoming = StateAccessLog::default();
@@ -1489,14 +1532,98 @@ mod boundary_update_tests {
         incoming.freeze();
         let plan = RecordSplicePlan::new(32, 3, &[(1..2, 0..3)]).unwrap();
         let target = old.with_spliced_records(&incoming, &plan).unwrap();
-        let next_pre = pre.resolve(&target, TextAccessContext::fixture()).unwrap();
+        let next_pre = pre.resolve(&target, &hitboxes, &dispatch, TextAccessContext::fixture()).unwrap();
         let next_paint = paint.resolve(&scene, &target, &mouse, TextAccessContext::fixture()).unwrap();
         assert_eq!(next_pre.start.accessed_element_states_index..next_pre.end.accessed_element_states_index, 10..14);
         assert_eq!(next_paint.start.accessed_element_states_index..next_paint.end.accessed_element_states_index, 22..26);
         assert_eq!(next_pre.start.hitboxes_index, 2);
         assert_eq!(next_paint.end.mouse_listeners_index, 7);
-        assert!(RetainedPrepaintRange::capture(&target, TextAccessContext::fixture(), next_pre).unwrap() == pre);
+        assert!(RetainedPrepaintRange::capture(&target, &hitboxes, &dispatch, TextAccessContext::fixture(), next_pre).unwrap() == pre);
         assert!(paint.project(&scene, &target, &mouse, TextAccessContext::fixture(), next_paint).unwrap() == paint);
+    }
+
+    #[test]
+    fn variable_prefix_edits_prune_certified_view_suffix_with_relative_input_spans() {
+        use super::super::frame::BoundaryIndexSplices;
+        const N: usize = 4096;
+        let keymap = Rc::new(RefCell::new(crate::Keymap::default()));
+        let actions = Rc::new(crate::ActionRegistry::default());
+        let mut old = Frame::new(DispatchTree::new(keymap.clone(), actions.clone()));
+        old.hitboxes = fixture_hitboxes(N);
+        let root = old.dispatch_tree.push_node();
+        old.dispatch_tree.set_view_id(EntityId::from(1_u64));
+        for i in 0..N {
+            old.dispatch_tree.push_node();
+            old.dispatch_tree.set_view_id(EntityId::from((i + 2) as u64));
+            old.dispatch_tree.pop_node();
+        }
+        old.dispatch_tree.pop_node();
+        old.dispatch_tree.freeze();
+        let text = TextAccessContext::fixture();
+        let paint = RetainedPaintRange::capture(old.scene(), &old.accessed_element_states,
+            &old.mouse_listeners, text, PaintIndex::default()..PaintIndex::default()).unwrap();
+        for i in 0..N {
+            let mut stored = record(i+1..i+1);
+            stored.prepaint_range = RetainedPrepaintRange::capture(
+                &old.accessed_element_states, &old.hitboxes, &old.dispatch_tree, text,
+                PrepaintStateIndex { hitboxes_index: i, dispatch_tree_index: i+1, ..Default::default() }
+                ..PrepaintStateIndex { hitboxes_index: i+1, dispatch_tree_index: i+2, ..Default::default() },
+            ).unwrap();
+            stored.paint_range = paint.clone();
+            old.view_retention_records.push(ViewRecordSlot {
+                key: (i+2) as u64, owner: EntityId::from((i+2) as u64), record: Some(stored),
+            });
+        }
+        let mut warm_visits = 0;
+        old.view_retention_records.visit_boundary_proven(
+            |slots, left, right| BoundaryRecordProof::views(&old, text, slots, left, right),
+            |proof| matches!(proof, BoundaryRecordProof::Views(_)),
+            |_, _| { warm_visits += 1; Some(()) },
+        ).unwrap();
+        assert_eq!(warm_visits, 0, "complete initial coverage must be certified");
+        let saved = old.view_retention_records[N-1].record.as_ref().unwrap().prepaint_range.clone();
+
+        // Both a positive and a negative rank delta must preserve all
+        // suffix identities. Only the edit and its native owner paths
+        // may require per-record validation.
+        for entering in [5usize, 0] {
+            let incoming_hitboxes = fixture_hitboxes(entering);
+            let mut incoming_dispatch = DispatchTree::new(keymap.clone(), actions.clone());
+            for _ in 0..entering {
+                incoming_dispatch.push_node();
+                incoming_dispatch.pop_node();
+            }
+            incoming_dispatch.freeze();
+            let hitboxes = RecordSplicePlan::new(N, entering, &[(10..12, 0..entering)]).unwrap();
+            let dispatch = RecordSplicePlan::new(N+1, entering, &[(11..13, 0..entering)]).unwrap();
+            let target_hitboxes = old.hitboxes.with_spliced_records(&incoming_hitboxes, &hitboxes).unwrap();
+            let target_dispatch = old.dispatch_tree.with_spliced_records(&incoming_dispatch, &dispatch, root).unwrap();
+            let unchanged = RecordSplicePlan::new(0, 0, &[]).unwrap();
+            let maps = BoundaryIndexSplices {
+                scene: &unchanged, hitboxes: &hitboxes, states: &unchanged, state_prepaint_edits: None,
+                dispatch: &dispatch, mouse: &unchanged, ime: &unchanged,
+                text: Some((0, &unchanged, &unchanged)), text_prepaint_edits: None,
+            };
+            let mut visited = 0;
+            old.view_retention_records.visit_boundary_proven(
+                |slots, left, right| BoundaryRecordProof::views(&old, text, slots, left, right),
+                |proof| match proof {
+                    BoundaryRecordProof::Empty => true,
+                    BoundaryRecordProof::Views(coverage) => coverage.preserved(
+                        &old, old.scene(), &old.accessed_element_states, &old.mouse_listeners,
+                        &target_hitboxes, &target_dispatch, &maps, text, &[root.0],
+                    ).is_some(),
+                    _ => false,
+                },
+                |_, _| { visited += 1; Some(()) },
+            ).unwrap();
+            assert!(visited < N / 4, "stable suffix must not be enumerated");
+            let resolved = saved.resolve(&old.accessed_element_states, &target_hitboxes, &target_dispatch, text).unwrap();
+            assert_eq!(resolved.start.hitboxes_index..resolved.end.hitboxes_index, N-3+entering..N-2+entering);
+            assert_eq!(resolved.start.dispatch_tree_index..resolved.end.dispatch_tree_index, N-2+entering..N-1+entering);
+            assert!(RetainedPrepaintRange::capture(&old.accessed_element_states, &target_hitboxes, &target_dispatch,
+                text, resolved).unwrap() == saved);
+        }
     }
 
     #[test]
@@ -1532,9 +1659,11 @@ mod boundary_update_tests {
         let state_identity = record.layout_state_range.clone();
         let context = record.context.clone();
         let old_claims = record.layout_claims.clone();
+        let hitboxes = fixture_hitboxes(3);
+        let dispatch = fixture_dispatch();
         let mut update = BoundaryViewUpdate {
             slot: 1,
-            prepaint: Some(RetainedPrepaintRange::capture(&log, TextAccessContext::fixture(), PrepaintStateIndex::default()..PrepaintStateIndex {
+            prepaint: Some(RetainedPrepaintRange::capture(&log, &hitboxes, &dispatch, TextAccessContext::fixture(), PrepaintStateIndex::default()..PrepaintStateIndex {
                 hitboxes_index: 3,
                 ..Default::default()
             }).unwrap()),
@@ -1551,7 +1680,7 @@ mod boundary_update_tests {
         assert_eq!(record.descendant_count, 2);
         assert_eq!(record.scene_segments, RecordSpan::Fixture(5..7));
         assert!(record.splice_safe);
-        assert_eq!(record.prepaint_range.side.end.hitboxes_index, 3);
+        assert_eq!(record.prepaint_range.hitbox_span(&hitboxes), Some(0..3));
         assert_eq!(record.paint_range.scene_range(&crate::scene::Scene::default()).unwrap().end, 4);
         assert_eq!(record.layout_state_range, state_identity);
         assert_eq!(record.layout_state_range.resolve(&log), Some(StateAccessBlocks::from_range(1..2)));
@@ -1931,7 +2060,7 @@ impl Window {
             return;
         }
         let Some(retained_paint) = RetainedPaintRange::capture(self.next_frame.scene(), &self.next_frame.accessed_element_states, &self.next_frame.mouse_listeners, self.text_system.text_accesses(TextAccessSource::Current), record.paint_range.clone()) else { return; };
-        let Some(retained_prepaint) = RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, self.text_system.text_accesses(TextAccessSource::Current), record.prepaint_range.clone()) else { return; };
+        let Some(retained_prepaint) = RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, &self.next_frame.hitboxes, &self.next_frame.dispatch_tree, self.text_system.text_accesses(TextAccessSource::Current), record.prepaint_range.clone()) else { return; };
         self.layout_engine.as_ref().expect("layout engine installed")
             .resolve_claim_blocks_in_place(&mut record.layout_claims);
         record.layout_claims.normalize();
@@ -1992,12 +2121,12 @@ impl Window {
             let Some(nested) = entry.record.as_ref() else {
                 continue;
             };
-            let Some(nested_prepaint) = nested.prepaint_range.resolve(&self.rendered_frame.accessed_element_states, self.text_system.text_accesses(TextAccessSource::Committed)) else { continue; };
+            let Some(nested_prepaint) = nested.prepaint_range.resolve(&self.rendered_frame.accessed_element_states, &self.rendered_frame.hitboxes, &self.rendered_frame.dispatch_tree, self.text_system.text_accesses(TextAccessSource::Committed)) else { continue; };
             let Some(prepaint) = rebase_prepaint_range(
                 &nested_prepaint,
                 &source.prepaint_range,
                 target_prepaint,
-            ).and_then(|range| RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, self.text_system.text_accesses(TextAccessSource::Current), range)) else {
+            ).and_then(|range| RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, &self.next_frame.hitboxes, &self.next_frame.dispatch_tree, self.text_system.text_accesses(TextAccessSource::Current), range)) else {
                 continue;
             };
             let Some(nested_paint) = nested.paint_range.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states, &self.rendered_frame.mouse_listeners, self.text_system.text_accesses(TextAccessSource::Committed)) else { continue; };

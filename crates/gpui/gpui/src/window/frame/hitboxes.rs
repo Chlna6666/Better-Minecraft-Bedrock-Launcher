@@ -3,6 +3,7 @@
 //! of hitbox coordinates. Clips remain in window space.
 use crate::{Bounds, Hitbox, HitboxId, Pixels, Point, point, px};
 use std::{ops::Range, rc::Rc};
+use crate::window::native_occurrences::{OccurrenceDirectory, OccurrenceId, OccurrencePage, OccurrenceSpan, OccurrenceWriter};
 
 const PAGE_LEN: usize = 128;
 
@@ -93,27 +94,38 @@ impl PageEnvelope {
     }
 }
 
+#[derive(Clone)]
 struct Span {
     owner: Rc<HitboxPage>,
     start: usize,
     len: usize,
-    end: usize,
+    first: OccurrenceId,
     translation: Translation,
 }
 
+impl OccurrencePage for Span {
+    fn len(&self) -> usize { self.len }
+    fn first(&self) -> OccurrenceId { self.first }
+    fn slice(&self, range: Range<usize>) -> Self {
+        Self { owner: self.owner.clone(), start: self.start + range.start,
+            len: range.len(), first: self.first.advance(range.start), translation: self.translation }
+    }
+}
+
 impl Span {
-    fn begin(&self) -> usize { self.end - self.len }
-    fn slice(&self, range: Range<usize>) -> &[Hitbox] {
-        let start = self.start + range.start.max(self.begin()) - self.begin();
-        let end = self.start + range.end.min(self.end) - self.begin();
+    fn records(&self, base: usize, range: Range<usize>) -> &[Hitbox] {
+        let start = self.start + range.start.max(base) - base;
+        let end = self.start + range.end.min(base + self.len) - base;
         &self.owner.records[start..end]
     }
 }
 
 #[derive(Default)]
 pub(crate) struct HitboxStore {
-    spans: Vec<Span>,
+    spans: OccurrenceDirectory<Span>,
     pending: Vec<Hitbox>,
+    pending_first: Option<OccurrenceId>,
+    writer: OccurrenceWriter,
     len: usize,
 }
 
@@ -122,11 +134,10 @@ impl HitboxStore {
     pub(crate) fn is_empty(&self) -> bool { self.len == 0 }
     pub(in crate::window) fn account_storage(&self, accounting: &mut crate::diagnostics::frame_storage::Accounting) {
         use crate::diagnostics::frame_storage::Kind;
-        accounting.add(&self.spans, Kind::Hitbox);
         accounting.add(&self.pending, Kind::Hitbox);
-        for span in &self.spans {
+        self.spans.account(accounting, Kind::Hitbox, |span, accounting| {
             accounting.add(&span.owner.records, Kind::Hitbox);
-        }
+        });
     }
 
     pub(in crate::window) fn capacity(&self) -> usize {
@@ -136,6 +147,28 @@ impl HitboxStore {
         range.start <= range.end && range.end <= self.len
     }
 
+    fn identity_at(&self, index: usize) -> Option<OccurrenceId> {
+        if index >= self.len { return None; }
+        let sealed = self.spans.weight();
+        if index >= sealed { return Some(self.pending_first?.advance(index - sealed)); }
+        self.spans.identity_at(index)
+    }
+
+    pub(in crate::window) fn capture_span(&self, range: Range<usize>) -> Option<OccurrenceSpan> {
+        OccurrenceSpan::capture(self.len, range, |index| self.identity_at(index))
+    }
+
+    pub(in crate::window) fn resolve_span(&self, span: OccurrenceSpan) -> Option<Range<usize>> {
+        span.resolve(|id| {
+            if let Some(first) = self.pending_first {
+                if let Some(local) = first.local(id, self.pending.len()) {
+                    return Some(self.spans.weight() + local);
+                }
+            }
+            self.spans.resolve(id)
+        })
+    }
+
     pub(crate) fn push(&mut self, hitbox: Hitbox) {
         self.pack_sparse_tail();
         self.push_pending(hitbox);
@@ -143,25 +176,28 @@ impl HitboxStore {
 
     #[inline]
     fn push_pending(&mut self, hitbox: Hitbox) {
+        let id = self.writer.reserve(1);
+        if self.pending_first.is_some_and(|first| first.advance(self.pending.len()) != id) {
+            self.seal_pending();
+        }
+        if self.pending.is_empty() { self.pending_first = Some(id); }
         self.pending.push(hitbox);
         self.len += 1;
         if self.pending.len() == PAGE_LEN { self.seal_pending(); }
     }
 
-    // Keep the last borrowed fragment provisional. Adjacent row replays
-    // can extend it to a dense run before it ever needs materialization.
-    // Only a noncontiguous append or publication closes that opportunity.
     fn pack_sparse_tail(&mut self) {
         if !self.pending.is_empty() { return; }
         let Some(last) = self.spans.last() else { return; };
-        if last.len * 4 >= last.owner.records.len() { return; }
-        let span = self.spans.pop().unwrap();
+        if last.len * 4 >= last.owner.records.len()
+            || !self.writer.can_append(last.first.advance(last.len), 1) { return; }
+        let span = self.spans.pop_last().unwrap();
+        self.pending_first = Some(span.first);
         self.pending.extend(span.owner.records[span.start..span.start + span.len].iter().map(|hitbox| {
             let mut hitbox = hitbox.clone();
             hitbox.bounds = span.translation.bounds(hitbox.bounds);
             hitbox
         }));
-        // These are existing logical records, not newly appended ones.
         debug_assert!(self.pending.len() < PAGE_LEN);
     }
 
@@ -176,15 +212,10 @@ impl HitboxStore {
         let envelope = PageEnvelope::new(&records);
         let owner = Rc::new(HitboxPage { records, envelope });
         self.spans.push(Span {
-            start: 0, len: owner.records.len(), end: self.len,
+            start: 0, len: owner.records.len(),
+            first: self.pending_first.take().expect("pending hitbox identity"),
             owner, translation: Translation::default(),
         });
-    }
-
-    fn spans_in(&self, range: &Range<usize>) -> &[Span] {
-        let start = self.spans.partition_point(|span| span.end <= range.start);
-        let end = self.spans.partition_point(|span| span.begin() < range.end);
-        &self.spans[start..end.max(start)]
     }
 
     pub(in crate::window) fn slices(&self, range: Range<usize>)
@@ -194,8 +225,8 @@ impl HitboxStore {
         let pending_start = self.len - self.pending.len();
         let tail = &self.pending[range.start.saturating_sub(pending_start)
             ..range.end.saturating_sub(pending_start)];
-        self.spans_in(&range).iter()
-            .map(move |span| (span.slice(range.clone()), span.translation))
+        self.spans.range(range.clone())
+            .map(move |(base, span)| (span.records(base, range.clone()), span.translation))
             .chain(std::iter::once((tail, Translation::default())))
             .filter(|(slice, _)| !slice.is_empty())
     }
@@ -212,12 +243,12 @@ impl HitboxStore {
         let pending_start = self.len - self.pending.len();
         let tail = &self.pending[range.start.saturating_sub(pending_start)
             ..range.end.saturating_sub(pending_start)];
-        self.spans_in(&range).iter()
-            .filter_map(move |span| {
+        self.spans.range(range.clone())
+            .filter_map(move |(base, span)| {
                 let translation = span.translation.shifted(delta);
                 span.owner.envelope.as_ref()
                     .is_none_or(|envelope| envelope.may_hit(position, translation))
-                    .then(|| (span.slice(range.clone()), translation))
+                    .then(|| (span.records(base, range.clone()), translation))
             })
             .chain(std::iter::once((tail, Translation::default().shifted(delta))))
             .filter(|(slice, _)| !slice.is_empty())
@@ -267,27 +298,23 @@ impl HitboxStore {
     pub(in crate::window) fn share(&mut self, source: &Self, range: Range<usize>, delta: Point<Pixels>) {
         assert!(source.contains(&range));
         if range.is_empty() { return; }
-        for span in source.spans_in(&range) {
-            let begin = range.start.max(span.begin());
-            let end = range.end.min(span.end);
-            let start = span.start + begin - span.begin();
+        for (base, span) in source.spans.range(range.clone()) {
+            let begin = range.start.max(base);
+            let end = range.end.min(base + span.len);
+            let start = span.start + begin - base;
             let len = end - begin;
             let translation = span.translation.shifted(delta);
             let adjacent = self.pending.is_empty() && self.spans.last().is_some_and(|last|
                 Rc::ptr_eq(&last.owner, &span.owner) && last.start + last.len == start
-                    && last.translation == translation);
+                    && last.translation == translation && self.writer.can_append(last.first.advance(last.len), len));
             if adjacent {
+                self.writer.reserve(len);
                 self.len += len;
-                let last = self.spans.last_mut().unwrap();
-                last.len += len;
-                last.end = self.len;
+                self.spans.extend_last(|last| last.len += len);
                 continue;
             }
 
             self.pack_sparse_tail();
-            // Pack isolated sparse fragments together, but leave the first
-            // fragment of a possible contiguous run borrowed. No whole-log
-            // compaction pass is needed at frame publication.
             if !self.pending.is_empty() && len * 4 < span.owner.records.len() {
                 for hitbox in &span.owner.records[start..start + len] {
                     let mut hitbox = hitbox.clone();
@@ -299,7 +326,7 @@ impl HitboxStore {
             self.seal_pending();
             self.len += len;
             self.spans.push(Span { owner: span.owner.clone(), start, len,
-                end: self.len, translation });
+                first: self.writer.reserve(len), translation });
         }
         let pending_start = source.len - source.pending.len();
         let translation = Translation::default().shifted(delta);
@@ -312,116 +339,74 @@ impl HitboxStore {
         }
     }
 
-    /// Prepare a variable-length frozen hitbox store from validated record
-    /// coordinates. No projection, Hitbox clone, or envelope regeneration is
-    /// needed: bounded physical pages and their translations remain shared.
-    #[allow(dead_code)] // Adopted only with the matching Dispatch/Frame transaction.
+    /// Stable ranges adopt the native directory subtree, including logical
+    /// occurrence identities. Entering ranges get distinct fresh identities.
     pub(in crate::window) fn with_spliced_records(
         &self, replacement: &Self, plan: &super::RecordSplicePlan,
     ) -> Option<Self> {
         if !self.pending.is_empty() || !replacement.pending.is_empty()
-            || !plan.matches_sources(self.len, replacement.len)
-        {
-            return None;
-        }
+            || !plan.matches_sources(self.len, replacement.len) { return None; }
         let mut result = Self::default();
         plan.visit_ranges(|source, range| {
-            let source = match source {
-                super::SpliceSource::Retained => self,
-                super::SpliceSource::Replacement => replacement,
-            };
-            for span in source.spans_in(&range) {
-                let begin = range.start.max(span.begin());
-                let end = range.end.min(span.end);
-                let start = span.start + (begin - span.begin());
-                let len = end - begin;
-                result.len += len;
-                if let Some(last) = result.spans.last_mut()
-                    && Rc::ptr_eq(&last.owner, &span.owner)
-                    && last.start + last.len == start
-                    && last.translation == span.translation
-                {
-                    last.len += len;
-                    last.end = result.len;
-                } else {
-                    result.spans.push(Span {
-                        owner: Rc::clone(&span.owner),
-                        start, len, end: result.len,
-                        translation: span.translation,
-                    });
+            let len = range.len();
+            match source {
+                super::SpliceSource::Retained => result.spans.append_slice(&self.spans, range),
+                super::SpliceSource::Replacement => {
+                    for (base, span) in replacement.spans.range(range.clone()) {
+                        let mut page = span.slice(range.start.max(base)-base..range.end.min(base+span.len)-base);
+                        page.first = result.writer.reserve(page.len);
+                        result.spans.push(page);
+                    }
                 }
             }
+            result.len += len;
         });
         debug_assert_eq!(result.len, plan.len());
         Some(result)
     }
 
-    /// Split at most two page descriptors and translate the retained
-    /// range in place. Hitbox payloads, IDs, order and fixed clips remain
-    /// untouched. Called only after the Frame transaction validates it.
     pub(in crate::window) fn translate_committed(&mut self, range: Range<usize>, delta: Point<Pixels>) {
         assert!(self.pending.is_empty() && self.contains(&range));
         if range.is_empty() || delta == Point::default() { return; }
-        self.split_at(range.start);
-        self.split_at(range.end);
-        let first = self.spans.partition_point(|span| span.end <= range.start);
-        let end = self.spans.partition_point(|span| span.end <= range.end);
-        for span in &mut self.spans[first..end] {
-            span.translation = span.translation.shifted(delta);
-        }
-    }
-
-    fn split_at(&mut self, index: usize) {
-        let slot = self.spans.partition_point(|span| span.end <= index);
-        let Some(span) = self.spans.get_mut(slot) else { return; };
-        if index == span.begin() { return; }
-        let left = index - span.begin();
-        let right = Span { owner: span.owner.clone(), start: span.start + left,
-            len: span.len - left, end: span.end, translation: span.translation };
-        span.len = left;
-        span.end = index;
-        self.spans.insert(slot + 1, right);
+        self.spans.map_range(range, |span| span.translation = span.translation.shifted(delta));
     }
 
     pub(in crate::window) fn truncate(&mut self, len: usize) {
         if len >= self.len { return; }
-        let pending_start = self.len - self.pending.len();
+        let pending_start = self.spans.weight();
         if len >= pending_start {
             self.pending.truncate(len - pending_start);
+            if self.pending.is_empty() { self.pending_first = None; }
+            else { self.seal_pending(); }
         } else {
             self.pending.clear();
-            self.spans.truncate(self.spans.partition_point(|span| span.begin() < len));
-            if let Some(last) = self.spans.last_mut() && last.end > len {
-                last.len -= last.end - len;
-                last.end = len;
-            }
+            self.pending_first = None;
+            self.spans.truncate(len);
         }
         self.len = len;
     }
 
     pub(in crate::window) fn clear(&mut self) {
         self.pending.clear();
-        for span in self.spans.drain(..) {
+        let pending = &mut self.pending;
+        self.spans.clear(|span| {
             if let Ok(owner) = Rc::try_unwrap(span.owner)
-                && owner.records.capacity() > self.pending.capacity()
+                && owner.records.capacity() > pending.capacity()
             {
-                self.pending = owner.records;
-                self.pending.clear();
+                *pending = owner.records;
+                pending.clear();
             }
-        }
+        });
+        self.pending_first = None;
+        self.writer.clear();
         self.len = 0;
     }
 
-    pub(in crate::window) fn trim_for_reuse(&mut self, current: &Self) {
-        let target = current.spans.len().max(4);
-        if self.spans.capacity() > target.saturating_mul(4) { self.spans.shrink_to(target); }
+    pub(in crate::window) fn trim_for_reuse(&mut self, _current: &Self) {
+        // Immutable directory allocations retire with their last owner.
     }
 
     pub(in crate::window) fn trim(&mut self, force: bool, floor: usize) {
-        let target = self.spans.len().max(if floor == 0 { 0 } else { 4 });
-        if force || self.spans.capacity() > target.saturating_mul(4) {
-            self.spans.shrink_to(target);
-        }
         if force { self.pending.shrink_to(floor.min(PAGE_LEN)); }
     }
 }
@@ -473,6 +458,37 @@ mod tests {
             assert_eq!(actual.content_mask, expected.content_mask);
         }
         assert!(old.with_spliced_records(&replacement, &plan).is_none());
+    }
+
+    #[test]
+    fn relative_hitbox_spans_preserve_suffix_occurrences_not_payload_aliases() {
+        let mut old = HitboxStore::default();
+        for i in 0..PAGE_LEN * 8 { old.push(hitbox(i)); }
+        let suffix = old.capture_span(PAGE_LEN*4..PAGE_LEN*4+3).unwrap();
+        let retired = old.capture_span(2..4).unwrap();
+        old.freeze();
+        let mut incoming = HitboxStore::default();
+        incoming.share(&old, 2..5, Point::default());
+        incoming.freeze();
+        let fresh = incoming.capture_span(0..3).unwrap();
+        assert_ne!(old.capture_span(2..5), Some(fresh));
+        let plan = super::super::RecordSplicePlan::new(old.len(), incoming.len(), &[(2..4, 0..3)]).unwrap();
+        let mut next = old.with_spliced_records(&incoming, &plan).unwrap();
+        assert_eq!(next.resolve_span(suffix), Some(PAGE_LEN*4+1..PAGE_LEN*4+4));
+        assert!(next.resolve_span(retired).is_none());
+        assert!(next.resolve_span(fresh).is_none());
+        next.translate_committed(PAGE_LEN*4+1..PAGE_LEN*4+4, point(px(1.), px(2.)));
+        assert_eq!(next.resolve_span(suffix), Some(PAGE_LEN*4+1..PAGE_LEN*4+4));
+        let mut whole = HitboxStore::default();
+        whole.spans.append_slice(&old.spans, 0..old.len());
+        assert!(whole.spans.shared_root(&old.spans));
+
+        let len = next.len();
+        next.push(hitbox(10000));
+        let abandoned = next.capture_span(len..len+1).unwrap();
+        next.truncate(len);
+        next.push(hitbox(10000));
+        assert!(next.resolve_span(abandoned).is_none());
     }
 
     #[test]
