@@ -326,14 +326,13 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
         plan: &'a RecordSplicePlan, old: &RecordPages<T>, replacement: &RecordPages<T>,
     ) -> Option<Self> {
         if !plan.can_move_owners(old.len(), replacement.len()) { return None; }
-        let mut consumed = 0;
-        let in_place = plan.edits.iter().all(|edit| {
-            if edit.old.len() != edit.replacement.len() || edit.replacement.start != consumed {
-                return false;
-            }
-            consumed = edit.replacement.end;
-            true
-        }) && consumed == replacement.len();
+        // Unique replacement ownership was certified above. Even when
+        // scratch contains unused records, equal-length edits can exchange
+        // just their selected slots; the remaining scratch owners retire
+        // with the replaced owners. No committed page changes identity.
+        let in_place = plan.edits.iter().all(|edit|
+            edit.old.len() == edit.replacement.len()
+        );
         let mut result = Self {
             plan, in_place, transfers: Vec::new(), relocated: Vec::new(),
             destination: RecordPages::default(), retired: RecordPages::default(),
@@ -483,6 +482,36 @@ mod tests {
         assert!(records.is_empty());
         records.shrink_to(0);
         assert_eq!(records.capacity(), 0);
+    }
+
+    #[test]
+    fn equal_edits_with_unused_scratch_keep_native_directory_and_defer_drops() {
+        let drops = Rc::new(Cell::new(0));
+        let mut old: RecordPages<_> = (0..160).map(|i| Owner(i, drops.clone())).collect();
+        let mut new: RecordPages<_> = (200..212).map(|i| Owner(i, drops.clone())).collect();
+        let ids: Vec<_> = (0..old.len()).map(|index| old.identity(index).unwrap()).collect();
+        let addresses: Vec<_> = old.iter().map(|owner| owner as *const Owner).collect();
+        let plan = RecordSplicePlan::new(160, 12, &[(31..33, 2..4), (100..102, 8..10)]).unwrap();
+        let candidate = RecordOwnerSplice::prepare(&plan, &old, &new).unwrap();
+        assert!(candidate.in_place);
+        assert!(candidate.transfers.is_empty());
+        let retired = candidate.adopt(&mut old, &mut new);
+        assert!(new.is_empty());
+        assert_eq!(retired.len(), 12);
+        assert_eq!(drops.get(), 0);
+        for (index, id) in ids.into_iter().enumerate() {
+            assert_eq!(old.position(id), Some(index));
+            assert_eq!(&old[index] as *const Owner, addresses[index]);
+        }
+        assert_eq!((old[31].0, old[32].0, old[100].0, old[101].0), (202, 203, 208, 209));
+        assert_eq!(retired.iter().map(|owner| owner.0).collect::<Vec<_>>(),
+            vec![200, 201, 31, 32, 204, 205, 206, 207, 100, 101, 210, 211]);
+        assert_capacity(&old);
+        assert_capacity(&retired);
+        drop(retired);
+        assert_eq!(drops.get(), 12);
+        drop(old);
+        assert_eq!(drops.get(), 172);
     }
 
     #[test]

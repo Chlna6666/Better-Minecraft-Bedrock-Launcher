@@ -162,8 +162,7 @@ fn register_slot(lookup: &mut FxHashMap<u64, RecordId>, key: u64, identity: Reco
 
 impl Frame {
     pub(super) fn view_record_position(&self, key: u64) -> Option<usize> {
-        let position = self.view_retention_records.position(*self.view_retentions.get(&key)?)?;
-        let slot = self.view_retention_records.get(position)?;
+        let (position, slot) = self.view_retention_records.resolve(*self.view_retentions.get(&key)?)?;
         (slot.key == key && slot.record.is_some()).then_some(position)
     }
 }
