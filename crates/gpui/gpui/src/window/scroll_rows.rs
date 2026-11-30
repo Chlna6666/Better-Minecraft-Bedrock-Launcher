@@ -1725,7 +1725,7 @@ impl Window {
         let mut fresh_hitbox_end = 0;
         let mut fresh_mouse_end = 0;
         let mut fresh_marker = 0;
-        let mut fresh_owner_offsets = Vec::new();
+        let mut fresh_owner_offsets = Vec::<usize>::new();
         let mut entered_rows = Vec::new();
         if structural_leaf {
             fresh_owner_offsets.push(0);
