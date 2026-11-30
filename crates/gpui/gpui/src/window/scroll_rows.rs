@@ -1366,9 +1366,11 @@ use super::frame::RowDomainEdits;
 struct BoundaryRowUpdate {
     key: RowKey,
     origin: Point<Pixels>,
-    prepaint: RetainedPrepaintRange,
-    paint: RetainedPaintRange,
-    view_slots: Range<usize>,
+    prepaint: Option<RetainedPrepaintRange>,
+    paint: Option<RetainedPaintRange>,
+    // None preserves the existing relative reservation; Some(empty)
+    // explicitly clears it. Fresh rows always supply their target span.
+    view_slots: Option<Range<usize>>,
     fresh_claims: Option<(crate::LayoutId, crate::layout::LayoutClaimBlocks)>,
 }
 
@@ -1420,11 +1422,13 @@ impl BoundaryRowAdoption {
                 old.rows.get_mut(&key).expect("validated kept row")
             };
             row.move_origin(update.origin);
-            if row.prepaint.records != update.prepaint { row.prepaint.records = update.prepaint; }
-            row.prepaint.view_slots = if update.view_slots.is_empty() { None } else {
-                Some(RecordSpan::capture(slots, update.view_slots).expect("validated row reservation"))
-            };
-            if row.paint != update.paint { row.paint = update.paint; }
+            if let Some(prepaint) = update.prepaint { row.prepaint.records = prepaint; }
+            if let Some(range) = update.view_slots {
+                row.prepaint.view_slots = if range.is_empty() { None } else {
+                    Some(RecordSpan::capture(slots, range).expect("validated row reservation"))
+                };
+            }
+            if let Some(paint) = update.paint { row.paint = paint; }
         }
         old.oldest_notification_epoch = routing.finish_boundary_notifications(
             now, old.oldest_notification_epoch, oldest_entered,
@@ -1507,7 +1511,40 @@ impl RowBoundaryCoverage {
     }
 }
 
+/// The splice has already certified the target coordinates. Resolve the
+/// existing relative descriptor against the candidate before recapturing
+/// it. Only entering records or changed native anchors need a new value.
+fn phase_delta<R, T: PartialEq>(
+    entering: bool, expected: Range<T>, resolve: impl FnOnce() -> Option<Range<T>>,
+    capture: impl FnOnce(Range<T>) -> Option<R>,
+) -> Option<Option<R>> {
+    if !entering && resolve().as_ref() == Some(&expected) {
+        Some(None)
+    } else {
+        Some(Some(capture(expected)?))
+    }
+}
+
 impl RowRecord {
+    fn phase_delta(
+        &self, old: &super::Frame, candidate: &super::frame::BoundaryRecordCandidate<'_>,
+        text: TextAccessContext<'_>, entering: bool,
+        prepaint: Range<PrepaintStateIndex>, paint: Range<PaintIndex>,
+    ) -> Option<(Option<RetainedPrepaintRange>, Option<RetainedPaintRange>)> {
+        let states = candidate.state_access(old);
+        let mouse = candidate.mouse_listeners(old);
+        let ime = candidate.input_handlers(old);
+        let dispatch = candidate.dispatch.tree();
+        let scene = &candidate.paint.scene;
+        let prepaint = phase_delta(entering, prepaint,
+            || self.prepaint.records.resolve(states, &candidate.hitboxes, dispatch, text),
+            |range| RetainedPrepaintRange::capture(states, &candidate.hitboxes, dispatch, text, range))?;
+        let paint = phase_delta(entering, paint,
+            || self.paint.resolve(scene, states, mouse, ime, text),
+            |range| self.paint.project(scene, states, mouse, ime, text, range))?;
+        Some((prepaint, paint))
+    }
+
     fn view_slot_range(&self, frame: &super::Frame) -> Option<Range<usize>> {
         match &self.prepaint.view_slots {
             Some(span) => span.resolve(&frame.view_retention_records),
@@ -2434,14 +2471,16 @@ impl Window {
                 end.line_layout_index = prepaint_text.end;
                 paint_start.line_layout_index = paint_text.start;
                 paint_end.line_layout_index = paint_text.end;
-                let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old), candidate.mouse_listeners(old), candidate.input_handlers(old), text, paint_start..paint_end)?;
-                let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), &candidate.hitboxes, candidate.dispatch.tree(), text, start..end)?;
-                // Only rows in the changed domain need explicit slot
-                // checkpoint projection. Sibling domains use relative spans.
-                if entering || prepaint != record.prepaint.records || paint != record.paint
-                    || (structural_leaf && record.prepaint.view_slots.is_some())
-                {
-                    let view_slots = record.view_slot_range(if entering { fresh } else { old })?;
+                let (prepaint, paint) = record.phase_delta(old, &candidate, text, entering,
+                    start..end, paint_start..paint_end)?;
+                // Nonstructural retained rows keep their reservation
+                // regardless of which phase or origin changed. For a
+                // structural row, defer physical slot adoption until the
+                // native owner splice can certify the retained identities.
+                let view_slots = if entering || (structural_leaf && record.prepaint.view_slots.is_some()) {
+                    Some(record.view_slot_range(if entering { fresh } else { old })?)
+                } else { None };
+                if prepaint.is_some() || paint.is_some() || view_slots.is_some() {
                     updates.push(BoundaryRowUpdate { key: row_key, origin, prepaint,
                         paint, view_slots, fresh_claims });
                 } else if origin != record.prepaint.origin {
@@ -2653,16 +2692,15 @@ impl Window {
                 let record = old.scroll_rows.rows.get(&row_key)?;
                 let source_prepaint = record.prepaint.records.resolve(&old.accessed_element_states,
                     &old.hitboxes, &old.dispatch_tree, committed)?;
-                let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), &candidate.hitboxes,
-                    candidate.dispatch.tree(), text, maps.retained_prepaint(&source_prepaint)?)?;
                 let source_paint = record.paint.resolve(old.scene(), &old.accessed_element_states,
                     &old.mouse_listeners, &old.input_handlers, committed)?;
-                let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old),
-                    candidate.mouse_listeners(old), candidate.input_handlers(old), text, maps.retained_paint(&source_paint)?)?;
-                let view_slots = record.view_slot_range(old)?;
-                let slot_changed = slot_structure.is_some_and(|(candidate, plan)|
-                    !view_slots.is_empty() && !candidate.preserves_row_slots(view_slots.clone(), plan));
-                if prepaint != record.prepaint.records || paint != record.paint || slot_changed {
+                let (prepaint, paint) = record.phase_delta(old, &candidate, text, false,
+                    maps.retained_prepaint(&source_prepaint)?, maps.retained_paint(&source_paint)?)?;
+                let view_slots = if let Some((structure, plan)) = slot_structure {
+                    let range = record.view_slot_range(old)?;
+                    (!range.is_empty() && !structure.preserves_row_slots(range.clone(), plan)).then_some(range)
+                } else { None };
+                if prepaint.is_some() || paint.is_some() || view_slots.is_some() {
                     updates.push(BoundaryRowUpdate {
                         key: row_key, origin: record.prepaint.origin, prepaint, paint,
                         view_slots, fresh_claims: None,
@@ -2670,16 +2708,33 @@ impl Window {
                 }
             }
         }
-        if let Some((slot_plan, _)) = &structural_plans {
+        if let Some((slot_structure, slot_plan)) = slot_structure {
             for update in &mut updates {
-                if !update.view_slots.is_empty() {
-                    update.view_slots = if update.fresh_claims.is_some() {
-                        slot_plan.replacement_span(update.view_slots.clone())?
-                    } else {
-                        slot_plan.retained_range(update.view_slots.clone())?
-                    };
+                let Some(range) = update.view_slots.take() else { continue; };
+                if range.is_empty() {
+                    update.view_slots = update.fresh_claims.is_some().then_some(range);
+                } else if update.fresh_claims.is_some() {
+                    update.view_slots = Some(slot_plan.replacement_span(range)?);
+                } else {
+                    let target = slot_plan.retained_range(range.clone())?;
+                    if !slot_structure.preserves_row_slots(range, slot_plan) {
+                        update.view_slots = Some(target);
+                    }
                 }
             }
+            // The relative reservations of kept rows often survive the
+            // physical splice unchanged. Do not publish an empty record
+            // update just because their logical slot rank moved.
+            updates.retain(|update| {
+                if update.prepaint.is_some() || update.paint.is_some() || update.view_slots.is_some()
+                    || update.fresh_claims.is_some()
+                { return true; }
+                let record = &old.scroll_rows.rows[&update.key];
+                if record.prepaint.origin != update.origin {
+                    moved_rows.push((update.key, update.origin));
+                }
+                false
+            });
         }
         let rows = BoundaryRowAdoption {
             bindings, invalidate_topology, moved_rows, updates, retired_keys, retired,
@@ -4521,6 +4576,16 @@ mod scoped_row_tests {
         let saved_rows = std::mem::take(&mut old.scroll_rows.rows);
         assert!(proof.preserved(&old, &candidate, &maps, text, Some((&structure, &slots))).is_some());
         old.scroll_rows.rows = saved_rows;
+        let record = &old.scroll_rows.rows[&(LIST, ROWS-1)];
+        let prepaint = record.prepaint.records.resolve(&old.accessed_element_states,
+            &old.hitboxes, &old.dispatch_tree, text).unwrap();
+        let paint = record.paint.resolve(old.scene(), &old.accessed_element_states,
+            &old.mouse_listeners, &old.input_handlers, text).unwrap();
+        let (prepaint_delta, paint_delta) = record.phase_delta(&old, &candidate, text, false,
+            maps.retained_prepaint(&prepaint).unwrap(), maps.retained_paint(&paint).unwrap()).unwrap();
+        assert!(prepaint_delta.is_none());
+        assert!(paint_delta.is_none());
+        assert!(structure.preserves_row_slots(record.view_slot_range(&old).unwrap(), &slots));
         assert_eq!(candidate.dispatch.tree().resolve_node_identity(builder_parent), Some(crate::DispatchNodeId(PREFIX+2)));
         drop(structure.adopt(&mut old, &mut fresh));
         drop(candidate.dispatch.adopt(&mut old.dispatch_tree));
@@ -4654,6 +4719,19 @@ mod scoped_row_tests {
         assert_eq!(domain.states, [2..4, 8..10]);
         assert_eq!(domain.text, [[1..2, 0..0], [11..13, 6..6]]);
         assert_eq!(domain.hitboxes, 2..3);
+    }
+
+    #[test]
+    fn retained_phase_delta_recaptures_only_changed_anchors() {
+        assert_eq!(phase_delta::<u32, _>(false, 4..8,
+            || Some(4..8), |_| panic!("stable native descriptor must not be recaptured")), Some(None));
+        assert_eq!(phase_delta(false, 4..8,
+            || Some(3..7), |range| Some(range.len())), Some(Some(4)));
+        assert_eq!(phase_delta(false, 4..4,
+            || None, |range| Some(range.start)), Some(Some(4)));
+        assert_eq!(phase_delta(true, 4..8,
+            || panic!("fresh records must not resolve committed anchors"), |range| Some(range.end)), Some(Some(8)));
+        assert_eq!(phase_delta::<u32, _>(false, 4..8, || None, |_| None), None);
     }
 
     #[test]

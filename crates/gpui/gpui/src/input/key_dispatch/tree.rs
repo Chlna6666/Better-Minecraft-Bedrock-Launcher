@@ -1265,7 +1265,7 @@ mod node_page_tests {
 
     #[test]
     fn row_root_parent_is_an_external_native_edge() {
-        let keymap = Rc::new(crate::Keymap::default());
+        let keymap = Rc::new(RefCell::new(crate::Keymap::default()));
         let actions = Rc::new(crate::ActionRegistry::default());
         let mut tree = DispatchTree::new(keymap, actions);
         let root = tree.push_node();
