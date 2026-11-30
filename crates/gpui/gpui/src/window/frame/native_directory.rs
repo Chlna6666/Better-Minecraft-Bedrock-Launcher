@@ -1,19 +1,20 @@
 //! Common structural operations for UI-thread persistent record directories.
 //! Payload ownership and identity summaries remain domain-specific.
-use std::{ops::Range, rc::Rc};
+use std::ops::{Deref, Range};
 
-pub(super) trait NativeDirectoryNode: Sized {
+pub(crate) trait NativeDirectoryNode: Sized {
     type Entry;
+    type Owner: Clone + Deref<Target = Self>;
     fn weight(&self) -> usize;
     fn height(&self) -> u8;
     fn entries(&self) -> Option<&[Self::Entry]>;
-    fn children(&self) -> (&Rc<Self>, &Rc<Self>);
-    fn leaf(entries: Vec<Self::Entry>) -> Rc<Self>;
-    fn branch(left: Rc<Self>, right: Rc<Self>) -> Rc<Self>;
+    fn children(&self) -> (&Self::Owner, &Self::Owner);
+    fn leaf(entries: Vec<Self::Entry>) -> Self::Owner;
+    fn branch(left: Self::Owner, right: Self::Owner) -> Self::Owner;
     fn entry_len(entry: &Self::Entry) -> usize;
     fn entry_slice(entry: &Self::Entry, range: Range<usize>) -> Self::Entry;
 
-    fn balance(left: Rc<Self>, right: Rc<Self>) -> Rc<Self> {
+    fn balance(left: Self::Owner, right: Self::Owner) -> Self::Owner {
         if left.height() > right.height() + 1 {
             let (a, b) = left.children();
             if a.height() >= b.height() {
@@ -36,7 +37,7 @@ pub(super) trait NativeDirectoryNode: Sized {
     }
 
     // Structural joins never pack a stable complete leaf into a new one.
-    fn join(left: Rc<Self>, right: Rc<Self>) -> Rc<Self> {
+    fn join(left: Self::Owner, right: Self::Owner) -> Self::Owner {
         if left.height() > right.height() + 1 {
             let (a, b) = left.children();
             Self::balance(a.clone(), Self::join(b.clone(), right))
@@ -48,14 +49,14 @@ pub(super) trait NativeDirectoryNode: Sized {
         }
     }
 
-    fn concat(left: Option<Rc<Self>>, right: Option<Rc<Self>>) -> Option<Rc<Self>> {
+    fn concat(left: Option<Self::Owner>, right: Option<Self::Owner>) -> Option<Self::Owner> {
         match (left, right) {
             (Some(left), Some(right)) => Some(Self::join(left, right)),
             (tree, None) | (None, tree) => tree,
         }
     }
 
-    fn slice(node: &Rc<Self>, range: Range<usize>) -> Option<Rc<Self>> {
+    fn slice(node: &Self::Owner, range: Range<usize>) -> Option<Self::Owner> {
         if range.is_empty() { return None; }
         debug_assert!(range.start <= range.end && range.end <= node.weight());
         if range.start == 0 && range.end == node.weight() { return Some(node.clone()); }

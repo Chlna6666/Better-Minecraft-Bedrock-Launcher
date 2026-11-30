@@ -129,6 +129,7 @@ impl Node {
 }
 
 impl NativeDirectoryNode for Node {
+    type Owner = Tree;
     type Entry = Page;
     fn weight(&self) -> usize { self.len }
     fn height(&self) -> u8 { self.height }

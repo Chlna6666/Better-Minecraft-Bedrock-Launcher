@@ -192,144 +192,8 @@ fn platform_text_system_identity(platform: &Arc<dyn PlatformTextSystem>) -> usiz
     Arc::as_ptr(platform) as *const () as usize
 }
 
-/// Persistent shaping keys and integer frame access logs. Retained ranges
-/// carry stable slot identities without hashing text or moving map entries.
-/// Flat append storage for normal frames, immutable page slices for
-/// detached boundaries. Freeze only when the first boundary is attempted.
-#[derive(Clone, Debug)]
-enum AccessLog {
-    Flat(Vec<usize>),
-    Paged { pages: Vec<AccessPage>, len: usize },
-}
-
-#[derive(Clone, Debug)]
-struct AccessPage {
-    ids: Arc<[usize]>,
-    range: Range<usize>,
-    end: usize,
-}
-
-impl Default for AccessLog {
-    fn default() -> Self { Self::Flat(Vec::new()) }
-}
-
-impl AccessLog {
-    const PAGE_SIZE: usize = 256;
-
-    fn len(&self) -> usize {
-        match self { Self::Flat(ids) => ids.len(), Self::Paged { len, .. } => *len }
-    }
-
-    fn is_empty(&self) -> bool { self.len() == 0 }
-
-    fn visit(&self, range: Range<usize>, mut f: impl FnMut(&[usize])) {
-        debug_assert!(range.start <= range.end && range.end <= self.len());
-        match self {
-            Self::Flat(ids) => f(&ids[range]),
-            Self::Paged { pages, .. } => {
-                let first = pages.partition_point(|page| page.end <= range.start);
-                for page in &pages[first..] {
-                    let base = page.end - page.range.len();
-                    if base >= range.end { break; }
-                    let start = range.start.saturating_sub(base);
-                    let end = (range.end - base).min(page.range.len());
-                    if start < end {
-                        f(&page.ids[page.range.start + start..page.range.start + end]);
-                    }
-                }
-            }
-        }
-    }
-
-    fn to_vec(&self) -> Vec<usize> {
-        let mut ids = Vec::with_capacity(self.len());
-        self.visit(0..self.len(), |slice| ids.extend_from_slice(slice));
-        ids
-    }
-
-    fn flat_mut(&mut self) -> &mut Vec<usize> {
-        if matches!(self, Self::Paged { .. }) {
-            *self = Self::Flat(self.to_vec());
-        }
-        match self { Self::Flat(ids) => ids, _ => unreachable!() }
-    }
-
-    fn push(&mut self, id: usize) { self.flat_mut().push(id); }
-    fn truncate(&mut self, len: usize) { self.flat_mut().truncate(len); }
-
-    fn clear(&mut self) {
-        match self {
-            Self::Flat(ids) => ids.clear(),
-            Self::Paged { .. } => *self = Self::default(),
-        }
-    }
-
-    fn trim(&mut self, floor: usize, force: bool) {
-        match self {
-            Self::Flat(ids) => {
-                if force { ids.shrink_to(floor); }
-                else { trim_vec_capacity(ids, floor, LINE_LAYOUT_CACHE_TRIM_WATERMARK_MULTIPLIER); }
-            }
-            Self::Paged { pages, .. } => {
-                if force { pages.shrink_to_fit(); }
-                else { trim_vec_capacity(pages, floor.div_ceil(Self::PAGE_SIZE), LINE_LAYOUT_CACHE_TRIM_WATERMARK_MULTIPLIER); }
-            }
-        }
-    }
-
-    fn freeze(&mut self) {
-        let Self::Flat(ids) = self else { return; };
-        let len = ids.len();
-        let mut pages = Vec::with_capacity(len.div_ceil(Self::PAGE_SIZE));
-        let mut end = 0;
-        for chunk in ids.chunks(Self::PAGE_SIZE) {
-            end += chunk.len();
-            pages.push(AccessPage { ids: Arc::from(chunk), range: 0..chunk.len(), end });
-        }
-        *self = Self::Paged { pages, len };
-    }
-
-    fn append_shared(&self, range: Range<usize>, target: &mut Vec<AccessPage>, len: &mut usize) {
-        let Self::Paged { pages, .. } = self else { unreachable!("frozen text access log"); };
-        let first = pages.partition_point(|page| page.end <= range.start);
-        for page in &pages[first..] {
-            let base = page.end - page.range.len();
-            if base >= range.end { break; }
-            let start = range.start.saturating_sub(base);
-            let end = (range.end - base).min(page.range.len());
-            if start >= end { continue; }
-            let slice = page.range.start + start..page.range.start + end;
-            *len += slice.len();
-            if let Some(last) = target.last_mut()
-                && Arc::ptr_eq(&last.ids, &page.ids) && last.range.end == slice.start
-            {
-                last.range.end = slice.end;
-                last.end = *len;
-            } else {
-                target.push(AccessPage { ids: page.ids.clone(), range: slice, end: *len });
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-impl PartialEq<Vec<usize>> for AccessLog {
-    fn eq(&self, other: &Vec<usize>) -> bool { self.to_vec().as_slice() == other.as_slice() }
-}
-
-#[cfg(test)]
-impl std::ops::Index<usize> for AccessLog {
-    type Output = usize;
-    fn index(&self, index: usize) -> &usize {
-        match self {
-            Self::Flat(ids) => &ids[index],
-            Self::Paged { pages, .. } => {
-                let page = &pages[pages.partition_point(|page| page.end <= index)];
-                &page.ids[page.range.start + index - (page.end - page.range.len())]
-            }
-        }
-    }
-}
+mod access_log;
+use access_log::AccessLog;
 
 struct LayoutStore<V> {
     keys: FxHashMap<Arc<CacheKey>, usize>,
@@ -424,7 +288,7 @@ impl<V> LayoutStore<V> {
     fn replay(&mut self, range: Range<usize>, epoch: u64) -> usize {
         let mut reused = 0;
         let slots = &mut self.slots;
-        let current = self.current.flat_mut();
+        let current = &mut self.current;
         self.previous.visit(range, |ids| {
             for &id in ids {
                 let entry = slots[id].as_mut().expect("retained text layout slot");
@@ -433,7 +297,7 @@ impl<V> LayoutStore<V> {
                     reused += 1;
                 }
             }
-            current.extend_from_slice(ids);
+            current.extend(ids);
         });
         self.used_count += reused;
         reused
@@ -464,25 +328,14 @@ impl<V> LayoutStore<V> {
         if !plan.matches_sources(self.previous.len(), self.current.len()) { return None; }
         self.previous.freeze();
         self.current.freeze();
-        let mut pages = Vec::new();
-        let mut len = 0;
+        let mut accesses = AccessLog::default();
         plan.visit_ranges(|source, range| {
-            let source = match source {
-                SpliceSource::Retained => &self.previous,
-                SpliceSource::Replacement => &self.current,
-            };
-            source.append_shared(range, &mut pages, &mut len);
+            match source {
+                SpliceSource::Retained => accesses.append_shared(&self.previous, range),
+                SpliceSource::Replacement => accesses.append_replacement(&self.current, range),
+            }
         });
-        let mut accesses = AccessLog::Paged { pages, len };
-        // Successive one-row edits can fragment descriptor storage. Only
-        // repack when the page count is disproportionate to the live log.
-        if let AccessLog::Paged { pages, .. } = &accesses
-            && pages.len() > len.div_ceil(AccessLog::PAGE_SIZE).max(8).saturating_mul(4)
-        {
-            accesses = AccessLog::Flat(accesses.to_vec());
-            accesses.freeze();
-        }
-        (len == plan.len()).then_some(accesses)
+        (accesses.len() == plan.len()).then_some(accesses)
     }
 
     #[cfg(test)]
@@ -673,10 +526,14 @@ impl<V> LayoutStore<V> {
             }
         }
         self.slots.truncate(write);
-        for id in self.keys.values_mut().chain(self.previous.flat_mut().iter_mut()).chain(self.current.flat_mut().iter_mut()) {
-            *id = relocated[*id];
-            debug_assert!(*id < write);
-        }
+        let relocate = |id: usize| {
+            let id = relocated[id];
+            debug_assert!(id < write);
+            id
+        };
+        for id in self.keys.values_mut() { *id = relocate(*id); }
+        self.previous.relocate_slots(relocate);
+        self.current.relocate_slots(relocate);
         self.free.clear();
     }
 
@@ -1849,17 +1706,14 @@ mod tests {
         store.finish(1, |_, _| {});
         let plan = RecordSplicePlan::new(768, 0, &[(0..1, 0..0)]).unwrap();
         let next = store.spliced_accesses(&plan).unwrap();
-        let AccessLog::Paged { pages, .. } = &store.previous else { panic!("frozen log") };
-        let middle = pages[1].ids.clone();
-        let AccessLog::Paged { pages, .. } = &next else { panic!("shared log") };
-        assert!(Arc::ptr_eq(&middle, &pages[1].ids));
+        let middle = store.previous.physical_page(256).unwrap().clone();
+        assert!(Arc::ptr_eq(&middle, next.physical_page(255).unwrap()));
         store.adopt_spliced_accesses(next, 2);
         store.finish(2, |_, _| {});
         let plan = RecordSplicePlan::new(767, 0, &[(766..767, 0..0)]).unwrap();
         let next = store.spliced_accesses(&plan).unwrap();
-        let AccessLog::Paged { pages, len } = &next else { panic!("shared log") };
-        assert_eq!(*len, 766);
-        assert!(Arc::ptr_eq(&middle, &pages[1].ids));
+        assert_eq!(next.len(), 766);
+        assert!(Arc::ptr_eq(&middle, next.physical_page(255).unwrap()));
     }
 
     #[test]
