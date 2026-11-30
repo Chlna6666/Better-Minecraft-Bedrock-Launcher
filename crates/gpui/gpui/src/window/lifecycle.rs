@@ -193,7 +193,7 @@ fn report_state_owner(route: Option<EntityId>, changed: &mut SmallVec<[EntityId;
 
 // Bounded history of actual application notifications. Row routing borrows
 // this history instead of recording another stream or subscribing per row.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RowNotification {
     Entity(EntityId),
     Global(TypeId, bool),
@@ -227,42 +227,57 @@ impl CommittedReads {
 #[derive(Default)]
 struct RowNotifications {
     sequence: u64,
-    events: std::collections::VecDeque<RowNotification>,
+    evicted_through: u64,
+    events: std::collections::VecDeque<(u64, RowNotification)>,
 }
 
 impl RowNotifications {
     const CAPACITY: usize = 128;
 
     fn push(&mut self, event: RowNotification) {
-        if self.events.len() == Self::CAPACITY {
-            self.events.pop_front();
-        }
-        self.events.push_back(event);
         self.sequence = self.sequence.wrapping_add(1);
+        // Readers only need to know whether this dependency changed after
+        // their snapshot. Keep the latest epoch even for a repeated event.
+        if let Some((sequence, previous)) = self.events.back_mut()
+            && *previous == event
+        {
+            *sequence = self.sequence;
+            return;
+        }
+        if self.events.len() == Self::CAPACITY {
+            self.evicted_through = self.events.pop_front().unwrap().0;
+        }
+        self.events.push_back((self.sequence, event));
     }
 
     fn visit_since(&self, since: u64, mut visit: impl FnMut(u64, RowNotification)) -> Option<u64> {
-        let count = self.sequence.wrapping_sub(since);
-        if count > self.events.len() as u64 {
+        let age = self.sequence.wrapping_sub(since);
+        if age > self.sequence.wrapping_sub(self.evicted_through) {
             return None;
         }
-        let start = self.events.len() - count as usize;
-        for (offset, &event) in self.events.iter().skip(start).enumerate() {
-            visit(since.wrapping_add(offset as u64 + 1), event);
+        let start = self
+            .events
+            .partition_point(|&(sequence, _)| self.sequence.wrapping_sub(sequence) >= age);
+        for &(sequence, event) in self.events.range(start..) {
+            visit(sequence, event);
         }
         Some(self.sequence)
     }
 
     fn unchanged(&self, since: u64, reads: &crate::RenderDependencies) -> bool {
-        if reads.entities.is_empty() && reads.globals.is_empty() {
+        if since == self.sequence || (reads.entities.is_empty() && reads.globals.is_empty()) {
             return true;
         }
-        let count = self.sequence.wrapping_sub(since);
-        if count > self.events.len() as u64 {
+        let age = self.sequence.wrapping_sub(since);
+        if age > self.sequence.wrapping_sub(self.evicted_through) {
             // A lagging row cannot prove that no relevant event was lost.
             return false;
         }
-        !self.events.iter().rev().take(count as usize).any(|event| event.affects(reads))
+        !self.events
+            .iter()
+            .rev()
+            .take_while(|&&(sequence, _)| self.sequence.wrapping_sub(sequence) < age)
+            .any(|&(_, event)| event.affects(reads))
     }
 }
 
@@ -1615,9 +1630,12 @@ mod view_invalidation_tests {
     fn notification_cursor_visits_only_new_events_and_rejects_overflow() {
         let model = EntityId::from(1);
         let global = TypeId::of::<u32>();
-        let mut notifications = RowNotifications::default();
-        notifications.sequence = u64::MAX - 1;
-        let start = notifications.sequence;
+        let start = u64::MAX - 1;
+        let mut notifications = RowNotifications {
+            sequence: start,
+            evicted_through: start,
+            ..Default::default()
+        };
         notifications.push(RowNotification::Entity(model));
         notifications.push(RowNotification::Global(global, true));
         let mut visited = Vec::new();
@@ -1628,8 +1646,13 @@ mod view_invalidation_tests {
         visited.clear();
         assert_eq!(notifications.visit_since(cursor, |seq, _| visited.push(seq)), Some(1));
         assert_eq!(visited, [1]);
-        for _ in 0..RowNotifications::CAPACITY {
-            notifications.push(RowNotification::Entity(model));
+        for index in 0..RowNotifications::CAPACITY {
+            let event = if index % 2 == 0 {
+                RowNotification::Global(global, true)
+            } else {
+                RowNotification::Entity(model)
+            };
+            notifications.push(event);
         }
         assert!(notifications.visit_since(cursor, |_, _| unreachable!()).is_none());
     }
@@ -1658,7 +1681,7 @@ mod view_invalidation_tests {
         for _ in 0..=RowNotifications::CAPACITY {
             notifications.push(RowNotification::Entity(unrelated));
         }
-        assert!(!notifications.unchanged(start, &reads));
+        assert!(notifications.unchanged(start, &reads));
         assert!(notifications.unchanged(start, &Default::default()));
         let value_reads = crate::RenderDependencies {
             globals: Rc::from([(global, None)]),
@@ -1667,6 +1690,31 @@ mod view_invalidation_tests {
         let start = notifications.sequence;
         notifications.push(RowNotification::Global(global, true));
         assert!(!notifications.unchanged(start, &value_reads));
+    }
+
+    #[test]
+    fn repeated_row_notifications_keep_the_latest_epoch_for_new_readers() {
+        let mut notifications = RowNotifications::default();
+        let model = EntityId::from(1);
+        let event = RowNotification::Entity(model);
+        let reads = crate::RenderDependencies {
+            entities: Rc::from([model]),
+            ..Default::default()
+        };
+
+        notifications.push(event);
+        let captured = notifications.sequence;
+        assert!(notifications.unchanged(captured, &reads));
+        notifications.push(event);
+        assert!(!notifications.unchanged(captured, &reads));
+
+        let mut visited = Vec::new();
+        let latest = notifications.sequence;
+        assert_eq!(
+            notifications.visit_since(0, |sequence, event| visited.push((sequence, event))),
+            Some(latest)
+        );
+        assert_eq!(visited, [(latest, event)]);
     }
 
     #[test]
