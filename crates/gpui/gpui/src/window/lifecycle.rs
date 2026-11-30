@@ -612,7 +612,7 @@ impl WindowInvalidator {
         let inner = &mut *inner;
         let mut changed = false;
         let mut rebuild_routes = false;
-        let mut state_snapshots_changed = false;
+        let mut state_routes_changed = false;
         let entity_routes = &mut inner.render_dependencies;
         let global_routes = &mut inner.global_read_dependencies;
         for (owner, entry) in &mut inner.view_reads {
@@ -651,7 +651,22 @@ impl WindowInvalidator {
                         // and the previous routing/validation proof.
                         reads.states = entry.reads.states.clone();
                     } else {
-                        state_snapshots_changed = true;
+                        // A new observed version does not change the reverse
+                        // identity index. Revalidate this owner even if the
+                        // journal cursor already consumed its mutation.
+                        let routing = &mut inner.owner_state_routing;
+                        if !state_routes_changed
+                            && routing.cursor.is_some()
+                            && entry.reads.states.len() == reads.states.len()
+                            && entry.reads.states.iter().zip(reads.states.iter())
+                                .all(|(old, new)| old.id() == new.id())
+                        {
+                            if !routing.pending.contains(&owner) {
+                                routing.pending.push(owner);
+                            }
+                        } else {
+                            state_routes_changed = true;
+                        }
                         entry.state_validation = Default::default();
                     }
                 }
@@ -661,7 +676,7 @@ impl WindowInvalidator {
             } else {
                 let route = owner.filter(|owner| has_route(*owner));
                 changed |= !reads.entities.is_empty() || !reads.globals.is_empty();
-                state_snapshots_changed |= !reads.states.is_empty();
+                state_routes_changed |= !reads.states.is_empty();
                 rebuild_routes |= update_dependency_routes(entity_routes, &[], route, &reads.entities, route);
                 rebuild_routes |= update_dependency_routes(global_routes, &[], route, &reads.globals, route);
                 inner.view_reads.insert(owner, CommittedReads {
@@ -677,7 +692,7 @@ impl WindowInvalidator {
         inner.view_reads.retain(|_, entry| {
             if !entry.keep {
                 changed |= !entry.reads.entities.is_empty() || !entry.reads.globals.is_empty();
-                state_snapshots_changed |= !entry.reads.states.is_empty();
+                state_routes_changed |= !entry.reads.states.is_empty();
                 rebuild_routes |= update_dependency_routes(entity_routes, &entry.reads.entities, entry.route, &[], entry.route);
                 rebuild_routes |= update_dependency_routes(global_routes, &entry.reads.globals, entry.route, &[], entry.route);
                 return false;
@@ -692,7 +707,7 @@ impl WindowInvalidator {
             true
         });
 
-        if state_snapshots_changed {
+        if state_routes_changed {
             inner.owner_state_routing.reset();
         }
         // An unresolved read masks all scoped readers in the compact
@@ -1780,6 +1795,58 @@ mod view_invalidation_tests {
         states[9].as_ref().unwrap().bump();
         assert!(!invalidator.changed_state_owners(&mut changed));
         assert_eq!(changed.as_slice(), &[owners[9]]);
+    }
+
+    #[test]
+    fn sparse_owner_poll_reuses_identity_index_when_only_versions_change() {
+        let invalidator = WindowInvalidator::new();
+        let states: Vec<_> = (0..32).map(|_| crate::StateVersion::default()).collect();
+        let owners: Vec<_> = (1..=32_u64).map(EntityId::from).collect();
+        let record = || {
+            let mut log = crate::AppDependencies::default();
+            let scope = log.begin_state_reads();
+            for (&owner, state) in owners.iter().zip(&states) {
+                log.set_owner(Some(owner));
+                state.read();
+            }
+            drop(scope);
+            log
+        };
+        let publish = |mut log: crate::AppDependencies| {
+            invalidator.commit_frame_dependencies(
+                &mut log, &mut FxHashSet::default(), &FxHashSet::default(),
+                |_| true, |_| true,
+            );
+        };
+
+        publish(record());
+        let mut changed = SmallVec::new();
+        assert!(!invalidator.changed_state_owners(&mut changed));
+        let stale = record();
+        states[0].bump();
+        publish(record());
+        {
+            let inner = invalidator.inner.borrow();
+            let routing = &inner.owner_state_routing;
+            assert!(routing.cursor.is_some());
+            assert_eq!(routing.index.len(), states.len());
+            assert_eq!(routing.pending.as_slice(), &[Some(owners[0])]);
+        }
+        assert!(!invalidator.changed_state_owners(&mut changed));
+        assert!(changed.is_empty());
+
+        // The journal has now consumed the mutation, but an older
+        // observation still needs validation when it is published.
+        publish(stale);
+        assert!(invalidator.inner.borrow().owner_state_routing.cursor.is_some());
+        assert!(!invalidator.changed_state_owners(&mut changed));
+        assert_eq!(changed.as_slice(), &[owners[0]]);
+
+        changed.clear();
+        publish(record());
+        assert!(!invalidator.changed_state_owners(&mut changed));
+        assert!(changed.is_empty());
+        assert!(invalidator.inner.borrow().owner_state_routing.pending.is_empty());
     }
 
     #[test]
