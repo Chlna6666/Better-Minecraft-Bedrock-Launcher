@@ -347,6 +347,7 @@ pub(super) struct RowPlacementCandidate {
     pub(super) scene_span: Range<usize>,
     pub(super) placements: Vec<(usize, ScrollPlacement)>,
     origins: Vec<(RowKey, Point<Pixels>)>,
+    entity_damage: Vec<(usize, Bounds<crate::ScaledPixels>)>,
     proof: Rc<RowPlacementTopology>,
     pub(super) damage: Bounds<crate::ScaledPixels>,
 }
@@ -355,6 +356,9 @@ impl RowPlacementCandidate {
     pub(super) fn commit(self, frame: &mut super::Frame) {
         for (key, origin) in self.origins {
             frame.scroll_rows.rows.get_mut(&key).expect("validated row").move_origin(origin);
+        }
+        for (fragment, bounds) in self.entity_damage {
+            frame.retained_scene_segments[fragment].bounds = bounds;
         }
         let binding = frame.scroll_rows.row_placements.get_mut(&self.key)
             .expect("validated row binding");
@@ -2412,13 +2416,24 @@ impl Window {
             Some(Rc::clone(measure))
         };
         if measurement.is_some() || plan.row_revision.is_some() {
-            if !self.can_buffer_scroll_rows(plan, &visible) { return visible; }
-            let previous = self.rendered_frame.scroll_rows.row_placements.get(&plan.key);
-            captured = uniform_capture_range(
-                &visible, plan.context.item_count, plan.row_revision.is_some(),
-                sampled, previous.map(|previous| previous.sampled),
-            );
-            plan.buffer_rows(visible.clone());
+            if self.can_buffer_scroll_rows(plan, &visible) {
+                let previous = self.rendered_frame.scroll_rows.row_placements.get(&plan.key);
+                captured = uniform_capture_range(
+                    &visible, plan.context.item_count, plan.row_revision.is_some(),
+                    sampled, previous.map(|previous| previous.sampled),
+                );
+                plan.buffer_rows(visible.clone());
+            } else if !(plan.row_revision.is_some() && experimental_row_boundary_enabled()
+                && visible.clone().all(|row| {
+                    self.rendered_frame.scroll_rows.rows.get(&(plan.key, row))
+                        .is_some_and(|record| plan.matches_context(&record.context)
+                            && record.content.has_captured_views())
+                }))
+            {
+                return visible;
+            }
+            // Already captured visible Entity rows may use stable native
+            // placement, but cannot speculate on opaque offscreen views.
         }
         plan.row_placement = Some(RowPlacementBinding {
             owner: plan.context.owner,
@@ -2826,6 +2841,7 @@ impl Window {
         let visible_delta = VisibleRangeDelta::between(&binding.visible, &visible);
         let mut placements = Vec::with_capacity(visible_delta.marker_count());
         let mut origins = Vec::with_capacity(binding.captured.len());
+        let mut entity_damage = Vec::new();
         let mut damage: Option<Bounds<crate::ScaledPixels>> = None;
         let mut input_moves = SmallVec::<[(Range<usize>, Point<Pixels>); 4]>::new();
         let mut stale_input = false;
@@ -2925,6 +2941,31 @@ impl Window {
             let placement = new_target.placement(&record.content, viewport, scale, delta)
                 .ok_or(Outcome::PlacementGeometry)?;
             if placement.same_paint(old) { return Err(Outcome::FractionalTranslation); }
+            if record.content.has_captured_views() {
+                // A direct captured leaf has no root View replay record.
+                // Its exact row marker is nevertheless a real root damage
+                // fragment and must move with the immutable source.
+                if buffered || !experimental_row_boundary_enabled() {
+                    return Err(Outcome::NestedRetention);
+                }
+                let mut slots = record.content.captured_view_slots();
+                let (_, child) = slots.next().ok_or(Outcome::NestedRetention)?;
+                if slots.next().is_some() || child == owner
+                    || !frame.dispatch_tree.view_path_reversed(child).any(|id| id == owner)
+                {
+                    return Err(Outcome::NestedRetention);
+                }
+                let index = frame.retained_scene_index.get(&child)
+                    .and_then(|entry| entry.single_position()).ok_or(Outcome::Damage)?;
+                let fragment = &frame.retained_scene_segments[index];
+                if fragment.scene_range != (marker..marker + 1)
+                    || fragment.bounds != old.visual_bounds()
+                    || placement.visual_bounds().is_empty()
+                {
+                    return Err(Outcome::Damage);
+                }
+                entity_damage.push((index, placement.visual_bounds()));
+            }
             for bounds in [old.visual_bounds(), placement.visual_bounds()] {
                 if !bounds.is_empty() {
                     damage = Some(damage.map_or(bounds, |current| current.union(&bounds)));
@@ -2935,6 +2976,10 @@ impl Window {
         drop(routing);
         if placements.is_empty() { return Err(Outcome::MissingCapture); }
         let damage = damage.ok_or(Outcome::Damage)?;
+        entity_damage.sort_unstable_by_key(|(index, _)| *index);
+        if entity_damage.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(Outcome::NestedRetention);
+        }
         // Retained view records must be fixed enclosing views. Do not
         // translate nested view/layout records or widen existing fragment
         // bounds in this initial transaction.
@@ -2959,7 +3004,10 @@ impl Window {
                 }
             }
             let mut damage_limit: Option<Bounds<crate::ScaledPixels>> = None;
-            for segment in &frame.retained_scene_segments {
+            for (index, segment) in frame.retained_scene_segments.iter().enumerate() {
+                if entity_damage.binary_search_by_key(&index, |(index, _)| *index).is_ok() {
+                    continue;
+                }
                 if segment.scene_range.start < end && first < segment.scene_range.end {
                     if segment.scene_range.start > first || segment.scene_range.end < end {
                         return Err(Outcome::Damage);
@@ -2974,7 +3022,7 @@ impl Window {
         }
         Ok(RowPlacementCandidate {
             key, sample_read: StateRead::new(&version), version, sampled, visible, owner, mounted_source,
-            placements, origins, proof, damage, input_moves, stale_input, scene_span: first..end,
+            placements, origins, entity_damage, proof, damage, input_moves, stale_input, scene_span: first..end,
         })
     }
 

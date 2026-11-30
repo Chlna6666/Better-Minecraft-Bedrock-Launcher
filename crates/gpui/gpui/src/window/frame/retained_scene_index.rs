@@ -39,6 +39,10 @@ impl Entry {
         self.len
     }
 
+    pub(in crate::window) fn single_position(&self) -> Option<usize> {
+        (self.len == 1).then_some(self.first)
+    }
+
     pub(in crate::window) fn segments<'a>(
         &self,
         segments: &'a [RetainedSceneSegment],
