@@ -187,7 +187,7 @@ impl Window {
             return None;
         }
         let index = self.rendered_frame.view_record_position(key)?;
-        let anchor = self.rendered_frame.view_retention_records.get(index)?.record.as_ref()?.resolved(self.rendered_frame.scene())?;
+        let anchor = self.rendered_frame.view_retention_records.get(index)?.record.as_ref()?.resolved(&self.rendered_frame)?;
         let rebuild = anchor.rebuild.as_ref()?;
         if !anchor.splice_safe || !rebuild.splice_supported
             || rebuild.view.entity_id() != owner || id != Some(&rebuild.application_id)
@@ -216,7 +216,7 @@ impl Window {
                 paint = old.paint_range.end;
             }
             let slot = &self.rendered_frame.view_retention_records[gap_index];
-            let old = slot.record.as_ref()?.resolved(self.rendered_frame.scene())?;
+            let old = slot.record.as_ref()?.resolved(&self.rendered_frame)?;
             let gap_rebuild = old.rebuild.as_ref()?;
             let dirty = scope == Some(ViewDirtyScope::Direct);
             let ancestor = scope == Some(ViewDirtyScope::TraversalAncestor);

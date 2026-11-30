@@ -2416,8 +2416,9 @@ impl Window {
                 let Some(record) = &slot.record else { continue; };
                 if slot.owner == owner || path.contains(&slot.owner) {
                     let nested = record.nested_span(index)?;
+                    let descendants = record.scene_segments.resolve(&old.retained_scene_segments)?;
                     if nested.start > slots.start || nested.end < slots.end
-                        || record.scene_segments.start > fragments.start || record.scene_segments.end < fragments.end
+                        || descendants.start > fragments.start || descendants.end < fragments.end
                     { return None; }
                     slot_ancestors.push((index, 0..slot_edits.len()));
                     fragment_ancestors.push((index, 0..fragment_edits.len()));

@@ -10,7 +10,7 @@
 //! different answer than last frame, no matter how small the elements are.
 
 use super::draw_reuse::{rebase_paint_range, rebase_prepaint_range};
-use super::frame::{RecordId, RecordPages};
+use super::frame::{RecordId, RecordPages, RecordSpan};
 use super::*;
 use crate::layout::{ClaimBlockMap, LayoutClaimBlocks, SpanRelocations};
 
@@ -105,7 +105,7 @@ pub(crate) struct ViewRebuild {
 
 /// Everything needed to draw one view subtree again without building it.
 #[derive(Clone)]
-pub(crate) struct RetainedViewRecord<P = Range<PaintIndex>> {
+pub(crate) struct RetainedViewRecord<P = Range<PaintIndex>, F = Range<usize>> {
     /// The view's committed layout root, still owned by the layered layout engine.
     pub(crate) layout_root: LayoutId,
     /// Every persistent node the subtree claimed, in claim order.
@@ -121,7 +121,7 @@ pub(crate) struct RetainedViewRecord<P = Range<PaintIndex>> {
     /// this subtree as a unit never changes the stored extent.
     pub(crate) descendant_count: usize,
     /// Descendant damage segments in paint order (the enclosing view's own segment follows).
-    pub(crate) scene_segments: Range<usize>,
+    pub(crate) scene_segments: F,
     /// Only states taken during request layout. Prepaint and paint replay their own spans.
     pub(crate) layout_state_range: StateAccessBlocks,
 }
@@ -180,15 +180,15 @@ impl RetainedPaintRange {
     }
 }
 
-pub(crate) type StoredViewRecord = RetainedViewRecord<RetainedPaintRange>;
+pub(crate) type StoredViewRecord = RetainedViewRecord<RetainedPaintRange, RecordSpan>;
 
-impl<P> RetainedViewRecord<P> {
-    fn map_paint<Q>(self, paint_range: Q) -> RetainedViewRecord<Q> {
+impl<P, F> RetainedViewRecord<P, F> {
+    fn map_coordinates<Q, G>(self, paint_range: Q, scene_segments: G) -> RetainedViewRecord<Q, G> {
         RetainedViewRecord {
             layout_root: self.layout_root, layout_claims: self.layout_claims,
             prepaint_range: self.prepaint_range, paint_range, bounds: self.bounds,
             context: self.context, rebuild: self.rebuild, splice_safe: self.splice_safe,
-            descendant_count: self.descendant_count, scene_segments: self.scene_segments,
+            descendant_count: self.descendant_count, scene_segments,
             layout_state_range: self.layout_state_range,
         }
     }
@@ -204,30 +204,31 @@ impl<P> RetainedViewRecord<P> {
         segments: &'a RecordPages<RetainedSceneSegment>,
         scene: &crate::scene::Scene,
         range: Range<usize>,
+        descendant_end: usize,
     ) -> Option<&'a RetainedSceneSegment> {
         if range.is_empty() {
             return None;
         }
-        segments.get(self.scene_segments.end)
+        segments.get(descendant_end)
             .filter(|segment| segment.entity_id == owner && segment.scene_range(scene).as_ref() == Some(&range))
     }
 }
 
-impl RetainedViewRecord<RetainedPaintRange> {
-    pub(super) fn resolved(&self, scene: &crate::scene::Scene) -> Option<RetainedViewRecord> {
+impl RetainedViewRecord<RetainedPaintRange, RecordSpan> {
+    pub(super) fn resolved(&self, frame: &Frame) -> Option<RetainedViewRecord> {
         // Resolve and clone the side endpoints only once. The source
         // relative descriptor is not needed in the transient replay plan.
         Some(RetainedViewRecord {
             layout_root: self.layout_root,
             layout_claims: self.layout_claims.clone(),
             prepaint_range: self.prepaint_range.clone(),
-            paint_range: self.paint_range.resolve(scene)?,
+            paint_range: self.paint_range.resolve(frame.scene())?,
             bounds: self.bounds,
             context: self.context.clone(),
             rebuild: self.rebuild.clone(),
             splice_safe: self.splice_safe,
             descendant_count: self.descendant_count,
-            scene_segments: self.scene_segments.clone(),
+            scene_segments: self.scene_segments.resolve(&frame.retained_scene_segments)?,
             layout_state_range: self.layout_state_range.clone(),
         })
     }
@@ -473,6 +474,9 @@ impl<'a> ViewStructureSplice<'a> {
             slots.retained_range(*slot..slot.checked_add(1)?)?;
         }
         let slot_candidate = ViewSlotSplice::prepare(old, replacement, slots, slot_ancestors)?;
+        let fragment_candidate = super::frame::SegmentSplice::prepare_scoped(
+            old, replacement, fragments, scene, target, enclosing_fragments,
+        )?;
         let mut coordinates = Vec::new();
         let mut valid = true;
         let mut position = 0;
@@ -486,18 +490,15 @@ impl<'a> ViewStructureSplice<'a> {
             for (offset, slot) in frame.view_retention_records.range(range).enumerate() {
                 let index = start + offset;
                 if let Some(record) = &slot.record {
-                    let descendants = &record.scene_segments;
-                    if descendants.start > descendants.end
-                        || descendants.end > frame.retained_scene_segments.len()
-                    {
+                    let Some(descendants) = record.scene_segments.resolve(&frame.retained_scene_segments) else {
                         valid = false;
                         return;
-                    }
+                    };
                     let Some(source_scene) = record.paint_range.scene_range(frame.scene()) else {
                         valid = false;
                         return;
                     };
-                    let own = record.own_scene_segment(slot.owner, &frame.retained_scene_segments, frame.scene(), source_scene.clone());
+                    let own = record.own_scene_segment(slot.owner, &frame.retained_scene_segments, frame.scene(), source_scene.clone(), descendants.end);
                     let proof = if retained {
                         fragment_ancestors.binary_search_by_key(&index, |(slot, _)| *slot)
                             .ok().map(|i| &fragment_ancestors[i].1)
@@ -554,7 +555,9 @@ impl<'a> ViewStructureSplice<'a> {
                         valid = false;
                         return;
                     };
-                    let fragments = (projected != *descendants).then_some(projected);
+                    let fragments = if retained && fragment_candidate.preserves_span(
+                        &record.scene_segments, &frame.retained_scene_segments, &projected, fragments,
+                    ) { None } else { Some(projected) };
                     let span = (span != record.paint_range.scene).then_some(span);
                     if fragments.is_some() || span.is_some() {
                         if coordinates.try_reserve(1).is_err() {
@@ -568,9 +571,6 @@ impl<'a> ViewStructureSplice<'a> {
             }
         });
         if !valid { return None; }
-        let fragment_candidate = super::frame::SegmentSplice::prepare_scoped(
-            old, replacement, fragments, scene, target, enclosing_fragments,
-        )?;
         Some(Self { slots: slot_candidate, fragments: fragment_candidate, coordinates })
     }
 
@@ -582,6 +582,10 @@ impl<'a> ViewStructureSplice<'a> {
         let retired_slots = self.slots.adopt(old, replacement);
         let retired_fragments = self.fragments.adopt(old, replacement);
         for (slot, fragments, scene) in self.coordinates {
+            // Owner adoption has assigned the cut-page identities.
+            // Capture only the already-certified destination endpoints.
+            let fragments = fragments.map(|range| RecordSpan::capture(&old.retained_scene_segments, range)
+                .expect("validated destination fragment span"));
             let record = old.view_retention_records[slot].record.as_mut()
                 .expect("validated view fragment coordinates");
             if let Some(fragments) = fragments { record.scene_segments = fragments; }
@@ -785,7 +789,7 @@ mod boundary_update_tests {
             rebuild: None,
             splice_safe: true,
             descendant_count: nested.len(),
-            scene_segments: 5..7,
+            scene_segments: RecordSpan::Fixture(5..7),
             layout_state_range: StateAccessBlocks::from_range(1..2),
         }
     }
@@ -913,7 +917,7 @@ mod boundary_update_tests {
         let mut replacement = Frame::new(DispatchTree::new(keymap, actions));
         let slot = |key, nested, scene_segments, scene: Range<usize>| {
             let mut record = record(nested);
-            record.scene_segments = scene_segments;
+            record.scene_segments = RecordSpan::Fixture(scene_segments);
             record.paint_range.scene = super::super::frame::FragmentSceneSpan::Fixture(scene);
             ViewRecordSlot { key, owner: EntityId::from(key), record: Some(record) }
         };
@@ -932,6 +936,14 @@ mod boundary_update_tests {
         }
         for (entity, range) in [(4_u64, 0..1), (3, 0..2)] {
             replacement.push_retained_scene_segment(RetainedSceneSegment::new(EntityId::from(entity), bounds, range));
+        }
+        for frame in [&mut old, &mut replacement] {
+            let fragments = &frame.retained_scene_segments;
+            for slot in frame.view_retention_records.iter_mut_unordered() {
+                let record = slot.record.as_mut().unwrap();
+                let range = record.scene_segments.resolve(fragments).unwrap();
+                record.scene_segments = RecordSpan::capture(fragments, range).unwrap();
+            }
         }
         for (index, slot) in old.view_retention_records.iter().enumerate() {
             register_slot(&mut old.view_retentions, slot.key,
@@ -958,10 +970,10 @@ mod boundary_update_tests {
         assert_eq!(old.view_retention_records.iter().map(|slot| slot.key).collect::<Vec<_>>(), vec![1, 3, 4, 9]);
         let parent = old.view_retention_records[0].record.as_ref().unwrap();
         assert_eq!(parent.nested_span(0), Some(1..3));
-        assert_eq!(parent.scene_segments, 0..2);
+        assert_eq!(parent.scene_segments.resolve(&old.retained_scene_segments), Some(0..2));
         assert_eq!(parent.paint_range.scene_range(old.scene()).unwrap(), 0..3);
         let sibling = old.view_retention_records[3].record.as_ref().unwrap();
-        assert_eq!(sibling.scene_segments, 3..3);
+        assert_eq!(sibling.scene_segments.resolve(&old.retained_scene_segments), Some(3..3));
         assert_eq!(sibling.paint_range.scene_range(old.scene()).unwrap(), 3..4);
         assert_eq!(old.retained_scene_segments[2].scene_range(old.scene()).unwrap(), 0..3);
         assert_eq!(old.retained_scene_segments[3].scene_range(old.scene()).unwrap(), 3..4);
@@ -1029,7 +1041,7 @@ mod boundary_update_tests {
         assert_eq!(Rc::strong_count(&context), 2);
         assert_eq!(record.layout_claims, old_claims);
         assert_eq!(record.descendant_count, 2);
-        assert_eq!(record.scene_segments, 5..7);
+        assert_eq!(record.scene_segments, RecordSpan::Fixture(5..7));
         assert!(record.splice_safe);
         assert_eq!(record.prepaint_range.end.hitboxes_index, 3);
         assert_eq!(record.paint_range.scene_range(&crate::scene::Scene::default()).unwrap().end, 4);
@@ -1184,7 +1196,7 @@ impl Window {
             && !self.next_frame.painter.is_capturing_blur()
             && self.rendered_frame.scene().can_reuse_range_bounds(range.clone())
         {
-            source.own_scene_segment(owner, &self.rendered_frame.retained_scene_segments, self.rendered_frame.scene(), range.clone())
+            source.own_scene_segment(owner, &self.rendered_frame.retained_scene_segments, self.rendered_frame.scene(), range.clone(), source.scene_segments.end)
                 .map(|segment| segment.bounds)
         } else {
             None
@@ -1214,7 +1226,7 @@ impl Window {
         let owner = source.rebuild.as_ref().expect("admitted clean subtree").view.entity_id();
         let old_scene = source.paint_range.start.scene_index..source.paint_range.end.scene_index;
         let new_scene = paint.start.scene_index..paint.end.scene_index;
-        let own = source.own_scene_segment(owner, &self.rendered_frame.retained_scene_segments, self.rendered_frame.scene(), old_scene.clone()).cloned();
+        let own = source.own_scene_segment(owner, &self.rendered_frame.retained_scene_segments, self.rendered_frame.scene(), old_scene.clone(), source.scene_segments.end).cloned();
         let scene_segments_start = self.next_frame.retained_scene_segments.len();
         self.commit_view_retention(slot, RetainedViewRecord {
             layout_root: source.layout_root, layout_claims: claims,
@@ -1271,11 +1283,10 @@ impl Window {
             || record.prepaint_range.start.tooltips_index != record.prepaint_range.end.tooltips_index
             || !record.layout_state_range.iter().all(|range| self.rendered_frame.accessed_element_states.contains(range.clone()))
             || !record.nested_span(index).is_some_and(|span| self.rendered_frame.view_retention_records.contains_range(&span))
-            || !self.rendered_frame.retained_scene_segments.contains_range(&record.scene_segments)
         {
             miss!(ViewRecords);
         }
-        let Some(record) = record.resolved(self.rendered_frame.scene()) else { miss!(ViewRecords); };
+        let Some(record) = record.resolved(&self.rendered_frame) else { miss!(ViewRecords); };
         let Some(claims) = self.layout_engine
             .as_mut()
             .expect("layout engine is installed while a frame is drawn")
@@ -1442,7 +1453,9 @@ impl Window {
             }
         }
         record.scene_segments.end = self.next_frame.retained_scene_segments.len();
-        let record = record.map_paint(retained_paint);
+        let fragments = RecordSpan::capture(&self.next_frame.retained_scene_segments, record.scene_segments.clone())
+            .expect("committed descendant fragment span");
+        let record = record.map_coordinates(retained_paint, fragments);
         let identity = self.next_frame.view_retention_records.identity(index).expect("reserved view slot");
         let entry = &mut self.next_frame.view_retention_records[index];
         register_slot(&mut self.next_frame.view_retentions, entry.key, identity);
@@ -1508,9 +1521,10 @@ impl Window {
                 continue;
             };
             layout_claims.normalize();
-            let Some(scene_segments) = rebase_span(&nested.scene_segments, &source.scene_segments, target_scene_segments) else {
-                continue;
-            };
+            let Some(scene_segments) = nested.scene_segments.resolve(&self.rendered_frame.retained_scene_segments)
+                .and_then(|range| rebase_span(&range, &source.scene_segments, target_scene_segments))
+                .and_then(|range| RecordSpan::capture(&self.next_frame.retained_scene_segments, range))
+            else { continue; };
             let index = target_nested.start + offset;
             let identity = self.next_frame.view_retention_records.identity(index).expect("reserved nested view slot");
             let entry = &mut self.next_frame.view_retention_records[index];

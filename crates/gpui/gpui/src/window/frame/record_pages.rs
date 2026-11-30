@@ -30,6 +30,80 @@ impl RecordId {
     }
 }
 
+/// Relative record coordinates. Endpoint identities and length describe
+/// the span; the owner transaction separately certifies its interior.
+/// Empty checkpoints follow the preceding record or the stream start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RecordSpan {
+    NonEmpty { first: RecordId, last: RecordId, len: usize },
+    EmptyAfter(Option<RecordId>),
+    #[cfg(test)]
+    Fixture(Range<usize>),
+}
+
+impl RecordSpan {
+    pub(crate) fn capture<T>(records: &RecordPages<T>, range: Range<usize>) -> Option<Self> {
+        if !records.contains_range(&range) { return None; }
+        if range.is_empty() {
+            return Some(Self::EmptyAfter(match range.start.checked_sub(1) {
+                Some(previous) => Some(records.identity(previous)?),
+                None => None,
+            }));
+        }
+        Some(Self::NonEmpty {
+            first: records.identity(range.start)?,
+            last: records.identity(range.end - 1)?,
+            len: range.len(),
+        })
+    }
+
+    pub(crate) fn resolve<T>(&self, records: &RecordPages<T>) -> Option<Range<usize>> {
+        match self {
+            Self::NonEmpty { first, last, len } => {
+                let start = records.position(*first)?;
+                let end = records.position(*last)?.checked_add(1)?;
+                (end.checked_sub(start)? == *len && *len != 0).then_some(start..end)
+            }
+            Self::EmptyAfter(previous) => {
+                let index = match previous {
+                    Some(id) => records.position(*id)?.checked_add(1)?,
+                    None => 0,
+                };
+                Some(index..index)
+            }
+            #[cfg(test)]
+            Self::Fixture(range) => records.contains_range(range).then(|| range.clone()),
+        }
+    }
+
+    /// An equal-length replacement can reuse physical IDs. Certify
+    /// retained membership as well as the absence of a physical cut.
+    pub(super) fn survives<T>(
+        &self, records: &RecordPages<T>, target: &Range<usize>,
+        plan: &RecordSplicePlan, owners: &RecordOwnerSplice<'_, T>,
+    ) -> bool {
+        let mapped = |id: RecordId| {
+            let old = records.position(id)?;
+            if owners.relocates_identity(old) { return None; }
+            Some(plan.retained_range(old..old.checked_add(1)?)?.start)
+        };
+        match self {
+            Self::NonEmpty { first, last, len } => {
+                *len == target.len() && mapped(*first) == Some(target.start)
+                    && mapped(*last).and_then(|last| last.checked_add(1)) == Some(target.end)
+            }
+            Self::EmptyAfter(previous) => {
+                target.is_empty() && match previous {
+                    Some(id) => mapped(*id).and_then(|index| index.checked_add(1)) == Some(target.start),
+                    None => target.start == 0,
+                }
+            }
+            #[cfg(test)]
+            Self::Fixture(range) => range == target,
+        }
+    }
+}
+
 struct Page<T> {
     id: u64,
     records: Vec<T>,

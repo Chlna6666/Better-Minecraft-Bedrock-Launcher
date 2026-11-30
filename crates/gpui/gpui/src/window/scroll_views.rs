@@ -571,7 +571,8 @@ impl Window {
             let entry = frame.view_retention_records.get(slot).ok_or(Outcome::RetentionRecord)?;
             if entry.key != key || entry.owner != view.owner { return Err(Outcome::RetentionRecord); }
             let record = entry.record.as_ref().ok_or(Outcome::RetentionRecord)?;
-            if record.descendant_count != 0 || !record.scene_segments.is_empty() {
+            if record.descendant_count != 0 || !record.scene_segments.resolve(&frame.retained_scene_segments)
+                .is_some_and(|span| span.is_empty()) {
                 return Err(Outcome::NestedRetention);
             }
             if record.context.visual_content_mask != view.viewport {
@@ -622,7 +623,8 @@ impl Window {
         // viewport. No stale damage bounds may survive the transaction.
         if let Some(slot) = slot {
             let record = frame.view_retention_records[slot].record.as_ref().expect("validated view");
-            let segment = frame.retained_scene_segments.get(record.scene_segments.end).ok_or(Outcome::Damage)?;
+            let descendants = record.scene_segments.resolve(&frame.retained_scene_segments).ok_or(Outcome::Damage)?;
+            let segment = frame.retained_scene_segments.get(descendants.end).ok_or(Outcome::Damage)?;
             if segment.entity_id != view.owner || segment.scene_range(frame.scene()) != Some(marker..marker + 1)
                 || segment.bounds != damage
             {

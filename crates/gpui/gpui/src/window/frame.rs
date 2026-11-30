@@ -8,7 +8,7 @@ mod state_access;
 mod mouse_listeners;
 pub(crate) use mouse_listeners::MouseListenerStore;
 mod record_pages;
-pub(crate) use record_pages::{RecordId, RecordPages};
+pub(crate) use record_pages::{RecordId, RecordPages, RecordSpan};
 pub(super) use record_pages::RecordOwnerSplice;
 mod retained_scene_index;
 pub(super) use retained_scene_index::{SegmentSplice, project_retained_segment};

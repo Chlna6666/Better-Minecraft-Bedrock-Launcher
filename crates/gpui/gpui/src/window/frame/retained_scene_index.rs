@@ -282,6 +282,10 @@ impl<'a> SegmentSplice<'a> {
         Some(Self { owners, spans, links, affected, index })
     }
 
+    pub(in crate::window) fn preserves_span(&self, span: &RecordSpan, records: &RecordPages<RetainedSceneSegment>, target: &Range<usize>, plan: &RecordSplicePlan) -> bool {
+        span.survives(records, target, plan, &self.owners)
+    }
+
     /// Publish records and destination links together. Retired fragments
     /// are returned to the outer transaction instead of dropped here.
     pub(in crate::window) fn adopt(self, old: &mut Frame, replacement: &mut Frame) -> RecordPages<RetainedSceneSegment> {
