@@ -187,7 +187,6 @@ impl<'a> ViewSlotSplice<'a> {
         }
 
         let mut nested = Vec::new();
-        nested.try_reserve_exact(plan.len()).ok()?;
         let mut lookup_changes = FxHashMap::default();
         // Membership changes affect a key even if its final index does
         // not move. Holes never own a lookup entry.
@@ -240,6 +239,10 @@ impl<'a> ViewSlotSplice<'a> {
                         return;
                     }
                     if projected != record.nested {
+                        if nested.try_reserve(1).is_err() {
+                            valid = false;
+                            return;
+                        }
                         nested.push((position, projected));
                     }
                     if !retained || (position != source_slot

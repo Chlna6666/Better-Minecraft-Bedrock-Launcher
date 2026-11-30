@@ -278,6 +278,7 @@ pub(crate) enum SpliceSource {
 #[allow(dead_code)]
 pub(super) struct RecordOwnerSplice<'a, T> {
     plan: &'a RecordSplicePlan,
+    in_place: bool,
     records: Vec<T>,
     retired: Vec<T>,
 }
@@ -286,6 +287,16 @@ pub(super) struct RecordOwnerSplice<'a, T> {
 impl<T> RecordOwnerSplice<'_, T> {
     pub(super) fn adopt(mut self, old: &mut Vec<T>, replacement: &mut Vec<T>) -> Vec<T> {
         assert!(self.plan.can_move_owners(old.len(), replacement.len()));
+        if self.in_place {
+            // Each edit preserves its own length and consumes the entire
+            // replacement stream in order. Swapping transfers the old
+            // owners into the already allocated replacement storage.
+            // Stable records never move and no destructor runs here.
+            for edit in &self.plan.edits {
+                old[edit.old.clone()].swap_with_slice(&mut replacement[edit.replacement.clone()]);
+            }
+            return std::mem::take(replacement);
+        }
         let mut old_records = std::mem::take(old).into_iter();
         let mut new_records = std::mem::take(replacement).into_iter();
         let (mut old_index, mut new_index) = (0, 0);
@@ -518,12 +529,25 @@ impl RecordSplicePlan {
         if !self.can_move_owners(old.len(), replacement.len()) {
             return None;
         }
+        let mut consumed = 0;
+        let in_place = self.edits.iter().all(|edit| {
+            if edit.old.len() != edit.replacement.len() || edit.replacement.start != consumed {
+                return false;
+            }
+            consumed = edit.replacement.end;
+            true
+        }) && consumed == replacement.len();
+        if in_place {
+            return Some(RecordOwnerSplice {
+                plan: self, in_place, records: Vec::new(), retired: Vec::new(),
+            });
+        }
         let retired_len = old.len().checked_add(replacement.len())?.checked_sub(self.new_len)?;
         let mut records = Vec::new();
         let mut retired = Vec::new();
         records.try_reserve_exact(self.new_len).ok()?;
         retired.try_reserve_exact(retired_len).ok()?;
-        Some(RecordOwnerSplice { plan: self, records, retired })
+        Some(RecordOwnerSplice { plan: self, in_place, records, retired })
     }
 
     /// Transfer optional platform owners without dropping retired handlers
@@ -1969,6 +1993,54 @@ mod publication_tests {
         assert_eq!(drops.get(), 3);
         drop(old);
         assert_eq!(drops.get(), 10);
+    }
+
+    #[test]
+    fn equal_length_owner_edits_keep_committed_storage_and_defer_drops() {
+        struct Owner(usize, Rc<Cell<usize>>);
+        impl Drop for Owner {
+            fn drop(&mut self) { self.1.set(self.1.get() + 1); }
+        }
+        let drops = Rc::new(Cell::new(0));
+        let mut old = (0..8).map(|i| Owner(i, drops.clone())).collect::<Vec<_>>();
+        let mut new = (10..13).map(|i| Owner(i, drops.clone())).collect::<Vec<_>>();
+        let old_storage = old.as_ptr();
+        let new_storage = new.as_ptr();
+        let plan = RecordSplicePlan::new(8, 3, &[(1..3, 0..2), (6..7, 2..3)]).unwrap();
+        let candidate = plan.prepare_owners(&old, &new).unwrap();
+        assert!(candidate.in_place);
+        assert_eq!(candidate.records.capacity(), 0);
+        assert_eq!(candidate.retired.capacity(), 0);
+        drop(candidate);
+        assert_eq!(drops.get(), 0);
+        assert_eq!(old[1].0, 1);
+        let candidate = plan.prepare_owners(&old, &new).unwrap();
+        let retired = candidate.adopt(&mut old, &mut new);
+        assert_eq!(old.as_ptr(), old_storage);
+        assert_eq!(retired.as_ptr(), new_storage);
+        assert_eq!(old.iter().map(|owner| owner.0).collect::<Vec<_>>(), vec![0, 10, 11, 3, 4, 5, 12, 7]);
+        assert_eq!(retired.iter().map(|owner| owner.0).collect::<Vec<_>>(), vec![1, 2, 6]);
+        assert!(new.is_empty());
+        assert_eq!(drops.get(), 0);
+        drop(retired);
+        assert_eq!(drops.get(), 3);
+        drop(old);
+        assert_eq!(drops.get(), 11);
+    }
+
+    #[test]
+    fn owner_edit_with_unused_replacement_retains_general_retirement_path() {
+        let old = vec![0, 1, 2];
+        let replacement = vec![10, 11];
+        let plan = RecordSplicePlan::new(3, 2, &[(1..2, 1..2)]).unwrap();
+        let candidate = plan.prepare_owners(&old, &replacement).unwrap();
+        assert!(!candidate.in_place);
+        let mut old = old;
+        let mut replacement = replacement;
+        let retired = candidate.adopt(&mut old, &mut replacement);
+        assert_eq!(old, vec![0, 11, 2]);
+        assert_eq!(retired.len(), 2);
+        assert!(retired.contains(&1) && retired.contains(&10));
     }
 
     #[test]
