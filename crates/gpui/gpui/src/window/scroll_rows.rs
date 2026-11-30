@@ -1480,7 +1480,7 @@ impl RowRecord {
             if owner == self.context.owner || owners.contains(&owner) { return None; }
             let fragment = frame.retained_scene_index.get(&owner)?.single_position(&frame.retained_scene_segments)?;
             let segment = &frame.retained_scene_segments[fragment];
-            if segment.scene_range != (self.paint.start.scene_index..self.paint.end.scene_index) {
+            if segment.scene_range(frame.scene()) != Some(self.paint.start.scene_index..self.paint.end.scene_index) {
                 return None;
             }
             if owners.is_empty() {
@@ -2429,8 +2429,8 @@ impl Window {
                 if let Some(entry) = old.retained_scene_index.get(&entity) {
                     for index in entry.positions(&old.retained_scene_segments) {
                         let fragment = &old.retained_scene_segments[index];
-                        if fragment.scene_range.start <= boundary.scene.start
-                            && fragment.scene_range.end >= boundary.scene.end
+                        let range = fragment.scene_range(old.scene())?;
+                        if range.start <= boundary.scene.start && range.end >= boundary.scene.end
                         {
                             enclosing_fragments.push((index, 0..scene_edits.len(), damage));
                         }
@@ -3393,7 +3393,7 @@ impl Window {
                     let index = frame.retained_scene_index.get(&child)
                         .and_then(|entry| entry.single_position(&frame.retained_scene_segments)).ok_or(Outcome::Damage)?;
                     let fragment = &frame.retained_scene_segments[index];
-                    if fragment.scene_range != (marker..marker + 1)
+                    if fragment.scene_range(frame.scene()) != Some(marker..marker + 1)
                         || fragment.bounds != previous_bounds
                         || placement.visual_bounds().is_empty()
                     { return Err(Outcome::Damage); }
@@ -3444,8 +3444,9 @@ impl Window {
                 if entity_damage.binary_search_by_key(&index, |(index, _)| *index).is_ok() {
                     continue;
                 }
-                if segment.scene_range.start < end && first < segment.scene_range.end {
-                    if segment.scene_range.start > first || segment.scene_range.end < end {
+                let range = segment.scene_range(frame.scene()).ok_or(Outcome::Damage)?;
+                if range.start < end && first < range.end {
+                    if range.start > first || range.end < end {
                         return Err(Outcome::Damage);
                     }
                     damage_limit = Some(damage_limit.map_or(segment.bounds, |limit| limit.intersect(&segment.bounds)));
