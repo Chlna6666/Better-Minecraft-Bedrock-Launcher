@@ -1,6 +1,6 @@
 use super::*;
-use crate::window::retained::PaintFixture;
-use crate::{ContentMask, GlobalElementId, PrimitiveBatch, ScaledPixels, bounds, point, size};
+use crate::scene::Painter;
+use crate::{ContentMask, PrimitiveBatch, ScaledPixels, bounds, point, size};
 
 fn quad(order: u32) -> Quad {
     let area = bounds(
@@ -245,32 +245,25 @@ fn repeated_typed_views_do_not_pin_their_original_page() {
     assert!(target.iter().all(|quad| quad.order == 400));
 }
 
-fn retained() -> PaintFixture {
-    let mut paint = PaintFixture::default();
+fn retained() -> Painter {
+    let mut paint = Painter::default();
     for _ in 0..32 {
         paint.insert_primitive(quad(0));
     }
-    paint.record(
-        GlobalElementId::from_path(&["persistent-quads".into()]),
-        1,
-        0..paint.len(),
-    );
     paint.finish();
     paint
 }
 
 #[test]
-fn window_replay_preserves_cpu_payload_and_gpu_chunk_identity() {
+fn window_replay_preserves_native_payload_identity() {
     let mut previous = retained();
     let original = &previous.quads[0] as *const Quad;
     let operation = previous.paint_operations.storage_identity(0);
-    let mut current = PaintFixture::default();
-    current.replay(0..previous.len(), &previous);
+    let mut current = Painter::default();
+    current.replay_with_ordering(0..previous.len(), &previous, [], Some(&previous));
     current.finish();
     assert_eq!(&current.quads[0] as *const Quad, original);
     assert_eq!(current.paint_operations.storage_identity(0), operation);
-    assert_eq!(current.chunks()[0].id, previous.chunks()[0].id);
-    assert!(current.chunks()[0].replayed);
     let mut reference = crate::scene::Painter::default();
     reference.replay(0..previous.len(), &previous, []);
     reference.finish();
@@ -294,11 +287,10 @@ fn window_replay_preserves_cpu_payload_and_gpu_chunk_identity() {
 #[test]
 fn changed_ordering_prefix_rebinds_payload_instead_of_sharing_stale_orders() {
     let previous = retained();
-    let mut current = PaintFixture::default();
+    let mut current = Painter::default();
     current.insert_primitive(quad(0));
-    current.replay(0..previous.len(), &previous);
+    current.replay_with_ordering(0..previous.len(), &previous, [], Some(&previous));
     current.finish();
-    assert!(current.chunks().is_empty());
     assert_ne!(
         &current.quads[1] as *const Quad,
         &previous.quads[0] as *const Quad
@@ -319,8 +311,8 @@ fn changed_ordering_prefix_rebinds_payload_instead_of_sharing_stale_orders() {
 #[test]
 fn new_shadow_barrier_keeps_shared_and_new_quad_batches_in_painter_order() {
     let previous = retained();
-    let mut current = PaintFixture::default();
-    current.replay(0..previous.len(), &previous);
+    let mut current = Painter::default();
+    current.replay_with_ordering(0..previous.len(), &previous, [], Some(&previous));
     current.insert_primitive(crate::Shadow {
         bounds: quad(0).bounds,
         content_mask: quad(0).content_mask,

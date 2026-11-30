@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    AtlasTextureId, AtlasTile, Bounds, ContentMask, DevicePixels, Edges, GlobalElementId, Hsla,
+    AtlasTextureId, AtlasTile, Bounds, ContentMask, DevicePixels, Edges, Hsla,
     ScaledPixels, bounds, point, px, size,
 };
 use std::{ops::Range, sync::Arc};
@@ -1460,25 +1460,20 @@ fn append_retained_test_quads(scene: &mut crate::scene::Painter, count: usize) -
 }
 
 #[test]
-fn retained_quad_chunk_keeps_exact_identity_and_generation_on_replay() {
-    let identity = GlobalElementId::from_path(&["retained-chunk".into()]);
-    let mut previous = crate::window::retained::PaintFixture::default();
+fn native_quad_replay_keeps_exact_operation_and_primitive_identity() {
+    let mut previous = crate::scene::Painter::default();
     let range = append_retained_test_quads(&mut previous, 32);
-    previous.record(identity, 7, range.clone());
     previous.finish();
-
-    let first = previous.chunks();
-    assert_eq!(first.len(), 1);
-    assert!(!first[0].replayed);
-
-    let mut replayed = crate::window::retained::PaintFixture::default();
-    replayed.replay(range, &previous);
+    let mut replayed = crate::scene::Painter::default();
+    assert!(replayed.replay_with_ordering(range, &previous, [], Some(&previous)));
     replayed.finish();
-
-    let second = replayed.chunks();
-    assert_eq!(second.len(), 1);
-    assert!(second[0].replayed);
-    assert_eq!(second[0].id, first[0].id);
+    assert_eq!(replayed.len(), previous.len());
+    assert!(replayed.quads.iter().eq(previous.quads.iter()));
+    for index in 0..32 {
+        assert!(replayed.paint_operations.storage_identity(index) ==
+            previous.paint_operations.storage_identity(index));
+    }
+    assert!(std::ptr::eq(&replayed.quads[0], &previous.quads[0]));
 }
 
 #[test]
@@ -1511,42 +1506,29 @@ fn replay_preserves_only_referenced_samples_and_keeps_newer_values() {
 }
 
 #[test]
-fn retained_quad_chunk_identity_does_not_alias_equal_generations() {
-    let mut left = crate::window::retained::PaintFixture::default();
-    let left_range = append_retained_test_quads(&mut left, 32);
-    left.record(
-        GlobalElementId::from_path(&["left-chunk".into()]),
-        3,
-        left_range,
-    );
+fn independent_native_quad_sources_do_not_alias_storage() {
+    let mut left = crate::scene::Painter::default();
+    append_retained_test_quads(&mut left, 32);
     left.finish();
-
-    let mut right = crate::window::retained::PaintFixture::default();
-    let right_range = append_retained_test_quads(&mut right, 32);
-    right.record(
-        GlobalElementId::from_path(&["right-chunk".into()]),
-        3,
-        right_range,
-    );
+    let mut right = crate::scene::Painter::default();
+    append_retained_test_quads(&mut right, 32);
     right.finish();
-
-    assert_ne!(left.chunks()[0].id, right.chunks()[0].id);
+    assert!(left.quads.iter().eq(right.quads.iter()));
+    assert!(!std::ptr::eq(&left.quads[0], &right.quads[0]));
+    assert!(left.paint_operations.storage_identity(0) != right.paint_operations.storage_identity(0));
 }
 
 #[test]
-fn retained_quad_chunk_rejects_layer_and_effect_barriers() {
-    let identity = GlobalElementId::from_path(&["barrier-chunk".into()]);
+fn native_replay_range_respects_layer_boundaries() {
     let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(20.0), px(20.0))).scale(1.0);
-    let mut scene = crate::window::retained::PaintFixture::default();
-    let start = scene.len();
+    let mut scene = crate::scene::Painter::default();
     scene.push_layer(bounds);
     append_retained_test_quads(&mut scene, 32);
     scene.pop_layer();
-    let end = scene.len();
-    scene.record(identity, 1, start..end);
     scene.finish();
-
-    assert!(scene.chunks().is_empty());
+    assert!(scene.paint_operations.range_is_replayable(0..scene.len()));
+    assert!(!scene.paint_operations.range_is_replayable(0..scene.len()-1));
+    assert!(!scene.paint_operations.range_is_replayable(1..scene.len()));
 }
 
 // ClipReveal sampling changes the composite mask, not the already rasterized
@@ -1944,22 +1926,15 @@ fn leaf_capture_extent_matches_raw_source_fold_during_replay() {
 }
 
 #[test]
-fn retained_quad_replay_rejects_a_proof_from_another_scene_revision() {
-    let mut source = crate::window::retained::PaintFixture::default();
+fn native_replay_without_source_ordering_does_not_borrow_unproven_quad_storage() {
+    let mut source = crate::scene::Painter::default();
     let range = append_retained_test_quads(&mut source, 32);
-    source.record(GlobalElementId::from_path(&["proof".into()]), 1, range.clone());
     source.finish();
-    assert_eq!(source.chunks().len(), 1);
-
-    let mut other = crate::scene::Painter::default();
-    append_retained_test_quads(&mut other, 32);
-    other.finish();
-    assert_ne!(source.revision, other.revision);
     let mut current = crate::scene::Painter::default();
-    let spans = source.retention.replay_quads(&source.paint, range.clone());
-    assert!(current.replay(range, &other, spans));
-    assert_eq!(current.len(), other.len());
-    assert!(!(current.paint_operations.storage_identity(0) == other.paint_operations.storage_identity(0)));
+    assert!(current.replay(range, &source, []));
+    current.finish();
+    assert!(current.quads.iter().eq(source.quads.iter()));
+    assert!(current.paint_operations.storage_identity(0) != source.paint_operations.storage_identity(0));
 }
 
 #[test]
