@@ -496,7 +496,7 @@ impl Window {
         let replay_start = self.next_frame.painter.len();
         let spans = self
             .rendered_frame
-            .retained_paint
+            .retained_paint()
             .replay_quads(self.rendered_frame.scene(), old_scene_range.clone());
         if self.next_frame.painter.replay_with_ordering(
             old_scene_range.clone(),
@@ -504,13 +504,11 @@ impl Window {
             spans,
             Some(&self.rendered_frame.painter),
         ) {
-            Arc::get_mut(&mut self.next_frame.retained_paint)
-                .expect("unpublished paint retention")
-                .replay(
-                    old_scene_range,
-                    &self.rendered_frame.retained_paint,
-                    replay_start,
-                );
+            self.next_frame.scratch_retention_mut().replay(
+                old_scene_range,
+                self.rendered_frame.retained_paint(),
+                replay_start,
+            );
         }
     }
 
