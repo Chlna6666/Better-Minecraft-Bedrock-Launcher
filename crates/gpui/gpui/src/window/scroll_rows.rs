@@ -2415,7 +2415,8 @@ impl Window {
             for (index, slot) in old.view_retention_records.iter().enumerate() {
                 let Some(record) = &slot.record else { continue; };
                 if slot.owner == owner || path.contains(&slot.owner) {
-                    if record.nested.start > slots.start || record.nested.end < slots.end
+                    let nested = record.nested_span(index)?;
+                    if nested.start > slots.start || nested.end < slots.end
                         || record.scene_segments.start > fragments.start || record.scene_segments.end < fragments.end
                     { return None; }
                     slot_ancestors.push((index, 0..slot_edits.len()));

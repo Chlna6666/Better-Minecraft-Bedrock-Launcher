@@ -175,6 +175,8 @@ enum ViewRequestLayoutKind {
     /// finds that what it inherits changed.
     Retained {
         admission: crate::window::RetainedViewRecord,
+        // Logical position in the immutable committed frame for this draw.
+        source_index: Option<usize>,
         layout_claims: LayoutClaimBlocks,
         layout_state_range: crate::window::StateAccessBlocks,
         retention: RetentionDraft,
@@ -249,7 +251,7 @@ impl Element for ViewElement {
             }
         }
         if let Some(key) = retained_key
-            && let Some((admission, layout_claims)) = window.admit_retained_view(key, entity_id, id, cx)
+            && let Some((admission, layout_claims, source_index)) = window.admit_retained_view(key, entity_id, id, cx)
         {
             let layout_root = admission.layout_root;
             let layout_state_range = window.replay_view_layout_states(&admission.layout_state_range);
@@ -262,6 +264,7 @@ impl Element for ViewElement {
                     splice_safe: splice_safe && admission.splice_safe,
                     kind: ViewRequestLayoutKind::Retained {
                         admission,
+                        source_index: Some(source_index),
                         layout_claims,
                         layout_state_range,
                         retention: RetentionDraft::default(),
@@ -327,7 +330,7 @@ impl Element for ViewElement {
             if !window.can_prepaint_view_splice(splice.as_ref().expect("pending splice"), bounds) {
                 let anchor = window.abandon_view_splice(*splice.take().expect("pending splice"));
                 state.kind = ViewRequestLayoutKind::Retained {
-                    admission: anchor, layout_claims: LayoutClaimBlocks::default(), layout_state_range: crate::window::StateAccessBlocks::default(),
+                    admission: anchor, source_index: None, layout_claims: LayoutClaimBlocks::default(), layout_state_range: crate::window::StateAccessBlocks::default(),
                     retention: RetentionDraft::default(), reused: None, allow_reuse: false,
                 };
             }
@@ -346,6 +349,7 @@ impl Element for ViewElement {
             match &mut state.kind {
                 ViewRequestLayoutKind::Retained {
                     admission,
+                    source_index,
                     layout_claims,
                     layout_state_range,
                     reused,
@@ -353,7 +357,8 @@ impl Element for ViewElement {
                     ..
                 } => {
                     if *allow_reuse && window.retained_view_context_matches(admission, bounds)
-                        && let Some(prepaint_range) = window.reuse_retained_view_prepaint(admission)
+                        && let Some(index) = *source_index
+                        && let Some(prepaint_range) = window.reuse_retained_view_prepaint(admission, index)
                     {
                         *reused = Some(ReusedView { prepaint_range, context, scrolled: None });
                         return;
@@ -504,7 +509,7 @@ impl Element for ViewElement {
         let splice_safe = state.splice_safe;
         let rebuild = state.rebuild.clone();
         window.with_rendered_view(entity_id, |window| match &mut state.kind {
-            ViewRequestLayoutKind::Retained { admission, layout_claims, layout_state_range, retention, reused, .. } => {
+            ViewRequestLayoutKind::Retained { admission, source_index, layout_claims, layout_state_range, retention, reused, .. } => {
                 let Some(reused) = reused.as_mut() else {
                     unreachable!("an admitted view is either drawn again or rebuilt in prepaint")
                 };
@@ -530,11 +535,11 @@ impl Element for ViewElement {
                         context: reused.context.clone(),
                         rebuild: rebuild.clone(),
                         splice_safe: splice_safe && window.splice_paint_context_matches(&reused.context),
-                        nested: retention.nested.clone(),
+                        descendant_count: retention.nested.len(),
                         scene_segments: scene_segments_start..window.next_frame.retained_scene_segments.len(),
                         layout_state_range: layout_state_range.clone(),
                     },
-                    Some(admission),
+                    Some((admission, source_index.expect("admitted replay source"))),
                 );
             }
             ViewRequestLayoutKind::Spliced { splice, retention, prepaint_range, context } => {
@@ -548,7 +553,7 @@ impl Element for ViewElement {
                     prepaint_range: prepaint_range.clone(), paint_range: start..end, bounds,
                     context: context.clone(), rebuild: rebuild.clone(),
                     splice_safe: splice_safe && window.splice_paint_context_matches(context),
-                    nested: retention.nested.clone(),
+                    descendant_count: retention.nested.len(),
                     scene_segments: scene_segments_start..window.next_frame.retained_scene_segments.len(),
                     layout_state_range: splice.states.clone(),
                 }, None);
@@ -588,7 +593,7 @@ impl Element for ViewElement {
                         context: context.clone(),
                         rebuild: rebuild.clone(),
                         splice_safe: splice_safe && window.splice_paint_context_matches(context),
-                        nested: retention.nested.clone(),
+                        descendant_count: retention.nested.len(),
                         scene_segments: scene_segments_start..window.next_frame.retained_scene_segments.len(),
                         layout_state_range: layout_state_range.clone(),
                     },

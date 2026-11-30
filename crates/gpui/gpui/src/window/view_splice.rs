@@ -48,6 +48,7 @@ struct AncestorPart {
 
 struct CleanPart {
     key: u64,
+    source_index: usize,
     old: RetainedViewRecord,
     claims: LayoutClaimBlocks,
     states: StateAccessBlocks,
@@ -198,17 +199,17 @@ impl Window {
         {
             return None;
         }
-        let indices = self.splice_subtrees(anchor)?;
+        let indices = self.splice_subtrees(anchor, index)?;
         let anchor = anchor.clone();
         let mut plan = Vec::with_capacity(indices.len());
         let mut claims = smallvec::SmallVec::<[(LayoutClaimBlocks, LayoutId); 4]>::new();
         let mut dispatch = smallvec::SmallVec::<[(Range<usize>, EntityId); 4]>::new();
         let mut prepaint = anchor.prepaint_range.start.clone();
         let mut paint = anchor.paint_range.start.clone();
-        let mut open = smallvec::SmallVec::<[RetainedViewRecord; 4]>::new();
+        let mut open = smallvec::SmallVec::<[(usize, RetainedViewRecord); 4]>::new();
         for (gap_index, scope) in indices {
-            while open.last().is_some_and(|old| old.nested.end <= gap_index) {
-                let old = open.pop()?;
+            while open.last().is_some_and(|(end, _)| *end <= gap_index) {
+                let (_, old) = open.pop()?;
                 if !self.splice_fragment_supported(&prepaint, &old.prepaint_range.end, &paint, &old.paint_range.end) {
                     return None;
                 }
@@ -221,11 +222,11 @@ impl Window {
             let dirty = scope == Some(ViewDirtyScope::Direct);
             let ancestor = scope == Some(ViewDirtyScope::TraversalAncestor);
             if !anchor.layout_state_range.covers(&old.layout_state_range)
-                || open.iter().any(|ancestor| !ancestor.layout_state_range.covers(&old.layout_state_range))
+                || open.iter().any(|(_, ancestor)| !ancestor.layout_state_range.covers(&old.layout_state_range))
                 || (scope.is_some() && !old.splice_safe)
                 || (dirty && (!same_splice_geometry(&gap_rebuild.layout, &rebuild.layout)
                     || !same_splice_geometry(&old.context, &anchor.context)
-                    || open.iter().any(|ancestor| !ancestor.layout_claims.covers(&old.layout_claims))))
+                    || open.iter().any(|(_, ancestor)| !ancestor.layout_claims.covers(&old.layout_claims))))
                 || !self.rendered_frame.retained_scene_segments.contains_range(&old.scene_segments)
                 || !self.splice_fragment_supported(&prepaint, &old.prepaint_range.start, &paint, &old.paint_range.start)
                 || !self.can_reuse_prepaint(&old.prepaint_range)
@@ -236,7 +237,7 @@ impl Window {
             if ancestor {
                 prepaint = old.prepaint_range.start.clone();
                 paint = old.paint_range.start.clone();
-                open.push(old.clone());
+                open.push((old.nested_span(gap_index)?.end, old.clone()));
             } else {
                 prepaint = old.prepaint_range.end.clone();
                 paint = old.paint_range.end.clone();
@@ -250,7 +251,7 @@ impl Window {
             };
             plan.push((gap_index, slot.key, old, ancestor, view));
         }
-        while let Some(old) = open.pop() {
+        while let Some((_, old)) = open.pop() {
             if !self.splice_fragment_supported(&prepaint, &old.prepaint_range.end, &paint, &old.paint_range.end) {
                 return None;
             }
@@ -336,10 +337,10 @@ impl Window {
         let kept_states = self.view_layout_state_range(states_start);
         // The engine's block map is the only source of retained claim relocation.
         let mut parts: Vec<SplicePart> = Vec::with_capacity(plan.len());
-        let mut open = smallvec::SmallVec::<[usize; 8]>::new();
+        let mut open = smallvec::SmallVec::<[(usize, usize); 8]>::new();
         for (gap_index, gap_key, old, ancestor, view) in plan {
-            while open.last().is_some_and(|index| parts[*index].old().nested.end <= gap_index) {
-                close_ancestor(&mut parts, open.pop().expect("open ancestor"));
+            while open.last().is_some_and(|(_, end)| *end <= gap_index) {
+                close_ancestor(&mut parts, open.pop().expect("open ancestor").0);
             }
             let Some(mut view) = view else {
                 let Some(claims) = claim_map.project(&old.layout_claims, !ancestor) else {
@@ -355,14 +356,14 @@ impl Window {
                     return None;
                 };
                 if ancestor {
-                    open.push(parts.len());
+                    open.push((parts.len(), old.nested_span(gap_index).expect("validated ancestor span").end));
                     parts.push(SplicePart::Ancestor(AncestorPart {
                         key: gap_key, old, claims, states,
                         descendants: 0, prepaint: None, reservation: None,
                     }));
                 } else {
                     parts.push(SplicePart::Clean(CleanPart {
-                        key: gap_key, old, claims, states,
+                        key: gap_key, source_index: gap_index, old, claims, states,
                         prepaint: None, reservation: None,
                     }));
                 }
@@ -387,7 +388,7 @@ impl Window {
             let compatible = layout_id == old.layout_root
                 && !self.force_view_cache_refresh;
             let gap_claims = gap_start..self.claim_log_len();
-            for index in &open {
+            for (index, _) in &open {
                 let SplicePart::Ancestor(ancestor) = &mut parts[*index] else { unreachable!() };
                 ancestor.claims.push_request(gap_claims.clone());
                 for span in states.iter() {
@@ -405,7 +406,7 @@ impl Window {
                 return None;
             }
         }
-        while let Some(index) = open.pop() { close_ancestor(&mut parts, index); }
+        while let Some((index, _)) = open.pop() { close_ancestor(&mut parts, index); }
         let engine = self.layout_engine.as_ref().expect("layout engine");
         if engine.transient_count() != transient_count
             || !engine.retained_topology_matches(&held)
@@ -483,7 +484,7 @@ impl Window {
             match part {
                 SplicePart::Clean(clean) => {
                     let start = self.prepaint_index();
-                    clean.reservation = Some(self.reserve_spliced_clean(clean.key, &clean.old));
+                    clean.reservation = Some(self.reserve_spliced_clean(clean.key, &clean.old, clean.source_index));
                     replay_prepaint(self, clean.old.prepaint_range.clone(), parent, relocated);
                     clean.prepaint = Some(start..self.prepaint_index());
                     cursor = clean.old.prepaint_range.end.clone();
@@ -545,7 +546,7 @@ impl Window {
                     self.replay_retained_view_paint(owner, &clean.old);
                     let paint = start..self.paint_index();
                     let (slot, nested) = clean.reservation.take().expect("prepainted clean subtree");
-                    self.commit_spliced_clean(&slot, nested, &clean.old, std::mem::take(&mut clean.claims),
+                    self.commit_spliced_clean(&slot, nested, &clean.old, clean.source_index, std::mem::take(&mut clean.claims),
                         clean.prepaint.take().expect("prepaint range"), paint, std::mem::take(&mut clean.states));
                     cursor = clean.old.paint_range.end.clone();
                 }
@@ -577,7 +578,7 @@ impl Window {
                             prepaint_range: ancestor.prepaint.take().expect("prepaint range"),
                             paint_range: start..end, bounds: ancestor.old.bounds,
                             context: ancestor.old.context.clone(), rebuild: ancestor.old.rebuild.clone(),
-                            splice_safe: ancestor.old.splice_safe, nested,
+                            splice_safe: ancestor.old.splice_safe, descendant_count: nested.len(),
                             scene_segments: scene_segments_start..window.next_frame.retained_scene_segments.len(),
                             layout_state_range: std::mem::take(&mut ancestor.states),
                         }, None);

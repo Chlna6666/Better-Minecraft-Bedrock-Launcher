@@ -117,8 +117,9 @@ pub(crate) struct RetainedViewRecord {
     pub(crate) context: Rc<RetainedPaintContext>,
     pub(crate) rebuild: Option<Rc<ViewRebuild>>,
     pub(crate) splice_safe: bool,
-    /// Descendant span in the frame's prepaint-order view table.
-    pub(crate) nested: Range<usize>,
+    /// Number of following descendant slots in prepaint order. Moving
+    /// this subtree as a unit never changes the stored extent.
+    pub(crate) descendant_count: usize,
     /// Descendant damage segments in paint order (the enclosing view's own segment follows).
     pub(crate) scene_segments: Range<usize>,
     /// Only states taken during request layout. Prepaint and paint replay their own spans.
@@ -126,6 +127,11 @@ pub(crate) struct RetainedViewRecord {
 }
 
 impl RetainedViewRecord {
+    pub(super) fn nested_span(&self, position: usize) -> Option<Range<usize>> {
+        let start = position.checked_add(1)?;
+        Some(start..start.checked_add(self.descendant_count)?)
+    }
+
     fn own_scene_segment<'a>(
         &self,
         owner: EntityId,
@@ -168,7 +174,7 @@ impl Frame {
 #[allow(dead_code)]
 pub(super) struct ViewSlotSplice<'a> {
     owners: super::frame::RecordOwnerSplice<'a, ViewRecordSlot>,
-    nested: Vec<(usize, Range<usize>)>,
+    nested: Vec<(usize, usize)>,
     lookup_changes: FxHashMap<u64, Option<usize>>,
 }
 
@@ -219,24 +225,30 @@ impl<'a> ViewSlotSplice<'a> {
             for (offset, slot) in slots.range(range).enumerate() {
                 let source_slot = start + offset;
                 if let Some(record) = &slot.record {
-                    if record.nested.start != source_slot + 1
-                        || record.nested.end < record.nested.start
-                        || record.nested.end > slots.len()
-                    {
+                    let Some(source_nested) = record.nested_span(source_slot) else {
+                        valid = false;
+                        return;
+                    };
+                    if !slots.contains_range(&source_nested) {
                         valid = false;
                         return;
                     }
                     let projected = if retained {
                         match ancestor_edits.binary_search_by_key(&source_slot, |(slot, _)| *slot) {
                             Ok(index) => plan.enclosing_edit_span(
-                                record.nested.clone(), ancestor_edits[index].1.clone(),
+                                source_nested.clone(), ancestor_edits[index].1.clone(),
                             ),
-                            Err(_) => plan.retained_span(record.nested.clone()),
+                            // Include the owning slot to resolve the zero-length
+                            // leaf checkpoint at an adjacent insertion. An
+                            // insertion inside a nonempty subtree still
+                            // requires the explicit ancestor proof.
+                            Err(_) => plan.retained_range(source_slot..source_nested.end)
+                                .map(|subtree| subtree.start + 1..subtree.end),
                         }
                     } else {
                         // Include the nonempty own slot so a leaf's empty
                         // descendant checkpoint cannot match a second edit.
-                        plan.replacement_span(source_slot..record.nested.end)
+                        plan.replacement_span(source_slot..source_nested.end)
                             .map(|subtree| subtree.start + 1..subtree.end)
                     };
                     let Some(projected) = projected else {
@@ -247,12 +259,12 @@ impl<'a> ViewSlotSplice<'a> {
                         valid = false;
                         return;
                     }
-                    if projected != record.nested {
+                    if projected.len() != record.descendant_count {
                         if nested.try_reserve(1).is_err() {
                             valid = false;
                             return;
                         }
-                        nested.push((position, projected));
+                        nested.push((position, projected.len()));
                     }
                     if !retained || (owners.relocates_identity(source_slot)
                         && old.view_retentions.get(&slot.key).copied() != Some(RecordId::AMBIGUOUS))
@@ -318,9 +330,9 @@ impl<'a> ViewSlotSplice<'a> {
             &mut old.view_retention_records,
             &mut replacement.view_retention_records,
         );
-        for (slot, nested) in self.nested {
+        for (slot, descendant_count) in self.nested {
             old.view_retention_records[slot].record.as_mut()
-                .expect("validated retained view record").nested = nested;
+                .expect("validated retained view record").descendant_count = descendant_count;
         }
         for (key, target) in self.lookup_changes {
             if let Some(index) = target {
@@ -672,7 +684,7 @@ mod boundary_update_tests {
             context: context.clone(),
             rebuild: None,
             splice_safe: true,
-            nested,
+            descendant_count: nested.len(),
             scene_segments: 5..7,
             layout_state_range: StateAccessBlocks::from_range(1..2),
         }
@@ -714,9 +726,9 @@ mod boundary_update_tests {
         assert_eq!(retired.iter().map(|slot| slot.key).collect::<Vec<_>>(), vec![2, 4]);
         assert_eq!(old.view_retention_records.iter().map(|slot| slot.key).collect::<Vec<_>>(),
             vec![1, 5, 6, 3, 5]);
-        assert_eq!(old.view_retention_records[0].record.as_ref().unwrap().nested, 1..4);
-        assert_eq!(old.view_retention_records[1].record.as_ref().unwrap().nested, 2..3);
-        assert_eq!(old.view_retention_records[3].record.as_ref().unwrap().nested, 4..4);
+        assert_eq!(old.view_retention_records[0].record.as_ref().unwrap().nested_span(0), Some(1..4));
+        assert_eq!(old.view_retention_records[1].record.as_ref().unwrap().nested_span(1), Some(2..3));
+        assert_eq!(old.view_retention_records[3].record.as_ref().unwrap().nested_span(3), Some(4..4));
         assert!(Rc::ptr_eq(&context, &old.view_retention_records[3].record.as_ref().unwrap().context));
         assert!(!old.view_retentions.contains_key(&2));
         assert!(!old.view_retentions.contains_key(&4));
@@ -733,8 +745,9 @@ mod boundary_update_tests {
         let mut replacement = Frame::new(DispatchTree::new(keymap, actions));
         for index in 0..128 {
             let key = index as u64 + 1;
+            let count = if index == 99 { 2 } else { 0 };
             old.view_retention_records.push(ViewRecordSlot {
-                key, owner: EntityId::from(key), record: Some(record(index + 1..index + 1)),
+                key, owner: EntityId::from(key), record: Some(record(index + 1..index + 1 + count)),
             });
             register_slot(&mut old.view_retentions, key, old.view_retention_records.identity(index).unwrap());
         }
@@ -751,15 +764,45 @@ mod boundary_update_tests {
         let candidate = ViewSlotSplice::prepare(&mut old, &replacement, &plan, &[]).unwrap();
         assert!(!candidate.lookup_changes.contains_key(&100));
         assert!(candidate.lookup_changes.contains_key(&40));
+        assert!(candidate.nested.is_empty(), "moving leaves does not rewrite descendants");
         let retired = candidate.adopt(&mut old, &mut replacement);
         assert_eq!(retired.len(), 1);
         assert_eq!(old.view_retentions[&100], suffix);
+        assert_eq!(old.view_retention_records[100].record.as_ref().unwrap().nested_span(100), Some(101..103));
         assert_eq!(old.view_record_position(100), Some(100));
         assert_ne!(old.view_retentions[&40], cut);
         assert_eq!(old.view_record_position(40), Some(40));
         assert_eq!(old.view_record_position(34), None);
         assert_eq!(old.view_record_position(200), Some(33));
         assert_eq!(old.view_record_position(201), Some(34));
+    }
+
+    #[test]
+    fn adjacent_leaf_insertion_uses_own_slot_as_relative_checkpoint() {
+        let keymap = Rc::new(RefCell::new(crate::Keymap::default()));
+        let actions = Rc::new(crate::ActionRegistry::default());
+        let mut old = Frame::new(DispatchTree::new(keymap.clone(), actions.clone()));
+        let mut replacement = Frame::new(DispatchTree::new(keymap, actions));
+        let slot = |key, nested| ViewRecordSlot {
+            key, owner: EntityId::from(key), record: Some(record(nested)),
+        };
+        old.view_retention_records = [slot(1, 1..1), slot(2, 2..2)].into_iter().collect();
+        replacement.view_retention_records = [slot(3, 1..1)].into_iter().collect();
+        for (index, slot) in old.view_retention_records.iter().enumerate() {
+            register_slot(&mut old.view_retentions, slot.key, old.view_retention_records.identity(index).unwrap());
+        }
+        register_slot(&mut replacement.view_retentions, 3, replacement.view_retention_records.identity(0).unwrap());
+        let plan = RecordSplicePlan::new(2, 1, &[(1..1, 0..1)]).unwrap();
+        let candidate = ViewSlotSplice::prepare(&mut old, &replacement, &plan, &[]).unwrap();
+        assert!(candidate.nested.is_empty());
+        let retired = candidate.adopt(&mut old, &mut replacement);
+        assert!(retired.is_empty());
+        assert_eq!(old.view_record_position(1), Some(0));
+        assert_eq!(old.view_record_position(3), Some(1));
+        assert_eq!(old.view_record_position(2), Some(2));
+        for (index, slot) in old.view_retention_records.iter().enumerate() {
+            assert_eq!(slot.record.as_ref().unwrap().nested_span(index), Some(index + 1..index + 1));
+        }
     }
 
     #[test]
@@ -815,7 +858,7 @@ mod boundary_update_tests {
         assert_eq!(retired_fragments.len(), 1);
         assert_eq!(old.view_retention_records.iter().map(|slot| slot.key).collect::<Vec<_>>(), vec![1, 3, 4, 9]);
         let parent = old.view_retention_records[0].record.as_ref().unwrap();
-        assert_eq!(parent.nested, 1..3);
+        assert_eq!(parent.nested_span(0), Some(1..3));
         assert_eq!(parent.scene_segments, 0..2);
         assert_eq!(parent.paint_range.start.scene_index..parent.paint_range.end.scene_index, 0..3);
         let sibling = old.view_retention_records[3].record.as_ref().unwrap();
@@ -851,7 +894,7 @@ mod boundary_update_tests {
         assert!(Rc::ptr_eq(&record.context, &context));
         assert_eq!(Rc::strong_count(&context), 2);
         assert_eq!(record.layout_claims, old_claims);
-        assert_eq!(record.nested, 2..4);
+        assert_eq!(record.descendant_count, 2);
         assert_eq!(record.scene_segments, 5..7);
         assert!(record.splice_safe);
         assert_eq!(record.prepaint_range.end.hitboxes_index, 3);
@@ -914,30 +957,31 @@ impl Window {
 
     /// Walk retained records in prepaint order. Only directly dirty views
     /// become gaps; traversal ancestors remain open around their descendants.
-    pub(super) fn splice_subtrees(&self, anchor: &RetainedViewRecord) -> Option<Vec<(usize, Option<ViewDirtyScope>)>> {
+    pub(super) fn splice_subtrees(&self, anchor: &RetainedViewRecord, anchor_index: usize) -> Option<Vec<(usize, Option<ViewDirtyScope>)>> {
         let table = &self.rendered_frame.view_retention_records;
-        if !table.contains_range(&anchor.nested) { return None; }
-        let entries = table.range(anchor.nested.clone());
+        let anchor_nested = anchor.nested_span(anchor_index)?;
+        if !table.contains_range(&anchor_nested) { return None; }
+        let entries = table.range(anchor_nested.clone());
         let mut owners = FxHashSet::default();
         let mut ancestors = smallvec::SmallVec::<[usize; 8]>::new();
         let mut result = Vec::new();
-        let mut skip_until = anchor.nested.start;
+        let mut skip_until = anchor_nested.start;
         let mut skipped_clean = false;
         for (offset, entry) in entries.enumerate() {
             let record = entry.record.as_ref()?;
             let rebuild = record.rebuild.as_ref()?;
             let owner = rebuild.view.entity_id();
-            let index = anchor.nested.start + offset;
+            let index = anchor_nested.start + offset;
+            let nested = record.nested_span(index)?;
             while ancestors.last().is_some_and(|end| *end == index) { ancestors.pop(); }
-            if ancestors.last().is_some_and(|end| record.nested.end > *end)
+            if ancestors.last().is_some_and(|end| nested.end > *end)
                 || !owners.insert(owner)
                 || self.rendered_frame.view_record_position(entry.key) != Some(index)
-                || record.nested.start != index + 1 || record.nested.end > anchor.nested.end
-                || record.nested.end < record.nested.start
+                || nested.end > anchor_nested.end
             {
                 return None;
             }
-            if !record.nested.is_empty() { ancestors.push(record.nested.end); }
+            if !nested.is_empty() { ancestors.push(nested.end); }
 
             // Validate every record, but plan only the outermost clean/direct
             // subtrees. Descendants of a clean subtree must also be clean;
@@ -954,7 +998,7 @@ impl Window {
             }
             result.push((index, scope));
             if scope != Some(ViewDirtyScope::TraversalAncestor) {
-                skip_until = record.nested.end;
+                skip_until = nested.end;
                 skipped_clean = scope.is_none();
             }
         }
@@ -965,7 +1009,8 @@ impl Window {
             match scope {
                 Some(ViewDirtyScope::Direct) => next_dirty = Some(index),
                 Some(ViewDirtyScope::TraversalAncestor) => {
-                    if next_dirty.is_none_or(|dirty| dirty >= table[index].record.as_ref().unwrap().nested.end) {
+                    let end = table[index].record.as_ref()?.nested_span(index)?.end;
+                    if next_dirty.is_none_or(|dirty| dirty >= end) {
                         return None;
                     }
                 }
@@ -978,12 +1023,12 @@ impl Window {
     /// Reserve the entire clean subtree in the candidate table at its new
     /// prepaint position. Its actual records are installed during paint.
     pub(super) fn reserve_spliced_clean(
-        &mut self, key: u64, record: &RetainedViewRecord,
+        &mut self, key: u64, record: &RetainedViewRecord, source_index: usize,
     ) -> (ViewRetentionSlot, Range<usize>) {
         let owner = record.rebuild.as_ref().expect("validated clean subtree").view.entity_id();
         let slot = self.reserve_view_retention(key, owner);
         self.next_frame.view_retention_records.extend(
-            self.rendered_frame.view_retention_records.range(record.nested.clone()).map(|entry| {
+            self.rendered_frame.view_retention_records.range(record.nested_span(source_index).expect("validated clean subtree")).map(|entry| {
                 ViewRecordSlot { key: entry.key, owner: entry.owner, record: None }
             }),
         );
@@ -1028,7 +1073,7 @@ impl Window {
     /// here, so the original own entry must also be carried.
     pub(super) fn commit_spliced_clean(
         &mut self, slot: &ViewRetentionSlot, nested: Range<usize>,
-        source: &RetainedViewRecord, claims: LayoutClaimBlocks,
+        source: &RetainedViewRecord, source_index: usize, claims: LayoutClaimBlocks,
         prepaint: Range<PrepaintStateIndex>, paint: Range<PaintIndex>,
         states: StateAccessBlocks,
     ) {
@@ -1041,10 +1086,10 @@ impl Window {
             layout_root: source.layout_root, layout_claims: claims,
             prepaint_range: prepaint, paint_range: paint, bounds: source.bounds,
             context: source.context.clone(), rebuild: source.rebuild.clone(),
-            splice_safe: source.splice_safe, nested,
+            splice_safe: source.splice_safe, descendant_count: nested.len(),
             scene_segments: scene_segments_start..self.next_frame.retained_scene_segments.len(),
             layout_state_range: states,
-        }, Some(source));
+        }, Some((source, source_index)));
         if let Some(mut own) = own {
             if let Some(range) = rebase_span(&own.scene_range, &old_scene, &new_scene) {
                 own.scene_range = range;
@@ -1064,7 +1109,7 @@ impl Window {
         view_id: EntityId,
         application_id: Option<&GlobalElementId>,
         cx: &App,
-    ) -> Option<(RetainedViewRecord, LayoutClaimBlocks)> {
+    ) -> Option<(RetainedViewRecord, LayoutClaimBlocks, usize)> {
         macro_rules! miss {
             ($reason:ident) => {{
                 #[cfg(feature = "bench-support")]
@@ -1090,7 +1135,7 @@ impl Window {
         if record.prepaint_range.start.deferred_draws_index != record.prepaint_range.end.deferred_draws_index
             || record.prepaint_range.start.tooltips_index != record.prepaint_range.end.tooltips_index
             || !record.layout_state_range.iter().all(|range| self.rendered_frame.accessed_element_states.contains(range.clone()))
-            || !self.rendered_frame.view_retention_records.contains_range(&record.nested)
+            || !record.nested_span(index).is_some_and(|span| self.rendered_frame.view_retention_records.contains_range(&span))
             || !self.rendered_frame.retained_scene_segments.contains_range(&record.scene_segments)
         {
             miss!(ViewRecords);
@@ -1101,7 +1146,7 @@ impl Window {
             .try_keep_retained(&record.layout_claims, record.layout_root) else {
             miss!(ViewLayoutClaims);
         };
-        Some((record.clone(), claims))
+        Some((record.clone(), claims, index))
     }
 
     /// Gives the admitted layout back so the view can be built normally.
@@ -1133,8 +1178,11 @@ impl Window {
     pub(crate) fn reuse_retained_view_prepaint(
         &mut self,
         record: &RetainedViewRecord,
+        source_index: usize,
     ) -> Option<Range<PrepaintStateIndex>> {
-        if !self.can_reuse_prepaint(&record.prepaint_range)
+        let nested = record.nested_span(source_index)?;
+        if !self.rendered_frame.view_retention_records.contains_range(&nested)
+            || !self.can_reuse_prepaint(&record.prepaint_range)
             || !self.can_reuse_paint(&record.paint_range)
         {
             return None;
@@ -1155,7 +1203,7 @@ impl Window {
         // Reserve nested view positions during prepaint, not paint. Ancestors
         // finish collecting their descendant order before paint begins.
         self.next_frame.view_retention_records.extend(
-            self.rendered_frame.view_retention_records.range(record.nested.clone()).map(|slot| {
+            self.rendered_frame.view_retention_records.range(nested).map(|slot| {
                 ViewRecordSlot { key: slot.key, owner: slot.owner, record: None }
             }),
         );
@@ -1220,7 +1268,7 @@ impl Window {
         &mut self,
         slot: &ViewRetentionSlot,
         mut record: RetainedViewRecord,
-        reused: Option<&RetainedViewRecord>,
+        reused: Option<(&RetainedViewRecord, usize)>,
     ) {
         // Root PaintIndex cannot describe a capture-local operation span.
         // Leave a reservation hole rather than publish a false root replay
@@ -1234,8 +1282,10 @@ impl Window {
         record.layout_state_range.resolve_in_place(&self.prebuilt_state_relocations);
         record.layout_state_range.normalize();
         let index = slot.0;
-        if let Some(source) = reused {
-            let source_slots = self.rendered_frame.view_retention_records.range(source.nested.clone());
+        if let Some((source, source_index)) = reused {
+            let source_nested = source.nested_span(source_index).expect("admitted source span");
+            let target_nested = record.nested_span(index).expect("reserved destination span");
+            let source_slots = self.rendered_frame.view_retention_records.range(source_nested.clone());
             for entry in std::iter::once(&self.next_frame.view_retention_records[index]).chain(source_slots) {
                 self.replayed_view_owners.insert(entry.owner);
                 self.next_frame.scroll_views.carry(entry.key, &self.rendered_frame.scroll_views);
@@ -1251,7 +1301,7 @@ impl Window {
             }
             let scene_segments = record.scene_segments.start..self.next_frame.retained_scene_segments.len();
             if scene_segments.len() == source.scene_segments.len() {
-                self.copy_nested_view_records(source, &record.nested, &record.layout_claims, &record.prepaint_range, &record.paint_range, &record.layout_state_range, &scene_segments);
+                self.copy_nested_view_records(source, &source_nested, &target_nested, &record.layout_claims, &record.prepaint_range, &record.paint_range, &record.layout_state_range, &scene_segments);
             }
         }
         record.scene_segments.end = self.next_frame.retained_scene_segments.len();
@@ -1264,6 +1314,7 @@ impl Window {
     fn copy_nested_view_records(
         &mut self,
         source: &RetainedViewRecord,
+        source_nested: &Range<usize>,
         target_nested: &Range<usize>,
         target_claims: &LayoutClaimBlocks,
         target_prepaint: &Range<PrepaintStateIndex>,
@@ -1277,7 +1328,7 @@ impl Window {
             ..source.prepaint_range.end.accessed_element_states_index;
         let target_prepaint_states = target_prepaint.start.accessed_element_states_index
             ..target_prepaint.end.accessed_element_states_index;
-        for (offset, entry) in self.rendered_frame.view_retention_records.range(source.nested.clone()).enumerate() {
+        for (offset, entry) in self.rendered_frame.view_retention_records.range(source_nested.clone()).enumerate() {
             let Some(nested) = entry.record.as_ref() else {
                 continue;
             };
@@ -1308,7 +1359,10 @@ impl Window {
             }
             if !valid_states { continue; }
             layout_states.normalize();
-            let Some(descendants) = rebase_span(&nested.nested, &source.nested, target_nested) else {
+            let Some(source_descendants) = nested.nested_span(source_nested.start + offset) else {
+                continue;
+            };
+            let Some(descendants) = rebase_span(&source_descendants, source_nested, target_nested) else {
                 continue;
             };
             let Some(mut layout_claims) = claim_map.project(&nested.layout_claims, true) else {
@@ -1326,7 +1380,7 @@ impl Window {
                     prepaint_range: prepaint,
                     paint_range: paint,
                     layout_state_range: layout_states,
-                    nested: descendants,
+                    descendant_count: descendants.len(),
                     scene_segments,
                     layout_claims,
                     layout_root: nested.layout_root,

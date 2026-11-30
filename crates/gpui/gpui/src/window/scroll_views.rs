@@ -570,7 +570,7 @@ impl Window {
             let entry = frame.view_retention_records.get(slot).ok_or(Outcome::RetentionRecord)?;
             if entry.key != key || entry.owner != view.owner { return Err(Outcome::RetentionRecord); }
             let record = entry.record.as_ref().ok_or(Outcome::RetentionRecord)?;
-            if !record.nested.is_empty() || !record.scene_segments.is_empty() {
+            if record.descendant_count != 0 || !record.scene_segments.is_empty() {
                 return Err(Outcome::NestedRetention);
             }
             if record.context.visual_content_mask != view.viewport {
@@ -873,7 +873,7 @@ impl Window {
                 .iter()
                 .any(|read| read.status() != StateReadStatus::Unchanged)
             || !source.source.covers(viewport.scale(scale).bounds, physical)
-            || !previous.nested.is_empty()
+            || previous.descendant_count != 0
             || !self.can_reuse_prepaint(&previous.prepaint_range)
             || !self.can_reuse_paint(&previous.paint_range)
         {
