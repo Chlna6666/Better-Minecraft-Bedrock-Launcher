@@ -2,7 +2,7 @@ use crate::ui::state::theme::ThemeState;
 use crate::ui::theme::{DarkColors, LightColors, lerp_theme_colors};
 use gpui::{
     App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
     GlobalElementId, Hsla, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels,
     Point, Render, RenderOnce, ShapedLine, SharedString, Style, Styled, TextRun, UnderlineStyle,
@@ -154,12 +154,14 @@ pub struct InputState {
     last_layout_display_text: SharedString,
     last_layout_marked_range: Option<Range<usize>>,
     last_layout_font_size: Option<Pixels>,
+    last_layout_font: Option<Font>,
+    last_layout_color: Option<Hsla>,
     last_layout_placeholder_active: bool,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     cursor_blink_started_at: Option<Instant>,
     cursor_blink_task_armed: bool,
-    cursor_visible_last_frame: bool,
+    cursor_blink_generation: u64,
     undo_stack: Vec<InputEditSnapshot>,
     redo_stack: Vec<InputEditSnapshot>,
     last_edit_checkpoint_at: Option<Instant>,
@@ -185,7 +187,7 @@ impl InputState {
         let _ = cx.on_blur(&focus_handle, window, |this, _, cx| {
             this.is_selecting = false;
             this.cursor_blink_task_armed = false;
-            this.cursor_visible_last_frame = false;
+            this.cursor_blink_generation = this.cursor_blink_generation.wrapping_add(1);
             cx.emit(InputEvent::Blur);
             cx.notify();
         });
@@ -201,12 +203,14 @@ impl InputState {
             last_layout_display_text: SharedString::from(""),
             last_layout_marked_range: None,
             last_layout_font_size: None,
+            last_layout_font: None,
+            last_layout_color: None,
             last_layout_placeholder_active: false,
             last_bounds: None,
             is_selecting: false,
             cursor_blink_started_at: None,
             cursor_blink_task_armed: false,
-            cursor_visible_last_frame: false,
+            cursor_blink_generation: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_edit_checkpoint_at: None,
@@ -456,11 +460,15 @@ impl InputState {
         &self,
         display_text: &SharedString,
         font_size: Pixels,
+        font: &Font,
+        color: Hsla,
         placeholder_active: bool,
     ) -> bool {
         self.last_layout.is_some()
             && self.last_layout_display_text == *display_text
             && self.last_layout_font_size == Some(font_size)
+            && self.last_layout_font.as_ref() == Some(font)
+            && self.last_layout_color == Some(color)
             && self.last_layout_placeholder_active == placeholder_active
             && self.last_layout_marked_range == self.marked_range
     }
@@ -468,7 +476,7 @@ impl InputState {
     fn reset_cursor_blink(&mut self) {
         self.cursor_blink_started_at = Some(Instant::now());
         self.cursor_blink_task_armed = false;
-        self.cursor_visible_last_frame = true;
+        self.cursor_blink_generation = self.cursor_blink_generation.wrapping_add(1);
     }
 
     fn cursor_visible_at(&self, now: Instant, is_focused: bool) -> bool {
@@ -506,14 +514,15 @@ impl InputState {
         window: &Window,
         cx: &mut App,
     ) {
-        let (focused, delay) = {
+        let (focused, delay, generation) = {
             let input = state.read(cx);
             if input.cursor_blink_task_armed {
-                (false, Duration::ZERO)
+                (false, Duration::ZERO, input.cursor_blink_generation)
             } else {
                 (
                     input.focus_handle.is_focused(window),
                     input.next_cursor_blink_delay(),
+                    input.cursor_blink_generation,
                 )
             }
         };
@@ -523,16 +532,17 @@ impl InputState {
 
         state.update(cx, |input, _| {
             input.cursor_blink_task_armed = true;
-            input.cursor_visible_last_frame = visible;
         });
 
         let handle = window.window_handle();
+        let state = state.downgrade();
         cx.spawn(async move |cx| {
             cx.background_executor().timer(delay).await;
             let _ = handle.update(cx, move |_, window, cx| {
                 let _ = state.update(cx, |input, cx| {
+                    if input.cursor_blink_generation != generation { return; }
                     input.cursor_blink_task_armed = false;
-                    if input.focus_handle.is_focused(window)
+                    if input.selected_range.is_empty() && input.focus_handle.is_focused(window)
                         && input.cursor_visible_at(Instant::now(), true) != visible
                     {
                         cx.notify();
@@ -1001,6 +1011,9 @@ struct PrepaintState {
     line_height: Pixels,
     display_text: SharedString,
     font_size: Pixels,
+    font: Font,
+    color: Hsla,
+    layout_changed: bool,
     placeholder_active: bool,
     marked_range: Option<Range<usize>>,
     cursor_visible: bool,
@@ -1093,53 +1106,51 @@ impl Element for TextElement {
         };
         let font_size = text_style.font_size.to_pixels(window.rem_size());
 
-        let base_run = TextRun {
-            len: display_text.len(),
-            font: text_style.font(),
-            color: text_color,
-            background_color: None,
-            background_corner_radius: None,
-            background_padding: None,
-            underline: None,
-            strikethrough: None,
-        };
-
-        let runs = if let Some(marked_range) = input.marked_range.as_ref() {
-            vec![
-                TextRun {
-                    len: marked_range.start,
-                    ..base_run.clone()
-                },
-                TextRun {
-                    len: marked_range.end - marked_range.start,
-                    underline: Some(UnderlineStyle {
-                        color: Some(base_run.color),
-                        thickness: px(1.0),
-                        wavy: false,
-                    }),
-                    ..base_run.clone()
-                },
-                TextRun {
-                    len: display_text.len() - marked_range.end,
-                    ..base_run
-                },
-            ]
-            .into_iter()
-            .filter(|run| run.len > 0)
-            .collect()
+        let font = text_style.font();
+        let layout_changed = !input.can_reuse_last_layout(
+            &display_text, font_size, &font, text_color, content_is_empty,
+        );
+        let line = if !layout_changed {
+            input.last_layout.clone().expect("validated input text layout")
         } else {
-            vec![base_run]
-        };
-
-        let line = if input.can_reuse_last_layout(&display_text, font_size, content_is_empty) {
-            input
-                .last_layout
-                .clone()
-                .expect("input cached line layout should exist")
-        } else {
-            window
-                .text_system()
-                .shape_line(display_text.clone(), font_size, &runs, None)
+            let base_run = TextRun {
+                len: display_text.len(),
+                font: font.clone(),
+                color: text_color,
+                background_color: None,
+                background_corner_radius: None,
+                background_padding: None,
+                underline: None,
+                strikethrough: None,
+            };
+    
+            let runs = if let Some(marked_range) = input.marked_range.as_ref() {
+                vec![
+                    TextRun {
+                        len: marked_range.start,
+                        ..base_run.clone()
+                    },
+                    TextRun {
+                        len: marked_range.end - marked_range.start,
+                        underline: Some(UnderlineStyle {
+                            color: Some(base_run.color),
+                            thickness: px(1.0),
+                            wavy: false,
+                        }),
+                        ..base_run.clone()
+                    },
+                    TextRun {
+                        len: display_text.len() - marked_range.end,
+                        ..base_run
+                    },
+                ]
+                .into_iter()
+                .filter(|run| run.len > 0)
+                .collect()
+            } else {
+                vec![base_run]
+            };
+            window.text_system().shape_line(display_text.clone(), font_size, &runs, None)
         };
 
         let cursor_pos = line.x_for_index(cursor);
@@ -1185,6 +1196,9 @@ impl Element for TextElement {
             line_height,
             display_text,
             font_size,
+            font,
+            color: text_color,
+            layout_changed,
             placeholder_active: content_is_empty,
             marked_range: input.marked_range.clone(),
             cursor_visible,
@@ -1217,11 +1231,8 @@ impl Element for TextElement {
             .line
             .take()
             .expect("input line layout should exist");
-        let cached_line = line.clone();
-        let display_text = prepaint.display_text.clone();
-        let font_size = prepaint.font_size;
-        let placeholder_active = prepaint.placeholder_active;
-        let marked_range = prepaint.marked_range.clone();
+        let layout_changed = prepaint.layout_changed;
+        let bounds_changed = self.input.read(cx).last_bounds != Some(text_bounds);
         let cursor_visible = prepaint.cursor_visible;
         let cursor_blink_enabled = prepaint.cursor_blink_enabled;
         let _ = line.paint(text_bounds.origin, line_height, window, cx);
@@ -1233,14 +1244,20 @@ impl Element for TextElement {
         if cursor_blink_enabled {
             InputState::arm_cursor_blink_timer(self.input.clone(), cursor_visible, window, cx);
         }
-        self.input.update(cx, |input, _cx| {
-            input.last_layout = Some(cached_line);
-            input.last_layout_display_text = display_text;
-            input.last_layout_marked_range = marked_range;
-            input.last_layout_font_size = Some(font_size);
-            input.last_layout_placeholder_active = placeholder_active;
-            input.last_bounds = Some(text_bounds);
-        });
+        if layout_changed || bounds_changed {
+            self.input.update(cx, |input, _cx| {
+                if layout_changed {
+                    input.last_layout = Some(line);
+                    input.last_layout_display_text = prepaint.display_text.clone();
+                    input.last_layout_marked_range = prepaint.marked_range.clone();
+                    input.last_layout_font_size = Some(prepaint.font_size);
+                    input.last_layout_font = Some(prepaint.font.clone());
+                    input.last_layout_color = Some(prepaint.color);
+                    input.last_layout_placeholder_active = prepaint.placeholder_active;
+                }
+                input.last_bounds = Some(text_bounds);
+            });
+        }
     }
 }
 
