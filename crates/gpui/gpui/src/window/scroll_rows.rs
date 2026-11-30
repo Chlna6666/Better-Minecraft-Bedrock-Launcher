@@ -2380,9 +2380,12 @@ impl Window {
                 fragment_cursor = next_fragments.end;
                 let Some(crate::scene::PaintOperationRef::DeferredScroll(placement)) =
                     candidate.paint.scene.paint_operations.view(marker) else { return None; };
-                let bounds = placement.visual_bounds();
-                if bounds.is_empty() { return None; }
-                leaf_bounds.extend(next_fragments.map(|index| (index, bounds)));
+                if placement.visual_bounds().is_empty() { return None; }
+                let mut indices = next_fragments;
+                for (_, bounds) in placement.captured_owner_bounds() {
+                    leaf_bounds.push((indices.next()?, bounds));
+                }
+                if indices.next().is_some() { return None; }
             }
             if fragment_cursor != domain.end || slot_cursor != slot_domain.end { return None; }
         }
@@ -3281,7 +3284,10 @@ impl Window {
                     return Err(Outcome::NestedRetention);
                 }
                 let mut count = 0;
-                for (_, child) in record.content.captured_view_slots() {
+                let mut projected = placement.captured_owner_bounds();
+                for (child, previous_bounds) in old.captured_owner_bounds() {
+                    let (next_child, next_bounds) = projected.next().ok_or(Outcome::Damage)?;
+                    if next_child != child { return Err(Outcome::Damage); }
                     if child == owner
                         || !frame.dispatch_tree.view_path_reversed(child).any(|id| id == owner)
                     { return Err(Outcome::NestedRetention); }
@@ -3289,13 +3295,13 @@ impl Window {
                         .and_then(|entry| entry.single_position()).ok_or(Outcome::Damage)?;
                     let fragment = &frame.retained_scene_segments[index];
                     if fragment.scene_range != (marker..marker + 1)
-                        || fragment.bounds != old.visual_bounds()
+                        || fragment.bounds != previous_bounds
                         || placement.visual_bounds().is_empty()
                     { return Err(Outcome::Damage); }
-                    entity_damage.push((index, placement.visual_bounds()));
+                    entity_damage.push((index, next_bounds));
                     count += 1;
                 }
-                if count == 0 { return Err(Outcome::NestedRetention); }
+                if count == 0 || projected.next().is_some() { return Err(Outcome::NestedRetention); }
             }
             for bounds in [old.visual_bounds(), placement.visual_bounds()] {
                 if !bounds.is_empty() {
@@ -3586,18 +3592,27 @@ impl Window {
         self.remember_scroll_row(plan, row, prepaint, paint, content, mouse_geometry_stale);
     }
 
-    /// All captured owners refer to the one root marker. A whole-row
-    /// damage projection is conservative for a nested child, but does not
-    /// copy content or invent root View replay coordinates.
+    /// All captured owners refer to the same root marker, but each has
+    /// its own projected frozen primitive coverage on deferred paths.
+    /// Root replay coordinates remain unchanged.
     fn publish_captured_row_damage(&mut self, content: &ScrollPaint, paint: &Range<PaintIndex>) {
         if !content.has_captured_views() { return; }
         let range = paint.start.scene_index..paint.end.scene_index;
         if range.is_empty() { return; }
         if let Some(bounds) = self.next_frame.scene().bounds_for_range(range.clone()) {
+            let mut owners = SmallVec::<[(crate::EntityId, Bounds<crate::ScaledPixels>); 4]>::new();
+            if range.len() == 1
+                && let Some(crate::scene::PaintOperationRef::DeferredScroll(placement)) =
+                    self.next_frame.scene().paint_operations.view(range.start)
+            {
+                owners.extend(placement.captured_owner_bounds());
+            } else {
+                owners.extend(content.captured_view_slots().map(|(_, owner)| (owner, bounds)));
+            }
             self.fold_view_bounds(range.clone(), Some(bounds));
-            for (_, owner) in content.captured_view_slots() {
+            for (owner, owner_bounds) in owners {
                 self.next_frame.push_retained_scene_segment(super::RetainedSceneSegment::new(
-                    owner, bounds, range.clone()));
+                    owner, owner_bounds, range.clone()));
             }
         }
     }

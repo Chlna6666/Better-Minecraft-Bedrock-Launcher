@@ -132,7 +132,7 @@ impl Window {
         let (operations, views) = self.next_frame.painter.end_scroll_capture();
         let scale = self.scale_factor();
         let mut content = ScrollPaint::new(origin, capture.scale(scale).bounds, operations);
-        content.captured_views = views.into_boxed_slice();
+        content.set_captured_views(views);
         if let Some(previous) = previous {
             content.inherit_native_identity(previous, scale);
         }
@@ -236,22 +236,32 @@ impl ScrollPaint {
         !self.captured_views.is_empty()
     }
 
-    /// Query a captured View's local operation range and bounds without
-    /// translating it into the root Scene's placement marker coordinates.
-    /// Empty views retain their identity even when they emit no operations.
-    #[allow(dead_code)]
+    fn set_captured_views(&mut self, mut views: Vec<CapturedViewRange>) {
+        // Only frozen content is inspected. Scrolling and retained adoption
+        // never traverse the underlying operations to resolve owner damage.
+        if self.replayable {
+            for view in &mut views {
+                view.visual_bounds = self.operations.get_range(view.operations.clone())
+                    .and_then(|operations| operations.views()
+                        .filter_map(|operation| match operation {
+                            PaintOperationRef::Primitive(primitive) => Some(primitive.visual_bounds()),
+                            _ => None,
+                        })
+                        .filter(|bounds| !bounds.is_empty())
+                        .reduce(|bounds, next| bounds.union(&next)));
+            }
+        }
+        self.captured_views = views.into_boxed_slice();
+    }
+
+    /// Query frozen content-space coverage, not root marker coordinates.
+    #[cfg(test)]
     pub(super) fn captured_view_bounds(
         &self,
         owner: crate::EntityId,
     ) -> impl Iterator<Item = (std::ops::Range<usize>, Option<Bounds<ScaledPixels>>)> + '_ {
-        self.captured_views.iter().filter(move |view| view.owner == owner).map(|view| {
-            let range = view.operations.clone();
-            let bounds = self.operations.get_range(range.clone())
-                .and_then(|operations| operations.views()
-                    .filter_map(|operation| operation.visual_bounds())
-                    .reduce(|bounds, next| bounds.union(&next)));
-            (range, bounds)
-        })
+        self.captured_views.iter().filter(move |view| view.owner == owner)
+            .map(|view| (view.operations.clone(), view.visual_bounds))
     }
 
     /// Keep the original content-space anchor across integral recaptures.
@@ -555,6 +565,24 @@ impl ScrollPlacement {
             .map_or(self.viewport.bounds, |row| moved(row, self.delta).intersect(&self.viewport.bounds))
     }
 
+    /// Project the original per-view coverage through this marker's actual
+    /// translation and viewport. Guard antialiasing exactly like row raster
+    /// coverage. Unprovable or empty coverage retains the conservative marker.
+    pub(super) fn captured_owner_bounds(&self)
+        -> impl Iterator<Item = (crate::EntityId, Bounds<ScaledPixels>)> + '_
+    {
+        let row = self.visual_bounds();
+        self.source.captured_views.iter().filter_map(move |view| {
+            view.retention_key?;
+            let bounds = view.visual_bounds
+                .and_then(|bounds| compact_row_raster(PaintBlockBounds::new(bounds), self.source.coverage))
+                .map(|bounds| moved(bounds, self.delta).intersect(&row))
+                .filter(|bounds| !bounds.is_empty())
+                .unwrap_or(row);
+            Some((view.owner, bounds))
+        })
+    }
+
     pub(crate) fn collect_atlas_tile_ids_into(&self, live: &mut collections::FxHashSet<(crate::AtlasTextureId, u32)>) {
         self.source.collect_atlas_tile_ids_into(live);
     }
@@ -692,13 +720,45 @@ mod tests {
         let (operations, views) = painter.end_scroll_capture();
         assert!(painter.scroll_capture_index().is_none());
         let mut source = ScrollPaint::new(Point::default(), bounds, operations);
-        source.captured_views = views.into_boxed_slice();
+        source.set_captured_views(views);
         assert_eq!(source.captured_view_slots().collect::<Vec<_>>(),
             vec![(11, crate::EntityId::from(1_u64)), (22, crate::EntityId::from(2_u64))]);
         assert_eq!(source.captured_view_bounds(crate::EntityId::from(2_u64)).collect::<Vec<_>>(),
             vec![(1..2, Some(bounds))]);
         assert_eq!(source.captured_view_bounds(crate::EntityId::from(1_u64)).collect::<Vec<_>>(),
             vec![(0..2, Some(bounds))]);
+    }
+
+    #[test]
+    fn captured_child_coverage_moves_without_expanding_to_parent_row() {
+        let coverage = Bounds::new(point(px(0.), px(-40.)), size(px(100.), px(120.))).scale(1.);
+        let viewport = ContentMask::new(Bounds::new(point(px(0.), px(0.)), size(px(100.), px(40.))));
+        let parent = crate::EntityId::from(1_u64);
+        let child = crate::EntityId::from(2_u64);
+        let mut painter = Painter::default();
+        painter.begin_scroll_capture();
+        let outer = painter.begin_scroll_view(parent, Some(11));
+        let parent_bounds = Bounds::new(point(px(5.), px(5.)), size(px(80.), px(24.))).scale(1.);
+        let child_bounds = Bounds::new(point(px(10.), px(12.)), size(px(8.), px(6.))).scale(1.);
+        painter.insert_primitive(Quad { bounds: parent_bounds, content_mask: ContentMask::new(coverage), ..Default::default() });
+        let inner = painter.begin_scroll_view(child, Some(22));
+        painter.insert_primitive(Quad { bounds: child_bounds, content_mask: ContentMask::new(coverage), ..Default::default() });
+        painter.end_scroll_view(inner);
+        painter.end_scroll_view(outer);
+        let (operations, views) = painter.end_scroll_capture();
+        let mut source = ScrollPaint::new(Point::default(), coverage, operations);
+        source.set_captured_views(views);
+        let source = Arc::new(source);
+        let first = source.native_row_placement(viewport, 1., Point::default()).unwrap();
+        let delta = point(ScaledPixels(0.), ScaledPixels(4.));
+        let next = source.native_row_placement(viewport, 1., delta).unwrap();
+        let before = first.captured_owner_bounds().collect::<Vec<_>>();
+        let after = next.captured_owner_bounds().collect::<Vec<_>>();
+        assert_eq!(before[0], (parent, first.visual_bounds()));
+        assert_eq!(before[1].0, child);
+        assert_ne!(before[1].1, before[0].1);
+        assert_eq!(after[1], (child, moved(before[1].1, delta)));
+        assert_eq!(after[0], (parent, next.visual_bounds()));
     }
 
     #[test]

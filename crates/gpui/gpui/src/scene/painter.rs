@@ -48,6 +48,8 @@ pub(crate) struct CapturedViewRange {
     pub(crate) owner: EntityId,
     pub(crate) operations: Range<usize>,
     pub(crate) retention_key: Option<u64>,
+    // Frozen source-space primitive coverage; computed once when adopted.
+    pub(crate) visual_bounds: Option<Bounds<ScaledPixels>>,
 }
 
 struct BlurCaptureState {
@@ -115,7 +117,7 @@ impl Painter {
         let capture = self.scroll_capture.as_mut().expect("active scroll capture");
         let index = capture.views.len();
         let start = capture.operations.len();
-        capture.views.push(CapturedViewRange { owner, operations: start..start, retention_key });
+        capture.views.push(CapturedViewRange { owner, operations: start..start, retention_key, visual_bounds: None });
         index
     }
 
