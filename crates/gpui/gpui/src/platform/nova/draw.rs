@@ -17,6 +17,7 @@ pub(super) enum DrawMode {
     },
     /// Raster a signed content-space tile from the shared packed streams.
     /// Admission is checked by encode_tile_draw_commands before encoding.
+    #[cfg(test)]
     TileContent {
         batch_start: usize,
         batch_end: usize,
@@ -29,8 +30,12 @@ impl DrawMode {
         match self {
             Self::Present => 0..len,
             Self::BackdropSegment { batch_start, batch_end }
-            | Self::BlurContent { batch_start, batch_end }
-            | Self::TileContent { batch_start, batch_end, .. } => {
+            | Self::BlurContent { batch_start, batch_end } => {
+                let end = batch_end.min(len);
+                batch_start.min(end)..end
+            }
+            #[cfg(test)]
+            Self::TileContent { batch_start, batch_end, .. } => {
                 let end = batch_end.min(len);
                 batch_start.min(end)..end
             }
@@ -123,7 +128,8 @@ pub(super) fn encode_clipped_draw_commands(
         },
         _ => mode,
     };
-    let tile = match mode {
+    let tile: Option<gfx_core::RasterTile> = match mode {
+        #[cfg(test)]
         DrawMode::TileContent { tile, .. } => Some(tile),
         _ => None,
     };
@@ -334,6 +340,7 @@ pub(super) fn encode_clipped_draw_commands(
 /// when an atlas binding is unavailable. Paths, LCD coverage and effects
 /// stay on their ordinary overlay/rendering path, as in GPUI Fast.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn encode_tile_draw_commands(
     upload: &FrameUpload,
     pipelines: &Pipelines,

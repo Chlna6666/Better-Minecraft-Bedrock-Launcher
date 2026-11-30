@@ -240,13 +240,6 @@ pub struct WindowParams {
 
     /// Whether the window should be movable by the user
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
-    #[cfg_attr(
-        target_os = "windows",
-        expect(
-            dead_code,
-            reason = "Windows currently treats window movement as a platform policy"
-        )
-    )]
     pub is_movable: bool,
 
     /// Whether the window should be resizable by the user
@@ -255,13 +248,6 @@ pub struct WindowParams {
 
     /// Whether the window should be minimized by the user
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
-    #[cfg_attr(
-        target_os = "windows",
-        expect(
-            dead_code,
-            reason = "Windows minimize behavior is derived from winit window state"
-        )
-    )]
     pub is_minimizable: bool,
 
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
@@ -271,13 +257,6 @@ pub struct WindowParams {
     pub show: bool,
 
     #[cfg_attr(feature = "wayland", allow(dead_code))]
-    #[cfg_attr(
-        all(target_os = "windows", not(any(test, feature = "test-support"))),
-        expect(
-            dead_code,
-            reason = "Windows window placement does not use GPUI display ids"
-        )
-    )]
     pub display_id: Option<DisplayId>,
 
     pub window_background: WindowBackgroundAppearance,

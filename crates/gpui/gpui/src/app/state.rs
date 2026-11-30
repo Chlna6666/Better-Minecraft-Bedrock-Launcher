@@ -1,7 +1,6 @@
 use std::{
     any::{Any, TypeId},
     cell::{Cell, RefCell},
-    mem,
     path::PathBuf,
     rc::{Rc, Weak},
     sync::Arc,

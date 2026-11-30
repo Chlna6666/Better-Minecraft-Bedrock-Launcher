@@ -1507,9 +1507,6 @@ impl Window {
         result
     }
 
-    pub(crate) fn force_view_cache_refresh(&self) -> bool {
-        self.force_view_cache_refresh
-    }
 
     fn record_animation_tick_dirty_bounds(
         &mut self,

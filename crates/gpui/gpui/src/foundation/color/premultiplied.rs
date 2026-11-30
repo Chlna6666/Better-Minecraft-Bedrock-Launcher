@@ -61,7 +61,8 @@ const ALPHA_NORM_LUT: [f32; 256] = build_alpha_norm_lut();
 const ALPHA_DIVISOR_LUT: [f32; 256] = build_alpha_divisor_lut();
 
 /// UI-safe conversion: no topology lookup, thread spawn, permit or wait.
-pub(crate) fn swap_rgba_pa_to_bgra_buffer(buffer: &mut [u8]) {
+#[doc(hidden)]
+pub fn swap_rgba_pa_to_bgra_buffer(buffer: &mut [u8]) {
     let pixel_bytes = buffer.len() & !3;
     serial_buffer(&mut buffer[..pixel_bytes]);
 }

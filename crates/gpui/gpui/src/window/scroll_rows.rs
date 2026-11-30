@@ -4,7 +4,7 @@
 
 use super::{PaintIndex, PrepaintStateIndex, RetainedPaintContext, scroll_paint::{ScrollPaint, ScrollPaintTarget}};
 use crate::{
-    AnyElement, App, AvailableSpace, Bounds, GlobalElementId, Hitbox, Pixels, Point,
+    AnyElement, App, AvailableSpace, Bounds, GlobalElementId, Pixels, Point,
     ScrollCapture, Size, StateRead, StateReadValidation, StateMutationCursor, RenderDependencies, Window,
 };
 use collections::{FxHashMap, FxHashSet};

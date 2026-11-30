@@ -85,6 +85,7 @@ impl StateAccessLog {
         cursor < range.end && self.keys(cursor..range.end).any(predicate)
     }
 
+    #[cfg(test)]
     pub(in crate::window) fn key(&self, index: usize) -> Option<&Key> {
         assert!(index < self.len);
         let pending_start = self.len - self.pending.len();

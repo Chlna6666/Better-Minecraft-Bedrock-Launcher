@@ -86,7 +86,6 @@ pub(super) struct RowInputDomain {
 struct ScrollInputGeometry {
     offset: Point<Pixels>,
     visual_scale: f32,
-    viewport: ContentMask<Pixels>,
 }
 
 pub(crate) struct Frame {
@@ -1324,7 +1323,7 @@ impl Frame {
                 slice.iter().all(|hitbox| hitbox.content_mask == viewport))
         {
             self.layer_inputs.last_mut().expect("recorded input").geometry =
-                Some(ScrollInputGeometry { offset, visual_scale, viewport });
+                Some(ScrollInputGeometry { offset, visual_scale });
         }
     }
 

@@ -25,7 +25,7 @@ pub(crate) use bitmap_pool::{
 pub use encoded_image::{CompressedImageBytes, EncodedImage};
 pub use pipeline::{ImageBoundsPolicy, ImageMemoryTrimLevel, ImagePipelineConfig};
 pub use render_image::RenderImage;
-pub(crate) use render_image::RenderImageParams;
+pub use render_image::RenderImageParams;
 pub(crate) use render_image::interned_render_image_id;
 pub use render_image::{ImageId, ImagePixelFormat};
 pub use resample::{ImageRenderInfo, ImageRenderSize};

@@ -32,6 +32,7 @@ pub(super) fn pack_global_params(
 
 /// Reuse the frame's animation and presentation-clock ABI for a tile.
 /// Only the projection and target alpha convention differ.
+#[cfg(test)]
 pub(super) fn pack_tile_globals(
     tile: gfx_core::RasterTile,
     frame_globals: &[u8],

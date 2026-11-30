@@ -9,6 +9,7 @@ const MIN_RETAINED_MONOCHROME_SPRITES: usize = 8;
 
 /// The lower bound across all supported GPU chunk formats. Reject smaller
 /// candidates at recording time, not after allocating and sorting metadata.
+#[cfg(test)]
 pub(crate) const MIN_RETAINED_OPERATIONS: usize = if MIN_RETAINED_QUADS < MIN_RETAINED_MONOCHROME_SPRITES {
     MIN_RETAINED_QUADS
 } else {

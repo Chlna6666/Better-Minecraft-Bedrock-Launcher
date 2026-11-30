@@ -1154,26 +1154,39 @@ impl PresentOutcome {
 pub enum PresentationFeedback {
     /// DXGI compositor synchronization statistics (not exact scanout time).
     Dxgi {
+        /// Number of presents reported by DXGI.
         present_count: u32,
+        /// Refresh count associated with the last presented frame.
         present_refresh_count: u32,
+        /// Refresh count associated with the synchronization timestamp.
         sync_refresh_count: u32,
+        /// Synchronization timestamp in QueryPerformanceCounter ticks.
         sync_qpc_ticks: i64,
     },
     /// VK_GOOGLE_display_timing reports previously displayed FIFO images.
     /// All times are nanoseconds in the WSI monotonic clock domain.
     Vulkan {
+        /// Application-provided presentation identifier.
         present_id: u32,
+        /// Actual presentation timestamp in the native clock domain, in nanoseconds.
         actual_present_ns: u64,
+        /// Earliest presentation timestamp reported by the presentation engine, in nanoseconds.
         earliest_present_ns: u64,
+        /// Time margin reported by the presentation engine, in nanoseconds.
         present_margin_ns: u64,
+        /// Reported refresh interval in nanoseconds, when available.
         refresh_duration_ns: Option<u64>,
     },
     /// Wayland compositor presentation-time feedback for a committed surface.
     /// The timestamp belongs to clock_id; a zero/unknown refresh is not a fixed rate.
     Wayland {
+        /// Clock identifier advertised by the Wayland presentation protocol.
         clock_id: u32,
+        /// Actual presentation timestamp in the native clock domain, in nanoseconds.
         actual_present_ns: u64,
+        /// Reported refresh interval in nanoseconds, when available.
         refresh_duration_ns: Option<u64>,
+        /// Compositor-reported presentation sequence.
         sequence: u64,
     },
 }

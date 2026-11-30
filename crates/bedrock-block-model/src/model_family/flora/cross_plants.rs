@@ -2,7 +2,7 @@ use crate::model_family::ModelFamily;
 use crate::model_family::direction::state_string;
 use crate::model_family::direction::state_i64;
 use crate::model_family::shape::{
-    ModelCuboid, ModelPlane, ModelShape, full_texture_uv, hanging_full_texture_uv, rotate_shape_x,
+    ModelCuboid, ModelPlane, ModelShape, hanging_full_texture_uv, rotate_shape_x,
     rotate_shape_y_degrees, upright_full_texture_uv,
 };
 use crate::state::BlockStateQuery;

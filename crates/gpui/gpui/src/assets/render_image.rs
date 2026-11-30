@@ -42,7 +42,8 @@ impl ImagePixelFormat {
 }
 
 #[derive(PartialEq, Eq, Hash, Clone)]
-pub(crate) struct RenderImageParams {
+#[doc(hidden)]
+pub struct RenderImageParams {
     pub(crate) image_id: ImageId,
     pub(crate) frame_slot: usize,
     pub(crate) pixel_format: ImagePixelFormat,

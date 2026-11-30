@@ -734,6 +734,7 @@ impl TaffyLayoutEngine {
 
     /// Borrow the complete native boundary domain for a single-list
     /// transaction. Both coordinates remain stable until final adoption.
+    #[cfg(test)]
     pub(crate) fn detached_boundary_claim_domain(&self) -> Option<(&[Range<usize>], Range<usize>)> {
         let boundary = self.detached_boundary.as_ref()?;
         (!boundary.rejected).then_some((boundary.retired.as_slice(), 0..self.claimed_key_log.len()))

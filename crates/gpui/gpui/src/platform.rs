@@ -117,8 +117,10 @@ pub use keyboard::*;
     target_os = "freebsd"
 ))]
 pub use nova::{NovaRenderer, NovaRendererAtlas};
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "freebsd"))]
-pub(crate) use nova::*;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) use nova::PresentReadiness;
+#[cfg(all(feature = "bench-support", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "freebsd")))]
+pub(crate) use nova::{AtlasPixelEncodingBenchmarkCore, AtlasUploadBenchmarkCore, FrameUploadBenchmarkCore, PathPackingBenchmarkCore};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[doc(hidden)]
 pub use presentation_owner::OwnedNovaRenderer;

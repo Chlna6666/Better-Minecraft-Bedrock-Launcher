@@ -300,7 +300,7 @@ fn disjoint_placement_ranges(ranges: &mut [Range<usize>]) -> bool {
     ranges.sort_unstable_by_key(|range| (range.start, range.end));
     let mut end = 0;
     for range in ranges {
-        if range.is_empty() { continue; }
+        if std::ops::Range::is_empty(&range) { continue; }
         if range.start < end { return false; }
         end = range.end;
     }
@@ -321,7 +321,7 @@ fn complete_placement_sources(
 }
 
 fn normalize_input_moves(moves: &mut smallvec::SmallVec<[(Range<usize>, Point<Pixels>); 4]>) -> bool {
-    moves.retain(|(range, _)| !range.is_empty());
+    moves.retain(|(range, _)| !std::ops::Range::is_empty(range));
     moves.sort_unstable_by_key(|(range, _)| range.start);
     let mut written = 0;
     for read in 0..moves.len() {

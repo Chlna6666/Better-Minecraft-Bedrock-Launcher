@@ -20,10 +20,6 @@ impl PlatformInputHandler {
         Self { cx, handler }
     }
 
-    #[expect(
-        dead_code,
-        reason = "used by platform IME implementations outside Windows"
-    )]
     #[doc(hidden)]
     pub fn selected_text_range(
         &mut self,
@@ -66,10 +62,6 @@ impl PlatformInputHandler {
             .flatten()
     }
 
-    #[expect(
-        dead_code,
-        reason = "used by platform IME implementations outside Windows"
-    )]
     #[doc(hidden)]
     pub fn replace_text_in_range(
         &mut self,
@@ -84,10 +76,6 @@ impl PlatformInputHandler {
             .ok();
     }
 
-    #[expect(
-        dead_code,
-        reason = "used by platform IME implementations outside Windows"
-    )]
     pub fn replace_and_mark_text_in_range(
         &mut self,
         range_utf16: Option<Range<usize>>,
@@ -115,10 +103,6 @@ impl PlatformInputHandler {
             .ok();
     }
 
-    #[expect(
-        dead_code,
-        reason = "used by platform IME implementations outside Windows"
-    )]
     #[doc(hidden)]
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
         self.cx

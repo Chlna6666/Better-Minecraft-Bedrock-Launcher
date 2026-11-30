@@ -8,7 +8,6 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crate::{App, Window};
 
 #[derive(Clone, Copy, Debug)]
 struct ElementWorkSample {
@@ -177,19 +176,6 @@ pub fn begin_named(
     })
 }
 
-/// Runs one element lifecycle callback and records its own wall time under the element's concrete
-/// type. Nested element callbacks are excluded, so the reported value is the element's own work
-/// rather than an inclusive subtree total.
-pub(crate) fn measure_named<R>(
-    type_name: &'static str,
-    phase: ElementWorkPhase,
-    window: &mut Window,
-    cx: &mut App,
-    run: impl FnOnce(&mut Window, &mut App) -> R,
-) -> R {
-    let _scope = begin_named(type_name, phase);
-    run(window, cx)
-}
 
 #[cfg(test)]
 mod tests {

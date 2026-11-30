@@ -243,16 +243,10 @@ impl Index<usize> for NodeStore {
 }
 
 pub(crate) struct ReusedSubtree {
-    pub(super) old_range: Range<usize>,
-    pub(super) new_range: Range<usize>,
     pub(super) contains_focus: bool,
 }
 
 impl ReusedSubtree {
-    pub fn refresh_node_id(&self, node_id: DispatchNodeId) -> DispatchNodeId {
-        debug_assert!(self.old_range.contains(&node_id.0));
-        DispatchNodeId((node_id.0 - self.old_range.start) + self.new_range.start)
-    }
 
     pub fn contains_focus(&self) -> bool {
         self.contains_focus
@@ -648,7 +642,7 @@ impl DispatchTree {
             }
         }
         self.nodes.share(&source.nodes, old_range.clone());
-        ReusedSubtree { old_range, new_range, contains_focus }
+        ReusedSubtree { contains_focus }
     }
 
     #[cfg(test)]

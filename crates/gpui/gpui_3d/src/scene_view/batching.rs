@@ -94,9 +94,8 @@ pub(super) fn group_voxel_batches_into(
     );
 }
 
-/// The streaming GPU renderer maintains this property incrementally while
-/// loading/unloading MeshResources. No full Mesh HashMap traversal is needed
-/// to decide whether a SceneDelta needs native quad instancing.
+/// Test entry point for unbanked batching.
+#[cfg(test)]
 pub(super) fn group_voxel_batches(
     draws: &mut [PreparedDraw],
     meshes: &HashMap<(MeshId, bool), MeshResources>,
