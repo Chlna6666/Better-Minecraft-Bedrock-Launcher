@@ -15,7 +15,7 @@ use super::lifecycle::{RowNotification, WindowInvalidator};
 use super::scroll_dependencies::{MountedScrollSource, ScrollOffset};
 use super::scroll_paint::ScrollPlacement;
 use super::view_retention::{RetainedPaintRange, RetainedPrepaintRange, ViewCoverage, ViewEnvelope, ViewStructureSplice};
-use super::frame::{RecordPages, RecordSpan, RecordSplicePlan};
+use super::frame::{RecordId, RecordPages, RecordSpan, RecordSplicePlan};
 use super::native_occurrences::OccurrenceId;
 use crate::diagnostics::scroll_placement::Outcome;
 
@@ -195,7 +195,7 @@ impl UniformRowBuilder {
 /// Fixed CPU record topology is certified once per committed frame.
 /// Other position-only transactions preserve these slots and bounds.
 struct RowPlacementTopology {
-    slots: Vec<usize>,
+    slots: Vec<RecordId>,
     damage_limit: Option<Bounds<crate::ScaledPixels>>,
 }
 
@@ -380,7 +380,9 @@ impl RowPlacementCandidate {
         binding.sampled = self.sampled;
         binding.visible = self.visible;
         if binding.proof.is_none() {
-            for &slot in &self.proof.slots {
+            for &id in &self.proof.slots {
+                let slot = frame.view_retention_records.position(id)
+                    .expect("validated placement topology slot");
                 if let Some(record) = frame.view_retention_records[slot].record.as_mut() {
                     record.splice_safe = false;
                 }
@@ -1383,8 +1385,8 @@ impl BoundaryRowAdoption {
         }
         for key in self.sibling_bindings {
             let binding = old.row_placements.get_mut(&key).expect("validated sibling binding");
-            // The placement topology still contains transient absolute slot
-            // positions; its lifetime ends at a structural boundary.
+            // A changed topology or fragment damage domain invalidates
+            // the certificate, not an unrelated logical rank shift.
             binding.proof = None;
         }
         old.changed_rows.clear();
@@ -1409,7 +1411,7 @@ impl RowBoundaryCoverage {
             let pre = record.prepaint.records.resolve(&frame.accessed_element_states,
                 &frame.hitboxes, &frame.dispatch_tree, text)?;
             let paint = record.paint.resolve(frame.scene(), &frame.accessed_element_states,
-                &frame.mouse_listeners, text)?;
+                &frame.mouse_listeners, &frame.input_handlers, text)?;
             // A row proof must not conceal malformed individual ranges.
             let valid = |start: usize, end: usize, limit: usize| start <= end && end <= limit;
             if !valid(pre.start.hitboxes_index, pre.end.hitboxes_index, frame.hitboxes.len())
@@ -1440,7 +1442,7 @@ impl RowBoundaryCoverage {
         structure: Option<(&ViewStructureSplice<'_>, &RecordSplicePlan)>,
     ) -> Option<()> {
         self.phases.preserved(old, &candidate.paint.scene, candidate.state_access(old),
-            candidate.mouse_listeners(old), &candidate.hitboxes, candidate.dispatch.tree(),
+            candidate.mouse_listeners(old), candidate.input_handlers(old), &candidate.hitboxes, candidate.dispatch.tree(),
             maps, text, &[])?;
         if let Some(span) = &self.slots {
             let range = span.resolve(&old.view_retention_records)?;
@@ -1477,8 +1479,9 @@ impl RowRecord {
         let range = self.paint.scene_range(frame.scene())?;
         let marker = range.start;
         let single_marker = range.len() == 1;
-        let paint = self.paint.side.start.clone().with_coordinates(0usize, 0usize, 0usize).with_text(super::LineLayoutIndex::default())
-            ..self.paint.side.end.clone().with_coordinates(0usize, 0usize, 0usize).with_text(super::LineLayoutIndex::default());
+        let ime = self.paint.ime_span(&frame.input_handlers)?;
+        let paint = self.paint.side.start.clone().with_coordinates(0usize, 0usize, 0usize).with_text(super::LineLayoutIndex::default()).with_ime(ime.start)
+            ..self.paint.side.end.clone().with_coordinates(0usize, 0usize, 0usize).with_text(super::LineLayoutIndex::default()).with_ime(ime.end);
         if prepaint.start != prepaint.end || paint.start != paint.end
             || !self.prepaint.fixed_input_clip
             || self.prepaint.layout_claims.is_none()
@@ -2375,7 +2378,7 @@ impl Window {
                 end.line_layout_index = prepaint_text.end;
                 paint_start.line_layout_index = paint_text.start;
                 paint_end.line_layout_index = paint_text.end;
-                let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old), candidate.mouse_listeners(old), text, paint_start..paint_end)?;
+                let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old), candidate.mouse_listeners(old), candidate.input_handlers(old), text, paint_start..paint_end)?;
                 let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), &candidate.hitboxes, candidate.dispatch.tree(), text, start..end)?;
                 // Only rows in the changed domain need explicit slot
                 // checkpoint projection. Sibling domains use relative spans.
@@ -2569,7 +2572,13 @@ impl Window {
                     return None;
                 }
             }
-            sibling_bindings.push(key);
+            // Non-structural inert-row edits preserve View membership,
+            // ancestor routes and fragment bounds. Keep existing topology
+            // certificates unless another movement can alter their bounds.
+            // Structural edits still conservatively revoke sibling proofs.
+            if structural_leaf || !stable_rows.is_empty() || !moves.is_empty() {
+                sibling_bindings.push(key);
+            }
         }
         for run in &old.scroll_rows.membership.runs {
             if bindings.iter().any(|(key, _, _)| *key == run.list) { continue; }
@@ -2599,9 +2608,9 @@ impl Window {
                 let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), &candidate.hitboxes,
                     candidate.dispatch.tree(), text, maps.retained_prepaint(&source_prepaint)?)?;
                 let source_paint = record.paint.resolve(old.scene(), &old.accessed_element_states,
-                    &old.mouse_listeners, committed)?;
+                    &old.mouse_listeners, &old.input_handlers, committed)?;
                 let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old),
-                    candidate.mouse_listeners(old), text, maps.retained_paint(&source_paint)?)?;
+                    candidate.mouse_listeners(old), candidate.input_handlers(old), text, maps.retained_paint(&source_paint)?)?;
                 let view_slots = record.view_slot_range(old)?;
                 let slot_changed = slot_structure.is_some_and(|(candidate, plan)|
                     !view_slots.is_empty() && !candidate.preserves_row_slots(view_slots.clone(), plan));
@@ -3438,7 +3447,7 @@ impl Window {
                 return Err(Outcome::CaptureDependencies);
             }
             let pre = &record.prepaint.records.side;
-            let span = record.paint.resolve(&paint.scene, &frame.accessed_element_states, &frame.mouse_listeners, self.text_system.text_accesses(TextAccessSource::Committed)).ok_or(Outcome::Marker)?;
+            let span = record.paint.resolve(&paint.scene, &frame.accessed_element_states, &frame.mouse_listeners, &frame.input_handlers, self.text_system.text_accesses(TextAccessSource::Committed)).ok_or(Outcome::Marker)?;
             let has_mouse_listeners = span.start.mouse_listeners_index != span.end.mouse_listeners_index;
             if pre.start.tooltips_index != pre.end.tooltips_index
                 || pre.start.deferred_draws_index != pre.end.deferred_draws_index
@@ -3572,7 +3581,7 @@ impl Window {
                     if !ancestor || start > first || stop < end {
                         return Err(Outcome::NestedRetention);
                     }
-                    slots.push(slot);
+                    slots.push(frame.view_retention_records.identity(slot).ok_or(Outcome::NestedRetention)?);
                 }
             }
             let mut damage_limit: Option<Bounds<crate::ScaledPixels>> = None;
@@ -3661,7 +3670,7 @@ impl Window {
         if !record.content.covers(viewport, delta) { miss!(RowCoverage); }
         let Some(prepaint) = record.prepaint.records.resolve(&self.rendered_frame.accessed_element_states, &self.rendered_frame.hitboxes, &self.rendered_frame.dispatch_tree, self.text_system.text_accesses(TextAccessSource::Committed)) else { miss!(RowPrepaint); };
         if !self.can_reuse_prepaint(&prepaint) { miss!(RowPrepaint); }
-        let Some(paint) = record.paint.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states, &self.rendered_frame.mouse_listeners, self.text_system.text_accesses(TextAccessSource::Committed)) else { miss!(RowPaint); };
+        let Some(paint) = record.paint.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states, &self.rendered_frame.mouse_listeners, &self.rendered_frame.input_handlers, self.text_system.text_accesses(TextAccessSource::Committed)) else { miss!(RowPaint); };
         if !self.can_reuse_paint(&paint) { miss!(RowPaint); }
         if !plan.hover_held && self.hits_scroll_row(&self.rendered_frame.hitboxes, hitboxes, logical_delta) {
             miss!(RowHover);
@@ -3793,7 +3802,7 @@ impl Window {
     fn paint_reused_scroll_row(&mut self, plan: &RowPlan, row: usize, prepaint: RowPrepaint, cx: &App) {
         let previous = &self.rendered_frame.scroll_rows.rows[&(plan.key, row)];
         let content = previous.content.clone();
-        let old_paint = previous.paint.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states, &self.rendered_frame.mouse_listeners, self.text_system.text_accesses(TextAccessSource::Committed).admitted_replay()).expect("admitted row paint span");
+        let old_paint = previous.paint.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states, &self.rendered_frame.mouse_listeners, &self.rendered_frame.input_handlers, self.text_system.text_accesses(TextAccessSource::Committed).admitted_replay()).expect("admitted row paint span");
         let same_placement = previous.prepaint.origin == prepaint.origin;
         let mouse_geometry_stale = previous.paint.has_mouse_listeners()
             && (previous.mouse_geometry_stale || !same_placement);
@@ -3890,7 +3899,7 @@ impl Window {
         // A row replay descriptor belongs to the root paint stream,
         // not to the temporary capture's source-local operation stream.
         if self.next_frame.painter.scroll_capture_index().is_some() { return; }
-        let Some(paint) = RetainedPaintRange::capture(self.next_frame.scene(), &self.next_frame.accessed_element_states, &self.next_frame.mouse_listeners, self.text_system.text_accesses(TextAccessSource::Current), paint) else { return; };
+        let Some(paint) = RetainedPaintRange::capture(self.next_frame.scene(), &self.next_frame.accessed_element_states, &self.next_frame.mouse_listeners, &self.next_frame.input_handlers, self.text_system.text_accesses(TextAccessSource::Current), paint) else { return; };
         let Some(records) = RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, &self.next_frame.hitboxes, &self.next_frame.dispatch_tree, self.text_system.text_accesses(TextAccessSource::Current), prepaint.records) else { return; };
         let view_slots = if prepaint.view_slots.is_empty() { None } else {
             let Some(span) = RecordSpan::capture(&self.next_frame.view_retention_records, prepaint.view_slots) else { return; };
@@ -4397,7 +4406,7 @@ mod scoped_row_tests {
                 PrepaintStateIndex { dispatch_tree_index: slot+1, ..Default::default() }
                 ..PrepaintStateIndex { dispatch_tree_index: slot+2, ..Default::default() }).unwrap();
             let paint = RetainedPaintRange::capture(old.scene(), &old.accessed_element_states,
-                &old.mouse_listeners, text,
+                &old.mouse_listeners, &old.input_handlers, text,
                 PaintIndex { scene_index: index, ..Default::default() }
                 ..PaintIndex { scene_index: index+1, ..Default::default() }).unwrap();
             let view_slots = RecordSpan::capture(&old.view_retention_records, slot..slot+1).unwrap();

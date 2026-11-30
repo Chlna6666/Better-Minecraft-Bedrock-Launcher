@@ -158,9 +158,7 @@ impl Window {
         if let Some(input_handler) = self
             .next_frame
             .input_handlers
-            .iter_mut()
-            .rev()
-            .find_map(|handler| handler.take())
+            .take_last()
         {
             self.platform_window.set_input_handler(input_handler);
         }
@@ -277,21 +275,7 @@ impl Window {
             return None;
         };
 
-        if let Some((index, slot)) = self
-            .rendered_frame
-            .input_handlers
-            .iter_mut()
-            .enumerate()
-            .rev()
-            .find(|(_, handler)| handler.is_none())
-        {
-            *slot = Some(input_handler);
-            Some(index)
-        } else {
-            let index = self.rendered_frame.input_handlers.len();
-            self.rendered_frame.input_handlers.push(Some(input_handler));
-            Some(index)
-        }
+        Some(self.rendered_frame.input_handlers.restore(input_handler))
     }
 
     fn finish_degraded_draw(
@@ -613,14 +597,11 @@ impl Window {
 
     fn restore_input_handler_after_degraded_draw(&mut self, restored_index: Option<usize>) {
         let restored_input_handler = restored_index
-            .and_then(|index| self.rendered_frame.input_handlers.get_mut(index))
-            .and_then(Option::take)
+            .and_then(|index| self.rendered_frame.input_handlers.take(index))
             .or_else(|| {
                 self.next_frame
                     .input_handlers
-                    .iter_mut()
-                    .rev()
-                    .find_map(|handler| handler.take())
+                    .take_last()
             });
 
         if let Some(input_handler) = restored_input_handler {

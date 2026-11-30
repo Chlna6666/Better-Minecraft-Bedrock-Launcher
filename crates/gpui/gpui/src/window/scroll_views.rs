@@ -60,20 +60,20 @@ impl ScrollViews {
         let mut updates = Vec::new();
         for (&key, view) in &self.views {
             let (prepaint, paint) = if let Some(records) = &view.content {
-                (records.prepaint.resolve(&frame.accessed_element_states, &frame.hitboxes, &frame.dispatch_tree, text.with_source(TextAccessSource::Committed))?, records.paint.resolve(frame.scene(), &frame.accessed_element_states, &frame.mouse_listeners, text.with_source(TextAccessSource::Committed))?)
+                (records.prepaint.resolve(&frame.accessed_element_states, &frame.hitboxes, &frame.dispatch_tree, text.with_source(TextAccessSource::Committed))?, records.paint.resolve(frame.scene(), &frame.accessed_element_states, &frame.mouse_listeners, &frame.input_handlers, text.with_source(TextAccessSource::Committed))?)
             } else {
                 let slot = frame.view_record_position(key)?;
                 let entry = frame.view_retention_records.get(slot)?;
                 if entry.key != key || entry.owner != view.owner { return None; }
                 let record = entry.record.as_ref()?;
-                (record.prepaint_range.resolve(&frame.accessed_element_states, &frame.hitboxes, &frame.dispatch_tree, text.with_source(TextAccessSource::Committed))?, record.paint_range.resolve(frame.scene(), &frame.accessed_element_states, &frame.mouse_listeners, text.with_source(TextAccessSource::Committed))?)
+                (record.prepaint_range.resolve(&frame.accessed_element_states, &frame.hitboxes, &frame.dispatch_tree, text.with_source(TextAccessSource::Committed))?, record.paint_range.resolve(frame.scene(), &frame.accessed_element_states, &frame.mouse_listeners, &frame.input_handlers, text.with_source(TextAccessSource::Committed))?)
             };
             let next_prepaint = maps.retained_prepaint(&prepaint)?;
             let next_paint = maps.retained_paint(&paint)?;
             if let Some(records) = &view.content {
                 let prepaint = RetainedPrepaintRange::capture(candidate.state_access(frame), &candidate.hitboxes, candidate.dispatch.tree(), text, next_prepaint)?;
                 let paint = records.paint.project(&candidate.paint.scene, candidate.state_access(frame),
-                    candidate.mouse_listeners(frame), text, next_paint)?;
+                    candidate.mouse_listeners(frame), candidate.input_handlers(frame), text, next_paint)?;
                 if prepaint != records.prepaint || paint != records.paint {
                     updates.push((key, prepaint, paint));
                 }
@@ -575,7 +575,7 @@ impl Window {
         }
 
         let (slot, origin, pre, paint) = if let Some(records) = &view.content {
-            (None, view.binding.sampled, records.prepaint.resolve(&frame.accessed_element_states, &frame.hitboxes, &frame.dispatch_tree, self.text_system.text_accesses(TextAccessSource::Committed)).ok_or(Outcome::RetentionRecord)?, records.paint.resolve(frame.scene(), &frame.accessed_element_states, &frame.mouse_listeners, self.text_system.text_accesses(TextAccessSource::Committed)).ok_or(Outcome::RetentionRecord)?)
+            (None, view.binding.sampled, records.prepaint.resolve(&frame.accessed_element_states, &frame.hitboxes, &frame.dispatch_tree, self.text_system.text_accesses(TextAccessSource::Committed)).ok_or(Outcome::RetentionRecord)?, records.paint.resolve(frame.scene(), &frame.accessed_element_states, &frame.mouse_listeners, &frame.input_handlers, self.text_system.text_accesses(TextAccessSource::Committed)).ok_or(Outcome::RetentionRecord)?)
         } else {
             let slot = frame.view_record_position(key).ok_or(Outcome::RetentionRecord)?;
             let entry = frame.view_retention_records.get(slot).ok_or(Outcome::RetentionRecord)?;
@@ -588,7 +588,7 @@ impl Window {
             if record.context.visual_content_mask != view.viewport {
                 return Err(Outcome::InputRecords);
             }
-            (Some(slot), record.context.element_offset, record.prepaint_range.resolve(&frame.accessed_element_states, &frame.hitboxes, &frame.dispatch_tree, self.text_system.text_accesses(TextAccessSource::Committed)).ok_or(Outcome::RetentionRecord)?, record.paint_range.resolve(frame.scene(), &frame.accessed_element_states, &frame.mouse_listeners, self.text_system.text_accesses(TextAccessSource::Committed)).ok_or(Outcome::RetentionRecord)?)
+            (Some(slot), record.context.element_offset, record.prepaint_range.resolve(&frame.accessed_element_states, &frame.hitboxes, &frame.dispatch_tree, self.text_system.text_accesses(TextAccessSource::Committed)).ok_or(Outcome::RetentionRecord)?, record.paint_range.resolve(frame.scene(), &frame.accessed_element_states, &frame.mouse_listeners, &frame.input_handlers, self.text_system.text_accesses(TextAccessSource::Committed)).ok_or(Outcome::RetentionRecord)?)
         };
         let input = hitboxes(&pre);
         if !frame.hitboxes.contains(&input)
@@ -1024,7 +1024,7 @@ impl Window {
         if self.next_frame.painter.scroll_capture_index().is_some() { return; }
         let Some(prepaint) = RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, &self.next_frame.hitboxes, &self.next_frame.dispatch_tree, self.text_system.text_accesses(TextAccessSource::Current), prepaint) else { return; };
         let Some(paint) = RetainedPaintRange::capture(self.next_frame.scene(),
-            &self.next_frame.accessed_element_states, &self.next_frame.mouse_listeners, self.text_system.text_accesses(TextAccessSource::Current), paint) else { return; };
+            &self.next_frame.accessed_element_states, &self.next_frame.mouse_listeners, &self.next_frame.input_handlers, self.text_system.text_accesses(TextAccessSource::Current), paint) else { return; };
         self.next_frame.scroll_views.views.insert(capture.key, ScrollView {
             capture_revision: self.invalidator.scroll_content_revision().0,
             owner,

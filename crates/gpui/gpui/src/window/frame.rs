@@ -3,6 +3,8 @@ use super::*;
 
 mod paint;
 mod hitboxes;
+mod input_handlers;
+pub(super) use input_handlers::InputHandlerStore;
 pub(super) use hitboxes::HitboxStore;
 mod state_access;
 pub(super) use state_access::{AccessSpan, StateAccessLog, StateBoundarySpan};
@@ -161,7 +163,7 @@ pub(crate) struct Frame {
     pub(crate) input_clip_epoch: u64,
     pub(crate) window_control_hitboxes: Vec<(WindowControlArea, Hitbox)>,
     pub(crate) deferred_draws: Vec<DeferredDraw>,
-    pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
+    pub(super) input_handlers: InputHandlerStore<PlatformInputHandler>,
     /// Non-cloneable IME owners moved during speculative Paint replay.
     /// Records exist only for non-empty source slots.
     pub(crate) replayed_input_handlers: Vec<(usize, usize)>,
@@ -271,12 +273,12 @@ impl PrepaintStateIndex {
 }
 
 #[derive(Clone, Default, PartialEq)]
-pub(crate) struct PaintIndex<S = usize, A = usize, M = usize, L = LineLayoutIndex> {
+pub(crate) struct PaintIndex<S = usize, A = usize, M = usize, L = LineLayoutIndex, I = usize> {
     pub(super) scene_index: S,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) debug_bounds_index: usize,
     pub(super) mouse_listeners_index: M,
-    pub(super) input_handlers_index: usize,
+    pub(super) input_handlers_index: I,
     pub(super) cursor_styles_index: usize,
     pub(super) window_control_hitboxes_index: usize,
     pub(super) accessed_element_states_index: A,
@@ -284,9 +286,9 @@ pub(crate) struct PaintIndex<S = usize, A = usize, M = usize, L = LineLayoutInde
     pub(super) line_layout_index: L,
 }
 
-impl<S, A, M, L> PaintIndex<S, A, M, L> {
+impl<S, A, M, L, I> PaintIndex<S, A, M, L, I> {
     /// Convert the independently owned scene and state coordinates.
-    pub(super) fn with_coordinates<T, B, N>(self, scene_index: T, accessed_element_states_index: B, mouse_listeners_index: N) -> PaintIndex<T, B, N, L> {
+    pub(super) fn with_coordinates<T, B, N>(self, scene_index: T, accessed_element_states_index: B, mouse_listeners_index: N) -> PaintIndex<T, B, N, L, I> {
         PaintIndex {
             scene_index,
             #[cfg(any(test, feature = "test-support"))]
@@ -302,8 +304,8 @@ impl<S, A, M, L> PaintIndex<S, A, M, L> {
     }
 }
 
-impl<S, A, M, L> PaintIndex<S, A, M, L> {
-    pub(super) fn with_text<U>(self, line_layout_index: U) -> PaintIndex<S, A, M, U> {
+impl<S, A, M, L, I> PaintIndex<S, A, M, L, I> {
+    pub(super) fn with_text<U>(self, line_layout_index: U) -> PaintIndex<S, A, M, U, I> {
         PaintIndex {
             scene_index: self.scene_index,
             #[cfg(any(test, feature = "test-support"))]
@@ -312,6 +314,21 @@ impl<S, A, M, L> PaintIndex<S, A, M, L> {
             cursor_styles_index: self.cursor_styles_index, window_control_hitboxes_index: self.window_control_hitboxes_index,
             accessed_element_states_index: self.accessed_element_states_index, tab_handle_index: self.tab_handle_index,
             line_layout_index,
+        }
+    }
+}
+
+impl<S, A, M, L, I> PaintIndex<S, A, M, L, I> {
+    pub(super) fn with_ime<U>(self, input_handlers_index: U) -> PaintIndex<S, A, M, L, U> {
+        PaintIndex {
+            scene_index: self.scene_index,
+            #[cfg(any(test, feature = "test-support"))]
+            debug_bounds_index: self.debug_bounds_index,
+            mouse_listeners_index: self.mouse_listeners_index, input_handlers_index,
+            cursor_styles_index: self.cursor_styles_index,
+            window_control_hitboxes_index: self.window_control_hitboxes_index,
+            accessed_element_states_index: self.accessed_element_states_index,
+            tab_handle_index: self.tab_handle_index, line_layout_index: self.line_layout_index,
         }
     }
 }
@@ -602,26 +619,6 @@ impl RecordSplicePlan {
         true
     }
 
-    /// Transfer optional platform owners without dropping retired handlers
-    /// during Frame adoption. The original vectors remain as retirement
-    /// storage: moved slots become None, and discarded slots are untouched.
-    fn take_option_owners_into<T>(
-        &self, old: &mut [Option<T>], replacement: &mut [Option<T>],
-        mut result: Vec<Option<T>>,
-    ) -> Vec<Option<T>> {
-        debug_assert!(self.can_move_owners(old.len(), replacement.len()));
-        debug_assert!(result.is_empty() && result.capacity() >= self.new_len);
-        self.visit_ranges(|source, range| {
-            let records = match source {
-                SpliceSource::Retained => &mut *old,
-                SpliceSource::Replacement => &mut *replacement,
-            };
-            result.extend(records[range].iter_mut().map(Option::take));
-        });
-        debug_assert_eq!(result.len(), self.new_len);
-        result
-    }
-
     pub(crate) fn visit_ranges(&self, mut visit: impl FnMut(SpliceSource, Range<usize>)) {
         let mut cursor = 0;
         for edit in &self.edits {
@@ -727,7 +724,7 @@ impl BoundaryIndexSplices<'_> {
     pub(super) fn preserves_phase_coverage(&self, pre: &Range<PrepaintStateIndex>, paint: &Range<PaintIndex>) -> bool {
         if !self.hitboxes.preserves_closed_coverage(pre.start.hitboxes_index..pre.end.hitboxes_index, false)
             || !self.dispatch.preserves_closed_coverage(pre.start.dispatch_tree_index..pre.end.dispatch_tree_index, false)
-            || !self.ime.preserves_closed_coverage(paint.start.input_handlers_index..paint.end.input_handlers_index, true)
+            || !self.ime.preserves_closed_coverage(paint.start.input_handlers_index..paint.end.input_handlers_index, false)
             || !self.scene.preserves_closed_coverage(paint.start.scene_index..paint.end.scene_index, false)
             || !self.mouse.preserves_closed_coverage(paint.start.mouse_listeners_index..paint.end.mouse_listeners_index, false)
             || !self.states.preserves_closed_coverage(pre.start.accessed_element_states_index..pre.end.accessed_element_states_index, false)
@@ -916,7 +913,7 @@ pub(super) struct RetiredBoundaryRecords {
     dispatch: DispatchTree,
     mouse: MouseListenerStore,
     mounted_sources: Vec<super::scroll_dependencies::MountedScrollSource>,
-    ime: Vec<Option<PlatformInputHandler>>,
+    ime: InputHandlerStore<PlatformInputHandler>,
 }
 
 impl BoundaryRecordCandidate<'_> {
@@ -926,6 +923,10 @@ impl BoundaryRecordCandidate<'_> {
 
     pub(super) fn mouse_listeners<'b>(&'b self, old: &'b Frame) -> &'b MouseListenerStore {
         self.callbacks.mouse.as_ref().unwrap_or(&old.mouse_listeners)
+    }
+
+    pub(super) fn input_handlers<'b>(&'b self, old: &'b Frame) -> &'b InputHandlerStore<PlatformInputHandler> {
+        self.callbacks.ime.as_ref().unwrap_or(&old.input_handlers)
     }
 
     /// Add actual retained view and scene segment ownership before final
@@ -941,7 +942,7 @@ impl BoundaryRecordCandidate<'_> {
         if old.scene().revision != self.source_revision { return None; }
         self.views = Some(super::view_retention::BoundaryViewRecords::prepare(
             old, replacement, &self.paint.scene,
-            self.state_access(old), self.mouse_listeners(old), &self.hitboxes, self.dispatch.tree(),
+            self.state_access(old), self.mouse_listeners(old), self.input_handlers(old), &self.hitboxes, self.dispatch.tree(),
             maps, engine, domains, structural_leaf, text,
         )?);
         Some(())
@@ -963,7 +964,7 @@ impl BoundaryRecordCandidate<'_> {
             return None;
         }
         // Unique owner admission occurs before changing any of the shared
-        // stores. take_input_handlers cannot reject after taking a slot.
+        // stores. Candidate IME directories have not taken any handler.
         let (ime, mouse, mounted_sources) = self.callbacks.take_input_handlers(old, replacement)?;
         let continuous = mouse.as_ref().map_or(old.has_continuous_mouse_move_listener,
             MouseListenerStore::has_continuous_move);
@@ -980,7 +981,7 @@ impl BoundaryRecordCandidate<'_> {
             mouse: mouse.map_or_else(Default::default, |mouse|
                 std::mem::replace(&mut old.mouse_listeners, mouse)),
             mounted_sources: std::mem::replace(&mut old.mounted_scroll_sources, mounted_sources),
-            ime: ime.map_or_else(Vec::new, |ime|
+            ime: ime.map_or_else(Default::default, |ime|
                 std::mem::replace(&mut old.input_handlers, ime)),
         };
         old.has_continuous_mouse_move_listener = continuous;
@@ -997,7 +998,7 @@ pub(super) struct BoundaryCallbackCandidate<'a> {
     mouse: Option<MouseListenerStore>,
     pub(super) mounted_sources: Vec<super::scroll_dependencies::MountedScrollSource>,
     ime_plan: &'a RecordSplicePlan,
-    ime: Option<Vec<Option<PlatformInputHandler>>>,
+    ime: Option<InputHandlerStore<PlatformInputHandler>>,
 }
 
 #[allow(dead_code)]
@@ -1040,20 +1041,17 @@ impl BoundaryCallbackCandidate<'_> {
         let ime = if ime_plan.edit_count() == 0 {
             None
         } else {
-            let mut slots = Vec::new();
-            slots.try_reserve_exact(ime_plan.len()).ok()?;
-            Some(slots)
+            Some(old.input_handlers.with_spliced_records(&replacement.input_handlers, ime_plan)?)
         };
         Some(BoundaryCallbackCandidate { mouse, mounted_sources, ime_plan, ime })
     }
 
-    /// Final unique-owner transfer. Call only after all Frame, layout and
-    /// platform IME checks succeed, while both source frames are exclusive.
-    /// The caller must still publish mouse routing and the other records.
-    /// Retired handlers remain in source slots until post-publication cleanup.
+    /// Adopt already-prepared native callback directories only after
+    /// all Frame, layout and platform IME checks succeed. The old and
+    /// scratch stores retain their retired slots until post-publication cleanup.
     pub(super) fn take_input_handlers(
         self, old: &mut Frame, replacement: &mut Frame,
-    ) -> Option<(Option<Vec<Option<PlatformInputHandler>>>, Option<MouseListenerStore>,
+    ) -> Option<(Option<InputHandlerStore<PlatformInputHandler>>, Option<MouseListenerStore>,
         Vec<super::scroll_dependencies::MountedScrollSource>)> {
         if !self.ime_plan.can_move_owners(old.input_handlers.len(), replacement.input_handlers.len())
             || !old.replayed_input_handlers.is_empty()
@@ -1061,10 +1059,9 @@ impl BoundaryCallbackCandidate<'_> {
         {
             return None;
         }
-        let ime = self.ime.map(|slots| self.ime_plan.take_option_owners_into(
-            &mut old.input_handlers, &mut replacement.input_handlers, slots,
-        ));
-        Some((ime, self.mouse, self.mounted_sources))
+        // The prepared directory shares stable slot owners. No handler
+        // value is taken here: retirement happens after publication.
+        Some((self.ime, self.mouse, self.mounted_sources))
     }
 }
 
@@ -1241,7 +1238,7 @@ impl Frame {
             input_clip_epoch: 0,
             window_control_hitboxes: Vec::new(),
             deferred_draws: Vec::new(),
-            input_handlers: Vec::new(),
+            input_handlers: InputHandlerStore::default(),
             replayed_input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
             cursor_styles: Vec::new(),
@@ -1550,10 +1547,8 @@ impl Frame {
 
     /// Restore IME handlers transferred from the still-committed frame.
     pub(crate) fn rollback_replayed_input_handlers(&mut self, candidate: &mut Self) -> usize {
-        rollback_replayed_option_transfers(
-            &mut self.input_handlers,
-            &mut candidate.input_handlers,
-            &mut candidate.replayed_input_handlers,
+        self.input_handlers.rollback_replay(
+            &candidate.input_handlers, &mut candidate.replayed_input_handlers,
         )
     }
 
@@ -1608,11 +1603,9 @@ impl Frame {
             FRAME_IDLE_TRIM_WATERMARK_MULTIPLIER,
         );
         let input_handler_target = FRAME_MIN_RETAINED_CAPACITY.max(self.input_handlers.len());
-        trim_frame_vec_capacity(
-            &mut self.input_handlers,
-            input_handler_target,
-            FRAME_IDLE_TRIM_WATERMARK_MULTIPLIER,
-        );
+        if self.input_handlers.capacity() > input_handler_target.saturating_mul(FRAME_IDLE_TRIM_WATERMARK_MULTIPLIER) {
+            self.input_handlers.shrink_to(input_handler_target);
+        }
         let tooltip_request_target = FRAME_MIN_RETAINED_CAPACITY.max(self.tooltip_requests.len());
         trim_frame_vec_capacity(
             &mut self.tooltip_requests,
@@ -1755,28 +1748,6 @@ impl Frame {
         capacity
     }
 
-}
-
-fn rollback_replayed_option_transfers<T>(
-    committed: &mut [Option<T>],
-    candidate: &mut [Option<T>],
-    transfers: &mut Vec<(usize, usize)>,
-) -> usize {
-    let mut count = 0;
-    for (from, to) in transfers.drain(..).rev() {
-        let (Some(source), Some(destination)) = (committed.get_mut(from), candidate.get_mut(to))
-        else {
-            debug_assert!(false, "retained input replay transfer index out of bounds");
-            continue;
-        };
-        // An in-flight IME owner may have returned to the platform already.
-        // Only restore still-owned candidate values.
-        if source.is_none() {
-            *source = destination.take();
-            count += usize::from(source.is_some());
-        }
-    }
-    count
 }
 
 fn trim_frame_vec_capacity<T>(vec: &mut Vec<T>, floor: usize, multiplier: usize) {
@@ -2039,20 +2010,27 @@ mod publication_tests {
             fn drop(&mut self) { self.1.set(self.1.get() + 1); }
         }
         let drops = Rc::new(Cell::new(0));
-        let mut old = vec![Some(Owner(0, drops.clone())), None, Some(Owner(2, drops.clone()))];
-        let mut new = vec![Some(Owner(3, drops.clone())), None, Some(Owner(5, drops.clone()))];
+        let mut old = InputHandlerStore::default();
+        let mut new = InputHandlerStore::default();
+        old.push(Some(Owner(0, drops.clone())));
+        old.push(None);
+        old.push(Some(Owner(2, drops.clone())));
+        new.push(Some(Owner(3, drops.clone())));
+        new.push(None);
+        new.push(Some(Owner(5, drops.clone())));
         let plan = RecordSplicePlan::new(3, 3, &[(1..3, 0..2)]).unwrap();
-        assert!(plan.can_move_owners(old.len(), new.len()));
-        let result = plan.take_option_owners_into(&mut old, &mut new, Vec::with_capacity(plan.len()));
-        assert_eq!(result.iter().map(|v| v.as_ref().map(|v| v.0)).collect::<Vec<_>>(),
-            vec![Some(0), Some(3), None]);
-        assert!(old[0].is_none() && new[0].is_none());
-        assert_eq!(old[2].as_ref().map(|v| v.0), Some(2));
-        assert_eq!(new[2].as_ref().map(|v| v.0), Some(5));
+        let retained = old.capture_span(0..1).unwrap();
+        let replaced = old.capture_span(1..3).unwrap();
+        let result = old.with_spliced_records(&new, &plan).unwrap();
+        assert_eq!(result.resolve_span(retained), Some(0..1));
+        assert!(result.resolve_span(replaced).is_none());
         assert_eq!(drops.get(), 0);
         drop(old);
         drop(new);
         assert_eq!(drops.get(), 2);
+        assert_eq!(result.take(0).unwrap().0, 0);
+        assert_eq!(result.take(1).unwrap().0, 3);
+        assert!(result.take(2).is_none());
         drop(result);
         assert_eq!(drops.get(), 4);
     }
@@ -2130,31 +2108,31 @@ mod publication_tests {
 
     #[test]
     fn aborted_candidate_restores_noncloneable_input_handler_ownership() {
-        let mut committed = vec![Some(String::from("IME")), None, Some(String::from("Text"))];
-        let mut speculative = vec![committed[0].take(), committed[2].take()];
+        let mut committed = InputHandlerStore::default();
+        committed.push(Some(String::from("IME")));
+        committed.push(None);
+        committed.push(Some(String::from("Text")));
+        let mut speculative = InputHandlerStore::default();
+        speculative.push(committed.take(0));
+        speculative.push(committed.take(2));
         let mut transfers = vec![(0, 0), (2, 1)];
-        assert_eq!(
-            rollback_replayed_option_transfers(&mut committed, &mut speculative, &mut transfers),
-            2
-        );
-        assert_eq!(
-            committed,
-            vec![Some(String::from("IME")), None, Some(String::from("Text"))]
-        );
-        assert_eq!(speculative, vec![None, None]);
+        assert_eq!(committed.rollback_replay(&speculative, &mut transfers), 2);
+        assert_eq!(committed.take(0).as_deref(), Some("IME"));
+        assert!(committed.take(1).is_none());
+        assert_eq!(committed.take(2).as_deref(), Some("Text"));
+        assert!(speculative.take(0).is_none() && speculative.take(1).is_none());
         assert!(transfers.is_empty());
     }
 
     #[test]
     fn rollback_does_not_take_a_fresh_input_handler_without_a_replay_record() {
-        let mut committed = vec![None::<u64>];
-        let mut candidate = vec![Some(17)];
+        let mut committed = InputHandlerStore::default();
+        committed.push(None::<u64>);
+        let mut candidate = InputHandlerStore::default();
+        candidate.push(Some(17));
         let mut transfers = Vec::new();
-        assert_eq!(
-            rollback_replayed_option_transfers(&mut committed, &mut candidate, &mut transfers),
-            0
-        );
-        assert_eq!(candidate, vec![Some(17)]);
+        assert_eq!(committed.rollback_replay(&candidate, &mut transfers), 0);
+        assert_eq!(candidate.take(0), Some(17));
     }
 
     #[test]

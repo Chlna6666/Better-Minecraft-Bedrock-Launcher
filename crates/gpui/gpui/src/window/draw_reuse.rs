@@ -454,18 +454,15 @@ impl Window {
                 .cloned(),
         );
         let input_target_start = self.next_frame.input_handlers.len();
-        for (offset, handler) in self.rendered_frame.input_handlers
-            [range.start.input_handlers_index..range.end.input_handlers_index]
-            .iter_mut()
-            .enumerate()
-        {
+        for (offset, index) in (range.start.input_handlers_index..range.end.input_handlers_index).enumerate() {
+            let handler = self.rendered_frame.input_handlers.take(index);
             if handler.is_some() {
                 self.next_frame.replayed_input_handlers.push((
                     range.start.input_handlers_index + offset,
                     input_target_start + offset,
                 ));
             }
-            self.next_frame.input_handlers.push(handler.take());
+            self.next_frame.input_handlers.push(handler);
         }
         super::scroll_dependencies::carry_scroll_sources(
             &self.rendered_frame.mounted_scroll_sources,
