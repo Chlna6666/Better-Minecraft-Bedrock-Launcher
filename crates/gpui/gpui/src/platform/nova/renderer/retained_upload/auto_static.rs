@@ -63,6 +63,7 @@ mod tests {
 
 pub(super) fn auto_capture_static_background(
     scene: &crate::Scene,
+    #[cfg(test)]
     retained_chunks: &[crate::PreparedRetainedQuadChunk],
     drawable_size: DrawableSize,
 ) -> Option<StaticPrefix> {
@@ -198,6 +199,7 @@ pub(super) fn auto_capture_static_background(
     if !saw_dynamic {
         return reject_auto_static_capture(scene, "no_dynamic_foreground");
     }
+    #[cfg(test)]
     if retained_chunks
         .iter()
         .any(|chunk| chunk.paint_range.start < prefix_end && prefix_end < chunk.paint_range.end)

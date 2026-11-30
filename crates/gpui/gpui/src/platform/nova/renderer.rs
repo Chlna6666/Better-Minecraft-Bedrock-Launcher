@@ -732,7 +732,8 @@ impl NovaRenderer {
                 let _phase = gpu_owner::phases::enter(gpu_owner::phases::Phase::PackScene);
                 self.pack_scene(
                     &packet.paint.scene,
-                    packet.paint.legacy_root_chunks(),
+                    #[cfg(test)]
+                    &packet.paint.retained_paint,
                     packet.presentation_animation_values.as_slice(),
                     drawable_size,
                     backdrop_blur_quality,

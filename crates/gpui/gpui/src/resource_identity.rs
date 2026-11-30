@@ -6,15 +6,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct RetainedChunkId {
     token: u64,
-    pub(super) depth: usize,
+    #[cfg(test)]
+    pub(crate) depth: usize,
 }
 
 impl RetainedChunkId {
-    pub(crate) fn fresh(depth: usize) -> Self {
+    pub(crate) fn fresh(#[cfg(test)] depth: usize) -> Self {
         static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
         let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
         assert!(token != 0 && token < (1u64 << 63), "retained chunk identity exhausted");
-        Self { token, depth }
+        Self { token, #[cfg(test)] depth }
     }
 
     // Existing renderer layout fixtures construct equivalent descriptors

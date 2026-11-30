@@ -110,6 +110,7 @@ impl FrameUploadBenchmarkCore {
         let summary = self.upload.encode(
             &mut self.quad_chunks,
             &self.scene,
+            #[cfg(test)]
             &crate::window::retained::RetainedPaint::default(),
             &[],
             size,
@@ -174,6 +175,7 @@ impl PathPackingBenchmarkCore {
         let summary = self.upload.encode(
             &mut self.quad_chunks,
             &self.scene,
+            #[cfg(test)]
             &crate::window::retained::RetainedPaint::default(),
             &[],
             size,

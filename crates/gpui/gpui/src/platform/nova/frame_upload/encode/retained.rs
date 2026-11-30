@@ -2,9 +2,12 @@
 mod cache_tests;
 
 use super::*;
+#[cfg(test)]
 use std::hash::Hasher;
+#[cfg(test)]
 use std::ops::Range;
 
+#[cfg(test)]
 const WORKING_SET_TRIM_MULTIPLIER: usize = 4;
 
 /// Do not emit hundreds of native draws when static/animated Quads alternate.
@@ -19,6 +22,7 @@ const MAX_QUAD_ANIMATION_TRANSITIONS: usize = 8;
 /// instead of rescanning every retained chunk for each prepared Quad batch.
 /// Keep the paint-order range check at the caller: chunks may not cross a
 /// prepared batch's solid/non-solid draw-state boundary.
+#[cfg(test)]
 fn chunks_overlapping(
     chunks: &[crate::PreparedRetainedQuadChunk],
     range: Range<usize>,
@@ -31,6 +35,7 @@ fn chunks_overlapping(
     &chunks[start..end]
 }
 
+#[cfg(test)]
 fn monochrome_sprite_chunks_overlapping(
     chunks: &[crate::window::retained::PreparedRetainedMonochromeSpriteChunk],
     range: Range<usize>,
@@ -45,6 +50,7 @@ fn monochrome_sprite_chunks_overlapping(
 
 
 impl FrameUpload {
+    #[cfg(test)]
     pub(super) fn encode_retained_monochrome_sprites(
         &mut self,
         cache: &mut RetainedChunkCache,
@@ -79,6 +85,7 @@ impl FrameUpload {
         }
     }
 
+    #[cfg(test)]
     fn encode_monochrome_sprite_chunk(
         &mut self,
         cache: &mut RetainedChunkCache,
@@ -152,6 +159,7 @@ impl FrameUpload {
         );
     }
 
+    #[cfg(test)]
     fn reuse_monochrome_sprite_chunk(
         &mut self,
         cache: &mut RetainedChunkCache,
@@ -202,6 +210,7 @@ impl FrameUpload {
         true
     }
 
+    #[cfg(test)]
     pub(super) fn encode_retained_quads(
         &mut self,
         cache: &mut RetainedChunkCache,
@@ -238,6 +247,7 @@ impl FrameUpload {
         );
     }
 
+    #[cfg(test)]
     fn encode_quad_chunk(
         &mut self,
         cache: &mut RetainedChunkCache,
@@ -282,6 +292,7 @@ impl FrameUpload {
         }
     }
 
+    #[cfg(test)]
     fn encode_chunk_bytes(
         &mut self,
         cache: &mut RetainedChunkCache,
@@ -326,6 +337,7 @@ impl FrameUpload {
         (bytes, count, visual_bounds)
     }
 
+    #[cfg(test)]
     fn reuse_quad_chunk(
         &mut self,
         cache: &mut RetainedChunkCache,
@@ -382,7 +394,7 @@ impl FrameUpload {
         true
     }
 
-    fn encode_quad_range<'a>(
+    pub(super) fn encode_quad_range<'a>(
         &mut self,
         quads: impl IntoIterator<Item = &'a crate::Quad>,
         is_solid: bool,
@@ -486,6 +498,7 @@ impl RetainedChunkCache {
     // A cache that repeatedly allocates but never reuses is more expensive
     // than encoding directly into the frame stream. A replayed candidate
     // always gets another chance to establish a reusable resident span.
+    #[cfg(test)]
     fn should_pack_chunk(&self, replayed: bool) -> bool {
         replayed || self.cold_chunk_streak < 3
     }

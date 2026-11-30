@@ -27,7 +27,10 @@ mod paint;
 pub mod platform;
 mod render_pipeline;
 pub(crate) use paint::BackdropBlurDamagePlan;
-pub(crate) use window::retained::{PreparedRetainedQuadChunk, RetainedChunkId};
+mod resource_identity;
+pub(crate) use resource_identity::RetainedChunkId;
+#[cfg(test)]
+pub(crate) use window::retained::PreparedRetainedQuadChunk;
 mod primitives;
 mod scene;
 pub use primitives::*;

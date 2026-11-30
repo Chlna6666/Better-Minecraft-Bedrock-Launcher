@@ -877,6 +877,7 @@ impl NovaRenderer {
     pub(super) fn pack_scene(
         &mut self,
         scene: &crate::Scene,
+        #[cfg(test)]
         retained_paint: &crate::window::retained::RetainedPaint,
         presentation_animation_values: &[crate::SceneAnimationValue],
         drawable_size: DrawableSize,
@@ -962,6 +963,7 @@ impl NovaRenderer {
                     || {
                         auto_capture_static_background(
                             scene,
+                            #[cfg(test)]
                             retained_paint.chunks_for(scene),
                             render_size,
                         )
@@ -993,6 +995,7 @@ impl NovaRenderer {
             summary = self.frame_upload.encode(
                 &mut self.retained_upload.retained_chunks,
                 scene,
+                #[cfg(test)]
                 retained_paint,
                 presentation_animation_values,
                 render_size,

@@ -5,8 +5,7 @@ pub(crate) use chunks::PreparedRetainedMonochromeSpriteChunk;
 pub(crate) use chunks::PreparedRetainedQuadChunk;
 use chunks::RetainedChunkCandidate;
 use std::sync::Arc;
-mod identity;
-pub(crate) use identity::RetainedChunkId;
+use crate::RetainedChunkId;
 mod lifecycle;
 
 /// Window-owned retention metadata for one immutable Paint generation.
@@ -20,17 +19,6 @@ pub(crate) struct RetainedPaint {
     finished: bool,
     revision: u64,
 }
-
-/// The root encoder still accepts the old fixture argument. Production
-/// borrows one immutable empty value; no per-frame metadata is allocated.
-#[cfg(not(test))]
-pub(crate) static EMPTY_ROOT_CHUNKS: RetainedPaint = RetainedPaint {
-    retained_chunk_candidates: None,
-    has_fresh_candidates: false,
-    prepared: None,
-    finished: false,
-    revision: 0,
-};
 
 /// Immutable qualification results and their operation-order index have a
 /// single owner. Consecutive replay-only publications can share the table.

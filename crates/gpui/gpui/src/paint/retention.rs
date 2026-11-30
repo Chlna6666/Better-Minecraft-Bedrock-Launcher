@@ -1,10 +1,13 @@
 //! Content validation for retained filter sources, independent of window damage.
-use crate::scene::geometry::is_solid_quad;
-use crate::{DrawOrder, Scene, SceneAnimationValue};
+#[cfg(test)]
+use crate::{DrawOrder, scene::geometry::is_solid_quad};
+use crate::{Scene, SceneAnimationValue};
 use crate::scene::{PaintOperationRef, PrimitiveRef};
 use std::ops::Range;
 
+#[cfg(test)]
 const MIN_RETAINED_QUADS: usize = 32;
+#[cfg(test)]
 const MIN_RETAINED_MONOCHROME_SPRITES: usize = 8;
 
 /// The lower bound across all supported GPU chunk formats. Reject smaller
@@ -17,17 +20,20 @@ pub(crate) const MIN_RETAINED_OPERATIONS: usize = if MIN_RETAINED_QUADS < MIN_RE
 };
 
 /// A static, exclusive Quad run proven against one sorted Paint generation.
+#[cfg(test)]
 pub(crate) struct QuadChunkProof {
     pub(crate) range: Range<usize>,
     pub(crate) is_solid: bool,
 }
 
+#[cfg(test)]
 pub(crate) struct MonochromeSpriteChunkProof {
     pub(crate) range: Range<usize>,
     pub(crate) texture_id: crate::AtlasTextureId,
     pub(crate) sampling: crate::MonochromeSpriteSampling,
 }
 
+#[cfg(test)]
 pub(crate) enum RetainedChunkProof {
     Quad(QuadChunkProof),
     MonochromeSprite(MonochromeSpriteChunkProof),
@@ -35,12 +41,14 @@ pub(crate) enum RetainedChunkProof {
 
 /// Temporary qualification work for one Window Chunk planning pass.
 /// Borrows the only Paint payload and lazily indexes order numbers, never retaining a render tree.
+#[cfg(test)]
 pub(crate) struct RetainedChunkPlanner<'a> {
     scene: &'a Scene,
     use_order_index: bool,
     sorted_orders: Option<Vec<DrawOrder>>,
 }
 
+#[cfg(test)]
 impl<'a> RetainedChunkPlanner<'a> {
     pub(crate) fn new(scene: &'a Scene, candidates: usize) -> Self {
         Self {
@@ -164,6 +172,7 @@ impl<'a> RetainedChunkPlanner<'a> {
     }
 }
 
+#[cfg(test)]
 fn static_quad_orders(
     operations: crate::scene::OperationRange<'_>,
 ) -> Option<(DrawOrder, DrawOrder, bool)> {
@@ -185,6 +194,7 @@ fn static_quad_orders(
     Some((first, last, is_solid?))
 }
 
+#[cfg(test)]
 fn static_monochrome_sprite_orders(
     operations: crate::scene::OperationRange<'_>,
 ) -> Option<(
@@ -216,6 +226,7 @@ fn static_monochrome_sprite_orders(
 }
 
 /// Counts all Primitive orders, including captured children and duplicates absent from flat Quads.
+#[cfg(test)]
 pub(crate) fn retained_order_range_is_exclusive(
     sorted: &[DrawOrder],
     first: DrawOrder,

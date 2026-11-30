@@ -169,6 +169,7 @@ impl FrameUpload {
         &mut self,
         cache: &mut RetainedChunkCache,
         scene: &crate::Scene,
+        #[cfg(test)]
         retained_paint: &crate::window::retained::RetainedPaint,
         presentation_animation_values: &[crate::SceneAnimationValue],
         drawable_size: DrawableSize,
@@ -191,6 +192,7 @@ impl FrameUpload {
         let summary = self.encode_scene(
             cache,
             scene,
+            #[cfg(test)]
             retained_paint,
             presentation_animation_values,
             drawable_size,
@@ -288,6 +290,7 @@ impl FrameUpload {
         &mut self,
         cache: &mut RetainedChunkCache,
         scene: &crate::Scene,
+        #[cfg(test)]
         retained_paint: &crate::window::retained::RetainedPaint,
         presentation_animation_values: &[crate::SceneAnimationValue],
         drawable_size: DrawableSize,
@@ -366,11 +369,18 @@ impl FrameUpload {
         for batch in scene.prepared_batches() {
             match batch {
                 PreparedSceneBatch::Quads(quad_run) => {
+                    #[cfg(test)]
                     self.encode_retained_quads(
                         cache,
                         scene,
                         retained_paint.chunks_for(scene),
                         quad_run.range.clone(),
+                        quad_run.is_solid,
+                        &mut summary,
+                    );
+                    #[cfg(not(test))]
+                    self.encode_quad_range(
+                        scene.quads.slices(quad_run.range.clone()).flatten(),
                         quad_run.is_solid,
                         &mut summary,
                     );
@@ -394,6 +404,7 @@ impl FrameUpload {
                     sampling,
                     range,
                 } => {
+                    #[cfg(test)]
                     self.encode_retained_monochrome_sprites(
                         cache,
                         scene,
@@ -403,6 +414,13 @@ impl FrameUpload {
                         *sampling,
                         &mut summary,
                     );
+                    #[cfg(not(test))]
+                    {
+                        let _ = (texture_id, sampling);
+                        for sprites in scene.monochrome_sprites.slices(range.clone()) {
+                            self.encode_monochrome_sprites(sprites, &mut summary);
+                        }
+                    }
                 }
                 PreparedSceneBatch::PolychromeSprites { range, .. } => {
                     for sprites in scene.polychrome_sprites.slices(range.clone()) {
@@ -494,6 +512,7 @@ impl FrameUpload {
                             let child_summary = self.encode_scene(
                                 cache,
                                 &blur.content,
+                                #[cfg(test)]
                                 retained_paint,
                                 &[],
                                 drawable_size,

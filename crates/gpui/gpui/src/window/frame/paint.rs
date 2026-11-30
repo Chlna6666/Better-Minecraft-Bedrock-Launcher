@@ -51,15 +51,6 @@ impl Paint {
         }
     }
 
-    /// Temporary encoder compatibility for legacy root-chunk tests.
-    /// Native layers do not depend on the old root recorder.
-    pub(crate) fn legacy_root_chunks(&self) -> &crate::window::retained::RetainedPaint {
-        #[cfg(test)]
-        { &self.retained_paint }
-        #[cfg(not(test))]
-        { &crate::window::retained::EMPTY_ROOT_CHUNKS }
-    }
-
     #[cfg(test)]
     pub(crate) fn new(
         scene: Scene,
