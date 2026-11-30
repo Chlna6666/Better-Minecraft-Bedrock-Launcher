@@ -1,7 +1,7 @@
 //! Immutable, UI-thread-owned element-state access pages. State values
 //! remain in the window's state store; only access records are shared.
 use crate::GlobalElementId;
-use std::{any::TypeId, mem, ops::Range, rc::Rc};
+use std::{any::TypeId, mem, ops::Range, rc::Rc, sync::atomic::{AtomicU64, Ordering}};
 
 type Key = (GlobalElementId, TypeId);
 type Page = Rc<Vec<Option<Key>>>;
@@ -9,9 +9,32 @@ type Page = Rc<Vec<Option<Key>>>;
 // Bound the amount of unrelated ownership retained by a shared subrange.
 const PAGE_LEN: usize = 64;
 
+static NEXT_ACCESS_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+/// Logical occurrence, independent of shared physical key pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::window) struct AccessIdentity {
+    instance: u64,
+    offset: usize,
+}
+
+impl AccessIdentity {
+    fn advance(self, len: usize) -> Self {
+        Self { offset: self.offset.checked_add(len).expect("state access offset exhausted"), ..self }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) struct AccessSpan {
+    first: AccessIdentity,
+    last: AccessIdentity,
+    len: usize,
+}
+
 #[derive(Clone)]
 struct Block {
     page: Option<Page>,
+    identity: AccessIdentity,
     start: usize,
     len: usize,
     end: usize,
@@ -21,7 +44,8 @@ impl Block {
     fn begin(&self) -> usize { self.end - self.len }
     fn slice(&self, range: Range<usize>) -> Self {
         debug_assert!(range.start >= self.begin() && range.end <= self.end);
-        Self { page: self.page.clone(), start: self.start + range.start - self.begin(),
+        Self { page: self.page.clone(), identity: self.identity.advance(range.start - self.begin()),
+            start: self.start + range.start - self.begin(),
             len: range.len(), end: range.end }
     }
     fn keys(&self, range: Range<usize>) -> &[Option<Key>] {
@@ -36,6 +60,12 @@ impl Block {
 pub(in crate::window) struct StateAccessLog {
     blocks: Vec<Block>,
     pending: Vec<Option<Key>>,
+    pending_identity: Option<AccessIdentity>,
+    // One allocation per fresh writer; offsets are never rewound on truncate.
+    next_identity: Option<AccessIdentity>,
+    // Structural edits may interleave writer instances. Ordinary builds
+    // stay ordered and can use the existing block directory for lookup.
+    unordered: bool,
     len: usize,
 }
 
@@ -44,6 +74,68 @@ impl StateAccessLog {
 
     pub(in crate::window) fn contains(&self, range: Range<usize>) -> bool {
         range.start <= range.end && range.end <= self.len
+    }
+
+    fn allocate(&mut self, len: usize) -> AccessIdentity {
+        let first = *self.next_identity.get_or_insert_with(|| {
+            let instance = NEXT_ACCESS_INSTANCE.fetch_update(
+                Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1),
+            ).expect("state access instance exhausted");
+            AccessIdentity { instance, offset: 0 }
+        });
+        self.next_identity = Some(first.advance(len));
+        first
+    }
+
+    pub(in crate::window) fn logical_identity(&self, index: usize) -> Option<AccessIdentity> {
+        if index >= self.len { return None; }
+        let pending_start = self.len - self.pending.len();
+        if index >= pending_start {
+            return Some(self.pending_identity?.advance(index - pending_start));
+        }
+        let block = &self.blocks[self.blocks.partition_point(|block| block.end <= index)];
+        Some(block.identity.advance(index - block.begin()))
+    }
+
+    pub(in crate::window) fn resolve_identity(&self, identity: AccessIdentity) -> Option<usize> {
+        let offset = |first: AccessIdentity, len: usize| {
+            if first.instance != identity.instance { return None; }
+            identity.offset.checked_sub(first.offset).filter(|&offset| offset < len)
+        };
+        if let Some(first) = self.pending_identity
+            && let Some(local) = offset(first, self.pending.len())
+        {
+            return Some(self.len - self.pending.len() + local);
+        }
+        let resolve = |block: &Block| {
+            Some(block.begin() + offset(block.identity, block.len)?)
+        };
+        if self.unordered {
+            self.blocks.iter().find_map(resolve)
+        } else {
+            let index = self.blocks.partition_point(|block| block.identity <= identity);
+            self.blocks.get(index.checked_sub(1)?).and_then(resolve)
+        }
+    }
+
+    pub(in crate::window) fn capture_span(&self, range: Range<usize>) -> Option<AccessSpan> {
+        if !self.contains(range.clone()) || range.is_empty() { return None; }
+        let first = self.logical_identity(range.start)?;
+        let last = if range.len() == 1 { first } else { self.logical_identity(range.end - 1)? };
+        Some(AccessSpan { first, last, len: range.len() })
+    }
+
+    pub(in crate::window) fn resolve_span(&self, span: AccessSpan) -> Option<Range<usize>> {
+        let start = self.resolve_identity(span.first)?;
+        let last = if span.first == span.last { start } else { self.resolve_identity(span.last)? };
+        let end = last.checked_add(1)?;
+        (end.checked_sub(start)? == span.len && span.len != 0).then_some(start..end)
+    }
+
+    /// Compare at the already certified target position, without a reverse
+    /// search of potentially interleaved writer instances.
+    pub(in crate::window) fn span_matches(&self, span: AccessSpan, range: Range<usize>) -> bool {
+        self.capture_span(range) == Some(span)
     }
 
     fn blocks_in(&self, range: Range<usize>) -> &[Block] {
@@ -101,6 +193,13 @@ impl StateAccessLog {
 
     #[inline]
     fn push_pending(&mut self, key: Option<Key>) {
+        let identity = self.allocate(1);
+        if let Some(first) = self.pending_identity
+            && first.advance(self.pending.len()) != identity
+        {
+            self.seal_pending();
+        }
+        if self.pending.is_empty() { self.pending_identity = Some(identity); }
         self.pending.push(key);
         self.len += 1;
         if self.pending.len() == PAGE_LEN { self.seal_pending(); }
@@ -110,8 +209,10 @@ impl StateAccessLog {
         if !self.pending.is_empty() { return; }
         let Some(last) = self.blocks.last() else { return; };
         let Some(page) = &last.page else { return; };
-        if last.len * 4 >= page.len() { return; }
+        if last.len * 4 >= page.len()
+            || self.next_identity != Some(last.identity.advance(last.len)) { return; }
         let last = self.blocks.pop().unwrap();
+        self.pending_identity = Some(last.identity);
         let page = last.page.unwrap();
         self.pending.extend_from_slice(&page[last.start..last.start + last.len]);
         // Existing logical entries: do not advance len.
@@ -128,7 +229,9 @@ impl StateAccessLog {
         // fragment. Capacity is at most PAGE_LEN on the normal build path.
         let pending = mem::take(&mut self.pending);
         let len = pending.len();
-        self.blocks.push(Block { page: Some(Rc::new(pending)), start: 0, len, end: self.len });
+        let identity = self.pending_identity.take().expect("nonempty pending access run");
+        self.len -= len;
+        self.append(Block { page: Some(Rc::new(pending)), identity, start: 0, len, end: self.len });
     }
 
     fn append(&mut self, mut block: Block) {
@@ -140,7 +243,9 @@ impl StateAccessLog {
                 (None, None) => true,
                 _ => false,
             };
-            if contiguous {
+            let next = last.identity.advance(last.len);
+            if next > block.identity { self.unordered = true; }
+            if contiguous && next == block.identity {
                 last.len += block.len;
                 last.end = block.end;
                 return;
@@ -153,7 +258,7 @@ impl StateAccessLog {
         assert!(source.contains(range.clone()));
         if range.is_empty() { return; }
         for block in source.blocks_in(range.clone()) {
-            let block = block.slice(range.start.max(block.begin())..range.end.min(block.end));
+            let mut block = block.slice(range.start.max(block.begin())..range.end.min(block.end));
             // A tiny fragment must not retain an almost entirely unused old
             // page. Pack it together with fresh accesses instead. Large or
             // contiguous fragments keep the zero-key-copy sharing path.
@@ -164,6 +269,7 @@ impl StateAccessLog {
                     _ => false,
                 });
             if adjacent {
+                block.identity = self.allocate(block.len);
                 self.append(block);
                 continue;
             }
@@ -176,6 +282,7 @@ impl StateAccessLog {
                 }
             } else {
                 self.seal_pending();
+                block.identity = self.allocate(block.len);
                 self.append(block);
             }
         }
@@ -200,12 +307,16 @@ impl StateAccessLog {
         }
         let mut result = Self::default();
         plan.visit_ranges(|source, range| {
-            let source = match source {
-                super::SpliceSource::Retained => self,
-                super::SpliceSource::Replacement => replacement,
+            let (source, entering) = match source {
+                super::SpliceSource::Retained => (self, false),
+                super::SpliceSource::Replacement => (replacement, true),
             };
             for block in source.blocks_in(range.clone()) {
-                result.append(block.slice(range.start.max(block.begin())..range.end.min(block.end)));
+                let mut block = block.slice(range.start.max(block.begin())..range.end.min(block.end));
+                // Replacement ranges may be repeated or refer to self.
+                // Only retained old occurrences keep their identity.
+                if entering { block.identity = result.allocate(block.len); }
+                result.append(block);
             }
         });
         debug_assert_eq!(result.len, plan.len());
@@ -226,7 +337,22 @@ impl StateAccessLog {
         let mut replacement = smallvec::SmallVec::<[Block; 3]>::new();
         let left = &self.blocks[first];
         if left.begin() < range.start { replacement.push(left.slice(left.begin()..range.start)); }
-        replacement.push(Block { page: None, start: 0, len: range.len(), end: range.end });
+        // Cancel contents, not logical coordinates. Coalesce adjacent
+        // tombstones only when their original identities are consecutive.
+        for block in &self.blocks[first..end] {
+            let mut cancelled = block.slice(range.start.max(block.begin())..range.end.min(block.end));
+            cancelled.page = None;
+            cancelled.start = 0;
+            if let Some(last) = replacement.last_mut()
+                && last.page.is_none()
+                && last.identity.advance(last.len) == cancelled.identity
+            {
+                last.len += cancelled.len;
+                last.end = cancelled.end;
+            } else {
+                replacement.push(cancelled);
+            }
+        }
         let right = &self.blocks[end - 1];
         if range.end < right.end { replacement.push(right.slice(range.end..right.end)); }
         self.blocks.splice(first..end, replacement);
@@ -240,7 +366,12 @@ impl StateAccessLog {
             .map(|block| block.slice(range.start.max(block.begin())..range.end.min(block.end)))
             .collect();
         self.cancel(range);
-        for block in blocks { self.append(block); }
+        for mut block in blocks {
+            // The original coordinates remain tombstones; the appended
+            // visits are new occurrences, not aliases of those slots.
+            block.identity = self.allocate(block.len);
+            self.append(block);
+        }
     }
 
     pub(in crate::window) fn truncate(&mut self, len: usize) {
@@ -248,8 +379,10 @@ impl StateAccessLog {
         let pending_start = self.len - self.pending.len();
         if len >= pending_start {
             self.pending.truncate(len - pending_start);
+            if self.pending.is_empty() { self.pending_identity = None; }
         } else {
             self.pending.clear();
+            self.pending_identity = None;
             self.blocks.truncate(self.blocks.partition_point(|block| block.begin() < len));
             if let Some(last) = self.blocks.last_mut() {
                 if last.end > len {
@@ -263,6 +396,9 @@ impl StateAccessLog {
 
     pub(in crate::window) fn clear(&mut self) {
         self.pending.clear();
+        self.pending_identity = None;
+        self.next_identity = None;
+        self.unordered = false;
         for block in self.blocks.drain(..) {
             if let Some(page) = block.page
                 && let Ok(mut keys) = Rc::try_unwrap(page)
@@ -422,6 +558,62 @@ mod tests {
         assert!(source.blocks.iter().all(|block| Rc::strong_count(block.page.as_ref().unwrap()) == 1));
         assert_eq!(target.keys(0..8).cloned().collect::<Vec<_>>(),
             (0..8).map(|i| key(i * PAGE_LEN)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn access_identity_survives_sealing_packing_and_cancellation() {
+        let mut source = StateAccessLog::default();
+        for i in 0..PAGE_LEN { source.push(Some(key(i))); }
+        source.freeze();
+        let mut target = StateAccessLog::default();
+        target.share(&source, 4..5);
+        let first = target.logical_identity(0).unwrap();
+        assert_ne!(source.logical_identity(4), Some(first));
+        target.push(Some(key(100)));
+        assert_eq!(target.logical_identity(0), Some(first));
+        let span = target.capture_span(0..2).unwrap();
+        target.freeze();
+        assert_eq!(target.resolve_span(span), Some(0..2));
+        assert_eq!(target.blocks.len(), 1);
+        target.cancel(0..1);
+        assert_eq!(target.resolve_identity(first), Some(0));
+        assert!(target.key(0).is_none());
+        target.move_to_end(0..2);
+        assert_eq!(target.resolve_span(span), Some(0..2));
+        assert_ne!(target.logical_identity(2), Some(first));
+        let retired = target.logical_identity(3).unwrap();
+        target.truncate(3);
+        target.push(Some(key(200)));
+        assert!(target.resolve_identity(retired).is_none());
+        target.clear();
+        target.push(Some(key(300)));
+        assert!(target.resolve_identity(first).is_none());
+    }
+
+    #[test]
+    fn splice_preserves_retained_accesses_but_not_repeated_replacement_occurrences() {
+        let mut source = StateAccessLog::default();
+        for i in 0..130 { source.push(Some(key(i))); }
+        source.freeze();
+        source.cancel(60..70);
+        let stable = source.capture_span(64..80).unwrap();
+        let retired = source.logical_identity(5).unwrap();
+        let plan = super::super::RecordSplicePlan::new(130, 130, &[
+            (5..6, 0..3), (20..20, 0..3),
+        ]).unwrap();
+        let mut next = source.with_spliced_records(&source, &plan).unwrap();
+        assert_eq!(next.resolve_span(stable), Some(69..85));
+        assert!(next.span_matches(stable, 69..85));
+        assert!(next.resolve_identity(retired).is_none());
+        assert_ne!(next.logical_identity(5), next.logical_identity(22));
+        assert_ne!(next.logical_identity(5), source.logical_identity(0));
+        for i in 0..next.len() {
+            assert_eq!(next.resolve_identity(next.logical_identity(i).unwrap()), Some(i));
+        }
+        let last = next.logical_identity(next.len() - 1).unwrap();
+        next.push(Some(key(500)));
+        next.freeze();
+        assert_eq!(next.resolve_identity(last), Some(134));
     }
 
     #[test]
