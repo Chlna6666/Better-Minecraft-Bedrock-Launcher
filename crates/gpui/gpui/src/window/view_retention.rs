@@ -325,13 +325,14 @@ impl<'a> ViewSlotSplice<'a> {
 }
 
 /// Joint structural ownership of View slots and Scene fragments. Native
-/// paint/prepaint, dependency and layout claims are separate admission
-/// obligations of the caller. Neither half is adopted during preparation.
+/// paint side streams, prepaint, dependency and layout claims remain
+/// admission obligations of the caller. Root scene coordinates are part
+/// of this candidate. Neither half is adopted during preparation.
 #[allow(dead_code)]
 pub(super) struct ViewStructureSplice<'a> {
     slots: ViewSlotSplice<'a>,
     fragments: super::frame::SegmentSplice<'a>,
-    fragment_ranges: Vec<(usize, Range<usize>)>,
+    coordinates: Vec<(usize, Range<usize>, Range<usize>)>,
 }
 
 #[allow(dead_code)]
@@ -358,7 +359,7 @@ impl<'a> ViewStructureSplice<'a> {
             slots.retained_range(*slot..slot.checked_add(1)?)?;
         }
         let slot_candidate = ViewSlotSplice::prepare(old, replacement, slots, slot_ancestors)?;
-        let mut fragment_ranges = Vec::new();
+        let mut coordinates = Vec::new();
         let mut valid = true;
         let mut position = 0;
         slots.visit_ranges(|source, range| {
@@ -411,12 +412,32 @@ impl<'a> ViewStructureSplice<'a> {
                         valid = false;
                         return;
                     }
-                    if projected != *descendants {
-                        if fragment_ranges.try_reserve(1).is_err() {
+                    let source_scene = record.paint_range.start.scene_index..record.paint_range.end.scene_index;
+                    // A root View's own fragment is the authoritative
+                    // operation range proof. Never reinterpret a captured
+                    // source-local range as a root marker.
+                    let projected_scene = if retained {
+                        if let Some(own) = own {
+                            let enclosing = enclosing_fragments
+                                .binary_search_by_key(&descendants.end, |(index, _, _)| *index)
+                                .ok().map(|i| (&enclosing_fragments[i].1, enclosing_fragments[i].2));
+                            super::frame::project_retained_segment(own, scene, enclosing)
+                        } else {
+                            scene.retained_span(source_scene.clone())
+                        }
+                    } else {
+                        scene.replacement_span(source_scene.clone())
+                    };
+                    let Some(projected_scene) = projected_scene else {
+                        valid = false;
+                        return;
+                    };
+                    if projected != *descendants || projected_scene != source_scene {
+                        if coordinates.try_reserve(1).is_err() {
                             valid = false;
                             return;
                         }
-                        fragment_ranges.push((position, projected));
+                        coordinates.push((position, projected, projected_scene));
                     }
                 }
                 position += 1;
@@ -426,7 +447,7 @@ impl<'a> ViewStructureSplice<'a> {
         let fragment_candidate = super::frame::SegmentSplice::prepare_scoped(
             old, replacement, fragments, scene, enclosing_fragments,
         )?;
-        Some(Self { slots: slot_candidate, fragments: fragment_candidate, fragment_ranges })
+        Some(Self { slots: slot_candidate, fragments: fragment_candidate, coordinates })
     }
 
     /// Call only after all native coordinates and dependency/layout leases
@@ -436,9 +457,12 @@ impl<'a> ViewStructureSplice<'a> {
     ) -> (Vec<ViewRecordSlot>, Vec<RetainedSceneSegment>) {
         let retired_slots = self.slots.adopt(old, replacement);
         let retired_fragments = self.fragments.adopt(old, replacement);
-        for (slot, range) in self.fragment_ranges {
-            old.view_retention_records[slot].record.as_mut()
-                .expect("validated view fragment coordinates").scene_segments = range;
+        for (slot, fragments, scene) in self.coordinates {
+            let record = old.view_retention_records[slot].record.as_mut()
+                .expect("validated view fragment coordinates");
+            record.scene_segments = fragments;
+            record.paint_range.start.scene_index = scene.start;
+            record.paint_range.end.scene_index = scene.end;
         }
         (retired_slots, retired_fragments)
     }
@@ -724,8 +748,8 @@ mod boundary_update_tests {
         assert_eq!(old.retained_scene_segments.len(), 3);
         let candidate = ViewStructureSplice::prepare(&mut old, &replacement,
             &slots, &fragments, &scene, &[(0, 0..1)], &[(0, 0..1)], &[(1, 0..1, bounds)]).unwrap();
-        // The outer transaction is responsible for native paint, layout
-        // and dependency coordinates; this test isolates structural slots.
+        // The outer transaction is responsible for non-scene side streams,
+        // layout and dependencies; this test isolates root structure.
         let (retired_slots, retired_fragments) = candidate.adopt(&mut old, &mut replacement);
         assert_eq!(retired_slots.len(), 1);
         assert_eq!(retired_fragments.len(), 1);
@@ -733,7 +757,10 @@ mod boundary_update_tests {
         let parent = old.view_retention_records[0].record.as_ref().unwrap();
         assert_eq!(parent.nested, 1..3);
         assert_eq!(parent.scene_segments, 0..2);
-        assert_eq!(old.view_retention_records[3].record.as_ref().unwrap().scene_segments, 3..3);
+        assert_eq!(parent.paint_range.start.scene_index..parent.paint_range.end.scene_index, 0..3);
+        let sibling = old.view_retention_records[3].record.as_ref().unwrap();
+        assert_eq!(sibling.scene_segments, 3..3);
+        assert_eq!(sibling.paint_range.start.scene_index..sibling.paint_range.end.scene_index, 3..4);
         assert_eq!(old.retained_scene_segments[2].scene_range, 0..3);
         assert_eq!(old.retained_scene_segments[3].scene_range, 3..4);
         assert_eq!(old.view_retentions[&9], 3);
