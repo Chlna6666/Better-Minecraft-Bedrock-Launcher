@@ -617,11 +617,12 @@ impl Window {
         // source-local range and leave the enclosing root bounds scope
         // untouched until the actual placement is emitted.
         if self.invalidator.phase() == DrawPhase::Paint
-            && let Some(start) = self.next_frame.painter.scroll_capture_index()
+            && self.next_frame.painter.scroll_capture_index().is_some()
         {
             let retention_key = self.paint_layout_key;
+            let slot = self.next_frame.painter.begin_scroll_view(id, retention_key);
             let result = f(self);
-            self.next_frame.painter.record_scroll_view(id, start, retention_key);
+            self.next_frame.painter.end_scroll_view(slot);
             self.rendered_entity_stack.pop();
             return result;
         }

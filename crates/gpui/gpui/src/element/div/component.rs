@@ -84,7 +84,9 @@ impl Div {
 
     /// All coordinates and clips emitted by these built-in children can be
     /// projected from an overscanned row into its actual viewport.
-    pub(crate) fn can_capture_scrolling_subtree(&mut self, capture: ScrollCapture) -> bool {
+    pub(crate) fn can_capture_scrolling_subtree(
+        &mut self, capture: ScrollCapture, allow_built_views: bool,
+    ) -> bool {
         let base = &self.interactivity.base_style;
         let descendants = if capture == ScrollCapture::RoundedViewport && clips_content(base) {
             ScrollCapture::ClippedRow
@@ -98,7 +100,8 @@ impl Div {
             && capture_style(base, capture)
             && self.interactivity.hover_style.as_deref().is_none_or(|style| capture_style(style, capture))
             && self.interactivity.active_style.as_deref().is_none_or(|style| capture_style(style, capture))
-            && self.children.iter_mut().all(|child| child.can_capture_scrolling_subtree(descendants))
+            && self.children.iter_mut().all(|child|
+                child.can_capture_scrolling_subtree_with_views(descendants, allow_built_views))
     }
 
     /// Animate this leaf decoration's top/bottom presentation offsets in logical pixels.

@@ -109,11 +109,22 @@ impl Painter {
         self.scroll_capture.as_ref().map(|capture| capture.operations.len())
     }
 
-    pub(crate) fn record_scroll_view(&mut self, owner: EntityId, start: usize, retention_key: Option<u64>) {
+    /// Reserve at entry, so captured View order matches actual prepaint
+    /// reservations even for nested views with identical operation ranges.
+    pub(crate) fn begin_scroll_view(&mut self, owner: EntityId, retention_key: Option<u64>) -> usize {
+        let capture = self.scroll_capture.as_mut().expect("active scroll capture");
+        let index = capture.views.len();
+        let start = capture.operations.len();
+        capture.views.push(CapturedViewRange { owner, operations: start..start, retention_key });
+        index
+    }
+
+    pub(crate) fn end_scroll_view(&mut self, index: usize) {
         let capture = self.scroll_capture.as_mut().expect("active scroll capture");
         let end = capture.operations.len();
-        debug_assert!(start <= end);
-        capture.views.push(CapturedViewRange { owner, operations: start..end, retention_key });
+        let view = &mut capture.views[index];
+        debug_assert!(view.operations.start <= end);
+        view.operations.end = end;
     }
 
     /// An image can be evicted while its element is still being captured.

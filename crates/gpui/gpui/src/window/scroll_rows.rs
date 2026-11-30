@@ -2972,8 +2972,8 @@ impl Window {
     ) -> Option<AnyElement> {
         let ordinary_capture = plan.can_capture(&mut item);
         // Do not speculatively prepaint an opaque Entity outside the
-        // visible range. The initial runtime domain is a direct leaf View
-        // in a versioned, non-buffered uniform list.
+        // visible range. A direct built View subtree in a versioned,
+        // non-buffered uniform list may qualify after actual prepaint.
         let view_candidate = !ordinary_capture && visible.contains(&row)
             && plan.buffered_visible.is_none() && plan.row_revision.is_some()
             && matches!(plan.context.identity, RowListIdentity::Uniform(..))
@@ -3195,23 +3195,22 @@ impl Window {
                 if buffered || !experimental_row_boundary_enabled() {
                     return Err(Outcome::NestedRetention);
                 }
-                let mut slots = record.content.captured_view_slots();
-                let (_, child) = slots.next().ok_or(Outcome::NestedRetention)?;
-                if slots.next().is_some() || child == owner
-                    || !frame.dispatch_tree.view_path_reversed(child).any(|id| id == owner)
-                {
-                    return Err(Outcome::NestedRetention);
+                let mut count = 0;
+                for (_, child) in record.content.captured_view_slots() {
+                    if child == owner
+                        || !frame.dispatch_tree.view_path_reversed(child).any(|id| id == owner)
+                    { return Err(Outcome::NestedRetention); }
+                    let index = frame.retained_scene_index.get(&child)
+                        .and_then(|entry| entry.single_position()).ok_or(Outcome::Damage)?;
+                    let fragment = &frame.retained_scene_segments[index];
+                    if fragment.scene_range != (marker..marker + 1)
+                        || fragment.bounds != old.visual_bounds()
+                        || placement.visual_bounds().is_empty()
+                    { return Err(Outcome::Damage); }
+                    entity_damage.push((index, placement.visual_bounds()));
+                    count += 1;
                 }
-                let index = frame.retained_scene_index.get(&child)
-                    .and_then(|entry| entry.single_position()).ok_or(Outcome::Damage)?;
-                let fragment = &frame.retained_scene_segments[index];
-                if fragment.scene_range != (marker..marker + 1)
-                    || fragment.bounds != old.visual_bounds()
-                    || placement.visual_bounds().is_empty()
-                {
-                    return Err(Outcome::Damage);
-                }
-                entity_damage.push((index, placement.visual_bounds()));
+                if count == 0 { return Err(Outcome::NestedRetention); }
             }
             for bounds in [old.visual_bounds(), placement.visual_bounds()] {
                 if !bounds.is_empty() {
@@ -3502,18 +3501,19 @@ impl Window {
         self.remember_scroll_row(plan, row, prepaint, paint, content, mouse_geometry_stale);
     }
 
-    /// The direct leaf owns the whole row projection. Publish damage in
-    /// root coordinates using the emitted range, not its source-local
-    /// operation indices. This is a damage fragment, not a View replay proof.
+    /// All captured owners refer to the one root marker. A whole-row
+    /// damage projection is conservative for a nested child, but does not
+    /// copy content or invent root View replay coordinates.
     fn publish_captured_row_damage(&mut self, content: &ScrollPaint, paint: &Range<PaintIndex>) {
-        let mut slots = content.captured_view_slots();
-        let Some((_, owner)) = slots.next() else { return; };
-        if slots.next().is_some() { return; }
+        if !content.has_captured_views() { return; }
         let range = paint.start.scene_index..paint.end.scene_index;
         if range.is_empty() { return; }
         if let Some(bounds) = self.next_frame.scene().bounds_for_range(range.clone()) {
             self.fold_view_bounds(range.clone(), Some(bounds));
-            self.next_frame.push_retained_scene_segment(super::RetainedSceneSegment::new(owner, bounds, range));
+            for (_, owner) in content.captured_view_slots() {
+                self.next_frame.push_retained_scene_segment(super::RetainedSceneSegment::new(
+                    owner, bounds, range.clone()));
+            }
         }
     }
 

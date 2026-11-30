@@ -198,11 +198,25 @@ impl AnyElement {
     }
 
     pub(crate) fn can_capture_scrolling_subtree(&mut self, capture: ScrollCapture) -> bool {
+        self.can_capture_scrolling_subtree_with_views(capture, false)
+    }
+
+    /// Only the explicitly admitted, already-prepainted visible Entity
+    /// row path may descend through built Views. Ordinary buffering and
+    /// opaque pre-layout Elements keep the original whitelist.
+    pub(crate) fn can_capture_scrolling_subtree_with_views(
+        &mut self, capture: ScrollCapture, allow_built_views: bool,
+    ) -> bool {
+        if allow_built_views && capture == ScrollCapture::Row {
+            if let Some(layout) = self.0.built_view_layout() {
+                return layout.can_capture_row_view();
+            }
+        }
         let element = self.0.inner_element();
         if let Some(div) = element.downcast_mut::<crate::Div>() {
-            div.can_capture_scrolling_subtree(capture)
+            div.can_capture_scrolling_subtree(capture, allow_built_views)
         } else if let Some(div) = element.downcast_mut::<crate::Stateful<crate::Div>>() {
-            div.element.can_capture_scrolling_subtree(capture)
+            div.element.can_capture_scrolling_subtree(capture, allow_built_views)
         } else if let Some(canvas) = element.downcast_mut::<crate::Canvas<()>>() {
             canvas.can_capture_scrolling_subtree(capture)
         } else {
