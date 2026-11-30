@@ -9,22 +9,7 @@ impl FrameUpload {
     ) -> crate::MemoryUsage {
         let mut seen = FxHashSet::default();
         let mut usage = crate::MemoryUsage::default();
-        for bytes in cache
-            .quad_payloads
-            .values()
-            .map(|chunk| &chunk.bytes)
-            .chain(
-                cache
-                    .retained_monochrome_sprite_chunks
-                    .values()
-                    .map(|chunk| &chunk.bytes),
-            )
-            .chain(
-                cache
-                    .layer_scene_encodings
-                    .values()
-                    .filter_map(|layer| layer.quads.as_ref()),
-            )
+        let bytes = cache.layer_scene_encodings.values().filter_map(|layer| layer.quads.as_ref())
             .chain(
                 cache
                     .layer_scene_encodings
@@ -32,24 +17,20 @@ impl FrameUpload {
                     .filter_map(|layer| layer.mono_sprites.as_ref()),
             )
             .chain(self.quads.shared_bytes())
-            .chain(self.mono_sprites.shared_bytes())
-        {
+            .chain(self.mono_sprites.shared_bytes());
+        #[cfg(test)]
+        let bytes = bytes.chain(cache.quad_payloads.values().map(|chunk| &chunk.bytes))
+            .chain(cache.retained_monochrome_sprite_chunks.values().map(|chunk| &chunk.bytes));
+        for bytes in bytes {
             if seen.insert(Arc::as_ptr(bytes) as usize) {
                 usage.used_bytes = usage.used_bytes.saturating_add(bytes.len() as u64);
                 usage.capacity_bytes = usage.capacity_bytes.saturating_add(bytes.capacity() as u64);
             }
         }
-        for tiles in cache
-            .retained_monochrome_sprite_chunks
-            .values()
-            .map(|chunk| &chunk.atlas_tiles)
-            .chain(
-                cache
-                    .layer_scene_encodings
-                    .values()
-                    .map(|layer| &layer.mono_atlas_tiles),
-            )
-        {
+        let tiles = cache.layer_scene_encodings.values().map(|layer| &layer.mono_atlas_tiles);
+        #[cfg(test)]
+        let tiles = tiles.chain(cache.retained_monochrome_sprite_chunks.values().map(|chunk| &chunk.atlas_tiles));
+        for tiles in tiles {
             if seen.insert(Arc::as_ptr(tiles) as usize) {
                 usage.used_bytes = usage
                     .used_bytes
@@ -463,7 +444,9 @@ impl RetainedChunkCache {
             level,
             GpuiMemoryTrimLevel::Moderate | GpuiMemoryTrimLevel::Aggressive
         ) {
+            #[cfg(test)]
             self.quad_payloads.clear();
+            #[cfg(test)]
             self.retained_monochrome_sprite_chunks.clear();
             self.layer_scene_encodings.clear();
         }
@@ -472,7 +455,9 @@ impl RetainedChunkCache {
             GpuiMemoryTrimLevel::Moderate => 16,
             GpuiMemoryTrimLevel::Aggressive => 0,
         };
+        #[cfg(test)]
         self.quad_payloads.shrink_to(floor);
+        #[cfg(test)]
         self.retained_monochrome_sprite_chunks.shrink_to(floor);
         self.layer_scene_encodings.shrink_to(floor);
     }

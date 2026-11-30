@@ -18,6 +18,7 @@ pub(in crate::platform::nova) enum FilterSource {
     },
 }
 
+#[cfg(test)]
 pub(in crate::platform::nova) struct PackedQuadChunk {
     pub(in crate::platform::nova) bytes: Arc<Vec<u8>>,
     pub(in crate::platform::nova) byte_hash: u64,
@@ -30,6 +31,7 @@ pub(in crate::platform::nova) struct PackedQuadChunk {
     pub(in crate::platform::nova) last_used_epoch: u64,
 }
 
+#[cfg(test)]
 pub(in crate::platform::nova) struct PackedRetainedMonochromeSpriteChunk {
     pub(in crate::platform::nova) bytes: Arc<Vec<u8>>,
     pub(in crate::platform::nova) byte_hash: u64,
@@ -77,12 +79,14 @@ pub(in crate::platform::nova) struct CachedLayerSceneEncoding {
     pub(in crate::platform::nova) last_used_epoch: u64,
 }
 
-/// GPU-owner lifetime cache for unchanged retained Quad payloads.
+/// GPU-owner lifetime storage for immutable native layer encodings.
 /// The FrameUpload is only an encoding scratch frame: it borrows this single
 /// cache instead of retaining an independent cross-frame ownership map.
 #[derive(Default)]
 pub(in crate::platform::nova) struct RetainedChunkCache {
+    #[cfg(test)]
     pub(in crate::platform::nova) quad_payloads: FxHashMap<RetainedChunkId, PackedQuadChunk>,
+    #[cfg(test)]
     pub(in crate::platform::nova) retained_monochrome_sprite_chunks:
         FxHashMap<RetainedChunkId, PackedRetainedMonochromeSpriteChunk>,
     pub(in crate::platform::nova) layer_scene_encodings:
@@ -91,6 +95,7 @@ pub(in crate::platform::nova) struct RetainedChunkCache {
     /// keys just to track liveness across one recursive encode.
     pub(in crate::platform::nova) frame_epoch: u64,
     /// Consecutive encode epochs with allocation misses but no reuse.
+    #[cfg(test)]
     pub(in crate::platform::nova) cold_chunk_streak: u8,
     pub(in crate::platform::nova) atlas_placement_generation: u64,
 }

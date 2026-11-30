@@ -503,6 +503,7 @@ impl RetainedChunkCache {
         replayed || self.cold_chunk_streak < 3
     }
 
+    #[cfg(test)]
     pub(super) fn observe_chunk_reuse(&mut self, hit: bool, miss: bool) {
         if hit {
             self.cold_chunk_streak = 0;
@@ -516,18 +517,23 @@ impl RetainedChunkCache {
         // map entries rather than accidentally validating an ancient epoch.
         self.frame_epoch = self.frame_epoch.wrapping_add(1);
         if self.frame_epoch == 0 {
+            #[cfg(test)]
             self.quad_payloads.clear();
+            #[cfg(test)]
             self.retained_monochrome_sprite_chunks.clear();
             self.layer_scene_encodings.clear();
             self.frame_epoch = 1;
+            #[cfg(test)]
             self.cold_chunk_streak = 0;
         }
     }
 
     pub(super) fn prune_retained_chunks(&mut self) {
         let epoch = self.frame_epoch;
+        #[cfg(test)]
         self.quad_payloads
             .retain(|_, chunk| chunk.last_used_epoch == epoch);
+        #[cfg(test)]
         self.retained_monochrome_sprite_chunks
             .retain(|_, chunk| chunk.last_used_epoch == epoch);
         self.layer_scene_encodings

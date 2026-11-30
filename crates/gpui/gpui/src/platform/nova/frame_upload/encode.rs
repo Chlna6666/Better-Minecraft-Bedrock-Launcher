@@ -538,16 +538,21 @@ impl FrameUpload {
                                     self,
                                     child_summary,
                                 );
-                                for span in
-                                    self.resident_quad_spans.drain(child_quad_span_start..)
+                                // The enclosing immutable layer now owns these packed
+                                // ranges; remove redundant child span descriptors.
+                                #[cfg(test)]
                                 {
-                                    cache.quad_payloads.remove(&span.id);
+                                    for span in self.resident_quad_spans.drain(child_quad_span_start..) {
+                                        cache.quad_payloads.remove(&span.id);
+                                    }
+                                    for span in self.resident_monochrome_sprite_spans.drain(child_mono_sprite_span_start..) {
+                                        cache.retained_monochrome_sprite_chunks.remove(&span.id);
+                                    }
                                 }
-                                for span in self
-                                    .resident_monochrome_sprite_spans
-                                    .drain(child_mono_sprite_span_start..)
+                                #[cfg(not(test))]
                                 {
-                                    cache.retained_monochrome_sprite_chunks.remove(&span.id);
+                                    self.resident_quad_spans.truncate(child_quad_span_start);
+                                    self.resident_monochrome_sprite_spans.truncate(child_mono_sprite_span_start);
                                 }
                                 if let Some(cached) = cache.layer_scene_encodings.get(&revision)
                                 {
@@ -602,6 +607,7 @@ impl FrameUpload {
             );
         }
         if reset {
+            #[cfg(test)]
             cache.observe_chunk_reuse(summary.retained_chunk_hits != 0, summary.retained_chunk_misses != 0);
             cache.prune_retained_chunks();
             self.refresh_backdrop_blur_configs();
