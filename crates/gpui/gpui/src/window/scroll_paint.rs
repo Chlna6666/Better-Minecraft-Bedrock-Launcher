@@ -152,6 +152,11 @@ impl Window {
 }
 
 impl ScrollPaint {
+    #[cfg(test)]
+    pub(super) fn empty_fixture() -> Arc<Self> {
+        Arc::new(Self::new(Point::default(), Bounds::default(), Operations::default()))
+    }
+
     fn new(origin: Point<Pixels>, coverage: Bounds<ScaledPixels>, mut operations: Operations) -> Self {
         operations.finish();
         // Qualify once, not on each scrolled frame or GPU owner request.

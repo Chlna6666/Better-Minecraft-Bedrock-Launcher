@@ -14,7 +14,9 @@ use std::{any::TypeId, cell::{Cell, RefCell}, collections::VecDeque, ops::Range,
 use super::lifecycle::{RowNotification, WindowInvalidator};
 use super::scroll_dependencies::{MountedScrollSource, ScrollOffset};
 use super::scroll_paint::ScrollPlacement;
-use super::view_retention::{RetainedPaintRange, RetainedPrepaintRange};
+use super::view_retention::{RetainedPaintRange, RetainedPrepaintRange, ViewCoverage, ViewEnvelope, ViewStructureSplice};
+use super::frame::{RecordPages, RecordSpan, RecordSplicePlan};
+use super::native_occurrences::OccurrenceId;
 use crate::diagnostics::scroll_placement::Outcome;
 
 #[derive(Clone)]
@@ -30,6 +32,8 @@ struct RowPlacementBinding {
     buffered: bool,
     row_revision: Option<RowRevision>,
     proof: Option<Rc<RowPlacementTopology>>,
+    // Lazy proof of the existing captured membership run, not a second row index.
+    boundary_coverage: RefCell<Option<Rc<RowBoundaryCoverage>>>,
     builder: Option<UniformRowBuilder>,
 }
 
@@ -56,7 +60,7 @@ struct UniformRowBuilder {
     renderer: UniformRowRenderer,
     context: Rc<ListContext>,
     layout_parent: u64,
-    dispatch_parent: crate::DispatchNodeId,
+    dispatch_parent: OccurrenceId,
     // The factory runs before the list's row-specific mask is pushed.
     // Preserve that scope separately from the clipped row context.
     application_prefix: GlobalElementId,
@@ -1150,7 +1154,7 @@ impl RowPlan {
                 owner: self.context.owner, revision: self.revision,
                 buffered: proof.buffered(),
                 source: RowPlacementSource::Variable(proof), sampled, visible, captured,
-                row_revision: None, proof: None, builder: None,
+                row_revision: None, proof: None, boundary_coverage: RefCell::default(), builder: None,
             });
         }
     }
@@ -1204,7 +1208,7 @@ impl RowPlan {
     }
 }
 
-pub(crate) struct RowPrepaint<R = Range<PrepaintStateIndex>> {
+pub(crate) struct RowPrepaint<R = Range<PrepaintStateIndex>, V = Range<usize>> {
     pub(crate) row_revision: u64,
     /// No nested input clip or visual transform changed during capture.
     pub(crate) fixed_input_clip: bool,
@@ -1212,7 +1216,7 @@ pub(crate) struct RowPrepaint<R = Range<PrepaintStateIndex>> {
     pub(crate) records: R,
     /// Native reservation interval from this row's actual prepaint.
     /// Empty when no captured View ownership can be published.
-    pub(crate) view_slots: Range<usize>,
+    pub(crate) view_slots: V,
     pub(crate) reads: RenderDependencies,
     pub(crate) validation: StateReadValidation,
     /// Native layout ownership is optional: ordinary paint replay remains
@@ -1224,7 +1228,7 @@ struct RowRecord {
     revision: u64,
     notification_epoch: u64,
     context: Rc<ListContext>,
-    prepaint: RowPrepaint<RetainedPrepaintRange>,
+    prepaint: RowPrepaint<RetainedPrepaintRange, Option<RecordSpan>>,
     paint: RetainedPaintRange,
     content: Arc<ScrollPaint>,
     mouse_geometry_stale: bool,
@@ -1318,7 +1322,7 @@ struct BoundaryRowUpdate {
 
 struct BoundaryRowAdoption {
     bindings: Vec<(u64, usize, RowPlacementBinding)>,
-    sibling_bindings: Vec<(u64, Option<crate::DispatchNodeId>)>,
+    sibling_bindings: Vec<u64>,
     updates: Vec<BoundaryRowUpdate>,
     retired_keys: Vec<RowKey>,
     retired: Vec<RowRecord>,
@@ -1327,7 +1331,8 @@ struct BoundaryRowAdoption {
 impl BoundaryRowAdoption {
     /// Move only entered/retired row owners; kept records remain in the
     /// existing map. Their content and dependency allocation stay intact.
-    fn adopt(mut self, old: &mut ScrollRows, replacement: &mut ScrollRows, now: u64) -> Vec<RowRecord> {
+    fn adopt(mut self, old: &mut ScrollRows, replacement: &mut ScrollRows,
+        slots: &RecordPages<super::view_retention::ViewRecordSlot>, now: u64) -> Vec<RowRecord> {
         let routing = old.notification_routing.get_mut();
         let mut oldest_entered = None::<u64>;
         for key in self.retired_keys {
@@ -1360,7 +1365,9 @@ impl BoundaryRowAdoption {
             };
             row.move_origin(update.origin);
             if row.prepaint.records != update.prepaint { row.prepaint.records = update.prepaint; }
-            row.prepaint.view_slots = update.view_slots;
+            row.prepaint.view_slots = if update.view_slots.is_empty() { None } else {
+                Some(RecordSpan::capture(slots, update.view_slots).expect("validated row reservation"))
+            };
             if row.paint != update.paint { row.paint = update.paint; }
         }
         old.oldest_notification_epoch = routing.finish_boundary_notifications(
@@ -1374,19 +1381,85 @@ impl BoundaryRowAdoption {
             run.end = binding.captured.end;
             old.row_placements.insert(key, binding);
         }
-        for (key, parent) in self.sibling_bindings {
+        for key in self.sibling_bindings {
             let binding = old.row_placements.get_mut(&key).expect("validated sibling binding");
+            // The placement topology still contains transient absolute slot
+            // positions; its lifetime ends at a structural boundary.
             binding.proof = None;
-            if let Some(parent) = parent {
-                binding.builder.as_mut().expect("validated sibling builder").dispatch_parent = parent;
-            }
         }
         old.changed_rows.clear();
         self.retired
     }
 }
 
+/// Derived coverage of a complete native membership run. The existing
+/// RowPlacementBinding owns the proof; no row keys or payloads are copied.
+/// Relative identities keep it valid across qualified sibling publications.
+struct RowBoundaryCoverage {
+    phases: ViewCoverage,
+    slots: Option<RecordSpan>,
+}
+
+impl RowBoundaryCoverage {
+    fn capture(frame: &super::Frame, run: RowRun, text: TextAccessContext<'_>) -> Option<Self> {
+        let mut envelope = None;
+        let mut slots: Option<Range<usize>> = None;
+        for row in run.start..run.end {
+            let record = frame.scroll_rows.rows.get(&(run.list, row))?;
+            let pre = record.prepaint.records.resolve(&frame.accessed_element_states,
+                &frame.hitboxes, &frame.dispatch_tree, text)?;
+            let paint = record.paint.resolve(frame.scene(), &frame.accessed_element_states,
+                &frame.mouse_listeners, text)?;
+            // A row proof must not conceal malformed individual ranges.
+            let valid = |start: usize, end: usize, limit: usize| start <= end && end <= limit;
+            if !valid(pre.start.hitboxes_index, pre.end.hitboxes_index, frame.hitboxes.len())
+                || !valid(pre.start.dispatch_tree_index, pre.end.dispatch_tree_index, frame.dispatch_tree.len())
+                || !valid(paint.start.scene_index, paint.end.scene_index, frame.scene().len())
+                || !valid(paint.start.input_handlers_index, paint.end.input_handlers_index, frame.input_handlers.len())
+            { return None; }
+            ViewEnvelope::include(&mut envelope, ViewEnvelope { pre, paint, layout: None })?;
+            let range = record.view_slot_range(frame)?;
+            if !range.is_empty() {
+                if let Some(slots) = &mut slots {
+                    slots.start = slots.start.min(range.start);
+                    slots.end = slots.end.max(range.end);
+                } else { slots = Some(range); }
+            }
+        }
+        Some(Self {
+            phases: ViewCoverage::capture(frame, text, envelope?)?,
+            slots: match slots {
+                Some(range) => Some(RecordSpan::capture(&frame.view_retention_records, range)?),
+                None => None,
+            },
+        })
+    }
+
+    fn preserved(&self, old: &super::Frame, candidate: &super::frame::BoundaryRecordCandidate<'_>,
+        maps: &super::frame::BoundaryIndexSplices<'_>, text: TextAccessContext<'_>,
+        structure: Option<(&ViewStructureSplice<'_>, &RecordSplicePlan)>,
+    ) -> Option<()> {
+        self.phases.preserved(old, &candidate.paint.scene, candidate.state_access(old),
+            candidate.mouse_listeners(old), &candidate.hitboxes, candidate.dispatch.tree(),
+            maps, text, &[])?;
+        if let Some(span) = &self.slots {
+            let range = span.resolve(&old.view_retention_records)?;
+            if let Some((candidate, plan)) = structure {
+                if !candidate.preserves_row_slots(range, plan) { return None; }
+            }
+        }
+        Some(())
+    }
+}
+
 impl RowRecord {
+    fn view_slot_range(&self, frame: &super::Frame) -> Option<Range<usize>> {
+        match &self.prepaint.view_slots {
+            Some(span) => span.resolve(&frame.view_retention_records),
+            None => Some(0..0),
+        }
+    }
+
     fn move_origin(&mut self, origin: Point<Pixels>) {
         if self.prepaint.origin != origin && self.paint.has_mouse_listeners() {
             self.mouse_geometry_stale = true;
@@ -1463,7 +1536,7 @@ impl RowRecord {
         if !self.hitbox_span(frame)?.is_empty() || self.paint.has_mouse_listeners()
         { return None; }
         let mut owners = SmallVec::<[crate::EntityId; 4]>::new();
-        let slots = self.prepaint.view_slots.clone();
+        let slots = self.view_slot_range(frame)?;
         if !frame.view_retention_records.contains_range(&slots) || !matches_captured_reservations(
             frame.view_retention_records.range(slots.clone()), self.content.captured_view_slots(),
         ) { return None; }
@@ -1621,6 +1694,7 @@ impl Window {
             binding.visible = membership.visible.clone();
             binding.captured = membership.captured.clone();
             binding.proof = None;
+            *binding.boundary_coverage.get_mut() = None;
             let mut plan = RowPlan {
                 key, revision: epoch.content, notification_epoch,
                 placement_only: true, allow_reuse: false,
@@ -2122,8 +2196,12 @@ impl Window {
             state_prepaint_edits: Some(state_split), mouse: &mouse, ime: &ime,
             text: Some((generation, &lines, &wrapped)), text_prepaint_edits: Some((line_split, wrapped_split)),
         };
-        let attachments: Vec<_> = scratch.iter().filter_map(|(_, builder, anchor, _, _)|
-            anchor.map(|anchor| (Some(anchor), builder.dispatch_parent))).collect();
+        let mut attachments = Vec::new();
+        for (_, builder, anchor, _, _) in &scratch {
+            if let Some(anchor) = *anchor {
+                attachments.push((Some(anchor), old.dispatch_tree.resolve_node_identity(builder.dispatch_parent)?));
+            }
+        }
         let input_domains: Vec<_> = boundaries.iter().zip(&all_domain_edits).map(|(boundary, edits)|
             super::frame::RowInputDomain {
                 owner: boundary.key, hitboxes: boundary.hitboxes.clone(), edits: edits.hitboxes.clone(),
@@ -2299,24 +2377,26 @@ impl Window {
                 paint_end.line_layout_index = paint_text.end;
                 let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old), candidate.mouse_listeners(old), text, paint_start..paint_end)?;
                 let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), &candidate.hitboxes, candidate.dispatch.tree(), text, start..end)?;
-                // A stable row's root rank may shift without changing
-                // any stored coordinate. Structural slot adoption still
-                // needs the rows owning nonempty reservation intervals.
+                // Only rows in the changed domain need explicit slot
+                // checkpoint projection. Sibling domains use relative spans.
                 if entering || origin != record.prepaint.origin
                     || prepaint != record.prepaint.records || paint != record.paint
-                    || (structural_leaf && !record.prepaint.view_slots.is_empty())
+                    || (structural_leaf && record.prepaint.view_slots.is_some())
                 {
+                    let view_slots = record.view_slot_range(if entering { fresh } else { old })?;
                     updates.push(BoundaryRowUpdate { key: row_key, origin, prepaint,
-                        paint, view_slots: record.prepaint.view_slots.clone(), fresh_claims });
+                        paint, view_slots, fresh_claims });
                 }
             }
             if dispatch_cursor != dispatch_domain.end || hitbox_cursor != hitbox_domain.end || mouse_cursor != mouse_domain.end
                 || prepaint_state_cursor != prepaint_state_domain.end || paint_state_cursor != paint_state_domain.end
             { return None; }
             if text_cursors != text_targets.clone().map(|streams| streams.map(|span| span.end)) { return None; }
-            let parent_index = builder.dispatch_parent.0;
-            binding.builder.as_mut()?.dispatch_parent = crate::DispatchNodeId(
-                dispatch.retained_range(parent_index..parent_index.checked_add(1)?)?.start);
+            let parent_index = old.dispatch_tree.resolve_node_identity(builder.dispatch_parent)?.0;
+            let mapped_parent = dispatch.retained_range(parent_index..parent_index.checked_add(1)?)?.start;
+            if candidate.dispatch.tree().resolve_node_identity(builder.dispatch_parent)?.0 != mapped_parent {
+                return None;
+            }
             retired_keys.extend(membership.delta.exited.iter().cloned().flatten().map(|row| (key, row)));
             let membership_slot = old.scroll_rows.membership.single_run(key)?.0;
             let domain_damage = domain_damage?;
@@ -2353,39 +2433,6 @@ impl Window {
         }
         candidate.prepare_view_records(old, fresh, &maps, self.layout_engine.as_ref()?, &view_domains, structural_leaf, text)?;
         let retired = Vec::with_capacity(retired_keys.len());
-        // Every other captured row retains its content and layout claims.
-        // The structural edit may nevertheless relocate its native frame
-        // coordinates. Empty checkpoints at ambiguous insertions reject
-        // the whole candidate rather than silently misbind a sibling.
-        for (&row_key, record) in &old.scroll_rows.rows {
-            if bindings.iter().any(|(key, _, _)| *key == row_key.0) { continue; }
-            let source_prepaint = record.prepaint.records.resolve(&old.accessed_element_states, &old.hitboxes, &old.dispatch_tree, text.with_source(TextAccessSource::Committed))?;
-            let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), &candidate.hitboxes, candidate.dispatch.tree(), text, maps.retained_prepaint(&source_prepaint)?)?;
-            let source_paint = record.paint.resolve(old.scene(), &old.accessed_element_states, &old.mouse_listeners, text.with_source(TextAccessSource::Committed))?;
-            let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old), candidate.mouse_listeners(old), text, maps.retained_paint(&source_paint)?)?;
-            if prepaint != record.prepaint.records || paint != record.paint
-                || (structural_leaf && !record.prepaint.view_slots.is_empty())
-            {
-                updates.push(BoundaryRowUpdate {
-                    key: row_key, origin: record.prepaint.origin, prepaint, paint,
-                    view_slots: record.prepaint.view_slots.clone(), fresh_claims: None,
-                });
-            }
-        }
-        let mut sibling_bindings = Vec::new();
-        for (&sibling, binding) in &old.scroll_rows.row_placements {
-            if bindings.iter().any(|(key, _, _)| *key == sibling) { continue; }
-            let parent = if let Some(builder) = &binding.builder {
-                let index = builder.dispatch_parent.0;
-                Some(crate::DispatchNodeId(dispatch.retained_range(index..index.checked_add(1)?)?.start))
-            } else { None };
-            sibling_bindings.push((sibling, parent));
-        }
-        let mut rows = BoundaryRowAdoption {
-            bindings,
-            sibling_bindings, updates, retired_keys, retired,
-        };
-
         // All fallible work completes before consuming the placement
         // epoch. The native owners cannot change between these checks
         // and the swaps on the exclusive UI thread.
@@ -2411,17 +2458,6 @@ impl Window {
         let mut enclosing_fragments = Vec::new();
         let mut leaf_bounds = Vec::new();
         if let Some((slot_plan, fragment_plan)) = &structural_plans {
-            // Rebase the native reservation span with the same slot splice
-            // that publishes the authoritative record stream.
-            for update in &mut rows.updates {
-                if !update.view_slots.is_empty() {
-                    update.view_slots = if update.fresh_claims.is_some() {
-                        slot_plan.replacement_span(update.view_slots.clone())?
-                    } else {
-                        slot_plan.retained_range(update.view_slots.clone())?
-                    };
-                }
-            }
             let boundary = boundaries.first()?;
             let (slots, fragments, offsets) = boundary.leaf_slots.as_ref()?;
             let owner = boundary.binding.owner;
@@ -2466,13 +2502,15 @@ impl Window {
             let mut fragment_cursor = domain.start;
             let mut slot_cursor = slot_domain.start;
             for (marker, row) in scene_domain.zip(new_rows) {
-                let (next_slots, next_fragments) = if old_rows.contains(&row) {
+                let (next_slots, next_fragments, source_fragments, source_frame) = if old_rows.contains(&row) {
                     let index = row.checked_sub(old_rows.start)?;
                     let start = *offsets.get(index)?;
                     let end = *offsets.get(index.checked_add(1)?)?;
+                    let source = fragments.start.checked_add(start)?..fragments.start.checked_add(end)?;
                     (
                         slot_plan.retained_range(slots.start.checked_add(start)?..slots.start.checked_add(end)?)?,
-                        fragment_plan.retained_range(fragments.start.checked_add(start)?..fragments.start.checked_add(end)?)?,
+                        fragment_plan.retained_range(source.clone())?,
+                        source, old,
                     )
                 } else {
                     let index = fresh.scroll_rows.rows.get(&(boundary.key, row))?.paint.scene_range(fresh.scene())?.start;
@@ -2481,6 +2519,7 @@ impl Window {
                     (
                         slot_plan.replacement_span(start..end)?,
                         fragment_plan.replacement_span(start..end)?,
+                        start..end, fresh,
                     )
                 };
                 if next_slots.start != slot_cursor || next_fragments.start != fragment_cursor
@@ -2492,10 +2531,18 @@ impl Window {
                     candidate.paint.scene.paint_operations.view(marker) else { return None; };
                 if placement.visual_bounds().is_empty() { return None; }
                 let mut indices = next_fragments;
-                for (_, bounds) in placement.captured_owner_bounds() {
-                    leaf_bounds.push((indices.next()?, bounds));
+                let mut source = source_fragments;
+                for (owner, bounds) in placement.captured_owner_bounds() {
+                    let index = indices.next()?;
+                    let previous = source_frame.retained_scene_segments.get(source.next()?)?;
+                    if previous.entity_id != owner { return None; }
+                    // A stable fragment retains its bounds and owner page
+                    // proof; do not invalidate it with an identical write.
+                    if previous.bounds != bounds {
+                        leaf_bounds.push((index, bounds));
+                    }
                 }
-                if indices.next().is_some() { return None; }
+                if indices.next().is_some() || source.next().is_some() { return None; }
             }
             if fragment_cursor != domain.end || slot_cursor != slot_domain.end { return None; }
         }
@@ -2505,6 +2552,81 @@ impl Window {
                 &slot_ancestors, &fragment_ancestors, &enclosing_fragments,
             )?)
         } else { None };
+        // A structural candidate certifies physical cut identities as
+        // well as logical retained membership. Validate sibling runs only
+        // after that candidate exists, but before the publication lease.
+        let old = &self.rendered_frame;
+        let committed = text.with_source(TextAccessSource::Committed);
+        let slot_structure = structure.as_ref().zip(structural_plans.as_ref())
+            .map(|(candidate, (slots, _))| (candidate, slots));
+        let mut sibling_bindings = Vec::new();
+        for (&key, binding) in &old.scroll_rows.row_placements {
+            if bindings.iter().any(|(changed, _, _)| *changed == key) { continue; }
+            if let Some(builder) = &binding.builder {
+                let index = old.dispatch_tree.resolve_node_identity(builder.dispatch_parent)?.0;
+                let mapped = dispatch.retained_range(index..index.checked_add(1)?)?.start;
+                if candidate.dispatch.tree().resolve_node_identity(builder.dispatch_parent)?.0 != mapped {
+                    return None;
+                }
+            }
+            sibling_bindings.push(key);
+        }
+        for run in &old.scroll_rows.membership.runs {
+            if bindings.iter().any(|(key, _, _)| *key == run.list) { continue; }
+            let binding = old.scroll_rows.row_placements.get(&run.list)
+                .filter(|binding| binding.captured == (run.start..run.end)
+                    && old.scroll_rows.membership.single_run(run.list).is_some());
+            if let Some(binding) = binding {
+                let mut coverage = binding.boundary_coverage.borrow_mut();
+                if coverage.is_none() {
+                    *coverage = RowBoundaryCoverage::capture(old, *run, committed).map(Rc::new);
+                }
+                if coverage.as_ref().is_some_and(|proof|
+                    proof.preserved(old, &candidate, &maps, text, slot_structure).is_some())
+                {
+                    // No stable RowRecord access, projection, or update.
+                    continue;
+                }
+                // The candidate may retire an endpoint; rebuild only this
+                // domain if another boundary needs it.
+                *coverage = None;
+            }
+            for row in run.start..run.end {
+                let row_key = (run.list, row);
+                let record = old.scroll_rows.rows.get(&row_key)?;
+                let source_prepaint = record.prepaint.records.resolve(&old.accessed_element_states,
+                    &old.hitboxes, &old.dispatch_tree, committed)?;
+                let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), &candidate.hitboxes,
+                    candidate.dispatch.tree(), text, maps.retained_prepaint(&source_prepaint)?)?;
+                let source_paint = record.paint.resolve(old.scene(), &old.accessed_element_states,
+                    &old.mouse_listeners, committed)?;
+                let paint = record.paint.project(&candidate.paint.scene, candidate.state_access(old),
+                    candidate.mouse_listeners(old), text, maps.retained_paint(&source_paint)?)?;
+                let view_slots = record.view_slot_range(old)?;
+                let slot_changed = slot_structure.is_some_and(|(candidate, plan)|
+                    !view_slots.is_empty() && !candidate.preserves_row_slots(view_slots.clone(), plan));
+                if prepaint != record.prepaint.records || paint != record.paint || slot_changed {
+                    updates.push(BoundaryRowUpdate {
+                        key: row_key, origin: record.prepaint.origin, prepaint, paint,
+                        view_slots, fresh_claims: None,
+                    });
+                }
+            }
+        }
+        if let Some((slot_plan, _)) = &structural_plans {
+            for update in &mut updates {
+                if !update.view_slots.is_empty() {
+                    update.view_slots = if update.fresh_claims.is_some() {
+                        slot_plan.replacement_span(update.view_slots.clone())?
+                    } else {
+                        slot_plan.retained_range(update.view_slots.clone())?
+                    };
+                }
+            }
+        }
+        let rows = BoundaryRowAdoption {
+            bindings, sibling_bindings, updates, retired_keys, retired,
+        };
         self.rendered_frame.scroll_rows.rows.try_reserve(entered_count).ok()?;
         if !self.global_ids.borrow().can_finish_partial_frame()
             || boundaries.iter().any(|boundary| {
@@ -2545,7 +2667,8 @@ impl Window {
         self.rendered_frame.scroll_views.adopt_boundary(scroll_view_updates);
         for movement in moves { movement.adopt(&mut self.rendered_frame); }
         let retired_rows = rows.adopt(&mut self.rendered_frame.scroll_rows,
-            &mut self.next_frame.scroll_rows, self.invalidator.row_notification_epoch());
+            &mut self.next_frame.scroll_rows, &self.rendered_frame.view_retention_records,
+            self.invalidator.row_notification_epoch());
         for row in stable_rows {
             row.commit(&mut self.rendered_frame);
         }
@@ -2682,7 +2805,7 @@ impl Window {
         let mouse_start = first.mouse_span(frame)?.start;
         let prepaint_state_start = first.state_span(false, frame)?.start;
         let paint_state_start = first.state_span(true, frame)?.start;
-        if builder.dispatch_parent.0 >= dispatch_start { return None; }
+        if frame.dispatch_tree.resolve_node_identity(builder.dispatch_parent)?.0 >= dispatch_start { return None; }
         let scale = self.scale_factor();
         let viewport = builder.context.inherited.visual_content_mask;
         let mut dispatch_end = dispatch_start;
@@ -2892,6 +3015,7 @@ impl Window {
             buffered: plan.buffered_visible.is_some(),
             row_revision: plan.row_revision.clone(),
             proof: None,
+            boundary_coverage: RefCell::default(),
             builder: None,
         });
         captured
@@ -3111,7 +3235,8 @@ impl Window {
             return;
         }
         let Some(layout_parent) = crate::fast::layout_key::layout_key(self) else { return; };
-        let Some(dispatch_parent) = self.next_frame.dispatch_tree.active_node_id() else { return; };
+        let Some(dispatch_parent) = self.next_frame.dispatch_tree.active_node_id()
+            .and_then(|node| self.next_frame.dispatch_tree.node_identity(node)) else { return; };
         if layout_parent != plan.key { return; }
         binding.builder = Some(UniformRowBuilder {
             renderer: Rc::clone(renderer), context: Rc::clone(&plan.context),
@@ -3767,9 +3892,13 @@ impl Window {
         if self.next_frame.painter.scroll_capture_index().is_some() { return; }
         let Some(paint) = RetainedPaintRange::capture(self.next_frame.scene(), &self.next_frame.accessed_element_states, &self.next_frame.mouse_listeners, self.text_system.text_accesses(TextAccessSource::Current), paint) else { return; };
         let Some(records) = RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, &self.next_frame.hitboxes, &self.next_frame.dispatch_tree, self.text_system.text_accesses(TextAccessSource::Current), prepaint.records) else { return; };
+        let view_slots = if prepaint.view_slots.is_empty() { None } else {
+            let Some(span) = RecordSpan::capture(&self.next_frame.view_retention_records, prepaint.view_slots) else { return; };
+            Some(span)
+        };
         let mut prepaint = RowPrepaint {
             row_revision: prepaint.row_revision, fixed_input_clip: prepaint.fixed_input_clip,
-            origin: prepaint.origin, records, view_slots: prepaint.view_slots,
+            origin: prepaint.origin, records, view_slots,
             reads: prepaint.reads, validation: prepaint.validation, layout_claims: prepaint.layout_claims,
         };
         let key = (plan.key, row);
@@ -4206,6 +4335,119 @@ mod scoped_row_tests {
             }
             assert!(window.test_present().is_accepted());
         });
+    }
+
+    #[test]
+    fn sibling_row_run_preserves_relative_slots_and_builder_parent_after_variable_edit() {
+        use super::super::frame::{BoundaryIndexSplices, PaintGeometry};
+        use super::super::view_retention::ViewRecordSlot;
+        use crate::{DispatchTree, ContentMask, TextStyle, Quad, point, px, size};
+        const PREFIX: usize = 65;
+        const ROWS: usize = 4096;
+        const LIST: u64 = 7;
+        let keymap = Rc::new(RefCell::new(crate::Keymap::default()));
+        let actions = Rc::new(crate::ActionRegistry::default());
+        let mut old = super::super::Frame::new(DispatchTree::new(keymap.clone(), actions.clone()));
+        let mut fresh = super::super::Frame::new(DispatchTree::new(keymap, actions));
+        let root = old.dispatch_tree.push_node();
+        for index in 0..PREFIX+ROWS {
+            old.dispatch_tree.push_node();
+            old.dispatch_tree.pop_node();
+            old.view_retention_records.push(ViewRecordSlot {
+                key: index as u64+1, owner: EntityId::from(index as u64+1), record: None,
+            });
+        }
+        old.dispatch_tree.pop_node();
+        old.dispatch_tree.freeze();
+        for _ in 0..5 {
+            fresh.dispatch_tree.push_node();
+            fresh.dispatch_tree.pop_node();
+            fresh.view_retention_records.push(ViewRecordSlot {
+                key: 100_000, owner: EntityId::from(100_000_u64), record: None,
+            });
+        }
+        fresh.dispatch_tree.freeze();
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(16.), px(16.)));
+        let mask = ContentMask::new(bounds);
+        for _ in 0..ROWS {
+            old.painter.insert_primitive(Quad {
+                bounds: bounds.scale(1.), content_mask: ContentMask::new(bounds.scale(1.)),
+                ..Default::default()
+            });
+        }
+        old.painter.finish();
+        old.publish(PaintGeometry::default(), None, true);
+        fresh.painter.finish();
+        let text = TextAccessContext::fixture();
+        let context = Rc::new(ListContext {
+            owner: EntityId::from(1_u64), versioned: true,
+            identity: RowListIdentity::Uniform(GlobalElementId::default(), size(px(16.), px(16.))),
+            item_count: ROWS, available_space: size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+            inherited: RetainedPaintContext {
+                device_scale_factor: 1., opacity: 1., scale: 1., translation: Point::default(),
+                element_offset: Point::default(), text_raster_scale: 1.,
+                content_mask: mask, visual_content_mask: mask, text_style: TextStyle::default(), rem_size: px(16.),
+            },
+        });
+        let content = ScrollPaint::empty_fixture();
+        for index in 0..ROWS {
+            let slot = PREFIX+index;
+            let records = RetainedPrepaintRange::capture(&old.accessed_element_states, &old.hitboxes,
+                &old.dispatch_tree, text,
+                PrepaintStateIndex { dispatch_tree_index: slot+1, ..Default::default() }
+                ..PrepaintStateIndex { dispatch_tree_index: slot+2, ..Default::default() }).unwrap();
+            let paint = RetainedPaintRange::capture(old.scene(), &old.accessed_element_states,
+                &old.mouse_listeners, text,
+                PaintIndex { scene_index: index, ..Default::default() }
+                ..PaintIndex { scene_index: index+1, ..Default::default() }).unwrap();
+            let view_slots = RecordSpan::capture(&old.view_retention_records, slot..slot+1).unwrap();
+            old.scroll_rows.rows.insert((LIST, index), RowRecord {
+                revision: 0, notification_epoch: 0, context: context.clone(),
+                prepaint: RowPrepaint {
+                    row_revision: 0, fixed_input_clip: true, origin: Point::default(), records,
+                    view_slots: Some(view_slots), reads: RenderDependencies::default(),
+                    validation: StateReadValidation::default(), layout_claims: None,
+                },
+                paint, content: content.clone(), mouse_geometry_stale: false,
+            });
+            old.scroll_rows.membership.record((LIST, index));
+        }
+        let run = old.scroll_rows.membership.single_run(LIST).unwrap().1;
+        let proof = RowBoundaryCoverage::capture(&old, run, text).unwrap();
+        let original = old.scroll_rows.rows[&(LIST, ROWS-1)].prepaint.view_slots.clone();
+        let builder_parent = old.dispatch_tree.node_identity(crate::DispatchNodeId(PREFIX+1)).unwrap();
+        let empty = RecordSplicePlan::new(0, 0, &[]).unwrap();
+        let scene = RecordSplicePlan::new(ROWS, 0, &[]).unwrap();
+        let dispatch = RecordSplicePlan::new(old.dispatch_tree.len(), 5, &[(2..6, 0..5)]).unwrap();
+        let slots = RecordSplicePlan::new(PREFIX+ROWS, 5, &[(1..5, 0..5)]).unwrap();
+        let maps = BoundaryIndexSplices {
+            scene: &scene, dispatch: &dispatch, hitboxes: &empty, states: &empty,
+            state_prepaint_edits: None, mouse: &empty, ime: &empty, text: None, text_prepaint_edits: None,
+        };
+        let candidate = old.prepare_boundary_records(&fresh, &[], &empty, &empty, &dispatch, root,
+            &empty, &empty, true).unwrap();
+
+        // Cutting a physical page that contains the first surviving
+        // reservation must not be hidden by the unchanged logical extent.
+        let cut = RecordSplicePlan::new(PREFIX+ROWS, 5, &[(64..65, 0..5)]).unwrap();
+        let cut_candidate = ViewStructureSplice::prepare(&mut old, &fresh, &cut, &empty, &scene,
+            &candidate.paint.scene, &[], &[], &[]).unwrap();
+        assert!(proof.preserved(&old, &candidate, &maps, text, Some((&cut_candidate, &cut))).is_none());
+        drop(cut_candidate);
+
+        let structure = ViewStructureSplice::prepare(&mut old, &fresh, &slots, &empty, &scene,
+            &candidate.paint.scene, &[], &[], &[]).unwrap();
+        // The warm proof must not enumerate the retained row map at all.
+        let saved_rows = std::mem::take(&mut old.scroll_rows.rows);
+        assert!(proof.preserved(&old, &candidate, &maps, text, Some((&structure, &slots))).is_some());
+        old.scroll_rows.rows = saved_rows;
+        assert_eq!(candidate.dispatch.tree().resolve_node_identity(builder_parent), Some(crate::DispatchNodeId(PREFIX+2)));
+        drop(structure.adopt(&mut old, &mut fresh));
+        drop(candidate.dispatch.adopt(&mut old.dispatch_tree));
+        let record = &old.scroll_rows.rows[&(LIST, ROWS-1)];
+        assert_eq!(record.prepaint.view_slots, original);
+        assert_eq!(record.view_slot_range(&old), Some(PREFIX+ROWS..PREFIX+ROWS+1));
+        assert_eq!(record.dispatch_span(&old), Some(PREFIX+ROWS+1..PREFIX+ROWS+2));
     }
 
     #[test]

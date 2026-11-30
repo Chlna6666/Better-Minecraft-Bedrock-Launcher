@@ -921,6 +921,14 @@ impl<'a> ViewStructureSplice<'a> {
         })
     }
 
+    /// All row reservation endpoints (including interior membership) must
+    /// survive the same native owner transaction. Equal-length replacement
+    /// can reuse a physical ID, so membership is checked separately.
+    pub(super) fn preserves_row_slots(&self, range: Range<usize>, plan: &RecordSplicePlan) -> bool {
+        plan.retained_range(range.clone()).is_some()
+            && self.slots.owners.preserves_identities(range)
+    }
+
     /// Call only after all native coordinates and dependency/layout leases
     /// are certified. Keep both retired owner sets until publication.
     pub(super) fn adopt(
@@ -984,10 +992,10 @@ pub(in crate::window) struct FragmentCoverage {
     routes: OccurrenceSpan,
 }
 
-struct ViewEnvelope {
-    pre: Range<PrepaintStateIndex>,
-    paint: Range<PaintIndex>,
-    layout: Option<Range<usize>>,
+pub(super) struct ViewEnvelope {
+    pub(super) pre: Range<PrepaintStateIndex>,
+    pub(super) paint: Range<PaintIndex>,
+    pub(super) layout: Option<Range<usize>>,
 }
 
 fn cover(a: &mut Range<usize>, b: Range<usize>) {
@@ -1062,7 +1070,7 @@ impl ViewEnvelope {
         Some(())
     }
 
-    fn include(target: &mut Option<Self>, next: Self) -> Option<()> {
+    pub(super) fn include(target: &mut Option<Self>, next: Self) -> Option<()> {
         if let Some(target) = target { target.merge(next) } else { *target = Some(next); Some(()) }
     }
 }
@@ -1079,7 +1087,7 @@ impl ViewCoverage {
         })
     }
 
-    fn capture(old: &Frame, text: TextAccessContext<'_>, envelope: ViewEnvelope) -> Option<Self> {
+    pub(super) fn capture(old: &Frame, text: TextAccessContext<'_>, envelope: ViewEnvelope) -> Option<Self> {
         Some(Self {
             prepaint: RetainedPrepaintRange::capture(&old.accessed_element_states, &old.hitboxes, &old.dispatch_tree, text, envelope.pre)?,
             paint: RetainedPaintRange::capture(old.scene(), &old.accessed_element_states, &old.mouse_listeners, text, envelope.paint)?,
@@ -1090,7 +1098,7 @@ impl ViewCoverage {
         })
     }
 
-    fn preserved(
+    pub(super) fn preserved(
         &self, old: &Frame, target: &crate::scene::Scene,
         states: &StateAccessLog, mouse: &MouseListenerStore,
         hitboxes: &HitboxStore, dispatch_tree: &DispatchTree,

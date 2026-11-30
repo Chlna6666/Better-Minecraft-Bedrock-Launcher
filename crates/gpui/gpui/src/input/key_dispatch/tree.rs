@@ -985,6 +985,14 @@ impl DispatchTree {
         self.view_node_ids.contains_key(&view_id)
     }
 
+    pub(crate) fn node_identity(&self, node: DispatchNodeId) -> Option<OccurrenceId> {
+        self.nodes.identity_at(node.0)
+    }
+
+    pub(crate) fn resolve_node_identity(&self, id: OccurrenceId) -> Option<DispatchNodeId> {
+        self.nodes.resolve_identity(id).map(DispatchNodeId)
+    }
+
     pub(crate) fn capture_span(&self, range: Range<usize>) -> Option<OccurrenceSpan> {
         OccurrenceSpan::capture(self.nodes.len(), range, |index| self.nodes.identity_at(index))
     }
