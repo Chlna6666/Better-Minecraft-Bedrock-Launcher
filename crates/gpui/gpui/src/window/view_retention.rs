@@ -175,7 +175,7 @@ impl<'a> ViewSlotSplice<'a> {
         ancestor_edits: &[(usize, Range<usize>)],
     ) -> Option<Self> {
         let owners = plan.prepare_owners(
-            &old.view_retention_records,
+            &mut old.view_retention_records,
             &replacement.view_retention_records,
         )?;
         for (index, (slot, _)) in ancestor_edits.iter().enumerate() {

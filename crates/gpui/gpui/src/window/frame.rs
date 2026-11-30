@@ -279,6 +279,7 @@ pub(crate) enum SpliceSource {
 pub(super) struct RecordOwnerSplice<'a, T> {
     plan: &'a RecordSplicePlan,
     in_place: bool,
+    local_edit: bool,
     records: Vec<T>,
     retired: Vec<T>,
 }
@@ -296,6 +297,21 @@ impl<T> RecordOwnerSplice<'_, T> {
                 old[edit.old.clone()].swap_with_slice(&mut replacement[edit.replacement.clone()]);
             }
             return std::mem::take(replacement);
+        }
+        if self.local_edit {
+            let edit = &self.plan.edits[0];
+            // The original destination allocation was reserved during
+            // preparation. Drain the unused scratch prefix, then adopt
+            // the exact replacement interval. Vec::splice only moves the
+            // retained suffix; the stable prefix is never reconstructed.
+            // All removed owners stay alive in the retirement vector.
+            self.retired.extend(replacement.drain(..edit.replacement.start));
+            self.retired.extend(old.splice(
+                edit.old.clone(), replacement.drain(..edit.replacement.len()),
+            ));
+            self.retired.append(replacement);
+            debug_assert_eq!(old.len(), self.plan.len());
+            return self.retired;
         }
         let mut old_records = std::mem::take(old).into_iter();
         let mut new_records = std::mem::take(replacement).into_iter();
@@ -520,10 +536,11 @@ impl RecordSplicePlan {
     }
 
     /// Reserve destination and retirement storage before moving unique
-    /// records. A rejected candidate must leave both source vectors intact.
+    /// records. A rejected candidate must leave logical source ownership
+    /// intact; reservation may change the destination's allocation.
     pub(super) fn prepare_owners<T>(
         &self,
-        old: &[T],
+        old: &mut Vec<T>,
         replacement: &[T],
     ) -> Option<RecordOwnerSplice<'_, T>> {
         if !self.can_move_owners(old.len(), replacement.len()) {
@@ -539,15 +556,25 @@ impl RecordSplicePlan {
         }) && consumed == replacement.len();
         if in_place {
             return Some(RecordOwnerSplice {
-                plan: self, in_place, records: Vec::new(), retired: Vec::new(),
+                plan: self, in_place, local_edit: false, records: Vec::new(), retired: Vec::new(),
             });
         }
         let retired_len = old.len().checked_add(replacement.len())?.checked_sub(self.new_len)?;
         let mut records = Vec::new();
         let mut retired = Vec::new();
-        records.try_reserve_exact(self.new_len).ok()?;
         retired.try_reserve_exact(retired_len).ok()?;
-        Some(RecordOwnerSplice { plan: self, in_place, records, retired })
+        // A single variable-length edit does not justify a second full
+        // destination buffer. Reserve the existing storage before the
+        // publication lease; a capacity hit preserves the stable prefix.
+        // Keep the linear rebuild for multiple edits rather than moving
+        // a long suffix once per edit.
+        let local_edit = self.edits.len() == 1;
+        if local_edit {
+            old.try_reserve_exact(self.new_len.saturating_sub(old.len())).ok()?;
+        } else {
+            records.try_reserve_exact(self.new_len).ok()?;
+        }
+        Some(RecordOwnerSplice { plan: self, in_place, local_edit, records, retired })
     }
 
     /// Transfer optional platform owners without dropping retired handlers
@@ -1975,18 +2002,18 @@ mod publication_tests {
         let mut old = (0..6).map(|i| Owner(i, drops.clone())).collect::<Vec<_>>();
         let mut new = (10..14).map(|i| Owner(i, drops.clone())).collect::<Vec<_>>();
         let invalid = RecordSplicePlan::new(6, 4, &[(1..2, 0..2), (3..4, 1..3)]).unwrap();
-        assert!(invalid.prepare_owners(&old, &new).is_none());
+        assert!(invalid.prepare_owners(&mut old, &new).is_none());
         assert_eq!(old.len(), 6);
         assert_eq!(new.len(), 4);
         assert_eq!(drops.get(), 0);
         let plan = RecordSplicePlan::new(6, 4, &[(1..3, 0..1), (5..5, 2..4)]).unwrap();
-        let candidate = plan.prepare_owners(&old, &new).unwrap();
+        let candidate = plan.prepare_owners(&mut old, &new).unwrap();
         drop(candidate);
         assert_eq!(old.len(), 6);
         assert_eq!(new.len(), 4);
         assert_eq!(drops.get(), 0);
 
-        let candidate = plan.prepare_owners(&old, &new).unwrap();
+        let candidate = plan.prepare_owners(&mut old, &new).unwrap();
         let retired = candidate.adopt(&mut old, &mut new);
         assert_eq!(old.iter().map(|owner| owner.0).collect::<Vec<_>>(), vec![0, 10, 3, 4, 12, 13, 5]);
         assert!(new.is_empty());
@@ -2010,14 +2037,14 @@ mod publication_tests {
         let old_storage = old.as_ptr();
         let new_storage = new.as_ptr();
         let plan = RecordSplicePlan::new(8, 3, &[(1..3, 0..2), (6..7, 2..3)]).unwrap();
-        let candidate = plan.prepare_owners(&old, &new).unwrap();
+        let candidate = plan.prepare_owners(&mut old, &new).unwrap();
         assert!(candidate.in_place);
         assert_eq!(candidate.records.capacity(), 0);
         assert_eq!(candidate.retired.capacity(), 0);
         drop(candidate);
         assert_eq!(drops.get(), 0);
         assert_eq!(old[1].0, 1);
-        let candidate = plan.prepare_owners(&old, &new).unwrap();
+        let candidate = plan.prepare_owners(&mut old, &new).unwrap();
         let retired = candidate.adopt(&mut old, &mut new);
         assert_eq!(old.as_ptr(), old_storage);
         assert_eq!(retired.as_ptr(), new_storage);
@@ -2033,17 +2060,52 @@ mod publication_tests {
 
     #[test]
     fn owner_edit_with_unused_replacement_retains_general_retirement_path() {
-        let old = vec![0, 1, 2];
+        let mut old = vec![0, 1, 2];
         let replacement = vec![10, 11];
         let plan = RecordSplicePlan::new(3, 2, &[(1..2, 1..2)]).unwrap();
-        let candidate = plan.prepare_owners(&old, &replacement).unwrap();
+        let candidate = plan.prepare_owners(&mut old, &replacement).unwrap();
         assert!(!candidate.in_place);
-        let mut old = old;
+        assert!(candidate.local_edit);
         let mut replacement = replacement;
         let retired = candidate.adopt(&mut old, &mut replacement);
         assert_eq!(old, vec![0, 11, 2]);
         assert_eq!(retired.len(), 2);
         assert!(retired.contains(&1) && retired.contains(&10));
+    }
+
+    #[test]
+    fn single_variable_length_owner_edit_keeps_allocation_and_defers_retirement() {
+        struct Owner(usize, Rc<Cell<usize>>);
+        impl Drop for Owner {
+            fn drop(&mut self) { self.1.set(self.1.get() + 1); }
+        }
+        for (removed, inserted) in [(1, 3), (3, 1), (0, 2), (2, 0)] {
+            let drops = Rc::new(Cell::new(0));
+            let mut old = Vec::with_capacity(16);
+            old.extend((0..8).map(|i| Owner(i, drops.clone())));
+            // Unused scratch prefix and suffix must also retire exactly once.
+            let mut new = (10..12 + inserted).map(|i| Owner(i, drops.clone())).collect::<Vec<_>>();
+            let storage = old.as_ptr();
+            let plan = RecordSplicePlan::new(8, new.len(), &[(3..3 + removed, 1..1 + inserted)]).unwrap();
+            let candidate = plan.prepare_owners(&mut old, &new).unwrap();
+            assert!(candidate.local_edit);
+            assert_eq!(candidate.records.capacity(), 0);
+            drop(candidate);
+            assert_eq!(old.as_ptr(), storage);
+            assert_eq!(drops.get(), 0);
+            let candidate = plan.prepare_owners(&mut old, &new).unwrap();
+            let retired = candidate.adopt(&mut old, &mut new);
+            let expected: Vec<_> = (0..3).chain(11..11 + inserted).chain(3 + removed..8).collect();
+            assert_eq!(old.iter().map(|owner| owner.0).collect::<Vec<_>>(), expected);
+            assert_eq!(old.as_ptr(), storage);
+            assert!(new.is_empty());
+            assert_eq!(retired.len(), removed + 2);
+            assert_eq!(drops.get(), 0);
+            drop(retired);
+            assert_eq!(drops.get(), removed + 2);
+            drop(old);
+            assert_eq!(drops.get(), 10 + inserted);
+        }
     }
 
     #[test]
