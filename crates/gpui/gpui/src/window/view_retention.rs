@@ -202,6 +202,19 @@ impl RetainedPrepaintRange {
         tree.resolve_span(self.dispatch)
     }
 
+    /// Compare forward endpoints at coordinates certified by the splice
+    /// planner. This does not certify interior ownership by itself.
+    pub(super) fn matches_at(&self, log: &StateAccessLog, hitboxes: &HitboxStore,
+        dispatch: &DispatchTree, text: TextAccessContext<'_>, range: &Range<PrepaintStateIndex>,
+    ) -> bool {
+        StateBoundarySpan::capture(log, range.start.accessed_element_states_index..range.end.accessed_element_states_index) == Some(self.states)
+            && hitboxes.capture_span(range.start.hitboxes_index..range.end.hitboxes_index) == Some(self.hitboxes)
+            && dispatch.capture_span(range.start.dispatch_tree_index..range.end.dispatch_tree_index) == Some(self.dispatch)
+            && text.capture(range.start.line_layout_index.clone()..range.end.line_layout_index.clone()) == Some(self.text)
+            && self.side.start == range.start.clone().with_states(()).with_text(()).with_input((), ())
+            && self.side.end == range.end.clone().with_states(()).with_text(()).with_input((), ())
+    }
+
     pub(super) fn resolve(&self, log: &StateAccessLog, hitboxes: &HitboxStore, dispatch: &DispatchTree, text: TextAccessContext<'_>) -> Option<Range<PrepaintStateIndex>> {
         let states = self.state_span(log)?;
         let text = self.text_range(text)?;
@@ -254,6 +267,28 @@ impl RetainedPaintRange {
 
     pub(super) fn scene_range(&self, scene: &crate::scene::Scene) -> Option<Range<usize>> {
         self.scene.resolve(scene)
+    }
+
+    /// The target ranks are already known. Compare their native
+    /// descriptors without reverse-searching interleaved occurrences.
+    pub(super) fn matches_at(&self, scene: &crate::scene::Scene, log: &StateAccessLog,
+        mouse: &MouseListenerStore, ime: &InputHandlerStore<crate::PlatformInputHandler>,
+        text: TextAccessContext<'_>, range: &Range<PaintIndex>,
+    ) -> bool {
+        let scene_range = range.start.scene_index..range.end.scene_index;
+        let scene_matches = match &self.scene {
+            super::frame::FragmentSceneSpan::Relative(_) =>
+                super::frame::FragmentSceneSpan::capture(scene, scene_range).as_ref() == Some(&self.scene),
+            #[cfg(test)]
+            super::frame::FragmentSceneSpan::Fixture(saved) => *saved == scene_range,
+        };
+        scene_matches
+            && StateBoundarySpan::capture(log, range.start.accessed_element_states_index..range.end.accessed_element_states_index) == Some(self.states)
+            && mouse.capture_span(range.start.mouse_listeners_index..range.end.mouse_listeners_index) == Some(self.mouse)
+            && ime.capture_span(range.start.input_handlers_index..range.end.input_handlers_index) == Some(self.ime)
+            && text.capture(range.start.line_layout_index.clone()..range.end.line_layout_index.clone()) == Some(self.text)
+            && self.side.start == range.start.clone().with_coordinates((), (), ()).with_text(()).with_ime(())
+            && self.side.end == range.end.clone().with_coordinates((), (), ()).with_text(()).with_ime(())
     }
 
     pub(super) fn resolve(&self, scene: &crate::scene::Scene, log: &StateAccessLog, mouse: &MouseListenerStore, ime: &InputHandlerStore<crate::PlatformInputHandler>, text: TextAccessContext<'_>) -> Option<Range<PaintIndex>> {

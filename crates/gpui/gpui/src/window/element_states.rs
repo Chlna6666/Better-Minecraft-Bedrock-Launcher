@@ -10,9 +10,9 @@ pub(super) struct ElementStates {
     generation: u64,
     accessed: usize,
     boundary: Option<BoundaryStates>,
-    // Built lazily only for a window that actually commits stateful
-    // variable boundaries; discarded on ordinary traversal.
-    boundary_access_counts: Option<FxHashMap<ElementStateKey, usize>>,
+    // Counts belong to native slots. Ordinary traversal invalidates
+    // them without touching every slot or allocating a parallel map.
+    access_refs_valid: bool,
     boundary_slots_validated: bool,
 }
 
@@ -27,20 +27,25 @@ struct BoundaryStates {
 /// Prepared under exclusive Window ownership. No callbacks or fallible
 /// admission may run between preparation and final transfer.
 pub(super) struct PreparedBoundaryStates {
-    retired_keys: Vec<ElementStateKey>,
+    changes: BoundaryStateChanges,
     retired: Vec<Box<dyn Any>>,
-    counts: Option<Vec<(ElementStateKey, usize)>>,
+}
+
+enum BoundaryStateChanges {
+    Full(Vec<ElementStateKey>),
+    Delta(FxHashMap<ElementStateKey, usize>),
 }
 
 struct Slot {
     value: Option<Box<dyn Any>>,
     generation: u64,
+    access_refs: usize,
 }
 
 impl ElementStates {
     pub(super) fn begin_frame(&mut self) {
         debug_assert!(self.boundary.is_none());
-        self.boundary_access_counts = None;
+        self.access_refs_valid = false;
         self.boundary_slots_validated = false;
         self.generation += 1;
         self.accessed = 0;
@@ -55,7 +60,7 @@ impl ElementStates {
             return boundary.fresh.remove(key);
         }
         self.boundary_slots_validated = false;
-        self.boundary_access_counts = None;
+        self.access_refs_valid = false;
         self.slots.get_mut(key).and_then(|slot| slot.value.take())
     }
 
@@ -68,10 +73,11 @@ impl ElementStates {
             return;
         }
         self.boundary_slots_validated = false;
-        self.boundary_access_counts = None;
+        self.access_refs_valid = false;
         let slot = self.slots.entry(key).or_insert(Slot {
             value: None,
             generation: 0,
+            access_refs: 0,
         });
         slot.value = Some(value);
         if slot.generation != self.generation {
@@ -128,78 +134,101 @@ impl ElementStates {
         self.slots.try_reserve(fresh_count).ok()?;
         let mut retired = Vec::new();
         retired.try_reserve_exact(retired_keys.len()).ok()?;
-        Some(PreparedBoundaryStates { retired_keys, retired, counts: None })
+        Some(PreparedBoundaryStates { changes: BoundaryStateChanges::Full(retired_keys), retired })
     }
 
-    /// After the initial exact count construction, admission visits only
-    /// edited access ranges and the fresh values. Shared keys survive until
-    /// their final reference retires. No second state ownership table.
+    /// A cold boundary authenticates the committed log once. Keep the
+    /// ordinary frame's early-exit liveness path unchanged. A failed
+    /// authentication never makes partially initialized counts observable.
+    fn initialize_access_refs<'a>(
+        &mut self, committed: impl Iterator<Item = &'a ElementStateKey>,
+    ) -> Option<()> {
+        if self.access_refs_valid { return Some(()); }
+        for slot in self.slots.values_mut() {
+            slot.access_refs = 0;
+        }
+        let mut referenced = 0;
+        for key in committed {
+            let slot = self.slots.get_mut(key)?;
+            if slot.value.is_none() { return None; }
+            if slot.access_refs == 0 { referenced += 1; }
+            slot.access_refs = slot.access_refs.checked_add(1)?;
+        }
+        // Custom elements may leave unlogged state. Do not infer their
+        // retirement from an incomplete access log.
+        if referenced != self.slots.len() { return None; }
+        self.access_refs_valid = true;
+        Some(())
+    }
+
+    /// Only edited accesses and fresh values participate after cold
+    /// authentication. Shared slots survive until their last reference
+    /// retires. Candidate counts stay private until the publication lease.
     pub(super) fn prepare_boundary_delta<'a>(
         &mut self,
         committed: impl Iterator<Item = &'a ElementStateKey>,
         removed: impl Iterator<Item = &'a ElementStateKey>,
         inserted: impl Iterator<Item = &'a ElementStateKey>,
     ) -> Option<PreparedBoundaryStates> {
+        if self.boundary.as_ref()?.conflict { return None; }
+        self.initialize_access_refs(committed)?;
         let boundary = self.boundary.as_ref()?;
-        if boundary.conflict { return None; }
-        if self.boundary_access_counts.is_none() {
-            let mut counts = FxHashMap::<ElementStateKey, usize>::default();
-            for key in committed {
-                if !self.slots.contains_key(key) { return None; }
-                let count = counts.entry(key.clone()).or_default();
-                *count = count.checked_add(1)?;
-            }
-            // If a custom element owns an unlogged slot, do not infer
-            // its lifetime from a partial access stream.
-            if counts.len() != self.slots.len() { return None; }
-            self.boundary_access_counts = Some(counts);
-        }
-        let counts = self.boundary_access_counts.as_mut()?;
         let mut changes = FxHashMap::<ElementStateKey, usize>::default();
         for key in removed {
-            let current = changes.entry(key.clone()).or_insert_with(|| counts.get(key).copied().unwrap_or(0));
+            let current = changes.entry(key.clone()).or_insert_with(||
+                self.slots.get(key).map_or(0, |slot| slot.access_refs));
             *current = current.checked_sub(1)?;
         }
         for key in inserted {
             if !self.slots.contains_key(key) && !boundary.fresh.contains_key(key) { return None; }
-            let current = changes.entry(key.clone()).or_insert_with(|| counts.get(key).copied().unwrap_or(0));
+            let current = changes.entry(key.clone()).or_insert_with(||
+                self.slots.get(key).map_or(0, |slot| slot.access_refs));
             *current = current.checked_add(1)?;
         }
         if !boundary.fresh.keys().all(|key| changes.get(key).is_some_and(|count| *count != 0)) { return None; }
-        let retired_keys: Vec<_> = changes.iter().filter_map(|(key, &count)|
-            (count == 0 && self.slots.contains_key(key)).then(|| key.clone())).collect();
-        let fresh_count = boundary.fresh.len();
-        self.slots.try_reserve(fresh_count).ok()?;
-        counts.try_reserve(fresh_count).ok()?;
+        // A key can occur in both retired and entering streams. Its
+        // native slot needs no publication when the final count is equal.
+        changes.retain(|key, count| self.slots.get(key)
+            .is_none_or(|slot| slot.access_refs != *count));
+        let retired_count = changes.values().filter(|&&count| count == 0).count();
+        self.slots.try_reserve(boundary.fresh.len()).ok()?;
         let mut retired = Vec::new();
-        retired.try_reserve_exact(retired_keys.len()).ok()?;
-        Some(PreparedBoundaryStates { retired_keys, retired, counts: Some(changes.into_iter().collect()) })
+        retired.try_reserve_exact(retired_count).ok()?;
+        Some(PreparedBoundaryStates { changes: BoundaryStateChanges::Delta(changes), retired })
     }
 
     #[allow(dead_code)]
     pub(super) fn commit_boundary(&mut self, mut prepared: PreparedBoundaryStates) -> Vec<Box<dyn Any>> {
         let boundary = self.boundary.take().expect("validated boundary");
         debug_assert!(!boundary.conflict);
-        for key in prepared.retired_keys {
-            if let Some(slot) = self.slots.remove(&key) {
-                prepared.retired.extend(slot.value);
-            }
-        }
         for (key, value) in boundary.fresh {
-            self.slots.insert(key, Slot { value: Some(value), generation: self.generation });
+            self.slots.insert(key, Slot {
+                value: Some(value), generation: self.generation, access_refs: 0,
+            });
+        }
+        match prepared.changes {
+            BoundaryStateChanges::Full(keys) => {
+                for key in keys {
+                    if let Some(slot) = self.slots.remove(&key) {
+                        prepared.retired.extend(slot.value);
+                    }
+                }
+                self.access_refs_valid = false;
+            }
+            BoundaryStateChanges::Delta(changes) => {
+                debug_assert!(self.access_refs_valid);
+                for (key, count) in changes {
+                    if count == 0 {
+                        let slot = self.slots.remove(&key).expect("validated retired state");
+                        prepared.retired.extend(slot.value);
+                    } else {
+                        self.slots.get_mut(&key).expect("validated state").access_refs = count;
+                    }
+                }
+            }
         }
         // A boundary does not advance the ordinary state generation.
-        // All surviving slots are owned by the validated access log.
         self.accessed = self.slots.len();
-        if let Some(updates) = prepared.counts {
-            let counts = self.boundary_access_counts.as_mut().expect("validated access counts");
-            for (key, count) in updates {
-                if count == 0 { counts.remove(&key); }
-                else { counts.insert(key, count); }
-            }
-        } else {
-            self.boundary_access_counts = None;
-        }
         self.boundary_slots_validated = true;
         prepared.retired
     }
@@ -286,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn boundary_delta_counts_shared_owners_and_reuses_index() {
+    fn boundary_delta_counts_shared_owners_in_native_slots() {
         let shared = (GlobalElementId::default(), TypeId::of::<u64>());
         let fresh = (GlobalElementId::default(), TypeId::of::<u32>());
         let mut states = ElementStates::default();
@@ -299,7 +328,7 @@ mod tests {
             [&shared, &shared].into_iter(), [&shared].into_iter(), [&fresh].into_iter(),
         ).unwrap();
         assert!(states.commit_boundary(prepared).is_empty());
-        assert_eq!(states.boundary_access_counts.as_ref().unwrap()[&shared], 1);
+        assert_eq!(states.slots[&shared].access_refs, 1);
         states.begin_boundary().unwrap();
         // A second transaction must not traverse the full committed log.
         let prepared = states.prepare_boundary_delta(
@@ -310,7 +339,57 @@ mod tests {
         assert_eq!(retired.len(), 1);
         assert!(!states.slots.contains_key(&shared));
         assert!(states.slots.contains_key(&fresh));
-        assert_eq!(states.boundary_access_counts.as_ref().unwrap()[&fresh], 1);
+        assert_eq!(states.slots[&fresh].access_refs, 1);
+    }
+
+    #[test]
+    fn rejected_reference_authentication_and_delta_do_not_publish_counts() {
+        let a = (GlobalElementId::default(), TypeId::of::<u32>());
+        let b = (GlobalElementId::default(), TypeId::of::<u64>());
+        let missing = (GlobalElementId::default(), TypeId::of::<String>());
+        let mut states = ElementStates::default();
+        states.begin_frame();
+        states.store(a.clone(), Box::new(1_u32));
+        states.store(b.clone(), Box::new(2_u64));
+        states.finish_frame(std::iter::empty());
+        states.begin_boundary().unwrap();
+        assert!(states.prepare_boundary_delta([&a, &missing].into_iter(),
+            std::iter::empty(), std::iter::empty()).is_none());
+        assert!(!states.access_refs_valid);
+        assert!(states.prepare_boundary_delta([&a].into_iter(),
+            std::iter::empty(), std::iter::empty()).is_none());
+        assert!(!states.access_refs_valid);
+        assert!(states.prepare_boundary_delta([&a, &b].into_iter(),
+            [&a, &a].into_iter(), std::iter::empty()).is_none());
+        assert!(states.access_refs_valid);
+        assert_eq!(states.slots[&a].access_refs, 1);
+        let prepared = states.prepare_boundary_delta(
+            std::iter::from_fn(|| -> Option<&ElementStateKey> { panic!("cold scan repeated") }),
+            [&a].into_iter(), [&b].into_iter(),
+        ).unwrap();
+        drop(prepared);
+        states.cancel_boundary();
+        assert_eq!(states.slots[&a].access_refs, 1);
+        assert_eq!(states.slots[&b].access_refs, 1);
+        assert!(states.slots.contains_key(&a));
+        states.begin_frame();
+        assert!(!states.access_refs_valid);
+        let a_value = states.take(&a).unwrap();
+        states.store(a.clone(), a_value);
+        states.finish_frame([&a, &b, &b].into_iter());
+        states.begin_boundary().unwrap();
+        let prepared = states.prepare_boundary_delta([&a, &b, &b].into_iter(),
+            [&b].into_iter(), std::iter::empty()).unwrap();
+        assert!(states.commit_boundary(prepared).is_empty());
+        assert_eq!(states.slots[&b].access_refs, 1);
+        states.begin_boundary().unwrap();
+        let prepared = states.prepare_boundary_delta(
+            std::iter::from_fn(|| -> Option<&ElementStateKey> { panic!("cold scan repeated") }),
+            [&b].into_iter(), [&b].into_iter(),
+        ).unwrap();
+        assert!(matches!(&prepared.changes, BoundaryStateChanges::Delta(changes) if changes.is_empty()));
+        assert!(states.commit_boundary(prepared).is_empty());
+        assert_eq!(states.slots[&b].access_refs, 1);
     }
 
     #[test]

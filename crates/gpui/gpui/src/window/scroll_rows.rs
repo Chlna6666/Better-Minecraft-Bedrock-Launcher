@@ -1511,14 +1511,14 @@ impl RowBoundaryCoverage {
     }
 }
 
-/// The splice has already certified the target coordinates. Resolve the
-/// existing relative descriptor against the candidate before recapturing
-/// it. Only entering records or changed native anchors need a new value.
-fn phase_delta<R, T: PartialEq>(
-    entering: bool, expected: Range<T>, resolve: impl FnOnce() -> Option<Range<T>>,
+/// The splice has already certified the target coordinates. Match native
+/// endpoints at their forward ranks before recapturing a descriptor.
+/// Only entering records or changed native anchors need a new value.
+fn phase_delta<R, T>(
+    entering: bool, expected: Range<T>, matches: impl FnOnce(&Range<T>) -> bool,
     capture: impl FnOnce(Range<T>) -> Option<R>,
 ) -> Option<Option<R>> {
-    if !entering && resolve().as_ref() == Some(&expected) {
+    if !entering && matches(&expected) {
         Some(None)
     } else {
         Some(Some(capture(expected)?))
@@ -1537,10 +1537,10 @@ impl RowRecord {
         let dispatch = candidate.dispatch.tree();
         let scene = &candidate.paint.scene;
         let prepaint = phase_delta(entering, prepaint,
-            || self.prepaint.records.resolve(states, &candidate.hitboxes, dispatch, text),
+            |range| self.prepaint.records.matches_at(states, &candidate.hitboxes, dispatch, text, range),
             |range| RetainedPrepaintRange::capture(states, &candidate.hitboxes, dispatch, text, range))?;
         let paint = phase_delta(entering, paint,
-            || self.paint.resolve(scene, states, mouse, ime, text),
+            |range| self.paint.matches_at(scene, states, mouse, ime, text, range),
             |range| self.paint.project(scene, states, mouse, ime, text, range))?;
         Some((prepaint, paint))
     }
@@ -4724,14 +4724,14 @@ mod scoped_row_tests {
     #[test]
     fn retained_phase_delta_recaptures_only_changed_anchors() {
         assert_eq!(phase_delta::<u32, _>(false, 4..8,
-            || Some(4..8), |_| panic!("stable native descriptor must not be recaptured")), Some(None));
+            |range| *range == (4..8), |_| panic!("stable native descriptor must not be recaptured")), Some(None));
         assert_eq!(phase_delta(false, 4..8,
-            || Some(3..7), |range| Some(range.len())), Some(Some(4)));
+            |range| *range == (3..7), |range| Some(range.len())), Some(Some(4)));
         assert_eq!(phase_delta(false, 4..4,
-            || None, |range| Some(range.start)), Some(Some(4)));
+            |_| false, |range| Some(range.start)), Some(Some(4)));
         assert_eq!(phase_delta(true, 4..8,
-            || panic!("fresh records must not resolve committed anchors"), |range| Some(range.end)), Some(Some(8)));
-        assert_eq!(phase_delta::<u32, _>(false, 4..8, || None, |_| None), None);
+            |_| panic!("fresh records must not match committed anchors"), |range| Some(range.end)), Some(Some(8)));
+        assert_eq!(phase_delta::<u32, _>(false, 4..8, |_| false, |_| None), None);
     }
 
     #[test]
