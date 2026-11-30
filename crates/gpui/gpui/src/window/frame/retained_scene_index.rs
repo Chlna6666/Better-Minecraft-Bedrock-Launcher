@@ -54,6 +54,20 @@ impl Entry {
         }
     }
 
+    /// Borrow the native linked positions directly. No parallel owner
+    /// table is needed for structural publication.
+    pub(in crate::window) fn positions<'a>(
+        &'a self,
+        segments: &'a [RetainedSceneSegment],
+    ) -> impl Iterator<Item = usize> + 'a {
+        let mut next = Some(self.first);
+        (0..self.len).map_while(move |_| {
+            let index = next?;
+            next = segments[index].next_for_entity.map(|position| position.get() - 1);
+            Some(index)
+        })
+    }
+
     // Only animation invalidation and failed fragment proofs need the union.
     // Do not duplicate it or calculate it on every fragment insertion.
     pub(in crate::window) fn bounds(
@@ -207,25 +221,38 @@ impl<'a> SegmentSplice<'a> {
         let mut index = FxHashMap::default();
         index.try_reserve(affected.len()).ok()?;
         let mut links: Vec<(usize, Option<std::num::NonZeroUsize>)> = Vec::new();
-        let mut tails: FxHashMap<EntityId, usize> = FxHashMap::default();
-        tails.try_reserve(affected.len()).ok()?;
-        let mut position = 0;
-        fragments.visit_ranges(|source, range| {
-            let segments = match source {
-                SpliceSource::Retained => &old.retained_scene_segments,
-                SpliceSource::Replacement => &replacement.retained_scene_segments,
-            };
-            for segment in &segments[range] {
-                if affected.contains(&segment.entity_id) {
-                    if let Some(previous) = tails.insert(segment.entity_id, links.len()) {
-                        links[previous].1 = std::num::NonZeroUsize::new(position + 1);
-                    }
-                    append(&mut index, segment.entity_id, position);
-                    links.push((position, None));
+        // Enumerate only affected owner chains. Old retained positions
+        // and entering positions are already monotonic within each source.
+        // Merge the two projected chains without walking unrelated fragments.
+        for &entity in &affected {
+            let mut retained = old.retained_scene_index.get(&entity).into_iter()
+                .flat_map(|entry| entry.positions(&old.retained_scene_segments))
+                .filter_map(|position| {
+                    fragments.retained_range(position..position + 1).map(|range| range.start)
+                }).peekable();
+            let mut entering = replacement.retained_scene_index.get(&entity).into_iter()
+                .flat_map(|entry| entry.positions(&replacement.retained_scene_segments))
+                .filter_map(|position| {
+                    fragments.replacement_span(position..position + 1).map(|range| range.start)
+                }).peekable();
+            let mut previous = None::<usize>;
+            loop {
+                let position = match (retained.peek(), entering.peek()) {
+                    (Some(&a), Some(&b)) if a < b => retained.next()?,
+                    (Some(&a), Some(&b)) if a > b => entering.next()?,
+                    (Some(_), Some(_)) => return None,
+                    (Some(_), None) => retained.next()?,
+                    (None, Some(_)) => entering.next()?,
+                    (None, None) => break,
+                };
+                if let Some(previous) = previous {
+                    links[previous].1 = std::num::NonZeroUsize::new(position + 1);
                 }
-                position += 1;
+                append(&mut index, entity, position);
+                previous = Some(links.len());
+                links.push((position, None));
             }
-        });
+        }
         let added = index.keys().filter(|entity| !old.retained_scene_index.contains_key(*entity)).count();
         old.retained_scene_index.try_reserve(added).ok()?;
         Some(Self { owners, coordinates, links, affected, index })

@@ -31,6 +31,7 @@ fn repeated_entity_keeps_noncontiguous_segment_indices_and_union_bounds() {
     assert_eq!(frame.retained_scene_segments[0].next_for_entity.unwrap().get() - 1, 2);
     assert!(frame.retained_scene_segments[2].next_for_entity.is_none());
     assert_eq!(entry.len(), 2);
+    assert_eq!(entry.positions(&frame.retained_scene_segments).collect::<Vec<_>>(), vec![0, 2]);
     assert_eq!(
         entry.bounds(&frame.retained_scene_segments),
         segment(1, 0.0).bounds.union(&segment(1, 20.0).bounds)
@@ -205,4 +206,30 @@ fn nested_fragment_splice_requires_exact_enclosing_fragment_proof() {
     let entry = &old.retained_scene_index[&EntityId::from(1_u64)];
     assert_eq!((entry.first, entry.last, entry.len()), (2, 3, 2));
     assert!(!old.retained_scene_index.contains_key(&EntityId::from(2_u64)));
+}
+
+#[test]
+fn affected_fragment_chains_merge_only_adopted_replacement_positions() {
+    let mut old = frame();
+    let mut replacement = frame();
+    for (position, entity) in [9, 1, 2, 1, 8].into_iter().enumerate() {
+        let mut item = segment(entity, position as f32);
+        item.scene_range = position..position + 1;
+        old.push_retained_scene_segment(item);
+    }
+    for (position, entity) in [1, 7, 1].into_iter().enumerate() {
+        let mut item = segment(entity, position as f32);
+        item.scene_range = position..position + 1;
+        replacement.push_retained_scene_segment(item);
+    }
+    let plan = RecordSplicePlan::new(5, 3, &[(2..3, 0..1), (4..4, 2..3)]).unwrap();
+    let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
+    assert!(!candidate.affected.contains(&EntityId::from(9_u64)));
+    assert!(!candidate.index.contains_key(&EntityId::from(7_u64)));
+    let retired = candidate.adopt(&mut old, &mut replacement);
+    assert_eq!(retired.len(), 2);
+    let entry = &old.retained_scene_index[&EntityId::from(1_u64)];
+    assert_eq!(entry.positions(&old.retained_scene_segments).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+    assert_eq!(old.retained_scene_index[&EntityId::from(8_u64)].first, 5);
+    assert!(!old.retained_scene_index.contains_key(&EntityId::from(7_u64)));
 }

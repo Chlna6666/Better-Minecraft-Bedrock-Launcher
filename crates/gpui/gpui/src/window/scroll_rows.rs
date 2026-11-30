@@ -2393,15 +2393,23 @@ impl Window {
                     fragment_ancestors.push((index, 0..fragment_edits.len()));
                 }
             }
-            for (index, fragment) in old.retained_scene_segments.iter().enumerate() {
-                if fragment.entity_id == owner || path.contains(&fragment.entity_id) {
-                    if fragment.scene_range.start <= boundary.scene.start
-                        && fragment.scene_range.end >= boundary.scene.end
-                    {
-                        enclosing_fragments.push((index, 0..scene_edits.len(), damage));
+            for entity in path.iter().copied().chain(
+                (!path.contains(&owner)).then_some(owner),
+            ) {
+                if let Some(entry) = old.retained_scene_index.get(&entity) {
+                    for index in entry.positions(&old.retained_scene_segments) {
+                        let fragment = &old.retained_scene_segments[index];
+                        if fragment.scene_range.start <= boundary.scene.start
+                            && fragment.scene_range.end >= boundary.scene.end
+                        {
+                            enclosing_fragments.push((index, 0..scene_edits.len(), damage));
+                        }
                     }
                 }
             }
+            // The native splice requires position order, not dispatch order.
+            enclosing_fragments.sort_unstable_by_key(|(index, _, _)| *index);
+            enclosing_fragments.dedup_by_key(|(index, _, _)| *index);
             let domain = fragment_plan.enclosing_edit_span(fragments.clone(), 0..fragment_edits.len())?;
             let slot_domain = slot_plan.enclosing_edit_span(slots.clone(), 0..slot_edits.len())?;
             let scene_domain = scene.enclosing_edit_span(boundary.scene.clone(), 0..scene_edits.len())?;
