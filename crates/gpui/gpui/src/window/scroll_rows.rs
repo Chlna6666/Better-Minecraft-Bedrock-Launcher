@@ -859,6 +859,29 @@ impl RowNotificationRouting {
         self.overflow = false;
     }
 
+    // A structural boundary changes only entering and retired snapshots.
+    // Existing dirty rows and the consumed notification cursor remain
+    // authoritative unless an entering snapshot predates that cursor.
+    fn finish_boundary_notifications(
+        &mut self, now: u64, previous_oldest: Option<u64>, oldest_entered: Option<u64>,
+        exact_oldest: impl FnOnce() -> u64,
+    ) -> Option<u64> {
+        if let Some(cursor) = self.cursor {
+            if self.overflow || oldest_entered.is_some_and(|epoch|
+                now.wrapping_sub(epoch) > now.wrapping_sub(cursor))
+            {
+                let oldest = exact_oldest();
+                self.reset_cursor(oldest);
+                return Some(oldest);
+            }
+        }
+        // Keep a conservative lower bound when its original reader retires.
+        // A full rebuild or overflow recovery recomputes the exact oldest
+        // snapshot; the normal boundary never walks stable rows for it.
+        previous_oldest.into_iter().chain(oldest_entered)
+            .max_by_key(|epoch| now.wrapping_sub(*epoch))
+    }
+
     fn oldest_epoch(rows: &FxHashMap<RowKey, RowRecord>, now: u64) -> u64 {
         rows.values().filter(|row| Self::has_reads(&row.prepaint.reads))
             .map(|row| row.notification_epoch)
@@ -1303,6 +1326,7 @@ impl BoundaryRowAdoption {
     /// existing map. Their content and dependency allocation stay intact.
     fn adopt(mut self, old: &mut ScrollRows, replacement: &mut ScrollRows, now: u64) -> Vec<RowRecord> {
         let routing = old.notification_routing.get_mut();
+        let mut oldest_entered = None::<u64>;
         for key in self.retired_keys {
             let row = old.rows.remove(&key).expect("validated retired row");
             if routing.cursor.is_some() {
@@ -1317,6 +1341,12 @@ impl BoundaryRowAdoption {
             let row = if let Some(claims) = update.fresh_claims {
                 let mut row = replacement.rows.remove(&key).expect("validated entering row");
                 row.prepaint.layout_claims = Some(claims);
+                if RowNotificationRouting::has_reads(&row.prepaint.reads)
+                    && oldest_entered.is_none_or(|epoch|
+                        now.wrapping_sub(row.notification_epoch) > now.wrapping_sub(epoch))
+                {
+                    oldest_entered = Some(row.notification_epoch);
+                }
                 if routing.cursor.is_some() {
                     routing.update(key, None, Some(&row.prepaint.reads));
                 }
@@ -1330,11 +1360,10 @@ impl BoundaryRowAdoption {
             row.prepaint.view_slots = update.view_slots;
             row.paint = update.paint;
         }
-        let oldest = RowNotificationRouting::oldest_epoch(&old.rows, now);
-        if routing.cursor.is_some() {
-            routing.reset_cursor(oldest);
-        }
-        old.oldest_notification_epoch = Some(oldest);
+        old.oldest_notification_epoch = routing.finish_boundary_notifications(
+            now, old.oldest_notification_epoch, oldest_entered,
+            || RowNotificationRouting::oldest_epoch(&old.rows, now),
+        );
         for (key, membership_slot, binding) in self.bindings {
             let run = &mut old.membership.runs[membership_slot];
             debug_assert_eq!(run.list, key);
@@ -4483,6 +4512,46 @@ mod scoped_row_tests {
         routing.reset_cursor(u64::MAX);
         routing.route(RowNotification::Entity(model), 0, 0, |_| Some(u64::MAX));
         assert_eq!(routing.dirty, FxHashSet::from_iter([a]));
+    }
+
+    #[test]
+    fn boundary_notification_publication_preserves_cursor_and_unrelated_dirty_rows() {
+        let mut routing = RowNotificationRouting::default();
+        let dirty = (1, 7);
+        routing.reset_cursor(12);
+        routing.dirty.insert(dirty);
+        let oldest = routing.finish_boundary_notifications(15, Some(8), Some(14),
+            || panic!("clean sparse adoption must not scan stable snapshots"));
+        assert_eq!(oldest, Some(8));
+        assert_eq!(routing.cursor, Some(12));
+        assert!(routing.dirty.contains(&dirty));
+
+        // A new snapshot older than the consumed cursor requires replay.
+        let oldest = routing.finish_boundary_notifications(15, oldest, Some(11), || 10);
+        assert_eq!(oldest, Some(10));
+        assert_eq!(routing.cursor, Some(10));
+        assert!(routing.dirty.is_empty());
+
+        routing.overflow = true;
+        assert_eq!(routing.finish_boundary_notifications(20, oldest, None, || 18), Some(18));
+        assert_eq!(routing.cursor, Some(18));
+        assert!(!routing.overflow);
+
+        // Compare ages, not raw wrapped sequence values.
+        routing.reset_cursor(u64::MAX);
+        routing.dirty.insert(dirty);
+        assert_eq!(routing.finish_boundary_notifications(1, Some(u64::MAX - 2), Some(0),
+            || panic!("wrapped cursor remains valid")), Some(u64::MAX - 2));
+        assert!(routing.dirty.contains(&dirty));
+        assert_eq!(routing.finish_boundary_notifications(1, Some(u64::MAX - 2),
+            Some(u64::MAX - 1), || u64::MAX - 1), Some(u64::MAX - 1));
+        assert!(routing.dirty.is_empty());
+
+        // An unbuilt index does not need an eager full-row pass.
+        let mut routing = RowNotificationRouting::default();
+        assert_eq!(routing.finish_boundary_notifications(15, None, Some(14),
+            || panic!("unbuilt index is lazy")), Some(14));
+        assert_eq!(routing.cursor, None);
     }
 
     #[test]
