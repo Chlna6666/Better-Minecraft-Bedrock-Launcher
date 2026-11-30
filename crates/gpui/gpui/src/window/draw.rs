@@ -105,11 +105,14 @@ impl Window {
         let _element_arena_scope = ElementArenaScope::enter();
         let frame_started_at = Instant::now();
         if self.try_commit_scroll_placement(cx) {
-            record_draw_phase_metrics(FramePhaseMetrics {
+            let metrics = FramePhaseMetrics {
                 build: frame_started_at.elapsed(),
                 scene_finish: self.last_generation_stats.scene_finish_elapsed,
                 ..FramePhaseMetrics::default()
-            });
+            };
+            #[cfg(feature = "bench-support")]
+            self.trace_frame_tail("placement", metrics);
+            record_draw_phase_metrics(metrics);
             return ArenaClearNeeded::new();
         }
         // The geometry this frame is laid out with is fixed for its whole
@@ -134,6 +137,8 @@ impl Window {
             };
             phase_metrics.build = frame_started_at.elapsed();
             self.global_ids.get_mut().abort_frame();
+            #[cfg(feature = "bench-support")]
+            self.trace_frame_tail("degraded", phase_metrics);
             record_draw_phase_metrics(phase_metrics);
             return result;
         }
@@ -158,8 +163,51 @@ impl Window {
         self.global_ids.get_mut().finish_frame();
         phase_metrics.build = frame_started_at.elapsed();
         self.record_debug_frame_time(phase_metrics.build, cx);
+        #[cfg(feature = "bench-support")]
+        self.trace_frame_tail("completed", phase_metrics);
         record_draw_phase_metrics(phase_metrics);
         ArenaClearNeeded::new()
+    }
+
+    // Diagnostic builds only. Reuse the timestamps already collected by
+    // draw; do not add per-element clocks, allocation tracking or a history
+    // buffer to the normal build. Layout is included in prepaint, and scene
+    // finish is included in completed-frame finalization.
+    #[cfg(feature = "bench-support")]
+    fn trace_frame_tail(&self, path: &'static str, metrics: FramePhaseMetrics) {
+        if metrics.build < Duration::from_millis(1)
+            || !log::log_enabled!(target: "gpui::frame_tail", log::Level::Trace)
+        {
+            return;
+        }
+        if path != "completed" {
+            log::trace!(
+                target: "gpui::frame_tail",
+                "path={} window={} epoch={} total_us={} layout_us={} prepaint_us={} paint_us={} scene_finish_us={}",
+                path, self.handle.window_id().as_u64(), self.committed_epoch,
+                metrics.build.as_micros(), metrics.layout.as_micros(),
+                metrics.prepaint.as_micros(), metrics.paint.as_micros(),
+                metrics.scene_finish.as_micros(),
+            );
+            return;
+        }
+        let stats = &self.last_generation_stats;
+        let dirty = self.dirty_frame_diagnostics.borrow();
+        log::trace!(
+            target: "gpui::frame_tail",
+            "path={} window={} epoch={} total_us={} layout_us={} root_layout_us={} prepaint_us={} paint_us={} scene_finish_us={} finalize_us={} direct_views={} ancestor_views={} rendered_views={} layout_nodes={} measured_nodes={} layout_roots={} text_misses={} measured_rows={} primitives={} replayed_primitives={} rebuilt_segments={} reused_segments={} frame_capacity={} full_damage={}",
+            path, self.handle.window_id().as_u64(), self.committed_epoch,
+            metrics.build.as_micros(), metrics.layout.as_micros(),
+            stats.prepaint_breakdown.root_layout.as_micros(),
+            metrics.prepaint.as_micros(), metrics.paint.as_micros(),
+            metrics.scene_finish.as_micros(), stats.finalize_elapsed.as_micros(),
+            dirty.direct_dirty_views, dirty.traversal_ancestor_views,
+            dirty.rendered_views, stats.layout.nodes, stats.layout.measured_nodes,
+            stats.layout.roots, stats.text_layout.misses, stats.list_measured_items,
+            stats.scene.primitives, stats.scene.replayed_primitives,
+            stats.scene.segment_rebuild_count, stats.scene.segment_reuse_count,
+            stats.frame_retained_capacity, self.render_dirty_region.is_full(),
+        );
     }
 
     fn begin_draw_cycle(&mut self, cx: &mut App) -> (Option<usize>, SmallVec<[EntityId; 8]>) {
