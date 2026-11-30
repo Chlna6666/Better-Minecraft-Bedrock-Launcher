@@ -1,5 +1,5 @@
 use crate::{
-    InteractiveElement, ListHorizontalSizingBehavior, ListSizingBehavior, Overflow, Pixels, point,
+    AbsoluteLength, InteractiveElement, ListHorizontalSizingBehavior, ListSizingBehavior, Overflow, Pixels, point,
 };
 
 use super::{UniformList, UniformListDecoration, UniformListScrollHandle};
@@ -66,6 +66,13 @@ impl UniformList {
     /// Adds a decoration element to the list.
     pub fn with_decoration(mut self, decoration: impl UniformListDecoration + 'static) -> Self {
         self.decorations.push(Box::new(decoration));
+        self
+    }
+
+    /// Sets the scrollbar space reserved by the list's layout.
+    /// A zero width reserves no space without disabling scrolling.
+    pub fn scrollbar_width(mut self, width: impl Into<AbsoluteLength>) -> Self {
+        self.interactivity.base_style.scrollbar_width = Some(width.into());
         self
     }
 

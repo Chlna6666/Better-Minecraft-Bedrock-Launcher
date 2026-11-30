@@ -4,6 +4,21 @@ use crate::{
 };
 use std::{cell::RefCell, rc::Rc};
 
+#[test]
+fn scrollbar_width_is_preserved_by_uniform_list_builders() {
+    for width in [px(0.0), px(6.0)] {
+        let mut list = crate::uniform_list_each("scrollbar-width", 0, |_, _, _| crate::div())
+            .with_sizing_behavior(crate::ListSizingBehavior::Auto)
+            .with_item_height(px(24.0))
+            .track_scroll(UniformListScrollHandle::new())
+            .w_full()
+            .min_h(px(0.0))
+            .scrollbar_width(width);
+        assert_eq!(list.style().scrollbar_width, Some(width.into()));
+        assert_eq!(list.style().overflow.y, Some(crate::Overflow::Scroll));
+    }
+}
+
 struct LongListView {
     scroll_handle: UniformListScrollHandle,
     item_bounds: Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>,
