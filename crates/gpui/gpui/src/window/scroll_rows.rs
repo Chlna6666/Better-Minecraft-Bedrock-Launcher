@@ -1395,7 +1395,7 @@ impl RowRecord {
 
     /// Validate unchanged side streams after removing coordinates whose
     /// actual ownership is independently certified and spliced.
-    fn static_boundary_checkpoints(&self, scene: &crate::scene::Scene) -> Option<(PrepaintStateIndex, PaintIndex)> {
+    fn static_boundary_checkpoints(&self, scene: &crate::scene::Scene) -> Option<(PrepaintStateIndex, PaintIndex, usize)> {
         let mut prepaint = self.prepaint.records.clone();
         prepaint.start.dispatch_tree_index = 0;
         prepaint.end.dispatch_tree_index = 0;
@@ -1406,7 +1406,8 @@ impl RowRecord {
         prepaint.start.line_layout_index = Default::default();
         prepaint.end.line_layout_index = Default::default();
         let mut paint = self.paint.resolve(scene)?;
-        let single_marker = paint.start.scene_index.checked_add(1)? == paint.end.scene_index;
+        let marker = paint.start.scene_index;
+        let single_marker = marker.checked_add(1)? == paint.end.scene_index;
         paint.start.scene_index = 0;
         paint.end.scene_index = 0;
         paint.start.mouse_listeners_index = 0;
@@ -1423,7 +1424,7 @@ impl RowRecord {
         {
             return None;
         }
-        Some((prepaint.start, paint.start))
+        Some((prepaint.start, paint.start, marker))
     }
 
     fn text_spans(&self, paint: bool, generation: u64) -> Option<[Range<usize>; 2]> {
@@ -1754,7 +1755,7 @@ impl Window {
             let viewport = builder.context.inherited.visual_content_mask;
             for row in boundary.membership.delta.entered.iter().cloned().flatten() {
                 let record = fresh.scroll_rows.rows.get(&(boundary.key, row))?;
-                record.static_boundary_checkpoints(fresh.scene())?;
+                let (_, _, marker) = record.static_boundary_checkpoints(fresh.scene())?;
                 if structural_leaf {
                     let (children, slots, fragments) = record.captured_coordinates(fresh)?;
                     let start = *fresh_owner_offsets.last()?;
@@ -1774,7 +1775,7 @@ impl Window {
                 claim_cursor = claim_span.end;
                 let span = record.dispatch_span();
                 if !record.boundary_dependencies_unchanged(&self.invalidator, structural_leaf)
-                    || record.paint.scene_range(fresh.scene())?.start != fresh_marker || span.start != fresh_dispatch_end
+                    || marker != fresh_marker || span.start != fresh_dispatch_end
                     || record.prepaint.origin != binding.origin(row, binding.sampled, Point::default())
                     || binding.row_revision.as_ref()?(row) != record.prepaint.row_revision
                 { return None; }
@@ -2682,8 +2683,7 @@ impl Window {
         let committed_text = self.text_system.committed_layout_index()?;
         let generation = committed_text.components().0;
         let mut text = RowTextDomain::at_start(first, generation)?;
-        let (prepaint_base, paint_base) = first.static_boundary_checkpoints(frame.scene())?;
-        let scene_start = first.paint.scene_range(frame.scene())?.start;
+        let (prepaint_base, paint_base, scene_start) = first.static_boundary_checkpoints(frame.scene())?;
         let dispatch_start = first.dispatch_span().start;
         let hitbox_start = hitbox_range(&first.prepaint).start;
         let mouse_start = first.mouse_span().start;
@@ -2705,13 +2705,14 @@ impl Window {
             let record = rows.rows.get(&(key, row))?;
             let marker = scene_start.checked_add(index)?;
             let span = record.dispatch_span();
-            if record.static_boundary_checkpoints(frame.scene())? != (prepaint_base.clone(), paint_base.clone())
+            let (row_prepaint, row_paint, row_marker) = record.static_boundary_checkpoints(frame.scene())?;
+            if row_prepaint != prepaint_base || row_paint != paint_base
                 || !Rc::ptr_eq(&record.context, &builder.context) && *record.context != *builder.context
                 || record.revision != epoch.content
                 || binding.row_revision.as_ref()?(row) != record.prepaint.row_revision
                 || record.prepaint.origin != binding.origin(row, binding.sampled, record.prepaint.origin)
                 || !record.boundary_dependencies_unchanged(&self.invalidator, leaf)
-                || record.paint.scene_range(frame.scene())?.start != marker
+                || row_marker != marker
                 || span.start != dispatch_end
                 || (!leaf && !frame.dispatch_tree.inert_row_range(span.clone()))
             {

@@ -1019,6 +1019,38 @@ mod boundary_update_tests {
     }
 
     #[test]
+    fn single_operation_retained_paint_span_reuses_coordinates_after_prefix_edit() {
+        use crate::scene::{PaintOperation, Scene};
+        use crate::{Primitive, Quad};
+        let mut source = Scene::default();
+        for _ in 0..8 {
+            source.paint_operations.push(PaintOperation::Primitive(Primitive::Quad(Quad::default())));
+        }
+        let start = PaintIndex { scene_index: 4, mouse_listeners_index: 2, ..Default::default() };
+        let end = PaintIndex { scene_index: 5, mouse_listeners_index: 3, ..Default::default() };
+        let stored = RetainedPaintRange::capture(&source, start..end).unwrap();
+        source.paint_operations.finish();
+        let shifted = Scene {
+            paint_operations: source.paint_operations.with_spliced_ranges(
+                &source.paint_operations, &[(1..1, 0..2)],
+            ).unwrap(),
+            ..Scene::default()
+        };
+        assert_eq!(stored.scene_range(&shifted), Some(6..7));
+        let resolved = stored.resolve(&shifted).unwrap();
+        assert_eq!(resolved.start.mouse_listeners_index, 2);
+        assert_eq!(resolved.end.mouse_listeners_index, 3);
+        assert!(stored.project(&shifted, resolved).unwrap() == stored);
+        let replaced = Scene {
+            paint_operations: source.paint_operations.with_spliced_ranges(
+                &source.paint_operations, &[(4..5, 0..1)],
+            ).unwrap(),
+            ..Scene::default()
+        };
+        assert!(stored.resolve(&replaced).is_none());
+    }
+
+    #[test]
     fn coordinate_adoption_keeps_view_identity_and_clean_claims() {
         let mut record = record(2..4);
         let context = record.context.clone();

@@ -404,11 +404,9 @@ impl Operations {
             return None;
         }
         if !range.is_empty() {
-            return Some(RelativeSceneSpan::NonEmpty {
-                first: self.logical_identity(range.start)?,
-                last: self.logical_identity(range.end - 1)?,
-                len: range.len(),
-            });
+            let first = self.logical_identity(range.start)?;
+            let last = if range.len() == 1 { first } else { self.logical_identity(range.end - 1)? };
+            return Some(RelativeSceneSpan::NonEmpty { first, last, len: range.len() });
         }
         let anchor = match affinity {
             SceneBoundaryAffinity::Before if range.start == self.len => SceneBoundaryAnchor::End,
@@ -425,7 +423,9 @@ impl Operations {
             RelativeSceneSpan::NonEmpty { first, last, len } => {
                 if len == 0 { return None; }
                 let start = self.resolve_identity(first)?;
-                let end = self.resolve_identity(last)?.checked_add(1)?;
+                // A DeferredScroll placement normally owns one operation.
+                // Validate its endpoint once, not twice.
+                let end = if first == last { start } else { self.resolve_identity(last)? }.checked_add(1)?;
                 (end.checked_sub(start)? == len).then_some(start..end)
             }
             RelativeSceneSpan::Empty(anchor) => {
