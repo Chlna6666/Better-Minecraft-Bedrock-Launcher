@@ -41,6 +41,9 @@ fn visit_changed_bounds(
         current.views().zip(previous_operations.views())
             .take_while(|(a, b)| compare(*a, *b)).count()
     };
+    if prefix_len == current.len() && prefix_len == previous_operations.len() {
+        return true;
+    }
     let max_suffix_len = current.len().min(previous_operations.len()).saturating_sub(prefix_len);
     let suffix_len = if skip_shared {
         current.range(prefix_len..current.len())
@@ -158,7 +161,7 @@ pub(crate) fn for_each_element_blur_damage(
     if changed_range.start >= changed_range.end {
         return;
     }
-    crate::scene::geometry::for_each_capture_group(scene, |group_range, bounds| {
+    crate::scene::geometry::for_each_capture_group(scene, changed_range, |group_range, bounds| {
         // Identity captures do not spread source pixels. Their changed primitive
         // bounds (or changed capture descriptor) already describe the output damage.
         // Keep visiting enclosing Gaussian/transformed captures independently.
@@ -169,9 +172,7 @@ pub(crate) fn for_each_element_blur_damage(
         ) {
             return;
         }
-        if group_range.start < changed_range.end && changed_range.start < group_range.end {
-            visit(bounds);
-        }
+        visit(bounds);
     });
 }
 

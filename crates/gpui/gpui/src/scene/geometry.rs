@@ -69,13 +69,19 @@ impl CaptureGroup {
 
 pub(crate) fn for_each_capture_group(
     scene: &Scene,
+    range: Range<usize>,
     mut visit: impl FnMut(Range<usize>, Bounds<ScaledPixels>),
 ) {
-    if scene.blurs.is_empty() {
+    if scene.blurs.is_empty() || range.is_empty() {
         return;
     }
-    for group in &scene.capture_groups {
-        visit(group.range.clone(), group.bounds);
+    // Captures close in increasing end order, including nested captures.
+    // Later enclosing groups may still intersect, so do not stop on start.
+    let first = scene.capture_groups.partition_point(|group| group.range.end <= range.start);
+    for group in &scene.capture_groups[first..] {
+        if group.range.start < range.end {
+            visit(group.range.clone(), group.bounds);
+        }
     }
 }
 

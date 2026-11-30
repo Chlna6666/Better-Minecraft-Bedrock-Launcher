@@ -128,7 +128,7 @@ pub(crate) fn gpu_sample_damage(
         }
     }
     if !changed_operations.is_empty() {
-        crate::scene::geometry::for_each_capture_group(scene, |range, bounds| {
+        crate::scene::geometry::for_each_capture_group(scene, 0..scene.len(), |range, bounds| {
             if let Some(PaintOperationRef::StartBlur(capture)) = scene.paint_operations.view(range.start)
                 && crate::paint::capture_preserves_source_coordinates(
                     capture.radius,

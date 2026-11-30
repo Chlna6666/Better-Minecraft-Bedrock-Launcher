@@ -1807,14 +1807,25 @@ fn completed_capture_groups_match_legacy_scan_after_replay_and_clear() {
     painter.insert_primitive(Quad { bounds: inner, content_mask: ContentMask::new(viewport), ..Default::default() });
     painter.end_blur();
     painter.end_blur();
+    painter.begin_blur(config(inner, 2.));
+    painter.insert_primitive(Quad { bounds: inner, content_mask: ContentMask::new(viewport), ..Default::default() });
+    painter.end_blur();
     let verify = |scene: &Scene| {
         let mut expected = Vec::new();
         geometry::scan_capture_groups(scene, |range, bounds| expected.push((range, bounds)));
         let mut actual = Vec::new();
-        geometry::for_each_capture_group(scene, |range, bounds| actual.push((range, bounds)));
+        geometry::for_each_capture_group(scene, 0..scene.len(), |range, bounds| actual.push((range, bounds)));
         assert_eq!(actual, expected);
         for start in 0..=scene.len() {
             for end in start..=scene.len() {
+                let mut overlapping = Vec::new();
+                geometry::for_each_capture_group(scene, start..end, |range, bounds| {
+                    overlapping.push((range, bounds));
+                });
+                let expected_overlapping: Vec<_> = expected.iter()
+                    .filter(|(range, _)| start < end && range.start < end && start < range.end)
+                    .cloned().collect();
+                assert_eq!(overlapping, expected_overlapping, "{start}..{end}");
                 let mut expected_bounds: Option<Bounds<ScaledPixels>> = None;
                 for bounds in scene.paint_operations.range(start..end).views().filter_map(PaintOperationRef::visual_bounds)
                     .chain(expected.iter().filter(|(range, _)| range.start < end && start < range.end).map(|(_, bounds)| *bounds)) {
