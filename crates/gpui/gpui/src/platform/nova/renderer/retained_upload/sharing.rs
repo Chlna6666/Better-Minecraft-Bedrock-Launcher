@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn dense_animation_slot_changes_invalidate_the_animated_gap() {
-        fn encoded(animate_underline: bool) -> FrameUpload {
+        fn encoded(animate_underline: bool, child: &Arc<crate::Scene>, chunk_cache: &mut RetainedChunkCache) -> FrameUpload {
             let bounds = crate::bounds(
                 crate::point(crate::px(0.0), crate::px(0.0)),
                 crate::size(crate::px(16.0), crate::px(16.0)),
@@ -300,21 +300,12 @@ mod tests {
                 corner_bounds: bounds,
                 ..Default::default()
             };
-            let mut scene = crate::window::retained::PaintFixture::default();
-            let start = scene.len();
-            for _ in 0..32 {
-                scene.insert_primitive(Quad {
-                    bounds,
-                    content_mask: mask,
-                    background: crate::white().into(),
-                    ..Default::default()
-                });
-            }
-            scene.record(
-                crate::GlobalElementId::from_path(&["static-chunk".into()]),
-                1,
-                start..scene.len(),
-            );
+            let mut scene = crate::scene::Painter::default();
+            scene.insert_primitive(crate::PaintBlur {
+                order: 0, animation_id: None, layer_id: None, bounds,
+                content_mask: mask, radius: crate::ScaledPixels(0.), opacity: 1.,
+                content: Arc::clone(child),
+            });
             scene.insert_primitive(Quad {
                 bounds,
                 content_mask: mask,
@@ -333,12 +324,11 @@ mod tests {
                 wavy: 0,
             });
             scene.finish();
-            let mut chunk_cache = RetainedChunkCache::default();
             let mut upload = FrameUpload::default();
             let mut summary = upload.encode(
-                &mut chunk_cache,
+                chunk_cache,
                 &scene,
-                &scene.retention,
+                &crate::window::retained::RetainedPaint::default(),
                 &[],
                 DrawableSize {
                     width: 16,
@@ -367,8 +357,22 @@ mod tests {
             );
             upload
         }
-        let before = encoded(true);
-        let after = encoded(false);
+        let bounds = crate::bounds(
+            crate::point(crate::px(0.), crate::px(0.)),
+            crate::size(crate::px(16.), crate::px(16.)),
+        ).scale(1.);
+        let mut child = crate::scene::Painter::default();
+        for _ in 0..32 {
+            child.insert_primitive(Quad {
+                bounds, content_mask: crate::ContentMask::new(bounds),
+                background: crate::white().into(), ..Default::default()
+            });
+        }
+        child.finish();
+        let child = Arc::new(child.into_scene());
+        let mut cache = RetainedChunkCache::default();
+        let before = encoded(true, &child, &mut cache);
+        let after = encoded(false, &child, &mut cache);
         assert_eq!(before.resident_quad_spans.len(), 1);
         assert_eq!(after.resident_quad_spans.len(), 1);
         assert_eq!(before.resident_quad_spans[0], after.resident_quad_spans[0]);

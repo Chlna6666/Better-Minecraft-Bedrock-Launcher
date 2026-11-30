@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    FontId, GlobalElementId, GlyphId, ImageId, ImagePixelFormat, RenderGlyphParams,
+    FontId, GlyphId, ImageId, ImagePixelFormat, RenderGlyphParams,
     RenderImageParams, TileId, WgslShaderSource, bounds, point, px, size,
 };
 use gfx_core::RenderCommand;
@@ -31,28 +31,56 @@ fn force_atlas_full(atlas: &NovaAtlas) {
     }
 }
 
-fn retained_quad_scene(generation: u64) -> crate::window::retained::PaintFixture {
+fn native_quad_layer(count: usize) -> Arc<crate::Scene> {
     let bounds = bounds(point(px(0.0), px(0.0)), size(px(20.0), px(20.0))).scale(1.0);
-    let mut scene = crate::window::retained::PaintFixture::default();
-    let start = scene.len();
-    for _ in 0..32 {
+    let mut scene = crate::scene::Painter::default();
+    for _ in 0..count {
         scene.insert_primitive(Quad {
             bounds,
-            content_mask: crate::ContentMask {
-                bounds,
-                ..Default::default()
-            },
-            ..Quad::default()
+            content_mask: crate::ContentMask::new(bounds),
+            ..Default::default()
         });
     }
-    let end = scene.len();
-    scene.record(
-        GlobalElementId::from_path(&["nova-retained-quad".into()]),
-        generation,
-        start..end,
-    );
+    scene.finish();
+    Arc::new(scene.into_scene())
+}
+
+fn native_layer_root(children: &[Arc<crate::Scene>], gap: bool) -> crate::scene::Painter {
+    let bounds = bounds(point(px(0.0), px(0.0)), size(px(640.0), px(480.0))).scale(1.0);
+    let mut scene = crate::scene::Painter::default();
+    for content in children {
+        scene.insert_primitive(crate::PaintBlur {
+            order: 0,
+            animation_id: None,
+            layer_id: None,
+            bounds,
+            content_mask: crate::ContentMask::new(bounds),
+            radius: crate::ScaledPixels(0.0),
+            opacity: 1.0,
+            content: Arc::clone(content),
+        });
+    }
+    if gap {
+        scene.insert_primitive(Quad {
+            bounds,
+            content_mask: crate::ContentMask::new(bounds),
+            ..Default::default()
+        });
+    }
     scene.finish();
     scene
+}
+
+fn encode_native_layer_root(
+    upload: &mut FrameUpload,
+    cache: &mut RetainedChunkCache,
+    scene: &crate::Scene,
+) -> FrameUploadSummary {
+    let size = DrawableSize { width: 640, height: 480 };
+    upload.encode(
+        cache, scene, &crate::window::retained::RetainedPaint::default(), &[], size, size,
+        &RenderingParameters::system(), false, BackdropBlurQuality::Full,
+    )
 }
 
 fn fallback_tile(atlas: &NovaAtlas, texture_kind: AtlasTextureKind) -> AtlasTile {
@@ -1001,392 +1029,67 @@ fn frame_upload_globals_follow_surface_alpha_mode() {
 }
 
 #[test]
-fn frame_upload_reuses_only_replayed_quad_chunk_generation() {
-    let previous = retained_quad_scene(1);
-    let mut chunk_cache = RetainedChunkCache::default();
-    let mut upload = FrameUpload::default();
-    let rendering_parameters = RenderingParameters::system();
-    let drawable_size = DrawableSize {
-        width: 640,
-        height: 480,
-    };
-    let first_summary = upload.encode(
-        &mut chunk_cache,
-        &previous,
-        &previous.retention,
-        &[],
-        drawable_size,
-        drawable_size,
-        &rendering_parameters,
-        false,
-        BackdropBlurQuality::Full,
-    );
-    assert_eq!(chunk_cache.quad_payloads.len(), 1);
-    assert_eq!(first_summary.retained_chunk_hits, 0);
-    assert_eq!(upload.resident_quad_spans.len(), 1);
-    assert_eq!(upload.batch_visual_bounds.len(), upload.batches.len());
-    assert!(upload.batch_visual_bounds[0].is_some());
-    assert_eq!(
-        chunk_cache
-            .quad_payloads
-            .values()
-            .next()
-            .unwrap()
-            .visual_bounds,
-        upload.batch_visual_bounds[0]
-    );
-    assert_eq!(
-        upload.quads.owned_len(),
-        0,
-        "chunk miss packs directly into shared storage"
-    );
-    assert_eq!(
-        upload.retained_chunk_memory(&chunk_cache).used_bytes,
-        (32 * PACKED_QUAD_BYTES) as u64
-    );
-    assert_eq!(chunk_cache.frame_epoch, 1);
-    assert!(
-        chunk_cache
-            .quad_payloads
-            .values()
-            .all(|chunk| chunk.last_used_epoch == chunk_cache.frame_epoch)
-    );
-
-    let cached_bytes_ptr = chunk_cache
-        .quad_payloads
-        .values()
-        .next()
-        .expect("retained chunk cache should contain the encoded chunk")
-        .bytes
-        .as_ptr();
-    assert_eq!(
-        upload.quads.shared_bytes().next().unwrap().as_ptr(),
-        cached_bytes_ptr
-    );
-    let same_generation = retained_quad_scene(1);
-    let same_generation_summary = upload.encode(
-        &mut chunk_cache,
-        &same_generation,
-        &same_generation.retention,
-        &[],
-        drawable_size,
-        drawable_size,
-        &rendering_parameters,
-        false,
-        BackdropBlurQuality::Full,
-    );
-    assert_eq!(same_generation_summary.retained_chunk_hits, 0);
-    let same_generation_cached = chunk_cache
-        .quad_payloads
-        .values()
-        .next()
-        .expect("same retained identity should remain cached");
-    assert_eq!(
-        same_generation_cached.bytes.as_ptr(),
-        cached_bytes_ptr,
-        "dirty retained chunks should reuse their byte backing allocation"
-    );
-    assert_eq!(chunk_cache.frame_epoch, 2);
-    assert!(
-        chunk_cache
-            .quad_payloads
-            .values()
-            .all(|chunk| chunk.last_used_epoch == chunk_cache.frame_epoch)
-    );
-
-    let mut partially_dirty = crate::window::retained::PaintFixture::default();
-    partially_dirty.replay(0..previous.len(), &previous);
-    partially_dirty.insert_primitive(Quad {
-        bounds: bounds(point(px(0.0), px(0.0)), size(px(20.0), px(20.0))).scale(1.0),
-        content_mask: crate::ContentMask {
-            bounds: bounds(point(px(0.0), px(0.0)), size(px(100.0), px(100.0))).scale(1.0),
-            ..Default::default()
-        },
-        ..Quad::default()
-    });
-    partially_dirty.finish();
-    let replay_summary = upload.encode(
-        &mut chunk_cache,
-        &partially_dirty,
-        &partially_dirty.retention,
-        &[],
-        drawable_size,
-        drawable_size,
-        &rendering_parameters,
-        false,
-        BackdropBlurQuality::Full,
-    );
-    assert_eq!(replay_summary.retained_chunk_hits, 1);
-    assert_eq!(upload.batch_visual_bounds.len(), upload.batches.len());
-    assert!(upload.batch_visual_bounds[0].is_some());
-    assert_eq!(
-        upload.batch_visual_bounds[0],
-        chunk_cache
-            .quad_payloads
-            .values()
-            .next()
-            .unwrap()
-            .visual_bounds,
-    );
-    assert_eq!(
-        upload.quads.owned_len(),
-        PACKED_QUAD_BYTES,
-        "replay holds only the dirty gap in staging"
-    );
-    assert_eq!(
-        upload.quads.shared_bytes().next().unwrap().as_ptr(),
-        cached_bytes_ptr
-    );
-    let shared = Arc::downgrade(upload.quads.shared_bytes().next().unwrap());
-    chunk_cache.quad_payloads.clear();
-    assert!(
-        shared.upgrade().is_some(),
-        "current presentation retains trimmed chunk payloads"
-    );
-    assert_eq!(
-        upload.retained_chunk_memory(&chunk_cache).used_bytes,
-        (32 * PACKED_QUAD_BYTES) as u64
-    );
-    assert_eq!(
-        upload.resident_quad_spans[0].range.len(),
-        32 * PACKED_QUAD_BYTES
-    );
-    assert_eq!(upload.resident_quad_spans.len(), 1);
-
-    let changed_generation = retained_quad_scene(2);
-    let changed_summary = upload.encode(
-        &mut chunk_cache,
-        &changed_generation,
-        &changed_generation.retention,
-        &[],
-        drawable_size,
-        drawable_size,
-        &rendering_parameters,
-        false,
-        BackdropBlurQuality::Full,
-    );
-    assert_eq!(changed_summary.retained_chunk_hits, 0);
-    assert_eq!(upload.resident_quad_spans.len(), 1);
-    assert_eq!(chunk_cache.quad_payloads.len(), 1);
-    assert!(
-        shared.upgrade().is_none(),
-        "reset releases the previous frame's segment references"
-    );
-}
-
-#[test]
-fn mismatched_quad_count_never_reuses_old_resident_payload() {
-    let previous = retained_quad_scene(1);
-    let bounds = bounds(point(px(0.0), px(0.0)), size(px(20.0), px(20.0))).scale(1.0);
-    let mut changed_source = crate::window::retained::PaintFixture::default();
-    let start = changed_source.len();
-    for _ in 0..64 {
-        changed_source.insert_primitive(Quad {
-            bounds,
-            content_mask: crate::ContentMask::new(bounds),
-            ..Quad::default()
-        });
-    }
-    changed_source.record(
-        GlobalElementId::from_path(&["nova-retained-quad".into()]),
-        1,
-        start..changed_source.len(),
-    );
-    changed_source.finish();
-    let mut replayed = crate::window::retained::PaintFixture::default();
-    replayed.replay(0..changed_source.len(), &changed_source);
-    replayed.finish();
-    assert_eq!(replayed.chunks().len(), 1);
-    assert!(replayed.chunks()[0].replayed);
-
+fn native_layer_encoding_reuses_exact_source_and_retires_old_bytes() {
+    let child = native_quad_layer(32);
+    let first = native_layer_root(&[Arc::clone(&child)], false);
     let mut cache = RetainedChunkCache::default();
     let mut upload = FrameUpload::default();
-    let size = DrawableSize {
-        width: 640,
-        height: 480,
-    };
-    let params = RenderingParameters::system();
-    let initial = upload.encode(
-        &mut cache,
-        &previous,
-        &previous.retention,
-        &[],
-        size,
-        size,
-        &params,
-        false,
-        BackdropBlurQuality::Full,
-    );
+    let initial = encode_native_layer_root(&mut upload, &mut cache, &first);
     assert_eq!(initial.quad_count, 32);
-    let current = upload.encode(
-        &mut cache,
-        &replayed,
-        &replayed.retention,
-        &[],
-        size,
-        size,
-        &params,
-        false,
-        BackdropBlurQuality::Full,
-    );
-    assert_eq!(current.retained_chunk_hits, 0);
-    assert_eq!(current.quad_count, 64);
-    assert_eq!(upload.quads.len(), 64 * PACKED_QUAD_BYTES);
-    assert_eq!(cache.quad_payloads.len(), 1);
-    assert_eq!(cache.quad_payloads.values().next().unwrap().quad_count, 64);
+    let cached = &cache.layer_scene_encodings[&child.revision];
+    assert!(Arc::ptr_eq(&cached.source, &child));
+    let identity = cached.id;
+    let bytes = Arc::downgrade(cached.quads.as_ref().unwrap());
+    let second = native_layer_root(&[Arc::clone(&child)], true);
+    let reused = encode_native_layer_root(&mut upload, &mut cache, &second);
+    assert_eq!(reused.quad_count, 33);
+    assert_eq!(reused.retained_chunk_hits, 1);
+    assert_eq!(reused.retained_chunk_reused_bytes, 32 * PACKED_QUAD_BYTES);
+    assert_eq!(upload.resident_quad_spans[0].id, identity);
+    assert_eq!(upload.resident_quad_spans[0].range, 0..32 * PACKED_QUAD_BYTES);
+    assert_eq!(upload.quads.owned_len(), PACKED_QUAD_BYTES);
+    assert!(Arc::ptr_eq(upload.quads.shared_bytes().next().unwrap(), &bytes.upgrade().unwrap()));
+    assert_eq!(upload.batches.len(), upload.batch_visual_bounds.len());
+    assert!(upload.batch_visual_bounds[1].is_some());
+    // A new immutable child with a different primitive count must be encoded.
+    let replacement = native_quad_layer(64);
+    let third = native_layer_root(&[Arc::clone(&replacement)], false);
+    let rebuilt = encode_native_layer_root(&mut upload, &mut cache, &third);
+    assert_eq!(rebuilt.quad_count, 64);
+    assert_eq!(rebuilt.retained_chunk_hits, 0);
+    assert!(!cache.layer_scene_encodings.contains_key(&child.revision));
+    assert_ne!(cache.layer_scene_encodings[&replacement.revision].id, identity);
+    assert!(bytes.upgrade().is_none());
 }
 
 #[test]
-fn retained_quad_payload_outlives_per_frame_packing_scratch() {
-    let previous = retained_quad_scene(1);
-    let mut chunk_cache = RetainedChunkCache::default();
-    let mut upload = FrameUpload::default();
-    let size = DrawableSize {
-        width: 640,
-        height: 480,
-    };
-    let params = RenderingParameters::system();
-    upload.encode(
-        &mut chunk_cache,
-        &previous,
-        &previous.retention,
-        &[],
-        size,
-        size,
-        &params,
-        false,
-        BackdropBlurQuality::Full,
-    );
-    let old_ptr = chunk_cache
-        .quad_payloads
-        .values()
-        .next()
-        .unwrap()
-        .bytes
-        .as_ptr();
-    drop(upload);
-    let mut replayed = crate::window::retained::PaintFixture::default();
-    replayed.replay(0..previous.len(), &previous);
-    replayed.finish();
-    let mut upload = FrameUpload::default();
-    let summary = upload.encode(
-        &mut chunk_cache,
-        &replayed,
-        &replayed.retention,
-        &[],
-        size,
-        size,
-        &params,
-        false,
-        BackdropBlurQuality::Full,
-    );
-    assert_eq!(summary.retained_chunk_hits, 1);
-    assert_eq!(
-        upload.quads.shared_bytes().next().unwrap().as_ptr(),
-        old_ptr
-    );
-}
-
-#[test]
-fn nested_element_retained_chunks_survive_root_pruning() {
-    let child = retained_quad_scene(1);
-    let mut replayed_child = crate::window::retained::PaintFixture::default();
-    replayed_child.replay(0..child.len(), &child);
-    replayed_child.finish();
-    let bounds = bounds(point(px(0.0), px(0.0)), size(px(640.0), px(480.0))).scale(1.0);
-    let root = |content: crate::window::retained::PaintFixture| {
-        let mut scene = crate::window::retained::PaintFixture::default();
-        scene
-            .retention
-            .replay(0..content.len(), &content.retention, scene.len());
-        scene.insert_primitive(crate::PaintBlur {
-            order: 0,
-            animation_id: None,
-            layer_id: None,
-            bounds,
-            content_mask: crate::ContentMask::new(bounds),
-            radius: crate::ScaledPixels(0.0),
-            opacity: 1.0,
-            content: Arc::new(content.paint.into_scene()),
-        });
-        scene.finish();
-        scene
-    };
-    let first = root(child);
-    let second = root(replayed_child);
+fn native_layer_encoding_outlives_frame_packing_scratch() {
+    let child = native_quad_layer(32);
+    let root = native_layer_root(&[Arc::clone(&child)], false);
     let mut cache = RetainedChunkCache::default();
     let mut upload = FrameUpload::default();
-    let params = RenderingParameters::system();
-    let size = DrawableSize {
-        width: 640,
-        height: 480,
-    };
-    let initial = upload.encode(
-        &mut cache,
-        &first,
-        &first.retention,
-        &[],
-        size,
-        size,
-        &params,
-        false,
-        BackdropBlurQuality::Full,
-    );
-    assert_eq!(initial.retained_chunk_hits, 0);
-    assert_eq!(cache.quad_payloads.len(), 1);
-    assert_eq!(upload.batches.len(), upload.batch_visual_bounds.len());
-    assert!(matches!(upload.batches[0], UploadedBatch::BeginBlur { .. }));
-    assert!(upload.batch_visual_bounds[0].is_none());
-    assert!(upload.batch_visual_bounds[1].is_some());
-    assert!(upload.batch_visual_bounds[2..].iter().all(Option::is_none));
-    let reused = upload.encode(
-        &mut cache,
-        &second,
-        &second.retention,
-        &[],
-        size,
-        size,
-        &params,
-        false,
-        BackdropBlurQuality::Full,
-    );
-    assert_eq!(reused.retained_chunk_hits, 1);
-    assert_eq!(cache.quad_payloads.len(), 1);
-    assert_eq!(upload.batches.len(), upload.batch_visual_bounds.len());
-    assert!(upload.batch_visual_bounds[0].is_none());
-    assert_eq!(
-        upload.batch_visual_bounds[1],
-        cache.quad_payloads.values().next().unwrap().visual_bounds
-    );
-    assert!(upload.batch_visual_bounds[2..].iter().all(Option::is_none));
+    encode_native_layer_root(&mut upload, &mut cache, &root);
+    let payload = Arc::downgrade(cache.layer_scene_encodings[&child.revision].quads.as_ref().unwrap());
+    drop(upload);
+    let mut upload = FrameUpload::default();
+    let summary = encode_native_layer_root(&mut upload, &mut cache, &root);
+    assert_eq!(summary.retained_chunk_hits, 1);
+    assert!(Arc::ptr_eq(upload.quads.shared_bytes().next().unwrap(), &payload.upgrade().unwrap()));
+    cache.layer_scene_encodings.clear();
+    assert!(payload.upgrade().is_some(), "published packed stream owns its bytes");
+    drop(upload);
+    assert!(payload.upgrade().is_none());
 }
 
 #[test]
 fn sibling_element_blurs_keep_recursive_quad_batch_bounds_aligned() {
-    let bounds = bounds(point(px(0.0), px(0.0)), size(px(640.0), px(480.0))).scale(1.0);
-    let mut root = crate::window::retained::PaintFixture::default();
-    for generation in 1..=2 {
-        let child = retained_quad_scene(generation);
-        root.retention
-            .replay(0..child.len(), &child.retention, root.len());
-        root.insert_primitive(crate::PaintBlur {
-            order: 0,
-            animation_id: None,
-            layer_id: None,
-            bounds,
-            content_mask: crate::ContentMask::new(bounds),
-            radius: crate::ScaledPixels(0.0),
-            opacity: 1.0,
-            content: Arc::new(child.paint.into_scene()),
-        });
-    }
-    root.finish();
+    let root = native_layer_root(&[native_quad_layer(32), native_quad_layer(32)], false);
     let mut cache = RetainedChunkCache::default();
     let mut upload = FrameUpload::default();
     upload.encode(
         &mut cache,
         &root,
-        &root.retention,
+        &crate::window::retained::RetainedPaint::default(),
         &[],
         DrawableSize {
             width: 640,

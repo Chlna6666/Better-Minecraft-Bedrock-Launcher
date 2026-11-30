@@ -809,120 +809,57 @@ mod retained_monochrome_sprite_tests {
         }
     }
 
-    fn retained_fixture() -> crate::window::retained::PaintFixture {
-        let mut fixture = crate::window::retained::PaintFixture::default();
-        let start = fixture.len();
-        for index in 0..16 {
-            fixture.insert_primitive(sprite(index as f32 * 8.));
-        }
-        let end = fixture.len();
-        fixture.record(
-            crate::GlobalElementId::from_path(&["retained-glyphs".into()]),
-            3,
-            start..end,
-        );
-        fixture.finish();
-        fixture
-    }
-
-    fn encode_fixture(
-        upload: &mut FrameUpload,
-        cache: &mut RetainedChunkCache,
-        fixture: &crate::window::retained::PaintFixture,
-    ) -> FrameUploadSummary {
-        upload.encode(
-            cache,
-            &fixture.paint,
-            &fixture.retention,
-            &[],
-            DrawableSize {
-                width: 128,
-                height: 64,
-            },
-            DrawableSize {
-                width: 128,
-                height: 64,
-            },
-            &RenderingParameters::system(),
-            false,
-            BackdropBlurQuality::Full,
-        )
-    }
-
     #[test]
-    fn replayed_static_glyph_chunk_reuses_packed_bytes_and_rejects_relocated_atlas() {
-        let previous = retained_fixture();
-        assert_eq!(
-            previous
-                .retention
-                .monochrome_sprite_chunks_for(&previous.paint.scene)
-                .len(),
-            1
+    fn native_glyph_layer_reuses_packed_bytes_and_rejects_relocated_atlas() {
+        let mut child = crate::scene::Painter::default();
+        for index in 0..16 {
+            child.insert_primitive(sprite(index as f32 * 8.));
+        }
+        child.finish();
+        let child = Arc::new(child.into_scene());
+        let bounds = crate::bounds(
+            crate::point(crate::ScaledPixels(0.), crate::ScaledPixels(0.)),
+            crate::size(crate::ScaledPixels(128.), crate::ScaledPixels(64.)),
         );
+        let mut root = crate::scene::Painter::default();
+        root.insert_primitive(crate::PaintBlur {
+            order: 0, animation_id: None, layer_id: None, bounds,
+            content_mask: crate::ContentMask::new(bounds),
+            radius: crate::ScaledPixels(0.), opacity: 1.,
+            content: Arc::clone(&child),
+        });
+        root.finish();
+        let size = DrawableSize { width: 128, height: 64 };
+        let encode = |upload: &mut FrameUpload, cache: &mut RetainedChunkCache| {
+            upload.encode(cache, &root, &crate::window::retained::RetainedPaint::default(),
+                &[], size, size, &RenderingParameters::system(), false, BackdropBlurQuality::Full)
+        };
         let mut cache = RetainedChunkCache::default();
         cache.set_atlas_placement_generation(4);
         let mut upload = FrameUpload::default();
-        let first = encode_fixture(&mut upload, &mut cache, &previous);
+        let first = encode(&mut upload, &mut cache);
         assert_eq!(first.mono_sprite_count, 16);
         assert_eq!(first.retained_chunk_hits, 0);
-        assert_eq!(first.retained_chunk_misses, 1);
-        let first_bytes = upload.mono_sprites.to_vec();
-        assert_eq!(upload.resident_monochrome_sprite_spans.len(), 1);
-        assert_eq!(
-            upload.resident_monochrome_sprite_spans[0].range,
-            0..first_bytes.len()
-        );
-        assert_eq!(upload.mono_sprites.owned_len(), 0);
-        assert!(
-            upload
-                .mono_sprites
-                .segments()
-                .all(|(_, _, cached_hash)| cached_hash.is_some())
-        );
-        let first_batch_count = upload.batches.len();
-
-        let mut current = crate::window::retained::PaintFixture::default();
-        current.replay(0..previous.len(), &previous);
-        current.finish();
-        let replayed_chunks = current
-            .retention
-            .monochrome_sprite_chunks_for(&current.paint.scene);
-        assert_eq!(replayed_chunks.len(), 1);
-        assert!(replayed_chunks[0].replayed);
-
-        let second = encode_fixture(&mut upload, &mut cache, &current);
+        let cached = &cache.layer_scene_encodings[&child.revision];
+        let first_id = cached.id;
+        let first_bytes = Arc::clone(cached.mono_sprites.as_ref().unwrap());
+        assert_eq!(upload.resident_monochrome_sprite_spans[0].range, 0..first_bytes.len());
+        let second = encode(&mut upload, &mut cache);
         assert_eq!(second.mono_sprite_count, 16);
         assert_eq!(second.retained_chunk_hits, 1);
-        assert_eq!(second.retained_chunk_misses, 0);
         assert_eq!(second.retained_chunk_reused_bytes, first_bytes.len());
-        assert_eq!(upload.mono_sprites.to_vec(), first_bytes);
-        assert_eq!(upload.resident_monochrome_sprite_spans.len(), 1);
+        assert_eq!(upload.mono_sprites.to_vec(), *first_bytes);
         assert_eq!(upload.mono_sprites.owned_len(), 0);
-        assert!(
-            upload
-                .mono_sprites
-                .segments()
-                .all(|(_, _, cached_hash)| cached_hash.is_some())
-        );
-        let cached_chunk = cache
-            .retained_monochrome_sprite_chunks
-            .get(&replayed_chunks[0].id)
-            .expect("replayed glyph chunk is cached");
-        assert_eq!(
-            upload.mono_sprites.shared_bytes().next().unwrap().as_ptr(),
-            cached_chunk.bytes.as_ptr()
-        );
-        assert_eq!(upload.batches.len(), first_batch_count);
-        assert!(matches!(
-            upload.batches.as_slice(),
-            [UploadedBatch::MonoSprites { texture_id, first: 0, count: 16 }]
-                if *texture_id == previous.paint.scene.monochrome_sprites[0].tile.texture_id
-        ));
-
+        assert_eq!(upload.resident_monochrome_sprite_spans[0].id, first_id);
+        assert!(Arc::ptr_eq(upload.mono_sprites.shared_bytes().next().unwrap(), &first_bytes));
         cache.set_atlas_placement_generation(5);
-        let relocated = encode_fixture(&mut upload, &mut cache, &current);
+        let relocated = encode(&mut upload, &mut cache);
         assert_eq!(relocated.mono_sprite_count, 16);
         assert_eq!(relocated.retained_chunk_hits, 0);
-        assert_eq!(relocated.retained_chunk_misses, 1);
+        let cached = &cache.layer_scene_encodings[&child.revision];
+        assert_eq!(cached.atlas_placement_generation, 5);
+        assert_ne!(cached.id, first_id);
+        assert!(!Arc::ptr_eq(cached.mono_sprites.as_ref().unwrap(), &first_bytes));
     }
+
 }
