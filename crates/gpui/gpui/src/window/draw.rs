@@ -103,6 +103,8 @@ impl Window {
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
         let _element_arena_scope = ElementArenaScope::enter();
+        #[cfg(feature = "bench-support")]
+        let _retention_miss_scope = crate::diagnostics::retention_miss::FrameScope::begin();
         let frame_started_at = Instant::now();
         if self.try_commit_scroll_placement(cx) {
             let metrics = FramePhaseMetrics {
@@ -183,11 +185,12 @@ impl Window {
         if path != "completed" {
             log::trace!(
                 target: "gpui::frame_tail",
-                "path={} window={} epoch={} total_us={} layout_us={} prepaint_us={} paint_us={} scene_finish_us={}",
+                "path={} window={} epoch={} total_us={} layout_us={} prepaint_us={} paint_us={} scene_finish_us={} retention_misses={:?}",
                 path, self.handle.window_id().as_u64(), self.committed_epoch,
                 metrics.build.as_micros(), metrics.layout.as_micros(),
                 metrics.prepaint.as_micros(), metrics.paint.as_micros(),
                 metrics.scene_finish.as_micros(),
+                crate::diagnostics::retention_miss::snapshot(),
             );
             return;
         }
@@ -195,7 +198,7 @@ impl Window {
         let dirty = self.dirty_frame_diagnostics.borrow();
         log::trace!(
             target: "gpui::frame_tail",
-            "path={} window={} epoch={} total_us={} layout_us={} root_layout_us={} prepaint_us={} paint_us={} scene_finish_us={} finalize_us={} direct_views={} ancestor_views={} rendered_views={} layout_nodes={} measured_nodes={} layout_roots={} text_misses={} measured_rows={} primitives={} replayed_primitives={} rebuilt_segments={} reused_segments={} frame_capacity={} full_damage={}",
+            "path={} window={} epoch={} total_us={} layout_us={} root_layout_us={} prepaint_us={} paint_us={} scene_finish_us={} finalize_us={} direct_views={} ancestor_views={} rendered_views={} layout_nodes={} measured_nodes={} layout_roots={} text_misses={} measured_rows={} primitives={} replayed_primitives={} rebuilt_segments={} reused_segments={} frame_capacity={} full_damage={} retention_misses={:?}",
             path, self.handle.window_id().as_u64(), self.committed_epoch,
             metrics.build.as_micros(), metrics.layout.as_micros(),
             stats.prepaint_breakdown.root_layout.as_micros(),
@@ -207,6 +210,7 @@ impl Window {
             stats.scene.primitives, stats.scene.replayed_primitives,
             stats.scene.segment_rebuild_count, stats.scene.segment_reuse_count,
             stats.frame_retained_capacity, self.render_dirty_region.is_full(),
+            crate::diagnostics::retention_miss::snapshot(),
         );
     }
 

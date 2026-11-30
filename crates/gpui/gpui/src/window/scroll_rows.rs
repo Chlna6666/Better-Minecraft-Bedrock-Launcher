@@ -2931,34 +2931,36 @@ impl Window {
         row: usize,
         origin: Point<Pixels>,
     ) -> bool {
-        if !plan.allow_reuse { return false; }
+        macro_rules! miss {
+            ($reason:ident) => {{
+                #[cfg(feature = "bench-support")]
+                crate::diagnostics::retention_miss::record(crate::diagnostics::retention_miss::Miss::$reason);
+                return false;
+            }};
+        }
+        if !plan.allow_reuse { miss!(RowAdmission); }
         let key = (plan.key, row);
         let rows = &self.rendered_frame.scroll_rows;
         let Some(record) = rows.rows.get(&key) else {
-            return false;
+            miss!(RowMissing);
         };
         // A callback may capture arbitrary absolute geometry. Once the
         // wheel hold ends, never replay it even if the row is not under
         // the pointer yet. The synchronous input restoration draw must
         // regenerate all such callbacks before the next positional event.
-        if (!plan.hover_held && !record.mouse_span().is_empty()
-                && (record.mouse_geometry_stale || origin != record.prepaint.origin))
-            || (plan.placement_only && record.revision != plan.revision)
-            || (plan.row_placement.as_ref().is_some_and(|binding| binding.builder.is_some())
-                && record.prepaint.layout_claims.is_none()
-                && experimental_row_boundary_enabled())
-            || !plan.matches_context(&record.context)
-            || record.prepaint.row_revision != plan.row_revision(row)
-        {
-            return false;
-        }
+        if !plan.hover_held && !record.mouse_span().is_empty()
+            && (record.mouse_geometry_stale || origin != record.prepaint.origin)
+        { miss!(RowMouseGeometry); }
+        if plan.placement_only && record.revision != plan.revision { miss!(RowContentRevision); }
+        if plan.row_placement.as_ref().is_some_and(|binding| binding.builder.is_some())
+            && record.prepaint.layout_claims.is_none() && experimental_row_boundary_enabled()
+        { miss!(RowLayoutClaims); }
+        if !plan.matches_context(&record.context) { miss!(RowContext); }
+        if record.prepaint.row_revision != plan.row_revision(row) { miss!(RowRevision); }
         {
             let mut routing = rows.notification_routing.borrow_mut();
-            if !routing.unchanged(&rows.rows, key, record, &self.invalidator)
-                || !routing.state_unchanged(&rows.rows, key, record, &self.invalidator)
-            {
-                return false;
-            }
+            if !routing.unchanged(&rows.rows, key, record, &self.invalidator) { miss!(RowNotification); }
+            if !routing.state_unchanged(&rows.rows, key, record, &self.invalidator) { miss!(RowState); }
         }
         // Scoped records are only borrowed from the previous committed
         // frame, after the entire owner path was certified. A carried row
@@ -2971,14 +2973,17 @@ impl Window {
             .scale(scale)
             .bounds;
         let Some(delta) = record.content.translation(origin, scale) else {
-            return false;
+            miss!(RowTranslation);
         };
         let logical_delta = origin - record.prepaint.origin;
         let hitboxes = hitbox_range(&record.prepaint);
-        record.content.covers(viewport, delta)
-            && self.can_reuse_prepaint(&record.prepaint.records)
-            && self.can_reuse_paint(&record.paint)
-            && (plan.hover_held || !self.hits_scroll_row(&self.rendered_frame.hitboxes, hitboxes, logical_delta))
+        if !record.content.covers(viewport, delta) { miss!(RowCoverage); }
+        if !self.can_reuse_prepaint(&record.prepaint.records) { miss!(RowPrepaint); }
+        if !self.can_reuse_paint(&record.paint) { miss!(RowPaint); }
+        if !plan.hover_held && self.hits_scroll_row(&self.rendered_frame.hitboxes, hitboxes, logical_delta) {
+            miss!(RowHover);
+        }
+        true
     }
 
     pub(crate) fn reuse_scroll_row(

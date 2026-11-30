@@ -259,6 +259,11 @@ impl Element for ViewElement {
                 },
             );
         }
+        #[cfg(feature = "bench-support")]
+        if retained_key.is_none() {
+            #[cfg(feature = "bench-support")]
+            crate::diagnostics::retention_miss::record(crate::diagnostics::retention_miss::Miss::ViewNoKey);
+        }
         let rebuild = window.capture_view_rebuild(&self.view, id);
         let claim_start = window.claim_log_len();
         let element_state_start = window.begin_view_element_states();
@@ -350,6 +355,12 @@ impl Element for ViewElement {
                         *reused = Some(ReusedView { prepaint_range, context, scrolled: Some((key, binding)) });
                         return;
                     }
+                    #[cfg(feature = "bench-support")]
+                    crate::diagnostics::retention_miss::record(if *allow_reuse {
+                        crate::diagnostics::retention_miss::Miss::ViewPrepaintRebuild
+                    } else {
+                        crate::diagnostics::retention_miss::Miss::ViewSplicePrepaint
+                    });
                     // The committed layout no longer describes what this view inherits. Give the
                     // nodes back and draw the content into the slot the parent allocated.
                     window.release_retained_view(layout_claims);

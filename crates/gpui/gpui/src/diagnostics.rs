@@ -15,6 +15,8 @@ pub mod performance_metrics;
 pub mod process_memory;
 /// Placement-only scroll transaction outcomes.
 pub mod scroll_placement;
+#[cfg(feature = "bench-support")]
+pub(crate) mod retention_miss;
 /// Text operation timing and backend metrics.
 pub mod text;
 

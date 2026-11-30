@@ -795,19 +795,27 @@ impl Window {
         application_id: Option<&GlobalElementId>,
         cx: &App,
     ) -> Option<(RetainedViewRecord, LayoutClaimBlocks)> {
-        if !self.view_retention_eligible(view_id, cx) {
-            return None;
+        macro_rules! miss {
+            ($reason:ident) => {{
+                #[cfg(feature = "bench-support")]
+                crate::diagnostics::retention_miss::record(crate::diagnostics::retention_miss::Miss::$reason);
+                return None;
+            }};
         }
-        let index = *self.rendered_frame.view_retentions.get(&key)?;
-        let record = self.rendered_frame.view_retention_records.get(index)?.record.as_ref()?;
-        let rebuild = record.rebuild.as_ref()?;
+        if !self.view_retention_eligible(view_id, cx) { miss!(ViewIneligible); }
+        let Some(&index) = self.rendered_frame.view_retentions.get(&key) else {
+            miss!(ViewMissing);
+        };
+        let Some(record) = self.rendered_frame.view_retention_records.get(index)
+            .and_then(|slot| slot.record.as_ref()) else { miss!(ViewMissing); };
+        let Some(rebuild) = record.rebuild.as_ref() else { miss!(ViewNoRebuild); };
         if rebuild.view.entity_id() != view_id
             || crate::fast::layout_key::parent_layout_key(self) != rebuild.parent_layout_key
             || Some(&rebuild.application_id) != application_id
             || rebuild.splice_supported != self.splice_context_supported()
             || !self.retained_paint_context_matches(&rebuild.layout)
         {
-            return None;
+            miss!(ViewContext);
         }
         if record.prepaint_range.start.deferred_draws_index != record.prepaint_range.end.deferred_draws_index
             || record.prepaint_range.start.tooltips_index != record.prepaint_range.end.tooltips_index
@@ -815,12 +823,14 @@ impl Window {
             || self.rendered_frame.view_retention_records.get(record.nested.clone()).is_none()
             || self.rendered_frame.retained_scene_segments.get(record.scene_segments.clone()).is_none()
         {
-            return None;
+            miss!(ViewRecords);
         }
-        let claims = self.layout_engine
+        let Some(claims) = self.layout_engine
             .as_mut()
             .expect("layout engine is installed while a frame is drawn")
-            .try_keep_retained(&record.layout_claims, record.layout_root)?;
+            .try_keep_retained(&record.layout_claims, record.layout_root) else {
+            miss!(ViewLayoutClaims);
+        };
         Some((record.clone(), claims))
     }
 
