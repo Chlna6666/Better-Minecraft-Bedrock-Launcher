@@ -196,6 +196,7 @@ impl UniformRowBuilder {
 /// Fixed CPU record topology is certified once per committed frame.
 /// Other position-only transactions preserve these slots and bounds.
 struct RowPlacementTopology {
+    epoch: u64,
     slots: Vec<RecordId>,
     damage_limit: Option<Bounds<crate::ScaledPixels>>,
 }
@@ -376,12 +377,15 @@ impl RowPlacementCandidate {
         for (fragment, bounds) in self.entity_damage {
             frame.retained_scene_segments[fragment].bounds = bounds;
         }
+        let topology_epoch = frame.scroll_rows.topology_epoch;
         let binding = frame.scroll_rows.row_placements.get_mut(&self.key)
             .expect("validated row binding");
         binding.sampled = self.sampled;
         binding.source_read = Some(StateRead::new(&self.version));
         binding.visible = self.visible;
-        if binding.proof.is_none() {
+        if binding.proof.as_ref().is_none_or(|proof| proof.epoch != topology_epoch)
+            || self.proof.epoch != topology_epoch
+        {
             for &id in &self.proof.slots {
                 let slot = frame.view_retention_records.position(id)
                     .expect("validated placement topology slot");
@@ -389,7 +393,10 @@ impl RowPlacementCandidate {
                     record.splice_safe = false;
                 }
             }
-            binding.proof = Some(self.proof);
+            // A mixed boundary may have changed fragment bounds after
+            // this placement was prepared. Do not publish an old proof
+            // under the new topology epoch.
+            binding.proof = (self.proof.epoch == topology_epoch).then_some(self.proof);
         }
         frame.mounted_scroll_sources[self.mounted_source].acknowledge(&self.version);
     }
@@ -518,6 +525,23 @@ impl RowRuns {
             return None;
         }
         Some((index, run))
+    }
+
+    /// Visit only sibling runs, excluding the already prepared native
+    /// membership slots. Both inputs are ordered; no list-key rescan or
+    /// binary search is needed for each sibling.
+    fn siblings<'a>(&'a self, changed: &'a [usize]) -> impl Iterator<Item = (&'a RowRun, bool)> + 'a {
+        let mut changed = changed.iter().copied().peekable();
+        self.runs.iter().enumerate().filter_map(move |(index, run)| {
+            if changed.peek() == Some(&index) {
+                changed.next();
+                return None;
+            }
+            let single = index.checked_sub(1).is_none_or(|previous|
+                self.runs[previous].list != run.list)
+                && self.runs.get(index + 1).is_none_or(|next| next.list != run.list);
+            Some((run, single))
+        })
     }
 
     /// Old minus new, expressed as ranges. Never enumerate kept row keys.
@@ -996,6 +1020,7 @@ pub(super) struct ScrollRows {
     changed_rows: Vec<RowKey>,
     membership: RowRuns,
     row_placements: FxHashMap<u64, RowPlacementBinding>,
+    topology_epoch: u64,
     oldest_notification_epoch: Option<u64>,
     measurements: FxHashMap<GlobalElementId, (u64, Rc<RowMeasurement>)>,
     pub(super) enabled: bool,
@@ -1058,6 +1083,7 @@ impl ScrollRows {
         self.changed_rows.clear();
         self.membership.runs.clear();
         self.row_placements.clear();
+        self.topology_epoch = 0;
         self.oldest_notification_epoch = None;
         self.measurements.clear();
         self.enabled = false;
@@ -1348,7 +1374,8 @@ struct BoundaryRowUpdate {
 
 struct BoundaryRowAdoption {
     bindings: Vec<(u64, usize, RowPlacementBinding)>,
-    sibling_bindings: Vec<u64>,
+    invalidate_topology: bool,
+    moved_rows: Vec<(RowKey, Point<Pixels>)>,
     updates: Vec<BoundaryRowUpdate>,
     retired_keys: Vec<RowKey>,
     retired: Vec<RowRecord>,
@@ -1369,6 +1396,9 @@ impl BoundaryRowAdoption {
                 routing.state_dirty.remove(&key);
             }
             self.retired.push(row);
+        }
+        for (key, origin) in self.moved_rows {
+            old.rows.get_mut(&key).expect("validated moved row").move_origin(origin);
         }
         for update in self.updates {
             let key = update.key;
@@ -1407,11 +1437,10 @@ impl BoundaryRowAdoption {
             run.end = binding.captured.end;
             old.row_placements.insert(key, binding);
         }
-        for key in self.sibling_bindings {
-            let binding = old.row_placements.get_mut(&key).expect("validated sibling binding");
-            // A changed topology or fragment damage domain invalidates
-            // the certificate, not an unrelated logical rank shift.
-            binding.proof = None;
+        if self.invalidate_topology {
+            // Revoke the existing certificates without visiting every
+            // sibling binding. The next affected placement revalidates.
+            old.topology_epoch = old.topology_epoch.wrapping_add(1);
         }
         old.changed_rows.clear();
         self.retired
@@ -2257,6 +2286,7 @@ impl Window {
         let mut damage: Option<Bounds<crate::ScaledPixels>> = None;
         let mut view_domains = Vec::with_capacity(boundaries.len());
         let mut updates = Vec::new();
+        let mut moved_rows = Vec::new();
         let mut placements = Vec::new();
         let mut bindings = Vec::with_capacity(boundaries.len());
         let mut retired_keys = Vec::new();
@@ -2289,7 +2319,8 @@ impl Window {
                 else { return None; };
                 include_damage(row.visual_bounds());
             }
-            updates.try_reserve(new_range.len()).ok()?;
+            moved_rows.try_reserve(new_range.len()).ok()?;
+            updates.try_reserve(membership.delta.entered.iter().map(Range::len).sum()).ok()?;
             // The rows own every record in the old contiguous hitbox domain.
             // This explicit cursor resolves even zero-length row checkpoints.
             let hitbox_domain = hitboxes.enclosing_edit_span(boundary.hitboxes.clone(), domain_edits.hitboxes.clone())?;
@@ -2407,13 +2438,16 @@ impl Window {
                 let prepaint = RetainedPrepaintRange::capture(candidate.state_access(old), &candidate.hitboxes, candidate.dispatch.tree(), text, start..end)?;
                 // Only rows in the changed domain need explicit slot
                 // checkpoint projection. Sibling domains use relative spans.
-                if entering || origin != record.prepaint.origin
-                    || prepaint != record.prepaint.records || paint != record.paint
+                if entering || prepaint != record.prepaint.records || paint != record.paint
                     || (structural_leaf && record.prepaint.view_slots.is_some())
                 {
                     let view_slots = record.view_slot_range(if entering { fresh } else { old })?;
                     updates.push(BoundaryRowUpdate { key: row_key, origin, prepaint,
                         paint, view_slots, fresh_claims });
+                } else if origin != record.prepaint.origin {
+                    // A position change does not own a new phase or slot
+                    // descriptor. Publish only the native row origin.
+                    moved_rows.push((row_key, origin));
                 }
             }
             if dispatch_cursor != dispatch_domain.end || hitbox_cursor != hitbox_domain.end || mouse_cursor != mouse_domain.end
@@ -2587,29 +2621,18 @@ impl Window {
         let committed = text.with_source(TextAccessSource::Committed);
         let slot_structure = structure.as_ref().zip(structural_plans.as_ref())
             .map(|(candidate, (slots, _))| (candidate, slots));
-        let mut sibling_bindings = Vec::new();
-        for (&key, binding) in &old.scroll_rows.row_placements {
-            if bindings.iter().any(|(changed, _, _)| *changed == key) { continue; }
-            if let Some(builder) = &binding.builder {
-                let index = old.dispatch_tree.resolve_node_identity(builder.dispatch_parent)?.0;
-                let mapped = dispatch.retained_range(index..index.checked_add(1)?)?.start;
-                if candidate.dispatch.tree().resolve_node_identity(builder.dispatch_parent)?.0 != mapped {
-                    return None;
-                }
-            }
-            // Non-structural inert-row edits preserve View membership,
-            // ancestor routes and fragment bounds. Keep existing topology
-            // certificates unless another movement can alter their bounds.
-            // Structural edits still conservatively revoke sibling proofs.
-            if structural_leaf || !stable_rows.is_empty() || !moves.is_empty() {
-                sibling_bindings.push(key);
-            }
-        }
-        for run in &old.scroll_rows.membership.runs {
-            if bindings.iter().any(|(key, _, _)| *key == run.list) { continue; }
+        // Every retained builder has an actual row-root parent edge.
+        // The native dispatch splice preserves retained edges and node
+        // identities. Sibling phase validation below proves the row
+        // forest itself survives; no independent builder scan is needed.
+        let invalidate_topology = structural_leaf || !stable_rows.is_empty() || !moves.is_empty();
+        let mut changed_slots: SmallVec<[usize; 4]> = bindings.iter()
+            .map(|(_, slot, _)| *slot).collect();
+        changed_slots.sort_unstable();
+        changed_slots.dedup();
+        for (run, single) in old.scroll_rows.membership.siblings(&changed_slots) {
             let binding = old.scroll_rows.row_placements.get(&run.list)
-                .filter(|binding| binding.captured == (run.start..run.end)
-                    && old.scroll_rows.membership.single_run(run.list).is_some());
+                .filter(|binding| single && binding.captured == (run.start..run.end));
             if let Some(binding) = binding {
                 let mut coverage = binding.boundary_coverage.borrow_mut();
                 if coverage.is_none() {
@@ -2659,7 +2682,7 @@ impl Window {
             }
         }
         let rows = BoundaryRowAdoption {
-            bindings, sibling_bindings, updates, retired_keys, retired,
+            bindings, invalidate_topology, moved_rows, updates, retired_keys, retired,
         };
         self.rendered_frame.scroll_rows.rows.try_reserve(entered_count).ok()?;
         if !self.global_ids.borrow().can_finish_partial_frame()
@@ -2877,6 +2900,7 @@ impl Window {
                 || !record.boundary_dependencies_unchanged(&self.invalidator, leaf)
                 || row_marker != marker
                 || span.start != dispatch_end
+                || !frame.dispatch_tree.row_parent_matches(span.clone(), builder.dispatch_parent)
                 || (!leaf && !frame.dispatch_tree.inert_row_range(span.clone()))
             {
                 return None;
@@ -3317,9 +3341,12 @@ impl Window {
             }
             // A factory is not sufficient proof of the committed domain.
             // Do not retain captures if any row failed native capture.
-            if binding.builder.is_some() && !binding.captured.clone().all(|row| {
+            if let Some(builder) = &binding.builder
+                && !binding.captured.clone().all(|row| {
                 self.next_frame.scroll_rows.rows.get(&(plan.key, row)).is_some_and(|record| {
-                    record.paint.scene_range(self.next_frame.scene()).is_some_and(|range| {
+                    record.dispatch_span(&self.next_frame).is_some_and(|span| {
+                        self.next_frame.dispatch_tree.row_parent_matches(span, builder.dispatch_parent)
+                    }) && record.paint.scene_range(self.next_frame.scene()).is_some_and(|range| {
                         range.len() == 1 && matches!(self.next_frame.painter.paint_operations.view(range.start),
                             Some(crate::scene::PaintOperationRef::DeferredScroll(_)))
                     })
@@ -3606,7 +3633,9 @@ impl Window {
         // Retained view records must be fixed enclosing views. Do not
         // translate nested view/layout records or widen existing fragment
         // bounds in this initial transaction.
-        let proof = if let Some(proof) = &binding.proof {
+        let proof = if let Some(proof) = binding.proof.as_ref()
+            .filter(|proof| proof.epoch == rows.topology_epoch)
+        {
             Rc::clone(proof)
         } else {
             let mut slots = Vec::new();
@@ -3639,7 +3668,7 @@ impl Window {
                     damage_limit = Some(damage_limit.map_or(segment.bounds, |limit| limit.intersect(&segment.bounds)));
                 }
             }
-            Rc::new(RowPlacementTopology { slots, damage_limit })
+            Rc::new(RowPlacementTopology { epoch: rows.topology_epoch, slots, damage_limit })
         };
         if proof.damage_limit.is_some_and(|limit| limit.intersect(&damage) != damage) {
             return Err(Outcome::Damage);
@@ -4625,6 +4654,23 @@ mod scoped_row_tests {
         assert_eq!(domain.states, [2..4, 8..10]);
         assert_eq!(domain.text, [[1..2, 0..0], [11..13, 6..6]]);
         assert_eq!(domain.hitboxes, 2..3);
+    }
+
+    #[test]
+    fn sibling_runs_exclude_only_changed_native_slots() {
+        let mut runs = RowRuns::default();
+        for list in (1..4097).rev() {
+            runs.record((list, 0));
+            if list == 7 { runs.record((list, 2)); }
+        }
+        runs.normalize();
+        let mut changed = [runs.single_run(3).unwrap().0, runs.single_run(4096).unwrap().0];
+        changed.sort_unstable();
+        let siblings: Vec<_> = runs.siblings(&changed).collect();
+        assert_eq!(siblings.len(), 4095);
+        assert!(siblings.iter().all(|(run, single)|
+            run.list != 3 && run.list != 4096 && *single == (run.list != 7)));
+        assert_eq!(siblings.iter().filter(|(run, _)| run.list == 7).count(), 2);
     }
 
     #[test]

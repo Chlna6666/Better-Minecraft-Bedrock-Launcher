@@ -993,6 +993,16 @@ impl DispatchTree {
         self.nodes.resolve_identity(id).map(DispatchNodeId)
     }
 
+    /// A retained row root's native parent is a real external edge.
+    /// Boundary dispatch adoption already validates and relocates this
+    /// edge, so no parallel builder-parent directory is needed.
+    pub(crate) fn row_parent_matches(&self, range: Range<usize>, parent: OccurrenceId) -> bool {
+        if range.start >= range.end || range.end > self.len() { return false; }
+        self.resolve_node_identity(parent).is_some_and(|parent| {
+            parent.0 < range.start && self.parent(DispatchNodeId(range.start)) == Some(parent)
+        })
+    }
+
     pub(crate) fn capture_span(&self, range: Range<usize>) -> Option<OccurrenceSpan> {
         OccurrenceSpan::capture(self.nodes.len(), range, |index| self.nodes.identity_at(index))
     }
@@ -1251,6 +1261,24 @@ mod node_page_tests {
         assert_eq!(target.iter().count(), NODE_PAGE_LEN + 2);
         source.clear();
         assert_eq!(target[1].view_id, Some(EntityId::from(7_u64)));
+    }
+
+    #[test]
+    fn row_root_parent_is_an_external_native_edge() {
+        let keymap = Rc::new(crate::Keymap::default());
+        let actions = Rc::new(crate::ActionRegistry::default());
+        let mut tree = DispatchTree::new(keymap, actions);
+        let root = tree.push_node();
+        let parent = tree.push_node();
+        let row = tree.push_node();
+        tree.pop_node();
+        tree.pop_node();
+        tree.pop_node();
+        tree.freeze();
+        let id = tree.node_identity(parent).unwrap();
+        assert!(tree.row_parent_matches(row.0..row.0 + 1, id));
+        assert!(!tree.row_parent_matches(row.0..row.0 + 1, tree.node_identity(root).unwrap()));
+        assert!(!tree.row_parent_matches(row.0..row.0, id));
     }
 
     #[test]
