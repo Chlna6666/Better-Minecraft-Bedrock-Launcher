@@ -2379,7 +2379,8 @@ impl Window {
         visible.clone().any(|row| {
             self.rendered_frame.scroll_rows.rows.get(&(plan.key, row))
                 .filter(|record| plan.matches_context(&record.context))
-                .is_some_and(|record| record.content.supports_buffered_row(viewport, scale))
+                .is_some_and(|record| !record.content.has_captured_views()
+                    && record.content.supports_buffered_row(viewport, scale))
         })
     }
 
@@ -2681,7 +2682,16 @@ impl Window {
         origin: Point<Pixels>, available_space: Size<AvailableSpace>,
         build_reads: &RenderDependencies, plan: &mut RowPlan, cx: &mut App,
     ) -> Option<AnyElement> {
-        let capture = plan.can_capture(&mut item);
+        let ordinary_capture = plan.can_capture(&mut item);
+        // Do not speculatively prepaint an opaque Entity outside the
+        // visible range. The initial runtime domain is a direct leaf View
+        // in a versioned, non-buffered uniform list.
+        let view_candidate = !ordinary_capture && visible.contains(&row)
+            && plan.buffered_visible.is_none() && plan.row_revision.is_some()
+            && matches!(plan.context.identity, RowListIdentity::Uniform(..))
+            && plan.context.inherited.visual_content_mask.corner_radii == Default::default()
+            && experimental_row_boundary_enabled() && item.is_direct_view();
+        let capture = ordinary_capture || view_candidate;
         if !capture && !visible.contains(&row) {
             return None;
         }
@@ -2708,6 +2718,16 @@ impl Window {
             engine.capture_detached_row_range(start..engine.claim_log_len())
         });
         if let Some((start, read_start, clip_epoch)) = before {
+            if view_candidate {
+                let end = self.prepaint_index();
+                if start.hitboxes_index != end.hitboxes_index
+                    || start.tooltips_index != end.tooltips_index
+                    || start.deferred_draws_index != end.deferred_draws_index
+                    || !item.can_capture_built_row_view()
+                {
+                    return Some(item);
+                }
+            }
             let extra = cx.entities.row_reads_since(read_start);
             let mut reads = build_reads.clone();
             reads.merge_replayed(&extra);
@@ -2964,6 +2984,13 @@ impl Window {
         { miss!(RowLayoutClaims); }
         if !plan.matches_context(&record.context) { miss!(RowContext); }
         if record.prepaint.row_revision != plan.row_revision(row) { miss!(RowRevision); }
+        if record.content.has_captured_views()
+            && (plan.buffered_visible.is_some()
+                || record.content.captured_view_slots().any(|(_, owner)| {
+                    self.dirty_views.contains(&owner) || self.direct_dirty_views.contains(&owner)
+                        || !self.rendered_frame.dispatch_tree.has_view_route(owner)
+                }))
+        { miss!(RowNotification); }
         {
             let mut routing = rows.notification_routing.borrow_mut();
             if !routing.unchanged(&rows.rows, key, record, &self.invalidator) { miss!(RowNotification); }
@@ -3001,6 +3028,7 @@ impl Window {
     ) -> RowPrepaint {
         let record = &self.rendered_frame.scroll_rows.rows[&(plan.key, row)];
         let recorded = record.prepaint.records.clone();
+        let captured_views = record.content.has_captured_views().then(|| record.content.clone());
         let reads = record.prepaint.reads.clone();
         let validation = record.prepaint.validation.clone();
         let row_revision = record.prepaint.row_revision;
@@ -3020,6 +3048,14 @@ impl Window {
         let parent = self.next_frame.dispatch_tree.active_node_id();
         self.replay_prepaint_records(recorded, |_| parent);
         self.replayed_view_owners.insert(self.current_view());
+        if let Some(content) = captured_views {
+            for (key, owner) in content.captured_view_slots() {
+                // Preserve the real owner for dependency publication and
+                // the enclosing View's future whole-subtree replay.
+                self.reserve_view_retention(key, owner);
+                self.replayed_view_owners.insert(owner);
+            }
+        }
         RowPrepaint {
             row_revision,
             fixed_input_clip,
@@ -3093,6 +3129,7 @@ impl Window {
             self.restore_scroll_row_after_wheel(cx);
         }
         let paint = start..self.paint_index();
+        self.publish_captured_row_damage(&content, &paint);
         let paint_reads = cx.entities.row_reads_since(read_start);
         if !paint_reads.states.is_empty() {
             prepaint.validation = StateReadValidation::default();
@@ -3140,7 +3177,23 @@ impl Window {
             self.restore_scroll_row_after_wheel(cx);
         }
         let paint = start..self.paint_index();
+        self.publish_captured_row_damage(&content, &paint);
         self.remember_scroll_row(plan, row, prepaint, paint, content, mouse_geometry_stale);
+    }
+
+    /// The direct leaf owns the whole row projection. Publish damage in
+    /// root coordinates using the emitted range, not its source-local
+    /// operation indices. This is a damage fragment, not a View replay proof.
+    fn publish_captured_row_damage(&mut self, content: &ScrollPaint, paint: &Range<PaintIndex>) {
+        let mut slots = content.captured_view_slots();
+        let Some((_, owner)) = slots.next() else { return; };
+        if slots.next().is_some() { return; }
+        let range = paint.start.scene_index..paint.end.scene_index;
+        if range.is_empty() { return; }
+        if let Some(bounds) = self.next_frame.scene().bounds_for_range(range.clone()) {
+            self.fold_view_bounds(range.clone(), Some(bounds));
+            self.next_frame.push_retained_scene_segment(super::RetainedSceneSegment::new(owner, bounds, range));
+        }
     }
 
     fn restore_scroll_row_after_wheel(&mut self, cx: &App) {

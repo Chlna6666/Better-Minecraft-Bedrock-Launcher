@@ -137,6 +137,18 @@ pub struct ViewRequestLayout {
 }
 
 impl ViewRequestLayout {
+    /// Only a freshly built, already prepainted leaf View can enter a row
+    /// capture. Its actual child must pass the ordinary capture whitelist;
+    /// a retained root replay or another scroll source is not admissible.
+    pub(crate) fn can_capture_row_view(&mut self) -> bool {
+        if self.scroll_capture.is_some() { return false; }
+        let ViewRequestLayoutKind::Built { element, retention, .. } = &mut self.kind else {
+            return false;
+        };
+        retention.slot.is_some() && retention.nested.is_empty()
+            && element.can_capture_scroll_paint()
+    }
+
     /// Transfer the gap's complete request-layout span. Nested lifecycle
     /// states resolve relocated offsets at release/commit.
     pub(crate) fn adopt_prebuilt_layout(

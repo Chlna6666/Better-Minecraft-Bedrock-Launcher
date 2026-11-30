@@ -226,6 +226,16 @@ impl ScrollPaint {
         }
     }
 
+    /// A captured leaf's original reservation is carried on ordinary row
+    /// replay. It owns no root View replay record.
+    pub(super) fn captured_view_slots(&self) -> impl Iterator<Item = (u64, crate::EntityId)> + '_ {
+        self.captured_views.iter().filter_map(|view| Some((view.retention_key?, view.owner)))
+    }
+
+    pub(super) fn has_captured_views(&self) -> bool {
+        !self.captured_views.is_empty()
+    }
+
     /// Query a captured View's local operation range and bounds without
     /// translating it into the root Scene's placement marker coordinates.
     /// Empty views retain their identity even when they emit no operations.
@@ -676,13 +686,15 @@ mod tests {
         painter.insert_primitive(quad());
         let inner = painter.scroll_capture_index().unwrap();
         painter.insert_primitive(quad());
-        painter.record_scroll_view(crate::EntityId::from(2_u64), inner);
-        painter.record_scroll_view(crate::EntityId::from(1_u64), outer);
+        painter.record_scroll_view(crate::EntityId::from(2_u64), inner, Some(22));
+        painter.record_scroll_view(crate::EntityId::from(1_u64), outer, Some(11));
         assert_eq!(painter.len(), 1);
         let (operations, views) = painter.end_scroll_capture();
         assert!(painter.scroll_capture_index().is_none());
         let mut source = ScrollPaint::new(Point::default(), bounds, operations);
         source.captured_views = views.into_boxed_slice();
+        assert_eq!(source.captured_view_slots().collect::<Vec<_>>(),
+            vec![(22, crate::EntityId::from(2_u64)), (11, crate::EntityId::from(1_u64))]);
         assert_eq!(source.captured_view_bounds(crate::EntityId::from(2_u64)).collect::<Vec<_>>(),
             vec![(1..2, Some(bounds))]);
         assert_eq!(source.captured_view_bounds(crate::EntityId::from(1_u64)).collect::<Vec<_>>(),

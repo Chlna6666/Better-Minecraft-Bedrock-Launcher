@@ -619,8 +619,9 @@ impl Window {
         if self.invalidator.phase() == DrawPhase::Paint
             && let Some(start) = self.next_frame.painter.scroll_capture_index()
         {
+            let retention_key = self.paint_layout_key;
             let result = f(self);
-            self.next_frame.painter.record_scroll_view(id, start);
+            self.next_frame.painter.record_scroll_view(id, start, retention_key);
             self.rendered_entity_stack.pop();
             return result;
         }

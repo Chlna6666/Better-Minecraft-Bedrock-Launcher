@@ -47,6 +47,7 @@ struct ScrollCaptureRecords {
 pub(crate) struct CapturedViewRange {
     pub(crate) owner: EntityId,
     pub(crate) operations: Range<usize>,
+    pub(crate) retention_key: Option<u64>,
 }
 
 struct BlurCaptureState {
@@ -108,11 +109,11 @@ impl Painter {
         self.scroll_capture.as_ref().map(|capture| capture.operations.len())
     }
 
-    pub(crate) fn record_scroll_view(&mut self, owner: EntityId, start: usize) {
+    pub(crate) fn record_scroll_view(&mut self, owner: EntityId, start: usize, retention_key: Option<u64>) {
         let capture = self.scroll_capture.as_mut().expect("active scroll capture");
         let end = capture.operations.len();
         debug_assert!(start <= end);
-        capture.views.push(CapturedViewRange { owner, operations: start..end });
+        capture.views.push(CapturedViewRange { owner, operations: start..end, retention_key });
     }
 
     /// An image can be evicted while its element is still being captured.

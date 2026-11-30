@@ -180,6 +180,15 @@ impl AnyElement {
         self.0.inner_element().downcast_mut::<T>()
     }
 
+    pub(crate) fn is_direct_view(&mut self) -> bool {
+        self.0.inner_element().is::<crate::ViewElement>()
+    }
+
+    /// Inspect the actual built view, not its opaque Entity handle.
+    pub(crate) fn can_capture_built_row_view(&mut self) -> bool {
+        self.0.built_view_layout().is_some_and(|layout| layout.can_capture_row_view())
+    }
+
     pub(crate) fn can_capture_scroll_paint(&mut self) -> bool {
         self.can_capture_scrolling_subtree(ScrollCapture::Row)
     }

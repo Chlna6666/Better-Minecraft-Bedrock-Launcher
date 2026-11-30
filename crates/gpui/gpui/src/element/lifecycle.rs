@@ -281,6 +281,8 @@ impl Display for GlobalElementId {
 pub(super) trait ElementObject {
     fn inner_element(&mut self) -> &mut dyn Any;
 
+    fn built_view_layout(&mut self) -> Option<&mut crate::ViewRequestLayout>;
+
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId;
 
     fn prepaint(&mut self, window: &mut Window, cx: &mut App);
@@ -599,6 +601,16 @@ where
 {
     fn inner_element(&mut self) -> &mut dyn Any {
         &mut self.element
+    }
+
+    fn built_view_layout(&mut self) -> Option<&mut crate::ViewRequestLayout> {
+        if !(&self.element as &dyn Any).is::<crate::ViewElement>() {
+            return None;
+        }
+        let ElementDrawPhase::Prepaint { request_layout, .. } = &mut self.phase else {
+            return None;
+        };
+        (request_layout as &mut dyn Any).downcast_mut()
     }
 
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId {
