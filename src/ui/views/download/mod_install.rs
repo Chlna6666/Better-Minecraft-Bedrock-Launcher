@@ -29,7 +29,7 @@ pub(super) fn open_modal(mod_entry: LeviLaminaModEntry, prepare: bool, cx: &mut 
         state.levilauncher_selected_version = SharedString::from("");
         state.levilauncher_modal_open = true;
         state.levilauncher_detail_state = ModDetailState::Loading;
-        state.levilauncher_targets_started = false;
+        state.levilauncher_targets_started = prepare;
         state.levilauncher_install_target_path = None;
         state.levilauncher_install_target_version = SharedString::from("");
         state.levilauncher_install_targets.clear();
@@ -110,7 +110,7 @@ pub(super) fn prepare_targets(cx: &mut App) {
             match result {
                 Ok(targets) => {
                     state.levilauncher_install_targets = targets;
-                    if let Some(target) = state.levilauncher_install_targets.first() {
+                    if let [target] = state.levilauncher_install_targets.as_slice() {
                         state.levilauncher_install_target_path = Some(target.path.clone());
                         state.levilauncher_install_target_version = target.game_version.clone();
                         state.levilauncher_selected_version = state.levilauncher_selected_mod.as_ref()
