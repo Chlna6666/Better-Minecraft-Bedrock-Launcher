@@ -9,16 +9,28 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-// A logical occurrence is independent of the physical OperationPage. Reserve
-// a contiguous identity interval once per newly appended range, not per
-// operation. Retained subranges keep their original interval even when split
-// or compacted. Identity proves occurrence, never equality of paint payload.
-static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
+// An occurrence owns a logical coordinate space independent of its
+// physical OperationPage. Only new occurrences allocate a serial; extending
+// a fresh tail needs no atomic operation. Splits preserve relative offsets.
+static NEXT_OPERATION_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
-fn allocate_operation_ids(len: usize) -> u64 {
-    NEXT_OPERATION_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-        next.checked_add(len as u64)
-    }).expect("logical operation identity overflow")
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct OperationIdentity {
+    instance: u64,
+    offset: usize,
+}
+
+impl OperationIdentity {
+    fn new() -> Self {
+        let instance = NEXT_OPERATION_INSTANCE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(1)
+        }).expect("logical operation instance overflow");
+        Self { instance, offset: 0 }
+    }
+
+    fn advance(self, count: usize) -> Self {
+        Self { offset: self.offset.checked_add(count).expect("operation identity offset overflow"), ..self }
+    }
 }
 
 #[derive(Clone)]
@@ -26,16 +38,16 @@ struct Segment {
     owner: Arc<OperationPage>,
     range: Range<usize>,
     end: usize,
-    identity_start: u64,
+    identity_start: OperationIdentity,
 }
 impl Segment {
     fn start(&self) -> usize {
         self.end - self.range.len()
     }
 
-    fn identity_at(&self, local: usize) -> u64 {
+    fn identity_at(&self, local: usize) -> OperationIdentity {
         debug_assert!(self.range.contains(&local));
-        self.identity_start + (local - self.range.start) as u64
+        self.identity_start.advance(local - self.range.start)
     }
 }
 
@@ -74,6 +86,9 @@ pub(crate) struct Operations {
     segments: SegmentTable,
     pending: OperationPage,
     len: usize,
+    // Only a newly allocated instance may extend its coordinate space.
+    // A shared snapshot or retained slice must never extend an old identity.
+    fresh_tail: bool,
     // Sparse prefix states belong to the authoritative operation sequence.
     boundaries: ReplayBoundaries,
 }
@@ -413,6 +428,7 @@ impl Operations {
             self.segments.0 = None;
         }
         self.len = 0;
+        self.fresh_tail = false;
     }
     pub(crate) fn view(&self, index: usize) -> Option<PaintOperationRef<'_>> {
         if index >= self.len { return None; }
@@ -425,7 +441,7 @@ impl Operations {
     }
 
     #[cfg(test)]
-    fn logical_identity(&self, index: usize) -> Option<u64> {
+    fn logical_identity(&self, index: usize) -> Option<OperationIdentity> {
         let position = self.segments.partition_point(|segment| segment.end <= index);
         let segment = self.segments.get(position)?;
         Some(segment.identity_at(segment.range.start + index - segment.start()))
@@ -544,18 +560,32 @@ impl Operations {
         }
     }
     fn append(&mut self, owner: Arc<OperationPage>, range: Range<usize>) {
-        let identity_start = allocate_operation_ids(range.len());
-        self.append_identified(owner, range, identity_start);
+        debug_assert!(!range.is_empty());
+        // Coalesce ordinary replay independently of global instance allocation
+        // order. A tail inherited from another stream is not extendable.
+        if self.fresh_tail
+            && let Some(previous) = self.segments.make_mut().last_mut()
+            && Arc::ptr_eq(&previous.owner, &owner)
+            && previous.range.end == range.start
+        {
+            self.len += range.len();
+            previous.range.end = range.end;
+            previous.end = self.len;
+            return;
+        }
+        self.append_identified(owner, range, OperationIdentity::new());
+        self.fresh_tail = true;
     }
 
-    fn append_identified(&mut self, owner: Arc<OperationPage>, range: Range<usize>, identity_start: u64) {
+    fn append_identified(&mut self, owner: Arc<OperationPage>, range: Range<usize>, identity_start: OperationIdentity) {
         debug_assert!(!range.is_empty());
+        self.fresh_tail = false;
         self.len += range.len();
         let segments = self.segments.make_mut();
         if let Some(previous) = segments.last_mut()
             && Arc::ptr_eq(&previous.owner, &owner)
             && previous.range.end == range.start
-            && previous.identity_start + previous.range.len() as u64 == identity_start
+            && previous.identity_start.advance(previous.range.len()) == identity_start
         {
             previous.range.end = range.end;
             previous.end = self.len;
@@ -871,6 +901,7 @@ impl Operations {
             self.segments.0 = previous.segments.0.clone();
             self.boundaries = previous.boundaries.clone();
             self.len = previous.len;
+            self.fresh_tail = false;
             return;
         }
         let destination = self.len;
@@ -1179,6 +1210,30 @@ mod boundary_splice_tests {
         let replaced = old.with_spliced_ranges(&old, &[(0..8, 0..8)]).unwrap();
         assert_eq!(replaced.storage_identity(0), old.storage_identity(0));
         assert_ne!(replaced.logical_identity(0), old.logical_identity(0));
+    }
+
+    #[test]
+    fn fresh_replay_coalesces_independently_of_other_instance_allocations() {
+        let source = primitives(8);
+        let mut replay = Operations::default();
+        replay.share(&source, 0..1);
+        let first = replay.logical_identity(0).unwrap();
+        for index in 1..8 {
+            let other = primitives(1);
+            replay.share(&source, index..index + 1);
+            assert_eq!(replay.logical_identity(index), Some(first.advance(index)));
+            assert_ne!(replay.logical_identity(index), other.logical_identity(0));
+        }
+        assert_eq!(replay.segments.len(), 1);
+
+        // An inherited tail must not extend into an already existing logical
+        // instance, even when its physical page is the same.
+        let prefix = source.with_spliced_ranges(&source, &[(4..8, 0..0)]).unwrap();
+        let mut snapshot = Operations::default();
+        snapshot.share(&prefix, 0..4);
+        snapshot.share(&source, 4..8);
+        assert_eq!(snapshot.logical_identity(3), source.logical_identity(3));
+        assert_ne!(snapshot.logical_identity(4), source.logical_identity(4));
     }
 
     #[test]
