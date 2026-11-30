@@ -580,18 +580,20 @@ impl WindowInvalidator {
         Some(prepared)
     }
 
-    /// A visual leaf's owner is independent of the list's aggregate row
-    /// reads. Admission is intentionally limited to self-only dependencies.
-    /// The caller has proved exclusive entering/departing dispatch routes.
-    pub(super) fn prepare_boundary_leaf_owner(
-        &self, owner: EntityId, entered: Option<(crate::RenderDependencies, crate::OwnerOwnReads)>,
+    /// A visual row owner is independent of the list's aggregate reads.
+    /// Reads may refer to other captured owners of that exact row, but
+    /// cannot escape to external globals, state or other rows.
+    pub(super) fn prepare_boundary_captured_owner(
+        &self, owner: EntityId, row_owners: &[EntityId],
+        entered: Option<(crate::RenderDependencies, crate::OwnerOwnReads)>,
     ) -> Option<BoundaryRowReads> {
+        if !row_owners.contains(&owner) { return None; }
         let inner = self.inner.borrow();
         let old = inner.view_reads.get(&Some(owner));
         if let Some((reads, own)) = entered {
             if old.is_some() || !reads.states.is_empty() || !reads.globals.is_empty()
-                || reads.entities.iter().any(|&id| id != owner)
-                || !own.globals.is_empty() || own.entities.iter().any(|&id| id != owner)
+                || reads.entities.iter().any(|id| !row_owners.contains(id))
+                || !own.globals.is_empty() || own.entities.iter().any(|id| !row_owners.contains(id))
             { return None; }
             Some(BoundaryRowReads {
                 owner, added_entities: reads.entities.to_vec(), merged: reads,
@@ -600,7 +602,8 @@ impl WindowInvalidator {
             })
         } else {
             if old.is_some_and(|old| old.route != Some(owner) || !old.reads.states.is_empty()
-                || !old.reads.globals.is_empty() || old.reads.entities.iter().any(|&id| id != owner))
+                || !old.reads.globals.is_empty()
+                || old.reads.entities.iter().any(|id| !row_owners.contains(id)))
             { return None; }
             Some(BoundaryRowReads {
                 owner, merged: Default::default(), added_entities: Vec::new(),

@@ -846,11 +846,12 @@ impl DispatchTree {
             })
     }
 
-    /// A detached visual leaf has one real View route and no independent
-    /// input/focus semantics. The route must lie inside the row's forest.
-    pub(crate) fn leaf_row_range(&self, range: Range<usize>, owner: EntityId) -> bool {
-        if range.start >= range.end || range.end > self.len() { return false; }
-        let mut found = false;
+    /// Every captured visual owner has exactly one real dispatch route
+    /// in the row forest, in prepaint order, with no input/focus semantics.
+    pub(crate) fn visual_row_range(&self, range: Range<usize>, owners: &[EntityId]) -> bool {
+        if range.start >= range.end || range.end > self.len() || owners.is_empty()
+            || self.view_routes_may_shadow { return false; }
+        let mut found = owners.iter().copied();
         for index in range {
             let node = &self.nodes[index];
             if node.focus_id.is_some() || node.context.is_some()
@@ -858,11 +859,10 @@ impl DispatchTree {
                 || !node.modifiers_changed_listeners.is_empty()
             { return false; }
             if let Some(view) = node.view_id {
-                if found || view != owner { return false; }
-                found = true;
+                if found.next() != Some(view) { return false; }
             }
         }
-        found
+        found.next().is_none()
     }
 
     pub fn active_node_id(&self) -> Option<DispatchNodeId> {
