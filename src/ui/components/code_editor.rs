@@ -20,8 +20,7 @@ const GUTTER_GAP: f32 = 12.0;
 const MIN_EDITOR_WIDTH: f32 = 420.0;
 const MONO_ADVANCE_PX: f32 = 7.3;
 const INDENT_TEXT: &str = "  ";
-const CURSOR_BLINK_PERIOD: Duration = Duration::from_millis(1000);
-const CURSOR_VISIBLE_WINDOW: Duration = Duration::from_millis(530);
+const CURSOR_BLINK_HALF_PERIOD: Duration = Duration::from_millis(500);
 const MAX_EDIT_HISTORY: usize = 128;
 const FOLD_MARKER_WIDTH: f32 = 14.0;
 const FOLD_NUMBER_GAP: f32 = 8.0;
@@ -169,7 +168,7 @@ pub struct CodeEditorState {
     last_line_height: Pixels,
     last_gutter_width: Pixels,
     is_selecting: bool,
-    cursor_blink_started_at: Option<Instant>,
+    cursor_generation: u64,
     preferred_column: Option<usize>,
     undo_stack: Vec<EditSnapshot>,
     redo_stack: Vec<EditSnapshot>,
@@ -238,7 +237,7 @@ impl CodeEditorState {
             last_line_height: px(20.0),
             last_gutter_width: px(40.0),
             is_selecting: false,
-            cursor_blink_started_at: None,
+            cursor_generation: 0,
             preferred_column: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -274,7 +273,7 @@ impl CodeEditorState {
         self.selection_reversed = false;
         self.marked_range = None;
         self.preferred_column = None;
-        self.cursor_blink_started_at = Some(Instant::now());
+        self.cursor_generation = self.cursor_generation.wrapping_add(1);
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.collapsed_lines.clear();
@@ -301,7 +300,7 @@ impl CodeEditorState {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
         self.preferred_column = None;
-        self.cursor_blink_started_at = Some(Instant::now());
+        self.cursor_generation = self.cursor_generation.wrapping_add(1);
         self.ensure_cursor_visible();
         cx.notify();
     }
@@ -321,7 +320,7 @@ impl CodeEditorState {
         }
         self.selected_range = next_range;
         self.selection_reversed = next_reversed;
-        self.cursor_blink_started_at = Some(Instant::now());
+        self.cursor_generation = self.cursor_generation.wrapping_add(1);
         self.ensure_cursor_visible();
         cx.notify();
     }
@@ -334,7 +333,7 @@ impl CodeEditorState {
     ) {
         self.selected_range = selected_range;
         self.selection_reversed = selection_reversed;
-        self.cursor_blink_started_at = Some(Instant::now());
+        self.cursor_generation = self.cursor_generation.wrapping_add(1);
         self.ensure_cursor_visible();
         cx.notify();
     }
@@ -516,7 +515,7 @@ impl CodeEditorState {
         self.selection_reversed = snapshot.selection_reversed;
         self.marked_range = None;
         self.preferred_column = None;
-        self.cursor_blink_started_at = Some(Instant::now());
+        self.cursor_generation = self.cursor_generation.wrapping_add(1);
         self.invalidate_layout();
         self.ensure_cursor_visible();
         cx.emit(CodeEditorEvent::Change);
@@ -558,7 +557,7 @@ impl CodeEditorState {
         self.selection_reversed = false;
         self.marked_range = None;
         self.preferred_column = None;
-        self.cursor_blink_started_at = Some(Instant::now());
+        self.cursor_generation = self.cursor_generation.wrapping_add(1);
         self.invalidate_layout();
         self.ensure_cursor_visible();
         cx.emit(CodeEditorEvent::Change);
@@ -826,7 +825,7 @@ impl CodeEditorState {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.cursor_blink_started_at = Some(Instant::now());
+        self.cursor_generation = self.cursor_generation.wrapping_add(1);
         cx.notify();
     }
 
@@ -934,7 +933,7 @@ impl CodeEditorState {
         cx: &mut Context<Self>,
     ) {
         cx.emit(CodeEditorEvent::PointerInteractionStarted);
-        self.cursor_blink_started_at = Some(Instant::now());
+        self.cursor_generation = self.cursor_generation.wrapping_add(1);
         self.focus_handle.focus(window, cx);
         self.mouse_over = self
             .last_bounds
@@ -1327,7 +1326,7 @@ impl EntityInputHandler for CodeEditorState {
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         self.selection_reversed = false;
         self.preferred_column = None;
-        self.cursor_blink_started_at = Some(Instant::now());
+        self.cursor_generation = self.cursor_generation.wrapping_add(1);
         self.invalidate_layout();
         self.ensure_cursor_visible();
         cx.emit(CodeEditorEvent::Change);
@@ -1369,6 +1368,7 @@ struct EditorElement {
 struct PrepaintState {
     current_line: Option<PaintQuad>,
     cursor: Option<PaintQuad>,
+    cursor_generation: u64,
     selection: Vec<PaintQuad>,
     diagnostics: Vec<PaintQuad>,
     gutter_background: Option<PaintQuad>,
@@ -1543,13 +1543,8 @@ impl Element for EditorElement {
         let mut diagnostics = Vec::new();
         let cursor_line = line_index_for_offset(&line_ranges, editor.cursor_offset());
         let selection_range = editor.selected_range.clone();
-        let cursor_visible = editor.focus_handle.is_focused(window)
-            && editor.cursor_blink_started_at.is_none_or(|started_at| {
-                let elapsed = Instant::now().saturating_duration_since(started_at);
-                elapsed.is_zero()
-                    || elapsed.as_millis() % CURSOR_BLINK_PERIOD.as_millis()
-                        < CURSOR_VISIBLE_WINDOW.as_millis()
-            });
+        let cursor_visible = editor.focus_handle.is_focused(window);
+
 
         for index in visible_lines.clone() {
             let line = line_ranges[index];
@@ -1698,6 +1693,7 @@ impl Element for EditorElement {
         PrepaintState {
             current_line,
             cursor,
+            cursor_generation: editor.cursor_generation,
             selection,
             diagnostics,
             gutter_background,
@@ -1797,7 +1793,10 @@ impl Element for EditorElement {
             }
 
             if let Some(cursor) = prepaint.cursor.take() {
-                window.paint_quad(cursor);
+                window.with_global_id(ElementId::View(self.editor.entity_id()), |_, window| {
+                    window.paint_blinking_quad(("editor-caret", prepaint.cursor_generation),
+                        cursor, CURSOR_BLINK_HALF_PERIOD);
+                });
             }
         });
 

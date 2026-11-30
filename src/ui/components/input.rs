@@ -12,8 +12,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
-const CURSOR_BLINK_PERIOD: Duration = Duration::from_millis(1000);
-const CURSOR_VISIBLE_WINDOW: Duration = Duration::from_millis(530);
+const CURSOR_BLINK_HALF_PERIOD: Duration = Duration::from_millis(500);
 const INPUT_UNDO_LIMIT: usize = 128;
 const INPUT_UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(650);
 
@@ -159,8 +158,6 @@ pub struct InputState {
     last_layout_placeholder_active: bool,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
-    cursor_blink_started_at: Option<Instant>,
-    cursor_blink_task_armed: bool,
     cursor_blink_generation: u64,
     undo_stack: Vec<InputEditSnapshot>,
     redo_stack: Vec<InputEditSnapshot>,
@@ -186,7 +183,6 @@ impl InputState {
         });
         let _ = cx.on_blur(&focus_handle, window, |this, _, cx| {
             this.is_selecting = false;
-            this.cursor_blink_task_armed = false;
             this.cursor_blink_generation = this.cursor_blink_generation.wrapping_add(1);
             cx.emit(InputEvent::Blur);
             cx.notify();
@@ -208,8 +204,6 @@ impl InputState {
             last_layout_placeholder_active: false,
             last_bounds: None,
             is_selecting: false,
-            cursor_blink_started_at: None,
-            cursor_blink_task_armed: false,
             cursor_blink_generation: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -474,83 +468,7 @@ impl InputState {
     }
 
     fn reset_cursor_blink(&mut self) {
-        self.cursor_blink_started_at = Some(Instant::now());
-        self.cursor_blink_task_armed = false;
         self.cursor_blink_generation = self.cursor_blink_generation.wrapping_add(1);
-    }
-
-    fn cursor_visible_at(&self, now: Instant, is_focused: bool) -> bool {
-        if !is_focused {
-            return false;
-        }
-
-        self.cursor_blink_started_at.is_none_or(|started_at| {
-            let elapsed = now.saturating_duration_since(started_at);
-            elapsed.is_zero()
-                || elapsed.as_millis() % CURSOR_BLINK_PERIOD.as_millis()
-                    < CURSOR_VISIBLE_WINDOW.as_millis()
-        })
-    }
-
-    fn next_cursor_blink_delay(&self) -> Duration {
-        let Some(started_at) = self.cursor_blink_started_at else {
-            return CURSOR_VISIBLE_WINDOW;
-        };
-        let elapsed_ms = Instant::now()
-            .saturating_duration_since(started_at)
-            .as_millis()
-            % CURSOR_BLINK_PERIOD.as_millis();
-        let next_edge_ms = if elapsed_ms < CURSOR_VISIBLE_WINDOW.as_millis() {
-            CURSOR_VISIBLE_WINDOW.as_millis() - elapsed_ms
-        } else {
-            CURSOR_BLINK_PERIOD.as_millis() - elapsed_ms
-        };
-        Duration::from_millis(next_edge_ms.max(16) as u64)
-    }
-
-    fn arm_cursor_blink_timer(
-        state: Entity<InputState>,
-        visible: bool,
-        window: &Window,
-        cx: &mut App,
-    ) {
-        let (focused, delay, generation) = {
-            let input = state.read(cx);
-            if input.cursor_blink_task_armed {
-                (false, Duration::ZERO, input.cursor_blink_generation)
-            } else {
-                (
-                    input.focus_handle.is_focused(window),
-                    input.next_cursor_blink_delay(),
-                    input.cursor_blink_generation,
-                )
-            }
-        };
-        if !focused {
-            return;
-        }
-
-        state.update(cx, |input, _| {
-            input.cursor_blink_task_armed = true;
-        });
-
-        let handle = window.window_handle();
-        let state = state.downgrade();
-        cx.spawn(async move |cx| {
-            cx.background_executor().timer(delay).await;
-            let _ = handle.update(cx, move |_, window, cx| {
-                let _ = state.update(cx, |input, cx| {
-                    if input.cursor_blink_generation != generation { return; }
-                    input.cursor_blink_task_armed = false;
-                    if input.selected_range.is_empty() && input.focus_handle.is_focused(window)
-                        && input.cursor_visible_at(Instant::now(), true) != visible
-                    {
-                        cx.notify();
-                    }
-                });
-            });
-        })
-        .detach();
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
@@ -1016,8 +934,7 @@ struct PrepaintState {
     layout_changed: bool,
     placeholder_active: bool,
     marked_range: Option<Range<usize>>,
-    cursor_visible: bool,
-    cursor_blink_enabled: bool,
+    cursor_generation: u64,
 }
 
 fn centered_text_bounds(bounds: Bounds<Pixels>, line_height: Pixels) -> Bounds<Pixels> {
@@ -1154,10 +1071,9 @@ impl Element for TextElement {
         };
 
         let cursor_pos = line.x_for_index(cursor);
-        let cursor_blink_enabled = is_focused && selected_range.is_empty();
-        let cursor_visible = input.cursor_visible_at(now, is_focused);
+        let cursor_generation = input.cursor_blink_generation;
         let (selection, cursor) = if selected_range.is_empty() || content_is_empty {
-            let cursor = cursor_visible.then_some(fill(
+            let cursor = is_focused.then(|| fill(
                 Bounds::new(
                     point(text_bounds.left() + cursor_pos, text_bounds.top()),
                     size(px(1.5), text_bounds.size.height),
@@ -1201,8 +1117,7 @@ impl Element for TextElement {
             layout_changed,
             placeholder_active: content_is_empty,
             marked_range: input.marked_range.clone(),
-            cursor_visible,
-            cursor_blink_enabled,
+            cursor_generation,
         }
     }
 
@@ -1233,16 +1148,14 @@ impl Element for TextElement {
             .expect("input line layout should exist");
         let layout_changed = prepaint.layout_changed;
         let bounds_changed = self.input.read(cx).last_bounds != Some(text_bounds);
-        let cursor_visible = prepaint.cursor_visible;
-        let cursor_blink_enabled = prepaint.cursor_blink_enabled;
         let _ = line.paint(text_bounds.origin, line_height, window, cx);
         if focus_handle.is_focused(window)
             && let Some(cursor) = prepaint.cursor.take()
         {
-            window.paint_quad(cursor);
-        }
-        if cursor_blink_enabled {
-            InputState::arm_cursor_blink_timer(self.input.clone(), cursor_visible, window, cx);
+            window.with_global_id(ElementId::View(self.input.entity_id()), |_, window| {
+                window.paint_blinking_quad(("input-caret", prepaint.cursor_generation),
+                    cursor, CURSOR_BLINK_HALF_PERIOD);
+            });
         }
         if layout_changed || bounds_changed {
             self.input.update(cx, |input, _cx| {
