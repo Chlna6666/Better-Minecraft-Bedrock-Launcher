@@ -56,17 +56,17 @@ impl ScrollViews {
         let mut updates = Vec::new();
         for (&key, view) in &self.views {
             let (prepaint, paint) = if let Some(records) = &view.content {
-                (&records.prepaint, &records.paint)
+                (&records.prepaint, records.paint.clone())
             } else {
                 let slot = frame.view_record_position(key)?;
                 let entry = frame.view_retention_records.get(slot)?;
                 if entry.key != key || entry.owner != view.owner { return None; }
                 let record = entry.record.as_ref()?;
-                (&record.prepaint_range, &record.paint_range)
+                (&record.prepaint_range, record.paint_range.resolve(frame.scene())?)
             };
             let next_prepaint = maps.retained_prepaint(prepaint)?;
-            let next_paint = maps.retained_paint(paint)?;
-            if view.content.is_some() && (&next_prepaint != prepaint || &next_paint != paint) {
+            let next_paint = maps.retained_paint(&paint)?;
+            if view.content.is_some() && (&next_prepaint != prepaint || next_paint != paint) {
                 updates.push((key, next_prepaint, next_paint));
             }
         }
@@ -276,8 +276,9 @@ impl BoundaryScrollMove {
         view.stale_input = self.member.stale_input;
         // As in ordinary placement, an enclosing View's old position
         // proof may not be used to splice its moved native content.
-        for record in frame.view_retention_records.iter_mut_unordered().filter_map(|slot| slot.record.as_mut()) {
-            if (record.paint_range.start.scene_index..record.paint_range.end.scene_index).contains(&marker) {
+        let (scene, records) = frame.scene_and_view_records_mut();
+        for record in records.iter_mut_unordered().filter_map(|slot| slot.record.as_mut()) {
+            if record.paint_range.scene_range(scene).is_none_or(|range| range.contains(&marker)) {
                 record.splice_safe = false;
             }
         }
@@ -564,7 +565,7 @@ impl Window {
         }
 
         let (slot, origin, pre, paint) = if let Some(records) = &view.content {
-            (None, view.binding.sampled, &records.prepaint, &records.paint)
+            (None, view.binding.sampled, &records.prepaint, records.paint.clone())
         } else {
             let slot = frame.view_record_position(key).ok_or(Outcome::RetentionRecord)?;
             let entry = frame.view_retention_records.get(slot).ok_or(Outcome::RetentionRecord)?;
@@ -576,7 +577,7 @@ impl Window {
             if record.context.visual_content_mask != view.viewport {
                 return Err(Outcome::InputRecords);
             }
-            (Some(slot), record.context.element_offset, &record.prepaint_range, &record.paint_range)
+            (Some(slot), record.context.element_offset, &record.prepaint_range, record.paint_range.resolve(frame.scene()).ok_or(Outcome::RetentionRecord)?)
         };
         let input = hitboxes(pre);
         if !frame.hitboxes.contains(&input)
@@ -683,8 +684,9 @@ impl Window {
                 Rc::make_mut(&mut record.context).element_offset += member.delta;
                 record.splice_safe = false;
             } else {
-                for record in frame.view_retention_records.iter_mut_unordered().filter_map(|entry| entry.record.as_mut()) {
-                    if (record.paint_range.start.scene_index..record.paint_range.end.scene_index).contains(&member.marker) {
+                let (scene, records) = frame.scene_and_view_records_mut();
+                for record in records.iter_mut_unordered().filter_map(|entry| entry.record.as_mut()) {
+                    if record.paint_range.scene_range(scene).is_none_or(|range| range.contains(&member.marker)) {
                         record.splice_safe = false;
                     }
                 }

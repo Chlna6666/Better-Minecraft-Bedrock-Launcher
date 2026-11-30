@@ -187,7 +187,7 @@ impl Window {
             return None;
         }
         let index = self.rendered_frame.view_record_position(key)?;
-        let anchor = self.rendered_frame.view_retention_records.get(index)?.record.as_ref()?;
+        let anchor = self.rendered_frame.view_retention_records.get(index)?.record.as_ref()?.resolved(self.rendered_frame.scene())?;
         let rebuild = anchor.rebuild.as_ref()?;
         if !anchor.splice_safe || !rebuild.splice_supported
             || rebuild.view.entity_id() != owner || id != Some(&rebuild.application_id)
@@ -199,8 +199,7 @@ impl Window {
         {
             return None;
         }
-        let indices = self.splice_subtrees(anchor, index)?;
-        let anchor = anchor.clone();
+        let indices = self.splice_subtrees(&anchor, index)?;
         let mut plan = Vec::with_capacity(indices.len());
         let mut claims = smallvec::SmallVec::<[(LayoutClaimBlocks, LayoutId); 4]>::new();
         let mut dispatch = smallvec::SmallVec::<[(Range<usize>, EntityId); 4]>::new();
@@ -217,7 +216,7 @@ impl Window {
                 paint = old.paint_range.end;
             }
             let slot = &self.rendered_frame.view_retention_records[gap_index];
-            let old = slot.record.as_ref()?.clone();
+            let old = slot.record.as_ref()?.resolved(self.rendered_frame.scene())?;
             let gap_rebuild = old.rebuild.as_ref()?;
             let dirty = scope == Some(ViewDirtyScope::Direct);
             let ancestor = scope == Some(ViewDirtyScope::TraversalAncestor);

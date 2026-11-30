@@ -43,7 +43,7 @@ pub(super) enum FragmentSceneSpan {
 }
 
 impl FragmentSceneSpan {
-    fn resolve(&self, scene: &Scene) -> Option<Range<usize>> {
+    pub(super) fn resolve(&self, scene: &Scene) -> Option<Range<usize>> {
         match self {
             Self::Relative(span) => scene.paint_operations.resolve_span(*span),
             #[cfg(test)]
@@ -51,7 +51,7 @@ impl FragmentSceneSpan {
         }
     }
 
-    fn capture(scene: &Scene, range: Range<usize>) -> Option<Self> {
+    pub(super) fn capture(scene: &Scene, range: Range<usize>) -> Option<Self> {
         // A real damage fragment is nonempty. For an empty synthetic
         // checkpoint choose the preceding occurrence, not the moving end.
         scene.paint_operations.relative_span(range, crate::scene::SceneBoundaryAffinity::After)
@@ -234,8 +234,8 @@ impl PrepaintStateIndex {
 }
 
 #[derive(Clone, Default, PartialEq)]
-pub(crate) struct PaintIndex {
-    pub(super) scene_index: usize,
+pub(crate) struct PaintIndex<S = usize> {
+    pub(super) scene_index: S,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) debug_bounds_index: usize,
     pub(super) mouse_listeners_index: usize,
@@ -245,6 +245,24 @@ pub(crate) struct PaintIndex {
     pub(super) accessed_element_states_index: usize,
     pub(super) tab_handle_index: usize,
     pub(super) line_layout_index: LineLayoutIndex,
+}
+
+impl<S> PaintIndex<S> {
+    /// Convert only the scene coordinate; all side-stream cursors stay intact.
+    pub(super) fn with_scene<T>(self, scene_index: T) -> PaintIndex<T> {
+        PaintIndex {
+            scene_index,
+            #[cfg(any(test, feature = "test-support"))]
+            debug_bounds_index: self.debug_bounds_index,
+            mouse_listeners_index: self.mouse_listeners_index,
+            input_handlers_index: self.input_handlers_index,
+            cursor_styles_index: self.cursor_styles_index,
+            window_control_hitboxes_index: self.window_control_hitboxes_index,
+            accessed_element_states_index: self.accessed_element_states_index,
+            tab_handle_index: self.tab_handle_index,
+            line_layout_index: self.line_layout_index,
+        }
+    }
 }
 
 impl PaintIndex {
@@ -1023,6 +1041,14 @@ impl Frame {
         self.paint
             .as_ref()
             .map_or(&self.painter.scene, |paint| &paint.scene)
+    }
+
+    /// Borrow the committed Scene and the disjoint view owner store.
+    /// Placement invalidation needs neither a Scene clone nor a mutable
+    /// borrow of the paint publication.
+    pub(super) fn scene_and_view_records_mut(&mut self) -> (&Scene, &mut RecordPages<super::view_retention::ViewRecordSlot>) {
+        let scene = self.paint.as_ref().map_or(&self.painter.scene, |paint| &paint.scene);
+        (scene, &mut self.view_retention_records)
     }
 
     /// Borrow a completed publication without allocating or cloning its Arc.

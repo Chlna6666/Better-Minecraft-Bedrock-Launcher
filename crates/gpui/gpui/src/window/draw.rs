@@ -484,7 +484,7 @@ impl Window {
             self.rendered_frame.retained_metadata_inline_bytes(),
             self.next_frame.retained_metadata_inline_bytes(),
             self.rendered_frame.view_retention_records.len(),
-            std::mem::size_of::<super::view_retention::RetainedViewRecord>(),
+            std::mem::size_of::<super::view_retention::StoredViewRecord>(),
         );
         self.viewport_dependent_views
             .borrow_mut()

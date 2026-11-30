@@ -3426,8 +3426,8 @@ impl Window {
             let ancestors = frame.dispatch_tree.view_path(owner);
             for (slot, entry) in frame.view_retention_records.iter().enumerate() {
                 let Some(record) = &entry.record else { continue; };
-                let start = record.paint_range.start.scene_index;
-                let stop = record.paint_range.end.scene_index;
+                let range = record.paint_range.scene_range(frame.scene()).ok_or(Outcome::NestedRetention)?;
+                let (start, stop) = (range.start, range.end);
                 let ancestor = entry.owner == owner || ancestors.contains(&entry.owner);
                 if !ancestor && frame.dispatch_tree.view_path_reversed(entry.owner).any(|id| id == owner) {
                     return Err(Outcome::NestedRetention);
