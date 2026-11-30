@@ -6,6 +6,7 @@ mod hitboxes;
 pub(super) use hitboxes::HitboxStore;
 mod state_access;
 pub(super) use state_access::{AccessSpan, StateAccessLog, StateBoundarySpan};
+mod native_directory;
 mod mouse_listeners;
 pub(crate) use mouse_listeners::MouseListenerStore;
 pub(super) use mouse_listeners::MouseSpan;

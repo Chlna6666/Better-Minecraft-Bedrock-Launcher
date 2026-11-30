@@ -3,6 +3,9 @@
 use crate::{MouseMoveEvent, window::hitbox::MouseListener};
 use std::{any::TypeId, num::NonZeroU64, ops::Range, rc::Rc, sync::atomic::{AtomicU64, Ordering}};
 
+mod directory;
+use directory::Directory;
+
 const PAGE_SIZE: usize = 64;
 static NEXT_MOUSE_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
@@ -30,30 +33,35 @@ impl MouseSpan {
     pub(in crate::window) fn is_empty(self) -> bool { self.len == 0 }
 }
 
+#[derive(Clone)]
 struct Page {
     items: Rc<Vec<MouseListener>>,
     identity: MouseIdentity,
-    end: usize,
     continuous_move: bool,
 }
 
 impl Page {
-    fn start(&self) -> usize { self.end - self.items.len() }
-    fn slice(&self, range: Range<usize>) -> &[MouseListener] {
-        let start = self.start();
-        &self.items[range.start.max(start) - start..range.end.min(self.end) - start]
+    fn len(&self) -> usize { self.items.len() }
+
+    fn slice(&self, range: Range<usize>) -> Self {
+        debug_assert!(!range.is_empty() && range.end <= self.len());
+        if range.start == 0 && range.end == self.len() { return self.clone(); }
+        let items = Rc::new(self.items[range.clone()].to_vec());
+        let continuous_move = items.iter().any(|listener|
+            listener.handles(TypeId::of::<MouseMoveEvent>(), true));
+        Self { items, identity: self.identity.advance(range.start), continuous_move }
+    }
+
+    fn listeners(&self, start: usize, range: Range<usize>) -> &[MouseListener] {
+        &self.items[range.start.saturating_sub(start)..(range.end - start).min(self.len())]
     }
 }
 
 #[derive(Default)]
 pub(crate) struct MouseListenerStore {
-    pages: Vec<Page>,
+    pages: Directory,
     pending: Vec<MouseListener>,
     next_identity: Option<MouseIdentity>,
-    // Ordinary replay writes a single monotonic run. Structural adoption
-    // can interleave runs and must not use the ordered binary search then.
-    unordered: bool,
-    sealed_continuous_move: bool,
     len: usize,
 }
 
@@ -81,17 +89,8 @@ impl MouseListenerStore {
         Some(MouseIdentity { offset: next.offset.checked_sub(self.pending.len())?, ..next })
     }
 
-    // Ordered pages from one instance with no holes can resolve by
-    // arithmetic. The first/last page already provide the proof.
-    fn dense_sealed_start(&self) -> Option<MouseIdentity> {
-        if self.unordered { return None; }
-        let first = self.pages.first()?.identity;
-        let last = self.pages.last()?;
-        let len = self.len - self.pending.len();
-        (first.instance == last.identity.instance
-            && last.identity.offset.checked_sub(first.offset)?.checked_add(last.items.len())? == len)
-            .then_some(first)
-    }
+    #[cfg(test)]
+    fn dense_sealed_start(&self) -> Option<MouseIdentity> { self.pages.dense_start() }
 
     fn identity_at(&self, index: usize) -> Option<MouseIdentity> {
         if index >= self.len { return None; }
@@ -99,31 +98,18 @@ impl MouseListenerStore {
         if index >= pending_start {
             return Some(self.pending_identity()?.advance(index - pending_start));
         }
-        if let Some(first) = self.dense_sealed_start() { return Some(first.advance(index)); }
-        let page = self.pages.get(self.pages.partition_point(|page| page.end <= index))?;
-        Some(page.identity.advance(index - page.start()))
+        self.pages.identity_at(index)
     }
 
     fn resolve_identity(&self, id: MouseIdentity) -> Option<usize> {
-        let local = |first: MouseIdentity, len: usize| {
-            if first.instance != id.instance { return None; }
-            id.offset.checked_sub(first.offset).filter(|offset| *offset < len)
-        };
         if let Some(first) = self.pending_identity()
-            && let Some(offset) = local(first, self.pending.len())
+            && first.instance == id.instance
+            && let Some(offset) = id.offset.checked_sub(first.offset)
+            && offset < self.pending.len()
         {
             return Some(self.len - self.pending.len() + offset);
         }
-        if let Some(first) = self.dense_sealed_start() {
-            return local(first, self.len - self.pending.len());
-        }
-        let resolve = |page: &Page| Some(page.start() + local(page.identity, page.items.len())?);
-        if self.unordered {
-            self.pages.iter().find_map(resolve)
-        } else {
-            let index = self.pages.partition_point(|page| page.identity <= id);
-            self.pages.get(index.checked_sub(1)?).and_then(resolve)
-        }
+        self.pages.resolve(id)
     }
 
     pub(in crate::window) fn capture_span(&self, range: Range<usize>) -> Option<MouseSpan> {
@@ -157,31 +143,19 @@ impl MouseListenerStore {
 
     fn append_page(&mut self, items: Rc<Vec<MouseListener>>, identity: MouseIdentity, continuous_move: bool) {
         debug_assert!(!items.is_empty() && self.pending.is_empty());
-        if let Some(last) = self.pages.last()
-            && last.identity.advance(last.items.len()) > identity
-        {
-            self.unordered = true;
-        }
         self.len += items.len();
-        self.sealed_continuous_move |= continuous_move;
-        self.pages.push(Page { items, identity, end: self.len, continuous_move });
+        self.pages.push(Page { items, identity, continuous_move });
     }
 
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &MouseListener> + '_ {
-        self.pages.iter().flat_map(|page| page.items.iter()).chain(self.pending.iter())
-    }
-
-    fn pages_in(&self, range: &Range<usize>) -> &[Page] {
-        let start = self.pages.partition_point(|page| page.end <= range.start);
-        let end = self.pages.partition_point(|page| page.start() < range.end);
-        &self.pages[start..end.max(start)]
+        self.pages.range(0..self.pages.len()).flat_map(|(_, page)| page.items.iter()).chain(self.pending.iter())
     }
 
     pub(crate) fn range(&self, range: Range<usize>) -> impl Iterator<Item = &MouseListener> + '_ {
         assert!(self.contains(&range));
         let pending_start = self.len - self.pending.len();
         let tail = &self.pending[range.start.saturating_sub(pending_start)..range.end.saturating_sub(pending_start)];
-        self.pages_in(&range).iter().flat_map(move |page| page.slice(range.clone())).chain(tail.iter())
+        self.pages.range(range.clone()).flat_map(move |(start, page)| page.listeners(start, range.clone())).chain(tail.iter())
     }
 
     pub(crate) fn push(&mut self, listener: MouseListener) {
@@ -211,16 +185,10 @@ impl MouseListenerStore {
         assert!(source.contains(&range));
         if range.is_empty() { return; }
         self.freeze();
-        for page in source.pages_in(&range) {
-            let start = range.start.max(page.start());
-            let end = range.end.min(page.end);
-            if start >= end { continue; }
-            let identity = page.identity.advance(start - page.start());
-            if start == page.start() && end == page.end {
-                self.append_page(Rc::clone(&page.items), identity, page.continuous_move);
-            } else {
-                self.append_retained_cut(page.slice(start..end), identity);
-            }
+        let sealed_end = range.end.min(source.pages.len());
+        if range.start < sealed_end {
+            self.pages.append_slice(&source.pages, range.start..sealed_end);
+            self.len += sealed_end - range.start;
         }
         let pending_start = source.len - source.pending.len();
         let start = range.start.max(pending_start);
@@ -246,9 +214,9 @@ impl MouseListenerStore {
     fn share_pages(&mut self, source: &Self, range: Range<usize>, preserve_complete: bool) {
         assert!(source.contains(&range));
         if range.is_empty() { return; }
-        for page in source.pages_in(&range) {
-            if range.start <= page.start() && range.end >= page.end
-                && (preserve_complete || page.items.len() >= PAGE_SIZE / 2)
+        for (start, page) in source.pages.range(range.clone()) {
+            if range.start <= start && range.end >= start + page.len()
+                && (preserve_complete || page.len() >= PAGE_SIZE / 2)
             {
                 self.freeze();
                 let identity = self.allocate(page.items.len());
@@ -256,7 +224,7 @@ impl MouseListenerStore {
             } else {
                 // Partial pages must not retain the retired callbacks in
                 // the complement. Copy only the bounded survivor handles.
-                for listener in page.slice(range.clone()) { self.push(listener.clone()); }
+                for listener in page.listeners(start, range.clone()) { self.push(listener.clone()); }
             }
         }
         let pending_start = source.len - source.pending.len();
@@ -266,7 +234,7 @@ impl MouseListenerStore {
     }
 
     pub(crate) fn has_continuous_move(&self) -> bool {
-        self.sealed_continuous_move
+        self.pages.has_continuous_move()
             || self.pending.iter().any(|listener| listener.handles(TypeId::of::<MouseMoveEvent>(), true))
     }
 
@@ -274,18 +242,16 @@ impl MouseListenerStore {
         self.pages.clear();
         self.pending.clear();
         self.next_identity = None;
-        self.unordered = false;
-        self.sealed_continuous_move = false;
         self.len = 0;
     }
 
     pub(crate) fn capacity(&self) -> usize {
         // Match the previous diagnostic's listener-record units.
-        self.pending.capacity() + self.pages.iter().map(|page| page.items.capacity()).sum::<usize>()
+        self.pending.capacity() + self.pages.capacity()
     }
 
     pub(crate) fn shrink_to(&mut self, floor: usize) {
-        self.pages.shrink_to(floor.div_ceil(PAGE_SIZE));
+        // Sealed nodes own bounded immutable pages and no spare directory slots.
         self.pending.shrink_to(floor.min(PAGE_SIZE));
     }
 }
@@ -304,7 +270,7 @@ mod tests {
         let retained = old.capture_span(60..70).unwrap();
         let pending = old.capture_span(128..131).unwrap();
         let retired = old.capture_span(2..3).unwrap();
-        let first = Rc::downgrade(&old.pages[0].items);
+        let first = Rc::downgrade(&old.pages.range(0..old.len()).next().unwrap().1.items);
         let mut next = MouseListenerStore::default();
         next.share_boundary(&old, 0..2);
         next.share_boundary_replacement(&old, 0..5);
@@ -337,7 +303,6 @@ mod tests {
         let mut next = MouseListenerStore::default();
         next.share_boundary(&old, 0..60);
         next.share_boundary(&old, 61..old.len());
-        assert!(!next.unordered);
         assert!(next.dense_sealed_start().is_none());
         assert!(next.resolve_span(deleted).is_none());
         assert_eq!(next.resolve_span(retained), Some(69..79));
@@ -367,12 +332,12 @@ mod tests {
             old.push(MouseListener::new::<MouseDownEvent>(Box::new(|_, _, _, _| {})));
         }
         old.freeze();
-        let original = Rc::clone(&old.pages[0].items);
+        let original = Rc::clone(&old.pages.range(0..old.len()).next().unwrap().1.items);
         let mut next = MouseListenerStore::default();
         next.share_boundary(&old, 0..3);
         next.freeze();
         assert_eq!(next.len(), 3);
-        assert!(Rc::ptr_eq(&next.pages[0].items, &original));
+        assert!(Rc::ptr_eq(&next.pages.range(0..next.len()).next().unwrap().1.items, &original));
     }
 
     #[test]
@@ -382,16 +347,86 @@ mod tests {
             old.push(MouseListener::new::<MouseDownEvent>(Box::new(|_, _, _, _| {})));
         }
         old.freeze();
-        let middle = Rc::clone(&old.pages[1].items);
-        let first = Rc::downgrade(&old.pages[0].items);
+        let middle = Rc::clone(&old.pages.range(0..old.len()).nth(1).unwrap().1.items);
+        let first = Rc::downgrade(&old.pages.range(0..old.len()).next().unwrap().1.items);
         let mut next = MouseListenerStore::default();
         next.share(&old, 1..PAGE_SIZE * 3);
         next.freeze();
         assert_eq!(next.len(), PAGE_SIZE * 3 - 1);
-        assert!(next.pages.iter().any(|page| Rc::ptr_eq(&page.items, &middle)));
+        assert!(next.pages.range(0..next.len()).any(|(_, page)| Rc::ptr_eq(&page.items, &middle)));
         assert_eq!(next.iter().rev().count(), next.len());
         assert_eq!(next.range(0..1).count(), 1);
         drop(old);
         assert!(first.upgrade().is_none(), "partial page must not pin retired callback handles");
+    }
+
+    #[test]
+    fn persistent_mouse_directory_shares_stable_subtrees_and_releases_closures() {
+        let mut old = MouseListenerStore::default();
+        let mut retired = None;
+        for index in 0..PAGE_SIZE * 128 {
+            let owner = Rc::new(index);
+            if index == PAGE_SIZE + 1 { retired = Some(Rc::downgrade(&owner)); }
+            old.push(MouseListener::new::<MouseDownEvent>(Box::new(move |_, _, _, _| {
+                let _ = &owner;
+            })));
+        }
+        old.freeze();
+        let cut = PAGE_SIZE + 1;
+        let retained = old.capture_span(cut + 1..cut + 2).unwrap();
+        let deleted = old.capture_span(cut..cut + 1).unwrap();
+        let mut next = MouseListenerStore::default();
+        next.share_boundary(&old, 0..cut);
+        next.share_boundary_replacement(&old, 0..3);
+        next.share_boundary(&old, cut + 1..old.len());
+        next.freeze();
+        old.pages.validate();
+        next.pages.validate();
+        assert!(next.pages.shared_nodes(&old.pages) >= 4);
+        assert_eq!(next.resolve_span(retained), Some(cut + 3..cut + 4));
+        assert!(next.resolve_span(deleted).is_none());
+        assert_eq!(next.len(), old.len() + 2);
+        let expected = next.iter().map(|item| item as *const _).collect::<Vec<_>>();
+        let mut iter = next.iter();
+        let (mut a, mut b) = (0, expected.len());
+        while a < b {
+            assert_eq!(iter.next().map(|item| item as *const _), Some(expected[a]));
+            a += 1;
+            if a < b {
+                b -= 1;
+                assert_eq!(iter.next_back().map(|item| item as *const _), Some(expected[b]));
+            }
+        }
+        assert!(iter.next().is_none() && iter.next_back().is_none());
+        drop(iter);
+        for index in 0..next.len() {
+            assert_eq!(next.resolve_identity(next.identity_at(index).unwrap()), Some(index));
+        }
+        for range in [0..0, cut..cut, cut - 1..cut + 5, next.len() - 1..next.len()] {
+            assert_eq!(next.range(range.clone()).map(|item| item as *const _).collect::<Vec<_>>(),
+                expected[range].to_vec());
+        }
+        drop(old);
+        assert!(retired.unwrap().upgrade().is_none());
+    }
+
+    #[test]
+    fn mouse_directory_preserves_continuous_move_summary_across_cut() {
+        let mut old = MouseListenerStore::default();
+        old.push(MouseListener::new::<MouseMoveEvent>(Box::new(|_, _, _, _| {})));
+        for _ in 1..PAGE_SIZE {
+            old.push(MouseListener::new_hit_test_transition::<MouseMoveEvent>(Box::new(|_, _, _, _| {})));
+        }
+        old.freeze();
+        assert!(old.has_continuous_move());
+        let mut next = MouseListenerStore::default();
+        next.share_boundary(&old, 1..PAGE_SIZE);
+        assert!(!next.has_continuous_move());
+        assert_eq!(next.capacity(), next.pages.capacity());
+        next.pages.validate();
+        next.share_boundary(&old, 0..1);
+        assert!(next.has_continuous_move());
+        next.clear();
+        assert!(!next.has_continuous_move());
     }
 }

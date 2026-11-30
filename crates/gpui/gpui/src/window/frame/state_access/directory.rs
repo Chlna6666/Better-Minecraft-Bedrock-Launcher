@@ -1,6 +1,7 @@
 //! UI-thread persistent access directory. Leaf blocks describe bounded
 //! physical key pages; branch weights are relative logical lengths.
 use super::{AccessIdentity, Block, Key};
+use super::super::native_directory::NativeDirectoryNode;
 use smallvec::SmallVec;
 use std::{ops::Range, rc::Rc};
 
@@ -52,91 +53,10 @@ impl Node {
         }
     }
 
-    fn balance(left: Tree, right: Tree) -> Tree {
-        if left.height > right.height + 1 {
-            let (a, b) = left.children();
-            if a.height >= b.height {
-                Self::branch(a.clone(), Self::branch(b.clone(), right))
-            } else {
-                let (b1, b2) = b.children();
-                Self::branch(Self::branch(a.clone(), b1.clone()), Self::branch(b2.clone(), right))
-            }
-        } else if right.height > left.height + 1 {
-            let (a, b) = right.children();
-            if b.height >= a.height {
-                Self::branch(Self::branch(left, a.clone()), b.clone())
-            } else {
-                let (a1, a2) = a.children();
-                Self::branch(Self::branch(left, a1.clone()), Self::branch(a2.clone(), b.clone()))
-            }
-        } else {
-            Self::branch(left, right)
-        }
-    }
-
-    // Do not merge leaves during structural joins: even a short complete
-    // leaf can be a shared, stable native directory allocation.
-    fn join(left: Tree, right: Tree) -> Tree {
-        if left.height > right.height + 1 {
-            let (a, b) = left.children();
-            Self::balance(a.clone(), Self::join(b.clone(), right))
-        } else if right.height > left.height + 1 {
-            let (a, b) = right.children();
-            Self::balance(Self::join(left, a.clone()), b.clone())
-        } else {
-            Self::branch(left, right)
-        }
-    }
-
-    fn concat(left: Option<Tree>, right: Option<Tree>) -> Option<Tree> {
-        match (left, right) {
-            (Some(left), Some(right)) => Some(Self::join(left, right)),
-            (tree, None) | (None, tree) => tree,
-        }
-    }
-
-    fn slice(node: &Tree, range: Range<usize>) -> Option<Tree> {
-        if range.is_empty() { return None; }
-        debug_assert!(range.start <= range.end && range.end <= node.len);
-        if range.start == 0 && range.end == node.len { return Some(node.clone()); }
-        match &node.kind {
-            Kind::Leaf(items) => {
-                let mut start = 0;
-                let mut selected = Vec::new();
-                for item in items {
-                    let end = start + item.len;
-                    let a = start.max(range.start);
-                    let b = end.min(range.end);
-                    if a < b { selected.push(item.slice(a - start..b - start)); }
-                    if end >= range.end { break; }
-                    start = end;
-                }
-                Some(Self::leaf(selected))
-            }
-            Kind::Branch(left, right) => {
-                if range.end <= left.len {
-                    Self::slice(left, range)
-                } else if range.start >= left.len {
-                    Self::slice(right, range.start - left.len..range.end - left.len)
-                } else {
-                    Self::concat(Self::slice(left, range.start..left.len),
-                        Self::slice(right, 0..range.end - left.len))
-                }
-            }
-        }
-    }
-
     fn last(&self) -> &Block {
         match &self.kind {
             Kind::Leaf(items) => items.last().unwrap(),
             Kind::Branch(_, right) => right.last(),
-        }
-    }
-
-    fn tail_count(&self) -> usize {
-        match &self.kind {
-            Kind::Leaf(items) => items.len(),
-            Kind::Branch(_, right) => right.tail_count(),
         }
     }
 
@@ -169,22 +89,6 @@ impl Node {
             Kind::Branch(_, right) => Self::edit_tail(right, item, merge),
         }
         node.refresh();
-    }
-
-    fn locate(&self, mut index: usize) -> Option<(&Block, usize)> {
-        if index >= self.len { return None; }
-        match &self.kind {
-            Kind::Leaf(items) => {
-                for item in items {
-                    if index < item.len { return Some((item, index)); }
-                    index -= item.len;
-                }
-                unreachable!("native access length");
-            }
-            Kind::Branch(left, right) => {
-                if index < left.len { left.locate(index) } else { right.locate(index - left.len) }
-            }
-        }
     }
 
     fn identity_at(&self, index: usize) -> Option<AccessIdentity> {
@@ -278,6 +182,23 @@ impl Node {
             }
         }
     }
+}
+
+impl NativeDirectoryNode for Node {
+    type Entry = Block;
+    fn weight(&self) -> usize { self.len }
+    fn height(&self) -> u8 { self.height }
+    fn entries(&self) -> Option<&[Self::Entry]> {
+        match &self.kind {
+            Kind::Leaf(items) => Some(items),
+            Kind::Branch(..) => None,
+        }
+    }
+    fn children(&self) -> (&Tree, &Tree) { Node::children(self) }
+    fn leaf(entries: Vec<Self::Entry>) -> Tree { Node::leaf(entries) }
+    fn branch(left: Tree, right: Tree) -> Tree { Node::branch(left, right) }
+    fn entry_len(entry: &Self::Entry) -> usize { entry.len }
+    fn entry_slice(entry: &Self::Entry, range: Range<usize>) -> Self::Entry { entry.slice(range) }
 }
 
 #[derive(Default)]
