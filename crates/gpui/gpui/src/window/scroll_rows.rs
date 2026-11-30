@@ -23,6 +23,9 @@ struct RowPlacementBinding {
     sampled: Point<Pixels>,
     visible: Range<usize>,
     captured: Range<usize>,
+    // Buffering is an admitted paint mode, not an inference from revision
+    // or measurement availability. Visible-only Entity rows can be versioned.
+    buffered: bool,
     row_revision: Option<RowRevision>,
     proof: Option<Rc<RowPlacementTopology>>,
     builder: Option<UniformRowBuilder>,
@@ -249,9 +252,7 @@ impl RowPlacementBinding {
     }
 
     fn buffered(&self) -> bool {
-        self.measurement().is_some()
-            || self.row_revision.is_some()
-            || matches!(&self.source, RowPlacementSource::Variable(proof) if proof.buffered())
+        self.buffered
     }
 
     fn sample_uniform(&self) -> Option<(Point<Pixels>, crate::StateVersion, Range<usize>)> {
@@ -1114,6 +1115,7 @@ impl RowPlan {
         if self.row_revision.is_none() && let Some((sampled, _, visible)) = proof.sample() {
             self.row_placement = Some(RowPlacementBinding {
                 owner: self.context.owner, revision: self.revision,
+                buffered: proof.buffered(),
                 source: RowPlacementSource::Variable(proof), sampled, visible, captured,
                 row_revision: None, proof: None, builder: None,
             });
@@ -2444,6 +2446,15 @@ impl Window {
         }
         let scale = self.scale_factor();
         // Begin buffering only after the list has produced reusable paint.
+        // A mixed list with already captured Entity rows cannot switch
+        // these rows to hidden-marker semantics without a new owner proof.
+        if experimental_row_boundary_enabled() && visible.clone().any(|row|
+            self.rendered_frame.scroll_rows.rows.get(&(plan.key, row))
+                .is_some_and(|record| plan.matches_context(&record.context)
+                    && record.content.has_captured_views()))
+        {
+            return false;
+        }
         visible.clone().any(|row| {
             self.rendered_frame.scroll_rows.rows.get(&(plan.key, row))
                 .filter(|record| plan.matches_context(&record.context))
@@ -2512,6 +2523,7 @@ impl Window {
             sampled,
             visible,
             captured: captured.clone(),
+            buffered: plan.buffered_visible.is_some(),
             row_revision: plan.row_revision.clone(),
             proof: None,
             builder: None,
@@ -3514,6 +3526,32 @@ mod scoped_row_tests {
             window.draw(app).clear();
             assert!(counts[1].get() > before.1);
             assert!(window.rendered_frame.retained_scene_index.contains_key(&second_id));
+        });
+
+        // Warm up a nonaligned viewport and then move within the exact
+        // same visible membership. Revision must not imply buffering.
+        cx.update(|window, app| {
+            use crate::{PlatformInput, ScrollDelta, ScrollWheelEvent, point};
+            let wheel = || PlatformInput::ScrollWheel(ScrollWheelEvent {
+                position: point(px(8.), px(48.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-1.))),
+                ..Default::default()
+            });
+            for _ in 0..2 {
+                window.dispatch_event(wheel(), app);
+                window.draw(app).clear();
+                assert!(window.test_present().is_accepted());
+            }
+            let binding = window.rendered_frame.scroll_rows.row_placements.values()
+                .next().expect("visible entity placement binding");
+            assert!(binding.row_revision.is_some());
+            assert!(!binding.buffered());
+            assert_eq!(binding.visible, binding.captured);
+            let before = counts.iter().map(|count| count.get()).collect::<Vec<_>>();
+            window.dispatch_event(wheel(), app);
+            window.draw(app).clear();
+            assert_eq!(counts.iter().map(|count| count.get()).collect::<Vec<_>>(), before);
+            assert!(window.test_present().is_accepted());
         });
     }
 
