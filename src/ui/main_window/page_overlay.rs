@@ -169,6 +169,12 @@ fn settings_projection(state: &SettingsPageState, agreement: &AgreementState) ->
     hasher.finish()
 }
 
+fn hash_levilamina_detail_phase(state: &DownloadPageState, hasher: &mut impl Hasher) {
+    (state.levilauncher_detail_state as u8).hash(hasher);
+    state.levilauncher_targets_started.hash(hasher);
+    state.levilauncher_install_targets.len().hash(hasher);
+}
+
 fn download_projection(
     state: &DownloadPageState,
     manage: &crate::ui::views::manage::state::ManagePageState,
@@ -210,6 +216,9 @@ fn download_projection(
             mod_entry.name.hash(&mut hasher);
             mod_entry.description.hash(&mut hasher);
         }
+        // The detail response can leave the index summary unchanged. Include
+        // the phase so Ready/Error is published even in that case.
+        hash_levilamina_detail_phase(state, &mut hasher);
         state.levilauncher_selected_version.hash(&mut hasher);
         state.levilauncher_install_target_path.hash(&mut hasher);
         state.levilauncher_install_busy.hash(&mut hasher);
@@ -297,5 +306,29 @@ impl Render for PageOverlayView {
             .inset_0()
             .children(overlay)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod levilamina_projection_tests {
+    use super::*;
+    use crate::ui::views::download::state::ModDetailState;
+
+    fn phase_signature(state: &DownloadPageState) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        hash_levilamina_detail_phase(state, &mut hasher);
+        hasher.finish()
+    }
+
+    #[test]
+    fn unchanged_project_summary_still_publishes_detail_ready() {
+        let mut state = DownloadPageState::default();
+        state.levilauncher_detail_state = ModDetailState::Loading;
+        let loading = phase_signature(&state);
+        state.levilauncher_detail_state = ModDetailState::Ready;
+        let ready = phase_signature(&state);
+        assert_ne!(loading, ready);
+        state.levilauncher_targets_started = true;
+        assert_ne!(ready, phase_signature(&state));
     }
 }

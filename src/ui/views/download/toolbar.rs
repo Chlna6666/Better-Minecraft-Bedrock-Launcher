@@ -18,13 +18,29 @@ const GAME_LOADER_WIDTH: f32 = 132.0;
 const GAME_CHANNEL_WIDTH: f32 = 112.0;
 const RESOURCE_VERSION_WIDTH: f32 = 148.0;
 const RESOURCE_SORT_WIDTH: f32 = 112.0;
-const MOD_SOURCE_WIDTH: f32 = 120.0;
-const MOD_VERSION_WIDTH: f32 = 130.0;
+const MOD_SOURCE_WIDTH: f32 = 112.0;
+const MOD_VERSION_WIDTH: f32 = 116.0;
+const MOD_SEARCH_WIDTH: f32 = 156.0;
+const MOD_CONTROL_GAP: f32 = 8.0;
 const TAB_INSET: f32 = 3.0;
 const TAB_HEIGHT: f32 = CONTROL_HEIGHT - 2.0 * (TAB_INSET + 1.0);
 
 pub(super) fn render_toolbar(colors: &ThemeColors, state: &DownloadPageState, i18n: &I18n) -> Div {
     let search = render_toolbar_search(colors, state, i18n);
+    // Keep the mod toolbar compact even when the parent has excess width.
+    // Other tabs retain their existing search and control grouping.
+    if state.tab == DownloadTab::Mod {
+        return div()
+            .relative().w_full().flex_none().px(px(14.)).py(px(8.))
+            .flex().flex_wrap().items_center().gap(px(MOD_CONTROL_GAP))
+            .child(render_tabs(colors, state, i18n))
+            .child(div().w(px(MOD_SEARCH_WIDTH)).flex_none()
+                .h(px(CONTROL_HEIGHT)).child(search))
+            .child(render_toolbar_controls(colors, state, i18n))
+            .child(crate::ui::onboarding::anchor::observe(
+                crate::ui::onboarding::state::OnboardingAnchor::DownloadToolbar,
+            ));
+    }
     let controls_width = match state.tab {
         DownloadTab::Game => {
             GAME_LOADER_WIDTH + GAME_CHANNEL_WIDTH + 2.0 * CONTROL_HEIGHT + 3.0 * CONTROL_GAP
@@ -578,7 +594,7 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(CONTROL_GAP))
+        .gap(px(if tab == DownloadTab::Mod { MOD_CONTROL_GAP } else { CONTROL_GAP }))
         .justify_end();
 
     match tab {
@@ -928,6 +944,7 @@ mod tests {
             (760., DownloadTab::Game, 112.),
             (760., DownloadTab::Plugin, 62.),
             (972., DownloadTab::ResourcePack, 62.),
+            (972., DownloadTab::Mod, 54.),
         ] {
             visual.simulate_resize(size(px(width), px(560.)));
             probe.update(visual, |probe, cx| {

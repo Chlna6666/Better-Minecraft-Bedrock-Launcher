@@ -921,20 +921,16 @@ pub fn render_download_overlay(
         }
     }
 
-    let levilauncher_selected_mod = levilauncher_modal_open
-        .then(|| {
-            cx.read_global(|state: &DownloadPageState, _cx| state.levilauncher_selected_mod.clone())
-        })
-        .flatten();
-
-    if levilauncher_modal_open && let Some(mod_entry) = levilauncher_selected_mod {
+    if levilauncher_modal_open
+        && let Some(mod_entry) = cx.global::<DownloadPageState>().levilauncher_selected_mod.as_ref()
+    {
         let dismiss_fn = Rc::new(|cx: &mut App| {
             mod_install::dismiss_modal(cx);
         });
 
         return Some(
             modal::dismissible_layer(
-                mods::render_detail_modal_content(colors, cx, &mod_entry),
+                mods::render_detail_modal_content(colors, cx, mod_entry, window.bounds().size.width),
                 hsla(0.0, 0.0, 0.0, 0.45),
                 dismiss_fn,
                 modal::DismissOptions::default(),
