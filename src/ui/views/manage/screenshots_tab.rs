@@ -12,7 +12,7 @@ pub(super) struct ScreenshotListSignature {
 #[derive(Default)]
 pub(super) struct ScreenshotListRenderCache {
     pub(super) signature: Option<ScreenshotListSignature>,
-    pub(super) filtered_indices: Vec<usize>,
+    filtered_indices: Rc<[usize]>,
 }
 
 impl ManagePageView {
@@ -54,7 +54,7 @@ impl ScreenshotListSignature {
 impl ScreenshotListRenderCache {
     pub(super) fn clear(&mut self) {
         self.signature = None;
-        self.filtered_indices.clear();
+        self.filtered_indices = Rc::from([]);
     }
 
     pub(super) fn refresh(&mut self, state: &ManagePageState) -> bool {
@@ -62,13 +62,13 @@ impl ScreenshotListRenderCache {
         if self.signature.as_ref() == Some(&signature) {
             return false;
         }
-        self.filtered_indices = build_filtered_screenshot_indices(state, &signature);
+        self.filtered_indices = build_filtered_screenshot_indices(state, &signature).into();
         self.signature = Some(signature);
         true
     }
 
-    pub(super) fn filtered_indices(&self) -> &[usize] {
-        &self.filtered_indices
+    pub(super) fn filtered_indices(&self) -> Rc<[usize]> {
+        Rc::clone(&self.filtered_indices)
     }
 }
 
@@ -118,7 +118,7 @@ pub(super) fn render_screenshot_list(
     _i18n: &I18n,
     version: &ManagedVersionEntry,
     state: &ManagePageState,
-    filtered_indices: &[usize],
+    filtered_indices: Rc<[usize]>,
     scroll_handle: &ScrollHandle,
     window: &mut Window,
     cx: &mut Context<ManagePageView>,
@@ -161,19 +161,6 @@ pub(super) fn render_screenshot_list(
         .into_any_element();
     }
 
-    let scroll_handle_for_event = scroll_handle.clone();
-    let virtual_list_plan = slice_virtual_list(
-        filtered_indices.len(),
-        MANAGE_ASSET_ROW_PITCH_PX,
-        scroll_handle.offset().y,
-        scroll_handle.bounds().size.height,
-        crate::ui::components::virtual_list::resize_aware_overscan(
-            MANAGE_ASSET_ROW_OVERSCAN,
-            window.is_live_resizing(),
-        ),
-        MANAGE_ASSET_HEAVY_BUDGET,
-    );
-
     let animate_rows = state.screenshots_loaded
         && state.tab_anim_seq != 0
         && state.tab_anim_from != state.tab
@@ -181,83 +168,62 @@ pub(super) fn render_screenshot_list(
         && tab_list_stagger_active(window.animation_time(), state.tab_anim_started_at);
     let animation_from = state.tab_anim_from.index();
     let animation_to = state.tab.index();
+    let animation_seq = state.tab_anim_seq;
+    let direction = crate::ui::animation::tab_transition_direction(animation_from, animation_to);
+    let colors = colors.clone();
+    let entries = state.screenshots.clone();
+    let count = filtered_indices.len();
+    let handle = UniformListScrollHandle::with_base_handle(scroll_handle.clone());
+    let scroll_handle_for_event = scroll_handle.clone();
 
-    let mut rows = div().w_full().flex().flex_col().min_w(px(0.));
-    if virtual_list_plan.render_slice.top_spacer > px(0.) {
-        rows = rows.child(div().h(virtual_list_plan.render_slice.top_spacer));
-    }
-
-    for virtual_index in virtual_list_plan.render_slice.start_index
-        ..virtual_list_plan
-            .render_slice
-            .end_index
-            .min(filtered_indices.len())
-    {
-        let Some(index) = filtered_indices.get(virtual_index).copied() else {
-            continue;
-        };
-        let Some(entry) = state.screenshots.get(index) else {
-            continue;
-        };
-        let animate_row = animate_rows && virtual_list_plan.visible_slice.contains(virtual_index);
-        let visible_index =
-            virtual_index.saturating_sub(virtual_list_plan.visible_slice.start_index);
-        let row = div()
-            .w_full()
-            .h(px(MANAGE_ASSET_ROW_PITCH_PX))
-            .pb(px(MANAGE_ASSET_ROW_GAP_PX))
-            .flex_none()
-            .child(render_screenshot_row(
-                colors,
-                entry,
-                virtual_list_plan.heavy_slice.contains(virtual_index),
-                cx,
-            ));
-        let direction =
-            crate::ui::animation::tab_transition_direction(animation_from, animation_to);
-        let row = row
-            .with_visual_animation(
-                SharedString::from(format!(
-                    "manage-screenshot-row-enter-{}-{}",
-                    state.tab_anim_seq,
-                    entry.key.as_ref()
-                )),
-                if animate_row {
-                    tab_list_item_motion(animation_from, animation_to, visible_index).with_property(
-                        AnimationProperty::clipped_translation(
-                            point(px(12.0 * direction), px(0.0)),
-                            Point::default(),
-                        ),
-                    )
-                } else {
-                    settled_animation().with_property(AnimationProperty::translation(
-                        Point::default(),
-                        Point::default(),
-                    ))
-                },
-            )
-            .expect("animation declares presentation properties")
-            .into_any_element();
-        rows = rows.child(row);
-    }
-
-    if virtual_list_plan.render_slice.bottom_spacer > px(0.) {
-        rows = rows.child(div().h(virtual_list_plan.render_slice.bottom_spacer));
-    }
-
-    div()
-        .id("manage-screenshot-list-scroll")
-        .w_full()
-        .h_full()
-        .min_h(px(0.))
-        .min_w(px(0.))
-        .overflow_y_scroll()
-        .track_scroll(scroll_handle)
-        .on_scroll_wheel(move |event, window, cx| {
-            clamp_scroll_at_edges(&scroll_handle_for_event, event, window, cx);
-        })
-        .child(rows)
-        .into_any_element()
+    // GPUI supplies the materialization range from the current viewport.
+    // The factory owns only the immutable data it actually needs.
+    uniform_list(
+        "manage-screenshot-list-scroll",
+        count,
+        cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+            let first = range.start;
+            range.map(|virtual_index| {
+                let entry = &entries[filtered_indices[virtual_index]];
+                let row = div()
+                    .w_full()
+                    .h(px(MANAGE_ASSET_ROW_PITCH_PX))
+                    .pb(px(MANAGE_ASSET_ROW_GAP_PX))
+                    .flex_none()
+                    .child(render_screenshot_row(&colors, entry, true, cx));
+                row.with_visual_animation(
+                    SharedString::from(format!(
+                        "manage-screenshot-row-enter-{}-{}",
+                        animation_seq, entry.key.as_ref()
+                    )),
+                    if animate_rows {
+                        tab_list_item_motion(
+                            animation_from, animation_to, virtual_index.saturating_sub(first),
+                        ).with_property(AnimationProperty::clipped_translation(
+                            point(px(12.0 * direction), px(0.0)), Point::default(),
+                        ))
+                    } else {
+                        settled_animation().with_property(AnimationProperty::translation(
+                            Point::default(), Point::default(),
+                        ))
+                    },
+                )
+                .expect("animation declares presentation properties")
+                .into_any_element()
+            }).collect()
+        }),
+    )
+    .with_sizing_behavior(ListSizingBehavior::Auto)
+    .with_item_height(px(MANAGE_ASSET_ROW_PITCH_PX))
+    .track_scroll(handle)
+    .w_full()
+    .h_full()
+    .min_h(px(0.))
+    .min_w(px(0.))
+    .on_scroll_wheel(move |event, window, cx| {
+        clamp_scroll_at_edges(&scroll_handle_for_event, event, window, cx);
+    })
+    .into_any_element()
 }
 pub(super) fn render_screenshot_row(
     colors: &ThemeColors,

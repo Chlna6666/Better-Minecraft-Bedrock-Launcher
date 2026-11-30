@@ -5,8 +5,6 @@ pub(super) const MANAGE_ASSET_ROW_HEIGHT_PX: f32 = 58.0;
 pub(super) const MANAGE_ASSET_ROW_GAP_PX: f32 = 10.0;
 pub(super) const MANAGE_ASSET_ROW_PITCH_PX: f32 =
     MANAGE_ASSET_ROW_HEIGHT_PX + MANAGE_ASSET_ROW_GAP_PX;
-pub(super) const MANAGE_ASSET_ROW_OVERSCAN: usize = 8;
-pub(super) const MANAGE_ASSET_HEAVY_BUDGET: usize = 24;
 pub(super) const MANAGE_VERSION_ROW_HEIGHT_PX: f32 = 66.0;
 pub(super) const MANAGE_VERSION_ROW_GAP_PX: f32 = 4.0;
 pub(super) const MANAGE_VERSION_ROW_PITCH_PX: f32 =
