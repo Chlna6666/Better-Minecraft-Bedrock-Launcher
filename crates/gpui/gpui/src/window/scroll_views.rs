@@ -1504,6 +1504,92 @@ mod binding_tests {
     }
 
     #[gpui::test]
+    fn independent_boundary_preserves_stable_div_scroll_capture(cx: &mut crate::TestAppContext) {
+        use crate::{
+            Context, InteractiveElement, IntoElement, ParentElement, PlatformInput, Render,
+            ScrollDelta, ScrollHandle, ScrollWheelEvent, StatefulInteractiveElement, Styled,
+            UniformListScrollHandle, div, uniform_list_each,
+        };
+        use std::cell::Cell;
+
+        struct Pair {
+            roots: Rc<Cell<usize>>,
+            builds: Rc<Cell<usize>>,
+            list: UniformListScrollHandle,
+            page: ScrollHandle,
+        }
+        impl Render for Pair {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.roots.set(self.roots.get() + 1);
+                let builds = self.builds.clone();
+                div().flex().flex_row()
+                    .child(uniform_list_each("boundary-list", 100, move |row, _, _| {
+                        builds.set(builds.get() + 1);
+                        div().h(px(24.)).w_full()
+                            .bg(if row % 2 == 0 { crate::blue() } else { crate::red() })
+                    })
+                    .with_item_height(px(24.))
+                    .with_row_revision(|_| 0)
+                    .track_scroll(self.list.clone())
+                    .w(px(200.)).h(px(120.)).flex_shrink_0())
+                    .child(div().id("stable-page").w(px(160.)).h(px(120.)).flex_shrink_0()
+                        .overflow_y_scroll().track_scroll(&self.page)
+                        .children((0..20).map(|row| {
+                            div().id(row).h(px(20.)).w_full().flex_shrink_0().bg(crate::green())
+                        })))
+            }
+        }
+        let roots = Rc::new(Cell::new(0));
+        let builds = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|window, _| {
+            window.platform_window.as_test().unwrap().set_deferred_scroll_support(true);
+            Pair {
+                roots: roots.clone(), builds: builds.clone(),
+                list: UniformListScrollHandle::new(), page: ScrollHandle::new(),
+            }
+        });
+        let wheel = |x, delta| PlatformInput::ScrollWheel(ScrollWheelEvent {
+            position: point(px(x), px(48.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+            ..Default::default()
+        });
+        cx.update(|window, app| {
+            window.draw(app).clear();
+            for _ in 0..2 {
+                window.dispatch_event(wheel(8., -1.), app);
+                window.draw(app).clear();
+                assert!(window.test_present().is_accepted());
+            }
+            let views = &window.rendered_frame.scroll_views.views;
+            let (&key, page) = views.iter().find(|(_, view)| view.content.is_some())
+                .expect("the independent Div owns a captured paint source");
+            let source = page.source.clone();
+            let before = (roots.get(), builds.get());
+            window.dispatch_event(wheel(8., -120.), app);
+            let (_, _, entered, _) = window.rendered_frame.scroll_rows.uniform_boundary_runs()
+                .expect("the list crosses its captured boundary");
+            assert!(!entered.is_empty());
+            window.draw(app).clear();
+            assert_eq!(roots.get(), before.0);
+            assert_eq!(builds.get(), before.1 + entered.len());
+            let page = &window.rendered_frame.scroll_views.views[&key];
+            assert!(Arc::ptr_eq(&page.source, &source));
+            let marker = page.content.as_ref().unwrap().paint.start.scene_index;
+            assert!(matches!(window.rendered_frame.scene().paint_operations.view(marker),
+                Some(crate::scene::PaintOperationRef::DeferredScroll(_))));
+            assert!(window.test_present().is_accepted());
+
+            // A subsequent scroll must consume the relocated native range,
+            // not the former marker or a full application rebuild.
+            window.dispatch_event(wheel(208., -20.), app);
+            assert!(window.prepare_scroll_placement(app).is_ok());
+            window.draw(app).clear();
+            assert_eq!(roots.get(), before.0);
+            assert!(window.test_present().is_accepted());
+        });
+    }
+
+    #[gpui::test]
     fn independent_boundary_preserves_stable_sibling_list(cx: &mut crate::TestAppContext) {
         assert_multi_list_boundary(cx, BoundaryPairScenario::Alternating);
     }
