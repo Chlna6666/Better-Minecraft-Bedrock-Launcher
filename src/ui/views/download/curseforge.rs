@@ -67,8 +67,7 @@ const PAGE_COMMIT_DELAY_MS: u64 = 180;
 const RESULTS_TRANSITION_MS: u64 = 180;
 const RESULT_CARD_STAGGER_MS: u64 = 18;
 const RESULT_CARD_ANIMATION_MS: u64 = 120;
-const RESULT_LOGO_RENDER_BUDGET: usize = 12;
-const RESULT_CARD_OVERSCAN: usize = 2;
+const RESULT_LOGO_CACHE_ITEMS: usize = 24;
 const SIDEBAR_IMAGE_CACHE_ITEMS: usize = 64;
 const SIDEBAR_IMAGE_BYTES_PER_ITEM: usize = 96 * 1024;
 const DETAIL_IMAGE_CACHE_ITEMS: usize = 24;
@@ -1822,7 +1821,6 @@ fn render_results_list(
     let (
         results_loading,
         results_error,
-        disable_result_logos,
         results_epoch,
         results_transition_at,
         pending_page_index,
@@ -1832,7 +1830,6 @@ fn render_results_list(
         (
             state.curseforge_results_loading,
             state.curseforge_results_error.clone(),
-            state.curseforge_disable_result_logos,
             state.curseforge_results_list_seq,
             state.curseforge_results_transition_at,
             state.curseforge_pending_page_index,
@@ -1847,7 +1844,7 @@ fn render_results_list(
         let next_page_card_props = cx.read_global(|state: &DownloadPageState, _cx| {
             build_result_card_props(state, &i18n, 0, mod_count)
         });
-        this.cached_page_card_props = next_page_card_props;
+        this.cached_page_card_props = next_page_card_props.into();
         let elapsed_ms = started_at.elapsed().as_secs_f64() * 1000.0;
         if elapsed_ms >= 8.0 {
             tracing::debug!(
@@ -1863,67 +1860,6 @@ fn render_results_list(
 
     let has_cached_cards = !this.cached_page_card_props.is_empty();
 
-    let virtual_list_plan = cx.read_global(|state: &DownloadPageState, _cx| {
-        crate::ui::components::virtual_list::slice_virtual_list(
-            this.cached_page_card_props.len(),
-            RESULT_CARD_PITCH_PX,
-            state.curseforge_results_scroll.offset().y,
-            state.curseforge_results_scroll.bounds().size.height,
-            crate::ui::components::virtual_list::resize_aware_overscan(
-                RESULT_CARD_OVERSCAN,
-                window.is_live_resizing(),
-            ),
-            RESULT_LOGO_RENDER_BUDGET,
-        )
-    });
-    let logo_cache_items = virtual_list_plan
-        .heavy_slice
-        .len()
-        .saturating_add(RESULT_LOGO_RENDER_BUDGET)
-        .clamp(4, this.cached_page_card_props.len().max(4));
-    this.result_logo_cache.update(cx, |cache, cx| {
-        cache.update_limits(
-            BoundedImageCacheConfig {
-                max_items: logo_cache_items,
-                max_bytes: logo_cache_items.saturating_mul(results::RESULT_LOGO_BYTES_PER_ITEM),
-            },
-            window,
-            cx,
-        );
-    });
-
-    let list = {
-        let results_scroll = cx
-            .global::<DownloadPageState>()
-            .curseforge_results_scroll
-            .clone();
-        div()
-            .size_full()
-            .min_h(px(0.))
-            .id("curseforge-results-scroll")
-            .overflow_y_scroll()
-            .track_scroll(&cx.global::<DownloadPageState>().curseforge_results_scroll)
-            .scrollbar_width(px(0.))
-            .on_scroll_wheel(move |event, window, cx| {
-                let offset = results_scroll.offset();
-                let max_offset = results_scroll.max_offset();
-                let delta_y = scroll_delta_y(event, window.line_height());
-                let at_bottom = offset.y <= -max_offset.height;
-                let at_top = offset.y >= px(0.);
-
-                if (at_bottom && delta_y < Pixels::ZERO) || (at_top && delta_y > Pixels::ZERO) {
-                    results_scroll
-                        .set_offset(point(offset.x, offset.y.clamp(-max_offset.height, px(0.))));
-                    window.prevent_default();
-                    cx.stop_propagation();
-                }
-            })
-            .px(px(12.))
-            .py(px(12.))
-            .flex()
-            .flex_col()
-    };
-
     let show_loading_overlay =
         pending_page_index.is_some() || (results_loading && has_cached_cards);
 
@@ -1933,57 +1869,51 @@ fn render_results_list(
     }
 
     if let Some(err) = results_error.as_ref().filter(|_| !has_cached_cards) {
-        return div().size_full().child(list.child(status_card(
-            colors,
-            &t!("CurseForge.load_failed", error = err),
-            Some(colors.danger),
-        )));
+        return div().size_full().p(px(12.)).child(status_card(
+            colors, &t!("CurseForge.load_failed", error = err), Some(colors.danger),
+        ));
     }
-
     if !has_cached_cards {
-        return div().size_full().child(list.child(status_card(
-            colors,
-            &t!("CurseForge.no_results"),
-            None,
-        )));
-    }
-
-    let render_started_at = std::time::Instant::now();
-    let mut visible_card_items = div().w_full().flex().flex_col().gap(px(6.));
-    let default_install_target = default_install_target_for_results(cx);
-
-    let transition_started_at = results_transition_at;
-    let transition_now = frame_now;
-    for (visible_index, cached_card_props) in this
-        .cached_page_card_props
-        .iter()
-        .enumerate()
-        .skip(virtual_list_plan.render_slice.start_index)
-        .take(virtual_list_plan.render_slice.visible_len())
-    {
-        let is_heavy_card = virtual_list_plan.heavy_slice.contains(visible_index);
-        visible_card_items = visible_card_items.child(render_result_card(
-            colors,
-            &i18n,
-            cached_card_props,
-            &this.result_logo_cache,
-            default_install_target.clone(),
-            is_heavy_card,
-            transition_started_at,
-            transition_now,
-            visible_index,
+        return div().size_full().p(px(12.)).child(status_card(
+            colors, &t!("CurseForge.no_results"), None,
         ));
     }
 
-    let content = list.child(
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .child(div().h(virtual_list_plan.render_slice.top_spacer))
-            .child(visible_card_items)
-            .child(div().h(virtual_list_plan.render_slice.bottom_spacer)),
-    );
+    let props = Rc::clone(&this.cached_page_card_props);
+    let row_count = props.len();
+    let row_colors = *colors;
+    let result_logo_cache = this.result_logo_cache.clone();
+    let default_install_target = default_install_target_for_results(cx);
+    let results_scroll = cx.global::<DownloadPageState>().curseforge_results_scroll.clone();
+    let handle = UniformListScrollHandle::with_base_handle(results_scroll.clone());
+    let list = uniform_list_each("curseforge-results-scroll", row_count, move |index, _, _| {
+        div().w_full().h(px(RESULT_CARD_PITCH_PX)).pb(px(6.)).flex_none().child(
+            render_result_card(
+                &row_colors, &i18n, &props[index], &result_logo_cache,
+                default_install_target.clone(), true, results_transition_at, frame_now, index,
+            )
+        )
+    })
+    .with_sizing_behavior(ListSizingBehavior::Auto)
+    .with_item_height(px(RESULT_CARD_PITCH_PX))
+    .track_scroll(handle)
+    .size_full()
+    .min_h(px(0.))
+    .min_w(px(0.))
+    .scrollbar_width(px(0.))
+    .on_scroll_wheel(move |event, window, cx| {
+        let offset = results_scroll.offset();
+        let max_offset = results_scroll.max_offset();
+        let delta_y = scroll_delta_y(event, window.line_height());
+        if (offset.y <= -max_offset.height && delta_y < Pixels::ZERO)
+            || (offset.y >= px(0.) && delta_y > Pixels::ZERO)
+        {
+            results_scroll.set_offset(point(offset.x, offset.y.clamp(-max_offset.height, px(0.))));
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    });
+    let content = div().size_full().p(px(12.)).child(list);
 
     let mut content = div().size_full().relative().overflow_hidden().child(content);
     if show_loading_overlay {
@@ -1997,22 +1927,6 @@ fn render_results_list(
             .child(super::loading::refresh_error(colors, t!("CurseForge.load_failed", error = error))));
     }
 
-    let render_elapsed_ms = render_started_at.elapsed().as_secs_f64() * 1000.0;
-    if render_elapsed_ms >= 8.0 {
-        tracing::debug!(
-            "curseforge results render slow: elapsed_ms={render_elapsed_ms:.3} page_index={} cached_cards={} render_start={} render_len={} visible_start={} visible_len={} heavy_start={} heavy_len={} loading_overlay={} disable_logos={}",
-            page_index,
-            this.cached_page_card_props.len(),
-            virtual_list_plan.render_slice.start_index,
-            virtual_list_plan.render_slice.visible_len(),
-            virtual_list_plan.visible_slice.start_index,
-            virtual_list_plan.visible_slice.len(),
-            virtual_list_plan.heavy_slice.start_index,
-            virtual_list_plan.heavy_slice.len(),
-            show_loading_overlay,
-            disable_result_logos
-        );
-    }
 
     content
 }

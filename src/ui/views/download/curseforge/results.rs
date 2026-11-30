@@ -6,7 +6,7 @@ pub(super) const RESULT_LOGO_BYTES_PER_ITEM: usize = 384 * 1024;
 
 pub(crate) struct ResultsListView {
     pub(crate) _subscriptions: Vec<Subscription>,
-    pub(crate) cached_page_card_props: Vec<ResultCardProps>,
+    pub(crate) cached_page_card_props: Rc<[ResultCardProps]>,
     pub(crate) result_logo_cache: Entity<BoundedImageCache>,
     pub(crate) result_image_prefetch_task: Option<Task<anyhow::Result<()>>>,
     pub(crate) result_image_notify_task: Option<Task<anyhow::Result<()>>>,
@@ -29,7 +29,7 @@ pub(crate) struct ResultsListView {
 
 impl ResultsListView {
     fn release_cached_result_cards(&mut self) {
-        self.cached_page_card_props.clear();
+        self.cached_page_card_props = Rc::from([]);
         self.result_image_prefetch_task.take();
         self.result_image_notify_task.take();
         self.result_logo_reveal_task.take();
@@ -208,8 +208,11 @@ impl ResultsListView {
 
         let mut this = Self {
             _subscriptions: subscriptions,
-            cached_page_card_props: Vec::new(),
-            result_logo_cache: BoundedImageCache::new(BoundedImageCacheConfig::default(), cx),
+            cached_page_card_props: Rc::from([]),
+            result_logo_cache: BoundedImageCache::new(BoundedImageCacheConfig {
+                max_items: RESULT_LOGO_CACHE_ITEMS,
+                max_bytes: RESULT_LOGO_CACHE_ITEMS * RESULT_LOGO_BYTES_PER_ITEM,
+            }, cx),
             result_image_prefetch_task: None,
             result_image_notify_task: None,
             result_logo_reveal_task: None,
