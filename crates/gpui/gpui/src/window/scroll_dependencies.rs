@@ -200,6 +200,14 @@ pub(crate) fn carry_scroll_sources(
 }
 
 impl Window {
+    /// Read the pending mounted identities through the committed frame's
+    /// existing mutation cursor, including any unacknowledged changes.
+    pub(super) fn changed_mounted_scroll_sources(&self) -> SmallVec<[(usize, &MountedScrollSource); 4]> {
+        let sources = &self.rendered_frame.mounted_scroll_sources;
+        self.mounted_scroll_routing.borrow_mut().changed_indices(sources).iter()
+            .map(|&index| (index, &sources[index])).collect()
+    }
+
     /// Register immediately before the native wheel listener is appended.
     /// Its committed snapshot survives whole-view and deferred paint replay.
     pub(crate) fn watch_mounted_scroll(&mut self, owner: EntityId, version: &StateVersion) {
@@ -333,6 +341,30 @@ mod tests {
         assert_eq!(routing.changed_indices(&sources), expected.as_slice());
         routing.reset_frame(sources.len());
         assert_eq!(routing.changed_indices(&sources), expected.as_slice());
+    }
+
+    #[test]
+    fn sparse_mounted_routes_survive_listener_relocation_and_acknowledgement() {
+        let states: Vec<_> = (0..64).map(|_| StateVersion::placement()).collect();
+        let owner = EntityId::from(1);
+        let sources: Vec<_> = states.iter().enumerate()
+            .map(|(index, state)| MountedScrollSource::new(index, owner, state)).collect();
+        let mut routing = MountedScrollRouting::default();
+        assert!(routing.changed_indices(&sources).is_empty());
+        states[7].bump();
+        assert_eq!(routing.changed_indices(&sources), &[7]);
+
+        let mut candidate = Vec::new();
+        carry_scroll_sources(&sources, &mut candidate, 0..64, 1);
+        let plan = super::super::RecordSplicePlan::new(64, 1, &[(0..0, 0..1)]).unwrap();
+        assert!(candidate.iter().zip(&sources)
+            .all(|(next, previous)| next.matches_relocated(previous, &plan)));
+        candidate[7].acknowledge(&states[7]);
+        routing.acknowledge_all();
+
+        states[41].bump();
+        assert_eq!(routing.changed_indices(&candidate), &[41]);
+        assert_eq!(routing.changed_indices(&candidate), &[41]);
     }
 
     #[test]

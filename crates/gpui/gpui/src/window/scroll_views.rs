@@ -321,7 +321,7 @@ fn disjoint_placement_ranges(ranges: &mut [Range<usize>]) -> bool {
 /// Every candidate is admitted against the changed mounted-source list.
 /// Check both cardinality and exact identity: a skipped invalid sample or
 /// a duplicate binding must not consume a different source's epoch.
-fn complete_placement_sources(
+pub(super) fn complete_placement_sources(
     sources: &mut [usize],
     changed: &[(usize, &super::scroll_dependencies::MountedScrollSource)],
 ) -> bool {
@@ -405,9 +405,7 @@ impl Window {
         let frame = &self.rendered_frame;
         let old_paint = frame.published_paint_ref().ok_or(Outcome::MissingPaint)?;
         let mut members = smallvec::SmallVec::<[PlacementMember; 1]>::new();
-        let changed: smallvec::SmallVec<[_; 4]> = self.mounted_scroll_routing.borrow_mut()
-            .changed_indices(&frame.mounted_scroll_sources).iter()
-            .map(|&index| (index, &frame.mounted_scroll_sources[index])).collect();
+        let changed = self.changed_mounted_scroll_sources();
         if changed.len() < owners.len() {
             return Err(Outcome::MountedSources);
         }
@@ -501,8 +499,7 @@ impl Window {
     ) -> Option<smallvec::SmallVec<[BoundaryScrollMove; 1]>> {
         let frame = &self.rendered_frame;
         let paint = frame.published_paint_ref()?;
-        let changed: smallvec::SmallVec<[_; 4]> = frame.mounted_scroll_sources.iter().enumerate()
-            .filter(|(_, source)| !source.unchanged()).collect();
+        let changed = self.changed_mounted_scroll_sources();
         let mut moves = smallvec::SmallVec::<[BoundaryScrollMove; 1]>::new();
         for (index, &owner) in owners.iter().enumerate() {
             if owners[..index].iter().any(|&other| {

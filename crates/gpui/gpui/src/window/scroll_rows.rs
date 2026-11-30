@@ -2655,6 +2655,15 @@ impl Window {
             return None;
         }
         if !self.text_system.boundary_layouts_ready(generation, adopt_text) { return None; }
+        // Entering-row callbacks may mutate another mounted source. Re-poll
+        // the same native cursor before consuming the placement lease.
+        let mut sources: SmallVec<[usize; 4]> = boundaries.iter()
+            .map(|boundary| boundary.mounted_source)
+            .chain(moves.iter().map(|movement| movement.mounted_source()))
+            .chain(stable_rows.iter().map(|row| row.mounted_source)).collect();
+        if !super::scroll_views::complete_placement_sources(
+            &mut sources, &self.changed_mounted_scroll_sources(),
+        ) { return None; }
         if !self.invalidator.commit_placement(epoch, owners) { return None; }
         self.layout_engine.as_mut().expect("validated layout engine").commit_detached_boundary()
             .expect("reserved detached layout commit");
@@ -2681,7 +2690,9 @@ impl Window {
         for row in stable_rows {
             row.commit(&mut self.rendered_frame);
         }
-        self.mounted_scroll_routing.get_mut().reset_frame(self.rendered_frame.mounted_scroll_sources.len());
+        // The callback candidate certified the same mounted source sequence.
+        // Its listener positions can change, but the routing identity and
+        // source ordinal cannot; retain the native mutation cursor and index.
         self.global_ids.get_mut().finish_partial_frame();
         if adopt_text { self.text_system.commit_boundary_layouts(); }
         Some((paint, damage, retired_records, retired_rows, retired_states))
@@ -2698,8 +2709,7 @@ impl Window {
         let frame = &self.rendered_frame;
         if !self.scroll_hover_deadline_active(cx) { return None; }
         let mut boundaries = Vec::new();
-        let changed: SmallVec<[_; 4]> = frame.mounted_scroll_sources.iter().enumerate()
-            .filter(|(_, source)| !source.unchanged()).collect();
+        let changed = self.changed_mounted_scroll_sources();
         for &(mounted_source, source) in &changed {
             if moves.iter().any(|movement| movement.mounted_source() == mounted_source) { continue; }
             let mut candidates = frame.scroll_rows.row_placements.iter().filter_map(|(&key, binding)| {
