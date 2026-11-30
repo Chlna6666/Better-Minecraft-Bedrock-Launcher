@@ -611,10 +611,17 @@ impl Window {
         // generation. Diff the two completed painter streams directly; this
         // covers every visual operation regardless of the ownership partition.
         // A failed paint-range proof remains a conservative full redraw.
+        // A pending full-viewport packet already covers every visible pixel.
+        // A different extent must still follow the normal damage path.
+        let pending_full_viewport = accumulated_full
+            && dirty_region.union_bounds() == Some(viewport);
+        let full_redraw_required = force_full_redraw
+            || scene_requires_full_redraw
+            || (backdrop_blur_topology_changed && !local_root_blur_topology)
+            || pending_full_viewport;
         let mut recovery_scene_damage = DirtyRegion::empty();
         let recovery_diff_failed = self.recovering_degraded_draw
-            && !force_full_redraw
-            && !scene_requires_full_redraw
+            && !full_redraw_required
             && !crate::paint::for_each_changed_bounds(
                 self.next_frame.scene(),
                 0..self.next_frame.scene().len(),
@@ -622,10 +629,7 @@ impl Window {
                 0..self.rendered_frame.scene().len(),
                 |bounds| recovery_scene_damage.push(bounds),
             );
-        let requires_full_redraw = force_full_redraw
-            || scene_requires_full_redraw
-            || (backdrop_blur_topology_changed && !local_root_blur_topology)
-            || recovery_diff_failed;
+        let requires_full_redraw = full_redraw_required || recovery_diff_failed;
         let mut spatial_area = dirty_region.area();
         let mut empty_damage_fallback = false;
 

@@ -200,6 +200,41 @@ fn child_notify_damages_child_without_promoting_root_bounds(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn pending_full_viewport_damage_survives_a_local_update(cx: &mut TestAppContext) {
+    let (child, window) = cx.update(|cx| {
+        let child = cx.new(|_| LocalDamageView { revision: 0 });
+        let window = cx.open_window(WindowOptions::default(), |_, cx| {
+            cx.new(|_| FullWindowRootView { child: child.clone() })
+        }).expect("test window should open");
+        (child, AnyWindowHandle::from(window))
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.draw(cx).clear();
+        let viewport = Bounds::new(Point::default(), window.viewport_size)
+            .scale(window.scale_factor);
+        window.render_dirty_region.mark_full(viewport);
+        window.needs_present.set(true);
+    }).expect("initial frame should draw");
+
+    cx.update(|cx| {
+        child.update(cx, |child, cx| {
+            child.revision += 1;
+            cx.notify();
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear();
+            let viewport = Bounds::new(Point::default(), window.viewport_size)
+                .scale(window.scale_factor);
+            assert_eq!(window.render_present_mode, PartialPresentMode::FullRedraw);
+            assert!(window.render_dirty_region.is_full());
+            assert_eq!(window.render_dirty_region.union_bounds(), Some(viewport));
+            assert!(window.needs_present.get());
+            assert!(window.present().is_accepted());
+        }).expect("local update should preserve pending full damage");
+    });
+}
+
+#[gpui::test]
 fn visually_identical_notify_skips_gpu_present(cx: &mut TestAppContext) {
     let (view, window) = cx.update(|cx| {
         let view = cx.new(|_| StableOutputView { revision: 0 });
