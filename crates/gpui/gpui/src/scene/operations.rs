@@ -563,7 +563,7 @@ impl Operations {
                     })))
     }
 
-    /// Replace sorted, distinct scroll markers in one pass. All changed
+    /// Replace sorted, distinct scroll markers using sparse tree slices. All changed
     /// markers share one new physical page; untouched ranges keep their
     /// owners and prefix states. Failure never mutates the source.
     pub(super) fn with_scroll_placements(
@@ -883,65 +883,37 @@ impl Operations {
             return;
         }
         self.finish();
-        let boundaries = std::mem::take(&mut self.boundaries);
-        let first = boundaries.partition_point(|boundary| boundary.after <= start);
-        let mut scopes = boundaries[first..].iter()
-            .take_while(|boundary| boundary.after <= end)
-            .filter_map(|boundary| {
-                let index = boundary.after - 1;
-                ((index == start && boundary.change == ScopeChange::StartBlur)
-                    || (index > start && boundary.change == ScopeChange::StartLayer))
-                    .then_some((index, boundary.change))
-            }).peekable();
-        if scopes.peek().is_none() {
-            drop(scopes);
-            self.boundaries = boundaries;
-            return;
-        }
-        let segments = self.segments.take();
-        self.len = 0;
-        for mut segment in segments {
-            let begin = self.len;
-            let segment_end = begin + segment.range.len();
-            if scopes.peek().is_none_or(|(index, _)| *index >= segment_end) {
-                self.append_identified(segment.owner, segment.range, segment.identity_start);
+        let first = self.boundaries.partition_point(|boundary| boundary.after <= start);
+        for boundary in self.boundaries[first..].iter().take_while(|boundary| boundary.after <= end) {
+            let index = boundary.after - 1;
+            let change = boundary.change;
+            if !((index == start && change == ScopeChange::StartBlur)
+                || (index > start && change == ScopeChange::StartLayer))
+            {
                 continue;
             }
-            if let Some(owner) = Arc::get_mut(&mut segment.owner) {
-                while let Some((index, change)) = scopes.next_if(|(index, _)| *index < segment_end) {
-                    let local = segment.range.start + index - begin;
-                    match change {
-                        ScopeChange::StartBlur => owner.set_blur_bounds(local, tight),
-                        ScopeChange::StartLayer => owner.clip_layer(local, tight),
-                        _ => unreachable!(),
-                    }
-                }
-                self.append_identified(segment.owner, segment.range, segment.identity_start);
-                continue;
-            }
-            let mut cursor = segment.range.start;
-            while let Some((index, change)) = scopes.next_if(|(index, _)| *index < segment_end) {
-                let local = segment.range.start + index - begin;
-                if cursor < local {
-                    self.append_identified(Arc::clone(&segment.owner), cursor..local, segment.identity_at(cursor));
-                }
-                let mut page = OperationPage::default();
-                page.push(segment.owner.view(local).to_operation());
-                match change {
-                    ScopeChange::StartBlur => page.set_blur_bounds(0, tight),
-                    ScopeChange::StartLayer => page.clip_layer(0, tight),
-                    _ => unreachable!(),
-                }
-                self.append_identified(Arc::new(page), 0..1, segment.identity_at(local));
-                cursor = local + 1;
-            }
-            if cursor < segment.range.end {
-                let identity = segment.identity_at(cursor);
-                self.append_identified(segment.owner, cursor..segment.range.end, identity);
-            }
+            let clip = |owner: &mut OperationPage, local| match change {
+                ScopeChange::StartBlur => owner.set_blur_bounds(local, tight),
+                ScopeChange::StartLayer => owner.clip_layer(local, tight),
+                _ => unreachable!(),
+            };
+            // Mutate an exclusively owned path and payload without
+            // cloning a directory node or an ordinary draw page.
+            if self.segments.try_edit_unique(index, &clip) { continue; }
+            let (_, begin, segment) = self.segments.locate(index);
+            let segment = segment.expect("validated scope");
+            let local = segment.range.start + index - begin;
+            let identity = segment.identity_at(local);
+            let mut page = OperationPage::default();
+            page.push(segment.owner.view(local).to_operation());
+            clip(&mut page, 0);
+            self.segments.replace_one(index, Segment {
+                owner: Arc::new(page), range: 0..1, identity_start: identity,
+            });
+            // A detached tail no longer represents one fresh contiguous
+            // physical occurrence that can be extended by ordinary replay.
+            if index + 1 == self.len { self.fresh_tail = false; }
         }
-        drop(scopes);
-        self.boundaries = boundaries;
     }
 
     /// Test-only generic editor for arbitrary changes of operation kind.

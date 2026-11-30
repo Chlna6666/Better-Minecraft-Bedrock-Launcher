@@ -1,6 +1,6 @@
 //! Persistent, weighted operation directory. Full subtrees are shared;
 //! only boundary leaves and AVL join paths are copied by structural edits.
-use super::Segment;
+use super::{OperationPage, Segment};
 use std::{ops::Range, sync::Arc};
 use smallvec::SmallVec;
 
@@ -157,6 +157,31 @@ impl Node {
         }
     }
 
+    fn try_edit_unique(node: &mut Tree, mut index: usize, f: impl FnOnce(&mut OperationPage, usize)) -> bool {
+        let Some(node) = Arc::get_mut(node) else { return false; };
+        match &mut node.kind {
+            Kind::Leaf(items) => {
+                for item in items {
+                    let len = item.range.len();
+                    if index < len {
+                        let Some(owner) = Arc::get_mut(&mut item.owner) else { return false; };
+                        f(owner, item.range.start + index);
+                        return true;
+                    }
+                    index -= len;
+                }
+                unreachable!("validated scope index")
+            }
+            Kind::Branch(left, right) => {
+                if index < left.len {
+                    Self::try_edit_unique(left, index, f)
+                } else {
+                    Self::try_edit_unique(right, index - left.len, f)
+                }
+            }
+        }
+    }
+
     fn for_each_mut(node: &mut Tree, f: &mut impl FnMut(&mut Segment)) {
         match &mut Arc::make_mut(node).kind {
             Kind::Leaf(items) => items.iter_mut().for_each(f),
@@ -214,6 +239,7 @@ impl Node {
         }
     }
 
+    #[cfg(test)]
     fn take(node: Tree, items: &mut Vec<Segment>) {
         match Arc::try_unwrap(node) {
             Ok(node) => match node.kind {
@@ -329,10 +355,23 @@ impl SegmentTable {
         self.0 = Node::concat(self.0.take(), slice);
     }
 
+    pub(super) fn try_edit_unique(&mut self, index: usize, f: impl FnOnce(&mut OperationPage, usize)) -> bool {
+        Node::try_edit_unique(self.0.as_mut().expect("validated scope"), index, f)
+    }
+
+    pub(super) fn replace_one(&mut self, index: usize, item: Segment) {
+        assert_eq!(item.range.len(), 1);
+        let root = self.0.take().expect("validated scope");
+        let left = Node::slice(&root, 0..index);
+        let right = Node::slice(&root, index + 1..root.len);
+        self.0 = Node::concat(Node::concat(left, Some(Node::leaf(vec![item]))), right);
+    }
+
     pub(super) fn for_each_mut(&mut self, mut f: impl FnMut(&mut Segment)) {
         if let Some(root) = self.0.as_mut() { Node::for_each_mut(root, &mut f); }
     }
 
+    #[cfg(test)]
     pub(super) fn take(&mut self) -> Vec<Segment> {
         let mut items = Vec::with_capacity(self.len());
         if let Some(root) = self.0.take() { Node::take(root, &mut items); }

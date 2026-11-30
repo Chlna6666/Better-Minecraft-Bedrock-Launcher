@@ -4,7 +4,7 @@
 use collections::FxHashSet;
 use std::mem::size_of;
 
-/// Known Vec backing capacities of the root Scene and hitbox stores of a window.
+/// Known backing capacities and directory nodes of root Scene and hitbox stores.
 /// Shared physical allocations are counted once across the committed and build frames.
 /// Excludes allocation headers, spare allocator pages, nested Paint, path vertex data,
 /// callbacks, layout/dependency records, font data and GPU-owner-only publications.
