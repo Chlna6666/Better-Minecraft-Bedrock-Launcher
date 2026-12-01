@@ -89,6 +89,12 @@ impl Drop for EntityRefCountsDropHandle {
     fn drop(&mut self) {
         #[cfg(any(test, feature = "leak-detection"))]
         {
+            // A failed test may still own handles while its stack unwinds.
+            // A second panic here aborts the process and hides the original
+            // assertion. Normal teardown must still enforce leak checks.
+            if panicking() {
+                return;
+            }
             let mut ref_counts = self.0.write();
             let entity_ids = ref_counts
                 .leak_detector
@@ -630,6 +636,29 @@ mod test {
 
     struct TestEntity {
         pub i: i32,
+    }
+
+    #[test]
+    fn leak_check_preserves_primary_panic_during_unwind() {
+        let mut entity_map = EntityMap::new();
+        let slot = entity_map.reserve::<TestEntity>();
+        let handle = entity_map.insert(slot, TestEntity { i: 1 });
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = entity_map.ref_counts_drop_handle();
+            panic!("primary test failure");
+        }));
+        let error = result.unwrap_err();
+        assert_eq!(error.downcast_ref::<&str>(), Some(&"primary test failure"));
+
+        // The same live handle must still fail leak checking on ordinary
+        // teardown; the unwind guard must not disable normal detection.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(entity_map.ref_counts_drop_handle());
+        }));
+        assert!(result.is_err());
+        drop(handle);
+        drop(entity_map.ref_counts_drop_handle());
     }
 
     #[test]

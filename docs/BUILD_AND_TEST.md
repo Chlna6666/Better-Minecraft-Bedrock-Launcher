@@ -179,8 +179,10 @@ pwsh -File scripts/check-naming.ps1
 - **`libclang` 找不到**：安装 LLVM 并把 `LLVM\bin` 加入 `PATH`，设置 `LIBCLANG_PATH`。
 - **依赖/编译缓存异常**：先 `cargo clean -p <crate>`；必要时清理整个 `target`，不要手工修改
   `Cargo.lock`。
-- **测试进程栈异常（Windows `0xc0000409`）**：提高测试线程栈（`RUST_MIN_STACK`），或按测试
-  模块拆分运行；不要把它记录为业务失败。
+- **测试进程异常（Windows `0xc0000409`）**：该码也用于 Fast Fail，不能仅凭退出码判定栈溢出。
+  首先按规范设置 `RUST_MIN_STACK`；若仍复现，使用 `--nocapture` 和 `RUST_BACKTRACE=full`
+  单独运行失败用例，必要时用 CDB/WinDbg 检查异常参数和调用栈。若存在原始断言失败或 panic，
+  必须记录为正确性失败；不得仅以增大线程栈或跳过用例作为修复。
 - **硬件测试被跳过**：确认已加 `--ignored`，且窗口/GPU 可用。
 
 ## 8. 文档与产物
