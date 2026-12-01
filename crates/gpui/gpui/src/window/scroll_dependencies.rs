@@ -1165,6 +1165,11 @@ pub(super) struct MountedScrollRouting {
     // Exact count of claims in the committed frame, meaningful only
     // while exact_bindings is true. No second owner directory.
     bound_count: usize,
+    // Test-only observation of the actual publication decision. Native
+    // page adoption on the concrete fallback can also preserve pointers,
+    // so pointer equality is not a reliable deferred-admission metric.
+    #[cfg(test)]
+    last_replay_adopted: bool,
 }
 
 impl MountedScrollRouting {
@@ -1230,12 +1235,16 @@ impl MountedScrollRouting {
         registration: &mut MountedScrollRegistration,
         previous: &mut MountedSourceStorage,
     ) {
+        #[cfg(test)]
+        { self.last_replay_adopted = false; }
         let old_len = previous.len();
         if registration.has_deferred_sources() {
             if (self.unclaimed || self.can_defer_bound(previous.view()))
                 && !registration.active && !registration.failed
                 && self.adopt_replayed_sources(previous, current.compact_mut(), registration).is_some()
             {
+                #[cfg(test)]
+                { self.last_replay_adopted = true; }
                 std::mem::swap(current, previous);
                 return;
             }
@@ -2296,6 +2305,8 @@ mod tests {
                 let (mut concrete, mut concrete_routing) = bound_replay_fixture(&states, &claims, paged);
                 let mut direct_scratch = MountedSourceStorage::default();
                 let mut concrete_scratch = MountedSourceStorage::default();
+                let mut adopted = 0usize;
+                let mut fallback = 0usize;
                 #[allow(unused_mut)] // Mutated only by the latency build.
                 let mut timings: [Vec<u64>; 2] = std::array::from_fn(|_| Vec::with_capacity(samples));
                 #[allow(unused_mut)] // Mutated only by the allocation build.
@@ -2339,10 +2350,18 @@ mod tests {
                                 live[index].push(stats.curr_bytes);
                             }
                         }
+                        // Observe the decision after timing/profiling. The
+                        // concrete path never requests deferred admission.
+                        if iteration >= 16 && index == 0 {
+                            if routing.last_replay_adopted { adopted += 1; }
+                            else { fallback += 1; }
+                        }
+                        if index == 1 { assert!(!routing.last_replay_adopted); }
                         // Checks and route polling are outside the sample.
                         check_mounted_replay_fixture(old, routing, &states, active_claims, paged);
                     }
                 }
+                assert_eq!(adopted + fallback, samples);
                 for (index, (old, scratch)) in [(&direct, &direct_scratch), (&concrete, &concrete_scratch)].into_iter().enumerate() {
                     let mut ordered = timings[index].clone();
                     ordered.sort_unstable();
@@ -2354,6 +2373,8 @@ mod tests {
                         "alternate_claims": if churn { alternate.len() } else { claims.len() },
                         "path": if index == 0 { "deferred" } else { "concrete" },
                         "samples": samples,
+                        "deferred_adopted": if index == 0 { adopted } else { 0 },
+                        "deferred_fallback": if index == 0 { fallback } else { 0 },
                         "mode": if cfg!(feature = "dhat-heap") { "allocation" } else { "latency" },
                         "p50_ns": percentile(50), "p95_ns": percentile(95), "p99_ns": percentile(99),
                         "max_ns": ordered.last(), "draw_ns": timings[index],
@@ -2461,6 +2482,7 @@ mod tests {
         assert_eq!(registration.replay_claims.len(), 1);
         assert!(next.is_empty());
         routing.commit_source_storage(&mut next, &mut registration, &mut old);
+        assert!(routing.last_replay_adopted);
         assert!(old.is_empty() && next.view().paged());
         assert_eq!(next.len(), 255);
         assert_eq!(routing.bound_count, 253);
@@ -2484,6 +2506,7 @@ mod tests {
         assert!(routing.adopt_replayed_sources(&mut old, next.compact_mut(), &mut registration).is_none());
         assert_eq!(old[100].binding(), Some(MountedScrollBinding::Row(100)));
         routing.commit_source_storage(&mut next, &mut registration, &mut old);
+        assert!(!routing.last_replay_adopted);
         assert!(routing.exact_bindings && routing.bound_count == 0);
         assert!(next.iter().all(|source| source.binding().is_none()));
     }
