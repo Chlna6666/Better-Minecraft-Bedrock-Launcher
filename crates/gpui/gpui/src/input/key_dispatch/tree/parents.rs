@@ -3,9 +3,14 @@
 use super::{DispatchNodeId, NO_PARENT};
 use crate::window::{NativeDirectoryNode, RecordSplicePlan};
 use std::{ops::Range, rc::Rc};
+use smallvec::SmallVec;
 
 const PAGE_LEN: usize = 512;
 const LEAF_LIMIT: usize = 16;
+// Split a dense mixed page only for a tiny contiguous edit and
+// substantial surviving spans. Bound descriptor growth and avoid
+// pinning a large backing allocation through a tiny fragment.
+const SPARSE_EDGE_LIMIT: usize = 4;
 const ROOT_FLOOR: i64 = i64::MIN / 2;
 
 fn encode(index: usize, parent: Option<DispatchNodeId>) -> u32 {
@@ -393,6 +398,7 @@ pub(super) struct BoundaryParentWork {
     pub(super) visited_edges: usize,
     pub(super) shared_mixed_spans: usize,
     pub(super) changed_edges: usize,
+    pub(super) sparse_mixed_spans: usize,
 }
 
 #[derive(Default)]
@@ -612,30 +618,70 @@ impl ParentStore {
             }
             return Some(());
         }
-        // A mixed physical leaf is bounded. Inspect external edges once
-        // and allocate a replacement only on the first actual difference.
-        // Unchanged mixed pages preserve both their Rc and their summary.
-        let mut changed: Option<Vec<u32>> = None;
+        // Validate the whole bounded mixed span before adopting anything.
+        // Keep a tiny contiguous patch inline. Dense or interleaved edits
+        // use one compact replacement page, not unbounded fragmentation.
+        let mut patch = SmallVec::<[u32; SPARSE_EDGE_LIMIT]>::new();
+        let mut patch_start = 0;
+        let mut dense: Option<Vec<u32>> = None;
         for offset in 0..span.len {
             #[cfg(test)]
             { self.boundary_work.visited_edges += 1; }
             let original = span.distance(offset);
             let distance = Self::retained_distance(base + offset, original, start,
                 self.len + offset, plan)?;
-            if distance != original {
-                #[cfg(test)]
-                { self.boundary_work.changed_edges += 1; }
-                let edges = changed.get_or_insert_with(||
-                    (0..span.len).map(|index| span.distance(index)).collect());
+            if distance == original { continue; }
+            #[cfg(test)]
+            { self.boundary_work.changed_edges += 1; }
+            if let Some(edges) = &mut dense {
                 edges[offset] = distance;
+            } else {
+                if patch.is_empty() { patch_start = offset; }
+                if patch.len() < SPARSE_EDGE_LIMIT && offset == patch_start + patch.len() {
+                    patch.push(distance);
+                } else {
+                    let mut edges: Vec<_> = (0..span.len).map(|index| span.distance(index)).collect();
+                    edges[patch_start..patch_start + patch.len()].copy_from_slice(&patch);
+                    edges[offset] = distance;
+                    dense = Some(edges);
+                }
             }
         }
-        if let Some(edges) = changed {
+        if let Some(edges) = dense {
             self.append_span(Page::from_edges(edges));
-        } else {
+        } else if patch.is_empty() {
             #[cfg(test)]
             { self.boundary_work.shared_mixed_spans += 1; }
             self.append_span(span.clone());
+        } else {
+            let patch_end = patch_start + patch.len();
+            let prefix = patch_start;
+            let suffix = span.len - patch_end;
+            let substantial = |len: usize| len == 0 || len.saturating_mul(4) >= span.page.len;
+            // Do not split short mixed pages or retain a backing page
+            // for tiny surviving fragments. At most three spans result.
+            if span.len >= PAGE_LEN / 4
+                && prefix + suffix >= span.len / 2
+                && substantial(prefix) && substantial(suffix)
+            {
+                if prefix != 0 {
+                    self.append_span(span.slice(0..patch_start));
+                }
+                if patch.len() == 1 {
+                    self.append_uniform(decode(self.len, patch[0]), 1);
+                } else {
+                    self.append_span(Page::from_edges(patch.into_vec()));
+                }
+                if suffix != 0 {
+                    self.append_span(span.slice(patch_end..span.len));
+                }
+                #[cfg(test)]
+                { self.boundary_work.sparse_mixed_spans += 1; }
+            } else {
+                let mut edges: Vec<_> = (0..span.len).map(|index| span.distance(index)).collect();
+                edges[patch_start..patch_end].copy_from_slice(&patch);
+                self.append_span(Page::from_edges(edges));
+            }
         }
         Some(())
     }
@@ -890,6 +936,40 @@ mod tests {
         rejected.adopt_retained(&old, 0..1, &bad).unwrap();
         assert!(rejected.adopt_retained(&old, 2..N, &bad).is_none());
         assert_eq!(old.parent(2), Some(DispatchNodeId(1)));
+    }
+
+    #[test]
+    fn sparse_retained_parent_patch_keeps_both_stable_page_slices() {
+        const N: usize = PAGE_LEN * 2;
+        let cut = 1;
+        let patched = PAGE_LEN + PAGE_LEN / 2;
+        let mut old = ParentStore::default();
+        old.push(None);
+        for index in 1..N {
+            let parent = if index == cut + 1 || index == patched { 0 } else { index - 1 };
+            old.push(Some(DispatchNodeId(parent)));
+        }
+        old.freeze();
+        let backing = old.physical_pages()[1].clone();
+        let plan = RecordSplicePlan::new(N, 2, &[(cut..cut + 1, 0..2)]).unwrap();
+        let mut target = ParentStore::default();
+        target.adopt_retained(&old, 0..cut, &plan).unwrap();
+        target.push(Some(DispatchNodeId(0)));
+        target.push(Some(DispatchNodeId(0)));
+        target.adopt_retained(&old, cut + 1..N, &plan).unwrap();
+        assert_eq!(target.len(), N + 1);
+        assert!(target.boundary_work().sparse_mixed_spans >= 1);
+        assert!(target.physical_pages().iter().filter(|page| Rc::ptr_eq(page, &backing)).count() >= 2);
+        for index in cut + 1..N {
+            let parent = old.parent(index).unwrap().0;
+            assert_eq!(target.parent(index + 1),
+                Some(DispatchNodeId(if parent > cut { parent + 1 } else { parent })));
+        }
+        assert_eq!(old.parent(patched), Some(DispatchNodeId(0)));
+        // Truncating a shared fragment must leave the source intact.
+        target.truncate(patched + 1);
+        assert_eq!(old.len(), N);
+        assert_eq!(target.parent(patched), Some(DispatchNodeId(patched - 1)));
     }
 
     #[test]

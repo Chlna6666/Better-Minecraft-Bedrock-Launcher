@@ -244,7 +244,12 @@ impl MountedScrollRouting {
     const SPARSE_THRESHOLD: usize = 16;
 
     pub(super) fn reset_frame(&mut self, source_count: usize) {
-        self.index.clear();
+        // A new frame invalidates observations, not necessarily source
+        // ordinals. Keep the already requested index as a candidate when
+        // its cardinality matches. Authenticate it on the first poll.
+        if self.index.len() != source_count || source_count < Self::SPARSE_THRESHOLD {
+            self.index.clear();
+        }
         self.exact_bindings = false;
         self.cursor = None;
         self.dirty.clear();
@@ -304,8 +309,30 @@ impl MountedScrollRouting {
             }
         }
 
-        // The first committed observation (or overflow) is authoritative.
-        // Build the immutable identity-to-index table only on a new frame.
+        // An ordinary publication with the same source ordinals can
+        // reuse the existing sorted index. Combine authentication and
+        // the mandatory initial dirty scan; do not add a publication
+        // scan or depend on capture-binding uniqueness. Equal state IDs
+        // at multiple source ordinals are intentionally kept.
+        if self.cursor.is_none() && !self.index.is_empty() {
+            self.dirty.clear();
+            let valid = self.index.len() == sources.len() && self.index.iter().all(|&(id, index)| {
+                let Some(source) = sources.get(index) else { return false; };
+                if source.read.id() != id { return false; }
+                if !source.unchanged() { self.dirty.push(index); }
+                true
+            });
+            if valid {
+                // The existing index is ordered by state ID, not ordinal.
+                self.dirty.sort_unstable();
+                self.cursor = Some(StateMutationCursor::current());
+                return &self.dirty;
+            }
+            self.index.clear();
+        }
+
+        // First observation without an index, changed source ordinals,
+        // or mutation-history overflow uses the authoritative scan.
         if self.index.is_empty() {
             self.index.extend(sources.iter().enumerate().map(|(index, source)| (source.read.id(), index)));
             self.index.sort_unstable();
@@ -484,6 +511,48 @@ mod tests {
         assert_eq!(routing.changed_indices(&sources), expected.as_slice());
         routing.reset_frame(sources.len());
         assert_eq!(routing.changed_indices(&sources), expected.as_slice());
+    }
+
+    #[test]
+    fn mounted_mutation_index_is_adopted_only_for_matching_source_ordinals() {
+        let states: Vec<_> = (0..32).map(|_| StateVersion::placement()).collect();
+        let owner = EntityId::from(1);
+        let mut sources: Vec<_> = states.iter().enumerate()
+            .map(|(index, state)| MountedScrollSource::new(index, owner, state)).collect();
+        sources.push(MountedScrollSource::new(32, EntityId::from(2), &states[7]));
+        let mut routing = MountedScrollRouting::default();
+        assert!(routing.changed_indices(&sources).is_empty());
+        let index = routing.index.clone();
+        let allocation = routing.index.as_ptr();
+
+        routing.commit_frame(sources.len(), false);
+        assert_eq!(routing.index, index);
+        assert!(routing.cursor.is_none());
+        states[7].bump();
+        states[2].bump();
+        assert_eq!(routing.changed_indices(&sources), &[2, 7, 32]);
+        assert_eq!(routing.index.as_ptr(), allocation);
+        assert_eq!(routing.index, index);
+
+        // Same count, different identity-to-ordinal mapping. The
+        // partially collected dirty set must be discarded on rejection.
+        sources.swap(2, 25);
+        routing.commit_frame(sources.len(), true);
+        assert_eq!(routing.changed_indices(&sources), &[7, 25, 32]);
+        assert_ne!(routing.index, index);
+        states[25].bump();
+        assert_eq!(routing.changed_indices(&sources), &[2, 7, 25, 32]);
+        assert!(routing.exact_bindings());
+
+        sources.pop();
+        routing.commit_frame(sources.len(), false);
+        assert!(routing.index.is_empty());
+        assert_eq!(routing.changed_indices(&sources), &[2, 7, 25]);
+
+        sources.truncate(4);
+        routing.commit_frame(sources.len(), false);
+        assert!(routing.index.is_empty());
+        assert_eq!(routing.changed_indices(&sources), &[2]);
     }
 
     #[test]
