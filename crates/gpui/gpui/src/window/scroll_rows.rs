@@ -4887,7 +4887,10 @@ mod scoped_row_tests {
         impl Render for Row {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 self.renders.set(self.renders.get() + 1);
-                let row = div().h(px(24.)).w_full();
+                // Vary only the captured Owner count. Every row needs
+                // real paint, including those without a nested Leaf:
+                // empty sources cannot publish a native row marker.
+                let row = div().h(px(24.)).w_full().bg(crate::blue());
                 if let Some(leaf) = &self.leaf { row.child(leaf.clone()) } else { row }
             }
         }
@@ -4941,6 +4944,18 @@ mod scoped_row_tests {
             let (&key, binding) = window.rendered_frame.scroll_rows.row_placements.iter().next().unwrap();
             assert!(binding.captured.clone().any(|row| owners[row].len() == 1));
             assert!(binding.captured.clone().any(|row| owners[row].len() == 2));
+            assert!(!binding.buffered());
+            for row in binding.captured.clone() {
+                let record = &window.rendered_frame.scroll_rows.rows[&(key, row)];
+                assert_eq!(record.content.captured_view_slots().map(|(_, owner)| owner).collect::<Vec<_>>(), owners[row]);
+                let range = record.paint.scene_range(window.rendered_frame.scene()).expect("native row scene span");
+                assert_eq!(range.len(), 1, "row {row} must own a native marker");
+                assert!(matches!(
+                    window.rendered_frame.scene().paint_operations.view(range.start),
+                    Some(crate::scene::PaintOperationRef::DeferredScroll(_))
+                ), "row {row} must remain deferred");
+            }
+            assert!(binding.builder.is_some(), "complete visible native row domain must retain its builder");
             let kept = binding.captured.start + 1;
             let source = window.rendered_frame.scroll_rows.rows[&(key, kept)].content.clone();
             assert_eq!(source.captured_view_slots().map(|(_, owner)| owner).collect::<Vec<_>>(), owners[kept].to_vec());
