@@ -476,9 +476,10 @@ struct RowRun {
 struct RowRuns {
     runs: Vec<RowRun>,
     native: Option<Box<RowRunNode>>,
-    // Build-only, indexed by the current paint-order run. Never kept
-    // alongside the committed native directory.
-    registered: Vec<Option<RowCoverageSeed>>,
+    // Only the admitted build path owns these entries. Each run and
+    // its envelope are moved together; publication consumes this buffer
+    // directly, without a second run directory or a zip allocation.
+    registered: Vec<(RowRun, Option<RowCoverageSeed>)>,
     collect_coverage: bool,
     publish_coverage: bool,
     registration_invalid: bool,
@@ -496,7 +497,8 @@ struct RowRunNode {
 }
 
 enum RowRunKind {
-    Leaf(Vec<RowRun>),
+    Single(RowRun),
+    Leaf(Box<[RowRun]>),
     Branch(Box<[RowRunNode; 2]>),
 }
 
@@ -506,8 +508,10 @@ impl RowRunNode {
         debug_assert!(len != 0);
         let bounded = len <= ROW_RUN_LEAF && runs.iter().fold(0usize, |total, run|
             total.saturating_add(run.end - run.start)) <= ROW_RUN_LEAF_ROWS;
-        let kind = if len == 1 || bounded {
-            RowRunKind::Leaf(runs.to_vec())
+        let kind = if len == 1 {
+            RowRunKind::Single(runs[0])
+        } else if bounded {
+            RowRunKind::Leaf(runs.into())
         } else {
             let (left, right) = runs.split_at(len / 2);
             RowRunKind::Branch(Box::new([Self::build(left), Self::build(right)]))
@@ -525,13 +529,17 @@ impl RowRunNode {
         let bounded = len <= ROW_RUN_LEAF && entries.iter().fold(0usize, |total, (run, _)|
             total.saturating_add(run.end - run.start)) <= ROW_RUN_LEAF_ROWS;
         let (kind, seed) = if len == 1 || bounded {
-            let runs = entries.iter().map(|(run, _)| *run).collect();
+            let kind = if len == 1 {
+                RowRunKind::Single(entries[0].0)
+            } else {
+                RowRunKind::Leaf(entries.iter().map(|(run, _)| *run).collect())
+            };
             let mut seeds = entries.iter_mut().map(|(_, seed)| seed.take());
             let mut merged = seeds.next().flatten();
             for seed in seeds {
                 merged = RowCoverageSeed::combine(merged, seed);
             }
-            (RowRunKind::Leaf(runs), merged)
+            (kind, merged)
         } else {
             let (left, right) = entries.split_at_mut(len / 2);
             let (left, a) = Self::build_registered(frame, text, left);
@@ -548,6 +556,7 @@ impl RowRunNode {
     fn get(&self, index: usize) -> Option<&RowRun> {
         if index >= self.len { return None; }
         match &self.kind {
+            RowRunKind::Single(run) => Some(run),
             RowRunKind::Leaf(runs) => runs.get(index),
             RowRunKind::Branch(children) => {
                 let left = &children[0];
@@ -560,6 +569,12 @@ impl RowRunNode {
     fn replace(&mut self, index: usize, list: u64, captured: Range<usize>) {
         *self.coverage.get_mut() = None;
         match &mut self.kind {
+            RowRunKind::Single(run) => {
+                debug_assert_eq!(index, 0);
+                debug_assert_eq!(run.list, list);
+                run.start = captured.start;
+                run.end = captured.end;
+            }
             RowRunKind::Leaf(runs) => {
                 let run = &mut runs[index];
                 debug_assert_eq!(run.list, list);
@@ -577,6 +592,7 @@ impl RowRunNode {
     fn certificate(&self, frame: &super::Frame, text: TextAccessContext<'_>) -> Option<Rc<RowBoundaryCoverage>> {
         if let Some(proof) = self.coverage.borrow().as_ref() { return Some(proof.clone()); }
         let proof = match &self.kind {
+            RowRunKind::Single(run) => RowBoundaryCoverage::capture(frame, *run, text)?,
             RowRunKind::Leaf(runs) => RowBoundaryCoverage::capture_runs(frame, runs, text)?,
             RowRunKind::Branch(children) => {
                 let left = children[0].certificate(frame, text)?;
@@ -597,8 +613,9 @@ impl RowRunNode {
     ) -> Option<()> {
         if skip(self) { return Some(()); }
         match &self.kind {
+            RowRunKind::Single(run) => visit(*run)?,
             RowRunKind::Leaf(runs) => {
-                for &run in runs { visit(run)?; }
+                for &run in runs.iter() { visit(run)?; }
             }
             RowRunKind::Branch(children) => {
                 children[0].visit_topology(skip, visit)?;
@@ -628,6 +645,9 @@ impl RowRunNode {
                 children[0].visit_unpreserved(base, changed, certify, visit)?;
                 children[1].visit_unpreserved(base + children[0].len, changed, certify, visit)?;
             }
+            RowRunKind::Single(run) => {
+                if changed.binary_search(&base).is_err() { visit(*run)?; }
+            }
             RowRunKind::Leaf(runs) => {
                 for (offset, run) in runs.iter().copied().enumerate() {
                     if changed.binary_search(&(base + offset)).is_err() { visit(run)?; }
@@ -639,19 +659,32 @@ impl RowRunNode {
 }
 
 impl RowRuns {
-    fn len(&self) -> usize { self.native.as_ref().map_or(self.runs.len(), |root| root.len) }
+    fn len(&self) -> usize {
+        self.native.as_ref().map_or_else(
+            || self.runs.len() + self.registered.len(), |root| root.len,
+        )
+    }
 
     fn get(&self, index: usize) -> Option<&RowRun> {
-        if let Some(root) = &self.native { root.get(index) } else { self.runs.get(index) }
+        if let Some(root) = &self.native {
+            root.get(index)
+        } else if !self.registered.is_empty() {
+            self.registered.get(index).map(|(run, _)| run)
+        } else {
+            self.runs.get(index)
+        }
     }
 
     fn iter(&self) -> impl Iterator<Item = &RowRun> {
         let mut stack = SmallVec::<[&RowRunNode; 16]>::new();
         if let Some(root) = self.native.as_deref() { stack.push(root); }
+        let mut registered = self.registered.iter();
         let mut leaf = self.runs.iter();
         std::iter::from_fn(move || loop {
+            if let Some((run, _)) = registered.next() { return Some(run); }
             if let Some(run) = leaf.next() { return Some(run); }
             match &stack.pop()?.kind {
+                RowRunKind::Single(run) => return Some(run),
                 RowRunKind::Leaf(runs) => leaf = runs.iter(),
                 RowRunKind::Branch(children) => {
                     stack.push(&children[1]);
@@ -662,6 +695,7 @@ impl RowRuns {
     }
 
     fn prepare_native(&mut self) {
+        debug_assert!(self.registered.is_empty());
         if self.native.is_none() && !self.runs.is_empty() {
             let runs = std::mem::take(&mut self.runs);
             self.native = Some(Box::new(RowRunNode::build(&runs)));
@@ -677,39 +711,53 @@ impl RowRuns {
         self.registration_invalid = false;
     }
 
+    fn discard_registration(&mut self) {
+        if self.registered.is_empty() { return; }
+        debug_assert!(self.runs.is_empty());
+        self.runs = std::mem::take(&mut self.registered)
+            .into_iter().map(|(run, _)| run).collect();
+    }
+
     fn invalidate_registration(&mut self) {
         if !self.registered.is_empty() {
-            self.registered = Vec::new();
+            self.discard_registration();
             self.registration_invalid = true;
         }
     }
 
-    fn record_registered(&mut self, key: RowKey, seed: Option<RowCoverageSeed>) {
-        let previous = self.runs.len();
-        self.record(key);
+    fn record_registered(&mut self, (list, row): RowKey, seed: Option<RowCoverageSeed>) {
+        debug_assert!(self.native.is_none());
         if self.registration_invalid || (seed.is_none() && self.registered.is_empty()) {
+            self.record((list, row));
             return;
         }
-        self.registered.resize_with(previous, || None);
-        if self.runs.len() == previous {
-            let last = self.registered.last_mut().expect("extended membership run");
-            *last = RowCoverageSeed::combine(last.take(), seed);
-        } else {
-            self.registered.push(seed);
+        if self.registered.is_empty() {
+            // The prefix may predate admission. Its coordinates are not
+            // known, so keep its membership but never certify that prefix.
+            self.registered = std::mem::take(&mut self.runs)
+                .into_iter().map(|run| (run, None)).collect();
         }
+        if let Some((last, previous)) = self.registered.last_mut()
+            && last.list == list && last.end == row
+        {
+            last.end += 1;
+            *previous = RowCoverageSeed::combine(previous.take(), seed);
+            return;
+        }
+        self.registered.push((RowRun { list, start: row, end: row + 1 }, seed));
     }
 
     /// Called before the ordinary Frame is published, with the same
     /// sealed native streams and committed text generation the boundary
     /// will use. Unqualified frames keep their original flat storage.
     fn publish_registered(&mut self, frame: &super::Frame, text: TextAccessContext<'_>) {
-        let mut registered = std::mem::take(&mut self.registered);
-        if !self.publish_coverage || self.registration_invalid || registered.is_empty() {
+        if !self.publish_coverage || self.registration_invalid {
+            self.discard_registration();
             return;
         }
-        registered.resize_with(self.runs.len(), || None);
-        let mut entries: Vec<_> = std::mem::take(&mut self.runs).into_iter().zip(registered).collect();
+        let mut entries = std::mem::take(&mut self.registered);
         if entries.is_empty() { return; }
+        debug_assert!(self.runs.is_empty());
         if !entries.windows(2).all(|pair|
             (pair[0].0.list, pair[0].0.start) <= (pair[1].0.list, pair[1].0.start))
         {
@@ -741,6 +789,7 @@ impl RowRuns {
     }
 
     fn replace(&mut self, index: usize, list: u64, captured: Range<usize>) {
+        debug_assert!(self.registered.is_empty());
         if let Some(root) = &mut self.native {
             root.replace(index, list, captured);
         } else {
@@ -758,7 +807,7 @@ impl RowRuns {
         if let Some(root) = &self.native {
             root.visit_unpreserved(0, changed, &mut certify, &mut visit)
         } else {
-            for (slot, run) in self.runs.iter().copied().enumerate() {
+            for (slot, run) in self.iter().copied().enumerate() {
                 if changed.binary_search(&slot).is_err() { visit(run)?; }
             }
             Some(())
@@ -770,13 +819,13 @@ impl RowRuns {
         if let Some(root) = &self.native {
             root.visit_topology(&mut skip, &mut visit)
         } else {
-            for &run in &self.runs { visit(run)?; }
+            for &run in self.iter() { visit(run)?; }
             Some(())
         }
     }
 
     fn record(&mut self, (list, row): RowKey) {
-        debug_assert!(self.native.is_none());
+        debug_assert!(self.native.is_none() && self.registered.is_empty());
         if let Some(last) = self.runs.last_mut()
             && last.list == list
             && last.end == row
@@ -817,7 +866,7 @@ impl RowRuns {
     /// An independently materialized domain owns one complete normalized
     /// run. Do not overwrite membership belonging to another list.
     fn single_run(&self, list: u64) -> Option<(usize, RowRun)> {
-        let index = if self.native.is_some() {
+        let index = if self.native.is_some() || !self.registered.is_empty() {
             let mut low = 0;
             let mut high = self.len();
             while low < high {
@@ -5018,12 +5067,15 @@ mod scoped_row_tests {
         // produce the same native endpoints as the reference proof.
         let mut membership = std::mem::take(&mut old.scroll_rows.membership);
         assert_eq!(membership.registered.len(), 1);
+        assert!(membership.runs.is_empty());
         membership.publish_coverage = true;
         let saved_rows = std::mem::take(&mut old.scroll_rows.rows);
         membership.publish_registered(&old, text);
         assert!(membership.registered.is_empty());
         assert!(membership.runs.is_empty());
-        let published = membership.native.as_ref().unwrap().coverage.borrow().clone().unwrap();
+        let root = membership.native.as_ref().unwrap();
+        assert!(matches!(&root.kind, RowRunKind::Single(_)));
+        let published = root.coverage.borrow().clone().unwrap();
         let expected = proof.phases.resolve(&old, text).unwrap();
         let actual = published.phases.resolve(&old, text).unwrap();
         assert!(actual.pre == expected.pre);
@@ -5123,9 +5175,9 @@ mod scoped_row_tests {
         runs.record_registered((1, 0), Some(seed()));
         runs.record_registered((1, 1), None);
         assert_eq!(runs.registered.len(), 1);
-        assert!(runs.registered[0].is_none());
+        assert!(runs.registered[0].1.is_none());
         runs.record_registered((2, 0), Some(seed()));
-        assert!(runs.registered[1].is_some());
+        assert!(runs.registered[1].1.is_some());
         runs.invalidate_registration();
         runs.record_registered((3, 0), Some(seed()));
         assert!(runs.registration_invalid);
@@ -5134,6 +5186,34 @@ mod scoped_row_tests {
         runs.clear();
         assert!(!runs.registration_invalid);
         assert!(!runs.collect_coverage);
+    }
+
+    #[test]
+    fn registered_membership_promotes_prefix_and_restores_flat_on_rejection() {
+        let seed = || RowCoverageSeed::row(EntityId::from(1_u64),
+            PrepaintStateIndex::default()..PrepaintStateIndex::default(),
+            PaintIndex::default()..PaintIndex::default(), 0..0);
+        let mut runs = RowRuns::default();
+        runs.record_registered((9, 0), None);
+        runs.record_registered((9, 1), Some(seed()));
+        assert!(runs.runs.is_empty());
+        assert_eq!(runs.registered.len(), 1);
+        assert!(runs.registered[0].1.is_none());
+        runs.record_registered((3, 0), Some(seed()));
+        runs.record_registered((9, 2), Some(seed()));
+        runs.record_registered((3, 0), Some(seed()));
+        assert_eq!(runs.len(), 4);
+        let before = runs.iter().copied().collect::<Vec<_>>();
+        runs.discard_registration();
+        assert!(runs.registered.is_empty());
+        assert_eq!(runs.runs, before);
+        runs.normalize();
+        assert_eq!(runs.runs, [
+            RowRun { list: 3, start: 0, end: 1 },
+            RowRun { list: 9, start: 0, end: 3 },
+        ]);
+        runs.prepare_native();
+        assert_eq!(runs.single_run(9).unwrap().1.end, 3);
     }
 
     #[test]
@@ -5345,6 +5425,16 @@ mod scoped_row_tests {
         }
         old.normalize();
         old.prepare_native();
+        let mut stack = vec![old.native.as_deref().unwrap()];
+        let mut single = 0;
+        while let Some(node) = stack.pop() {
+            match &node.kind {
+                RowRunKind::Single(_) => single += 1,
+                RowRunKind::Leaf(_) => panic!("large runs should use inline singletons"),
+                RowRunKind::Branch(children) => stack.extend(children.iter()),
+            }
+        }
+        assert_eq!(single, 8);
         let changed = [old.single_run(3).unwrap().0];
         old.visit_unpreserved(&changed, |_| true, |_| {
             panic!("large stable sibling must not share a changed leaf")
