@@ -87,31 +87,55 @@ impl Summary {
         let (_, first) = edges.next().expect("nonempty parent range");
         let mut summary = Self::single(Anchor::from_distance(0, first));
         for (index, distance) in edges {
-            let anchor = Anchor::from_distance(index, distance).floor();
-            if summary.uniform != anchor {
-                summary.uniform = NON_UNIFORM;
-            }
-            // Most dense edges are internal to their physical page.
-            // Do not run the subtree merge for each ordinary edge.
-            if anchor >= 0 || anchor == summary.minimum { continue; }
-            if summary.external_second == UNKNOWN_EXTERNAL {
-                summary.minimum = summary.minimum.min(anchor);
-            } else if anchor < summary.minimum {
-                summary.external_second = if summary.external_second == NO_SECOND {
-                    summary.minimum
-                } else {
-                    UNKNOWN_EXTERNAL
-                };
-                summary.minimum = anchor;
-            } else if summary.external_second != anchor {
-                summary.external_second = if summary.external_second == NO_SECOND {
-                    anchor
-                } else {
-                    UNKNOWN_EXTERNAL
-                };
-            }
+            summary.include_distance(index, distance);
         }
         summary
+    }
+
+    fn include_distance(&mut self, index: usize, distance: u32) {
+        let anchor = Anchor::from_distance(index, distance).floor();
+        if self.uniform != anchor {
+            self.uniform = NON_UNIFORM;
+        }
+        // Most dense edges are internal to their physical page.
+        if anchor >= 0 || anchor == self.minimum { return; }
+        if self.external_second == UNKNOWN_EXTERNAL {
+            self.minimum = self.minimum.min(anchor);
+        } else if anchor < self.minimum {
+            self.external_second = if self.external_second == NO_SECOND {
+                self.minimum
+            } else {
+                UNKNOWN_EXTERNAL
+            };
+            self.minimum = anchor;
+        } else if self.external_second != anchor {
+            self.external_second = if self.external_second == NO_SECOND {
+                anchor
+            } else {
+                UNKNOWN_EXTERNAL
+            };
+        }
+    }
+
+    fn accumulate(summary: &mut Option<Self>, index: usize, distance: u32) {
+        if let Some(summary) = summary {
+            summary.include_distance(index, distance);
+        } else {
+            debug_assert_eq!(index, 0);
+            *summary = Some(Self::single(Anchor::from_distance(0, distance)));
+        }
+    }
+
+    /// Exact external parents relative to this span. The anchor list
+    /// contains no internal parent or saturated sentinel.
+    fn external_anchors(self, base: usize, start: usize) -> Option<impl Iterator<Item = usize>> {
+        if self.external_second == UNKNOWN_EXTERNAL { return None; }
+        Some([self.minimum, self.external_second].into_iter()
+            .filter_map(move |anchor| {
+                if anchor >= 0 || anchor == ROOT_FLOOR { return None; }
+                let parent = usize::try_from(base as i64 + anchor).expect("live parent anchor");
+                (parent < start).then_some(parent)
+            }))
     }
 
     fn shift_anchor(anchor: i64, offset: i64) -> i64 {
@@ -257,6 +281,14 @@ impl Span {
         let summary = Summary::from_distances((start..start+len).map(|index| self.page.distance(index)));
         Self { page: self.page.clone(), start, len, summary }
     }
+    /// The caller has already visited this substantial stable slice
+    /// in source order and built its exact local summary.
+    fn shared_slice_with_summary(&self, range: Range<usize>, summary: Summary) -> Self {
+        debug_assert!(!range.is_empty() && range.end <= self.len);
+        debug_assert!(range.len() * 4 >= self.page.len);
+        Self { page: self.page.clone(), start: self.start + range.start,
+            len: range.len(), summary }
+    }
     fn distance(&self, offset: usize) -> u32 { self.page.distance(self.start + offset) }
 }
 
@@ -322,6 +354,12 @@ impl Node {
         if batch && let Some(anchor) = self.summary.uniform() {
             return valid(anchor.parent(base));
         }
+        if batch && self.summary.external_second != UNKNOWN_EXTERNAL {
+            if self.summary.minimum == ROOT_FLOOR && !valid(None) { return false; }
+            return self.summary.external_anchors(base, start)
+                .expect("exact external anchors")
+                .all(|parent| valid(Some(DispatchNodeId(parent))));
+        }
         match &self.kind {
             Kind::Leaf(spans) => {
                 let mut base = base;
@@ -329,6 +367,10 @@ impl Node {
                     if !span.summary.internal(base, start) {
                         if batch && let Some(anchor) = span.summary.uniform() {
                             if !valid(anchor.parent(base)) { return false; }
+                        } else if batch && span.summary.external_second != UNKNOWN_EXTERNAL {
+                            if span.summary.minimum == ROOT_FLOOR && !valid(None) { return false; }
+                            if !span.summary.external_anchors(base, start).expect("exact external anchors")
+                                .all(|parent| valid(Some(DispatchNodeId(parent)))) { return false; }
                         } else {
                             for offset in 0..span.len {
                                 let parent = decode(base+offset, span.distance(offset));
@@ -400,6 +442,9 @@ pub(super) struct BoundaryParentWork {
     pub(super) changed_edges: usize,
     pub(super) sparse_mixed_spans: usize,
     pub(super) external_parent_lookups: usize,
+    pub(super) exact_distance_checks: usize,
+    pub(super) scalar_parent_decodes: usize,
+    pub(super) adopted_slice_summaries: usize,
 }
 
 #[derive(Default)]
@@ -625,40 +670,73 @@ impl ParentStore {
         let mut patch = SmallVec::<[u32; SPARSE_EDGE_LIMIT]>::new();
         let mut patch_start = 0;
         let mut dense: Option<Vec<u32>> = None;
-        // An exact summary bounds the external anchors to two. Cache
-        // only their remapping within this bounded span, never in the
-        // committed directory. Saturated summaries retain the scalar
-        // lookup path; internal edges need no splice-plan lookup.
-        let exact_external = span.summary.external_second != UNKNOWN_EXTERNAL;
-        let mut external = [None::<(usize, usize)>; 2];
+        // Resolve exact external anchors before visiting the payload.
+        // Compare only the changed affine distance sequences; stable
+        // internal and external edges never need a scalar parent decode.
+        // Saturated summaries keep the original authoritative lookup.
+        let mut remaps = SmallVec::<[(usize, usize); 2]>::new();
+        let exact = if let Some(anchors) = span.summary.external_anchors(base, start) {
+            for parent in anchors {
+                #[cfg(test)]
+                { self.boundary_work.external_parent_lookups += 1; }
+                let mapped = plan.retained_range(parent..parent.checked_add(1)?)?.start;
+                let original = base.checked_sub(parent)?;
+                let target = self.len.checked_sub(mapped)?;
+                if target == 0 { return None; }
+                if original != target { remaps.push((original, target)); }
+            }
+            true
+        } else { false };
+        if exact && remaps.is_empty() {
+            self.append_span(span.clone());
+            return Some(());
+        }
+
+        // Exact sparse remapping visits each distance once. Build the
+        // prospective stable summaries during that visit, not after
+        // slicing. Dense edits discard these two stack accumulators.
+        let mut prefix_summary = None;
+        let mut suffix_summary = None;
+        let retained_prefix = base.checked_sub(start)?;
         for offset in 0..span.len {
             #[cfg(test)]
             { self.boundary_work.visited_edges += 1; }
             let original = span.distance(offset);
-            let distance = match decode(base + offset, original) {
-                None => NO_PARENT,
-                Some(parent) if parent.0 >= start => original,
-                Some(parent) => {
-                    let mapped = if let Some((_, mapped)) = external.iter().flatten()
-                        .find(|(rank, _)| *rank == parent.0)
-                    {
-                        *mapped
-                    } else {
+            let distance = if exact {
+                #[cfg(test)]
+                { self.boundary_work.exact_distance_checks += 1; }
+                if original == NO_PARENT || original as usize <= retained_prefix + offset {
+                    original
+                } else if let Some(&(_, target)) = remaps.iter().find(|&&(source, _)|
+                    original as usize - offset == source)
+                {
+                    let distance = u32::try_from(target.checked_add(offset)?).ok()?;
+                    if distance == NO_PARENT { return None; }
+                    distance
+                } else { original }
+            } else {
+                #[cfg(test)]
+                { self.boundary_work.scalar_parent_decodes += 1; }
+                match decode(base + offset, original) {
+                    None => NO_PARENT,
+                    Some(parent) if parent.0 >= start => original,
+                    Some(parent) => {
                         #[cfg(test)]
                         { self.boundary_work.external_parent_lookups += 1; }
                         let mapped = plan.retained_range(parent.0..parent.0.checked_add(1)?)?.start;
-                        if exact_external
-                            && let Some(slot) = external.iter_mut().find(|slot| slot.is_none())
-                        {
-                            *slot = Some((parent.0, mapped));
-                        }
-                        mapped
-                    };
-                    let distance = (self.len + offset).checked_sub(mapped)?;
-                    if distance == 0 { return None; }
-                    u32::try_from(distance).ok()?
+                        let distance = (self.len + offset).checked_sub(mapped)?;
+                        if distance == 0 { return None; }
+                        u32::try_from(distance).ok()?
+                    }
                 }
             };
+            if exact && dense.is_none() && distance == original {
+                if patch.is_empty() {
+                    Summary::accumulate(&mut prefix_summary, offset, original);
+                } else {
+                    Summary::accumulate(&mut suffix_summary, offset - patch_start - patch.len(), original);
+                }
+            }
             if distance == original { continue; }
             #[cfg(test)]
             { self.boundary_work.changed_edges += 1; }
@@ -694,7 +772,12 @@ impl ParentStore {
                 && substantial(prefix) && substantial(suffix)
             {
                 if prefix != 0 {
-                    self.append_span(span.slice(0..patch_start));
+                    let shared = if exact {
+                        #[cfg(test)]
+                        { self.boundary_work.adopted_slice_summaries += 1; }
+                        span.shared_slice_with_summary(0..patch_start, prefix_summary?)
+                    } else { span.slice(0..patch_start) };
+                    self.append_span(shared);
                 }
                 if patch.len() == 1 {
                     self.append_uniform(decode(self.len, patch[0]), 1);
@@ -702,7 +785,12 @@ impl ParentStore {
                     self.append_span(Page::from_edges(patch.into_vec()));
                 }
                 if suffix != 0 {
-                    self.append_span(span.slice(patch_end..span.len));
+                    let shared = if exact {
+                        #[cfg(test)]
+                        { self.boundary_work.adopted_slice_summaries += 1; }
+                        span.shared_slice_with_summary(patch_end..span.len, suffix_summary?)
+                    } else { span.slice(patch_end..span.len) };
+                    self.append_span(shared);
                 }
                 #[cfg(test)]
                 { self.boundary_work.sparse_mixed_spans += 1; }
@@ -895,6 +983,46 @@ mod tests {
     }
 
     #[test]
+    fn exact_mixed_boundary_validation_uses_only_distinct_external_anchors() {
+        let mut source = ParentStore::default();
+        source.push(None);
+        source.push(Some(DispatchNodeId(0)));
+        for index in 2..PAGE_LEN * 4 {
+            let parent = if index == 2 || index % 4 == 0 { 0 }
+                else if index % 4 == 1 { 1 }
+                else { index - 1 };
+            source.push(Some(DispatchNodeId(parent)));
+        }
+        source.freeze();
+        let range = 2..source.len();
+        let mut actual = Vec::new();
+        assert!(source.all_external_parents_boundary(range.clone(), |parent| {
+            actual.push(parent);
+            true
+        }));
+        assert_eq!(actual, [Some(DispatchNodeId(0)), Some(DispatchNodeId(1))]);
+        assert!(!source.all_external_parents_boundary(range, |parent| parent != Some(DispatchNodeId(1))));
+    }
+
+    #[test]
+    fn incremental_slice_summary_matches_scalar_after_rebasing() {
+        let distances = [9, 1, 11, NO_PARENT, 2, 1, 15, 3, 1];
+        for start in 0..distances.len() {
+            for end in start + 1..=distances.len() {
+                let mut summary = None;
+                for (offset, &distance) in distances[start..end].iter().enumerate() {
+                    Summary::accumulate(&mut summary, offset, distance);
+                }
+                let actual = summary.unwrap();
+                let expected = Summary::from_distances(distances[start..end].iter().copied());
+                assert_eq!(actual.minimum, expected.minimum);
+                assert_eq!(actual.external_second, expected.external_second);
+                assert_eq!(actual.uniform, expected.uniform);
+            }
+        }
+    }
+
+    #[test]
     fn bounded_external_anchors_are_exact_or_conservative() {
         assert_eq!(std::mem::size_of::<Summary>(), 24);
         let summary = Summary::from_distances([9, 2, 11, 1].into_iter());
@@ -994,6 +1122,8 @@ mod tests {
         let work = target.boundary_work();
         assert!(work.changed_edges > 100);
         assert!((1..=4).contains(&work.external_parent_lookups));
+        assert_eq!(work.scalar_parent_decodes, 0);
+        assert!(work.exact_distance_checks > 0);
     }
 
     #[test]
@@ -1017,6 +1147,8 @@ mod tests {
         target.adopt_retained(&old, cut + 1..N, &plan).unwrap();
         assert_eq!(target.len(), N + 1);
         assert!(target.boundary_work().sparse_mixed_spans >= 1);
+        assert!(target.boundary_work().adopted_slice_summaries >= 2);
+        assert_eq!(target.boundary_work().scalar_parent_decodes, 0);
         assert!(target.physical_pages().iter().filter(|page| Rc::ptr_eq(page, &backing)).count() >= 2);
         for index in cut + 1..N {
             let parent = old.parent(index).unwrap().0;
