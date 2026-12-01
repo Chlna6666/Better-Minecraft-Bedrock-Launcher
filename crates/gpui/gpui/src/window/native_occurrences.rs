@@ -43,7 +43,7 @@ impl OccurrenceWriter {
         debug_assert!(len != 0);
         if self.remaining < len {
             let count = ID_BLOCK.max(len);
-            let start = NEXT_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            let start = NEXT_ID.try_update(Ordering::Relaxed, Ordering::Relaxed,
                 |value| value.checked_add(u64::try_from(count).ok()?))
                 .expect("native occurrence identity exhausted");
             self.next = Some(OccurrenceId(NonZeroU64::new(start).unwrap()));

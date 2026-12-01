@@ -20,7 +20,7 @@ struct Identity {
 
 impl Identity {
     fn fresh() -> Self {
-        let instance = NEXT_INSTANCE.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+        let instance = NEXT_INSTANCE.try_update(Ordering::Relaxed, Ordering::Relaxed,
             |value| value.checked_add(1)).expect("text access instance exhausted");
         Self { instance: NonZeroU64::new(instance).unwrap(), offset: 0 }
     }

@@ -75,7 +75,7 @@ impl MouseListenerStore {
 
     fn allocate(&mut self, len: usize) -> MouseIdentity {
         let first = *self.next_identity.get_or_insert_with(|| {
-            let instance = NEXT_MOUSE_INSTANCE.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            let instance = NEXT_MOUSE_INSTANCE.try_update(Ordering::Relaxed, Ordering::Relaxed,
                 |value| value.checked_add(1)).expect("mouse instance exhausted");
             MouseIdentity { instance: NonZeroU64::new(instance).expect("nonzero mouse instance"), offset: 0 }
         });

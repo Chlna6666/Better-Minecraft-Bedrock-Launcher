@@ -2,7 +2,7 @@
 //! Adapted from GPUI Fast's scroll-layer paint/reuse phases.
 
 use super::{
-    PaintIndex, PrepaintStateIndex, RetainedPaintContext, RetainedViewRecord,
+    PrepaintStateIndex, RetainedPaintContext, RetainedViewRecord,
     scroll_paint::{ScrollPaint, ScrollPaintTarget},
 };
 use crate::{

@@ -3,7 +3,7 @@
 //! needed and prove clean placement before replaying the retained fragments.
 
 use super::*;
-use crate::{Element, IntoElement, ViewElement, ViewRequestLayout};
+use crate::{Element, IntoElement, TextAccessSource, ViewElement, ViewRequestLayout};
 use crate::layout::{HeldLayout, LayoutClaimBlocks};
 
 pub(super) struct PrebuiltGap {
@@ -187,7 +187,8 @@ impl Window {
             return None;
         }
         let index = self.rendered_frame.view_record_position(key)?;
-        let anchor = self.rendered_frame.view_retention_records.get(index)?.record.as_ref()?.resolved(&self.rendered_frame)?;
+        let text = self.text_system.text_accesses(TextAccessSource::Committed);
+        let anchor = self.rendered_frame.view_retention_records.get(index)?.record.as_ref()?.resolved(&self.rendered_frame, text)?;
         let rebuild = anchor.rebuild.as_ref()?;
         if !anchor.splice_safe || !rebuild.splice_supported
             || rebuild.view.entity_id() != owner || id != Some(&rebuild.application_id)
@@ -216,7 +217,7 @@ impl Window {
                 paint = old.paint_range.end;
             }
             let slot = &self.rendered_frame.view_retention_records[gap_index];
-            let old = slot.record.as_ref()?.resolved(&self.rendered_frame)?;
+            let old = slot.record.as_ref()?.resolved(&self.rendered_frame, text)?;
             let gap_rebuild = old.rebuild.as_ref()?;
             let dirty = scope == Some(ViewDirtyScope::Direct);
             let ancestor = scope == Some(ViewDirtyScope::TraversalAncestor);

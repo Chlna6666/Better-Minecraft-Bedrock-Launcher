@@ -22,7 +22,7 @@ pub(crate) struct OperationIdentity {
 
 impl OperationIdentity {
     fn new() -> Self {
-        let instance = NEXT_OPERATION_INSTANCE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+        let instance = NEXT_OPERATION_INSTANCE.try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
             next.checked_add(1)
         }).expect("logical operation instance overflow");
         Self { instance, offset: 0 }

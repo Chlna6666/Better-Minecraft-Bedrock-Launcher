@@ -270,7 +270,7 @@ impl StateAccessLog {
 
     fn allocate(&mut self, len: usize) -> AccessIdentity {
         let first = *self.next_identity.get_or_insert_with(|| {
-            let instance = NEXT_ACCESS_INSTANCE.fetch_update(
+            let instance = NEXT_ACCESS_INSTANCE.try_update(
                 Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1),
             ).expect("state access instance exhausted");
             AccessIdentity { instance, offset: 0 }
