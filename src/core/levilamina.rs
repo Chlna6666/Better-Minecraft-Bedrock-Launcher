@@ -16,9 +16,9 @@ pub(crate) mod support;
 pub use install::{
     LeviLaminaInstallHandle, LeviLaminaInstallRequest, LeviLaminaInstallStage,
     LeviLaminaInstallation, inspect_installation, start_install,
-    start_install_under_parent_when_game_ready, start_uninstall, start_uninstall_mod,
+    start_install_under_parent_when_game_ready, start_uninstall,
 };
-pub use installation_state::{IntegrityReport, PackageRegistration, registrations, verify_package};
+pub use installation_state::{PackageRegistration, registrations};
 pub(crate) use installation_state::{ModRegistrationIndex, ModRemoval, mod_registration_index, remove_registered_mods, set_registered_mod_enabled};
 
 mod registry;
@@ -89,7 +89,7 @@ pub struct ClientVariant {
     pub dependencies: HashMap<String, String>,
 }
 
-pub use registry::{mod_detail, mod_readme};
+pub use registry::mod_detail;
 
 pub fn client_variant_for_loader<'a>(
     entry: &'a LeviLaminaModEntry,

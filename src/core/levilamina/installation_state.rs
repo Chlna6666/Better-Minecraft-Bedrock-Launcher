@@ -13,7 +13,7 @@ const MUTATION_LOCK: &str = ".bmcbl-lip-txn-lock";
 /// recovery state or staging and publishing an explicit filesystem operation.
 fn lock_workspace(game_directory: &Path) -> Result<File, String> {
     let path = game_directory.join(MUTATION_LOCK);
-    if fs::symlink_metadata(&path).is_ok_and(|metadata| (!metadata.file_type().is_file() || super::archive::is_link(&metadata))) {
+    if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_file() || super::archive::is_link(&metadata)) {
         return Err("Lip 实例锁路径不安全".to_string());
     }
     let file = OpenOptions::new()
