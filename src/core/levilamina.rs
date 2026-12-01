@@ -89,7 +89,7 @@ pub struct ClientVariant {
     pub dependencies: HashMap<String, String>,
 }
 
-pub use registry::mod_detail;
+pub use registry::{mod_detail, mod_readme};
 
 pub fn client_variant_for_loader<'a>(
     entry: &'a LeviLaminaModEntry,
