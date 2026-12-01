@@ -94,7 +94,7 @@ fn native_taffy_reuses_stable_element_nodes_and_updates_dirty_geometry(cx: &mut 
             };
             let first = build(&mut engine, 20.);
             engine.compute_layout(first.2, AvailableSpace::min_size(), window, cx);
-            assert_eq!(engine.taffy.total_node_count(), 3);
+            assert_eq!(engine.native_layout.total_node_count(), 3);
             engine.clear();
 
             let same = build(&mut engine, 20.);
@@ -105,11 +105,11 @@ fn native_taffy_reuses_stable_element_nodes_and_updates_dirty_geometry(cx: &mut 
 
             let changed = build(&mut engine, 70.);
             assert_eq!(first, changed);
-            assert!(engine.taffy.dirty(changed.2.into()).unwrap());
+            assert!(engine.native_layout.dirty(changed.2.into()).unwrap());
             engine.compute_layout(changed.2, AvailableSpace::min_size(), window, cx);
             assert_eq!(engine.layout_bounds(changed.0, 1.).size.width, px(70.));
             assert_eq!(engine.layout_bounds(changed.1, 1.).size.width, px(45.));
-            assert_eq!(engine.taffy.total_node_count(), 3);
+            assert_eq!(engine.native_layout.total_node_count(), 3);
         })
         .unwrap();
 }
@@ -167,14 +167,14 @@ fn native_taffy_preserves_identity_across_sibling_insertion_and_removal(cx: &mut
             let inserted = build(&mut engine, true);
             assert_eq!((inserted.0, inserted.1, inserted.2), first);
             engine.compute_layout(inserted.2, AvailableSpace::min_size(), window, cx);
-            assert_eq!(engine.taffy.children(inserted.2.into()).unwrap().len(), 3);
+            assert_eq!(engine.native_layout.children(inserted.2.into()).unwrap().len(), 3);
             engine.clear();
 
             let removed = build(&mut engine, false);
             assert_eq!(removed, first);
             engine.compute_layout(removed.2, AvailableSpace::min_size(), window, cx);
             engine.clear();
-            assert_eq!(engine.taffy.total_node_count(), 3);
+            assert_eq!(engine.native_layout.total_node_count(), 3);
         })
         .unwrap();
 }
@@ -226,15 +226,15 @@ fn native_taffy_compares_stable_child_order_without_allocating_a_child_vector(
 
             let same = build(&mut engine, false);
             assert_eq!(same, first);
-            assert!(!engine.taffy.dirty(same.2.into()).unwrap());
+            assert!(!engine.native_layout.dirty(same.2.into()).unwrap());
             engine.compute_layout(same.2, AvailableSpace::min_size(), window, cx);
             engine.clear();
 
             let reversed = build(&mut engine, true);
             assert_eq!(reversed, first);
-            assert!(engine.taffy.dirty(reversed.2.into()).unwrap());
+            assert!(engine.native_layout.dirty(reversed.2.into()).unwrap());
             assert_eq!(
-                engine.taffy.child_at_index(reversed.2.into(), 0).unwrap(),
+                engine.native_layout.child_at_index(reversed.2.into(), 0).unwrap(),
                 reversed.1.into(),
             );
             engine.compute_layout(reversed.2, AvailableSpace::min_size(), window, cx);
@@ -281,8 +281,8 @@ fn native_taffy_keeps_unchanged_size_measure_when_absolute_sibling_changes(
             engine.clear();
             let (root, reused_leaf) = build(&mut engine, 70.);
             assert_eq!(leaf, reused_leaf);
-            assert!(!engine.taffy.dirty(leaf.into()).unwrap());
-            assert!(engine.taffy.dirty(root.into()).unwrap());
+            assert!(!engine.native_layout.dirty(leaf.into()).unwrap());
+            assert!(engine.native_layout.dirty(root.into()).unwrap());
             engine.compute_layout(root, AvailableSpace::min_size(), window, cx);
             assert_eq!(bounds.size, engine.layout_bounds(leaf, 1.).size);
         })
@@ -303,14 +303,14 @@ fn native_taffy_keeps_claimed_subtrees_and_releases_unclaimed_nodes(cx: &mut Tes
         engine.compute_layout(root, AvailableSpace::min_size(), window, cx);
         let claims = super::LayoutClaimBlocks::request(recording..engine.claim_log_len());
         engine.clear();
-        assert_eq!(engine.taffy.total_node_count(), 2);
+        assert_eq!(engine.native_layout.total_node_count(), 2);
         assert!(engine.try_keep_retained(&claims, root).is_some());
         engine.clear();
-        assert_eq!(engine.taffy.total_node_count(), 2);
-        assert_eq!(engine.taffy.children(root.into()).unwrap().len(), 1);
+        assert_eq!(engine.native_layout.total_node_count(), 2);
+        assert_eq!(engine.native_layout.children(root.into()).unwrap().len(), 1);
         assert_eq!(engine.request_layout(layout_identity("root"), false, Style::default(), px(16.), 1., &[]), root);
         engine.clear();
-        assert_eq!(engine.taffy.total_node_count(), 1);
+        assert_eq!(engine.native_layout.total_node_count(), 1);
     }).unwrap();
 }
 
@@ -328,7 +328,7 @@ fn native_taffy_abort_discards_native_claims_without_reusing_ids(cx: &mut TestAp
         engine.clear();
         assert!(engine.try_keep_retained(&claims, root).is_some());
         engine.abort_frame();
-        assert_eq!(engine.taffy.total_node_count(), 0);
+        assert_eq!(engine.native_layout.total_node_count(), 0);
         assert!(engine.try_keep_retained(&claims, root).is_none());
         let replacement = engine.request_layout(layout_identity("root"), false, Style::default(), px(16.), 1., &[]);
         assert_ne!(root, replacement);
@@ -365,8 +365,8 @@ fn native_taffy_reused_node_changes_between_measured_leaf_and_container(cx: &mut
             let reused =
                 engine.request_layout(layout_identity("slot"), false, style, px(16.), scale_factor, &[]);
             assert_eq!(first, reused);
-            assert!(engine.taffy.get_node_context(reused.into()).is_none());
-            assert!(engine.taffy.dirty(reused.into()).unwrap());
+            assert!(!engine.has_measure_context(reused));
+            assert!(engine.native_layout.dirty(reused.into()).unwrap());
             engine.compute_layout(reused, AvailableSpace::min_size(), window, cx);
             assert_eq!(
                 engine.layout_bounds(reused, scale_factor).size.width,
@@ -382,7 +382,7 @@ fn native_taffy_reused_node_changes_between_measured_leaf_and_container(cx: &mut
                 super::SizeMeasurement::Intrinsic(size(px(36.), px(12.))),
             );
             assert_eq!(restored, first);
-            assert!(engine.taffy.dirty(restored.into()).unwrap());
+            assert!(engine.native_layout.dirty(restored.into()).unwrap());
             engine.compute_layout(restored, AvailableSpace::min_size(), window, cx);
             assert_eq!(
                 engine.layout_bounds(restored, scale_factor).size.width,
@@ -422,7 +422,7 @@ fn native_taffy_marks_impure_measure_dirty_on_every_commit(cx: &mut TestAppConte
             engine.clear();
             let same = build(&mut engine);
             assert_eq!(same, root);
-            assert!(engine.taffy.dirty(same.into()).unwrap());
+            assert!(engine.native_layout.dirty(same.into()).unwrap());
             engine.compute_layout(same, AvailableSpace::min_size(), window, cx);
             assert!(count.get() > first);
         })

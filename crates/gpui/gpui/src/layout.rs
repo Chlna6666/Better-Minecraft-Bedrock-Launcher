@@ -4,6 +4,7 @@ mod engine;
 mod fingerprint;
 mod layout_bounds;
 mod metrics;
+mod native_tree;
 
 #[cfg(test)]
 mod tests;

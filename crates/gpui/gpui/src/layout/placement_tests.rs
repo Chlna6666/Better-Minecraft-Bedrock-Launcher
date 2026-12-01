@@ -37,7 +37,7 @@ fn interaction_flags_preserve_native_size_measure_cache(cx: &mut TestAppContext)
             assert!(engine.absolute_layout_bounds.get(&first).is_some());
             let second = request(&mut engine, true);
             assert_eq!(first, second);
-            assert!(!engine.taffy.dirty(second.into()).unwrap());
+            assert!(!engine.native_layout.dirty(second.into()).unwrap());
             engine.compute_layout(second, AvailableSpace::min_size(), window, cx);
             assert_eq!(engine.layout_bounds(second, scale_factor).size, measured);
             assert_eq!(engine.layout_cache_metrics(), (1, 0));
@@ -96,7 +96,7 @@ fn standalone_child_compute_invalidates_cached_parent_placement(cx: &mut TestApp
             assert_eq!(engine.layout_bounds(child, 1.).origin.x, px(15.));
 
             engine.compute_layout(child, AvailableSpace::min_size(), window, cx);
-            assert!(engine.taffy.dirty(parent.into()).unwrap());
+            assert!(engine.native_layout.dirty(parent.into()).unwrap());
             engine.compute_layout(parent, AvailableSpace::min_size(), window, cx);
             assert_eq!(engine.layout_bounds(child, 1.).origin.x, px(15.));
         })

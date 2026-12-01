@@ -33,7 +33,7 @@ fn centered_child_keeps_equal_device_margins_at_fractional_scale() {
 
     let root = engine.request_layout(None, false,root_style, px(16.), scale_factor, &[track]);
     engine
-        .taffy
+        .native_layout
         .compute_layout(
             root.into(),
             taffy::geometry::Size {
@@ -76,7 +76,7 @@ fn persistent_layout_restores_child_style_after_passthrough_is_removed() {
         1.0,
     );
     assert_eq!(
-        engine.taffy.style(same_child.into()).unwrap().size.width,
+        engine.native_layout.style(same_child.into()).unwrap().size.width,
         expected_style.size.width,
         "passthrough must not leak the previous parent's normalized percentage",
     );
@@ -106,7 +106,7 @@ fn percentage_passthrough_keeps_relative_modal_centered() {
     let root = engine.request_layout(None, false,root_style, px(16.), scale_factor, &[animation_wrapper]);
 
     engine
-        .taffy
+        .native_layout
         .compute_layout(
             root.into(),
             taffy::geometry::Size {
