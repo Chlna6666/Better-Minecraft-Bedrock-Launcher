@@ -272,15 +272,24 @@ fn complete_suffix_pages_keep_fragment_links_after_variable_splice() {
 
 #[test]
 fn actual_relative_fragments_keep_stable_spans_after_structural_shift() {
-    use crate::Quad;
+    use crate::{ContentMask, Quad};
     let mut old = frame();
     let mut replacement = frame();
+    // Painter rejects empty clipped geometry. Keep real operations in
+    // the pending builder so fragment capture also exercises pre-seal IDs.
+    let bounds = crate::bounds(
+        crate::point(crate::px(0.), crate::px(0.)),
+        crate::size(crate::px(16.), crate::px(16.)),
+    ).scale(1.);
+    let quad = Quad { bounds, content_mask: ContentMask::new(bounds), ..Default::default() };
     for _ in 0..96 {
-        old.painter.insert_primitive(Quad::default());
+        old.painter.insert_primitive(quad);
     }
     for _ in 0..2 {
-        replacement.painter.insert_primitive(Quad::default());
+        replacement.painter.insert_primitive(quad);
     }
+    assert_eq!(old.scene().paint_operations.len(), 96);
+    assert_eq!(replacement.scene().paint_operations.len(), 2);
     for i in 0..96 {
         old.record_retained_scene_segment(EntityId::from(i as u64 + 1), Bounds::default(), i..i + 1);
     }

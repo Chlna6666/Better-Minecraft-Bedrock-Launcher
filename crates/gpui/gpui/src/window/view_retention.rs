@@ -1705,7 +1705,15 @@ mod boundary_update_tests {
     // qualify for structural pruning.
     fn structural_leaf_frame(count: usize, first_key: u64) -> Frame {
         let mut frame = Frame::new(fixture_dispatch());
-        for _ in 0..count { frame.painter.insert_primitive(crate::Quad::default()); }
+        // Use accepted root draws, not zero-sized default Quads that
+        // Painter culls before allocating any operation identity.
+        let bounds = crate::bounds(
+            crate::point(crate::px(0.), crate::px(0.)),
+            crate::size(crate::px(16.), crate::px(16.)),
+        ).scale(1.);
+        let quad = crate::Quad { bounds, content_mask: crate::ContentMask::new(bounds), ..Default::default() };
+        for _ in 0..count { frame.painter.insert_primitive(quad); }
+        assert_eq!(frame.scene().paint_operations.len(), count);
         for index in 0..count {
             let key = first_key + index as u64;
             frame.record_retained_scene_segment(EntityId::from(key), Bounds::default(), index..index+1);
