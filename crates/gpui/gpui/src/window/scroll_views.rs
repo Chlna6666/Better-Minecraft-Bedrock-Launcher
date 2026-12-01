@@ -1012,8 +1012,10 @@ impl Window {
             frame.mounted_scroll_registration.invalidate();
         }
         if let Some(direct) = view.binding.direct.as_ref().filter(|direct| direct.child == view.owner) {
-            frame.mounted_scroll_registration.claim(&mut frame.mounted_scroll_sources,
-                direct.owner, Some(&view.binding.source_read), MountedScrollBinding::View(key));
+            let previous = self.mounted_scroll_routing.get_mut()
+                .reusable_routes(&self.rendered_frame.mounted_scroll_sources);
+            frame.mounted_scroll_registration.claim_with_previous(&mut frame.mounted_scroll_sources,
+                direct.owner, Some(&view.binding.source_read), MountedScrollBinding::View(key), previous);
         }
         frame.scroll_views.views.insert(key, view);
     }

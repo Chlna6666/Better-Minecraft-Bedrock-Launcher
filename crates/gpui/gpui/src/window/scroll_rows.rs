@@ -3895,8 +3895,10 @@ impl Window {
                 // Overwritten capture keys are not uniquely registered.
                 frame.mounted_scroll_registration.invalidate();
             }
-            frame.mounted_scroll_registration.claim(&mut frame.mounted_scroll_sources,
-                binding.owner, binding.source_read.as_ref(), MountedScrollBinding::Row(plan.key));
+            let previous = self.mounted_scroll_routing.get_mut()
+                .reusable_routes(&self.rendered_frame.mounted_scroll_sources);
+            frame.mounted_scroll_registration.claim_with_previous(&mut frame.mounted_scroll_sources,
+                binding.owner, binding.source_read.as_ref(), MountedScrollBinding::Row(plan.key), previous);
             frame.scroll_rows.membership.publish_coverage |= binding.builder.is_some();
             frame.scroll_rows.row_placements.insert(plan.key, binding);
         }

@@ -472,8 +472,10 @@ impl Window {
             range.start.mouse_listeners_index..range.end.mouse_listeners_index,
             self.next_frame.mouse_listeners.len(),
         );
-        self.next_frame.mounted_scroll_registration.appended(
-            &mut self.next_frame.mounted_scroll_sources, mounted_start,
+        let previous = self.mounted_scroll_routing.get_mut()
+            .reusable_routes(&self.rendered_frame.mounted_scroll_sources);
+        self.next_frame.mounted_scroll_registration.appended_with_previous(
+            &mut self.next_frame.mounted_scroll_sources, mounted_start, previous,
         );
         self.next_frame.mouse_listeners.share(
             &self.rendered_frame.mouse_listeners,
