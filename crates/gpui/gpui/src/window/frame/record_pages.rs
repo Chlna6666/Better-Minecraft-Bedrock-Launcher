@@ -402,6 +402,7 @@ impl<T> RecordPages<T> {
         }
     }
 
+    #[cfg(test)]
     fn clear_structural_proofs(&self) {
         if self.structural_proof_count.get() == 0 { return; }
         for node in self.pages.values() {
@@ -652,6 +653,7 @@ impl<T> RecordPages<T> {
 
     // Only order-independent invalidation may use this API. Borrow the
     // native owners directly rather than constructing a mutable order cache.
+    #[cfg(test)]
     pub(crate) fn iter_mut_unordered(&mut self) -> impl Iterator<Item = &mut T> {
         self.clear_boundary_proofs();
         self.clear_structural_proofs();

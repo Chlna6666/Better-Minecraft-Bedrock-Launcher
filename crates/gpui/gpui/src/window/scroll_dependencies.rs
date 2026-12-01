@@ -233,6 +233,7 @@ impl MountedSourceStorage {
     pub(super) fn len(&self) -> usize { self.view().len() }
     pub(super) fn is_empty(&self) -> bool { self.len() == 0 }
     pub(super) fn get(&self, index: usize) -> Option<&MountedScrollSource> { self.view().get(index) }
+    #[cfg(test)]
     pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &MountedScrollSource> { self.view().iter() }
     pub(super) fn compact_mut(&mut self) -> &mut Vec<MountedScrollSource> {
         match self {

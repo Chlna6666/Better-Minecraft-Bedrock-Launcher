@@ -379,6 +379,7 @@ impl Directory {
     // Aggregate descriptor capacity proxy (leaf slots + branch nodes).
     pub(super) fn capacity(&self) -> usize { self.0.as_ref().map_or(0, |node| node.slots) }
     pub(super) fn last(&self) -> Option<&Block> { Some(self.0.as_ref()?.last()) }
+    #[cfg(test)]
     pub(super) fn locate(&self, index: usize) -> Option<(&Block, usize)> { self.0.as_ref()?.locate(index) }
     pub(super) fn resolve(&self, id: AccessIdentity) -> Option<usize> { self.0.as_ref()?.resolve(id, 0) }
     pub(super) fn identity_at(&self, index: usize) -> Option<AccessIdentity> { self.0.as_ref()?.identity_at(index) }
