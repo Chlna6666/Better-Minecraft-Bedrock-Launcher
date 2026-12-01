@@ -592,7 +592,7 @@ impl RowRunNode {
     fn certificate(&self, frame: &super::Frame, text: TextAccessContext<'_>) -> Option<Rc<RowBoundaryCoverage>> {
         if let Some(proof) = self.coverage.borrow().as_ref() { return Some(proof.clone()); }
         let proof = match &self.kind {
-            RowRunKind::Single(run) => RowBoundaryCoverage::capture(frame, *run, text)?,
+            RowRunKind::Single(run) => RowBoundaryCoverage::capture_runs(frame, std::slice::from_ref(run), text)?,
             RowRunKind::Leaf(runs) => RowBoundaryCoverage::capture_runs(frame, runs, text)?,
             RowRunKind::Branch(children) => {
                 let left = children[0].certificate(frame, text)?;
@@ -1861,11 +1861,6 @@ impl TopologyChanges<'_> {
 }
 
 impl RowBoundaryCoverage {
-    #[cfg(test)]
-    fn capture(frame: &super::Frame, run: RowRun, text: TextAccessContext<'_>) -> Option<Self> {
-        Self::capture_runs(frame, &[run], text)
-    }
-
     fn capture_runs(frame: &super::Frame, runs: &[RowRun], text: TextAccessContext<'_>) -> Option<Self> {
         let mut envelope = None;
         let mut slots: Option<Range<usize>> = None;
@@ -5050,7 +5045,16 @@ mod scoped_row_tests {
                 Some(RowCoverageSeed::row(context.owner, pre, raw_paint, slot..slot+1)));
         }
         let run = old.scroll_rows.membership.single_run(LIST).unwrap().1;
-        let proof = RowBoundaryCoverage::capture(&old, run, text).unwrap();
+        let proof = RowBoundaryCoverage::capture_runs(&old, std::slice::from_ref(&run), text).unwrap();
+        let cold_single = RowRunNode::build(std::slice::from_ref(&run));
+        let cold_proof = cold_single.certificate(&old, text).unwrap();
+        let expected = proof.phases.resolve(&old, text).unwrap();
+        let actual = cold_proof.phases.resolve(&old, text).unwrap();
+        assert!(actual.pre == expected.pre);
+        assert!(actual.paint == expected.paint);
+        assert!(cold_proof.slots == proof.slots);
+        assert_eq!(cold_proof.owners, proof.owners);
+        assert!(Rc::ptr_eq(&cold_proof, &cold_single.certificate(&old, text).unwrap()));
         // Publish the cold membership with the row map absent. The
         // registered phase coordinates, not a hidden row scan, must
         // produce the same native endpoints as the reference proof.
