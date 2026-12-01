@@ -2736,19 +2736,12 @@ impl Window {
             &attachments, &mouse, &ime, opaque, &input_domains,
         )?;
         let scroll_view_updates = old.scroll_views.prepare_boundary(old, &maps, moves, &candidate, text)?;
-        // Independent row edits may move wheel listeners, but never
-        // create or retire mounted scroll sources. Certify the complete
-        // carried source sequence before acknowledging any sampled state.
-        if candidate.callbacks.mounted_sources.len() != old.mounted_scroll_sources.len()
-            || candidate.callbacks.mounted_sources.iter().zip(&old.mounted_scroll_sources)
-                .any(|(next, previous)| !next.matches_relocated(previous, &mouse))
-        { return None; }
+        // Callback admission certified that every mounted occurrence
+        // survives. Stage only the reads owned by this placement lease.
         for boundary in &boundaries {
-            let source = candidate.callbacks.mounted_sources.get_mut(boundary.mounted_source)?;
-            if !source.changed_for(boundary.binding.owner, &boundary.membership.version) {
-                return None;
-            }
-            source.acknowledge(&boundary.membership.version);
+            candidate.callbacks.acknowledge_mounted_source(
+                old, boundary.mounted_source, boundary.binding.owner, &boundary.membership.version,
+            )?;
         }
 
         let mut damage: Option<Bounds<crate::ScaledPixels>> = None;
@@ -2942,15 +2935,13 @@ impl Window {
         }
         let damage = damage?;
         for movement in moves {
-            placements.push(movement.prepare_records(&mut candidate, &maps)?);
+            placements.push(movement.prepare_records(old, &mut candidate, &maps)?);
         }
         // Stable visible Entity rows do not change View Slot or Fragment
         // membership. Their markers follow the same structural edit map;
         // fragment positions stay valid until the common lease is consumed.
         for row in &mut stable_rows {
-            let source = candidate.callbacks.mounted_sources.get_mut(row.mounted_source)?;
-            if !source.changed_for(row.owner, &row.version) { return None; }
-            source.acknowledge(&row.version);
+            candidate.callbacks.acknowledge_mounted_source(old, row.mounted_source, row.owner, &row.version)?;
             for (marker, placement) in row.placements.drain(..) {
                 let marker = scene.retained_range(marker..marker.checked_add(1)?)?.start;
                 placements.push((marker, placement));

@@ -11,7 +11,7 @@ pub(super) use state_access::{AccessSpan, StateAccessLog, StateBoundarySpan};
 pub(super) mod native_directory;
 mod mouse_listeners;
 pub(crate) use mouse_listeners::MouseListenerStore;
-pub(super) use mouse_listeners::MouseSpan;
+pub(super) use mouse_listeners::{MouseIdentity, MouseSpan};
 mod record_pages;
 pub(crate) use record_pages::{RecordId, RecordPages, RecordSpan};
 pub(super) use record_pages::RecordOwnerSplice;
@@ -913,7 +913,6 @@ pub(super) struct RetiredBoundaryRecords {
     state_access: state_access::StateAccessLog,
     dispatch: DispatchTree,
     mouse: MouseListenerStore,
-    mounted_sources: Vec<super::scroll_dependencies::MountedScrollSource>,
     ime: InputHandlerStore<PlatformInputHandler>,
 }
 
@@ -966,7 +965,7 @@ impl BoundaryRecordCandidate<'_> {
         }
         // Unique owner admission occurs before changing any of the shared
         // stores. Candidate IME directories have not taken any handler.
-        let (ime, mouse, mounted_sources) = self.callbacks.take_input_handlers(old, replacement)?;
+        let (ime, mouse, mounted_reads) = self.callbacks.take_input_handlers(old, replacement)?;
         let continuous = mouse.as_ref().map_or(old.has_continuous_mouse_move_listener,
             MouseListenerStore::has_continuous_move);
         if let Some(views) = self.views.as_mut() { views.adopt(old); }
@@ -981,10 +980,14 @@ impl BoundaryRecordCandidate<'_> {
             dispatch: self.dispatch.adopt(&mut old.dispatch_tree),
             mouse: mouse.map_or_else(Default::default, |mouse|
                 std::mem::replace(&mut old.mouse_listeners, mouse)),
-            mounted_sources: std::mem::replace(&mut old.mounted_scroll_sources, mounted_sources),
             ime: ime.map_or_else(Default::default, |ime|
                 std::mem::replace(&mut old.input_handlers, ime)),
         };
+        // The native source vector and route directory are unchanged.
+        // Publish only the reads staged by this placement transaction.
+        for (ordinal, read) in mounted_reads {
+            old.mounted_scroll_sources[ordinal].publish_read(read);
+        }
         old.has_continuous_mouse_move_listener = continuous;
         old.input_clip_epoch = old.input_clip_epoch.wrapping_add(1);
         Some(retired)
@@ -997,7 +1000,7 @@ impl BoundaryRecordCandidate<'_> {
 #[allow(dead_code)]
 pub(super) struct BoundaryCallbackCandidate<'a> {
     mouse: Option<MouseListenerStore>,
-    pub(super) mounted_sources: Vec<super::scroll_dependencies::MountedScrollSource>,
+    mounted_reads: smallvec::SmallVec<[(usize, crate::StateRead); 4]>,
     ime_plan: &'a RecordSplicePlan,
     ime: Option<InputHandlerStore<PlatformInputHandler>>,
 }
@@ -1015,26 +1018,26 @@ impl BoundaryCallbackCandidate<'_> {
         {
             return None;
         }
-        let mut mouse = (mouse_plan.edit_count() != 0).then(MouseListenerStore::default);
-        let mut mounted_sources = Vec::new();
-        mounted_sources.try_reserve_exact(
-            old.mounted_scroll_sources.len().checked_add(replacement.mounted_scroll_sources.len())?,
-        ).ok()?;
-        mouse_plan.visit_ranges(|source, range| {
-            let retained = matches!(source, SpliceSource::Retained);
-            let source = match source {
-                SpliceSource::Retained => old,
-                SpliceSource::Replacement => replacement,
-            };
-            let start = mouse.as_ref().map_or(range.start, MouseListenerStore::len);
-            super::scroll_dependencies::carry_scroll_sources(
-                &source.mounted_scroll_sources, &mut mounted_sources, range.clone(), start,
-            );
-            if let Some(mouse) = &mut mouse {
-                if retained { mouse.share_boundary(&source.mouse_listeners, range); }
-                else { mouse.share_boundary_replacement(&source.mouse_listeners, range); }
+        // Independent boundary publication cannot change mounted
+        // membership. Certify only retired callback intervals. Retained
+        // callbacks keep their native identities even when ranks shift.
+        if !replacement.mounted_scroll_sources.is_empty() { return None; }
+        if !old.mounted_scroll_sources.is_empty() {
+            for edit in &mouse_plan.edits {
+                if !edit.old.is_empty() && !super::scroll_dependencies::mounted_source_range(
+                    &old.mounted_scroll_sources, &old.mouse_listeners, edit.old.clone(),
+                )?.is_empty() { return None; }
             }
-        });
+        }
+        let mut mouse = (mouse_plan.edit_count() != 0).then(MouseListenerStore::default);
+        if let Some(mouse) = &mut mouse {
+            mouse_plan.visit_ranges(|source, range| {
+                match source {
+                    SpliceSource::Retained => mouse.share_boundary(&old.mouse_listeners, range),
+                    SpliceSource::Replacement => mouse.share_boundary_replacement(&replacement.mouse_listeners, range),
+                }
+            });
+        }
         if let Some(mouse) = &mut mouse {
             mouse.freeze();
             if mouse.len() != mouse_plan.len() { return None; }
@@ -1044,7 +1047,20 @@ impl BoundaryCallbackCandidate<'_> {
         } else {
             Some(old.input_handlers.with_spliced_records(&replacement.input_handlers, ime_plan)?)
         };
-        Some(BoundaryCallbackCandidate { mouse, mounted_sources, ime_plan, ime })
+        Some(BoundaryCallbackCandidate { mouse, mounted_reads: Default::default(), ime_plan, ime })
+    }
+
+    /// Stage only sampled sources. Do not copy or acknowledge the live
+    /// source vector before the placement lease has been consumed.
+    pub(super) fn acknowledge_mounted_source(
+        &mut self, old: &Frame, ordinal: usize, owner: EntityId, version: &crate::StateVersion,
+    ) -> Option<()> {
+        let source = old.mounted_scroll_sources.get(ordinal)?;
+        if !source.changed_for(owner, version)
+            || self.mounted_reads.iter().any(|(index, _)| *index == ordinal)
+        { return None; }
+        self.mounted_reads.push((ordinal, crate::StateRead::new(version)));
+        Some(())
     }
 
     /// Adopt already-prepared native callback directories only after
@@ -1053,7 +1069,7 @@ impl BoundaryCallbackCandidate<'_> {
     pub(super) fn take_input_handlers(
         self, old: &mut Frame, replacement: &mut Frame,
     ) -> Option<(Option<InputHandlerStore<PlatformInputHandler>>, Option<MouseListenerStore>,
-        Vec<super::scroll_dependencies::MountedScrollSource>)> {
+        smallvec::SmallVec<[(usize, crate::StateRead); 4]>)> {
         if !self.ime_plan.can_move_owners(old.input_handlers.len(), replacement.input_handlers.len())
             || !old.replayed_input_handlers.is_empty()
             || !replacement.replayed_input_handlers.is_empty()
@@ -1062,7 +1078,7 @@ impl BoundaryCallbackCandidate<'_> {
         }
         // The prepared directory shares stable slot owners. No handler
         // value is taken here: retirement happens after publication.
-        Some((self.ime, self.mouse, self.mounted_sources))
+        Some((self.ime, self.mouse, self.mounted_reads))
     }
 }
 
@@ -1832,6 +1848,80 @@ mod publication_tests {
             &replacement, &[], &empty, &empty, &plan, root, &empty, &empty, true,
         ).is_none());
         assert!(old.dispatch_tree.has_view_route(owner));
+    }
+
+    #[test]
+    fn boundary_mounted_reads_adopt_without_rebuilding_source_storage() {
+        use crate::{MouseDownEvent, StateVersion, window::hitbox::MouseListener};
+        use super::super::scroll_dependencies::MountedScrollSource;
+
+        let keymap = Rc::new(RefCell::new(crate::Keymap::default()));
+        let actions = Rc::new(crate::ActionRegistry::default());
+        let mut old = Frame::new(DispatchTree::new(keymap.clone(), actions.clone()));
+        let mut replacement = Frame::new(DispatchTree::new(keymap, actions));
+        let root = old.dispatch_tree.push_node();
+        old.dispatch_tree.pop_node();
+        old.dispatch_tree.freeze();
+        old.painter.finish();
+        old.publish(PaintGeometry::default(), None, true);
+        replacement.painter.finish();
+        replacement.dispatch_tree.freeze();
+
+        let owner = EntityId::from(1);
+        let states = [StateVersion::placement(), StateVersion::placement()];
+        for index in 0..64 {
+            if index == 5 || index == 15 {
+                let identity = old.mouse_listeners.next_occurrence();
+                old.mounted_scroll_sources.push(MountedScrollSource::new_native(
+                    identity, owner, &states[if index == 15 { 1 } else { 0 }],
+                ));
+            }
+            old.mouse_listeners.push(MouseListener::new::<MouseDownEvent>(Box::new(|_, _, _, _| {})));
+        }
+        old.mouse_listeners.freeze();
+        for _ in 0..3 {
+            replacement.mouse_listeners.push(MouseListener::new::<MouseDownEvent>(Box::new(|_, _, _, _| {})));
+        }
+        let empty = RecordSplicePlan::new(0, 0, &[]).unwrap();
+        let mouse = RecordSplicePlan::new(64, 3, &[(1..2, 0..3)]).unwrap();
+
+        // Retiring even one mounted listener, or entering a fresh
+        // mounted source, is not an eligible independent boundary.
+        let cut = RecordSplicePlan::new(64, 3, &[(5..6, 0..3)]).unwrap();
+        assert!(BoundaryCallbackCandidate::prepare(&old, &replacement, &cut, &empty).is_none());
+        replacement.mounted_scroll_sources.push(MountedScrollSource::new_native(
+            replacement.mouse_listeners.identity_at(0).unwrap(), owner, &states[0],
+        ));
+        assert!(BoundaryCallbackCandidate::prepare(&old, &replacement, &mouse, &empty).is_none());
+        replacement.mounted_scroll_sources.clear();
+
+        let allocation = old.mounted_scroll_sources.as_ptr();
+        let capacity = old.mounted_scroll_sources.capacity();
+        states[0].bump();
+        states[1].bump();
+        {
+            let mut abandoned = BoundaryCallbackCandidate::prepare(&old, &replacement, &mouse, &empty).unwrap();
+            assert!(abandoned.acknowledge_mounted_source(&old, 0, EntityId::from(2), &states[0]).is_none());
+            abandoned.acknowledge_mounted_source(&old, 0, owner, &states[0]).unwrap();
+            assert!(abandoned.acknowledge_mounted_source(&old, 0, owner, &states[0]).is_none());
+        }
+        assert!(old.mounted_scroll_sources.iter().all(|source| !source.unchanged()));
+
+        let dispatch = RecordSplicePlan::new(1, 0, &[]).unwrap();
+        let mut candidate = old.prepare_boundary_records(
+            &replacement, &[], &empty, &empty, &dispatch, root, &mouse, &empty, true,
+        ).unwrap();
+        candidate.callbacks.acknowledge_mounted_source(&old, 0, owner, &states[0]).unwrap();
+        assert_eq!(candidate.callbacks.mounted_reads.len(), 1);
+        assert!(old.mounted_scroll_sources.iter().all(|source| !source.unchanged()));
+        let retired = candidate.adopt(&mut old, &mut replacement).unwrap();
+        assert_eq!(old.mounted_scroll_sources.as_ptr(), allocation);
+        assert_eq!(old.mounted_scroll_sources.capacity(), capacity);
+        assert_eq!(old.mounted_scroll_sources[0].listener_position(&old.mouse_listeners), Some(7));
+        assert_eq!(old.mounted_scroll_sources[1].listener_position(&old.mouse_listeners), Some(17));
+        assert!(old.mounted_scroll_sources[0].unchanged());
+        assert!(!old.mounted_scroll_sources[1].unchanged());
+        assert_eq!(retired.mouse.len(), 64);
     }
 
     #[test]

@@ -11,13 +11,13 @@ static NEXT_MOUSE_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 /// Logical callback occurrence, not the address of a shared closure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct MouseIdentity {
+pub(in crate::window) struct MouseIdentity {
     instance: NonZeroU64,
     offset: usize,
 }
 
 impl MouseIdentity {
-    fn advance(self, len: usize) -> Self {
+    pub(in crate::window) fn advance(self, len: usize) -> Self {
         Self { offset: self.offset.checked_add(len).expect("mouse identity exhausted"), ..self }
     }
 }
@@ -83,6 +83,12 @@ impl MouseListenerStore {
         first
     }
 
+    /// Watchers register immediately before the callback is pushed. All
+    /// watches for that callback share its next native occurrence.
+    pub(in crate::window) fn next_occurrence(&mut self) -> MouseIdentity {
+        self.allocate(0)
+    }
+
     fn pending_identity(&self) -> Option<MouseIdentity> {
         if self.pending.is_empty() { return None; }
         let next = self.next_identity?;
@@ -92,7 +98,7 @@ impl MouseListenerStore {
     #[cfg(test)]
     fn dense_sealed_start(&self) -> Option<MouseIdentity> { self.pages.dense_start() }
 
-    fn identity_at(&self, index: usize) -> Option<MouseIdentity> {
+    pub(in crate::window) fn identity_at(&self, index: usize) -> Option<MouseIdentity> {
         if index >= self.len { return None; }
         let pending_start = self.len - self.pending.len();
         if index >= pending_start {
@@ -101,7 +107,7 @@ impl MouseListenerStore {
         self.pages.identity_at(index)
     }
 
-    fn resolve_identity(&self, id: MouseIdentity) -> Option<usize> {
+    pub(in crate::window) fn resolve_identity(&self, id: MouseIdentity) -> Option<usize> {
         if let Some(first) = self.pending_identity()
             && first.instance == id.instance
             && let Some(offset) = id.offset.checked_sub(first.offset)

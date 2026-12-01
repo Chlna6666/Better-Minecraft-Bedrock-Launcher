@@ -67,17 +67,41 @@ pub(super) enum MountedScrollBinding {
     View(u64),
 }
 
+use super::frame::{MouseIdentity, MouseListenerStore};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MountedListener {
+    Native(MouseIdentity),
+    #[cfg(test)]
+    Fixture(usize),
+}
+
 #[derive(Clone)]
 pub(crate) struct MountedScrollSource {
-    listener_index: usize,
+    listener: MountedListener,
     owner: EntityId,
     read: StateRead,
     binding: Option<MountedScrollBinding>,
 }
 
 impl MountedScrollSource {
+    pub(super) fn new_native(listener: MouseIdentity, owner: EntityId, version: &StateVersion) -> Self {
+        Self { listener: MountedListener::Native(listener), owner,
+            read: StateRead::new(version), binding: None }
+    }
+
+    #[cfg(test)]
     fn new(listener_index: usize, owner: EntityId, version: &StateVersion) -> Self {
-        Self { listener_index, owner, read: StateRead::new(version), binding: None }
+        Self { listener: MountedListener::Fixture(listener_index), owner,
+            read: StateRead::new(version), binding: None }
+    }
+
+    pub(super) fn listener_position(&self, mouse: &MouseListenerStore) -> Option<usize> {
+        match self.listener {
+            MountedListener::Native(identity) => mouse.resolve_identity(identity),
+            #[cfg(test)]
+            MountedListener::Fixture(index) => (index < mouse.len()).then_some(index),
+        }
     }
 
     pub(super) fn owner(&self) -> EntityId {
@@ -97,16 +121,19 @@ impl MountedScrollSource {
         self.read.status() == StateReadStatus::Unchanged
     }
 
-    /// A boundary may move a wheel listener but must retain its exact
-    /// mounted state identity and owning Entity.
-    pub(super) fn matches_relocated(
-        &self, previous: &Self, mouse: &super::RecordSplicePlan,
-    ) -> bool {
+    pub(super) fn publish_read(&mut self, read: StateRead) {
+        debug_assert_eq!(self.read.id(), read.id());
+        self.read = read;
+    }
+
+    #[cfg(test)]
+    fn matches_relocated(&self, previous: &Self, mouse: &super::RecordSplicePlan) -> bool {
+        let (MountedListener::Fixture(next), MountedListener::Fixture(old)) =
+            (self.listener, previous.listener) else { return false; };
         self.owner == previous.owner && self.read.id() == previous.read.id()
             && self.binding == previous.binding
-            && previous.listener_index.checked_add(1)
-                .and_then(|end| mouse.retained_range(previous.listener_index..end))
-                .is_some_and(|range| range.start == self.listener_index)
+            && old.checked_add(1).and_then(|end| mouse.retained_range(old..end))
+                .is_some_and(|range| range.start == next)
     }
 
     pub(super) fn acknowledge(&mut self, version: &StateVersion) {
@@ -820,24 +847,64 @@ impl MountedScrollRouting {
     }
 }
 
-/// Copy only the sources belonging to a replayed listener span. Indices
-/// stay ordered and speculative frames never mutate the committed probes.
-pub(crate) fn carry_scroll_sources(
-    source: &[MountedScrollSource],
-    target: &mut Vec<MountedScrollSource>,
+/// Locate a source range using the owning callback directory. Multiple
+/// states can share one callback; lower bounds preserve every occurrence.
+pub(super) fn mounted_source_range(
+    sources: &[MountedScrollSource], mouse: &MouseListenerStore,
     listeners: std::ops::Range<usize>,
-    target_start: usize,
-) {
-    if source.is_empty() || listeners.is_empty() {
-        return;
+) -> Option<std::ops::Range<usize>> {
+    if listeners.start > listeners.end || listeners.end > mouse.len() { return None; }
+    fn lower(sources: &[MountedScrollSource], mouse: &MouseListenerStore, rank: usize) -> Option<usize> {
+        let mut lo = 0;
+        let mut hi = sources.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if sources[mid].listener_position(mouse)? < rank { lo = mid + 1; }
+            else { hi = mid; }
+        }
+        Some(lo)
     }
-    let start = source.partition_point(|entry| entry.listener_index < listeners.start);
-    let end = source.partition_point(|entry| entry.listener_index < listeners.end);
+    let start = lower(sources, mouse, listeners.start)?;
+    let end = if listeners.is_empty() { start } else { lower(sources, mouse, listeners.end)? };
+    Some(start..end)
+}
+
+/// Ordinary replay creates new callback occurrences (unlike structural
+/// adoption). Rebind only the carried source records to those identities.
+pub(super) fn replay_scroll_sources(
+    source: &[MountedScrollSource], old_mouse: &MouseListenerStore,
+    target: &mut Vec<MountedScrollSource>, new_mouse: &mut MouseListenerStore,
+    listeners: std::ops::Range<usize>,
+) {
+    if source.is_empty() || listeners.is_empty() { return; }
+    let range = mounted_source_range(source, old_mouse, listeners.clone())
+        .expect("committed mounted listener coverage");
+    if range.is_empty() { return; }
+    // Ordinary share allocates one contiguous run of fresh occurrences,
+    // including page cuts. Reserve its first identity before sharing.
+    let first = new_mouse.next_occurrence();
+    target.extend(source[range].iter().map(|entry| {
+        let old = entry.listener_position(old_mouse).expect("committed mounted listener");
+        let identity = first.advance(old - listeners.start);
+        MountedScrollSource { listener: MountedListener::Native(identity),
+            owner: entry.owner, read: entry.read.clone(), binding: entry.binding }
+    }));
+}
+
+#[cfg(test)]
+fn carry_scroll_sources(
+    source: &[MountedScrollSource], target: &mut Vec<MountedScrollSource>,
+    listeners: std::ops::Range<usize>, target_start: usize,
+) {
+    let position = |entry: &MountedScrollSource| match entry.listener {
+        MountedListener::Fixture(index) => index,
+        MountedListener::Native(_) => unreachable!("positional fixture"),
+    };
+    let start = source.partition_point(|entry| position(entry) < listeners.start);
+    let end = source.partition_point(|entry| position(entry) < listeners.end);
     target.extend(source[start..end].iter().map(|entry| MountedScrollSource {
-        listener_index: target_start + (entry.listener_index - listeners.start),
-        owner: entry.owner,
-        read: entry.read.clone(),
-        binding: entry.binding,
+        listener: MountedListener::Fixture(target_start + (position(entry) - listeners.start)),
+        owner: entry.owner, read: entry.read.clone(), binding: entry.binding,
     }));
 }
 
@@ -855,8 +922,9 @@ impl Window {
     pub(crate) fn watch_mounted_scroll(&mut self, owner: EntityId, version: &StateVersion) {
         let frame = &mut self.next_frame;
         let start = frame.mounted_scroll_sources.len();
-        frame.mounted_scroll_sources.push(MountedScrollSource::new(
-            frame.mouse_listeners.len(), owner, version,
+        let listener = frame.mouse_listeners.next_occurrence();
+        frame.mounted_scroll_sources.push(MountedScrollSource::new_native(
+            listener, owner, version,
         ));
         let previous = self.mounted_scroll_routing.get_mut()
             .reusable_routes(&self.rendered_frame.mounted_scroll_sources);
@@ -1546,6 +1614,60 @@ mod tests {
     }
 
     #[test]
+    fn native_mounted_listener_identity_survives_splice_and_rebinds_on_replay() {
+        use crate::{MouseDownEvent, window::hitbox::MouseListener};
+        let states: Vec<_> = (0..4).map(|_| StateVersion::placement()).collect();
+        let owner = EntityId::from(1);
+        let mut old = MouseListenerStore::default();
+        let mut sources = Vec::new();
+        for index in 0..130 {
+            if index == 0 || index == 40 || index == 100 {
+                let identity = old.next_occurrence();
+                let state = if index == 0 { 0 } else if index == 40 { 1 } else { 3 };
+                sources.push(MountedScrollSource::new_native(identity, owner, &states[state]));
+                if index == 40 {
+                    // Distinct state occurrences may share a wheel callback.
+                    assert_eq!(old.next_occurrence(), identity);
+                    sources.push(MountedScrollSource::new_native(identity, owner, &states[2]));
+                }
+            }
+            old.push(MouseListener::new::<MouseDownEvent>(Box::new(|_, _, _, _| {})));
+        }
+        old.freeze();
+        assert_eq!(mounted_source_range(&sources, &old, 20..30), Some(1..1));
+        assert_eq!(mounted_source_range(&sources, &old, 40..41), Some(1..3));
+
+        let mut next = MouseListenerStore::default();
+        next.share_boundary(&old, 0..20);
+        next.share_boundary_replacement(&old, 0..5);
+        next.share_boundary(&old, 30..130);
+        next.freeze();
+        assert_eq!(sources.iter().map(|source| source.listener_position(&next)).collect::<Vec<_>>(),
+            vec![Some(0), Some(35), Some(35), Some(95)]);
+        assert_eq!(mounted_source_range(&sources, &next, 35..36), Some(1..3));
+
+        // Normal replay owns fresh callback identities, including a
+        // replay of a span already present in the same target store.
+        let mut replayed_mouse = MouseListenerStore::default();
+        let mut replayed = Vec::new();
+        for _ in 0..2 {
+            replay_scroll_sources(&sources, &next, &mut replayed, &mut replayed_mouse, 35..36);
+            replayed_mouse.share(&next, 35..36);
+        }
+        assert_eq!(replayed.len(), 4);
+        assert_eq!(replayed.iter().map(|source| source.listener_position(&replayed_mouse)).collect::<Vec<_>>(),
+            vec![Some(0), Some(0), Some(1), Some(1)]);
+        assert_ne!(replayed[0].listener, sources[1].listener);
+        assert_ne!(replayed[0].listener, replayed[2].listener);
+        assert_eq!(replayed[0].listener, replayed[1].listener);
+        states[2].bump();
+        assert!(replayed[0].unchanged());
+        assert!(!replayed[1].unchanged());
+        assert!(replayed[2].unchanged());
+        assert!(!replayed[3].unchanged());
+    }
+
+    #[test]
     fn mounted_scroll_sources_follow_replayed_listener_spans() {
         let state = StateVersion::default();
         let owner = EntityId::from(1);
@@ -1557,7 +1679,7 @@ mod tests {
         let mut target = Vec::new();
         carry_scroll_sources(&source, &mut target, 3..9, 11);
         assert_eq!(target.len(), 1);
-        assert_eq!(target[0].listener_index, 13);
+        assert_eq!(target[0].listener, MountedListener::Fixture(13));
         state.bump();
         assert_eq!(target[0].read.status(), StateReadStatus::Changed);
     }

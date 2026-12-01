@@ -466,11 +466,10 @@ impl Window {
             self.next_frame.input_handlers.push(handler);
         }
         let mounted_start = self.next_frame.mounted_scroll_sources.len();
-        super::scroll_dependencies::carry_scroll_sources(
-            &self.rendered_frame.mounted_scroll_sources,
-            &mut self.next_frame.mounted_scroll_sources,
+        super::scroll_dependencies::replay_scroll_sources(
+            &self.rendered_frame.mounted_scroll_sources, &self.rendered_frame.mouse_listeners,
+            &mut self.next_frame.mounted_scroll_sources, &mut self.next_frame.mouse_listeners,
             range.start.mouse_listeners_index..range.end.mouse_listeners_index,
-            self.next_frame.mouse_listeners.len(),
         );
         let previous = self.mounted_scroll_routing.get_mut()
             .reusable_routes(&self.rendered_frame.mounted_scroll_sources);

@@ -281,15 +281,13 @@ impl BoundaryScrollMove {
     }
 
     pub(super) fn prepare_records(
-        &self, candidate: &mut super::frame::BoundaryRecordCandidate<'_>,
+        &self, old: &super::Frame, candidate: &mut super::frame::BoundaryRecordCandidate<'_>,
         maps: &super::frame::BoundaryIndexSplices<'_>,
     ) -> Option<(usize, super::scroll_paint::ScrollPlacement)> {
         let member = &self.member;
         let marker = maps.scene.retained_range(member.marker..member.marker.checked_add(1)?)?.start;
         let input = maps.hitboxes.retained_span(member.hitboxes.clone())?;
-        let source = candidate.callbacks.mounted_sources.get_mut(member.mounted_source)?;
-        if !source.changed_for(self.owner, &member.offset.version) { return None; }
-        source.acknowledge(&member.offset.version);
+        candidate.callbacks.acknowledge_mounted_source(old, member.mounted_source, self.owner, &member.offset.version)?;
         if !input.is_empty() {
             candidate.hitboxes.translate_committed(input, member.delta);
         }
