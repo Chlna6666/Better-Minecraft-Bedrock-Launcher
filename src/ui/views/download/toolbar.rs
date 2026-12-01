@@ -13,46 +13,28 @@ use gpui::*;
 
 const CONTROL_HEIGHT: f32 = 38.0;
 const CONTROL_GAP: f32 = 12.0;
-const SEARCH_MIN_WIDTH: f32 = 160.0;
-const GAME_LOADER_WIDTH: f32 = 132.0;
-const GAME_CHANNEL_WIDTH: f32 = 112.0;
+const SEARCH_WIDTH: f32 = 160.0;
+const PRIMARY_FILTER_WIDTH: f32 = 132.0;
+const SECONDARY_FILTER_WIDTH: f32 = 112.0;
 const RESOURCE_VERSION_WIDTH: f32 = 148.0;
 const RESOURCE_SORT_WIDTH: f32 = 112.0;
-const MOD_SOURCE_WIDTH: f32 = 112.0;
-const MOD_VERSION_WIDTH: f32 = 116.0;
-const MOD_SEARCH_WIDTH: f32 = 156.0;
-const MOD_CONTROL_GAP: f32 = 8.0;
+// Reserve the widest control group (Game) for every tab so the wrap
+// breakpoint depends on window width, not on the selected page.
+const TOOLBAR_CONTROLS_MIN_WIDTH: f32 =
+    SEARCH_WIDTH + PRIMARY_FILTER_WIDTH + SECONDARY_FILTER_WIDTH
+        + 2.0 * CONTROL_HEIGHT + 4.0 * CONTROL_GAP;
 const TAB_INSET: f32 = 3.0;
 const TAB_HEIGHT: f32 = CONTROL_HEIGHT - 2.0 * (TAB_INSET + 1.0);
 
 pub(super) fn render_toolbar(colors: &ThemeColors, state: &DownloadPageState, i18n: &I18n) -> Div {
-    let search = render_toolbar_search(colors, state, i18n);
-    // Keep the mod toolbar compact even when the parent has excess width.
-    // Other tabs retain their existing search and control grouping.
-    if state.tab == DownloadTab::Mod {
-        return div()
-            .relative().w_full().flex_none().px(px(14.)).py(px(8.))
-            .flex().flex_wrap().items_center().gap(px(MOD_CONTROL_GAP))
-            .child(render_tabs(colors, state, i18n))
-            .child(div().w(px(MOD_SEARCH_WIDTH)).flex_none()
-                .h(px(CONTROL_HEIGHT)).child(search))
-            .child(render_toolbar_controls(colors, state, i18n))
-            .child(crate::ui::onboarding::anchor::observe(
-                crate::ui::onboarding::state::OnboardingAnchor::DownloadToolbar,
-            ));
-    }
-    let controls_width = match state.tab {
-        DownloadTab::Game => {
-            GAME_LOADER_WIDTH + GAME_CHANNEL_WIDTH + 2.0 * CONTROL_HEIGHT + 3.0 * CONTROL_GAP
-        }
-        DownloadTab::ResourcePack => {
-            RESOURCE_VERSION_WIDTH + RESOURCE_SORT_WIDTH + CONTROL_HEIGHT + 2.0 * CONTROL_GAP
-        }
-        DownloadTab::Mod => {
-            MOD_SOURCE_WIDTH + MOD_VERSION_WIDTH + CONTROL_HEIGHT + 2.0 * CONTROL_GAP
-        }
-        DownloadTab::Plugin => CONTROL_HEIGHT,
-    };
+    let search = div()
+        .relative()
+        .w(px(SEARCH_WIDTH))
+        .flex_none()
+        .h(px(CONTROL_HEIGHT))
+        .child(render_toolbar_search(colors, state, i18n));
+    #[cfg(test)]
+    let search = search.child(tests::observe_geometry(true));
 
     div()
         .relative()
@@ -71,14 +53,8 @@ pub(super) fn render_toolbar(colors: &ThemeColors, state: &DownloadPageState, i1
                 .flex_1()
                 .items_center()
                 .gap(px(CONTROL_GAP))
-                .min_w(px(SEARCH_MIN_WIDTH + CONTROL_GAP + controls_width))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(SEARCH_MIN_WIDTH))
-                        .h(px(CONTROL_HEIGHT))
-                        .child(search),
-                )
+                .min_w(px(TOOLBAR_CONTROLS_MIN_WIDTH))
+                .child(search)
                 .child(render_toolbar_controls(colors, state, i18n)),
         )
         .child(crate::ui::onboarding::anchor::observe(
@@ -435,7 +411,7 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
         Dropdown::new(
             "download-channel-filter",
             colors,
-            px(GAME_CHANNEL_WIDTH),
+            px(SECONDARY_FILTER_WIDTH),
             label,
             options,
             selected_index,
@@ -473,7 +449,7 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
         Dropdown::new(
             "download-loader-filter",
             colors,
-            px(GAME_LOADER_WIDTH),
+            px(PRIMARY_FILTER_WIDTH),
             label,
             vec![
                 DropdownOption::from(t!("common.all")),
@@ -591,19 +567,24 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
         .into_any_element();
 
     let mut row = div()
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .items_center()
+        .gap(px(CONTROL_GAP));
+    let mut actions = div()
+        .relative()
+        .ml_auto()
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(if tab == DownloadTab::Mod { MOD_CONTROL_GAP } else { CONTROL_GAP }))
-        .justify_end();
+        .gap(px(CONTROL_GAP));
 
     match tab {
-        DownloadTab::Plugin => row = row.child(refresh),
+        DownloadTab::Plugin => {}
         DownloadTab::Game => {
-            row = row
-                .child(loader_filter)
-                .child(channel_filter)
-                .child(
+            row = row.child(loader_filter).child(channel_filter);
+            actions = actions.child(
                     div()
                         .relative()
                         .w(px(CONTROL_HEIGHT))
@@ -628,8 +609,7 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
                         .child(crate::ui::onboarding::anchor::observe(
                             crate::ui::onboarding::state::OnboardingAnchor::DownloadImport,
                         )),
-                )
-                .child(refresh);
+                );
         }
         DownloadTab::ResourcePack => {
             let enabled = state.curseforge_loaded || !state.curseforge_versions.is_empty();
@@ -758,7 +738,7 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
             .rounded(px(crate::ui::theme::tokens::radius::MD))
             .into_any_element();
 
-            row = row.child(version_select).child(sort_select).child(refresh);
+            row = row.child(version_select).child(sort_select);
         }
         DownloadTab::Mod => {
             let native_source = state.levilauncher_selected_loader == "native";
@@ -797,7 +777,7 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
             let loader_type_select = Dropdown::new(
                 "download-mod-source",
                 colors,
-                px(MOD_SOURCE_WIDTH),
+                px(PRIMARY_FILTER_WIDTH),
                 loader_type_label,
                 loader_type_options,
                 selected_loader_type_index,
@@ -868,7 +848,7 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
             let ver_select = Dropdown::new(
                 "download-levilauncher-version",
                 colors,
-                px(MOD_VERSION_WIDTH),
+                px(SECONDARY_FILTER_WIDTH),
                 ver_label,
                 ver_options,
                 selected_ver_index,
@@ -898,14 +878,14 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
             .rounded(px(crate::ui::theme::tokens::radius::MD))
             .into_any_element();
 
-            row = row
-                .child(loader_type_select)
-                .child(ver_select)
-                .child(refresh);
+            row = row.child(loader_type_select).child(ver_select);
         }
     }
 
-    row
+    let actions = actions.child(refresh);
+    #[cfg(test)]
+    let actions = actions.child(tests::observe_geometry(false));
+    row.child(actions)
 }
 
 #[cfg(test)]
@@ -915,6 +895,34 @@ mod tests {
     use crate::ui::components::page_shell::PAGE_INSET_X;
     use crate::ui::onboarding::state::{OnboardingAnchor, OnboardingScene, OnboardingTourState};
     use crate::ui::theme::LightColors;
+
+    #[derive(Default)]
+    struct ToolbarGeometry {
+        search: Option<Bounds<Pixels>>,
+        actions: Option<Bounds<Pixels>>,
+    }
+
+    impl Global for ToolbarGeometry {}
+
+    // Test-only bounds observations: no additional production observers.
+    pub(super) fn observe_geometry(search: bool) -> BoundsObserver {
+        bounds_observer(move |bounds, _window, cx| {
+            let Some(geometry) = cx.try_global::<ToolbarGeometry>() else {
+                return;
+            };
+            let previous = if search { geometry.search } else { geometry.actions };
+            if previous != Some(bounds) {
+                let geometry = cx.global_mut::<ToolbarGeometry>();
+                if search {
+                    geometry.search = Some(bounds);
+                } else {
+                    geometry.actions = Some(bounds);
+                }
+            }
+        })
+        .absolute()
+        .inset_0()
+    }
 
     struct ToolbarProbe(DownloadPageState);
 
@@ -929,41 +937,46 @@ mod tests {
     }
 
     #[gpui::test]
-    fn search_and_filters_wrap_together_at_narrow_width(cx: &mut TestAppContext) {
+    fn tab_switch_preserves_toolbar_search_and_refresh_geometry(cx: &mut TestAppContext) {
         cx.update(|cx| {
             cx.set_global(I18n::new());
             cx.set_global(DropdownOverlayState::default());
+            cx.set_global(ToolbarGeometry::default());
             let mut tour = OnboardingTourState::default();
             tour.visible = true;
             tour.scene = OnboardingScene::DownloadNavigation;
             cx.set_global(tour);
         });
         let (probe, visual) = cx.add_window_view(|_, _| ToolbarProbe(DownloadPageState::default()));
-        for (width, tab, height) in [
-            (972., DownloadTab::Game, 62.),
-            (760., DownloadTab::Game, 112.),
-            (760., DownloadTab::Plugin, 62.),
-            (972., DownloadTab::ResourcePack, 62.),
-            (972., DownloadTab::Mod, 54.),
-        ] {
+        for (width, height) in [(972., 62.), (760., 112.), (1200., 62.)] {
             visual.simulate_resize(size(px(width), px(560.)));
-            probe.update(visual, |probe, cx| {
-                probe.0.tab = tab;
-                cx.notify();
-            });
-            visual.update(|_, cx| {
-                let tour = cx.global::<OnboardingTourState>();
-                assert_eq!(
-                    tour.anchor(OnboardingAnchor::DownloadToolbar)
-                        .unwrap()
-                        .size
-                        .height,
-                    px(height),
-                    "{tab:?} at {width}px",
-                );
-                let tabs = tour.anchor(OnboardingAnchor::DownloadTabs).unwrap();
-                assert_eq!(tabs.size.height, px(CONTROL_HEIGHT - 2.));
-            });
+            let mut reference = None;
+            for tab in [DownloadTab::Game, DownloadTab::Mod, DownloadTab::ResourcePack, DownloadTab::Plugin, DownloadTab::Game] {
+                probe.update(visual, |probe, cx| {
+                    probe.0.tab = tab;
+                    cx.notify();
+                });
+                visual.update(|_, cx| {
+                    let tour = cx.global::<OnboardingTourState>();
+                    let toolbar = tour.anchor(OnboardingAnchor::DownloadToolbar).unwrap();
+                    let tabs = tour.anchor(OnboardingAnchor::DownloadTabs).unwrap();
+                    let geometry = cx.global::<ToolbarGeometry>();
+                    let search = geometry.search.unwrap();
+                    let actions = geometry.actions.unwrap();
+                    assert_eq!(toolbar.size.height, px(height), "{tab:?} at {width}px");
+                    assert_eq!(tabs.size.height, px(CONTROL_HEIGHT - 2.));
+                    assert_eq!(search.size.width, px(SEARCH_WIDTH));
+                    // Refresh is the last fixed-width child of actions. The
+                    // action group's left edge may move when Import is present.
+                    let refresh_right = actions.origin.x + actions.size.width;
+                    let current = (toolbar, tabs, search, refresh_right, actions.origin.y);
+                    if let Some(expected) = reference {
+                        assert_eq!(current, expected, "{tab:?} at {width}px");
+                    } else {
+                        reference = Some(current);
+                    }
+                });
+            }
         }
     }
 }
