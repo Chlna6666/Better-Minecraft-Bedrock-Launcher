@@ -584,6 +584,23 @@ impl<T> RecordPages<T> {
         }).flat_map(move |id| self.pages[&id].records.iter()).skip(offset).take(range.len())
     }
 
+    /// Visit a bounded native range backwards with one directory seek.
+    /// Walk adjacent physical pages instead of resolving every rank
+    /// from the root, without building a reverse occurrence index.
+    pub(in crate::window) fn range_rev(&self, range: Range<usize>) -> impl Iterator<Item = &T> {
+        assert!(self.contains_range(&range));
+        let (last, skip) = if range.is_empty() {
+            (NIL, 0)
+        } else {
+            let (id, offset) = self.locate(range.end - 1).expect("valid range");
+            (id, self.pages[&id].records.len() - offset - 1)
+        };
+        std::iter::successors((last != NIL).then_some(last), move |&id| {
+            let previous = self.neighbor(id, 0);
+            (previous != NIL).then_some(previous)
+        }).flat_map(move |id| self.pages[&id].records.iter().rev()).skip(skip).take(range.len())
+    }
+
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &T> {
         PageIter {
             store: self, front: self.extreme(self.root, 0), back: self.tail,
@@ -1401,6 +1418,12 @@ mod tests {
     fn range_and_truncate_cross_page_boundaries() {
         let mut records: RecordPages<_> = (0..100).collect();
         assert_eq!(records.range(30..66).copied().collect::<Vec<_>>(), (30..66).collect::<Vec<_>>());
+        for start in 0..=100 {
+            for end in start..=100 {
+                assert_eq!(records.range_rev(start..end).copied().collect::<Vec<_>>(),
+                    (start..end).rev().map(|rank| rank as i32).collect::<Vec<_>>());
+            }
+        }
         assert_eq!(records.range(32..32).count(), 0);
         assert_eq!(records.range(100..100).count(), 0);
         let first = &records[0] as *const i32;

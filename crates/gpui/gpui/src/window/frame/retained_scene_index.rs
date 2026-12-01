@@ -209,112 +209,180 @@ fn adopt_contiguous_chain(
     Some(Some(Entry { first: runs.first()?.0.start, last: runs.last()?.0.end - 1, len }))
 }
 
-// One transaction-local window per affected owner. Empty ranges
+// Bounded transaction-local windows per affected owner. Empty ranges
 // represent insertion checkpoints; physical cuts and retirements
 // contribute their old ranks. No per-fragment reverse index is retained.
+const LOCAL_CHAIN_BUDGET: usize = 256;
+const LOCAL_WINDOW_LIMIT: usize = 8;
+
 struct FragmentChange {
-    old: Range<usize>,
+    windows: smallvec::SmallVec<[Range<usize>; 2]>,
     old_changed: bool,
+    overflow: bool,
+}
+
+impl FragmentChange {
+    fn touch(&mut self, mut old: Range<usize>, old_changed: bool) {
+        self.old_changed |= old_changed;
+        if self.overflow { return; }
+        // Registration can arrive in three different passes (retiring,
+        // relocating, entering). Merge only touching windows, not their
+        // stable gaps. Keep the usual one/two-window case inline.
+        let first = self.windows.partition_point(|window| window.end < old.start);
+        let mut end = first;
+        while let Some(window) = self.windows.get(end) {
+            if window.start > old.end { break; }
+            old.start = old.start.min(window.start);
+            old.end = old.end.max(window.end);
+            end += 1;
+        }
+        if first == end && self.windows.len() == LOCAL_WINDOW_LIMIT {
+            self.overflow = true;
+            self.windows = Default::default();
+            return;
+        }
+        if first == end {
+            self.windows.insert(first, old);
+        } else {
+            self.windows[first] = old;
+            drop(self.windows.drain(first + 1..end));
+        }
+    }
 }
 
 fn touch_fragment(changes: &mut FxHashMap<EntityId, FragmentChange>,
     entity: EntityId, old: Range<usize>, old_changed: bool,
 ) {
-    changes.entry(entity).and_modify(|change| {
-        change.old.start = change.old.start.min(old.start);
-        change.old.end = change.old.end.max(old.end);
-        change.old_changed |= old_changed;
-    }).or_insert(FragmentChange { old, old_changed });
+    changes.entry(entity).or_insert_with(|| FragmentChange {
+        windows: Default::default(), old_changed: false, overflow: false,
+    }).touch(old, old_changed);
 }
 
-/// Local interleaved edits need only the owner records in the edited
-/// window and their nearest native predecessor/successor. If either
-/// neighbor is too far away, use the existing authoritative chain merge.
-/// Never infer membership from min/max Entity IDs or physical adjacency.
+/// Repair separated local edits without walking the stable owner chain
+/// between them. Each gap must contain an authenticated surviving owner
+/// neighbor. A shared neighbor is allowed: the left window never writes
+/// its outgoing link, and the right window owns that link.
+/// All windows share one inspection budget and one atomic patch buffer.
 fn adopt_local_chain(
     entity: EntityId, entry: &Entry, old: &RecordPages<RetainedSceneSegment>,
     plan: &RecordSplicePlan, owners: &RecordOwnerSplice<'_, RetainedSceneSegment>,
-    window: &Range<usize>, entering: &[usize], links: &mut Vec<(usize, Option<usize>)>,
+    change: &FragmentChange, entering: &[usize], links: &mut Vec<(usize, Option<usize>)>,
 ) -> Option<Option<Entry<usize>>> {
-    const BUDGET: usize = 256;
-    if entry.len <= BUDGET || window.len() > BUDGET || window.end > old.len() {
+    if entry.len <= LOCAL_CHAIN_BUDGET || change.overflow || change.windows.is_empty() {
         return None;
+    }
+    let windows = &change.windows;
+    let mut budget = LOCAL_CHAIN_BUDGET;
+    for window in windows {
+        if window.end > old.len() { return None; }
+        budget = budget.checked_sub(window.len())?;
     }
     let first = old.position(entry.first)?;
     let last = old.position(entry.last)?;
-    let mut budget = BUDGET - window.len();
-    let mut neighbor = |before: bool| -> Option<Option<usize>> {
-        let (mut at, end) = if before {
-            (window.start.min(last.checked_add(1)?), first)
-        } else {
-            (window.end.max(first), last.checked_add(1)?)
-        };
-        while if before { at > end } else { at < end } {
-            budget = budget.checked_sub(1)?;
-            let rank = if before { at -= 1; at } else { let rank = at; at += 1; rank };
-            if old.get(rank)?.entity_id == entity {
-                // All retired and physically relocated owner records
-                // must be inside the window. Reject any inconsistent
-                // boundary instead of publishing a speculative link.
+    let end = last.checked_add(1)?;
+    let mut entering = entering.iter().copied().peekable();
+    let mut retired = 0usize;
+    let mut added = 0usize;
+    let mut first_target = None;
+    let mut last_target = None;
+    let mut patches = smallvec::SmallVec::<[(usize, Option<usize>); 8]>::new();
+    let mut local = smallvec::SmallVec::<[(usize, Option<usize>); 8]>::new();
+
+    for (i, window) in windows.iter().enumerate() {
+        let prior = i.checked_sub(1).map(|index| &windows[index]);
+        let next_window = windows.get(i + 1);
+        let mut neighbor = |before: bool| -> Option<Option<usize>> {
+            let (at, limit) = if before {
+                (window.start.min(end), prior.map_or(first, |range| range.end.max(first)))
+            } else {
+                (window.end.max(first), next_window.map_or(end, |range| range.start.min(end)))
+            };
+            let available = if before { at.saturating_sub(limit) } else { limit.saturating_sub(at) };
+            let count = available.min(budget);
+            let found = if before {
+                old.range_rev(at - count..at).position(|segment| segment.entity_id == entity)
+            } else {
+                old.range(at..at + count).position(|segment| segment.entity_id == entity)
+            };
+            if let Some(offset) = found {
+                budget = budget.checked_sub(offset + 1)?;
+                let rank = if before { at - offset - 1 } else { at + offset };
                 plan.retained_range(rank..rank.checked_add(1)?)?;
                 if owners.relocates_identity(rank) { return None; }
                 return Some(Some(rank));
             }
-        }
-        Some(None)
-    };
-    let previous = neighbor(true)?;
-    let following = neighbor(false)?;
-    let mut local = smallvec::SmallVec::<[(usize, Option<usize>); 8]>::new();
-    let mut retired = 0usize;
-    for rank in previous.into_iter()
-        .chain(window.clone().filter(|&rank| old.get(rank).is_some_and(|segment| segment.entity_id == entity)))
-        .chain(following)
-    {
-        if let Some(mapped) = plan.retained_range(rank..rank.checked_add(1)?) {
-            local.push((mapped.start, Some(rank)));
-        } else {
-            retired += 1;
-        }
-    }
-    for &position in entering { local.push((position, None)); }
-    local.sort_unstable_by_key(|&(position, _)| position);
-    if local.windows(2).any(|pair| pair[0].0 == pair[1].0) { return None; }
-    if let Some(rank) = previous
-        && local.first()?.1 != Some(rank) { return None; }
-    if let Some(rank) = following
-        && local.last()?.1 != Some(rank) { return None; }
-    let len = entry.len.checked_sub(retired)?.checked_add(entering.len())?;
-    if len == 0 {
-        return local.is_empty().then_some(None);
-    }
-    let first = if previous.is_some() {
-        plan.retained_range(first..first.checked_add(1)?)?.start
-    } else { local.first()?.0 };
-    let last = if following.is_some() {
-        plan.retained_range(last..last.checked_add(1)?)?.start
-    } else { local.last()?.0 };
+            budget = budget.checked_sub(count)?;
+            (count == available).then_some(None)
+        };
+        let previous = neighbor(true)?;
+        let following = neighbor(false)?;
+        // A gap without a stable owner occurrence cannot separate two
+        // independent repairs. Do not guess across another edited window.
+        if (prior.is_some() && previous.is_none())
+            || (next_window.is_some() && following.is_none())
+        { return None; }
 
-    // Stage links locally: a failed lookup must leave the fallback
-    // chain merge untouched. A stable suffix keeps its existing link.
-    let mut patches = smallvec::SmallVec::<[(usize, Option<usize>); 8]>::new();
-    for (i, &(position, source)) in local.iter().enumerate() {
-        let next = local.get(i + 1);
-        if next.is_none() && following.is_some() { break; }
-        let unchanged = if let Some(source) = source {
-            let existing = old.get(source)?.next_for_entity;
-            match next {
-                None => existing.is_none(),
-                Some(&(_, Some(successor))) if !owners.relocates_identity(successor) =>
-                    existing == Some(old.identity(successor)?),
-                _ => false,
+        local.clear();
+        for rank in previous.into_iter()
+            .chain(old.range(window.clone()).enumerate()
+                .filter_map(|(offset, segment)| (segment.entity_id == entity).then_some(window.start + offset)))
+            .chain(following)
+        {
+            if let Some(mapped) = plan.retained_range(rank..rank.checked_add(1)?) {
+                local.push((mapped.start, Some(rank)));
+            } else {
+                retired = retired.checked_add(1)?;
             }
-        } else { false };
-        if !unchanged { patches.push((position, next.map(|&(rank, _)| rank))); }
+        }
+        let following_target = if let Some(rank) = following {
+            Some(plan.retained_range(rank..rank.checked_add(1)?)?.start)
+        } else { None };
+        while entering.peek().is_some_and(|&position|
+            following_target.is_none_or(|limit| position < limit))
+        {
+            local.push((entering.next()?, None));
+            added = added.checked_add(1)?;
+        }
+        local.sort_unstable_by_key(|&(position, _)| position);
+        if local.windows(2).any(|pair| pair[0].0 == pair[1].0) { return None; }
+        if let Some(rank) = previous
+            && local.first()?.1 != Some(rank) { return None; }
+        if let Some(rank) = following
+            && local.last()?.1 != Some(rank) { return None; }
+
+        if i == 0 {
+            first_target = Some(if previous.is_some() {
+                plan.retained_range(first..first.checked_add(1)?)?.start
+            } else { local.first()?.0 });
+        }
+        if next_window.is_none() {
+            last_target = Some(if following.is_some() {
+                plan.retained_range(last..last.checked_add(1)?)?.start
+            } else { local.last()?.0 });
+        }
+        for (i, &(position, source)) in local.iter().enumerate() {
+            let next = local.get(i + 1);
+            if next.is_none() && following.is_some() { break; }
+            let unchanged = if let Some(source) = source {
+                let existing = old.get(source)?.next_for_entity;
+                match next {
+                    None => existing.is_none(),
+                    Some(&(_, Some(successor))) if !owners.relocates_identity(successor) =>
+                        existing == Some(old.identity(successor)?),
+                    _ => false,
+                }
+            } else { false };
+            if !unchanged { patches.push((position, next.map(|&(rank, _)| rank))); }
+        }
     }
+    if entering.next().is_some() { return None; }
+    let len = entry.len.checked_sub(retired)?.checked_add(added)?;
+    // The bounded windows cannot retire this entire long chain.
+    if len == 0 { return None; }
+    let entry = Entry { first: first_target?, last: last_target?, len };
     links.try_reserve(patches.len()).ok()?;
     links.extend(patches);
-    Some(Some(Entry { first, last, len }))
+    Some(Some(entry))
 }
 
 /// Prepared structural fragment adoption. Scene operation coordinates are
@@ -370,9 +438,10 @@ impl<'a> SegmentSplice<'a> {
         let mut spans = Vec::new();
         let mut changes = FxHashMap::default();
         for range in fragments.edited_ranges(false) {
-            for (offset, segment) in old.retained_scene_segments.range(range.clone()).enumerate() {
-                let rank = range.start + offset;
-                touch_fragment(&mut changes, segment.entity_id, rank..rank + 1, true);
+            // Register the physical edit interval, not one window for
+            // each interleaved retired occurrence.
+            for segment in old.retained_scene_segments.range(range.clone()) {
+                touch_fragment(&mut changes, segment.entity_id, range.clone(), true);
             }
         }
         #[cfg(test)]
@@ -406,8 +475,13 @@ impl<'a> SegmentSplice<'a> {
             // A coordinate-only scene change does not affect the
             // fragment table's entity links. Only membership or a
             // physically cut page invalidates identities, not a shift.
-            if retained && owners.relocates_identity(source_index) {
-                touch_fragment(&mut changes, segment.entity_id, source_index..source_index + 1, true);
+            if retained {
+                // Use the authoritative cut interval. Registering each
+                // relocated slot separately would exhaust the window
+                // limit on a single interleaved physical page.
+                if let Some(cut) = owners.relocated_ranges(source_index..source_index + 1).next() {
+                    touch_fragment(&mut changes, segment.entity_id, cut.clone(), true);
+                }
             }
             if let Some(edit) = entering_edit {
                 touch_fragment(&mut changes, segment.entity_id, edit.clone(), false);
@@ -488,7 +562,7 @@ impl<'a> SegmentSplice<'a> {
                     continue;
                 }
                 if let Some(adopted) = adopt_local_chain(entity, entry, &old.retained_scene_segments,
-                    fragments, &owners, &change.old,
+                    fragments, &owners, change,
                     entering_positions.get(&entity).map_or(&[], |positions| positions.as_slice()),
                     &mut links)
                 {

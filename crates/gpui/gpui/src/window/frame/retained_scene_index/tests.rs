@@ -420,7 +420,7 @@ fn local_interleaved_fragment_edit_skips_stable_owner_chains() {
 }
 
 #[test]
-fn distant_interleaved_edits_fall_back_without_partial_links() {
+fn distant_interleaved_edits_skip_stable_gap() {
     const N: usize = 4096;
     let mut old = frame();
     let mut replacement = frame();
@@ -436,7 +436,7 @@ fn distant_interleaved_edits_fall_back_without_partial_links() {
     }
     let plan = RecordSplicePlan::new(N, 2, &[(100..101, 0..1), (3000..3001, 1..2)]).unwrap();
     let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
-    assert_eq!(candidate.retained_chain_visits, N / 2);
+    assert_eq!(candidate.retained_chain_visits, 0);
     let mut changed: Vec<_> = candidate.links.iter().map(|&(rank, _)| rank).collect();
     changed.sort_unstable();
     assert_eq!(changed, [98, 100, 2998, 3000]);
@@ -449,4 +449,105 @@ fn distant_interleaved_edits_fall_back_without_partial_links() {
         assert_eq!(entry.len(), expected.len());
         assert_eq!(entry.positions(&old.retained_scene_segments).collect::<Vec<_>>(), expected);
     }
+}
+
+#[test]
+fn interleaved_windows_with_one_shared_neighbor_publish_unique_links() {
+    const N: usize = 4096;
+    let mut old = frame();
+    let mut replacement = frame();
+    for rank in 0..N {
+        let mut item = segment(1 + (rank % 2) as u64, rank as f32);
+        item.scene_span = FragmentSceneSpan::Fixture(rank..rank + 1);
+        old.push_retained_scene_segment(item);
+    }
+    for rank in 0..2 {
+        let mut item = segment(1, rank as f32);
+        item.scene_span = FragmentSceneSpan::Fixture(rank..rank + 1);
+        replacement.push_retained_scene_segment(item);
+    }
+    let plan = RecordSplicePlan::new(N, 2, &[(100..101, 0..1), (104..105, 1..2)]).unwrap();
+    let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
+    assert_eq!(candidate.retained_chain_visits, 0);
+    let mut changed: Vec<_> = candidate.links.iter().map(|&(rank, _)| rank).collect();
+    changed.sort_unstable();
+    assert_eq!(changed, [98, 100, 102, 104]);
+    let _retired = candidate.adopt(&mut old, &mut replacement);
+    let entry = &old.retained_scene_index[&EntityId::from(1_u64)];
+    assert_eq!(entry.positions(&old.retained_scene_segments).collect::<Vec<_>>(),
+        (0..N).step_by(2).collect::<Vec<_>>());
+}
+
+#[test]
+fn fragment_change_windows_are_sorted_coalesced_and_bounded() {
+    let mut change = FragmentChange {
+        windows: Default::default(), old_changed: false, overflow: false,
+    };
+    for range in [100..101, 10..11, 11..12, 100..100, 50..50, 49..50] {
+        change.touch(range, true);
+    }
+    assert_eq!(change.windows.as_slice(), &[10..12, 49..50, 100..101]);
+    assert!(change.old_changed);
+    for rank in (200..).step_by(10).take(LOCAL_WINDOW_LIMIT) {
+        change.touch(rank..rank + 1, false);
+    }
+    assert!(change.overflow);
+    assert!(change.windows.is_empty());
+}
+
+#[test]
+fn disjoint_interleaved_variable_edits_share_stable_gap() {
+    const N: usize = 4096;
+    let mut old = frame();
+    let mut replacement = frame();
+    for rank in 0..N {
+        let mut item = segment(1 + (rank % 2) as u64, rank as f32);
+        item.scene_span = FragmentSceneSpan::Fixture(rank..rank + 1);
+        old.push_retained_scene_segment(item);
+    }
+    for (rank, entity) in [2, 1, 2, 1].into_iter().enumerate() {
+        let mut item = segment(entity, rank as f32);
+        item.scene_span = FragmentSceneSpan::Fixture(rank..rank + 1);
+        replacement.push_retained_scene_segment(item);
+    }
+    let plan = RecordSplicePlan::new(N, 4, &[(100..101, 0..3), (3000..3002, 3..4)]).unwrap();
+    let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
+    assert_eq!(candidate.retained_chain_visits, 0);
+    let _retired = candidate.adopt(&mut old, &mut replacement);
+    assert_eq!(old.retained_scene_segments.len(), N + 1);
+    for entity in [1_u64, 2] {
+        let owner = EntityId::from(entity);
+        let expected: Vec<_> = old.retained_scene_segments.iter().enumerate()
+            .filter_map(|(rank, segment)| (segment.entity_id == owner).then_some(rank)).collect();
+        let entry = &old.retained_scene_index[&owner];
+        assert_eq!(entry.len(), expected.len());
+        assert_eq!(entry.positions(&old.retained_scene_segments).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
+fn interleaved_windows_without_stable_gap_fall_back_atomically() {
+    const N: usize = 4096;
+    let mut old = frame();
+    let mut replacement = frame();
+    for rank in 0..N {
+        let mut item = segment(1 + (rank % 2) as u64, rank as f32);
+        item.scene_span = FragmentSceneSpan::Fixture(rank..rank + 1);
+        old.push_retained_scene_segment(item);
+    }
+    for rank in 0..2 {
+        let mut item = segment(1, rank as f32);
+        item.scene_span = FragmentSceneSpan::Fixture(rank..rank + 1);
+        replacement.push_retained_scene_segment(item);
+    }
+    let plan = RecordSplicePlan::new(N, 2, &[(100..101, 0..1), (102..103, 1..2)]).unwrap();
+    let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
+    assert_eq!(candidate.retained_chain_visits, N / 2);
+    let mut changed: Vec<_> = candidate.links.iter().map(|&(rank, _)| rank).collect();
+    changed.sort_unstable();
+    assert_eq!(changed, [98, 100, 102]);
+    let _retired = candidate.adopt(&mut old, &mut replacement);
+    let entry = &old.retained_scene_index[&EntityId::from(1_u64)];
+    assert_eq!(entry.positions(&old.retained_scene_segments).collect::<Vec<_>>(),
+        (0..N).step_by(2).collect::<Vec<_>>());
 }
