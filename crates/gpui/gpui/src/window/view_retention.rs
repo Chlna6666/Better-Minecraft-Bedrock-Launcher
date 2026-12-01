@@ -1117,6 +1117,10 @@ impl ViewEnvelope {
 }
 
 impl ViewCoverage {
+    pub(super) fn scene_range(&self, scene: &crate::scene::Scene) -> Option<Range<usize>> {
+        self.paint.scene_range(scene)
+    }
+
     pub(super) fn resolve(&self, old: &Frame, text: TextAccessContext<'_>) -> Option<ViewEnvelope> {
         Some(ViewEnvelope {
             pre: self.prepaint.resolve(&old.accessed_element_states, &old.hitboxes, &old.dispatch_tree, text)?,

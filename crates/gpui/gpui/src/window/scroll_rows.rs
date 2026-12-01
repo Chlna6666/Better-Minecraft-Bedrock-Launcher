@@ -191,10 +191,10 @@ impl UniformRowBuilder {
     }
 }
 
-/// Fixed CPU record topology is certified once per committed frame.
-/// Other position-only transactions preserve these slots and bounds.
+/// Native topology is owned by its captured scene interval. A boundary
+/// retires only certificates whose scene or owner dependencies changed.
 struct RowPlacementTopology {
-    epoch: u64,
+    scope: super::frame::FragmentSceneSpan,
     slots: Vec<RecordId>,
     damage_limit: Option<Bounds<crate::ScaledPixels>>,
 }
@@ -364,6 +364,7 @@ pub(super) struct RowPlacementCandidate {
     origins: Vec<(RowKey, Point<Pixels>)>,
     entity_damage: Vec<(usize, Bounds<crate::ScaledPixels>)>,
     proof: Rc<RowPlacementTopology>,
+    cache_topology: bool,
     pub(super) damage: Bounds<crate::ScaledPixels>,
 }
 
@@ -375,14 +376,13 @@ impl RowPlacementCandidate {
         for (fragment, bounds) in self.entity_damage {
             frame.retained_scene_segments[fragment].bounds = bounds;
         }
-        let topology_epoch = frame.scroll_rows.topology_epoch;
         let binding = frame.scroll_rows.row_placements.get_mut(&self.key)
             .expect("validated row binding");
         binding.sampled = self.sampled;
         binding.source_read = Some(StateRead::new(&self.version));
         binding.visible = self.visible;
-        if binding.proof.as_ref().is_none_or(|proof| proof.epoch != topology_epoch)
-            || self.proof.epoch != topology_epoch
+        if !self.cache_topology || binding.proof.as_ref().is_none_or(|proof|
+            !Rc::ptr_eq(proof, &self.proof))
         {
             for &id in &self.proof.slots {
                 let slot = frame.view_retention_records.position(id)
@@ -391,10 +391,7 @@ impl RowPlacementCandidate {
                     record.splice_safe = false;
                 }
             }
-            // A mixed boundary may have changed fragment bounds after
-            // this placement was prepared. Do not publish an old proof
-            // under the new topology epoch.
-            binding.proof = (self.proof.epoch == topology_epoch).then_some(self.proof);
+            binding.proof = self.cache_topology.then_some(self.proof);
         }
         frame.mounted_scroll_sources[self.mounted_source].acknowledge(&self.version);
     }
@@ -556,6 +553,25 @@ impl RowRunNode {
         Some(proof)
     }
 
+    /// Discover topology dependencies without revoking phase coverage.
+    /// A failed topology envelope is not a changed phase record.
+    fn visit_topology(
+        &self, skip: &mut impl FnMut(&Self) -> bool,
+        visit: &mut impl FnMut(RowRun) -> Option<()>,
+    ) -> Option<()> {
+        if skip(self) { return Some(()); }
+        match &self.kind {
+            RowRunKind::Leaf(runs) => {
+                for &run in runs { visit(run)?; }
+            }
+            RowRunKind::Branch(children) => {
+                children[0].visit_topology(skip, visit)?;
+                children[1].visit_topology(skip, visit)?;
+            }
+        }
+        Some(())
+    }
+
     /// Skip an entire native owner when its closed relative envelope
     /// survives. Changed membership slots are excluded before checking
     /// the certificate, not discovered by scanning sibling list IDs.
@@ -642,6 +658,16 @@ impl RowRuns {
             for (slot, run) in self.runs.iter().copied().enumerate() {
                 if changed.binary_search(&slot).is_err() { visit(run)?; }
             }
+            Some(())
+        }
+    }
+
+    fn visit_topology(&self, mut skip: impl FnMut(&RowRunNode) -> bool,
+        mut visit: impl FnMut(RowRun) -> Option<()>) -> Option<()> {
+        if let Some(root) = &self.native {
+            root.visit_topology(&mut skip, &mut visit)
+        } else {
+            for &run in &self.runs { visit(run)?; }
             Some(())
         }
     }
@@ -1181,7 +1207,6 @@ pub(super) struct ScrollRows {
     changed_rows: Vec<RowKey>,
     membership: RowRuns,
     row_placements: FxHashMap<u64, RowPlacementBinding>,
-    topology_epoch: u64,
     oldest_notification_epoch: Option<u64>,
     measurements: FxHashMap<GlobalElementId, (u64, Rc<RowMeasurement>)>,
     pub(super) enabled: bool,
@@ -1244,7 +1269,6 @@ impl ScrollRows {
         self.changed_rows.clear();
         self.membership.clear();
         self.row_placements.clear();
-        self.topology_epoch = 0;
         self.oldest_notification_epoch = None;
         self.measurements.clear();
         self.enabled = false;
@@ -1537,7 +1561,7 @@ struct BoundaryRowUpdate {
 
 struct BoundaryRowAdoption {
     bindings: Vec<(u64, usize, RowPlacementBinding)>,
-    invalidate_topology: bool,
+    invalidated_topologies: SmallVec<[u64; 4]>,
     moved_rows: Vec<(RowKey, Point<Pixels>)>,
     updates: Vec<BoundaryRowUpdate>,
     retired_keys: Vec<RowKey>,
@@ -1599,10 +1623,10 @@ impl BoundaryRowAdoption {
             old.membership.replace(membership_slot, key, binding.captured.clone());
             old.row_placements.insert(key, binding);
         }
-        if self.invalidate_topology {
-            // Revoke the existing certificates without visiting every
-            // sibling binding. The next affected placement revalidates.
-            old.topology_epoch = old.topology_epoch.wrapping_add(1);
+        for key in self.invalidated_topologies {
+            if let Some(binding) = old.row_placements.get_mut(&key) {
+                binding.proof = None;
+            }
         }
         old.changed_rows.clear();
         self.retired
@@ -1615,6 +1639,33 @@ impl BoundaryRowAdoption {
 struct RowBoundaryCoverage {
     phases: ViewCoverage,
     slots: Option<RecordSpan>,
+    // Bounds of actual row owners, not hashed list keys. This is a
+    // conservative exclusion test; a leaf checks the exact binding owner.
+    owners: (u64, u64),
+}
+
+struct TopologyMovement {
+    list: Option<u64>,
+    scene: Range<usize>,
+}
+
+struct TopologyChanges<'a> {
+    scene: &'a RecordSplicePlan,
+    moved: &'a [TopologyMovement],
+    // None means routes could not be authenticated. Never skip on it.
+    owners: Option<&'a [u64]>,
+}
+
+impl TopologyChanges<'_> {
+    fn preserves(&self, scope: Range<usize>, owners: (u64, u64), own_list: Option<u64>) -> bool {
+        let Some(changed) = self.owners else { return false; };
+        let at = changed.partition_point(|owner| *owner < owners.0);
+        if changed.get(at).is_some_and(|owner| *owner <= owners.1) { return false; }
+        self.scene.preserves_closed_coverage(scope.clone(), false)
+            && self.moved.iter().all(|movement|
+                (own_list.is_some() && movement.list == own_list)
+                || movement.scene.end <= scope.start || scope.end <= movement.scene.start)
+    }
 }
 
 impl RowBoundaryCoverage {
@@ -1626,8 +1677,11 @@ impl RowBoundaryCoverage {
     fn capture_runs(frame: &super::Frame, runs: &[RowRun], text: TextAccessContext<'_>) -> Option<Self> {
         let mut envelope = None;
         let mut slots: Option<Range<usize>> = None;
+        let mut owners = (u64::MAX, 0);
         for (run, row) in runs.iter().flat_map(|run| (run.start..run.end).map(move |row| (run, row))) {
             let record = frame.scroll_rows.rows.get(&(run.list, row))?;
+            let owner = record.context.owner.as_u64();
+            owners = (owners.0.min(owner), owners.1.max(owner));
             let pre = record.prepaint.records.resolve(&frame.accessed_element_states,
                 &frame.hitboxes, &frame.dispatch_tree, text)?;
             let paint = record.paint.resolve(frame.scene(), &frame.accessed_element_states,
@@ -1650,6 +1704,7 @@ impl RowBoundaryCoverage {
         }
         Some(Self {
             phases: ViewCoverage::capture(frame, text, envelope?)?,
+            owners,
             slots: match slots {
                 Some(range) => Some(RecordSpan::capture(&frame.view_retention_records, range)?),
                 None => None,
@@ -1670,7 +1725,13 @@ impl RowBoundaryCoverage {
             (Some(span), None) | (None, Some(span)) => Some(span.clone()),
             (None, None) => None,
         };
-        Some(Self { phases: ViewCoverage::capture(frame, text, envelope?)?, slots })
+        Some(Self { phases: ViewCoverage::capture(frame, text, envelope?)?, slots,
+            owners: (left.owners.0.min(right.owners.0), left.owners.1.max(right.owners.1)) })
+    }
+
+    fn preserves_topology(&self, frame: &super::Frame, changes: &TopologyChanges<'_>) -> bool {
+        self.phases.scene_range(frame.scene()).is_some_and(|scope|
+            changes.preserves(scope, self.owners, None))
     }
 
     fn preserved(&self, old: &super::Frame, candidate: &super::frame::BoundaryRecordCandidate<'_>,
@@ -2849,7 +2910,60 @@ impl Window {
         // The native dispatch splice preserves retained edges and node
         // identities. Sibling phase validation below proves the row
         // forest itself survives; no independent builder scan is needed.
-        let invalidate_topology = structural_leaf || !stable_rows.is_empty() || !moves.is_empty();
+        // Route changes carry both the retired and entering ancestor
+        // paths. Scene edits and moved fragment bounds are checked in
+        // committed coordinates, before any native owner is adopted.
+        let mut invalidated_topologies = SmallVec::<[u64; 4]>::new();
+        if structural_leaf || !stable_rows.is_empty() || !moves.is_empty() {
+            let mut affected = SmallVec::<[u64; 8]>::new();
+            let routes_known = candidate.dispatch.visit_changed_view_ancestors(
+                &old.dispatch_tree, |owner| affected.push(owner.as_u64())).is_some();
+            affected.sort_unstable();
+            affected.dedup();
+            let moved: SmallVec<[TopologyMovement; 4]> = stable_rows.iter()
+                .map(|row| TopologyMovement { list: Some(row.key), scene: row.scene_span.clone() })
+                .chain(moves.iter().map(|movement| TopologyMovement {
+                    list: None, scene: movement.scene_span(),
+                }))
+                // A structural leaf transaction may also move retained
+                // leaf fragment bounds outside its entered/exited gaps.
+                // Its complete old captured domain owns those writes.
+                .chain(boundaries.iter().filter(|boundary| boundary.leaf_slots.is_some())
+                    .map(|boundary| TopologyMovement {
+                        list: Some(boundary.key), scene: boundary.scene.clone(),
+                    })).collect();
+            let changes = TopologyChanges { scene: &scene, moved: &moved,
+                owners: routes_known.then_some(affected.as_slice()) };
+            old.scroll_rows.membership.visit_topology(
+                // Do not certify cold row records just for topology.
+                // Missing aggregates descend to existing binding proofs.
+                |node| node.coverage.borrow().as_ref().is_some_and(|proof|
+                    proof.preserves_topology(old, &changes)),
+                |run| {
+                    if let Some(binding) = old.scroll_rows.row_placements.get(&run.list)
+                        && let Some(proof) = &binding.proof
+                    {
+                        let owner = binding.owner.as_u64();
+                        if !proof.scope.resolve(old.scene()).is_some_and(|scope|
+                            changes.preserves(scope, (owner, owner), Some(run.list)))
+                        {
+                            invalidated_topologies.push(run.list);
+                        }
+                    }
+                    Some(())
+                })?;
+            invalidated_topologies.sort_unstable();
+            invalidated_topologies.dedup();
+            // A stable row's own moving leaf fragments were excluded
+            // from its damage limit at admission. Other moves and
+            // structural edits can revoke that certificate before
+            // publication. A replaced binding already has no proof.
+            for row in &mut stable_rows {
+                let owner = row.owner.as_u64();
+                row.cache_topology &= changes.preserves(row.scene_span.clone(),
+                    (owner, owner), Some(row.key));
+            }
+        }
         let mut changed_slots: SmallVec<[usize; 4]> = bindings.iter()
             .map(|(_, slot, _)| *slot).collect();
         changed_slots.sort_unstable();
@@ -2909,7 +3023,7 @@ impl Window {
             });
         }
         let rows = BoundaryRowAdoption {
-            bindings, invalidate_topology, moved_rows, updates, retired_keys, retired,
+            bindings, invalidated_topologies, moved_rows, updates, retired_keys, retired,
         };
         self.rendered_frame.scroll_rows.rows.try_reserve(entered_count).ok()?;
         if !self.global_ids.borrow().can_finish_partial_frame()
@@ -3860,9 +3974,16 @@ impl Window {
         // Retained view records must be fixed enclosing views. Do not
         // translate nested view/layout records or widen existing fragment
         // bounds in this initial transaction.
-        let proof = if let Some(proof) = binding.proof.as_ref()
-            .filter(|proof| proof.epoch == rows.topology_epoch)
-        {
+        let cached = binding.proof.as_ref().filter(|proof| {
+            proof.scope.resolve(&paint.scene) == Some(first..end)
+                // A structural cut can relocate an enclosing slot
+                // even when the row's own scene interval is unchanged.
+                && proof.slots.iter().all(|&id| frame.view_retention_records.resolve(id)
+                    .is_some_and(|(_, slot)| slot.record.is_some()))
+        });
+        let cache_topology = cached.is_some() || rows.membership.single_run(key)
+            .is_some_and(|(_, run)| run.start == binding.captured.start && run.end == binding.captured.end);
+        let proof = if let Some(proof) = cached {
             Rc::clone(proof)
         } else {
             let mut slots = Vec::new();
@@ -3895,14 +4016,16 @@ impl Window {
                     damage_limit = Some(damage_limit.map_or(segment.bounds, |limit| limit.intersect(&segment.bounds)));
                 }
             }
-            Rc::new(RowPlacementTopology { epoch: rows.topology_epoch, slots, damage_limit })
+            let scope = super::frame::FragmentSceneSpan::capture(&paint.scene, first..end)
+                .ok_or(Outcome::NestedRetention)?;
+            Rc::new(RowPlacementTopology { scope, slots, damage_limit })
         };
         if proof.damage_limit.is_some_and(|limit| limit.intersect(&damage) != damage) {
             return Err(Outcome::Damage);
         }
         Ok(RowPlacementCandidate {
             key, sample_read: StateRead::new(&version), version, sampled, visible, owner, mounted_source,
-            placements, origins, entity_damage, proof, damage, input_moves, stale_input, scene_span: first..end,
+            placements, origins, entity_damage, proof, cache_topology, damage, input_moves, stale_input, scene_span: first..end,
         })
     }
 
@@ -4761,6 +4884,26 @@ mod scoped_row_tests {
                 proof.preserved(&old, &candidate, &maps, text, Some((&structure, &slots))).is_some())
         }, &mut |_| panic!("stable native group must not enumerate row records")).unwrap();
         assert_eq!(certified, 1);
+        let owners = [100_000];
+        let changes = TopologyChanges { scene: &scene, moved: &[], owners: Some(&owners) };
+        let mut visited_groups = 0;
+        aggregate.visit_topology(&mut |node| {
+            visited_groups += 1;
+            node.coverage.borrow().as_ref().is_some_and(|proof|
+                proof.preserves_topology(&old, &changes))
+        }, &mut |_| panic!("disjoint topology must keep the entire native group")).unwrap();
+        assert_eq!(visited_groups, 1);
+        let affected = [1];
+        let changes = TopologyChanges { scene: &scene, moved: &[], owners: Some(&affected) };
+        let mut invalidated = 0;
+        aggregate.visit_topology(&mut |node| node.coverage.borrow().as_ref().is_some_and(|proof|
+            proof.preserves_topology(&old, &changes)), &mut |_| {
+            invalidated += 1;
+            Some(())
+        }).unwrap();
+        assert_eq!(invalidated, groups.len());
+        // A topology query must not discard the phase certificates.
+        assert!(aggregate.coverage.borrow().is_some());
         old.scroll_rows.rows = saved_rows;
         let record = &old.scroll_rows.rows[&(LIST, ROWS-1)];
         let prepaint = record.prepaint.records.resolve(&old.accessed_element_states,
@@ -4939,6 +5082,26 @@ mod scoped_row_tests {
         assert_eq!(siblings.len(), 4095);
         assert!(siblings.iter().all(|run| run.list != 3 && run.list != 4096));
         assert_eq!(siblings.iter().filter(|run| run.list == 7).count(), 2);
+    }
+
+    #[test]
+    fn native_topology_changes_exclude_disjoint_scene_and_exact_owners() {
+        let scene = RecordSplicePlan::new(1000, 3, &[(500..501, 0..3)]).unwrap();
+        let owners = [17, 42];
+        let moved = [TopologyMovement { list: Some(5), scene: 700..710 },
+            TopologyMovement { list: None, scene: 900..910 }];
+        let changes = TopologyChanges { scene: &scene, moved: &moved, owners: Some(&owners) };
+        assert!(changes.preserves(20..30, (1, 10), None));
+        assert!(changes.preserves(800..810, (43, 99), None));
+        assert!(!changes.preserves(20..30, (17, 17), None));
+        assert!(!changes.preserves(20..30, (16, 43), None));
+        assert!(!changes.preserves(499..500, (1, 10), None));
+        assert!(!changes.preserves(705..720, (1, 10), None));
+        assert!(changes.preserves(705..720, (1, 10), Some(5)));
+        assert!(!changes.preserves(705..720, (1, 10), Some(6)));
+        assert!(!changes.preserves(905..920, (1, 10), Some(5)));
+        let unknown = TopologyChanges { scene: &scene, moved: &[], owners: None };
+        assert!(!unknown.preserves(20..30, (1, 10), None));
     }
 
     #[test]

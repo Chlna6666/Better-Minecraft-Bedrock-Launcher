@@ -371,6 +371,28 @@ impl PreparedDispatch {
     /// the committed tree until the delta has been adopted.
     pub(crate) fn tree(&self) -> &DispatchTree { &self.tree }
 
+    /// The candidate route table contains only entering routes. Walk
+    /// actual parent edges in each native source, not a rebuilt map of
+    /// all stable views. A shadowed route cannot exclude any owner.
+    pub(crate) fn visit_changed_view_ancestors(
+        &self, old: &DispatchTree, mut visit: impl FnMut(EntityId),
+    ) -> Option<()> {
+        if old.view_routes_may_shadow || self.tree.view_routes_may_shadow { return None; }
+        for &owner in &self.retired_views {
+            let node = old.view_node_id(owner)?;
+            for node in std::iter::successors(Some(node), |node| old.parent(*node)) {
+                if let Some(owner) = old.node(node).view_id { visit(owner); }
+            }
+        }
+        for &owner in self.tree.view_node_ids.keys() {
+            let node = self.tree.view_node_id(owner)?;
+            for node in std::iter::successors(Some(node), |node| self.tree.parent(*node)) {
+                if let Some(owner) = self.tree.node(node).view_id { visit(owner); }
+            }
+        }
+        Some(())
+    }
+
     pub(crate) fn adopt(mut self, old: &mut DispatchTree) -> DispatchTree {
         let mut focus = std::mem::take(&mut old.focusable_node_ids);
         let mut views = std::mem::take(&mut old.view_node_ids);
@@ -1155,6 +1177,16 @@ mod retained_dispatch_replay_tests {
 
         let plan = RecordSplicePlan::new(5, 6, &[(2..3, 2..4), (4..5, 5..6)]).unwrap();
         let attachments = [(Some(left_anchor), left_parent), (Some(right_anchor), right_parent)];
+        let candidate = old.prepare_spliced_forests(&fresh, &plan, &attachments).unwrap();
+        let mut affected = Vec::new();
+        candidate.visit_changed_view_ancestors(&old, |owner| affected.push(owner.as_u64())).unwrap();
+        affected.sort_unstable();
+        affected.dedup();
+        assert_eq!(affected, [11, 12, 13, 14, 15]);
+        // Candidate routes are sparse; the retained ancestor owners
+        // above come from native parent edges, not a full route map.
+        assert_eq!(candidate.tree.view_node_ids.len(), 2);
+        drop(candidate);
         let result = old.with_spliced_forests(&fresh, &plan, &attachments).unwrap();
         assert_eq!(result.len(), 6);
         assert_eq!(result.view_path(entered_left).as_slice(), &[left, entered_left]);

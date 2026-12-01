@@ -277,6 +277,8 @@ pub(super) struct BoundaryScrollMove {
 impl BoundaryScrollMove {
     pub(super) fn mounted_source(&self) -> usize { self.member.mounted_source }
 
+    pub(super) fn scene_span(&self) -> Range<usize> { self.member.marker..self.member.marker + 1 }
+
     pub(super) fn damage(&self) -> Bounds<crate::ScaledPixels> { self.member.damage }
 
     pub(super) fn disjoint_from(
