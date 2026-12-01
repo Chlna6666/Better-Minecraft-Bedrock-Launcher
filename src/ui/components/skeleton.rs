@@ -20,6 +20,30 @@ pub fn skeleton_count(window_height: Pixels, pitch: f32, page_size: usize) -> us
     ((height / pitch.max(1.)).ceil() as usize).max(1).min(page_size)
 }
 
+/// Build a bounded placeholder sequence from a consumer's own layout shell.
+/// No data model, measurement cache or virtual-list implementation is added.
+pub fn rows<E: IntoElement>(
+    viewport_height: Pixels,
+    pitch: f32,
+    page_size: usize,
+    build: impl FnMut(usize) -> E,
+) -> impl Iterator<Item = E> {
+    (0..skeleton_count(viewport_height, pitch, page_size)).map(build)
+}
+
+/// Compose text placeholders from width/height pairs using native layout.
+pub fn text_lines(
+    colors: &ThemeColors,
+    lines: &[(f32, f32)],
+    gap: Pixels,
+) -> Div {
+    div().w_full().min_w(px(0.)).overflow_hidden().flex().flex_col().gap(gap)
+        .children(lines.iter().map(|&(width, height)| {
+            static_block(px(width), px(height), px(4.), colors.text_secondary, 0.10)
+                .max_w(relative(1.))
+        }))
+}
+
 /// Only text placeholders pulse; thumbnails and action slots remain static.
 pub fn skeleton_text(id: SharedString, content: Div) -> AnyElement {
     if crate::core::ui_prefs::reduced_motion() {
@@ -37,47 +61,6 @@ pub fn skeleton_text(id: SharedString, content: Div) -> AnyElement {
         .into_any_element()
 }
 
-pub fn pulse_block(
-    id: SharedString,
-    width: Pixels,
-    height: Pixels,
-    radius: Pixels,
-    color: Hsla,
-    min_alpha: f32,
-    max_alpha: f32,
-    phase: f32,
-) -> AnyElement {
-    if crate::core::ui_prefs::reduced_motion() {
-        return static_block(width, height, radius, color, max_alpha).into_any_element();
-    }
-    let base_opacity = if max_alpha > f32::EPSILON {
-        (min_alpha / max_alpha).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
-    div()
-        .w(width)
-        .h(height)
-        .rounded(radius)
-        .bg(Hsla {
-            a: max_alpha,
-            ..color
-        })
-        .with_visual_animation(
-            id,
-            Animation::new(Duration::from_millis(1050))
-                .repeat()
-                .with_easing(move |t| {
-                    let p = (t + phase).fract();
-                    (0.5 - 0.5 * (TAU * p).cos()).clamp(0.0, 1.0)
-                })
-                .with_property(AnimationProperty::opacity(base_opacity, 1.0)),
-        )
-        .expect("animation declares presentation properties")
-        .into_any_element()
-}
-
 /// Static placeholders use the final catalog row geometry and do not drive
 /// animation frames while network IO is pending.
 pub fn catalog_skeleton_row(colors: &ThemeColors) -> Div {
@@ -86,8 +69,8 @@ pub fn catalog_skeleton_row(colors: &ThemeColors) -> Div {
         .rounded(px(8.)).bg(Hsla { a: 0.35, ..colors.surface })
         .flex().items_center().gap(px(12.))
         .child(block(34., 34.))
-        .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(6.))
-            .child(block(132., 13.)).child(block(230., 9.)).child(block(176., 9.)))
+        .child(div().flex_1().min_w(px(0.)).child(
+            text_lines(colors, &[(132., 13.), (230., 9.), (176., 9.)], px(6.))))
         .child(block(64., 30.))
 }
 

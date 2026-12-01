@@ -92,6 +92,7 @@ struct ParseState {
     emphasis_depth: usize,
     strike_depth: usize,
     active_link: Option<String>,
+    image: Option<(String, String)>,
     table_rows: Vec<Vec<Vec<Span>>>,
     table_row: Vec<Vec<Span>>,
     table_cell: Option<Vec<Span>>,
@@ -207,6 +208,9 @@ fn start_tag(tag: Tag<'_>, state: &mut ParseState) {
         Tag::Link { dest_url, .. } => {
             state.active_link = Some(dest_url.to_string());
         }
+        Tag::Image { dest_url, .. } => {
+            state.image = Some((dest_url.to_string(), String::new()));
+        }
         Tag::CodeBlock(kind) => {
             state.code_block_content.clear();
             state.code_block_language = Some(match kind {
@@ -296,6 +300,15 @@ fn end_tag(tag_end: TagEnd, state: &mut ParseState, blocks: &mut Vec<Block>) {
         TagEnd::Link => {
             state.active_link = None;
         }
+        TagEnd::Image => {
+            if let Some((destination, alt)) = state.image.take() {
+                let link = state.active_link.clone().or(Some(destination));
+                let text = if alt.is_empty() { "[Image]".to_owned() } else { format!("[{alt}]") };
+                if let Some(spans) = active_spans_mut(state) {
+                    push_span(spans, &text, Style { link, ..Style::default() });
+                }
+            }
+        }
         TagEnd::CodeBlock => {
             let language = state.code_block_language.take();
             let code = std::mem::take(&mut state.code_block_content);
@@ -316,6 +329,10 @@ fn end_tag(tag_end: TagEnd, state: &mut ParseState, blocks: &mut Vec<Block>) {
 }
 
 fn push_text(text: &str, state: &mut ParseState, is_inline_code: bool) {
+    if let Some((_, alt)) = state.image.as_mut() {
+        alt.push_str(text);
+        return;
+    }
     if state.code_block_language.is_some() {
         state.code_block_content.push_str(text);
         return;
@@ -910,6 +927,14 @@ mod tests {
         assert_eq!(rows[1], Item { block: 1, list_item: Some(0) });
         assert_eq!(rows[2], Item { block: 1, list_item: Some(1) });
         assert_eq!(rows[3], Item { block: 2, list_item: None });
+    }
+
+    #[test]
+    fn image_alt_text_preserves_destination_without_loading_remote_content() {
+        let document = parse_document("![Screenshot](https://example.com/mod.png)");
+        let Block::Paragraph { spans } = &document.blocks[0] else { panic!("expected paragraph"); };
+        assert_eq!(spans[0].text, "[Screenshot]");
+        assert_eq!(spans[0].style.link.as_deref(), Some("https://example.com/mod.png"));
     }
 
     #[test]

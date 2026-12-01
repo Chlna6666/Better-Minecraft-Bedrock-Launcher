@@ -1,7 +1,7 @@
 use crate::ui::theme::ThemeColors;
 use crate::ui::views::download::state::{DownloadPageState, DownloadTab};
 use gpui::*;
-use crate::ui::components::skeleton::{pulse_block, static_block};
+use crate::ui::components::skeleton::{skeleton_text, static_block, text_lines};
 
 const MOD_CARD_HEIGHT: f32 = 160.0;
 
@@ -37,150 +37,29 @@ mod tests {
 fn render_mod_loading(colors: &ThemeColors, viewport_height: Pixels) -> Div {
     let rows = visible_count(viewport_height, MOD_CARD_HEIGHT + 16.0, 2, 4);
     let card_count = (rows * 3).clamp(6, 12);
-    let cards = (0..card_count)
-        .map(|card| {
-            let phase = (card % 3) as f32 * 0.08 + (card / 3) as f32 * 0.025;
-            let id = |name: &str| SharedString::from(format!("mod-loading-{card}-{name}"));
-            div()
-                .w(px(320.0))
-                .flex_grow()
-                .min_h(px(MOD_CARD_HEIGHT))
-                .rounded(px(crate::ui::theme::tokens::radius::MD))
-                .border_1()
-                .border_color(Hsla {
-                    a: 0.18,
-                    ..colors.border
-                })
-                .bg(Hsla {
-                    a: 0.45,
-                    ..colors.surface
-                })
-                .p(px(14.0))
-                .flex()
-                .flex_col()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap(px(12.0))
-                                .child(pulse_block(
-                                    id("avatar"),
-                                    px(48.0),
-                                    px(48.0),
-                                    px(crate::ui::theme::tokens::radius::SM),
-                                    colors.accent,
-                                    0.05,
-                                    0.16,
-                                    phase,
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(5.0))
-                                        .child(pulse_block(
-                                            id("name"),
-                                            px(168.0),
-                                            px(14.0),
-                                            px(crate::ui::theme::tokens::radius::FULL),
-                                            colors.text_secondary,
-                                            0.05,
-                                            0.17,
-                                            phase + 0.06,
-                                        ))
-                                        .child(pulse_block(
-                                            id("package"),
-                                            px(118.0),
-                                            px(10.0),
-                                            px(crate::ui::theme::tokens::radius::FULL),
-                                            colors.text_secondary,
-                                            0.04,
-                                            0.13,
-                                            phase + 0.12,
-                                        )),
-                                ),
-                        )
-                        .child(pulse_block(
-                            id("desc-a"),
-                            px(250.0),
-                            px(10.0),
-                            px(crate::ui::theme::tokens::radius::FULL),
-                            colors.text_secondary,
-                            0.04,
-                            0.12,
-                            phase + 0.18,
-                        ))
-                        .child(pulse_block(
-                            id("desc-b"),
-                            px(205.0),
-                            px(10.0),
-                            px(crate::ui::theme::tokens::radius::FULL),
-                            colors.text_secondary,
-                            0.04,
-                            0.12,
-                            phase + 0.22,
-                        )),
-                )
-                .child(
-                    div()
-                        .pt(px(8.0))
-                        .border_t_1()
-                        .border_color(Hsla {
-                            a: 0.06,
-                            ..colors.border
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(pulse_block(
-                                    id("version"),
-                                    px(54.0),
-                                    px(18.0),
-                                    px(crate::ui::theme::tokens::radius::XS),
-                                    colors.accent,
-                                    0.05,
-                                    0.14,
-                                    phase + 0.28,
-                                ))
-                                .child(pulse_block(
-                                    id("stars"),
-                                    px(42.0),
-                                    px(10.0),
-                                    px(crate::ui::theme::tokens::radius::FULL),
-                                    colors.text_secondary,
-                                    0.04,
-                                    0.12,
-                                    phase + 0.32,
-                                )),
-                        )
-                        .child(pulse_block(
-                            id("detail"),
-                            px(68.0),
-                            px(28.0),
-                            px(crate::ui::theme::tokens::radius::SM),
-                            colors.accent,
-                            0.05,
-                            0.15,
-                            phase + 0.36,
-                        )),
-                )
-                .into_any_element()
-        })
-        .collect::<Vec<_>>();
+    let cards = (0..card_count).map(|card| {
+        use crate::ui::theme::tokens::radius;
+        let block = |width, height, radius| {
+            static_block(px(width), px(height), px(radius), colors.text_secondary, 0.10)
+        };
+        div().w(px(320.)).flex_grow().min_h(px(MOD_CARD_HEIGHT))
+            .rounded(px(radius::MD))
+            .border_1().border_color(Hsla { a: 0.18, ..colors.border })
+            .bg(Hsla { a: 0.45, ..colors.surface })
+            .p(px(14.)).flex().flex_col().justify_between().gap(px(12.))
+            .child(div().flex().items_start().gap(px(12.))
+                .child(block(48., 48., radius::SM).flex_none())
+                .child(div().flex_1().min_w(px(0.)).child(skeleton_text(
+                    SharedString::from(format!("native-mod-skeleton-text-{card}")),
+                    text_lines(colors, &[(168., 14.), (118., 10.), (250., 10.), (205., 10.)], px(6.)),
+                ))))
+            .child(div().pt(px(8.)).border_t_1().border_color(Hsla { a: 0.06, ..colors.border })
+                .flex().items_center().justify_between()
+                .child(div().flex().items_center().gap(px(8.))
+                    .child(block(54., 18., radius::XS))
+                    .child(block(42., 10., radius::FULL)))
+                .child(block(68., 28., radius::SM)))
+    });
 
     div()
         .size_full()

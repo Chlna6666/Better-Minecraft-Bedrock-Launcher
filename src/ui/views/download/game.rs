@@ -321,14 +321,13 @@ fn render_loading_placeholder(
     state: &DownloadPageState,
     window_height: Pixels,
 ) -> Div {
-    use crate::ui::components::skeleton::{skeleton_count, skeleton_text, static_block};
+    use crate::ui::components::skeleton::{rows, skeleton_text, static_block};
     use crate::ui::theme::tokens::radius;
 
     let bar = |width, height| {
         static_block(px(width), px(height), px(radius::FULL), colors.text_secondary, 0.10)
     };
-    let rows = (0..skeleton_count(window_height, GAME_ROW_PITCH_PX, state.page_size.max(1) as usize))
-        .map(|row| {
+    let rows = rows(window_height, GAME_ROW_PITCH_PX, state.page_size.max(1) as usize, |row| {
             div()
                 .w_full()
                 .h(px(GAME_ROW_PITCH_PX))

@@ -370,12 +370,6 @@ pub(crate) fn render_aligned_placeholder(
     state: &DownloadPageState,
     window_height: Pixels,
 ) -> Div {
-    let skeleton_count = crate::ui::components::skeleton::skeleton_count(
-        window_height,
-        super::RESULT_CARD_PITCH_PX,
-        state.curseforge_page_size.max(1) as usize,
-    );
-
     div()
         .size_full()
         .min_h(px(0.))
@@ -385,5 +379,10 @@ pub(crate) fn render_aligned_placeholder(
         .py(px(12.))
         .flex()
         .flex_col()
-        .children((0..skeleton_count).map(|row| skeleton_row(colors, row).into_any_element()))
+        .children(crate::ui::components::skeleton::rows(
+            window_height,
+            super::RESULT_CARD_PITCH_PX,
+            state.curseforge_page_size.max(1) as usize,
+            |row| skeleton_row(colors, row),
+        ))
 }

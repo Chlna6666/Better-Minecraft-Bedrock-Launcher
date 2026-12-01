@@ -202,8 +202,7 @@ fn catalog_row_shell(colors: &ThemeColors) -> Div {
 }
 
 fn render_loading_state(colors: &ThemeColors, state: &DownloadPageState, window_height: Pixels) -> Div {
-    use crate::ui::components::skeleton::{skeleton_count, skeleton_text, static_block};
-    let count = skeleton_count(window_height, ROW_HEIGHT, state.levilauncher_page_size.max(1));
+    use crate::ui::components::skeleton::{rows, skeleton_text, static_block, text_lines};
     let block = |width, height| static_block(px(width), px(height), px(4.), colors.text_secondary, 0.10);
     let column = |width, placeholder| div().w(px(width)).flex_none().flex().justify_end()
         .child(block(placeholder, 10.));
@@ -211,16 +210,13 @@ fn render_loading_state(colors: &ThemeColors, state: &DownloadPageState, window_
         .child(render_filters(colors, state, None))
         .child(render_list_header(colors, state))
         .child(div().flex_1().min_h(px(0.)).overflow_hidden().flex().flex_col()
-            .children((0..count).map(|index| {
+            .children(rows(window_height, ROW_HEIGHT, state.levilauncher_page_size.max(1), |index| {
                 catalog_row_shell(colors)
                     .child(div().flex_1().min_w(px(0.)).flex().items_center().gap(px(10.))
                         .child(block(40., 40.).flex_none())
                         .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(
                             skeleton_text(SharedString::from(format!("levilamina-skeleton-text-{index}")),
-                                div().w_full().flex().flex_col().gap(px(6.))
-                                    .child(block(144., 13.).max_w(relative(1.)))
-                                    .child(block(220., 10.).max_w(relative(1.)))
-                                    .child(block(290., 10.).max_w(relative(1.))))
+                                text_lines(colors, &[(144., 13.), (220., 10.), (290., 10.)], px(6.)))
                         )))
                     .child(column(STARS_WIDTH, 36.))
                     .child(column(DOWNLOADS_WIDTH, 48.))
