@@ -7,6 +7,7 @@ use smallvec::SmallVec;
 pub(crate) use crate::StateVersion;
 use std::{
     cell::{Ref, RefCell, RefMut},
+    num::NonZeroUsize,
     ops::{Deref, DerefMut},
 };
 
@@ -362,8 +363,12 @@ pub(super) type PreviousMountedRoutes<'a> = (
 #[derive(Clone, Copy)]
 struct RouteChange {
     ordinal: usize,
-    old: Option<usize>,
+    old: Option<NonZeroUsize>,
     new: usize,
+}
+
+impl RouteChange {
+    fn old_id(self) -> Option<usize> { self.old.map(NonZeroUsize::get) }
 }
 
 #[derive(Clone, Copy)]
@@ -397,9 +402,9 @@ pub(super) struct MountedScrollRegistration {
     observed: usize,
     changes: SmallVec<[RouteChange; 2]>,
     // Only different snapshots need a new status probe. Identical reads
-    // inherit the committed dirty set and its bounded mutation history.
+    // inherit the committed dirty identities and bounded mutation history.
     cursor: Option<StateMutationCursor>,
-    dirty_reads: SmallVec<[usize; 2]>,
+    dirty_states: SmallVec<[usize; 2]>,
 }
 
 impl MountedScrollRegistration {
@@ -444,7 +449,7 @@ impl MountedScrollRegistration {
         let mut added = 0;
         let mut first_added = None;
         for change in &self.changes {
-            if change.old == Some(id) { removed += 1; }
+            if change.old_id() == Some(id) { removed += 1; }
             if change.new == id {
                 added += 1;
                 first_added = Some(change.ordinal);
@@ -457,7 +462,7 @@ impl MountedScrollRegistration {
             1 => {
                 let index = first_added
                     .or_else(|| routes.iter().copied().find(|&rank| !self.changes.iter()
-                        .any(|change| change.ordinal == rank && change.old == Some(id))))
+                        .any(|change| change.ordinal == rank && change.old_id() == Some(id))))
                     .expect("authenticated singleton");
                 ObservedRoute::Single(index)
             }
@@ -470,7 +475,7 @@ impl MountedScrollRegistration {
         self.borrowing = false;
         self.changes.clear();
         self.cursor = None;
-        self.dirty_reads.clear();
+        self.dirty_states.clear();
         for (rank, source) in sources[..self.observed].iter().enumerate() {
             self.routes.append(source.read.id(), rank);
         }
@@ -496,15 +501,19 @@ impl MountedScrollRegistration {
         if self.cursor.is_some() {
             if previous.and_then(|(_, _, cursor)| cursor) != self.cursor {
                 self.cursor = None;
-                self.dirty_reads.clear();
+                self.dirty_states.clear();
             } else if old_read != Some(&sources[index].read) && !sources[index].unchanged() {
                 // A carried snapshot may already be stale before the old
                 // cursor, including a different version of the same state.
-                if self.dirty_reads.len() == ROUTE_DELTA_LIMIT {
-                    self.cursor = None;
-                    self.dirty_reads.clear();
-                } else {
-                    self.dirty_reads.push(index);
+                // One state may own many stale snapshots. Budget the
+                // distinct identities, not their current frame positions.
+                if !self.dirty_states.contains(&key.1) {
+                    if self.dirty_states.len() == ROUTE_DELTA_LIMIT {
+                        self.cursor = None;
+                        self.dirty_states.clear();
+                    } else {
+                        self.dirty_states.push(key.1);
+                    }
                 }
             }
         }
@@ -523,7 +532,11 @@ impl MountedScrollRegistration {
         }
         if self.borrowing {
             if old_id != Some(key.1) {
-                self.changes.push(RouteChange { ordinal: index, old: old_id, new: key.1 });
+                self.changes.push(RouteChange {
+                    ordinal: index,
+                    old: old_id.map(|id| NonZeroUsize::new(id).expect("nonzero state identity")),
+                    new: key.1,
+                });
             }
         } else { self.routes.append(key.1, index); }
         self.observed += 1;
@@ -648,7 +661,8 @@ pub(super) struct MountedScrollRouting {
     index: MountedStateRoutes,
     index_authenticated: bool,
     cursor: Option<StateMutationCursor>,
-    dirty: SmallVec<[usize; 4]>,
+    // Persistent dirty state identities; ordinal projection is call-local.
+    dirty_states: SmallVec<[usize; 4]>,
     validation: StateReadValidation,
     exact_bindings: bool,
 }
@@ -672,24 +686,19 @@ impl MountedScrollRouting {
         }
         self.index_authenticated = false;
         self.exact_bindings = false;
-        if preserve_cursor {
-            // Dirty ordinals are sorted. Retire only the invalid suffix,
-            // without visiting the surviving dirty entries.
-            if self.dirty.last().is_some_and(|&ordinal| ordinal >= source_count) {
-                let live = self.dirty.partition_point(|&ordinal| ordinal < source_count);
-                self.dirty.truncate(live);
-            }
-        } else {
+        if !preserve_cursor {
             self.cursor = None;
-            self.dirty.clear();
+            self.dirty_states.clear();
         }
+        // Dirty identities do not move with source ranks. Retired states
+        // are pruned against the adopted directory during the next poll.
         self.validation = Default::default();
         // Keep ordinary frame churn allocation-free, but release capacity
         // inherited from a much larger previous page.
         let target = source_count.max(Self::SPARSE_THRESHOLD);
         self.index.trim(target);
-        if self.dirty.capacity() > target.saturating_mul(4) {
-            self.dirty.shrink_to_fit();
+        if self.dirty_states.capacity() > target.saturating_mul(4) {
+            self.dirty_states.shrink_to_fit();
         }
     }
 
@@ -732,7 +741,7 @@ impl MountedScrollRouting {
                 self.index.remove(previous[ordinal].read.id(), ordinal);
             }
             for change in &registration.changes {
-                if let Some(old) = change.old {
+                if let Some(old) = change.old_id() {
                     self.index.remove(old, change.ordinal);
                 }
             }
@@ -743,17 +752,17 @@ impl MountedScrollRouting {
         }
         // Directory identity and read-version coverage are independent.
         // Keep the old cursor only when every candidate read was observed
-        // against that same cursor. The old dirty ordinals are conservative
-        // for replacements; the next poll filters them against new reads.
+        // against that same cursor. Pending dirty identities survive
+        // reordering; the next poll filters the current occurrences.
         let preserve_cursor = (reuse || delta)
             && registration.cursor.is_some()
             && registration.cursor == self.cursor
             && !registration.failed
             && registration.pending == 0;
-        if preserve_cursor && !registration.dirty_reads.is_empty() {
-            self.dirty.extend_from_slice(&registration.dirty_reads);
-            self.dirty.sort_unstable();
-            self.dirty.dedup();
+        if preserve_cursor && !registration.dirty_states.is_empty() {
+            self.dirty_states.extend_from_slice(&registration.dirty_states);
+            self.dirty_states.sort_unstable();
+            self.dirty_states.dedup();
         }
         let (exact, routes) = registration.finish();
         let adopt = source_count >= Self::SPARSE_THRESHOLD && routes.len == source_count;
@@ -777,73 +786,117 @@ impl MountedScrollRouting {
     /// changed source and replaces its snapshot. The identity index remains
     /// valid and later mutations still appear after the prepared cursor.
     pub(super) fn acknowledge_all(&mut self) {
-        self.dirty.clear();
+        self.dirty_states.clear();
         self.validation = Default::default();
     }
 
-    pub(super) fn changed_indices(&mut self, sources: &[MountedScrollSource]) -> &[usize] {
+    /// Project only dirty state buckets through the current committed
+    /// directory. Multiple reads of the same state may have different
+    /// versions, so status is checked per occurrence, not per bucket.
+    fn visit_dirty_states<'a>(
+        &mut self, sources: &'a [MountedScrollSource],
+        mut visit: impl FnMut(usize, &'a MountedScrollSource, StateReadStatus),
+    ) {
+        let index = &self.index;
+        self.dirty_states.retain(|id| {
+            let mut dirty = false;
+            for &ordinal in index.get(*id) {
+                let source = &sources[ordinal];
+                let status = source.read.status();
+                if status != StateReadStatus::Unchanged {
+                    dirty = true;
+                    visit(ordinal, source, status);
+                }
+            }
+            dirty
+        });
+    }
+
+    /// Visit invalid reads without persisting absolute source ordinals
+    /// or building a second dirty-index array. The order is unspecified;
+    /// consumers requiring listener order sort only their actual hits.
+    pub(super) fn visit_changed<'a>(
+        &mut self, sources: &'a [MountedScrollSource],
+        mut visit: impl FnMut(usize, &'a MountedScrollSource, StateReadStatus),
+    ) {
         if sources.len() < Self::SPARSE_THRESHOLD {
-            self.dirty.clear();
-            let dirty = &mut self.dirty;
+            self.dirty_states.clear();
             self.validation.poll(
                 sources.iter().enumerate().map(|(index, source)| (index, &source.read)),
-                |index, _| dirty.push(index),
+                |index, status| visit(index, &sources[index], status),
             );
-            return &self.dirty;
+            return;
         }
 
         if let Some(cursor) = self.cursor {
             let index = &self.index;
-            let dirty = &mut self.dirty;
+            let dirty = &mut self.dirty_states;
+            let before = dirty.len();
             if let Some(next) = cursor.visit_since(sources.len() / 2, |id| {
-                dirty.extend_from_slice(index.get(id));
+                // Deduplicate the bounded journal before expanding a
+                // shared state into potentially thousands of occurrences.
+                if dirty.last() != Some(&id) && index.slot(id).is_some() {
+                    dirty.push(id);
+                }
             }) {
                 self.cursor = Some(next);
-                dirty.sort_unstable();
-                dirty.dedup();
-                dirty.retain(|source| !sources[*source].unchanged());
-                return &self.dirty;
+                if dirty.len() != before {
+                    dirty.sort_unstable();
+                    dirty.dedup();
+                }
+                self.visit_dirty_states(sources, visit);
+                return;
             }
         }
 
-        // A previous-frame directory is only a candidate. Authenticate
-        // every ordinal while collecting the initial dirty set.
-        // A just-adopted registration needs only the dirty scan.
+        self.dirty_states.clear();
+        // Do not emit any hit from an unauthenticated directory. Validate
+        // every occurrence before projecting dirty identities.
         if !self.index_authenticated && !self.index.is_empty() {
-            self.dirty.clear();
+            let dirty = &mut self.dirty_states;
             let valid = self.index.len == sources.len() && self.index.iter().all(|(id, index)| {
                 let Some(source) = sources.get(index) else { return false; };
                 if source.read.id() != id { return false; }
-                if !source.unchanged() { self.dirty.push(index); }
+                if !source.unchanged() && dirty.last() != Some(&id) { dirty.push(id); }
                 true
             });
             if valid {
-                // Native state buckets are unordered across identities.
-                self.dirty.sort_unstable();
+                // All occurrences of a bucket are contiguous in iter().
                 self.index_authenticated = true;
                 self.cursor = Some(StateMutationCursor::current());
-                return &self.dirty;
+                self.visit_dirty_states(sources, visit);
+                return;
             }
             self.index.clear();
+            self.dirty_states.clear();
         }
 
-        // First observation without an index, changed source ordinals,
-        // or mutation-history overflow uses the authoritative scan.
-        self.dirty.clear();
-        if self.index.is_empty() {
-            // No registration was admitted. Build lazily, fusing the
-            // authoritative dirty scan with the first route insertion.
-            for (index, source) in sources.iter().enumerate() {
-                self.index.append(source.read.id(), index);
-                if !source.unchanged() { self.dirty.push(index); }
+        // Initial observation, changed membership or journal overflow:
+        // fuse the authoritative status scan with lazy directory creation.
+        let build = self.index.is_empty();
+        for (ordinal, source) in sources.iter().enumerate() {
+            let id = source.read.id();
+            if build { self.index.append(id, ordinal); }
+            let status = source.read.status();
+            if status != StateReadStatus::Unchanged {
+                if self.dirty_states.last() != Some(&id) {
+                    self.dirty_states.push(id);
+                }
+                visit(ordinal, source, status);
             }
-            self.index_authenticated = true;
-        } else {
-            self.dirty.extend(sources.iter().enumerate()
-                .filter_map(|(index, source)| (!source.unchanged()).then_some(index)));
         }
+        self.dirty_states.sort_unstable();
+        self.dirty_states.dedup();
+        self.index_authenticated = true;
         self.cursor = Some(StateMutationCursor::current());
-        &self.dirty
+    }
+
+    #[cfg(test)]
+    fn changed_indices(&mut self, sources: &[MountedScrollSource]) -> SmallVec<[usize; 4]> {
+        let mut dirty = SmallVec::new();
+        self.visit_changed(sources, |ordinal, _, _| dirty.push(ordinal));
+        dirty.sort_unstable();
+        dirty
     }
 }
 
@@ -913,8 +966,12 @@ impl Window {
     /// existing mutation cursor, including any unacknowledged changes.
     pub(super) fn changed_mounted_scroll_sources(&self) -> SmallVec<[(usize, &MountedScrollSource); 4]> {
         let sources = &self.rendered_frame.mounted_scroll_sources;
-        self.mounted_scroll_routing.borrow_mut().changed_indices(sources).iter()
-            .map(|&index| (index, &sources[index])).collect()
+        let mut changed = SmallVec::new();
+        self.mounted_scroll_routing.borrow_mut().visit_changed(sources, |index, source, _| {
+            changed.push((index, source));
+        });
+        changed.sort_unstable_by_key(|(index, _)| *index);
+        changed
     }
 
     /// Register immediately before the native wheel listener is appended.
@@ -953,18 +1010,23 @@ impl Window {
             return;
         }
         self.checked_scroll_generation = Some(generation);
-        let mut scrolled = smallvec::SmallVec::<[EntityId; 4]>::new();
+        let mut scrolled = smallvec::SmallVec::<[(usize, EntityId); 4]>::new();
         {
             let sources = &self.rendered_frame.mounted_scroll_sources;
             let mut routing = self.mounted_scroll_routing.borrow_mut();
-            for &index in routing.changed_indices(sources) {
-                let source = &sources[index];
-                if source.read.status() == StateReadStatus::Changed && !scrolled.contains(&source.owner) {
-                    scrolled.push(source.owner);
+            routing.visit_changed(sources, |ordinal, source, status| {
+                if status != StateReadStatus::Changed { return; }
+                if let Some((first, _)) = scrolled.iter_mut().find(|(_, owner)| *owner == source.owner) {
+                    *first = (*first).min(ordinal);
+                } else {
+                    scrolled.push((ordinal, source.owner));
                 }
-            }
+            });
         }
-        self.invalidator.invalidate_scroll_views(scrolled);
+        // Preserve the old first-listener ordering without constructing
+        // a transient array of every dirty source or rechecking its read.
+        scrolled.sort_unstable_by_key(|(first, _)| *first);
+        self.invalidator.invalidate_scroll_views(scrolled.into_iter().map(|(_, owner)| owner));
         let mut changed = smallvec::SmallVec::<[EntityId; 4]>::new();
         if self.invalidator.changed_state_owners(&mut changed) {
             self.invalidator.set_dirty(true);
@@ -1040,8 +1102,8 @@ mod tests {
         states[7].as_ref().unwrap().bump();
         states[7].as_ref().unwrap().bump();
         states[12].as_ref().unwrap().bump();
-        assert_eq!(routing.changed_indices(&sources), &[7, 12, 32]);
-        assert_eq!(routing.changed_indices(&sources), &[7, 12, 32]);
+        assert_eq!(routing.changed_indices(&sources).as_slice(), &[7, 12, 32]);
+        assert_eq!(routing.changed_indices(&sources).as_slice(), &[7, 12, 32]);
         for index in [7, 12, 32] {
             let state = states[if index == 32 { 7 } else { index }].as_ref().unwrap();
             sources[index].acknowledge(state);
@@ -1049,15 +1111,15 @@ mod tests {
         routing.acknowledge_all();
         assert!(routing.changed_indices(&sources).is_empty());
         drop(states[3].take());
-        assert_eq!(routing.changed_indices(&sources), &[3]);
+        assert_eq!(routing.changed_indices(&sources).as_slice(), &[3]);
         for _ in 0..300 {
             states[15].as_ref().unwrap().bump();
         }
         let expected: Vec<_> = sources.iter().enumerate()
             .filter_map(|(index, source)| (!source.unchanged()).then_some(index)).collect();
-        assert_eq!(routing.changed_indices(&sources), expected.as_slice());
+        assert_eq!(routing.changed_indices(&sources).as_slice(), expected.as_slice());
         routing.reset_frame(sources.len());
-        assert_eq!(routing.changed_indices(&sources), expected.as_slice());
+        assert_eq!(routing.changed_indices(&sources).as_slice(), expected.as_slice());
     }
 
     #[test]
@@ -1077,7 +1139,7 @@ mod tests {
         assert!(routing.cursor.is_none());
         states[7].bump();
         states[2].bump();
-        assert_eq!(routing.changed_indices(&sources), &[2, 7, 32]);
+        assert_eq!(routing.changed_indices(&sources).as_slice(), &[2, 7, 32]);
         assert_eq!(routing.index.hash_capacity(), capacity);
         assert_eq!(routing.index, index);
 
@@ -1085,23 +1147,23 @@ mod tests {
         // partially collected dirty set must be discarded on rejection.
         sources.swap(2, 25);
         routing.commit_frame(sources.len(), true);
-        assert_eq!(routing.changed_indices(&sources), &[7, 25, 32]);
+        assert_eq!(routing.changed_indices(&sources).as_slice(), &[7, 25, 32]);
         assert_ne!(routing.index, index);
         states[25].bump();
-        assert_eq!(routing.changed_indices(&sources), &[2, 7, 25, 32]);
+        assert_eq!(routing.changed_indices(&sources).as_slice(), &[2, 7, 25, 32]);
         assert!(routing.exact_bindings());
 
         sources.pop();
         routing.commit_frame(sources.len(), false);
         assert!(routing.index.is_empty());
-        assert_eq!(routing.changed_indices(&sources), &[2, 7, 25]);
+        assert_eq!(routing.changed_indices(&sources).as_slice(), &[2, 7, 25]);
 
         sources.truncate(4);
         routing.commit_frame(sources.len(), false);
         assert!(routing.index.is_empty());
         assert_eq!(routing.index.hash_capacity(), 0);
         assert_eq!(routing.index.shared.capacity(), 0);
-        assert_eq!(routing.changed_indices(&sources), &[2]);
+        assert_eq!(routing.changed_indices(&sources).as_slice(), &[2]);
     }
 
     #[test]
@@ -1141,7 +1203,7 @@ mod tests {
         assert_eq!(routing.index.hash_capacity(), capacity);
         assert_eq!(routing.index.slot(identity).unwrap() as *const usize, physical_slot);
         states[7].bump();
-        assert_eq!(routing.changed_indices(&candidate), &[7, 32]);
+        assert_eq!(routing.changed_indices(&candidate).as_slice(), &[7, 32]);
 
         // Abandoning a speculative frame must not touch the committed
         // route directory or mutation cursor.
@@ -1153,7 +1215,7 @@ mod tests {
             MountedScrollBinding::View(1), previous);
         drop(registration);
         states[10].bump();
-        assert_eq!(routing.changed_indices(&candidate), &[7, 10, 32]);
+        assert_eq!(routing.changed_indices(&candidate).as_slice(), &[7, 10, 32]);
     }
 
     // Exercise real StateRead snapshots, not a second model of the journal.
@@ -1186,7 +1248,7 @@ mod tests {
         states[4].bump();
         states[6].bump();
         states[31].bump();
-        assert_eq!(routing.changed_indices(&old), &[4, 6, 31]);
+        assert_eq!(routing.changed_indices(&old).as_slice(), &[4, 6, 31]);
         let mut next = old[..30].to_vec();
         next[4].acknowledge(&states[4]);
         let mut registration = register_cursor_candidate(&routing, &old, &mut next);
@@ -1195,8 +1257,8 @@ mod tests {
         states[8].bump(); // Candidate construction precedes this mutation.
         routing.commit_registration_from(next.len(), &mut registration, &old);
         assert!(routing.cursor == cursor);
-        assert_eq!(routing.changed_indices(&next), &[6, 8]);
-        assert_eq!(routing.changed_indices(&next), &[6, 8]);
+        assert_eq!(routing.changed_indices(&next).as_slice(), &[6, 8]);
+        assert_eq!(routing.changed_indices(&next).as_slice(), &[6, 8]);
     }
 
     #[test]
@@ -1215,13 +1277,13 @@ mod tests {
         next[5] = stale;
         next[9] = replacement;
         let mut registration = register_cursor_candidate(&routing, &old, &mut next);
-        assert_eq!(registration.dirty_reads.as_slice(), &[5, 9]);
+        assert_eq!(registration.dirty_states.as_slice(), &[next[5].read.id(), next[9].read.id()]);
         let cursor = routing.cursor;
         routing.commit_registration_from(next.len(), &mut registration, &old);
         assert!(routing.cursor == cursor);
-        assert_eq!(routing.changed_indices(&next), &[5, 9]);
+        assert_eq!(routing.changed_indices(&next).as_slice(), &[5, 9]);
         states[9].bump(); // Retired identity must not be routed.
-        assert_eq!(routing.changed_indices(&next), &[5, 9]);
+        assert_eq!(routing.changed_indices(&next).as_slice(), &[5, 9]);
     }
 
     #[test]
@@ -1240,16 +1302,16 @@ mod tests {
         routing.commit_registration_from(next.len(), &mut registration, &old);
         assert!(routing.index_authenticated);
         assert!(routing.cursor.is_none());
-        assert_eq!(routing.changed_indices(&next), &[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(routing.changed_indices(&next).as_slice(), &[0, 1, 2, 3, 4, 5, 6, 7, 8]);
 
         let mut candidate = next.clone();
         let mut registration = register_cursor_candidate(&routing, &next, &mut candidate);
         assert!(registration.cursor.is_some());
         states[12].bump();
-        assert_eq!(routing.changed_indices(&next), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 12]);
+        assert_eq!(routing.changed_indices(&next).as_slice(), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 12]);
         routing.commit_registration_from(candidate.len(), &mut registration, &next);
         assert!(routing.cursor.is_none());
-        assert_eq!(routing.changed_indices(&candidate), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 12]);
+        assert_eq!(routing.changed_indices(&candidate).as_slice(), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 12]);
     }
 
     #[test]
@@ -1265,12 +1327,87 @@ mod tests {
         let mut next = old.clone();
         next.push(dead);
         let mut registration = register_cursor_candidate(&routing, &old, &mut next);
-        assert_eq!(registration.dirty_reads.as_slice(), &[32]);
+        assert_eq!(registration.dirty_states.as_slice(), &[next[32].read.id()]);
         routing.commit_registration_from(next.len(), &mut registration, &old);
         assert!(routing.cursor.is_some());
-        assert_eq!(routing.changed_indices(&next), &[32]);
+        assert_eq!(routing.changed_indices(&next).as_slice(), &[32]);
         for _ in 0..300 { states[7].as_ref().unwrap().bump(); }
-        assert_eq!(routing.changed_indices(&next), &[7, 32]);
+        assert_eq!(routing.changed_indices(&next).as_slice(), &[7, 32]);
+    }
+
+    #[test]
+    fn dirty_state_bucket_retains_only_stale_occurrences_across_registration() {
+        let state = StateVersion::placement();
+        let old: Vec<_> = (0..64).map(|index|
+            MountedScrollSource::new(index, EntityId::from(index as u64 + 1), &state)
+        ).collect();
+        let mut routing = MountedScrollRouting::default();
+        assert!(routing.changed_indices(&old).is_empty());
+        for _ in 0..12 { state.bump(); }
+        assert_eq!(routing.changed_indices(&old).len(), 64);
+        assert_eq!(routing.dirty_states.as_slice(), &[old[0].read.id()]);
+
+        let mut next = old[..60].to_vec();
+        for source in next.iter_mut().step_by(2) { source.acknowledge(&state); }
+        let mut registration = register_cursor_candidate(&routing, &old, &mut next);
+        let cursor = routing.cursor;
+        routing.commit_registration_from(next.len(), &mut registration, &old);
+        assert!(routing.cursor == cursor);
+        let expected: Vec<_> = (1..60).step_by(2).collect();
+        assert_eq!(routing.changed_indices(&next).as_slice(), expected.as_slice());
+        assert_eq!(routing.dirty_states.as_slice(), &[next[0].read.id()]);
+
+        for source in &mut next { source.acknowledge(&state); }
+        assert!(routing.changed_indices(&next).is_empty());
+        assert!(routing.dirty_states.is_empty());
+    }
+
+    #[test]
+    fn candidate_dirty_budget_counts_distinct_states_not_occurrences() {
+        let state = StateVersion::placement();
+        let mut next: Vec<_> = (0..64).map(|index|
+            MountedScrollSource::new(index, EntityId::from(index as u64 + 1), &state)
+        ).collect();
+        state.bump();
+        let mut old = next.clone();
+        for source in &mut old { source.acknowledge(&state); }
+        let mut routing = MountedScrollRouting::default();
+        assert!(routing.changed_indices(&old).is_empty());
+        let mut registration = register_cursor_candidate(&routing, &old, &mut next);
+        assert_eq!(registration.dirty_states.as_slice(), &[next[0].read.id()]);
+        let cursor = routing.cursor;
+        routing.commit_registration_from(next.len(), &mut registration, &old);
+        assert!(routing.cursor == cursor && cursor.is_some());
+        assert_eq!(routing.changed_indices(&next).len(), 64);
+        assert_eq!(routing.dirty_states.len(), 1);
+    }
+
+    #[test]
+    fn pending_dirty_state_is_retired_or_projected_through_new_route() {
+        let states: Vec<_> = (0..33).map(|_| StateVersion::placement()).collect();
+        let owner = EntityId::from(1);
+        let old: Vec<_> = states[..32].iter().enumerate()
+            .map(|(index, state)| MountedScrollSource::new(index, owner, state)).collect();
+        let mut routing = MountedScrollRouting::default();
+        assert!(routing.changed_indices(&old).is_empty());
+        states[5].bump();
+        states[31].bump();
+        assert_eq!(routing.changed_indices(&old).as_slice(), &[5, 31]);
+
+        let mut next = old[..31].to_vec();
+        next.swap(5, 12);
+        let mut registration = register_cursor_candidate(&routing, &old, &mut next);
+        let cursor = routing.cursor;
+        routing.commit_registration_from(next.len(), &mut registration, &old);
+        assert!(routing.cursor == cursor && cursor.is_some());
+        assert_eq!(routing.changed_indices(&next).as_slice(), &[12]);
+        assert_eq!(routing.dirty_states.as_slice(), &[next[12].read.id()]);
+        assert!(!routing.dirty_states.contains(&old[31].read.id()));
+    }
+
+    #[test]
+    fn route_change_uses_three_machine_words() {
+        assert_eq!(std::mem::size_of::<RouteChange>(), 3 * std::mem::size_of::<usize>());
     }
 
     #[test]
@@ -1300,9 +1437,9 @@ mod tests {
         assert!(routing.exact_bindings());
         assert!(routing.index_authenticated);
         states[19].bump();
-        assert_eq!(routing.changed_indices(&next), &[19, 20]);
+        assert_eq!(routing.changed_indices(&next).as_slice(), &[19, 20]);
         states[20].bump();
-        assert_eq!(routing.changed_indices(&next), &[19, 20]);
+        assert_eq!(routing.changed_indices(&next).as_slice(), &[19, 20]);
     }
 
     #[test]
@@ -1329,7 +1466,7 @@ mod tests {
         assert_eq!(routing.index.len, 28);
         states[31].bump();
         states[5].bump();
-        assert_eq!(routing.changed_indices(&next), &[5]);
+        assert_eq!(routing.changed_indices(&next).as_slice(), &[5]);
         assert_eq!(routing.index.len, 28);
     }
 
@@ -1389,9 +1526,9 @@ mod tests {
         assert_eq!(routing.index.get(StateRead::new(&states[7]).id()), &[7, 32]);
         assert_eq!(routing.index.get(StateRead::new(&states[33]).id()), &[33]);
         states[7].bump();
-        assert_eq!(routing.changed_indices(&next), &[7, 32]);
+        assert_eq!(routing.changed_indices(&next).as_slice(), &[7, 32]);
         states[4].bump();
-        assert_eq!(routing.changed_indices(&next), &[7, 12, 32]);
+        assert_eq!(routing.changed_indices(&next).as_slice(), &[7, 12, 32]);
     }
 
     #[test]
@@ -1419,7 +1556,7 @@ mod tests {
         assert!(routing.exact_bindings());
         assert!(routing.index_authenticated);
         states[0].bump();
-        assert_eq!(routing.changed_indices(&next), &[31]);
+        assert_eq!(routing.changed_indices(&next).as_slice(), &[31]);
     }
 
     #[test]
@@ -1449,13 +1586,13 @@ mod tests {
         assert!(routing.index_authenticated);
         assert!(sources.iter().all(|source| source.binding().is_some()));
         state.bump();
-        assert_eq!(routing.changed_indices(&sources), (0..64).collect::<Vec<_>>().as_slice());
+        assert_eq!(routing.changed_indices(&sources).as_slice(), (0..64).collect::<Vec<_>>().as_slice());
 
         // A small frame keeps the allocation-free epoch route.
         sources.truncate(4);
         routing.commit_registration(sources.len(), &mut registration);
         assert!(routing.index.is_empty());
-        assert_eq!(routing.changed_indices(&sources), &[0, 1, 2, 3]);
+        assert_eq!(routing.changed_indices(&sources).as_slice(), &[0, 1, 2, 3]);
     }
 
     #[test]
@@ -1488,9 +1625,9 @@ mod tests {
         assert!(routing.index_authenticated);
         assert!(registration.routes.is_empty());
         states[7].bump();
-        assert_eq!(routing.changed_indices(&sources), &[7, 32]);
+        assert_eq!(routing.changed_indices(&sources).as_slice(), &[7, 32]);
         states[4].bump();
-        assert_eq!(routing.changed_indices(&sources), &[4, 7, 32]);
+        assert_eq!(routing.changed_indices(&sources).as_slice(), &[4, 7, 32]);
     }
 
     #[test]
@@ -1510,7 +1647,7 @@ mod tests {
         assert!(!routing.exact_bindings());
         assert!(routing.index_authenticated);
         states[7].bump();
-        assert_eq!(routing.changed_indices(&sources), &[7, 32]);
+        assert_eq!(routing.changed_indices(&sources).as_slice(), &[7, 32]);
 
         registration.claim(&mut sources, owner, Some(&StateRead::new(&states[8])),
             MountedScrollBinding::Row(8));
@@ -1520,7 +1657,7 @@ mod tests {
         routing.commit_registration(sources.len(), &mut registration);
         assert!(!routing.index_authenticated);
         assert!(routing.index.is_empty());
-        assert_eq!(routing.changed_indices(&sources), &[7, 32, 33]);
+        assert_eq!(routing.changed_indices(&sources).as_slice(), &[7, 32, 33]);
     }
 
     #[test]
@@ -1598,7 +1735,7 @@ mod tests {
         let mut routing = MountedScrollRouting::default();
         assert!(routing.changed_indices(&sources).is_empty());
         states[7].bump();
-        assert_eq!(routing.changed_indices(&sources), &[7]);
+        assert_eq!(routing.changed_indices(&sources).as_slice(), &[7]);
 
         let mut candidate = Vec::new();
         carry_scroll_sources(&sources, &mut candidate, 0..64, 1);
@@ -1609,8 +1746,8 @@ mod tests {
         routing.acknowledge_all();
 
         states[41].bump();
-        assert_eq!(routing.changed_indices(&candidate), &[41]);
-        assert_eq!(routing.changed_indices(&candidate), &[41]);
+        assert_eq!(routing.changed_indices(&candidate).as_slice(), &[41]);
+        assert_eq!(routing.changed_indices(&candidate).as_slice(), &[41]);
     }
 
     #[test]
