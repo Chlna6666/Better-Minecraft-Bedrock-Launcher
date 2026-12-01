@@ -1033,6 +1033,7 @@ pub(in crate::window) struct FragmentCoverage {
     routes: OccurrenceSpan,
 }
 
+#[derive(Clone)]
 pub(super) struct ViewEnvelope {
     pub(super) pre: Range<PrepaintStateIndex>,
     pub(super) paint: Range<PaintIndex>,
@@ -1085,7 +1086,7 @@ impl ViewEnvelope {
         Some(Self { pre, paint, layout })
     }
 
-    fn merge(&mut self, other: Self) -> Option<()> {
+    pub(super) fn merge(&mut self, other: Self) -> Option<()> {
         macro_rules! extend {
             ($phase:ident, $field:ident) => {
                 self.$phase.start.$field = self.$phase.start.$field.min(other.$phase.start.$field);

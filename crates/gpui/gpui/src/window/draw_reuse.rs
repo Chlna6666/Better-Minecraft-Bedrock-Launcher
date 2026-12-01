@@ -177,6 +177,7 @@ impl Window {
     }
 
     pub(crate) fn truncate_prepaint_to(&mut self, index: PrepaintStateIndex) {
+        self.next_frame.scroll_rows.invalidate_membership_registration();
         self.next_frame.hitboxes.truncate(index.hitboxes_index);
         let keep = self.next_frame.layer_inputs.partition_point(|layer| {
             layer.hitboxes.end <= index.hitboxes_index

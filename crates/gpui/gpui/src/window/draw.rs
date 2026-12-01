@@ -328,6 +328,7 @@ impl Window {
         self.finish_layout_and_text_frame(true);
         let scene_finish_started_at = Instant::now();
         self.next_frame.finish(&mut self.rendered_frame);
+        self.publish_row_membership_coverage();
         let accesses = &mut self.next_frame.accessed_element_states;
         let previous_accesses = &self.rendered_frame.accessed_element_states;
         let delta = accesses.finish_sparse_replay_delta(previous_accesses);

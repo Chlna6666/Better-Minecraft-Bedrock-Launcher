@@ -469,13 +469,19 @@ struct RowRun {
     end: usize,
 }
 
-/// The ordinary frame writes a flat sequence. On the first detached
-/// boundary the same native membership moves into bounded leaves; no
-/// parallel run index or per-binding coverage allocation is retained.
+/// Ordinary frames keep compact runs. Boundary-capable captures can
+/// aggregate their already known phase coordinates while registering
+/// rows, then publish relative coverage with the native membership.
 #[derive(Default)]
 struct RowRuns {
     runs: Vec<RowRun>,
     native: Option<Box<RowRunNode>>,
+    // Build-only, indexed by the current paint-order run. Never kept
+    // alongside the committed native directory.
+    registered: Vec<Option<RowCoverageSeed>>,
+    collect_coverage: bool,
+    publish_coverage: bool,
+    registration_invalid: bool,
 }
 
 const ROW_RUN_LEAF: usize = 8;
@@ -507,6 +513,36 @@ impl RowRunNode {
             RowRunKind::Branch(Box::new([Self::build(left), Self::build(right)]))
         };
         Self { len, coverage: RefCell::default(), kind }
+    }
+
+    /// Consume registered envelopes, not RowRecord payloads. Every
+    /// certified child contributes its bounds directly to its parent.
+    fn build_registered(frame: &super::Frame, text: TextAccessContext<'_>,
+        entries: &mut [(RowRun, Option<RowCoverageSeed>)],
+    ) -> (Self, Option<RowCoverageSeed>) {
+        let len = entries.len();
+        debug_assert!(len != 0);
+        let bounded = len <= ROW_RUN_LEAF && entries.iter().fold(0usize, |total, (run, _)|
+            total.saturating_add(run.end - run.start)) <= ROW_RUN_LEAF_ROWS;
+        let (kind, seed) = if len == 1 || bounded {
+            let runs = entries.iter().map(|(run, _)| *run).collect();
+            let mut seeds = entries.iter_mut().map(|(_, seed)| seed.take());
+            let mut merged = seeds.next().flatten();
+            for seed in seeds {
+                merged = RowCoverageSeed::combine(merged, seed);
+            }
+            (RowRunKind::Leaf(runs), merged)
+        } else {
+            let (left, right) = entries.split_at_mut(len / 2);
+            let (left, a) = Self::build_registered(frame, text, left);
+            let (right, b) = Self::build_registered(frame, text, right);
+            (RowRunKind::Branch(Box::new([left, right])), RowCoverageSeed::combine(a, b))
+        };
+        let coverage = seed.as_ref().and_then(|seed| seed.capture(frame, text)).map(Rc::new);
+        // A failed child certificate must not be hidden by a larger
+        // envelope, even if that envelope's endpoints are resolvable.
+        let seed = coverage.as_ref().and(seed);
+        (Self { len, coverage: RefCell::new(coverage), kind }, seed)
     }
 
     fn get(&self, index: usize) -> Option<&RowRun> {
@@ -635,6 +671,73 @@ impl RowRuns {
     fn clear(&mut self) {
         self.native = None;
         self.runs.clear();
+        self.registered = Vec::new();
+        self.collect_coverage = false;
+        self.publish_coverage = false;
+        self.registration_invalid = false;
+    }
+
+    fn invalidate_registration(&mut self) {
+        if !self.registered.is_empty() {
+            self.registered = Vec::new();
+            self.registration_invalid = true;
+        }
+    }
+
+    fn record_registered(&mut self, key: RowKey, seed: Option<RowCoverageSeed>) {
+        let previous = self.runs.len();
+        self.record(key);
+        if self.registration_invalid || (seed.is_none() && self.registered.is_empty()) {
+            return;
+        }
+        self.registered.resize_with(previous, || None);
+        if self.runs.len() == previous {
+            let last = self.registered.last_mut().expect("extended membership run");
+            *last = RowCoverageSeed::combine(last.take(), seed);
+        } else {
+            self.registered.push(seed);
+        }
+    }
+
+    /// Called before the ordinary Frame is published, with the same
+    /// sealed native streams and committed text generation the boundary
+    /// will use. Unqualified frames keep their original flat storage.
+    fn publish_registered(&mut self, frame: &super::Frame, text: TextAccessContext<'_>) {
+        let mut registered = std::mem::take(&mut self.registered);
+        if !self.publish_coverage || self.registration_invalid || registered.is_empty() {
+            return;
+        }
+        registered.resize_with(self.runs.len(), || None);
+        let mut entries: Vec<_> = std::mem::take(&mut self.runs).into_iter().zip(registered).collect();
+        if entries.is_empty() { return; }
+        if !entries.windows(2).all(|pair|
+            (pair[0].0.list, pair[0].0.start) <= (pair[1].0.list, pair[1].0.start))
+        {
+            entries.sort_unstable_by_key(|(run, _)| (run.list, run.start));
+        }
+        let mut written = 0;
+        for index in 0..entries.len() {
+            let run = entries[index].0;
+            let seed = entries[index].1.take();
+            if written != 0 {
+                let (last, previous) = &mut entries[written - 1];
+                if last.list == run.list && run.start <= last.end {
+                    // Duplicate/overwritten rows are not a unique
+                    // registration. Keep membership but use the normal
+                    // native proof path for that coalesced run.
+                    *previous = if run.start == last.end {
+                        RowCoverageSeed::combine(previous.take(), seed)
+                    } else { None };
+                    last.end = last.end.max(run.end);
+                    continue;
+                }
+            }
+            entries[written] = (run, seed);
+            written += 1;
+        }
+        entries.truncate(written);
+        let (root, _) = RowRunNode::build_registered(frame, text, &mut entries);
+        self.native = Some(Box::new(root));
     }
 
     fn replace(&mut self, index: usize, list: u64, captured: Range<usize>) {
@@ -686,6 +789,7 @@ impl RowRuns {
 
     fn normalize(&mut self) {
         if self.native.is_some() { return; }
+        debug_assert!(self.registered.is_empty(), "publish membership registrations before normalization");
         if !self.runs.windows(2).all(|pair| {
             pair[0].list < pair[1].list
                 || (pair[0].list == pair[1].list && pair[0].end < pair[1].start)
@@ -1254,6 +1358,10 @@ impl ScrollRows {
         }
     }
 
+    pub(super) fn invalidate_membership_registration(&mut self) {
+        self.membership.invalidate_registration();
+    }
+
     pub(super) fn clear(&mut self) {
         self.rows.clear();
         *self.notification_routing.get_mut() = Default::default();
@@ -1633,6 +1741,50 @@ struct RowBoundaryCoverage {
     // Bounds of actual row owners, not hashed list keys. This is a
     // conservative exclusion test; a leaf checks the exact binding owner.
     owners: (u64, u64),
+}
+
+/// Only the build-time aggregate uses ranks. The committed proof is
+/// captured from native identities before publication. The individual
+/// row descriptors were already successfully captured at registration.
+struct RowCoverageSeed {
+    envelope: ViewEnvelope,
+    slots: Option<Range<usize>>,
+    owners: (u64, u64),
+}
+
+impl RowCoverageSeed {
+    fn row(owner: crate::EntityId, pre: Range<PrepaintStateIndex>, paint: Range<PaintIndex>,
+        slots: Range<usize>,
+    ) -> Self {
+        let owner = owner.as_u64();
+        Self { envelope: ViewEnvelope { pre, paint, layout: None },
+            slots: (!slots.is_empty()).then_some(slots), owners: (owner, owner) }
+    }
+
+    fn combine(left: Option<Self>, right: Option<Self>) -> Option<Self> {
+        let mut left = left?;
+        let right = right?;
+        left.envelope.merge(right.envelope)?;
+        if let Some(range) = right.slots {
+            if let Some(slots) = &mut left.slots {
+                slots.start = slots.start.min(range.start);
+                slots.end = slots.end.max(range.end);
+            } else { left.slots = Some(range); }
+        }
+        left.owners = (left.owners.0.min(right.owners.0), left.owners.1.max(right.owners.1));
+        Some(left)
+    }
+
+    fn capture(&self, frame: &super::Frame, text: TextAccessContext<'_>) -> Option<RowBoundaryCoverage> {
+        Some(RowBoundaryCoverage {
+            phases: ViewCoverage::capture(frame, text, self.envelope.clone())?,
+            slots: match &self.slots {
+                Some(range) => Some(RecordSpan::capture(&frame.view_retention_records, range.clone())?),
+                None => None,
+            },
+            owners: self.owners,
+        })
+    }
 }
 
 struct TopologyMovement {
@@ -3628,7 +3780,7 @@ impl Window {
     /// element is constructed. The same native owner/revision and inherited
     /// context gates that admitted buffering constrain future execution.
     pub(crate) fn retain_uniform_row_builder(
-        &self, plan: &mut RowPlan, renderer: &UniformRowRenderer,
+        &mut self, plan: &mut RowPlan, renderer: &UniformRowRenderer,
         row_mask: crate::ContentMask<Pixels>,
     ) {
         let Some(binding) = plan.row_placement.as_mut() else { return; };
@@ -3652,6 +3804,9 @@ impl Window {
             paint_context: None,
             paint_key: None,
         });
+        // Prepaint has admitted a possible independent boundary factory.
+        // Do not collect envelopes in frames that never admit one.
+        self.next_frame.scroll_rows.membership.collect_coverage = true;
     }
 
     pub(crate) fn remember_row_placement(&mut self, plan: &RowPlan, cx: &App) {
@@ -3693,6 +3848,7 @@ impl Window {
             }
             frame.mounted_scroll_registration.claim(&mut frame.mounted_scroll_sources,
                 binding.owner, binding.source_read.as_ref(), MountedScrollBinding::Row(plan.key));
+            frame.scroll_rows.membership.publish_coverage |= binding.builder.is_some();
             frame.scroll_rows.row_placements.insert(plan.key, binding);
         }
     }
@@ -4299,6 +4455,13 @@ impl Window {
         self.schedule_scroll_hover_restore(cx);
     }
 
+    pub(super) fn publish_row_membership_coverage(&mut self) {
+        let frame = &mut self.next_frame;
+        let mut membership = std::mem::take(&mut frame.scroll_rows.membership);
+        membership.publish_registered(frame, self.text_system.text_accesses(TextAccessSource::Committed));
+        frame.scroll_rows.membership = membership;
+    }
+
     fn remember_scroll_row(
         &mut self,
         plan: &RowPlan,
@@ -4318,6 +4481,13 @@ impl Window {
         // A row replay descriptor belongs to the root paint stream,
         // not to the temporary capture's source-local operation stream.
         if self.next_frame.painter.scroll_capture_index().is_some() { return; }
+        // Coordinates are already available at capture. Accumulate one
+        // envelope per paint-order run only on placement-capable frames.
+        // A later prepaint rollback invalidates this build-only seed.
+        let seed = (self.next_frame.scroll_rows.membership.collect_coverage
+            && !self.next_frame.scroll_rows.membership.registration_invalid)
+            .then(|| RowCoverageSeed::row(plan.context.owner, prepaint.records.clone(),
+                paint.clone(), prepaint.view_slots.clone()));
         let Some(paint) = RetainedPaintRange::capture(self.next_frame.scene(), &self.next_frame.accessed_element_states, &self.next_frame.mouse_listeners, &self.next_frame.input_handlers, self.text_system.text_accesses(TextAccessSource::Current), paint) else { return; };
         let Some(records) = RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, &self.next_frame.hitboxes, &self.next_frame.dispatch_tree, self.text_system.text_accesses(TextAccessSource::Current), prepaint.records) else { return; };
         let view_slots = if prepaint.view_slots.is_empty() { None } else {
@@ -4364,7 +4534,7 @@ impl Window {
         {
             next.changed_rows.push(key);
         }
-        next.membership.record(key);
+        next.membership.record_registered(key, seed);
         if RowNotificationRouting::has_reads(&prepaint.reads) {
             let now = self.invalidator.row_notification_epoch();
             let epoch = plan.notification_epoch;
@@ -4820,14 +4990,14 @@ mod scoped_row_tests {
         let content = ScrollPaint::empty_fixture();
         for index in 0..ROWS {
             let slot = PREFIX+index;
+            let pre = PrepaintStateIndex { dispatch_tree_index: slot+1, ..Default::default() }
+                ..PrepaintStateIndex { dispatch_tree_index: slot+2, ..Default::default() };
+            let raw_paint = PaintIndex { scene_index: index, ..Default::default() }
+                ..PaintIndex { scene_index: index+1, ..Default::default() };
             let records = RetainedPrepaintRange::capture(&old.accessed_element_states, &old.hitboxes,
-                &old.dispatch_tree, text,
-                PrepaintStateIndex { dispatch_tree_index: slot+1, ..Default::default() }
-                ..PrepaintStateIndex { dispatch_tree_index: slot+2, ..Default::default() }).unwrap();
+                &old.dispatch_tree, text, pre.clone()).unwrap();
             let paint = RetainedPaintRange::capture(old.scene(), &old.accessed_element_states,
-                &old.mouse_listeners, &old.input_handlers, text,
-                PaintIndex { scene_index: index, ..Default::default() }
-                ..PaintIndex { scene_index: index+1, ..Default::default() }).unwrap();
+                &old.mouse_listeners, &old.input_handlers, text, raw_paint.clone()).unwrap();
             let view_slots = RecordSpan::capture(&old.view_retention_records, slot..slot+1).unwrap();
             old.scroll_rows.rows.insert((LIST, index), RowRecord {
                 revision: 0, notification_epoch: 0, context: context.clone(),
@@ -4838,10 +5008,30 @@ mod scoped_row_tests {
                 },
                 paint, content: content.clone(), mouse_geometry_stale: false,
             });
-            old.scroll_rows.membership.record((LIST, index));
+            old.scroll_rows.membership.record_registered((LIST, index),
+                Some(RowCoverageSeed::row(context.owner, pre, raw_paint, slot..slot+1)));
         }
         let run = old.scroll_rows.membership.single_run(LIST).unwrap().1;
         let proof = RowBoundaryCoverage::capture(&old, run, text).unwrap();
+        // Publish the cold membership with the row map absent. The
+        // registered phase coordinates, not a hidden row scan, must
+        // produce the same native endpoints as the reference proof.
+        let mut membership = std::mem::take(&mut old.scroll_rows.membership);
+        assert_eq!(membership.registered.len(), 1);
+        membership.publish_coverage = true;
+        let saved_rows = std::mem::take(&mut old.scroll_rows.rows);
+        membership.publish_registered(&old, text);
+        assert!(membership.registered.is_empty());
+        assert!(membership.runs.is_empty());
+        let published = membership.native.as_ref().unwrap().coverage.borrow().clone().unwrap();
+        let expected = proof.phases.resolve(&old, text).unwrap();
+        let actual = published.phases.resolve(&old, text).unwrap();
+        assert!(actual.pre == expected.pre);
+        assert!(actual.paint == expected.paint);
+        assert!(published.slots == proof.slots);
+        assert_eq!(published.owners, proof.owners);
+        old.scroll_rows.rows = saved_rows;
+        old.scroll_rows.membership = membership;
         // Exercise real aggregate phase and slot certificates over
         // several native ownership groups with the same fixture rows.
         let groups: Vec<_> = (0..ROWS).step_by(64).map(|start|
@@ -4867,6 +5057,7 @@ mod scoped_row_tests {
         let cut_candidate = ViewStructureSplice::prepare(&mut old, &fresh, &cut, &empty, &scene,
             &candidate.paint.scene, &[], &[], &[]).unwrap();
         assert!(proof.preserved(&old, &candidate, &maps, text, Some((&cut_candidate, &cut))).is_none());
+        assert!(published.preserved(&old, &candidate, &maps, text, Some((&cut_candidate, &cut))).is_none());
         assert!(aggregate_proof.preserved(&old, &candidate, &maps, text, Some((&cut_candidate, &cut))).is_none());
         drop(cut_candidate);
 
@@ -4875,6 +5066,7 @@ mod scoped_row_tests {
         // The warm proof must not enumerate the retained row map at all.
         let saved_rows = std::mem::take(&mut old.scroll_rows.rows);
         assert!(proof.preserved(&old, &candidate, &maps, text, Some((&structure, &slots))).is_some());
+        assert!(published.preserved(&old, &candidate, &maps, text, Some((&structure, &slots))).is_some());
         let mut certified = 0;
         aggregate.visit_unpreserved(0, &[], &mut |node| {
             certified += 1;
@@ -4920,6 +5112,28 @@ mod scoped_row_tests {
         assert_eq!(record.prepaint.view_slots, original);
         assert_eq!(record.view_slot_range(&old), Some(PREFIX+ROWS..PREFIX+ROWS+1));
         assert_eq!(record.dispatch_span(&old), Some(PREFIX+ROWS+1..PREFIX+ROWS+2));
+    }
+
+    #[test]
+    fn registration_coverage_discards_incomplete_and_rolled_back_envelopes() {
+        let seed = || RowCoverageSeed::row(EntityId::from(1_u64),
+            PrepaintStateIndex::default()..PrepaintStateIndex::default(),
+            PaintIndex::default()..PaintIndex::default(), 0..0);
+        let mut runs = RowRuns::default();
+        runs.record_registered((1, 0), Some(seed()));
+        runs.record_registered((1, 1), None);
+        assert_eq!(runs.registered.len(), 1);
+        assert!(runs.registered[0].is_none());
+        runs.record_registered((2, 0), Some(seed()));
+        assert!(runs.registered[1].is_some());
+        runs.invalidate_registration();
+        runs.record_registered((3, 0), Some(seed()));
+        assert!(runs.registration_invalid);
+        assert!(runs.registered.is_empty());
+        assert_eq!(runs.iter().count(), 3);
+        runs.clear();
+        assert!(!runs.registration_invalid);
+        assert!(!runs.collect_coverage);
     }
 
     #[test]
