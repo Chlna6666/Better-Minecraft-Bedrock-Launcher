@@ -3434,6 +3434,23 @@ mod tests {
         routing.commit_registration(sources.len(), &mut registration);
         assert!(!routing.index_authenticated);
         assert!(routing.index.is_empty());
+
+        // Membership and read invalidation are independent: the appended
+        // occurrence observed the current version, while the two older
+        // reads are still stale. Rebuilding routes must include all three
+        // without treating the fresh snapshot as dirty.
+        assert_eq!(sources[33].read.status(), StateReadStatus::Unchanged);
+        assert_eq!(routing.changed_indices(&sources).as_slice(), &[7, 32]);
+        assert!(routing.index_authenticated);
+        assert!(!routing.exact_bindings());
+        assert_eq!(routing.index.len, sources.len());
+        assert_eq!(routing.index.get(sources[33].read.id()), &[7, 32, 33]);
+        assert!(routing.cursor.is_some());
+        assert_eq!(routing.changed_indices(&sources).as_slice(), &[7, 32]);
+
+        // A subsequent mutation invalidates every occurrence, including
+        // the newly registered one, through the rebuilt directory.
+        states[7].bump();
         assert_eq!(routing.changed_indices(&sources).as_slice(), &[7, 32, 33]);
     }
 
