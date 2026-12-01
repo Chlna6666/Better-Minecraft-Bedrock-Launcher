@@ -154,6 +154,8 @@ pub(in crate::window) struct SegmentSplice<'a> {
     affected: FxHashSet<EntityId>,
     index: FxHashMap<EntityId, Entry<usize>>,
     #[cfg(test)]
+    retained_chain_visits: usize,
+    #[cfg(test)]
     pub(in crate::window) projected_segments: usize,
     #[cfg(test)]
     pub(in crate::window) highest_retained_projection: Option<usize>,
@@ -227,7 +229,7 @@ impl<'a> SegmentSplice<'a> {
             // A coordinate-only scene change does not affect the
             // fragment table's entity links. Only membership or a
             // physically cut page invalidates identities, not a shift.
-            if !retained || owners.relocates_identity(source_index) {
+            if retained && owners.relocates_identity(source_index) {
                 affected.insert(segment.entity_id);
             }
 
@@ -250,53 +252,98 @@ impl<'a> SegmentSplice<'a> {
                 Some(())
             },
         )?;
+        // Capture entering fragments directly from the edited ranges.
+        // Do not walk a scratch entity's entire chain to rediscover them.
+        let mut entering_positions = FxHashMap::<EntityId, smallvec::SmallVec<[usize; 4]>>::default();
         for range in fragments.edited_ranges(true).filter(|range| !range.is_empty()) {
             let target = fragments.replacement_span(range.clone())?;
             for (offset, segment) in replacement.retained_scene_segments.range(range.clone()).enumerate() {
-                prepare_segment(range.start + offset, target.start + offset, segment, replacement, false)?;
+                let position = target.start + offset;
+                prepare_segment(range.start + offset, position, segment, replacement, false)?;
+                entering_positions.entry(segment.entity_id).or_default().push(position);
             }
         }
 
-        // Only affected entity chains are rebuilt. Unaffected keys and
-        // their embedded links stay resident in the committed index.
+        // Merge only affected owners, but publish links only when their
+        // successor identity actually changes. A retained fragment can
+        // carry its existing link even if its own physical slot moves.
         let mut index = FxHashMap::default();
-        index.try_reserve(affected.len()).ok()?;
+        index.try_reserve(affected.len().checked_add(entering_positions.len())?).ok()?;
         let mut links: Vec<(usize, Option<usize>)> = Vec::new();
-        // Enumerate only affected owner chains. Old retained positions
-        // and entering positions are already monotonic within each source.
-        // Merge the two projected chains without walking unrelated fragments.
+        #[cfg(test)]
+        let mut retained_chain_visits = 0;
+        // A pure append to a surviving entity tail does not require any
+        // chain traversal. Both old endpoints are native identities.
+        for (&entity, positions) in &entering_positions {
+            if affected.contains(&entity) { continue; }
+            let Some(entry) = old.retained_scene_index.get(&entity) else { continue; };
+            let first = old.retained_scene_segments.position(entry.first)?;
+            let last = old.retained_scene_segments.position(entry.last)?;
+            let first = fragments.retained_range(first..first + 1)?.start;
+            let last = fragments.retained_range(last..last + 1)?.start;
+            if last >= positions[0] { continue; }
+            links.try_reserve(positions.len().checked_add(1)?).ok()?;
+            links.push((last, Some(positions[0])));
+            for pair in positions.windows(2) { links.push((pair[0], Some(pair[1]))); }
+            let end = *positions.last()?;
+            links.push((end, None));
+            index.insert(entity, Entry {
+                first, last: end, len: entry.len.checked_add(positions.len())?,
+            });
+        }
+        affected.extend(entering_positions.keys().copied());
         for &entity in &affected {
+            if index.contains_key(&entity) { continue; }
             let mut retained = old.retained_scene_index.get(&entity).into_iter()
                 .flat_map(|entry| entry.positions(&old.retained_scene_segments))
+                .inspect(|_| {
+                    #[cfg(test)]
+                    { retained_chain_visits += 1; }
+                })
                 .filter_map(|position| {
-                    fragments.retained_range(position..position + 1).map(|range| range.start)
+                    fragments.retained_range(position..position + 1)
+                        .map(|range| (range.start, Some(position)))
                 }).peekable();
-            let mut entering = replacement.retained_scene_index.get(&entity).into_iter()
-                .flat_map(|entry| entry.positions(&replacement.retained_scene_segments))
-                .filter_map(|position| {
-                    fragments.replacement_span(position..position + 1).map(|range| range.start)
-                }).peekable();
-            let mut previous = None::<usize>;
+            let mut entering = entering_positions.remove(&entity).unwrap_or_default().into_iter()
+                .map(|position| (position, None)).peekable();
+            let mut previous = None::<(usize, Option<usize>)>;
+            let mut publish_link = |previous: (usize, Option<usize>),
+                next: Option<(usize, Option<usize>)>| -> Option<()> {
+                if let Some(source) = previous.1 {
+                    let existing = old.retained_scene_segments.get(source)?.next_for_entity;
+                    let unchanged = match next {
+                        None => existing.is_none(),
+                        Some((_, Some(successor))) if !owners.relocates_identity(successor) =>
+                            existing == Some(old.retained_scene_segments.identity(successor)?),
+                        _ => false,
+                    };
+                    if unchanged { return Some(()); }
+                }
+                links.try_reserve(1).ok()?;
+                links.push((previous.0, next.map(|(position, _)| position)));
+                Some(())
+            };
             loop {
-                let position = match (retained.peek(), entering.peek()) {
-                    (Some(&a), Some(&b)) if a < b => retained.next()?,
-                    (Some(&a), Some(&b)) if a > b => entering.next()?,
+                let current = match (retained.peek(), entering.peek()) {
+                    (Some(a), Some(b)) if a.0 < b.0 => retained.next()?,
+                    (Some(a), Some(b)) if a.0 > b.0 => entering.next()?,
                     (Some(_), Some(_)) => return None,
                     (Some(_), None) => retained.next()?,
                     (None, Some(_)) => entering.next()?,
                     (None, None) => break,
                 };
                 if let Some(previous) = previous {
-                    links[previous].1 = Some(position);
+                    publish_link(previous, Some(current))?;
                 }
-                append(&mut index, entity, position);
-                previous = Some(links.len());
-                links.push((position, None));
+                append(&mut index, entity, current.0);
+                previous = Some(current);
             }
+            if let Some(previous) = previous { publish_link(previous, None)?; }
         }
         let added = index.keys().filter(|entity| !old.retained_scene_index.contains_key(*entity)).count();
         old.retained_scene_index.try_reserve(added).ok()?;
         Some(Self { owners, spans, links, affected, index,
+            #[cfg(test)] retained_chain_visits,
             #[cfg(test)] projected_segments,
             #[cfg(test)] highest_retained_projection,
         })
@@ -327,14 +374,24 @@ impl<'a> SegmentSplice<'a> {
             old.retained_scene_segments[position].next_for_entity = next;
         }
         for entity in self.affected {
-            old.retained_scene_index.remove(&entity);
+            if !self.index.contains_key(&entity) {
+                old.retained_scene_index.remove(&entity);
+            }
         }
         for (entity, entry) in self.index {
             let first = old.retained_scene_segments.identity(entry.first)
                 .expect("validated first fragment");
             let last = old.retained_scene_segments.identity(entry.last)
                 .expect("validated last fragment");
-            old.retained_scene_index.insert(entity, Entry { first, last, len: entry.len });
+            // Preserve an existing index entry when only interior
+            // membership changed or its logical rank shifted.
+            if let Some(current) = old.retained_scene_index.get_mut(&entity) {
+                if current.first != first { current.first = first; }
+                if current.last != last { current.last = last; }
+                if current.len != entry.len { current.len = entry.len; }
+            } else {
+                old.retained_scene_index.insert(entity, Entry { first, last, len: entry.len });
+            }
         }
         replacement.retained_scene_index.clear();
         retired

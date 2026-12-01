@@ -304,3 +304,57 @@ fn actual_relative_fragments_keep_stable_spans_after_structural_shift() {
     assert_eq!(old.retained_scene_segments[81].scene_range(&target), Some(81..82));
     assert_eq!(old.retained_scene_segments[33].scene_range(&target), Some(33..34));
 }
+
+#[test]
+fn affected_long_fragment_chain_publishes_only_changed_successors() {
+    let mut old = frame();
+    let mut replacement = frame();
+    const N: usize = 4096;
+    let entity = EntityId::from(1_u64);
+    for position in 0..N {
+        let mut fragment = segment(1, position as f32);
+        fragment.scene_span = FragmentSceneSpan::Fixture(position..position + 1);
+        old.push_retained_scene_segment(fragment);
+    }
+    let cut = N / 2;
+    let mut fragment = segment(1, 10.);
+    fragment.scene_span = FragmentSceneSpan::Fixture(0..1);
+    replacement.push_retained_scene_segment(fragment);
+    let plan = RecordSplicePlan::new(N, 1, &[(cut..cut + 1, 0..1)]).unwrap();
+    let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
+    // Equal-length adoption reuses physical slots, but an entering
+    // occurrence and its predecessor are conservatively re-registered.
+    assert_eq!(candidate.links, vec![(cut - 1, Some(cut)), (cut, Some(cut + 1))]);
+    let retired = candidate.adopt(&mut old, &mut replacement);
+    assert_eq!(retired.len(), 1);
+    let entry = &old.retained_scene_index[&entity];
+    assert_eq!(entry.len(), N);
+    assert_eq!(entry.positions(&old.retained_scene_segments).collect::<Vec<_>>(), (0..N).collect::<Vec<_>>());
+}
+
+#[test]
+fn fragment_tail_adoption_skips_the_entire_retained_entity_chain() {
+    let mut old = frame();
+    let mut replacement = frame();
+    const N: usize = 4096;
+    let entity = EntityId::from(1_u64);
+    for position in 0..N {
+        let mut fragment = segment(1, position as f32);
+        fragment.scene_span = FragmentSceneSpan::Fixture(position..position + 1);
+        old.push_retained_scene_segment(fragment);
+    }
+    for position in 0..2 {
+        let mut fragment = segment(1, position as f32);
+        fragment.scene_span = FragmentSceneSpan::Fixture(position..position + 1);
+        replacement.push_retained_scene_segment(fragment);
+    }
+    let plan = RecordSplicePlan::new(N, 2, &[(N..N, 0..2)]).unwrap();
+    let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
+    assert_eq!(candidate.retained_chain_visits, 0);
+    assert_eq!(candidate.links, vec![(N - 1, Some(N)), (N, Some(N + 1)), (N + 1, None)]);
+    let retired = candidate.adopt(&mut old, &mut replacement);
+    assert!(retired.is_empty());
+    let entry = &old.retained_scene_index[&entity];
+    assert_eq!(entry.len(), N + 2);
+    assert_eq!(entry.positions(&old.retained_scene_segments).collect::<Vec<_>>(), (0..N + 2).collect::<Vec<_>>());
+}
