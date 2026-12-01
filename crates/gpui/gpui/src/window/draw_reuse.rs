@@ -464,11 +464,15 @@ impl Window {
             }
             self.next_frame.input_handlers.push(handler);
         }
+        let mounted_start = self.next_frame.mounted_scroll_sources.len();
         super::scroll_dependencies::carry_scroll_sources(
             &self.rendered_frame.mounted_scroll_sources,
             &mut self.next_frame.mounted_scroll_sources,
             range.start.mouse_listeners_index..range.end.mouse_listeners_index,
             self.next_frame.mouse_listeners.len(),
+        );
+        self.next_frame.mounted_scroll_registration.appended(
+            &mut self.next_frame.mounted_scroll_sources, mounted_start,
         );
         self.next_frame.mouse_listeners.share(
             &self.rendered_frame.mouse_listeners,

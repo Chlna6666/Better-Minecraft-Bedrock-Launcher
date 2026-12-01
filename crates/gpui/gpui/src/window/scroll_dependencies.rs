@@ -2,6 +2,7 @@
 //! StateVersion follows longbridge/gpui-fast fast/dependencies.rs (Apache-2.0;
 //! Copyright 2022-2025 Zed Industries, Inc.; Copyright 2026 Longbridge).
 use crate::{EntityId, Pixels, Point, Window, StateRead, StateReadStatus, StateReadValidation, StateMutationCursor, state_generation};
+use collections::FxHashMap;
 use smallvec::SmallVec;
 pub(crate) use crate::StateVersion;
 use std::{
@@ -114,6 +115,120 @@ impl MountedScrollSource {
     }
 }
 
+// Build-only matching state. Neither an old capture key nor a state
+// identity by itself authorizes a direct route in the next frame.
+type RegistrationKey = (EntityId, usize);
+
+enum RegistrationSlot {
+    Vacant,
+    Source(usize),
+    Pending(StateRead, MountedScrollBinding),
+    Bound(usize),
+    Ambiguous,
+}
+
+#[derive(Default)]
+pub(super) struct MountedScrollRegistration {
+    inline: SmallVec<[(RegistrationKey, RegistrationSlot); 4]>,
+    indexed: FxHashMap<RegistrationKey, RegistrationSlot>,
+    active: bool,
+    failed: bool,
+    pending: usize,
+}
+
+impl MountedScrollRegistration {
+    fn slot(&mut self, key: RegistrationKey) -> &mut RegistrationSlot {
+        if self.indexed.is_empty() {
+            if let Some(index) = self.inline.iter().position(|(existing, _)| *existing == key) {
+                return &mut self.inline[index].1;
+            }
+            if self.inline.len() < self.inline.inline_size() {
+                self.inline.push((key, RegistrationSlot::Vacant));
+                return &mut self.inline.last_mut().unwrap().1;
+            }
+            self.indexed.extend(self.inline.drain(..));
+        }
+        self.indexed.entry(key).or_insert(RegistrationSlot::Vacant)
+    }
+
+    pub(super) fn invalidate(&mut self) { self.failed = true; }
+
+    fn observe(&mut self, sources: &mut [MountedScrollSource], index: usize) {
+        let source = &sources[index];
+        let key = (source.owner, source.read.id());
+        let slot = self.slot(key);
+        match std::mem::replace(slot, RegistrationSlot::Ambiguous) {
+            RegistrationSlot::Vacant => *slot = RegistrationSlot::Source(index),
+            RegistrationSlot::Pending(read, binding) => {
+                if sources[index].read == read {
+                    sources[index].binding = Some(binding);
+                    *slot = RegistrationSlot::Bound(index);
+                    self.pending -= 1;
+                } else {
+                    self.failed = true;
+                }
+            }
+            RegistrationSlot::Bound(previous) => {
+                sources[previous].binding = None;
+                self.failed = true;
+            }
+            RegistrationSlot::Source(_) | RegistrationSlot::Ambiguous => {}
+        }
+    }
+
+    /// Sources arrive in listener order. Only newly appended occurrences
+    /// are visited; replayed bindings never certify a different frame.
+    pub(super) fn appended(&mut self, sources: &mut [MountedScrollSource], start: usize) {
+        for index in start..sources.len() {
+            sources[index].binding = None;
+            if self.active && !self.failed {
+                self.observe(sources, index);
+            }
+        }
+    }
+
+    pub(super) fn claim(&mut self, sources: &mut [MountedScrollSource], owner: EntityId,
+        read: Option<&StateRead>, binding: MountedScrollBinding,
+    ) {
+        if self.failed { return; }
+        let Some(read) = read else { self.failed = true; return; };
+        // A frame with listeners but no placement captures does not
+        // allocate or populate a build index at all. Backfill only the
+        // prefix that predates the first actual capture.
+        if !self.active {
+            self.active = true;
+            for index in 0..sources.len() {
+                self.observe(sources, index);
+            }
+        }
+        let key = (owner, read.id());
+        let slot = self.slot(key);
+        match std::mem::replace(slot, RegistrationSlot::Ambiguous) {
+            RegistrationSlot::Vacant => {
+                *slot = RegistrationSlot::Pending(read.clone(), binding);
+                self.pending += 1;
+            }
+            RegistrationSlot::Source(index) if &sources[index].read == read => {
+                sources[index].binding = Some(binding);
+                *slot = RegistrationSlot::Bound(index);
+            }
+            RegistrationSlot::Bound(index) => {
+                sources[index].binding = None;
+                self.failed = true;
+            }
+            _ => self.failed = true,
+        }
+    }
+
+    /// No capture-map scan or re-binding at publication. The build
+    /// scratch is released and the actual listener records remain.
+    pub(super) fn finish(&mut self) -> bool {
+        let exact = !self.failed && self.pending == 0;
+        *self = Self::default();
+        exact
+    }
+}
+
 /// Sparse index over the committed mounted sources, not a second source
 /// registry. Small windows keep the existing allocation-free epoch path.
 #[derive(Default)]
@@ -145,58 +260,13 @@ impl MountedScrollRouting {
         }
     }
 
-    /// Certify the capture-to-source relation on an ordinary Frame commit.
-    /// Partial publication preserves source ordinals and capture keys.
-    pub(super) fn bind_frame(&mut self, frame: &mut super::Frame) {
-        let sources = &mut frame.mounted_scroll_sources;
-        self.reset_frame(sources.len());
-        for source in sources.iter_mut() {
-            // Replay carries native source records, but direct capture
-            // admission must be established for this Frame again.
-            source.binding = None;
-        }
-        let exact = frame.scroll_rows.bind_mounted_sources(self, sources)
-            && frame.scroll_views.bind_mounted_sources(self, sources);
+    pub(super) fn commit_frame(&mut self, source_count: usize, exact: bool) {
+        self.reset_frame(source_count);
         self.exact_bindings = exact;
     }
 
     pub(super) fn exact_bindings(&self) -> bool {
         self.exact_bindings
-    }
-
-    /// Require both the native state identity and the actual capture
-    /// snapshot. A listener registered after an intervening write cannot
-    /// certify the earlier geometry. Ambiguous sources use normal discovery.
-    pub(super) fn bind(
-        &mut self, sources: &mut [MountedScrollSource], owner: EntityId,
-        read: &StateRead, binding: MountedScrollBinding,
-    ) -> bool {
-        let mut found = None;
-        let mut consider = |index: usize| {
-            let source = &sources[index];
-            if source.owner == owner && source.read.id() == read.id() {
-                found.replace(index).is_none()
-            } else {
-                true
-            }
-        };
-        let unique = if sources.len() < Self::SPARSE_THRESHOLD {
-            (0..sources.len()).all(&mut consider)
-        } else {
-            if self.index.is_empty() {
-                self.index.extend(sources.iter().enumerate()
-                    .map(|(index, source)| (source.read.id(), index)));
-                self.index.sort_unstable();
-            }
-            let start = self.index.partition_point(|&(identity, _)| identity < read.id());
-            let end = self.index.partition_point(|&(identity, _)| identity <= read.id());
-            self.index[start..end].iter().all(|&(_, index)| consider(index))
-        };
-        if !unique { return false; }
-        let Some(source) = found.and_then(|index| sources.get_mut(index)) else { return false; };
-        if &source.read != read || source.binding.is_some() { return false; }
-        source.binding = Some(binding);
-        true
     }
 
     /// Called only after the placement transaction accounts for every
@@ -281,9 +351,12 @@ impl Window {
     /// Register immediately before the native wheel listener is appended.
     /// Its committed snapshot survives whole-view and deferred paint replay.
     pub(crate) fn watch_mounted_scroll(&mut self, owner: EntityId, version: &StateVersion) {
-        self.next_frame.mounted_scroll_sources.push(MountedScrollSource::new(
-            self.next_frame.mouse_listeners.len(), owner, version,
+        let frame = &mut self.next_frame;
+        let start = frame.mounted_scroll_sources.len();
+        frame.mounted_scroll_sources.push(MountedScrollSource::new(
+            frame.mouse_listeners.len(), owner, version,
         ));
+        frame.mounted_scroll_registration.appended(&mut frame.mounted_scroll_sources, start);
     }
 
     /// Scrolling is window-owned state, not a write to an application entity.
@@ -414,34 +487,68 @@ mod tests {
     }
 
     #[test]
-    fn mounted_capture_binding_requires_unique_owner_and_sample() {
+    fn mounted_capture_registration_handles_both_orders_and_late_duplicates() {
         for count in [4, 64] {
             let states: Vec<_> = (0..count).map(|_| StateVersion::placement()).collect();
             let owner = EntityId::from(1);
-            let other = EntityId::from(2);
-            let mut sources: Vec<_> = states.iter().enumerate()
-                .map(|(index, state)| MountedScrollSource::new(index, owner, state)).collect();
-            let read = StateRead::new(&states[1]);
-            let mut routing = MountedScrollRouting::default();
-            assert!(!routing.bind(&mut sources, other, &read, MountedScrollBinding::Row(8)));
-            assert!(routing.bind(&mut sources, owner, &read, MountedScrollBinding::Row(8)));
-            assert_eq!(sources[1].binding(), Some(MountedScrollBinding::Row(8)));
-            assert!(!routing.bind(&mut sources, owner, &read, MountedScrollBinding::View(9)));
-            states[2].bump();
-            assert!(!routing.bind(&mut sources, owner, &StateRead::new(&states[2]),
-                MountedScrollBinding::View(10)));
-            sources.push(MountedScrollSource::new(count, owner, &states[3]));
-            routing.reset_frame(sources.len());
-            assert!(!routing.bind(&mut sources, owner, &StateRead::new(&states[3]),
-                MountedScrollBinding::Row(11)));
+            let mut sources = Vec::new();
+            let mut registration = MountedScrollRegistration::default();
+            for (index, state) in states.iter().enumerate() {
+                let binding = MountedScrollBinding::Row(index as u64);
+                let read = StateRead::new(state);
+                if index % 2 == 0 {
+                    registration.claim(&mut sources, owner, Some(&read), binding);
+                }
+                sources.push(MountedScrollSource::new(index, owner, state));
+                registration.appended(&mut sources, index);
+                if index % 2 != 0 {
+                    registration.claim(&mut sources, owner, Some(&read), binding);
+                }
+                assert_eq!(sources[index].binding(), Some(binding));
+            }
+            assert!(registration.finish());
 
+            // Replay preserves listener ownership, but not the new
+            // frame's capture admission. Duplicate registration is
+            // detected even when it arrives after a successful match.
             let mut candidate = Vec::new();
-            carry_scroll_sources(&sources, &mut candidate, 0..count + 1, 1);
-            let plan = super::super::RecordSplicePlan::new(count + 1, 1, &[(0..0, 0..1)]).unwrap();
-            assert!(candidate.iter().zip(&sources)
-                .all(|(next, previous)| next.matches_relocated(previous, &plan)));
-            candidate[1].binding = Some(MountedScrollBinding::View(8));
-            assert!(!candidate[1].matches_relocated(&sources[1], &plan));
+            carry_scroll_sources(&sources, &mut candidate, 0..count, 1);
+            registration.appended(&mut candidate, 0);
+            assert!(candidate.iter().all(|source| source.binding().is_none()));
+            let read = StateRead::new(&states[1]);
+            registration.claim(&mut candidate, owner, Some(&read), MountedScrollBinding::View(8));
+            assert_eq!(candidate[1].binding(), Some(MountedScrollBinding::View(8)));
+            candidate.push(MountedScrollSource::new(count + 1, owner, &states[1]));
+            registration.appended(&mut candidate, count);
+            assert!(candidate[1].binding().is_none());
+            assert!(!registration.finish());
+
+            // An unrelated owner sharing a version is not ambiguous.
+            let mut candidate = vec![MountedScrollSource::new(0, owner, &states[0]),
+                MountedScrollSource::new(1, EntityId::from(2), &states[0])];
+            registration.claim(&mut candidate, owner, Some(&StateRead::new(&states[0])),
+                MountedScrollBinding::Row(0));
+            assert!(registration.finish());
+
+            // A capture from before an intervening write must not bind.
+            let mut candidate = Vec::new();
+            registration.claim(&mut candidate, owner, Some(&StateRead::new(&states[2])),
+                MountedScrollBinding::Row(1));
+            states[2].bump();
+            candidate.push(MountedScrollSource::new(0, owner, &states[2]));
+            registration.appended(&mut candidate, 0);
+            assert!(!registration.finish());
+            assert!(candidate[0].binding().is_none());
+
+            // Missing listener and multiple capture claims revoke exact
+            // routing; no speculative state leaks into the next frame.
+            registration.claim(&mut [], owner, Some(&read), MountedScrollBinding::Row(1));
+            assert!(!registration.finish());
+            let mut candidate = vec![MountedScrollSource::new(0, owner, &states[1])];
+            registration.claim(&mut candidate, owner, Some(&read), MountedScrollBinding::Row(1));
+            registration.claim(&mut candidate, owner, Some(&read), MountedScrollBinding::View(1));
+            assert!(!registration.finish());
+            assert!(registration.finish());
         }
     }
 

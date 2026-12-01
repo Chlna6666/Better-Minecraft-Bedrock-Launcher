@@ -524,7 +524,10 @@ impl Window {
         self.record_entities_accessed(cx);
         self.commit_input_reads();
         self.checked_scroll_generation = None;
-        self.mounted_scroll_routing.get_mut().bind_frame(&mut self.rendered_frame);
+        let exact = self.rendered_frame.mounted_scroll_registration.finish();
+        self.mounted_scroll_routing.get_mut().commit_frame(
+            self.rendered_frame.mounted_scroll_sources.len(), exact,
+        );
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);

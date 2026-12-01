@@ -11,7 +11,7 @@ use crate::{
 };
 use collections::{FxHashMap, FxHashSet};
 use std::{ops::Range, rc::{Rc, Weak}, sync::Arc, time::{Duration, Instant}};
-use super::scroll_dependencies::{MountedScrollBinding, MountedScrollRouting, MountedScrollSource, ScrollOffset};
+use super::scroll_dependencies::{MountedScrollBinding, MountedScrollSource, ScrollOffset};
 use super::view_retention::{RetainedPaintRange, RetainedPrepaintRange};
 use crate::{TextAccessContext, TextAccessSource};
 use crate::diagnostics::scroll_placement::{self, Outcome};
@@ -33,16 +33,6 @@ pub(super) struct ScrollViews {
 }
 
 impl ScrollViews {
-    pub(super) fn bind_mounted_sources(
-        &self, routing: &mut MountedScrollRouting, sources: &mut [MountedScrollSource],
-    ) -> bool {
-        self.views.iter().all(|(&key, view)| {
-            let Some(direct) = view.binding.direct.as_ref().filter(|direct| direct.child == view.owner)
-                else { return true; };
-            routing.bind(sources, direct.owner, &view.binding.source_read, MountedScrollBinding::View(key))
-        })
-    }
-
     fn placement_views<'a>(
         &'a self, exact: bool, sources: impl Iterator<Item = &'a MountedScrollSource> + 'a,
     ) -> impl Iterator<Item = (u64, &'a ScrollView)> + 'a {
@@ -1012,6 +1002,22 @@ impl Window {
             .then_some(capture)
     }
 
+    /// Claim native mounted ownership at the actual capture insertion.
+    /// Whole-view carry has no direct ownership and does not use this.
+    fn remember_scroll_view(&mut self, key: u64, view: ScrollView) {
+        let frame = &mut self.next_frame;
+        if frame.scroll_views.views.get(&key).is_some_and(|previous|
+            previous.binding.direct.as_ref().is_some_and(|direct| direct.child == previous.owner))
+        {
+            frame.mounted_scroll_registration.invalidate();
+        }
+        if let Some(direct) = view.binding.direct.as_ref().filter(|direct| direct.child == view.owner) {
+            frame.mounted_scroll_registration.claim(&mut frame.mounted_scroll_sources,
+                direct.owner, Some(&view.binding.source_read), MountedScrollBinding::View(key));
+        }
+        frame.scroll_views.views.insert(key, view);
+    }
+
     pub(crate) fn paint_scroll_content(
         &mut self,
         capture: ScrollContentCapture,
@@ -1052,7 +1058,7 @@ impl Window {
         let Some(prepaint) = RetainedPrepaintRange::capture(&self.next_frame.accessed_element_states, &self.next_frame.hitboxes, &self.next_frame.dispatch_tree, self.text_system.text_accesses(TextAccessSource::Current), prepaint) else { return; };
         let Some(paint) = RetainedPaintRange::capture(self.next_frame.scene(),
             &self.next_frame.accessed_element_states, &self.next_frame.mouse_listeners, &self.next_frame.input_handlers, self.text_system.text_accesses(TextAccessSource::Current), paint) else { return; };
-        self.next_frame.scroll_views.views.insert(capture.key, ScrollView {
+        self.remember_scroll_view(capture.key, ScrollView {
             capture_revision: self.invalidator.scroll_content_revision().0,
             owner,
             viewport: capture.viewport,
@@ -1110,7 +1116,7 @@ impl Window {
                 .cloned()
                 .collect()
         };
-        self.next_frame.scroll_views.views.insert(
+        self.remember_scroll_view(
             capture.key,
             ScrollView {
                 capture_revision: capture.revision,
@@ -1178,7 +1184,7 @@ impl Window {
         source.stale_input |= delta != Point::default()
             && previous.paint_range.start.mouse_listeners_index
                 != previous.paint_range.end.mouse_listeners_index;
-        self.next_frame.scroll_views.views.insert(key, source);
+        self.remember_scroll_view(key, source);
     }
 
     /// Mouse closures may compare against the original prepaint bounds.

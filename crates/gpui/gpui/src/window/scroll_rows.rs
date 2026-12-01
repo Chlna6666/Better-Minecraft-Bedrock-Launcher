@@ -12,7 +12,7 @@ use collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::{any::TypeId, cell::{Cell, RefCell}, collections::VecDeque, ops::Range, rc::{Rc, Weak}, sync::Arc};
 use super::lifecycle::{RowNotification, WindowInvalidator};
-use super::scroll_dependencies::{MountedScrollBinding, MountedScrollRouting, MountedScrollSource, ScrollOffset};
+use super::scroll_dependencies::{MountedScrollBinding, MountedScrollSource, ScrollOffset};
 use super::scroll_paint::ScrollPlacement;
 use super::view_retention::{RetainedPaintRange, RetainedPrepaintRange, ViewCoverage, ViewEnvelope, ViewStructureSplice};
 use super::frame::{RecordId, RecordPages, RecordSpan, RecordSplicePlan};
@@ -1214,15 +1214,6 @@ pub(super) struct ScrollRows {
 }
 
 impl ScrollRows {
-    pub(super) fn bind_mounted_sources(
-        &self, routing: &mut MountedScrollRouting, sources: &mut [MountedScrollSource],
-    ) -> bool {
-        self.row_placements.iter().all(|(&key, binding)| {
-            binding.source_read.as_ref().is_some_and(|read|
-                routing.bind(sources, binding.owner, read, MountedScrollBinding::Row(key)))
-        })
-    }
-
     fn placement_bindings<'a>(
         &'a self, exact: bool, sources: impl Iterator<Item = &'a MountedScrollSource> + 'a,
     ) -> impl Iterator<Item = (u64, &'a RowPlacementBinding)> + 'a {
@@ -3695,7 +3686,14 @@ impl Window {
             }) {
                 binding.builder = None;
             }
-            self.next_frame.scroll_rows.row_placements.insert(plan.key, binding);
+            let frame = &mut self.next_frame;
+            if frame.scroll_rows.row_placements.contains_key(&plan.key) {
+                // Overwritten capture keys are not uniquely registered.
+                frame.mounted_scroll_registration.invalidate();
+            }
+            frame.mounted_scroll_registration.claim(&mut frame.mounted_scroll_sources,
+                binding.owner, binding.source_read.as_ref(), MountedScrollBinding::Row(plan.key));
+            frame.scroll_rows.row_placements.insert(plan.key, binding);
         }
     }
 

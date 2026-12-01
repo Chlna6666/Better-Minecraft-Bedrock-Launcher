@@ -149,6 +149,7 @@ pub(crate) struct Frame {
     pub(super) accessed_element_states: state_access::StateAccessLog,
     pub(crate) mouse_listeners: MouseListenerStore,
     pub(super) mounted_scroll_sources: Vec<super::scroll_dependencies::MountedScrollSource>,
+    pub(super) mounted_scroll_registration: super::scroll_dependencies::MountedScrollRegistration,
     /// Whether the completed frame contains an application listener that needs every MouseMove
     /// sample, even when the hit-test result did not change. Computed once when the frame finishes
     /// so high-report-rate mice do not scan the full listener array for every hardware event.
@@ -1227,6 +1228,7 @@ impl Frame {
             accessed_element_states: state_access::StateAccessLog::default(),
             mouse_listeners: MouseListenerStore::default(),
             mounted_scroll_sources: Vec::new(),
+            mounted_scroll_registration: Default::default(),
             has_continuous_mouse_move_listener: false,
             dispatch_tree,
             painter: crate::scene::Painter::for_frame(),
@@ -1272,6 +1274,7 @@ impl Frame {
         self.accessed_element_states.clear();
         self.mouse_listeners.clear();
         self.mounted_scroll_sources.clear();
+        self.mounted_scroll_registration = Default::default();
         self.has_continuous_mouse_move_listener = false;
         self.dispatch_tree.clear();
         if let Some(paint) = self.paint.take() {
