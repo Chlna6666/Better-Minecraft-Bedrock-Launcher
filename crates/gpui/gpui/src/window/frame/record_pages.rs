@@ -345,6 +345,18 @@ impl<T> RecordPages<T> {
         self.pages[&id].records.get(offset)
     }
 
+    /// Direct mutation through an authenticated physical slot, without
+    /// projecting its current rank through the owner tree first.
+    pub(in crate::window) fn get_mut_by_identity(&mut self, identity: RecordId) -> Option<&mut T> {
+        if identity == RecordId::AMBIGUOUS { return None; }
+        let bits = identity.0.get();
+        let id = bits >> PAGE_BITS;
+        let offset = (bits & SLOT_MASK) as usize;
+        if self.pages.get(&id)?.records.len() <= offset { return None; }
+        self.invalidate_boundary_path(id);
+        self.pages.get_mut(&id)?.records.get_mut(offset)
+    }
+
     fn get_mut(&mut self, index: usize) -> Option<&mut T> {
         let (id, offset) = self.locate(index)?;
         self.invalidate_boundary_path(id);
@@ -872,11 +884,14 @@ impl<T> FromIterator<T> for RecordPages<T> {
 
 struct Transfer<T> {
     replacement: bool,
+    retired: bool,
     page: Link,
     source_start: usize,
     len: usize,
-    // None retires a record. Otherwise insert at this destination.
-    target: Option<usize>,
+    // Retired transfers use the destination checkpoint without consuming
+    // any target ranks. All transfer checkpoints remain monotonic.
+    target: usize,
+    destination_page: Link,
     // None transfers an entire physical page.
     cut: Option<Vec<T>>,
 }
@@ -885,7 +900,7 @@ struct Transfer<T> {
 /// Whole retained pages are skipped by a pair of native tree seeks.
 fn prepare_range<T>(
     source: &RecordPages<T>, range: Range<usize>, replacement: bool,
-    target: Option<usize>, transfers: &mut Vec<Transfer<T>>,
+    target: usize, retired: bool, transfers: &mut Vec<Transfer<T>>,
 ) -> Option<()> {
     let mut cursor = range.start;
     while cursor < range.end {
@@ -893,7 +908,7 @@ fn prepare_range<T>(
         let count = source.pages.get(&page)?.records.len();
         let len = (count - offset).min(range.end - cursor);
         let whole = offset == 0 && len == count;
-        if whole && !replacement && target.is_some() {
+        if whole && !replacement && !retired {
             // Jump over the entire stable run, retaining at most the
             // partial right boundary for physical cutting.
             let (last, local) = source.locate(range.end - 1)?;
@@ -906,12 +921,13 @@ fn prepare_range<T>(
             records.try_reserve_exact(len).ok()?;
             Some(records)
         };
-        let destination = match target {
-            Some(start) => Some(start.checked_add(cursor - range.start)?),
-            None => None,
-        };
+        let destination = if retired { target } else { target.checked_add(cursor - range.start)? };
         transfers.try_reserve(1).ok()?;
-        transfers.push(Transfer { replacement, page, source_start: cursor, len, target: destination, cut });
+        // Allocate cut identities during admission, not publication.
+        // Abandoned candidates only consume unused monotonic IDs.
+        let destination_page = if cut.is_some() { next_page_id() } else { page };
+        transfers.push(Transfer { replacement, retired, page, source_start: cursor, len,
+            target: destination, destination_page, cut });
         cursor += len;
     }
     Some(())
@@ -934,7 +950,7 @@ impl<T> Source<T> {
             records.extend(source.by_ref().take(transfer.len));
             assert_eq!(records.len(), transfer.len);
             if source.len() == 0 { self.cut = None; }
-            Page { id: next_page_id(), records }
+            Page { id: transfer.destination_page, records }
         } else {
             assert!(self.cut.is_none());
             let page = self.pages.next().expect("prepared whole page");
@@ -975,21 +991,21 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
         let mut replacement_cursor = 0;
         let mut target = 0usize;
         for edit in &plan.edits {
-            prepare_range(old, old_cursor..edit.old.start, false, Some(target), &mut result.transfers)?;
+            prepare_range(old, old_cursor..edit.old.start, false, target, false, &mut result.transfers)?;
             target = target.checked_add(edit.old.start - old_cursor)?;
-            prepare_range(old, edit.old.clone(), false, None, &mut result.transfers)?;
+            prepare_range(old, edit.old.clone(), false, target, true, &mut result.transfers)?;
             old_cursor = edit.old.end;
             // Empty replacement checkpoints need not be monotonic and
             // do not consume any scratch owners.
             if !edit.replacement.is_empty() {
-                prepare_range(replacement, replacement_cursor..edit.replacement.start, true, None, &mut result.transfers)?;
-                prepare_range(replacement, edit.replacement.clone(), true, Some(target), &mut result.transfers)?;
+                prepare_range(replacement, replacement_cursor..edit.replacement.start, true, target, true, &mut result.transfers)?;
+                prepare_range(replacement, edit.replacement.clone(), true, target, false, &mut result.transfers)?;
                 replacement_cursor = edit.replacement.end;
                 target = target.checked_add(edit.replacement.len())?;
             }
         }
-        prepare_range(old, old_cursor..old.len(), false, Some(target), &mut result.transfers)?;
-        prepare_range(replacement, replacement_cursor..replacement.len(), true, None, &mut result.transfers)?;
+        prepare_range(old, old_cursor..old.len(), false, target, false, &mut result.transfers)?;
+        prepare_range(replacement, replacement_cursor..replacement.len(), true, plan.len(), true, &mut result.transfers)?;
         let mut retired_count = 0;
         let mut adopted_count = 0;
         for transfer in &result.transfers {
@@ -998,7 +1014,7 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
                 ids.try_reserve(1).ok()?;
                 ids.push(transfer.page);
             }
-            if transfer.target.is_none() {
+            if transfer.retired {
                 retired_count += 1;
             } else {
                 adopted_count += 1;
@@ -1015,6 +1031,35 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
         result.old_scratch.try_reserve_exact(result.old_ids.len()).ok()?;
         result.replacement_scratch.try_reserve_exact(result.replacement_ids.len()).ok()?;
         Some(result)
+    }
+
+    /// Identity of a destination slot before any owner is moved. Sparse
+    /// cut/entering transfers already own their exact future page IDs.
+    /// Untouched pages resolve through the inverse splice, never an
+    /// additional rank-to-identity table. Equal-length edits retain
+    /// physical slot IDs; this is not a proof of retained logical content.
+    pub(in crate::window) fn destination_identity(
+        &self, old: &RecordPages<T>, position: usize,
+    ) -> Option<RecordId> {
+        if position >= self.plan.len() { return None; }
+        if self.in_place { return old.identity(position); }
+        let at = self.transfers.partition_point(|transfer| transfer.target <= position);
+        if let Some(transfer) = at.checked_sub(1).and_then(|index| self.transfers.get(index)) {
+            let offset = position.checked_sub(transfer.target)?;
+            if !transfer.retired && offset < transfer.len {
+                return Some(RecordId::new(transfer.destination_page, offset));
+            }
+        }
+        let next = self.plan.edits.partition_point(|edit| edit.target.end <= position);
+        if self.plan.edits.get(next).is_some_and(|edit| edit.target.start <= position) {
+            // Every entering record must belong to an adopted transfer.
+            return None;
+        }
+        let (old_base, target_base) = next.checked_sub(1).map_or((0, 0), |index| {
+            let edit = &self.plan.edits[index];
+            (edit.old.end, edit.target.end)
+        });
+        old.identity(old_base.checked_add(position.checked_sub(target_base)?)?)
     }
 
     /// Retained positions that belong to physically cut pages must be
@@ -1056,11 +1101,12 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
         for transfer in self.transfers {
             let source = if transfer.replacement { &mut new_source } else { &mut old_source };
             let target = transfer.target;
+            let retired = transfer.retired;
             let page = source.transfer(transfer);
-            if let Some(index) = target {
-                old.insert_page(index, page);
-            } else {
+            if retired {
                 self.retired.push_page(page);
+            } else {
+                old.insert_page(target, page);
             }
         }
         assert!(old_source.cut.is_none() && old_source.pages.len() == 0);
@@ -1321,6 +1367,62 @@ mod tests {
         assert_capacity(&old);
         assert_capacity(&retired);
         assert!(new.is_empty());
+    }
+
+    #[test]
+    fn prepared_destination_identities_match_every_adopted_slot() {
+        for edits in [
+            vec![],
+            vec![(5..7, 2..4), (40..42, 6..8)],
+            vec![(0..0, 0..3), (33..35, 5..7), (35..35, 8..9), (127..160, 9..9)],
+            vec![(32..64, 1..34), (95..96, 34..34), (160..160, 35..65)],
+            vec![(0..160, 0..0)],
+        ] {
+            let mut old: RecordPages<_> = (0..160).collect();
+            let mut replacement: RecordPages<_> = (1000..1065).collect();
+            let plan = RecordSplicePlan::new(old.len(), replacement.len(), &edits).unwrap();
+            let before = old.iter().copied().collect::<Vec<_>>();
+            let scratch = replacement.iter().copied().collect::<Vec<_>>();
+            let mut expected = Vec::new();
+            plan.visit_ranges(|source, range| match source {
+                super::super::SpliceSource::Retained => expected.extend_from_slice(&before[range]),
+                super::super::SpliceSource::Replacement => expected.extend_from_slice(&scratch[range]),
+            });
+            let candidate = RecordOwnerSplice::prepare(&plan, &mut old, &replacement).unwrap();
+            let ids = (0..plan.len()).map(|rank| candidate.destination_identity(&old, rank).unwrap())
+                .collect::<Vec<_>>();
+            assert!(candidate.destination_identity(&old, plan.len()).is_none());
+            assert_eq!(ids.iter().copied().collect::<collections::FxHashSet<_>>().len(), ids.len());
+            assert_eq!(old.iter().copied().collect::<Vec<_>>(), before);
+            let retired = candidate.adopt(&mut old, &mut replacement);
+            assert_eq!(old.iter().copied().collect::<Vec<_>>(), expected);
+            for (rank, id) in ids.into_iter().enumerate() {
+                assert_eq!(old.identity(rank), Some(id));
+                assert_eq!(old.resolve(id), Some((rank, &expected[rank])));
+                assert_eq!(old.get_mut_by_identity(id).map(|value| *value), Some(expected[rank]));
+                assert!(retired.resolve(id).is_none());
+            }
+            assert_capacity(&old);
+            assert_capacity(&retired);
+        }
+    }
+
+    #[test]
+    fn abandoned_destination_ids_cannot_be_published_by_a_later_cut() {
+        let mut old: RecordPages<_> = (0..96).collect();
+        let mut replacement: RecordPages<_> = (100..105).collect();
+        let plan = RecordSplicePlan::new(96, 5, &[(33..34, 0..5)]).unwrap();
+        let first = RecordOwnerSplice::prepare(&plan, &mut old, &replacement).unwrap();
+        let cut_id = first.destination_identity(&old, 32).unwrap();
+        let stable = first.destination_identity(&old, 68).unwrap();
+        assert!(old.resolve(cut_id).is_none());
+        drop(first);
+        let second = RecordOwnerSplice::prepare(&plan, &mut old, &replacement).unwrap();
+        assert_ne!(second.destination_identity(&old, 32), Some(cut_id));
+        assert_eq!(second.destination_identity(&old, 68), Some(stable));
+        let _retired = second.adopt(&mut old, &mut replacement);
+        assert!(old.resolve(cut_id).is_none());
+        assert_eq!(old.position(stable), Some(68));
     }
 
     #[test]

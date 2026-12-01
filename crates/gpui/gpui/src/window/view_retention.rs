@@ -620,7 +620,7 @@ impl Frame {
 pub(super) struct ViewSlotSplice<'a> {
     owners: super::frame::RecordOwnerSplice<'a, ViewRecordSlot>,
     nested: Vec<(usize, usize)>,
-    lookup_changes: FxHashMap<u64, Option<usize>>,
+    lookup_changes: FxHashMap<u64, Option<RecordId>>,
     #[cfg(test)]
     projected_slots: usize,
     #[cfg(test)]
@@ -662,6 +662,15 @@ impl<'a> ViewSlotSplice<'a> {
         }
         #[cfg(test)]
         let (mut projected_slots, mut highest_retained_projection) = (0usize, None::<usize>);
+        for cut in owners.relocated_ranges(0..old.view_retention_records.len()) {
+            for slot in old.view_retention_records.range(cut.clone()) {
+                if slot.record.is_some()
+                    && old.view_retentions.get(&slot.key).copied() != Some(RecordId::AMBIGUOUS)
+                {
+                    lookup_changes.entry(slot.key).or_insert(None);
+                }
+            }
+        }
         let mut prepare_slot = |source_slot: usize, position: usize, slot: &ViewRecordSlot,
             slots: &RecordPages<ViewRecordSlot>, retained: bool| -> Option<()> {
             if let Some(record) = &slot.record {
@@ -706,9 +715,7 @@ impl<'a> ViewSlotSplice<'a> {
                     nested.try_reserve(1).ok()?;
                     nested.push((position, projected.len()));
                 }
-                if !retained || (owners.relocates_identity(source_slot)
-                    && old.view_retentions.get(&slot.key).copied() != Some(RecordId::AMBIGUOUS))
-                {
+                if !retained {
                     lookup_changes.entry(slot.key).or_insert(None);
                 }
             }
@@ -746,14 +753,16 @@ impl<'a> ViewSlotSplice<'a> {
                     let source = old.view_retention_records.position(identity)?;
                     let end = source.checked_add(1)?;
                     if let Some(mapped) = plan.retained_range(source..end) {
-                        *target = Some(mapped.start);
+                        *target = Some(owners.destination_identity(&old.view_retention_records, mapped.start)?);
                     }
                 }
                 None => {}
             }
         }
         let mut position = 0;
+        let mut valid = true;
         plan.visit_ranges(|source, range| {
+            if !valid { return; }
             let (slots, retained) = match source {
                 SpliceSource::Retained => (&old.view_retention_records, true),
                 SpliceSource::Replacement => (&replacement.view_retention_records, false),
@@ -766,12 +775,21 @@ impl<'a> ViewSlotSplice<'a> {
                         continue;
                     }
                     if let Some(target) = lookup_changes.get_mut(&slot.key) {
-                        *target = Some(if target.is_some() { usize::MAX } else { position + offset });
+                        let identity = if target.is_some() {
+                            RecordId::AMBIGUOUS
+                        } else if let Some(identity) = owners.destination_identity(&old.view_retention_records, position + offset) {
+                            identity
+                        } else {
+                            valid = false;
+                            return;
+                        };
+                        *target = Some(identity);
                     }
                 }
             }
             position += range.len();
         });
+        if !valid { return None; }
         // Capacity changes are permitted during admission; no logical
         // lookup entries change until the publication lease is consumed.
         let added = lookup_changes.iter().filter(|(key, target)| {
@@ -794,12 +812,7 @@ impl<'a> ViewSlotSplice<'a> {
                 .expect("validated retained view record").descendant_count = descendant_count;
         }
         for (key, target) in self.lookup_changes {
-            if let Some(index) = target {
-                let identity = if index == usize::MAX {
-                    RecordId::AMBIGUOUS
-                } else {
-                    old.view_retention_records.identity(index).expect("validated view record position")
-                };
+            if let Some(identity) = target {
                 old.view_retentions.insert(key, identity);
             } else {
                 old.view_retentions.remove(&key);
@@ -1527,8 +1540,8 @@ mod boundary_update_tests {
         assert!(ViewSlotSplice::prepare(&mut old, &replacement, &plan, &[]).is_none());
         let candidate = ViewSlotSplice::prepare(&mut old, &replacement, &plan, &[(0, 0..2)]).unwrap();
         // The ancestor survives, but its physical page is cut by the edit.
-        assert_eq!(candidate.lookup_changes[&1], Some(0));
-        assert_eq!(candidate.lookup_changes[&3], Some(3));
+        assert_eq!(candidate.lookup_changes[&1], candidate.owners.destination_identity(&old.view_retention_records, 0));
+        assert_eq!(candidate.lookup_changes[&3], candidate.owners.destination_identity(&old.view_retention_records, 3));
         assert_eq!(old.view_record_position(2), Some(1));
         let retired = candidate.adopt(&mut old, &mut replacement);
         assert_eq!(retired.iter().map(|slot| slot.key).collect::<Vec<_>>(), vec![2, 4]);

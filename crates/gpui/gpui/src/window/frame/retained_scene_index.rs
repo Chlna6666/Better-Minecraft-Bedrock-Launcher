@@ -392,9 +392,11 @@ fn adopt_local_chain(
 pub(in crate::window) struct SegmentSplice<'a> {
     owners: RecordOwnerSplice<'a, RetainedSceneSegment>,
     spans: Vec<(usize, FragmentSceneSpan)>,
-    links: Vec<(usize, Option<usize>)>,
+    links: Vec<(RecordId, Option<RecordId>)>,
+    #[cfg(test)]
+    link_ranks: Vec<(usize, Option<usize>)>,
     affected: FxHashSet<EntityId>,
-    index: FxHashMap<EntityId, Entry<usize>>,
+    index: FxHashMap<EntityId, Entry>,
     #[cfg(test)]
     retained_chain_visits: usize,
     #[cfg(test)]
@@ -446,6 +448,13 @@ impl<'a> SegmentSplice<'a> {
         }
         #[cfg(test)]
         let (mut projected_segments, mut highest_retained_projection) = (0usize, None::<usize>);
+        // The native owner transaction already exposes the exact
+        // retained cuts. Discover route repair separately from geometry.
+        for cut in owners.relocated_ranges(0..old.retained_scene_segments.len()) {
+            for segment in old.retained_scene_segments.range(cut.clone()) {
+                touch_fragment(&mut changes, segment.entity_id, cut.clone(), true);
+            }
+        }
         let mut prepare_segment = |source_index: usize, position: usize, segment: &RetainedSceneSegment,
             frame: &Frame, retained: bool, entering_edit: Option<&Range<usize>>| -> Option<()> {
             #[cfg(test)]
@@ -471,17 +480,6 @@ impl<'a> SegmentSplice<'a> {
             if span != segment.scene_span {
                 spans.try_reserve(1).ok()?;
                 spans.push((position, span));
-            }
-            // A coordinate-only scene change does not affect the
-            // fragment table's entity links. Only membership or a
-            // physically cut page invalidates identities, not a shift.
-            if retained {
-                // Use the authoritative cut interval. Registering each
-                // relocated slot separately would exhaust the window
-                // limit on a single interleaved physical page.
-                if let Some(cut) = owners.relocated_ranges(source_index..source_index + 1).next() {
-                    touch_fragment(&mut changes, segment.entity_id, cut.clone(), true);
-                }
             }
             if let Some(edit) = entering_edit {
                 touch_fragment(&mut changes, segment.entity_id, edit.clone(), false);
@@ -619,8 +617,30 @@ impl<'a> SegmentSplice<'a> {
         }
         let added = index.keys().filter(|entity| !old.retained_scene_index.contains_key(*entity)).count();
         old.retained_scene_index.try_reserve(added).ok()?;
+        // Resolve the actual native identities before consuming the
+        // publication lease. No committed directory is modified here.
+        #[cfg(test)]
+        let link_ranks = links.clone();
+        let mut native_links = Vec::new();
+        native_links.try_reserve_exact(links.len()).ok()?;
+        for (position, next) in links {
+            let id = owners.destination_identity(&old.retained_scene_segments, position)?;
+            let next = match next {
+                Some(position) => Some(owners.destination_identity(&old.retained_scene_segments, position)?),
+                None => None,
+            };
+            native_links.push((id, next));
+        }
+        let mut native_index = FxHashMap::default();
+        native_index.try_reserve(index.len()).ok()?;
+        for (entity, entry) in index {
+            let first = owners.destination_identity(&old.retained_scene_segments, entry.first)?;
+            let last = owners.destination_identity(&old.retained_scene_segments, entry.last)?;
+            native_index.insert(entity, Entry { first, last, len: entry.len });
+        }
         let affected = changes.into_keys().collect();
-        Some(Self { owners, spans, links, affected, index,
+        Some(Self { owners, spans, links: native_links, affected, index: native_index,
+            #[cfg(test)] link_ranks,
             #[cfg(test)] retained_chain_visits,
             #[cfg(test)] projected_segments,
             #[cfg(test)] highest_retained_projection,
@@ -646,10 +666,9 @@ impl<'a> SegmentSplice<'a> {
         for (position, span) in self.spans {
             old.retained_scene_segments[position].scene_span = span;
         }
-        for (position, next) in self.links {
-            let next = next.map(|position| old.retained_scene_segments.identity(position)
-                .expect("validated destination fragment"));
-            old.retained_scene_segments[position].next_for_entity = next;
+        for (identity, next) in self.links {
+            old.retained_scene_segments.get_mut_by_identity(identity)
+                .expect("prepared destination fragment").next_for_entity = next;
         }
         for entity in self.affected {
             if !self.index.contains_key(&entity) {
@@ -657,10 +676,8 @@ impl<'a> SegmentSplice<'a> {
             }
         }
         for (entity, entry) in self.index {
-            let first = old.retained_scene_segments.identity(entry.first)
-                .expect("validated first fragment");
-            let last = old.retained_scene_segments.identity(entry.last)
-                .expect("validated last fragment");
+            let first = entry.first;
+            let last = entry.last;
             // Preserve an existing index entry when only interior
             // membership changed or its logical rank shifted.
             if let Some(current) = old.retained_scene_index.get_mut(&entity) {

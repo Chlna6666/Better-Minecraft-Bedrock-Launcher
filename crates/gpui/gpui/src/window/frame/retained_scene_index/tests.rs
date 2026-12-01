@@ -325,7 +325,7 @@ fn affected_long_fragment_chain_publishes_only_changed_successors() {
     // Equal-length adoption reuses physical slots, but an entering
     // occurrence and its predecessor are conservatively re-registered.
     assert_eq!(candidate.retained_chain_visits, 0);
-    assert_eq!(candidate.links, vec![(cut - 1, Some(cut)), (cut, Some(cut + 1))]);
+    assert_eq!(candidate.link_ranks, vec![(cut - 1, Some(cut)), (cut, Some(cut + 1))]);
     let retired = candidate.adopt(&mut old, &mut replacement);
     assert_eq!(retired.len(), 1);
     let entry = &old.retained_scene_index[&entity];
@@ -352,7 +352,7 @@ fn fragment_tail_adoption_skips_the_entire_retained_entity_chain() {
     let plan = RecordSplicePlan::new(N, 2, &[(N..N, 0..2)]).unwrap();
     let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
     assert_eq!(candidate.retained_chain_visits, 0);
-    assert_eq!(candidate.links, vec![(N - 1, Some(N)), (N, Some(N + 1)), (N + 1, None)]);
+    assert_eq!(candidate.link_ranks, vec![(N - 1, Some(N)), (N, Some(N + 1)), (N + 1, None)]);
     let retired = candidate.adopt(&mut old, &mut replacement);
     assert!(retired.is_empty());
     let entry = &old.retained_scene_index[&entity];
@@ -437,7 +437,7 @@ fn distant_interleaved_edits_skip_stable_gap() {
     let plan = RecordSplicePlan::new(N, 2, &[(100..101, 0..1), (3000..3001, 1..2)]).unwrap();
     let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
     assert_eq!(candidate.retained_chain_visits, 0);
-    let mut changed: Vec<_> = candidate.links.iter().map(|&(rank, _)| rank).collect();
+    let mut changed: Vec<_> = candidate.link_ranks.iter().map(|&(rank, _)| rank).collect();
     changed.sort_unstable();
     assert_eq!(changed, [98, 100, 2998, 3000]);
     let retired = candidate.adopt(&mut old, &mut replacement);
@@ -469,7 +469,7 @@ fn interleaved_windows_with_one_shared_neighbor_publish_unique_links() {
     let plan = RecordSplicePlan::new(N, 2, &[(100..101, 0..1), (104..105, 1..2)]).unwrap();
     let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
     assert_eq!(candidate.retained_chain_visits, 0);
-    let mut changed: Vec<_> = candidate.links.iter().map(|&(rank, _)| rank).collect();
+    let mut changed: Vec<_> = candidate.link_ranks.iter().map(|&(rank, _)| rank).collect();
     changed.sort_unstable();
     assert_eq!(changed, [98, 100, 102, 104]);
     let _retired = candidate.adopt(&mut old, &mut replacement);
@@ -543,7 +543,7 @@ fn interleaved_windows_without_stable_gap_fall_back_atomically() {
     let plan = RecordSplicePlan::new(N, 2, &[(100..101, 0..1), (102..103, 1..2)]).unwrap();
     let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
     assert_eq!(candidate.retained_chain_visits, N / 2);
-    let mut changed: Vec<_> = candidate.links.iter().map(|&(rank, _)| rank).collect();
+    let mut changed: Vec<_> = candidate.link_ranks.iter().map(|&(rank, _)| rank).collect();
     changed.sort_unstable();
     assert_eq!(changed, [98, 100, 102]);
     let _retired = candidate.adopt(&mut old, &mut replacement);
