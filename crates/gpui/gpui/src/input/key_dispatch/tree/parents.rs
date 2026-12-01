@@ -399,6 +399,7 @@ pub(super) struct BoundaryParentWork {
     pub(super) shared_mixed_spans: usize,
     pub(super) changed_edges: usize,
     pub(super) sparse_mixed_spans: usize,
+    pub(super) external_parent_lookups: usize,
 }
 
 #[derive(Default)]
@@ -624,12 +625,40 @@ impl ParentStore {
         let mut patch = SmallVec::<[u32; SPARSE_EDGE_LIMIT]>::new();
         let mut patch_start = 0;
         let mut dense: Option<Vec<u32>> = None;
+        // An exact summary bounds the external anchors to two. Cache
+        // only their remapping within this bounded span, never in the
+        // committed directory. Saturated summaries retain the scalar
+        // lookup path; internal edges need no splice-plan lookup.
+        let exact_external = span.summary.external_second != UNKNOWN_EXTERNAL;
+        let mut external = [None::<(usize, usize)>; 2];
         for offset in 0..span.len {
             #[cfg(test)]
             { self.boundary_work.visited_edges += 1; }
             let original = span.distance(offset);
-            let distance = Self::retained_distance(base + offset, original, start,
-                self.len + offset, plan)?;
+            let distance = match decode(base + offset, original) {
+                None => NO_PARENT,
+                Some(parent) if parent.0 >= start => original,
+                Some(parent) => {
+                    let mapped = if let Some((_, mapped)) = external.iter().flatten()
+                        .find(|(rank, _)| *rank == parent.0)
+                    {
+                        *mapped
+                    } else {
+                        #[cfg(test)]
+                        { self.boundary_work.external_parent_lookups += 1; }
+                        let mapped = plan.retained_range(parent.0..parent.0.checked_add(1)?)?.start;
+                        if exact_external
+                            && let Some(slot) = external.iter_mut().find(|slot| slot.is_none())
+                        {
+                            *slot = Some((parent.0, mapped));
+                        }
+                        mapped
+                    };
+                    let distance = (self.len + offset).checked_sub(mapped)?;
+                    if distance == 0 { return None; }
+                    u32::try_from(distance).ok()?
+                }
+            };
             if distance == original { continue; }
             #[cfg(test)]
             { self.boundary_work.changed_edges += 1; }
@@ -936,6 +965,35 @@ mod tests {
         rejected.adopt_retained(&old, 0..1, &bad).unwrap();
         assert!(rejected.adopt_retained(&old, 2..N, &bad).is_none());
         assert_eq!(old.parent(2), Some(DispatchNodeId(1)));
+    }
+
+    #[test]
+    fn mixed_parent_adoption_remaps_each_exact_external_anchor_once_per_span() {
+        const N: usize = PAGE_LEN * 2;
+        let cut = 2;
+        let mut old = ParentStore::default();
+        old.push(None);
+        for index in 1..N {
+            let parent = if index == cut + 1 || index % 4 == 0 { 0 }
+                else if index > 1 && index % 4 == 1 { 1 }
+                else { index - 1 };
+            old.push(Some(DispatchNodeId(parent)));
+        }
+        old.freeze();
+        let plan = RecordSplicePlan::new(N, 2, &[(cut..cut + 1, 0..2)]).unwrap();
+        let mut target = ParentStore::default();
+        target.adopt_retained(&old, 0..cut, &plan).unwrap();
+        target.push(Some(DispatchNodeId(0)));
+        target.push(Some(DispatchNodeId(0)));
+        target.adopt_retained(&old, cut + 1..N, &plan).unwrap();
+        for index in cut + 1..N {
+            let parent = old.parent(index).unwrap().0;
+            assert_eq!(target.parent(index + 1),
+                Some(DispatchNodeId(if parent > cut { parent + 1 } else { parent })));
+        }
+        let work = target.boundary_work();
+        assert!(work.changed_edges > 100);
+        assert!((1..=4).contains(&work.external_parent_lookups));
     }
 
     #[test]

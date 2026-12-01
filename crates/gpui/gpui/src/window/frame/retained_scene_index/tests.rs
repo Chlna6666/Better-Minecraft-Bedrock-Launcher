@@ -387,3 +387,66 @@ fn contiguous_fragment_middle_edits_patch_only_cut_successors() {
     assert_eq!(entry.len(), expected.len());
     assert_eq!(entry.positions(&old.retained_scene_segments).collect::<Vec<_>>(), expected);
 }
+
+#[test]
+fn local_interleaved_fragment_edit_skips_stable_owner_chains() {
+    const N: usize = 4096;
+    let mut old = frame();
+    let mut replacement = frame();
+    for rank in 0..N {
+        let mut item = segment(1 + (rank % 2) as u64, rank as f32);
+        item.scene_span = FragmentSceneSpan::Fixture(rank..rank + 1);
+        old.push_retained_scene_segment(item);
+    }
+    let cut = N / 2;
+    for (rank, entity) in [2, 1, 2].into_iter().enumerate() {
+        let mut item = segment(entity, rank as f32);
+        item.scene_span = FragmentSceneSpan::Fixture(rank..rank + 1);
+        replacement.push_retained_scene_segment(item);
+    }
+    let plan = RecordSplicePlan::new(N, 3, &[(cut..cut + 1, 0..3)]).unwrap();
+    let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
+    assert_eq!(candidate.retained_chain_visits, 0);
+    let retired = candidate.adopt(&mut old, &mut replacement);
+    assert_eq!(retired.len(), 1);
+    for entity in [1_u64, 2] {
+        let owner = EntityId::from(entity);
+        let expected: Vec<_> = old.retained_scene_segments.iter().enumerate()
+            .filter_map(|(rank, segment)| (segment.entity_id == owner).then_some(rank)).collect();
+        let entry = &old.retained_scene_index[&owner];
+        assert_eq!(entry.len(), expected.len());
+        assert_eq!(entry.positions(&old.retained_scene_segments).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
+fn distant_interleaved_edits_fall_back_without_partial_links() {
+    const N: usize = 4096;
+    let mut old = frame();
+    let mut replacement = frame();
+    for rank in 0..N {
+        let mut item = segment(1 + (rank % 2) as u64, rank as f32);
+        item.scene_span = FragmentSceneSpan::Fixture(rank..rank + 1);
+        old.push_retained_scene_segment(item);
+    }
+    for rank in 0..2 {
+        let mut item = segment(1, rank as f32);
+        item.scene_span = FragmentSceneSpan::Fixture(rank..rank + 1);
+        replacement.push_retained_scene_segment(item);
+    }
+    let plan = RecordSplicePlan::new(N, 2, &[(100..101, 0..1), (3000..3001, 1..2)]).unwrap();
+    let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
+    assert_eq!(candidate.retained_chain_visits, N / 2);
+    let mut changed: Vec<_> = candidate.links.iter().map(|&(rank, _)| rank).collect();
+    changed.sort_unstable();
+    assert_eq!(changed, [98, 100, 2998, 3000]);
+    let retired = candidate.adopt(&mut old, &mut replacement);
+    assert_eq!(retired.len(), 2);
+    for entity in [1_u64, 2] {
+        let owner = EntityId::from(entity);
+        let expected: Vec<_> = ((entity as usize - 1)..N).step_by(2).collect();
+        let entry = &old.retained_scene_index[&owner];
+        assert_eq!(entry.len(), expected.len());
+        assert_eq!(entry.positions(&old.retained_scene_segments).collect::<Vec<_>>(), expected);
+    }
+}
