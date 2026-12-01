@@ -214,6 +214,18 @@ fn native_route_word(id: RecordId) -> Option<usize> {
     (word < SHARED_ROUTE).then_some(word)
 }
 
+// Apply verified deltas to the old physical records before a prepared
+// owner transfer. Cuts then carry the updated binding with their payload;
+// no post-adoption rank projection or stable metadata refresh is needed.
+fn publish_paged_bindings(sources: &mut RecordPages<MountedScrollSource>,
+    changes: &[(usize, Option<MountedScrollBinding>)],
+) {
+    for &(key, binding) in changes {
+        let identity = RecordId::from_bits(key as u64).expect("authenticated binding identity");
+        sources.get_mut_by_identity(identity).expect("live retained binding").binding = binding;
+    }
+}
+
 impl MountedSourceStorage {
     pub(super) fn view(&self) -> MountedSourceView<'_> {
         match self { Self::Compact(s) => MountedSourceView::Compact(s), Self::Paged(s) => MountedSourceView::Paged(s) }
@@ -513,6 +525,123 @@ impl ObservedRoute {
     }
 }
 
+// Stable claims do not need to copy a binding or resolve the source a
+// second time at publication. One word covers 64 consecutive source
+// ranks, including sparse claims inside that word. Repeated words are
+// legal in scratch (out-of-order claims); overlapping bits are not.
+#[derive(Clone, Copy)]
+struct StableClaimWord {
+    base: usize,
+    mask: u64,
+}
+
+impl StableClaimWord {
+    const WIDTH: usize = u64::BITS as usize;
+
+    fn for_rank(rank: usize) -> Self {
+        Self { base: rank / Self::WIDTH * Self::WIDTH,
+            mask: 1u64 << (rank % Self::WIDTH) }
+    }
+
+    fn low_mask(bits: usize) -> u64 {
+        if bits == 0 { 0 } else { u64::MAX >> (Self::WIDTH - bits) }
+    }
+
+    fn range_mask(base: usize, range: &Range<usize>) -> u64 {
+        let start = range.start.saturating_sub(base).min(Self::WIDTH);
+        let end = range.end.saturating_sub(base).min(Self::WIDTH);
+        Self::low_mask(end) & !Self::low_mask(start)
+    }
+
+    fn ranks(self) -> impl Iterator<Item = usize> {
+        let mut mask = self.mask;
+        std::iter::from_fn(move || {
+            if mask == 0 { return None; }
+            let rank = self.base + mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            Some(rank)
+        })
+    }
+}
+
+#[derive(Default)]
+struct StableClaims {
+    words: Vec<StableClaimWord>,
+}
+
+impl StableClaims {
+    fn is_empty(&self) -> bool { self.words.is_empty() }
+
+    fn push(&mut self, rank: usize) {
+        let word = StableClaimWord::for_rank(rank);
+        if let Some(last) = self.words.last_mut()
+            && last.base == word.base && last.mask & word.mask == 0
+        {
+            last.mask |= word.mask;
+        } else {
+            // Preserve duplicate occurrences for ordinary fallback.
+            self.words.push(word);
+        }
+    }
+
+    fn certify(&mut self, end: usize, edits: &[SourceGap]) -> Option<usize> {
+        if !self.words.is_sorted_by_key(|word| word.base) {
+            self.words.sort_unstable_by_key(|word| word.base);
+        }
+        let mut previous_base = None;
+        let mut seen = 0;
+        let mut count = 0;
+        for word in &self.words {
+            if previous_base != Some(word.base) {
+                previous_base = Some(word.base);
+                seen = 0;
+            }
+            if seen & word.mask != 0
+                || word.mask & !StableClaimWord::range_mask(word.base, &(0..end)) != 0
+                || edits.iter().any(|(retired, _)| word.mask
+                    & StableClaimWord::range_mask(word.base, retired) != 0)
+            { return None; }
+            seen |= word.mask;
+            count += word.mask.count_ones() as usize;
+        }
+        // Merge only after proving no overlap, so a failed transaction
+        // still has every original claim for ordinary admission.
+        self.words.dedup_by(|later, earlier| {
+            if later.base != earlier.base { return false; }
+            earlier.mask |= later.mask;
+            true
+        });
+        Some(count)
+    }
+
+    fn mask_at(&self, base: usize) -> u64 {
+        self.words.binary_search_by_key(&base, |word| word.base)
+            .ok().map_or(0, |index| self.words[index].mask)
+    }
+
+    fn contains(&self, rank: usize) -> bool {
+        let word = StableClaimWord::for_rank(rank);
+        self.mask_at(word.base) & word.mask != 0
+    }
+
+    // Walk only uncovered bits in retained spans. Missing binding
+    // discovery is bounded by actual unclaimed record probes, not by
+    // the length of a dense stable claim run.
+    fn unclaimed(&self, range: Range<usize>) -> impl Iterator<Item = usize> + '_ {
+        let first = range.start / StableClaimWord::WIDTH * StableClaimWord::WIDTH;
+        let end = range.end;
+        let start = self.words.partition_point(|word| word.base < first);
+        let mut words = self.words[start..].iter().peekable();
+        (first..end).step_by(StableClaimWord::WIDTH).flat_map(move |base| {
+            let mask = if words.peek().is_some_and(|word| word.base == base) {
+                words.next().unwrap().mask
+            } else { 0 };
+            StableClaimWord { base, mask: StableClaimWord::range_mask(base, &range)
+                & !mask }.ranks()
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct MountedScrollRegistration {
     routes: MountedStateRoutes,
@@ -530,9 +659,9 @@ pub(super) struct MountedScrollRegistration {
     // Fresh state claims can precede their listener. Keep only bounded
     // entering claims; retained claims need no copied read snapshot.
     entering_claims: Vec<(EntityId, StateRead, MountedScrollBinding)>,
-    // Claims authenticated against committed singleton routes. A claim
-    // stores only a rank and binding, never a cloned StateRead. These
-    // provisional claims are consumed by adoption or ordinary admission.
+    // Stable binding coverage is compressed; only actual binding deltas
+    // carry a payload. Both are provisional until source publication.
+    stable_claims: StableClaims,
     replay_claims: Vec<(usize, MountedScrollBinding)>,
     claims: usize,
     // The committed directory is borrowed, never moved out of the
@@ -574,7 +703,8 @@ impl MountedScrollRegistration {
 
     pub(super) fn has_deferred_sources(&self) -> bool {
         self.replay_prefix != 0 || self.replay_entering != 0
-            || !self.replay_claims.is_empty() || !self.entering_claims.is_empty()
+            || !self.stable_claims.is_empty() || !self.replay_claims.is_empty()
+            || !self.entering_claims.is_empty()
     }
 
     fn defer_capture_claim(
@@ -583,10 +713,23 @@ impl MountedScrollRegistration {
     ) -> bool {
         if self.active || self.failed { return false; }
         let Some(read) = read else { return false; };
-        let [key] = routes.get(read.id()) else { return false; };
-        let Some((rank, source)) = old.resolve_route(*key) else { return false; };
-        if source.owner != owner || &source.read != read { return false; }
-        self.replay_claims.push((rank, binding));
+        let keys = routes.get(read.id());
+        if keys.is_empty() || keys.len() > ROUTE_DELTA_LIMIT { return false; }
+        let mut matched = None;
+        for &key in keys {
+            let Some((rank, source)) = old.resolve_route(key) else { return false; };
+            if source.owner != owner { continue; }
+            // Shared states can be admitted only when the capture owner
+            // has a unique occurrence with the exact snapshot.
+            if matched.is_some() || &source.read != read { return false; }
+            matched = Some((rank, source.binding));
+        }
+        let Some((rank, old_binding)) = matched else { return false; };
+        if old_binding == Some(binding) {
+            self.stable_claims.push(rank);
+        } else {
+            self.replay_claims.push((rank, binding));
+        }
         true
     }
 
@@ -661,6 +804,12 @@ impl MountedScrollRegistration {
         // Do not inherit old binding evidence in the ordinary path.
         // Authenticate all concrete records before replaying claims.
         self.appended_with_previous(next, 0, previous);
+        let stable = std::mem::take(&mut self.stable_claims);
+        for rank in stable.words.into_iter().flat_map(StableClaimWord::ranks) {
+            let source = old.get(rank).expect("authenticated stable claim");
+            let binding = source.binding.expect("stable claim has a committed binding");
+            self.claim_with_previous(next, source.owner, Some(&source.read), binding, previous);
+        }
         let claims = std::mem::take(&mut self.replay_claims);
         for (rank, binding) in claims {
             let source = old.get(rank).expect("authenticated replay claim");
@@ -1177,42 +1326,70 @@ impl MountedScrollRouting {
         let plan = RecordSplicePlan::new(old_len, entering.len(), &edits)?;
         if plan.len() != new_len { return None; }
 
-        // Retained claims are authenticated at their existing state route.
-        // Count only retired bound records and actual claims, never the
-        // untouched source stream. Missing claims must reauthenticate.
+        // Stable claims were authenticated at admission. Certify their
+        // coverage a word at a time, without rereading source payloads.
         let retired_bound = if self.unclaimed { 0 } else {
             edits.iter().map(|(range, _)| old.view().range(range.clone())
                 .filter(|source| source.binding.is_some()).count()).sum()
         };
         let expected = self.bound_count.checked_sub(retired_bound)?;
-        if registration.replay_claims.len() < expected { return None; }
+        let stable_count = registration.stable_claims.certify(end, &edits)?;
         if !registration.replay_claims.is_sorted_by_key(|(rank, _)| *rank) {
             registration.replay_claims.sort_unstable_by_key(|(rank, _)| *rank);
         }
         if registration.replay_claims.windows(2).any(|pair| pair[0].0 == pair[1].0) { return None; }
-        let mut covered = 0;
-        let mut changes = SmallVec::<[(usize, MountedScrollBinding); 2]>::new();
+        let mut covered = stable_count;
+        let mut changes = SmallVec::<[(usize, Option<MountedScrollBinding>); 2]>::new();
         for &(rank, binding) in &registration.replay_claims {
-            let target = plan.retained_range(rank..rank.checked_add(1)?)?.start;
+            if registration.stable_claims.contains(rank) { return None; }
+            plan.retained_range(rank..rank.checked_add(1)?)?;
             let source = old.get(rank)?;
             covered += usize::from(source.binding.is_some());
-            if source.binding != Some(binding) { changes.push((target, binding)); }
+            changes.push((old.view().route_key(rank)?, Some(binding)));
         }
-        if covered != expected { return None; }
+        let mut missing = expected.checked_sub(covered)?;
+        if missing != 0 {
+            if missing > SOURCE_EDIT_BUDGET { return None; }
+            // The committed count proves when every missing binding has
+            // been found. Probe only bounded uncovered retained records.
+            // Never scan an arbitrarily large unclaimed sparse stream.
+            let mut probes = 0;
+            let mut start = 0;
+            for (gap, _) in edits.iter().chain(std::iter::once(&(old_len..old_len, 0..0))) {
+                for rank in registration.stable_claims.unclaimed(start..gap.start) {
+                    if registration.replay_claims.binary_search_by_key(&rank, |(rank, _)| *rank).is_ok() {
+                        continue;
+                    }
+                    if probes == SOURCE_EDIT_BUDGET { return None; }
+                    probes += 1;
+                    if old.get(rank)?.binding.is_some() {
+                        plan.retained_range(rank..rank.checked_add(1)?)?;
+                        changes.push((old.view().route_key(rank)?, None));
+                        missing -= 1;
+                        if missing == 0 { break; }
+                    }
+                }
+                if missing == 0 { break; }
+                start = gap.end;
+            }
+            if missing != 0 { return None; }
+        }
 
         // New claims use only the bounded entering stream. Require one
-        // occurrence of the state (including across distinct owners).
+        // occurrence of the state for the claimed owner.
         // No permanent directory or scan of stable sources is needed.
         let mut entering_bindings = SmallVec::<[(usize, MountedScrollBinding); 2]>::new();
         for (owner, read, binding) in &registration.entering_claims {
-            let mut hits = entering.iter().enumerate().filter(|(_, source)| source.read.id() == read.id());
+            let mut hits = entering.iter().enumerate()
+                .filter(|(_, source)| source.read.id() == read.id() && source.owner == *owner);
             let (rank, source) = hits.next()?;
-            if hits.next().is_some() || source.owner != *owner || &source.read != read
+            if hits.next().is_some() || &source.read != read
                 || entering_bindings.iter().any(|(previous, _)| *previous == rank)
             { return None; }
             entering_bindings.push((rank, *binding));
         }
-        let claim_count = registration.replay_claims.len().checked_add(entering_bindings.len())?;
+        let claim_count = stable_count.checked_add(registration.replay_claims.len())?
+            .checked_add(entering_bindings.len())?;
         let mut entering_dirty = SmallVec::<[usize; 4]>::new();
         if self.cursor.is_some() {
             for source in entering.iter() {
@@ -1224,6 +1401,7 @@ impl MountedScrollRouting {
             match old {
                 MountedSourceStorage::Compact(sources) => {
                     // All changes are a single suffix edit.
+                    for &(rank, binding) in &changes { sources[rank].binding = binding; }
                     for (offset, source) in sources[end..].iter().enumerate() {
                         self.index.remove(source.read.id(), end + offset);
                     }
@@ -1241,6 +1419,7 @@ impl MountedScrollRouting {
                         for (offset, source) in sources.range(end..old_len).enumerate() {
                             removed.push((source.read.id(), native_route_word(sources.identity(end + offset)?)?));
                         }
+                        publish_paged_bindings(sources, &changes);
                         for (id, key) in removed { self.index.remove(id, key); }
                         sources.truncate(end);
                     } else {
@@ -1249,6 +1428,7 @@ impl MountedScrollRouting {
                         let (removed, added) = prepare_source_route_delta(sources, &scratch, &plan, &owners)?;
                         for (rank, binding) in entering_bindings { scratch[rank].binding = Some(binding); }
                         // All fallible preparation precedes owner publication.
+                        publish_paged_bindings(sources, &changes);
                         for (id, key) in removed { self.index.remove(id, key); }
                         for (id, key) in added { self.index.insert(id, key); }
                         let retired = owners.adopt(sources, &mut scratch);
@@ -1262,8 +1442,14 @@ impl MountedScrollRouting {
                 self.dirty_states.sort_unstable();
                 self.dirty_states.dedup();
             }
+        } else {
+            match old {
+                MountedSourceStorage::Compact(sources) => {
+                    for (rank, binding) in changes { sources[rank].binding = binding; }
+                }
+                MountedSourceStorage::Paged(sources) => publish_paged_bindings(sources, &changes),
+            }
         }
-        for (rank, binding) in changes { old[rank].binding = Some(binding); }
         let (exact, _) = registration.finish();
         if changed {
             self.reset_frame_observation(new_len, true);
@@ -2053,6 +2239,103 @@ mod tests {
         assert!(routing.exact_bindings && routing.bound_count == 2);
         assert!(routing.index.get(StateRead::new(&states[35]).id()).is_empty());
         assert_eq!(storage_dirty(&mut routing, &next), vec![209]);
+    }
+
+    #[test]
+    fn stable_claim_words_merge_out_of_order_and_reject_duplicate_or_retired_bits() {
+        let mut claims = StableClaims::default();
+        for rank in [130, 0, 63, 64, 131, 5, 127, 65] { claims.push(rank); }
+        assert_eq!(claims.certify(132, &[]), Some(8));
+        assert_eq!(claims.words.len(), 3);
+        assert_eq!(claims.unclaimed(60..68).collect::<Vec<_>>(), vec![60, 61, 62, 66, 67]);
+        assert_eq!(claims.unclaimed(127..132).collect::<Vec<_>>(), vec![128, 129]);
+        assert!(claims.contains(130) && !claims.contains(129));
+        assert!(claims.certify(132, &[(63..64, 0..0)]).is_none());
+        claims.push(64);
+        assert!(claims.certify(132, &[]).is_none());
+        // No duplicate was silently discarded by failed certification.
+        assert_eq!(claims.words.iter().copied().flat_map(StableClaimWord::ranks)
+            .filter(|rank| *rank == 64).count(), 2);
+    }
+
+    #[test]
+    fn mounted_dense_stable_claims_clear_missing_bindings_with_native_cut_adoption() {
+        if usize::BITS < 64 { return; }
+        let states: Vec<_> = (0..256).map(|_| StateVersion::placement()).collect();
+        let ranks: Vec<_> = (0..256).collect();
+        let (mut old, mut routing) = bound_replay_fixture(&states, &ranks, true);
+        let stable_key = old.view().route_key(200).unwrap();
+        let stable_ptr = &old[200] as *const _;
+        let cut_key = old.view().route_key(37).unwrap();
+        let mut registration = MountedScrollRegistration::default();
+        let mut next = MountedSourceStorage::default();
+        assert!(registration.defer_replay_range(&(0..35), 0, true));
+        assert!(registration.defer_replay_range(&(36..256), 0, true));
+        for rank in (0..35).chain(36..256) {
+            if rank == 37 || rank == 190 { continue; }
+            let binding = if rank == 36 { MountedScrollBinding::View(36) }
+                else { MountedScrollBinding::Row(rank as u64) };
+            assert!(defer_bound_claim(&mut registration, &old, &routing, rank, binding));
+        }
+        assert_eq!(registration.stable_claims.words.len(), 4);
+        assert_eq!(registration.replay_claims.len(), 1);
+        assert!(next.is_empty());
+        routing.commit_source_storage(&mut next, &mut registration, &mut old);
+        assert!(old.is_empty() && next.view().paged());
+        assert_eq!(next.len(), 255);
+        assert_eq!(routing.bound_count, 253);
+        assert!(routing.exact_bindings);
+        assert_eq!(next[35].binding(), Some(MountedScrollBinding::View(36)));
+        assert_eq!(next[36].binding(), None);
+        assert_eq!(next[189].binding(), None);
+        assert!(next.view().resolve_route(cut_key).is_none());
+        assert_eq!(next.view().route_key(199), Some(stable_key));
+        assert_eq!(&next[199] as *const _, stable_ptr);
+        assert_eq!(next[199].binding(), Some(MountedScrollBinding::Row(200)));
+    }
+
+    #[test]
+    fn mounted_sparse_missing_claim_budget_falls_back_without_mutating_old() {
+        let states: Vec<_> = (0..128).map(|_| StateVersion::placement()).collect();
+        let (mut old, mut routing) = bound_replay_fixture(&states, &[100], false);
+        let mut registration = MountedScrollRegistration::default();
+        let mut next = MountedSourceStorage::default();
+        assert!(registration.defer_replay_range(&(0..128), 0, false));
+        assert!(routing.adopt_replayed_sources(&mut old, next.compact_mut(), &mut registration).is_none());
+        assert_eq!(old[100].binding(), Some(MountedScrollBinding::Row(100)));
+        routing.commit_source_storage(&mut next, &mut registration, &mut old);
+        assert!(routing.exact_bindings && routing.bound_count == 0);
+        assert!(next.iter().all(|source| source.binding().is_none()));
+    }
+
+    #[test]
+    fn mounted_shared_state_claims_adopt_unique_owners_but_reject_duplicate_owner() {
+        let states: Vec<_> = (0..64).map(|_| StateVersion::placement()).collect();
+        for ambiguous in [false, true] {
+            let owner = EntityId::from(1);
+            let other = if ambiguous { owner } else { EntityId::from(2) };
+            let mut old = MountedSourceStorage::Compact((0..64).map(|rank| {
+                let (state, source_owner) = if rank == 20 { (&states[3], other) } else { (&states[rank], owner) };
+                MountedScrollSource::new(rank, source_owner, state)
+            }).collect());
+            let mut routing = MountedScrollRouting::default();
+            let mut registration = MountedScrollRegistration::default();
+            routing.commit_source_storage(&mut old, &mut registration, &mut MountedSourceStorage::default());
+            assert!(storage_dirty(&mut routing, &old).is_empty());
+            assert!(registration.defer_replay_range(&(0..64), 0, false));
+            let claim = registration.defer_capture_claim(old.view(), &routing.index, owner,
+                Some(&StateRead::new(&states[3])), MountedScrollBinding::Row(3));
+            assert_eq!(claim, !ambiguous);
+            if !ambiguous {
+                assert!(registration.defer_capture_claim(old.view(), &routing.index, other,
+                    Some(&StateRead::new(&states[3])), MountedScrollBinding::View(20)));
+                let mut next = MountedSourceStorage::default();
+                routing.commit_source_storage(&mut next, &mut registration, &mut old);
+                assert!(old.is_empty() && routing.exact_bindings && routing.bound_count == 2);
+                assert_eq!(next[3].binding(), Some(MountedScrollBinding::Row(3)));
+                assert_eq!(next[20].binding(), Some(MountedScrollBinding::View(20)));
+            }
+        }
     }
 
     #[test]
