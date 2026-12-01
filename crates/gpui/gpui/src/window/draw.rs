@@ -222,10 +222,13 @@ impl Window {
     }
 
     fn begin_draw_cycle(&mut self, cx: &mut App) -> (Option<usize>, SmallVec<[EntityId; 8]>) {
+        self.element_states.begin_frame();
+        if self.rendered_frame.accessed_element_states.len() == 0 {
+            self.element_states.authenticate_empty();
+        }
         if self.element_states.has_access_refs() {
             self.next_frame.accessed_element_states.begin_replay(&self.rendered_frame.accessed_element_states);
         }
-        self.element_states.begin_frame();
         let was_dirty = self.invalidator.is_dirty();
         let frame_budget = self.frame_throttle.frame_budget();
         self.dirty_frame_scheduled = false;
@@ -327,11 +330,18 @@ impl Window {
         self.next_frame.finish(&mut self.rendered_frame);
         let accesses = &mut self.next_frame.accessed_element_states;
         let previous_accesses = &self.rendered_frame.accessed_element_states;
-        let retired_replay_states = accesses.finish_replay_delta(previous_accesses).and_then(|delta|
-            self.element_states.finish_replayed_delta(
-                delta.removed.into_iter().flat_map(|range| previous_accesses.keys(range)),
-                delta.inserted.into_iter().flat_map(|range| previous_accesses.keys(range)),
-            ));
+        let delta = accesses.finish_sparse_replay_delta(previous_accesses);
+        let retired_replay_states = if self.element_states.is_bootstrapping() {
+            let initial_len = delta.as_ref().filter(|delta| delta.initial_unedited).map(|_| accesses.len());
+            self.element_states.finish_initial_accesses(initial_len)
+        } else {
+            delta.and_then(|delta|
+                self.element_states.finish_replayed_delta(
+                    delta.removed.into_iter().flat_map(|range| previous_accesses.keys(range)),
+                    delta.inserted.into_iter().flat_map(|range| previous_accesses.keys(range))
+                        .chain(delta.fresh.into_iter().flat_map(|range| accesses.keys(range))),
+                ))
+        };
         if retired_replay_states.is_none() {
             self.element_states.finish_frame(accesses.keys(0..accesses.len()));
         }

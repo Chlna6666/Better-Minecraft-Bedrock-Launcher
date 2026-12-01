@@ -10,9 +10,12 @@ pub(super) struct ElementStates {
     generation: u64,
     accessed: usize,
     boundary: Option<BoundaryStates>,
-    // Counts belong to native slots. Ordinary traversal invalidates
-    // them without touching every slot or allocating a parallel map.
+    // Counts belong to native slots; a committed frame may carry
+    // them through paired direct callbacks and retained replay.
     access_refs_valid: bool,
+    committed_slots: usize,
+    open_accesses: usize,
+    bootstrap_accesses: Option<usize>,
     boundary_slots_validated: bool,
 }
 
@@ -45,28 +48,72 @@ struct Slot {
 impl ElementStates {
     pub(super) fn begin_frame(&mut self) {
         debug_assert!(self.boundary.is_none());
-        // A replay-only frame can publish native reference deltas.
-        // Direct state access or uncertified publication revokes counts.
+        if self.bootstrap_accesses.take().is_some() { self.access_refs_valid = false; }
+        self.committed_slots = self.slots.len();
+        self.open_accesses = 0;
         self.boundary_slots_validated = false;
         self.generation += 1;
         self.accessed = 0;
     }
 
+    /// An empty committed log and empty slot store authenticate without
+    /// a cold scan. The caller certifies the empty source log.
+    pub(super) fn authenticate_empty(&mut self) {
+        if self.slots.is_empty() {
+            self.access_refs_valid = true;
+            self.bootstrap_accesses = Some(0);
+        }
+    }
+
+    pub(super) fn is_bootstrapping(&self) -> bool { self.bootstrap_accesses.is_some() }
+
+    /// Initial direct stores counted their native references in place.
+    /// Only a complete, unedited direct log can authenticate them.
+    pub(super) fn finish_initial_accesses(&mut self, log_len: Option<usize>) -> Option<Vec<Box<dyn Any>>> {
+        let count = self.bootstrap_accesses.take()?;
+        if self.access_refs_valid && self.open_accesses == 0 && log_len == Some(count) {
+            self.boundary_slots_validated = true;
+            Some(Vec::new())
+        } else {
+            self.access_refs_valid = false;
+            None
+        }
+    }
+
     pub(super) fn has_access_refs(&self) -> bool { self.access_refs_valid }
 
     pub(super) fn abandon_frame(&mut self) {
+        self.bootstrap_accesses = None;
         self.access_refs_valid = false;
     }
 
-    /// Adopt only changed reference counts for a replay-only ordinary
-    /// frame. No slot mutation occurs before complete delta validation.
+    /// Adopt changed references after mixed replay and direct callbacks.
+    /// Preserve ordinary liveness if a direct store was cancelled or
+    /// otherwise unlogged: reject exact accounting and use the old sweep.
     /// The caller retains retired values through Frame publication.
     pub(super) fn finish_replayed_delta<'a>(
         &mut self, removed: impl Iterator<Item = &'a ElementStateKey>,
         inserted: impl Iterator<Item = &'a ElementStateKey>,
     ) -> Option<Vec<Box<dyn Any>>> {
-        if !self.access_refs_valid || self.accessed != 0 || self.boundary.is_some() { return None; }
+        if !self.access_refs_valid || self.open_accesses != 0 || self.boundary.is_some()
+            || self.bootstrap_accesses.is_some() { return None; }
         let changes = self.reference_changes(removed, inserted)?;
+        let mut new_referenced = 0;
+        for (key, &count) in &changes {
+            let slot = self.slots.get(key)?;
+            if slot.value.is_none() { return None; }
+            if count == 0 && slot.generation == self.generation {
+                // A direct store is live in the ordinary frame even if
+                // its speculative log record was subsequently cancelled.
+                return None;
+            }
+            if slot.access_refs == 0 && count != 0 { new_referenced += 1; }
+        }
+        if new_referenced != self.slots.len().checked_sub(self.committed_slots)? {
+            // A newly stored slot without any surviving log occurrence
+            // cannot be authenticated without changing liveness semantics.
+            return None;
+        }
         let mut retired = Vec::new();
         retired.try_reserve_exact(changes.values().filter(|&&count| count == 0).count()).ok()?;
         self.apply_reference_changes(changes, &mut retired);
@@ -86,7 +133,7 @@ impl ElementStates {
             return boundary.fresh.remove(key);
         }
         self.boundary_slots_validated = false;
-        self.access_refs_valid = false;
+        if self.access_refs_valid { self.open_accesses += 1; }
         self.slots.get_mut(key).and_then(|slot| slot.value.take())
     }
 
@@ -99,13 +146,31 @@ impl ElementStates {
             return;
         }
         self.boundary_slots_validated = false;
-        self.access_refs_valid = false;
+        if self.access_refs_valid {
+            if let Some(open) = self.open_accesses.checked_sub(1) {
+                self.open_accesses = open;
+            } else {
+                // Production direct access always pairs take and store.
+                // Unpaired internal callers cannot certify the log.
+                self.access_refs_valid = false;
+            }
+        }
         let slot = self.slots.entry(key).or_insert(Slot {
             value: None,
             generation: 0,
             access_refs: 0,
         });
         slot.value = Some(value);
+        if self.access_refs_valid && let Some(count) = &mut self.bootstrap_accesses {
+            // The existing slot lookup is also the first-frame counter.
+            // No second traversal of the initial log is necessary.
+            if let (Some(refs), Some(total)) = (slot.access_refs.checked_add(1), count.checked_add(1)) {
+                slot.access_refs = refs;
+                *count = total;
+            } else {
+                self.access_refs_valid = false;
+            }
+        }
         if slot.generation != self.generation {
             slot.generation = self.generation;
             self.accessed += 1;
@@ -287,6 +352,7 @@ impl ElementStates {
         retained_accesses: impl Iterator<Item = &'a ElementStateKey>,
     ) {
         debug_assert!(self.boundary.is_none());
+        self.bootstrap_accesses = None;
         self.access_refs_valid = false;
         if self.accessed == self.slots.len() {
             return;
@@ -415,7 +481,8 @@ mod tests {
         assert!(states.slots.contains_key(&a));
         states.begin_frame();
         let a_value = states.take(&a).unwrap();
-        assert!(!states.access_refs_valid);
+        assert!(states.access_refs_valid);
+        assert_eq!(states.open_accesses, 1);
         states.store(a.clone(), a_value);
         states.finish_frame([&a, &b, &b].into_iter());
         states.begin_boundary().unwrap();
@@ -489,6 +556,69 @@ mod tests {
             [&kept].into_iter(), std::iter::empty()).unwrap();
         assert!(states.commit_boundary(prepared).is_empty());
         assert_eq!(states.slots[&kept].access_refs, 2);
+    }
+
+    #[test]
+    fn initial_direct_counts_reject_edited_log_without_retiring_values() {
+        let key = (GlobalElementId::default(), TypeId::of::<u32>());
+        let mut states = ElementStates::default();
+        states.begin_frame();
+        states.authenticate_empty();
+        assert!(states.take(&key).is_none());
+        states.store(key.clone(), Box::new(7_u32));
+        let value = states.take(&key).unwrap();
+        states.store(key.clone(), value);
+        assert_eq!(states.slots[&key].access_refs, 2);
+        assert!(states.finish_initial_accesses(None).is_none());
+        states.finish_frame(std::iter::empty());
+        assert!(!states.access_refs_valid);
+        assert!(states.slots.contains_key(&key));
+        states.begin_boundary().unwrap();
+        let prepared = states.prepare_boundary_delta([&key].into_iter(),
+            std::iter::empty(), std::iter::empty()).unwrap();
+        assert!(states.commit_boundary(prepared).is_empty());
+        assert_eq!(states.slots[&key].access_refs, 1);
+    }
+
+    #[test]
+    fn mixed_direct_state_refs_start_empty_and_preserve_ordinary_liveness() {
+        let kept = (GlobalElementId::default(), TypeId::of::<u64>());
+        let fresh = (GlobalElementId::default(), TypeId::of::<u32>());
+        let cancelled = (GlobalElementId::default(), TypeId::of::<String>());
+        let mut states = ElementStates::default();
+        states.begin_frame();
+        states.authenticate_empty();
+        assert!(states.take(&kept).is_none());
+        states.store(kept.clone(), Box::new(8_u64));
+        assert!(states.finish_initial_accesses(Some(1)).unwrap().is_empty());
+        assert_eq!(states.slots[&kept].access_refs, 1);
+
+        states.begin_frame();
+        let value = states.take(&kept).unwrap();
+        states.store(kept.clone(), value);
+        assert!(states.take(&fresh).is_none());
+        states.store(fresh.clone(), Box::new(9_u32));
+        assert!(states.finish_replayed_delta([&kept].into_iter(),
+            [&kept, &kept, &fresh].into_iter()).unwrap().is_empty());
+        assert_eq!(states.slots[&kept].access_refs, 2);
+        assert_eq!(states.slots[&fresh].access_refs, 1);
+
+        states.begin_frame();
+        let value = states.take(&kept).unwrap();
+        states.store(kept.clone(), value);
+        // An existing directly accessed slot with all occurrences
+        // cancelled remains live on the ordinary fallback path.
+        assert!(states.finish_replayed_delta([&kept, &kept].into_iter(),
+            std::iter::empty()).is_none());
+        assert_eq!(states.slots[&kept].access_refs, 2);
+        assert!(states.take(&cancelled).is_none());
+        states.store(cancelled.clone(), Box::new(String::from("cancelled")));
+        // A new unlogged slot also forces conservative fallback.
+        assert!(states.finish_replayed_delta(std::iter::empty(), std::iter::empty()).is_none());
+        states.finish_frame([&fresh].into_iter());
+        assert!(!states.access_refs_valid);
+        assert!(states.slots.contains_key(&kept));
+        assert!(states.slots.contains_key(&cancelled));
     }
 
     #[test]

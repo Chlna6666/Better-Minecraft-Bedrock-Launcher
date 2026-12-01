@@ -124,12 +124,34 @@ struct ReplayCoverage {
     first: Option<AccessIdentity>,
     source_len: usize,
     runs: smallvec::SmallVec<[ReplayRun; 2]>,
+    edited: bool,
 }
 
 #[derive(Default)]
 pub(in crate::window) struct ReplayAccessDelta {
     pub(in crate::window) removed: smallvec::SmallVec<[Range<usize>; 4]>,
     pub(in crate::window) inserted: smallvec::SmallVec<[Range<usize>; 4]>,
+    /// Target occurrences not adopted from the committed source.
+    /// Cancelled gaps contain tombstones and contribute no keys.
+    pub(in crate::window) fresh: smallvec::SmallVec<[Range<usize>; 4]>,
+    pub(in crate::window) initial_unedited: bool,
+}
+
+fn replay_work_budget(previous_len: usize) -> usize { 64.max(previous_len / 4) }
+
+impl ReplayAccessDelta {
+    /// Do not turn a full direct rebuild (which may need no ordinary
+    /// liveness sweep) into two complete access-log scans. This is an
+    /// admission bound, not a correctness requirement.
+    pub(in crate::window) fn is_sparse(&self, previous_len: usize) -> bool {
+        let budget = replay_work_budget(previous_len);
+        let mut work = 0usize;
+        for range in self.removed.iter().chain(&self.inserted).chain(&self.fresh) {
+            work = work.saturating_add(range.len());
+            if work > budget { return false; }
+        }
+        true
+    }
 }
 
 impl ReplayCoverage {
@@ -149,6 +171,7 @@ impl ReplayCoverage {
     }
 
     fn cancel(&mut self, range: Range<usize>) {
+        self.edited = true;
         let first = self.runs.partition_point(|run| run.end <= range.start);
         let end = self.runs.partition_point(|run| run.start < range.end);
         if first >= end { return; }
@@ -185,16 +208,30 @@ impl ReplayCoverage {
     }
 
     fn truncate(&mut self, len: usize) {
+        self.edited = true;
         let keep = self.runs.partition_point(|run| run.start < len);
         self.runs.truncate(keep);
         if let Some(last) = self.runs.last_mut() { last.end = last.end.min(len); }
     }
 
-    fn delta(self) -> ReplayAccessDelta {
-        // Exact ordered replay remains allocation-free.
+    fn delta(self, target_len: usize) -> ReplayAccessDelta {
+        // Fresh writes need no second provenance directory: they occupy
+        // the complement of the surviving native replay runs.
+        let mut delta = ReplayAccessDelta {
+            initial_unedited: self.source_len == 0 && !self.edited && self.runs.is_empty(),
+            ..Default::default()
+        };
+        let mut target = 0;
+        for run in &self.runs {
+            if target < run.start { delta.fresh.push(target..run.start); }
+            target = run.end;
+        }
+        if target < target_len { delta.fresh.push(target..target_len); }
+        // A complete source interval contributes no reference delta,
+        // even when fresh occurrences surround it.
         if self.runs.len() == 1 && self.runs[0].source == 0
             && self.runs[0].end - self.runs[0].start == self.source_len
-        { return ReplayAccessDelta::default(); }
+        { return delta; }
 
         // Sweep source intervals, not access records. The previous
         // stream owns each source occurrence once. Reordered and repeated
@@ -205,7 +242,6 @@ impl ReplayCoverage {
             events.push((run.source + (run.end - run.start), false));
         }
         events.sort_unstable_by_key(|event| event.0);
-        let mut delta = ReplayAccessDelta::default();
         let mut cursor = 0;
         let mut count = 0usize;
         let mut emit = |end: usize, count: usize| {
@@ -248,20 +284,44 @@ impl StateAccessLog {
         debug_assert_eq!(self.len, 0);
         self.replay_coverage = Some(ReplayCoverage {
             source, first: source.logical_identity(0), source_len: source.len,
-            runs: Default::default(),
+            runs: Default::default(), edited: false,
         });
     }
 
-    pub(in crate::window) fn finish_replay_delta(&mut self, source: &Self) -> Option<ReplayAccessDelta> {
+    pub(in crate::window) fn finish_sparse_replay_delta(&mut self, source: &Self) -> Option<ReplayAccessDelta> {
         let coverage = self.replay_coverage.take()?;
         if !coverage.matches(source) { return None; }
-        Some(coverage.delta())
+        if source.len == 0 {
+            // Initial direct stores have already counted inline; no
+            // fresh range enumeration or event sort is necessary.
+            return Some(ReplayAccessDelta {
+                initial_unedited: !coverage.edited && coverage.runs.is_empty(),
+                ..Default::default()
+            });
+        }
+        let budget = replay_work_budget(source.len);
+        if coverage.runs.len() > budget { return None; }
+        let replayed = coverage.runs.iter().map(|run| run.end - run.start).sum::<usize>();
+        let fresh = self.len.checked_sub(replayed)?;
+        // Lower bound on the exact reference delta. Reject a dense
+        // rebuild before allocating/sorting source events.
+        if fresh.saturating_add(source.len.abs_diff(replayed)) > budget { return None; }
+        let delta = coverage.delta(self.len);
+        delta.is_sparse(source.len).then_some(delta)
+    }
+
+    #[cfg(test)]
+    fn finish_replay_delta(&mut self, source: &Self) -> Option<ReplayAccessDelta> {
+        let coverage = self.replay_coverage.take()?;
+        if !coverage.matches(source) { return None; }
+        Some(coverage.delta(self.len))
     }
 
     #[cfg(test)]
     fn finish_replay(&mut self, source: &Self) -> bool {
         self.finish_replay_delta(source).is_some_and(|delta|
-            delta.removed.is_empty() && delta.inserted.is_empty())
+            delta.removed.is_empty() && delta.inserted.is_empty()
+                && delta.fresh.into_iter().all(|range| self.keys(range).next().is_none()))
     }
 
     pub(in crate::window) fn contains(&self, range: Range<usize>) -> bool {
@@ -370,7 +430,8 @@ impl StateAccessLog {
     }
 
     pub(in crate::window) fn push(&mut self, key: Option<Key>) {
-        self.replay_coverage = None;
+        // A fresh occurrence is the complement of native replay runs.
+        // Packing changes physical pages, not its target rank.
         self.pack_sparse_tail();
         self.push_pending(key);
     }
@@ -661,6 +722,64 @@ mod tests {
         for k in old.keys(0..old.len()) { *counts.entry(k.clone()).or_default() += 1; }
         for k in delta.removed.into_iter().flat_map(|r| old.keys(r)) { *counts.entry(k.clone()).or_default() -= 1; }
         for k in delta.inserted.into_iter().flat_map(|r| old.keys(r)) { *counts.entry(k.clone()).or_default() += 1; }
+        for k in next.keys(0..next.len()) { *counts.entry(k.clone()).or_default() -= 1; }
+        assert!(counts.values().all(|&count| count == 0));
+    }
+
+    #[test]
+    fn initial_direct_log_authentication_rejects_speculative_edits() {
+        let source = StateAccessLog::default();
+        let mut next = StateAccessLog::default();
+        next.begin_replay(&source);
+        next.push(Some(key(1)));
+        next.push(Some(key(1)));
+        next.freeze();
+        assert!(next.finish_replay_delta(&source).unwrap().initial_unedited);
+        next.clear();
+        next.begin_replay(&source);
+        next.push(Some(key(1)));
+        next.cancel(0..1);
+        assert!(!next.finish_replay_delta(&source).unwrap().initial_unedited);
+        next.clear();
+        next.begin_replay(&source);
+        next.push(Some(key(1)));
+        next.truncate(0);
+        next.push(Some(key(2)));
+        assert!(!next.finish_replay_delta(&source).unwrap().initial_unedited);
+        let mut old = StateAccessLog::default();
+        for i in 0..1024 { old.push(Some(key(i))); }
+        old.freeze();
+        next.clear();
+        next.begin_replay(&old);
+        for i in 0..1024 { next.push(Some(key(i))); }
+        assert!(next.finish_sparse_replay_delta(&old).is_none());
+    }
+
+    #[test]
+    fn mixed_replay_fresh_access_delta_matches_native_log_after_edits() {
+        let mut old = StateAccessLog::default();
+        for i in 0..130 { old.push(Some(key(i % 13))); }
+        old.freeze();
+        old.cancel(8..18);
+        let mut next = StateAccessLog::default();
+        next.begin_replay(&old);
+        next.push(Some(key(111)));
+        next.share(&old, 30..100);
+        next.push(Some(key(112)));
+        next.share(&old, 0..50);
+        next.push(Some(key(113)));
+        next.cancel(0..4);
+        next.cancel(69..74);
+        next.move_to_end(65..80);
+        next.truncate(130);
+        next.push(Some(key(114)));
+        next.freeze();
+        let delta = next.finish_replay_delta(&old).unwrap();
+        let mut counts = std::collections::HashMap::<Key, isize>::new();
+        for k in old.keys(0..old.len()) { *counts.entry(k.clone()).or_default() += 1; }
+        for k in delta.removed.into_iter().flat_map(|r| old.keys(r)) { *counts.entry(k.clone()).or_default() -= 1; }
+        for k in delta.inserted.into_iter().flat_map(|r| old.keys(r)) { *counts.entry(k.clone()).or_default() += 1; }
+        for k in delta.fresh.into_iter().flat_map(|r| next.keys(r)) { *counts.entry(k.clone()).or_default() += 1; }
         for k in next.keys(0..next.len()) { *counts.entry(k.clone()).or_default() -= 1; }
         assert!(counts.values().all(|&count| count == 0));
     }
