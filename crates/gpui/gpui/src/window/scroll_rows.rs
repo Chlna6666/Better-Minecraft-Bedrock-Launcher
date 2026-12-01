@@ -3882,16 +3882,10 @@ impl Window {
             }) {
                 binding.builder = None;
             }
-            self.materialize_mounted_replay_prefix();
+            let overwritten = self.next_frame.scroll_rows.row_placements.contains_key(&plan.key);
+            self.claim_mounted_scroll(binding.owner, binding.source_read.as_ref(),
+                MountedScrollBinding::Row(plan.key), overwritten);
             let frame = &mut self.next_frame;
-            if frame.scroll_rows.row_placements.contains_key(&plan.key) {
-                // Overwritten capture keys are not uniquely registered.
-                frame.mounted_scroll_registration.invalidate();
-            }
-            let previous = self.mounted_scroll_routing.get_mut()
-                .reusable_routes(self.rendered_frame.mounted_scroll_sources.view());
-            frame.mounted_scroll_registration.claim_with_previous(frame.mounted_scroll_sources.compact_mut(),
-                binding.owner, binding.source_read.as_ref(), MountedScrollBinding::Row(plan.key), previous);
             frame.scroll_rows.membership.publish_coverage |= binding.builder.is_some();
             frame.scroll_rows.row_placements.insert(plan.key, binding);
         }

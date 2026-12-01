@@ -828,7 +828,7 @@ impl<T> RecordPages<T> {
         self.live_capacity + self.spare_capacity
     }
 
-    pub(super) fn retained_inline_bytes(&self) -> usize {
+    pub(in crate::window) fn retained_inline_bytes(&self) -> usize {
         self.capacity().saturating_mul(std::mem::size_of::<T>())
             .saturating_add(self.pages.capacity().saturating_mul(std::mem::size_of::<(Link, PageNode<T>)>()))
             .saturating_add(self.spare.capacity().saturating_mul(std::mem::size_of::<Vec<T>>()))

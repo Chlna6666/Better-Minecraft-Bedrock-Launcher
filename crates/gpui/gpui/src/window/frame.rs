@@ -1708,7 +1708,7 @@ impl Frame {
             .saturating_mul(std::mem::size_of::<(u64, RecordId)>())
             .saturating_add(self.view_retention_records.retained_inline_bytes())
             .saturating_add(self.retained_scene_segments.retained_inline_bytes())
-
+            .saturating_add(self.mounted_scroll_sources.retained_inline_bytes())
     }
 
     pub(super) fn trim_retained_capacity_for_level(&mut self, level: GpuiMemoryTrimLevel) {

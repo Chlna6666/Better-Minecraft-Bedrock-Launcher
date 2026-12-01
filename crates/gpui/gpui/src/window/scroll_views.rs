@@ -1003,22 +1003,15 @@ impl Window {
     /// Claim native mounted ownership at the actual capture insertion.
     /// Whole-view carry has no direct ownership and does not use this.
     fn remember_scroll_view(&mut self, key: u64, view: ScrollView) {
-        if view.binding.direct.as_ref().is_some_and(|direct| direct.child == view.owner) {
-            self.materialize_mounted_replay_prefix();
-        }
-        let frame = &mut self.next_frame;
-        if frame.scroll_views.views.get(&key).is_some_and(|previous|
-            previous.binding.direct.as_ref().is_some_and(|direct| direct.child == previous.owner))
-        {
-            frame.mounted_scroll_registration.invalidate();
-        }
+        let overwritten = self.next_frame.scroll_views.views.get(&key).is_some_and(|previous|
+            previous.binding.direct.as_ref().is_some_and(|direct| direct.child == previous.owner));
         if let Some(direct) = view.binding.direct.as_ref().filter(|direct| direct.child == view.owner) {
-            let previous = self.mounted_scroll_routing.get_mut()
-                .reusable_routes(self.rendered_frame.mounted_scroll_sources.view());
-            frame.mounted_scroll_registration.claim_with_previous(frame.mounted_scroll_sources.compact_mut(),
-                direct.owner, Some(&view.binding.source_read), MountedScrollBinding::View(key), previous);
+            self.claim_mounted_scroll(direct.owner, Some(&view.binding.source_read),
+                MountedScrollBinding::View(key), overwritten);
+        } else if overwritten {
+            self.next_frame.mounted_scroll_registration.invalidate();
         }
-        frame.scroll_views.views.insert(key, view);
+        self.next_frame.scroll_views.views.insert(key, view);
     }
 
     pub(crate) fn paint_scroll_content(

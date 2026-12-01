@@ -387,13 +387,9 @@ impl Window {
         );
         self.presentation_state
             .publish_pending(paint, scene_animation_values);
-        let frame_retained_capacity =
-            self.next_frame.retained_capacity() + self.element_states.capacity();
         let scene_metrics = self.next_frame.scene().frame_metrics();
         self.last_generation_stats.scene = scene_metrics;
-        self.last_generation_stats.frame_retained_capacity = frame_retained_capacity;
         self.last_generation_stats.list_measured_items = self.pending_list_measured_items;
-        record_frame_retained_capacity(frame_retained_capacity);
         record_scene_frame_metrics(scene_metrics);
 
         self.invalidator.set_phase(DrawPhase::Focus);
@@ -416,6 +412,12 @@ impl Window {
             &mut self.rendered_frame.mounted_scroll_registration,
             &mut self.next_frame.mounted_scroll_sources,
         );
+        // Source ownership may have been deferred until publication.
+        // Measure the actual committed storage, not the sparse build Vec.
+        let frame_retained_capacity =
+            self.rendered_frame.retained_capacity() + self.element_states.capacity();
+        self.last_generation_stats.frame_retained_capacity = frame_retained_capacity;
+        record_frame_retained_capacity(frame_retained_capacity);
         self.rendered_frame.scroll_rows.inherit_notification_routing(
             &mut self.next_frame.scroll_rows,
             self.invalidator.row_notification_epoch(),
