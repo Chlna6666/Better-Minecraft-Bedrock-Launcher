@@ -14,6 +14,7 @@ pub mod input;
 pub mod inspector;
 pub mod numeric_field;
 pub mod markdown;
+pub(crate) mod remote_image;
 pub mod minecraft_text;
 pub mod modal;
 pub mod page_shell;

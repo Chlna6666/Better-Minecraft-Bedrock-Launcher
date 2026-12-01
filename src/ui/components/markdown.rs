@@ -1,4 +1,5 @@
 use crate::ui::theme::ThemeColors;
+use super::remote_image::{self, RemoteImageKey};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
@@ -25,6 +26,12 @@ pub enum Block {
     Table {
         rows: Vec<Vec<Vec<Span>>>,
     },
+    Image {
+        destination: String,
+        alt: String,
+        link: Option<String>,
+        source: Option<RemoteImageKey>,
+    },
     CodeBlock {
         language: Option<String>,
         code: String,
@@ -44,6 +51,30 @@ pub struct Item {
 }
 
 impl Document {
+    /// Explicit opt-in for an untrusted repository document. Other Markdown
+    /// consumers continue to show image links without performing network IO.
+    pub(crate) fn prepare_remote_images(&mut self, scope: u64, package: &str, readme: &str) {
+        let mut admitted = std::collections::HashSet::new();
+        for block in &mut self.blocks {
+            let Block::Image { destination, source, .. } = block else { continue };
+            *source = None;
+            let Some(url) = remote_image::repository_image_url(package, readme, destination) else { continue };
+            if admitted.len() >= remote_image::MAX_DOCUMENT_IMAGES && !admitted.contains(&url) {
+                continue;
+            }
+            *source = RemoteImageKey::new(scope, url.clone());
+            admitted.insert(url);
+        }
+    }
+
+    pub(crate) fn release_remote_images(&self, cx: &mut App) {
+        for block in &self.blocks {
+            if let Block::Image { source: Some(source), .. } = block {
+                source.release(cx);
+            }
+        }
+    }
+
     pub fn linearize(&self) -> Vec<Item> {
         let mut items = Vec::with_capacity(self.blocks.len());
         for (block, value) in self.blocks.iter().enumerate() {
@@ -302,10 +333,29 @@ fn end_tag(tag_end: TagEnd, state: &mut ParseState, blocks: &mut Vec<Block>) {
         }
         TagEnd::Image => {
             if let Some((destination, alt)) = state.image.take() {
-                let link = state.active_link.clone().or(Some(destination));
-                let text = if alt.is_empty() { "[Image]".to_owned() } else { format!("[{alt}]") };
-                if let Some(spans) = active_spans_mut(state) {
-                    push_span(spans, &text, Style { link, ..Style::default() });
+                if state.current_paragraph.is_some()
+                    && state.current_heading.is_none()
+                    && state.item_stack.is_empty()
+                    && state.table_cell.is_none()
+                    && state.blockquote_depth == 0
+                {
+                    // Images have their own native List row. Flush preceding
+                    // text, then resume the paragraph after the image.
+                    let spans = state.current_paragraph.take().unwrap_or_default();
+                    if spans.iter().any(|span| !span.text.trim().is_empty()) {
+                        blocks.push(Block::Paragraph { spans });
+                    }
+                    blocks.push(Block::Image {
+                        destination, alt, link: state.active_link.clone(), source: None,
+                    });
+                    state.current_paragraph = Some(Vec::new());
+                } else {
+                    // Keep nested list/table/heading semantics intact.
+                    let link = state.active_link.clone().or(Some(destination));
+                    let text = if alt.is_empty() { "[Image]".to_owned() } else { format!("[{alt}]") };
+                    if let Some(spans) = active_spans_mut(state) {
+                        push_span(spans, &text, Style { link, ..Style::default() });
+                    }
                 }
             }
         }
@@ -512,6 +562,8 @@ pub fn render_item(
             )
             .into_any_element()
         }
+        Block::Image { destination, alt, link, source } =>
+            render_image_block(destination, alt, link.as_deref(), source.as_ref(), colors),
         Block::Table { rows } => {
             let Some(index) = item.list_item else { return div().into_any_element(); };
             rows.get(index).map_or_else(|| div().into_any_element(), |row| {
@@ -648,6 +700,8 @@ fn render_block(block: &Block, colors: &ThemeColors, is_dark: bool) -> AnyElemen
             }
             list.into_any_element()
         }
+        Block::Image { destination, alt, link, source } =>
+            render_image_block(destination, alt, link.as_deref(), source.as_ref(), colors),
         Block::Table { rows } => div().w_full().flex().flex_col()
             .children(rows.iter().enumerate().map(|(index, row)| {
                 div().id(ElementId::NamedInteger("markdown-table-row".into(), index as u64))
@@ -663,6 +717,25 @@ fn render_block(block: &Block, colors: &ThemeColors, is_dark: bool) -> AnyElemen
             .bg(colors.border)
             .into_any_element(),
     }
+}
+
+fn render_image_block(
+    destination: &str, alt: &str, link: Option<&str>, source: Option<&RemoteImageKey>,
+    colors: &ThemeColors,
+) -> AnyElement {
+    let label = if alt.trim().is_empty() { destination } else { alt };
+    let url = link.and_then(web_link).or_else(|| source.and_then(|source| web_link(source.url())))
+        .or_else(|| web_link(destination));
+    let mut caption = div().id("markdown-image-caption").w_full().min_w(px(0.))
+        .text_size(px(12.)).text_color(colors.text_muted).child(label.to_owned());
+    if let Some(url) = url {
+        caption = caption.text_color(colors.accent).cursor_pointer().on_click(move |_, _, cx| cx.open_url(&url));
+    }
+    let mut body = div().w_full().min_w(px(0.)).flex().flex_col().gap(px(4.)).py(px(4.));
+    if let Some(source) = source {
+        body = body.child(remote_image::render(source, colors));
+    }
+    body.child(caption).into_any_element()
 }
 
 fn render_table_row(row: &[Vec<Span>], header: bool, colors: &ThemeColors, is_dark: bool) -> Div {
@@ -932,9 +1005,19 @@ mod tests {
     #[test]
     fn image_alt_text_preserves_destination_without_loading_remote_content() {
         let document = parse_document("![Screenshot](https://example.com/mod.png)");
-        let Block::Paragraph { spans } = &document.blocks[0] else { panic!("expected paragraph"); };
-        assert_eq!(spans[0].text, "[Screenshot]");
-        assert_eq!(spans[0].style.link.as_deref(), Some("https://example.com/mod.png"));
+        let Block::Image { destination, alt, source, .. } = &document.blocks[0] else { panic!("expected image"); };
+        assert_eq!(alt, "Screenshot");
+        assert_eq!(destination, "https://example.com/mod.png");
+        assert!(source.is_none());
+        assert_eq!(document.linearize().len(), 1);
+    }
+
+    #[test]
+    fn repository_images_are_opt_in_and_bounded() {
+        let mut document = parse_document(&((0..20).map(|i| format!("![image](assets/{i}.png)\n\n")).collect::<String>()));
+        document.prepare_remote_images(42, "github.com/Test/Mod", "README.md");
+        assert_eq!(document.blocks.iter().filter(|block| matches!(block, Block::Image { source: Some(_), .. })).count(),
+            super::remote_image::MAX_DOCUMENT_IMAGES);
     }
 
     #[test]

@@ -287,8 +287,19 @@ pub fn no_proxy_for_host(host: &str, addr: SocketAddr) -> Client {
 /// 返回当前配置对应的 reqwest::Client（内部读取配置）
 /// 调用处请不要使用 GLOBAL_CLIENT，改为使用本函数返回的 client。
 pub fn client() -> Result<Client, CoreError> {
+    client_with_redirect_policy(false)
+}
+
+/// Shared proxy-aware client for untrusted document media. Never follow a
+/// redirect from an admitted origin to a different network destination.
+pub(crate) fn document_image_client() -> Result<Client, CoreError> {
+    client_with_redirect_policy(true)
+}
+
+fn client_with_redirect_policy(no_redirect: bool) -> Result<Client, CoreError> {
     let cfg = load_current_proxy_config();
     let key = client_key_from_config(&cfg);
+    let key = if no_redirect { format!("document-image:{key}") } else { key };
 
     // 1) 尝试从缓存读取
     {
@@ -318,6 +329,9 @@ pub fn client() -> Result<Client, CoreError> {
             .user_agent(DEFAULT_USER_AGENT.as_str())
             .timeout(Duration::from_secs(60));
 
+        if no_redirect {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
         builder = match cfg.proxy_type {
             ProxyType::None => {
                 debug!("Building client: None -> no_proxy()");

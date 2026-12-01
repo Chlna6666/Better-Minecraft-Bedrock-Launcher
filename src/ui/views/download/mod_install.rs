@@ -22,14 +22,14 @@ struct InstallCandidate {
 
 pub(super) fn open_modal(mod_entry: LeviLaminaModEntry, prepare: bool, cx: &mut App) {
     let request_id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
-    cx.update_global(|state: &mut DownloadPageState, _| {
+    cx.update_global(|state: &mut DownloadPageState, cx| {
         state.levilauncher_install_targets_request_id = request_id;
         state.levilauncher_install_busy = false;
         state.levilauncher_selected_mod = Some(mod_entry.clone());
         state.levilauncher_selected_version = SharedString::from("");
         state.levilauncher_modal_open = true;
         state.levilauncher_detail_state = ModDetailState::Loading;
-        reset_readme(state);
+        reset_readme(state, cx);
         state.levilauncher_targets_started = prepare;
         state.levilauncher_install_target_path = None;
         state.levilauncher_install_target_version = SharedString::from("");
@@ -131,10 +131,10 @@ pub(super) fn prepare_targets(cx: &mut App) {
 }
 
 pub(super) fn dismiss_modal(cx: &mut App) {
-    cx.update_global(|state: &mut DownloadPageState, _| {
+    cx.update_global(|state: &mut DownloadPageState, cx| {
         state.levilauncher_modal_open = false;
         state.levilauncher_detail_state = ModDetailState::Idle;
-        reset_readme(state);
+        reset_readme(state, cx);
         state.levilauncher_targets_started = false;
         state.levilauncher_selected_mod = None;
         state.levilauncher_selected_version = SharedString::from("");
@@ -148,16 +148,19 @@ pub(super) fn dismiss_modal(cx: &mut App) {
     });
 }
 
-fn reset_readme(state: &mut DownloadPageState) {
+fn reset_readme(state: &mut DownloadPageState, cx: &mut App) {
+    if let ModReadmeState::Ready { document, .. } = &state.levilauncher_readme {
+        document.release_remote_images(cx);
+    }
     state.levilauncher_readme_file = None;
     state.levilauncher_readme_request = 0;
     state.levilauncher_readme = ModReadmeState::Idle;
 }
 
 pub(super) fn close_readme(cx: &mut App, modal_request: u64) {
-    cx.update_global(|state: &mut DownloadPageState, _| {
+    cx.update_global(|state: &mut DownloadPageState, cx| {
         if state.levilauncher_install_targets_request_id == modal_request {
-            reset_readme(state);
+            reset_readme(state, cx);
         }
     });
 }
@@ -165,7 +168,7 @@ pub(super) fn close_readme(cx: &mut App, modal_request: u64) {
 /// Load only the explicitly selected descriptor, retaining one parsed document
 /// for the lifetime of the dialog, never adding README bodies to the catalog.
 pub(super) fn load_readme(cx: &mut App, modal_request: u64, file: SharedString) {
-    let request = cx.update_global(|state: &mut DownloadPageState, _| {
+    let request = cx.update_global(|state: &mut DownloadPageState, cx| {
         if !state.levilauncher_modal_open
             || state.levilauncher_install_targets_request_id != modal_request
             || state.levilauncher_detail_state != ModDetailState::Ready
@@ -184,6 +187,7 @@ pub(super) fn load_readme(cx: &mut App, modal_request: u64, file: SharedString) 
         }
         let package = entry.package_id.clone();
         let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+        reset_readme(state, cx);
         state.levilauncher_readme_file = Some(file.clone());
         state.levilauncher_readme_request = request;
         state.levilauncher_readme = ModReadmeState::Loading;
@@ -199,7 +203,8 @@ pub(super) fn load_readme(cx: &mut App, modal_request: u64, file: SharedString) 
             if text.len() > 512 * 1024 {
                 anyhow::bail!("README exceeds the 512 KiB display limit");
             }
-            let document = crate::ui::components::markdown::parse_document(&text);
+            let mut document = crate::ui::components::markdown::parse_document(&text);
+            document.prepare_remote_images(request, &package, file.as_ref());
             let items = document.linearize();
             if items.len() > 2048 {
                 anyhow::bail!("README exceeds the 2048 item display limit");
