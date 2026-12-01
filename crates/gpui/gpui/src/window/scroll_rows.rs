@@ -4691,8 +4691,11 @@ mod scoped_row_tests {
                 cx.notify();
             });
         });
-        cx.update(|window, app| {
-            window.draw(app).clear();
+        // Test App::flush_effects synchronously draws dirty windows after
+        // the preceding update. Inspect that scoped notification frame,
+        // not another unconditional draw with no scoped invalidation.
+        cx.update(|window, _| {
+            assert!(!window.invalidator.is_dirty(), "notification frame must be committed");
             assert!(counts[0].get() > before.0);
             assert_eq!(counts[1].get(), before.1);
             let row = window.rendered_frame.scroll_rows.rows.values().find(|row|
@@ -4702,6 +4705,7 @@ mod scoped_row_tests {
             assert!(window.rendered_frame.dispatch_tree.has_view_route(second_id));
             assert!(window.rendered_frame.view_retention_records.iter().any(|slot|
                 slot.owner == second_id && slot.record.is_none()));
+            assert!(window.test_present().is_accepted());
         });
 
         // The replayed child must keep its own dependency route: notify
@@ -4712,10 +4716,11 @@ mod scoped_row_tests {
                 cx.notify();
             });
         });
-        cx.update(|window, app| {
-            window.draw(app).clear();
+        cx.update(|window, _| {
+            assert!(!window.invalidator.is_dirty(), "sibling notification frame must be committed");
             assert!(counts[1].get() > before.1);
             assert!(window.rendered_frame.retained_scene_index.contains_key(&second_id));
+            assert!(window.test_present().is_accepted());
         });
 
         // Warm up a nonaligned viewport and then move within the exact
