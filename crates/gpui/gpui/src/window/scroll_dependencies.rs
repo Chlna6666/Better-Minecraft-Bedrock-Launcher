@@ -324,6 +324,14 @@ enum RegistrationSlot {
 
 const ROUTE_DELTA_LIMIT: usize = 8;
 
+// The borrowed directory and its observation cursor belong to the same
+// committed frame. The cursor is not a proof of candidate read versions.
+pub(super) type PreviousMountedRoutes<'a> = (
+    &'a MountedStateRoutes,
+    &'a [MountedScrollSource],
+    Option<StateMutationCursor>,
+);
+
 #[derive(Clone, Copy)]
 struct RouteChange {
     ordinal: usize,
@@ -361,6 +369,10 @@ pub(super) struct MountedScrollRegistration {
     borrowing: bool,
     observed: usize,
     changes: SmallVec<[RouteChange; 2]>,
+    // Only different snapshots need a new status probe. Identical reads
+    // inherit the committed dirty set and its bounded mutation history.
+    cursor: Option<StateMutationCursor>,
+    dirty_reads: SmallVec<[usize; 2]>,
 }
 
 impl MountedScrollRegistration {
@@ -390,7 +402,7 @@ impl MountedScrollRegistration {
     pub(super) fn invalidate(&mut self) { self.failed = true; }
 
     fn observed_routes(&self, id: usize,
-        previous: Option<(&MountedStateRoutes, &[MountedScrollSource])>,
+        previous: Option<PreviousMountedRoutes<'_>>,
     ) -> ObservedRoute {
         if !self.borrowing {
             return ObservedRoute::from_slice(self.routes.get(id));
@@ -430,20 +442,44 @@ impl MountedScrollRegistration {
         debug_assert!(self.borrowing && self.routes.is_empty());
         self.borrowing = false;
         self.changes.clear();
+        self.cursor = None;
+        self.dirty_reads.clear();
         for (rank, source) in sources[..self.observed].iter().enumerate() {
             self.routes.append(source.read.id(), rank);
         }
     }
 
     fn observe(&mut self, sources: &mut [MountedScrollSource], index: usize,
-        previous: Option<(&MountedStateRoutes, &[MountedScrollSource])>,
+        previous: Option<PreviousMountedRoutes<'_>>,
     ) {
         if index != self.observed { self.failed = true; return; }
         let key = (sources[index].owner, sources[index].read.id());
+        let old_read = if self.borrowing {
+            previous.and_then(|(_, old, _)| old.get(index))
+                .map(|source| &source.read)
+        } else {
+            None
+        };
+        let old_id = old_read.map(StateRead::id);
         if self.borrowing && (previous.is_none() || self.changes.len() >= ROUTE_DELTA_LIMIT
-            && previous.is_some_and(|(_, old)| old.get(index).map(|source| source.read.id()) != Some(key.1)))
+            && old_id != Some(key.1))
         {
             self.materialize_observed(sources);
+        }
+        if self.cursor.is_some() {
+            if previous.and_then(|(_, _, cursor)| cursor) != self.cursor {
+                self.cursor = None;
+                self.dirty_reads.clear();
+            } else if old_read != Some(&sources[index].read) && !sources[index].unchanged() {
+                // A carried snapshot may already be stale before the old
+                // cursor, including a different version of the same state.
+                if self.dirty_reads.len() == ROUTE_DELTA_LIMIT {
+                    self.cursor = None;
+                    self.dirty_reads.clear();
+                } else {
+                    self.dirty_reads.push(index);
+                }
+            }
         }
         let routes = self.observed_routes(key.1, previous);
         let first = match routes {
@@ -459,10 +495,8 @@ impl MountedScrollRegistration {
                 else { RegistrationSlot::Source(first) };
         }
         if self.borrowing {
-            let old = previous.expect("live committed route directory").1.get(index)
-                .map(|source| source.read.id());
-            if old != Some(key.1) {
-                self.changes.push(RouteChange { ordinal: index, old, new: key.1 });
+            if old_id != Some(key.1) {
+                self.changes.push(RouteChange { ordinal: index, old: old_id, new: key.1 });
             }
         } else { self.routes.append(key.1, index); }
         self.observed += 1;
@@ -497,7 +531,7 @@ impl MountedScrollRegistration {
     /// Sources arrive in listener order. Replay bindings must be
     /// authenticated against the current build, not copied as evidence.
     pub(super) fn appended_with_previous(&mut self, sources: &mut [MountedScrollSource], start: usize,
-        previous: Option<(&MountedStateRoutes, &[MountedScrollSource])>,
+        previous: Option<PreviousMountedRoutes<'_>>,
     ) {
         for index in start..sources.len() {
             sources[index].binding = None;
@@ -512,7 +546,7 @@ impl MountedScrollRegistration {
 
     pub(super) fn claim_with_previous(&mut self, sources: &mut [MountedScrollSource], owner: EntityId,
         read: Option<&StateRead>, binding: MountedScrollBinding,
-        previous: Option<(&MountedStateRoutes, &[MountedScrollSource])>,
+        previous: Option<PreviousMountedRoutes<'_>>,
     ) {
         if self.failed { return; }
         let Some(read) = read else { self.failed = true; return; };
@@ -521,6 +555,7 @@ impl MountedScrollRegistration {
         if !self.active {
             self.active = true;
             self.borrowing = previous.is_some();
+            self.cursor = previous.and_then(|(_, _, cursor)| cursor);
             for index in 0..sources.len() {
                 if self.failed { return; }
                 self.observe(sources, index, previous);
@@ -595,9 +630,12 @@ impl MountedScrollRouting {
     const SPARSE_THRESHOLD: usize = 16;
 
     pub(super) fn reset_frame(&mut self, source_count: usize) {
-        // A new frame invalidates observations, not necessarily source
-        // ordinals. Keep the already requested index as a candidate when
-        // its cardinality matches. Authenticate it on the first poll.
+        self.reset_frame_observation(source_count, false);
+    }
+
+    fn reset_frame_observation(&mut self, source_count: usize, preserve_cursor: bool) {
+        // An ordinary frame invalidates observations, not necessarily
+        // source ordinals. A certified registration may keep both.
         if source_count < Self::SPARSE_THRESHOLD {
             // A small or empty frame has no sparse-reader directory.
             // Release all retired hash and shared-group allocations.
@@ -607,8 +645,17 @@ impl MountedScrollRouting {
         }
         self.index_authenticated = false;
         self.exact_bindings = false;
-        self.cursor = None;
-        self.dirty.clear();
+        if preserve_cursor {
+            // Dirty ordinals are sorted. Retire only the invalid suffix,
+            // without visiting the surviving dirty entries.
+            if self.dirty.last().is_some_and(|&ordinal| ordinal >= source_count) {
+                let live = self.dirty.partition_point(|&ordinal| ordinal < source_count);
+                self.dirty.truncate(live);
+            }
+        } else {
+            self.cursor = None;
+            self.dirty.clear();
+        }
         self.validation = Default::default();
         // Keep ordinary frame churn allocation-free, but release capacity
         // inherited from a much larger previous page.
@@ -625,10 +672,11 @@ impl MountedScrollRouting {
     }
 
     pub(super) fn reusable_routes<'a>(&'a self, sources: &'a [MountedScrollSource])
-        -> Option<(&'a MountedStateRoutes, &'a [MountedScrollSource])>
+        -> Option<PreviousMountedRoutes<'a>>
     {
         (self.index_authenticated && self.index.len == sources.len()
-            && sources.len() >= Self::SPARSE_THRESHOLD).then_some((&self.index, sources))
+            && sources.len() >= Self::SPARSE_THRESHOLD)
+            .then_some((&self.index, sources, self.cursor))
     }
 
     #[cfg(test)]
@@ -666,12 +714,31 @@ impl MountedScrollRouting {
             }
             debug_assert_eq!(self.index.len, source_count);
         }
+        // Directory identity and read-version coverage are independent.
+        // Keep the old cursor only when every candidate read was observed
+        // against that same cursor. The old dirty ordinals are conservative
+        // for replacements; the next poll filters them against new reads.
+        let preserve_cursor = (reuse || delta)
+            && registration.cursor.is_some()
+            && registration.cursor == self.cursor
+            && !registration.failed
+            && registration.pending == 0;
+        if preserve_cursor && !registration.dirty_reads.is_empty() {
+            self.dirty.extend_from_slice(&registration.dirty_reads);
+            self.dirty.sort_unstable();
+            self.dirty.dedup();
+        }
         let (exact, routes) = registration.finish();
         let adopt = source_count >= Self::SPARSE_THRESHOLD && routes.len == source_count;
         if adopt { self.index = routes; }
         // A rejected borrowed candidate may have equal cardinality
         // but different identities. Leave it unauthenticated for poll.
-        self.commit_frame(source_count, exact && complete);
+        if preserve_cursor {
+            self.reset_frame_observation(source_count, true);
+            self.exact_bindings = exact && complete;
+        } else {
+            self.commit_frame(source_count, exact && complete);
+        }
         self.index_authenticated = reuse || delta || adopt;
     }
 
@@ -1019,6 +1086,123 @@ mod tests {
         drop(registration);
         states[10].bump();
         assert_eq!(routing.changed_indices(&candidate), &[7, 10, 32]);
+    }
+
+    // Exercise real StateRead snapshots, not a second model of the journal.
+    fn register_cursor_candidate(
+        routing: &MountedScrollRouting,
+        old: &[MountedScrollSource],
+        next: &mut [MountedScrollSource],
+    ) -> MountedScrollRegistration {
+        let mut registration = MountedScrollRegistration::default();
+        let previous = routing.reusable_routes(old);
+        registration.appended_with_previous(next, 0, previous);
+        if let Some(source) = next.first() {
+            let owner = source.owner;
+            let read = source.read.clone();
+            registration.claim_with_previous(
+                next, owner, Some(&read), MountedScrollBinding::Row(0), previous,
+            );
+        }
+        registration
+    }
+
+    #[test]
+    fn mounted_cursor_adopts_pending_dirty_and_new_mutations() {
+        let states: Vec<_> = (0..32).map(|_| StateVersion::placement()).collect();
+        let owner = EntityId::from(1);
+        let old: Vec<_> = states.iter().enumerate()
+            .map(|(index, state)| MountedScrollSource::new(index, owner, state)).collect();
+        let mut routing = MountedScrollRouting::default();
+        assert!(routing.changed_indices(&old).is_empty());
+        states[4].bump();
+        states[6].bump();
+        states[31].bump();
+        assert_eq!(routing.changed_indices(&old), &[4, 6, 31]);
+        let mut next = old[..30].to_vec();
+        next[4].acknowledge(&states[4]);
+        let mut registration = register_cursor_candidate(&routing, &old, &mut next);
+        let cursor = routing.cursor;
+        assert!(cursor.is_some());
+        states[8].bump(); // Candidate construction precedes this mutation.
+        routing.commit_registration_from(next.len(), &mut registration, &old);
+        assert!(routing.cursor == cursor);
+        assert_eq!(routing.changed_indices(&next), &[6, 8]);
+        assert_eq!(routing.changed_indices(&next), &[6, 8]);
+    }
+
+    #[test]
+    fn mounted_cursor_certifies_stale_replacement_and_older_same_state_read() {
+        let states: Vec<_> = (0..33).map(|_| StateVersion::placement()).collect();
+        let owner = EntityId::from(1);
+        let stale = MountedScrollSource::new(5, owner, &states[5]);
+        let replacement = MountedScrollSource::new(9, owner, &states[32]);
+        states[5].bump();
+        states[32].bump();
+        let old: Vec<_> = states[..32].iter().enumerate()
+            .map(|(index, state)| MountedScrollSource::new(index, owner, state)).collect();
+        let mut routing = MountedScrollRouting::default();
+        assert!(routing.changed_indices(&old).is_empty());
+        let mut next = old.clone();
+        next[5] = stale;
+        next[9] = replacement;
+        let mut registration = register_cursor_candidate(&routing, &old, &mut next);
+        assert_eq!(registration.dirty_reads.as_slice(), &[5, 9]);
+        let cursor = routing.cursor;
+        routing.commit_registration_from(next.len(), &mut registration, &old);
+        assert!(routing.cursor == cursor);
+        assert_eq!(routing.changed_indices(&next), &[5, 9]);
+        states[9].bump(); // Retired identity must not be routed.
+        assert_eq!(routing.changed_indices(&next), &[5, 9]);
+    }
+
+    #[test]
+    fn mounted_cursor_rejects_dense_stale_reads_and_advanced_observation() {
+        let states: Vec<_> = (0..32).map(|_| StateVersion::placement()).collect();
+        let owner = EntityId::from(1);
+        let mut next: Vec<_> = states.iter().enumerate()
+            .map(|(index, state)| MountedScrollSource::new(index, owner, state)).collect();
+        for state in &states[..9] { state.bump(); }
+        let old: Vec<_> = states.iter().enumerate()
+            .map(|(index, state)| MountedScrollSource::new(index, owner, state)).collect();
+        let mut routing = MountedScrollRouting::default();
+        assert!(routing.changed_indices(&old).is_empty());
+        let mut registration = register_cursor_candidate(&routing, &old, &mut next);
+        assert!(registration.cursor.is_none());
+        routing.commit_registration_from(next.len(), &mut registration, &old);
+        assert!(routing.index_authenticated);
+        assert!(routing.cursor.is_none());
+        assert_eq!(routing.changed_indices(&next), &[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+
+        let mut candidate = next.clone();
+        let mut registration = register_cursor_candidate(&routing, &next, &mut candidate);
+        assert!(registration.cursor.is_some());
+        states[12].bump();
+        assert_eq!(routing.changed_indices(&next), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 12]);
+        routing.commit_registration_from(candidate.len(), &mut registration, &next);
+        assert!(routing.cursor.is_none());
+        assert_eq!(routing.changed_indices(&candidate), &[0, 1, 2, 3, 4, 5, 6, 7, 8, 12]);
+    }
+
+    #[test]
+    fn mounted_cursor_preserves_dead_and_overflow_fallback() {
+        let mut states: Vec<_> = (0..33).map(|_| Some(StateVersion::placement())).collect();
+        let owner = EntityId::from(1);
+        let old: Vec<_> = states[..32].iter().enumerate()
+            .map(|(index, state)| MountedScrollSource::new(index, owner, state.as_ref().unwrap())).collect();
+        let dead = MountedScrollSource::new(32, owner, states[32].as_ref().unwrap());
+        drop(states[32].take());
+        let mut routing = MountedScrollRouting::default();
+        assert!(routing.changed_indices(&old).is_empty());
+        let mut next = old.clone();
+        next.push(dead);
+        let mut registration = register_cursor_candidate(&routing, &old, &mut next);
+        assert_eq!(registration.dirty_reads.as_slice(), &[32]);
+        routing.commit_registration_from(next.len(), &mut registration, &old);
+        assert!(routing.cursor.is_some());
+        assert_eq!(routing.changed_indices(&next), &[32]);
+        for _ in 0..300 { states[7].as_ref().unwrap().bump(); }
+        assert_eq!(routing.changed_indices(&next), &[7, 32]);
     }
 
     #[test]

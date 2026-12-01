@@ -578,7 +578,7 @@ struct StateMutations {
     identities: [usize; STATE_MUTATION_CAPACITY],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StateMutationCursor(u64);
 
 impl StateMutationCursor {
