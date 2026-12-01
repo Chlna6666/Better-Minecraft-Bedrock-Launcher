@@ -149,6 +149,19 @@ jobs:
           cargo test -p gpui_3d --lib native_offscreen::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Test native mounted-source and record ownership regressions
+        shell: pwsh
+        run: |
+          cargo test --locked -p gpui --lib window::scroll_dependencies::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p gpui --lib window::frame::record_pages::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p gpui --lib window::frame::mouse_listeners::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p gpui --lib window::frame::retained_scene_index::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p gpui --lib window::frame::tests -- --test-threads=1
+
       - name: Validate native GPUI frame scaling fixture
         shell: pwsh
         run: |
@@ -354,6 +367,14 @@ jobs:
         run: |
           cargo test -p gpui --lib --features x11 input::key_dispatch
           cargo test -p gpui --lib --features x11 fast_dependencies
+
+      - name: Test native mounted-source and record ownership regressions
+        run: |
+          cargo test --locked -p gpui --lib --features x11 window::scroll_dependencies::tests -- --test-threads=1
+          cargo test --locked -p gpui --lib --features x11 window::frame::record_pages::tests -- --test-threads=1
+          cargo test --locked -p gpui --lib --features x11 window::frame::mouse_listeners::tests -- --test-threads=1
+          cargo test --locked -p gpui --lib --features x11 window::frame::retained_scene_index::tests -- --test-threads=1
+          cargo test --locked -p gpui --lib --features x11 window::frame::tests -- --test-threads=1
 
       - name: Validate native GPUI frame scaling fixture
         run: |

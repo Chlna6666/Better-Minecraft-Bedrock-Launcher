@@ -2187,6 +2187,159 @@ mod tests {
         registration.defer_capture_claim(old.view(), &routing.index, source.owner, Some(&source.read), binding)
     }
 
+    // CPU-only transaction fixture. This exercises the actual Rust
+    // registration and publication methods, not a model or GPU timing.
+    // Keep the same fixture, states, claims and publication workload
+    // across direct adoption and the ordinary concrete candidate path.
+    fn mounted_replay_sample(
+        old: &mut MountedSourceStorage, next: &mut MountedSourceStorage,
+        routing: &mut MountedScrollRouting, states: &[StateVersion],
+        claims: &[usize], deferred: bool,
+    ) {
+        let mut registration = MountedScrollRegistration::default();
+        let previous = routing.reusable_routes(old.view()).expect("authenticated route fixture");
+        if deferred {
+            assert!(registration.defer_replay_range(&(0..old.len()), 0, old.view().paged()));
+        } else {
+            next.compact_mut().extend(old.iter().cloned());
+            registration.appended_with_previous(next.compact_mut(), 0, Some(previous));
+        }
+        for &rank in claims {
+            let read = StateRead::new(&states[rank]);
+            let binding = MountedScrollBinding::Row(rank as u64);
+            if deferred {
+                assert!(registration.defer_capture_claim(old.view(), &routing.index,
+                    EntityId::from(1), Some(&read), binding));
+            } else {
+                registration.claim_with_previous(next.compact_mut(), EntityId::from(1),
+                    Some(&read), binding, Some(previous));
+            }
+        }
+        routing.commit_source_storage(next, &mut registration, old);
+        std::mem::swap(old, next);
+        next.clear();
+    }
+
+    fn check_mounted_replay_fixture(
+        old: &MountedSourceStorage, routing: &mut MountedScrollRouting,
+        states: &[StateVersion], claims: &[usize], paged: bool,
+    ) {
+        assert_eq!(old.len(), states.len());
+        assert_eq!(old.view().paged(), paged);
+        assert!(routing.exact_bindings && routing.bound_count == claims.len());
+        assert!(storage_dirty(routing, old).is_empty());
+        assert!(routing.index_authenticated);
+        for (rank, source) in old.iter().enumerate() {
+            assert_eq!(source.read.id(), StateRead::new(&states[rank]).id());
+            assert_eq!(source.binding(), claims.binary_search(&rank).ok()
+                .map(|_| MountedScrollBinding::Row(rank as u64)));
+            assert_eq!(routing.index.get(source.read.id()), &[old.view().route_key(rank).unwrap()]);
+        }
+    }
+
+    #[test]
+    fn mounted_replay_scaling_smoke() {
+        for (count, paged) in [(16, false), (256, true)] {
+            if paged && usize::BITS < 64 { continue; }
+            let states: Vec<_> = (0..count).map(|_| StateVersion::placement()).collect();
+            let claims: Vec<_> = (0..count).step_by(4).collect();
+            for deferred in [false, true] {
+                let (mut old, mut routing) = bound_replay_fixture(&states, &claims, paged);
+                let mut next = MountedSourceStorage::default();
+                for _ in 0..2 {
+                    mounted_replay_sample(&mut old, &mut next, &mut routing, &states, &claims, deferred);
+                    check_mounted_replay_fixture(&old, &mut routing, &states, &claims, paged);
+                }
+            }
+        }
+    }
+
+    /// Run in release mode, on an otherwise idle machine, with a single
+    /// test thread. Latency and DHAT allocation measurements are separate.
+    /// This is a current-revision path comparison, not a historical A/B.
+    #[test]
+    #[ignore = "explicit native mounted-source CPU and allocation measurement"]
+    fn mounted_replay_scaling_native() {
+        let samples = std::env::var("GPUI_MOUNTED_REPLAY_SAMPLES").ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(if cfg!(feature = "dhat-heap") { 16 } else { 256 });
+        let minimum = if cfg!(feature = "dhat-heap") { 1 } else { 100 };
+        assert!((minimum..=10_000).contains(&samples));
+        for (count, paged) in [(16, false), (256, false), (256, true), (4096, true)] {
+            if paged && usize::BITS < 64 { continue; }
+            for stride in [1, 16] {
+                let states: Vec<_> = (0..count).map(|_| StateVersion::placement()).collect();
+                let claims: Vec<_> = (0..count).step_by(stride).collect();
+                let (mut direct, mut direct_routing) = bound_replay_fixture(&states, &claims, paged);
+                let (mut concrete, mut concrete_routing) = bound_replay_fixture(&states, &claims, paged);
+                let mut direct_scratch = MountedSourceStorage::default();
+                let mut concrete_scratch = MountedSourceStorage::default();
+                #[allow(unused_mut)] // Mutated only by the latency build.
+                let mut timings: [Vec<u64>; 2] = std::array::from_fn(|_| Vec::with_capacity(samples));
+                #[allow(unused_mut)] // Mutated only by the allocation build.
+                let mut blocks: [Vec<u64>; 2] = std::array::from_fn(|_| Vec::with_capacity(samples));
+                #[allow(unused_mut)] // Mutated only by the allocation build.
+                let mut bytes: [Vec<u64>; 2] = std::array::from_fn(|_| Vec::with_capacity(samples));
+                #[allow(unused_mut)] // Mutated only by the allocation build.
+                let mut peaks: [Vec<usize>; 2] = std::array::from_fn(|_| Vec::with_capacity(samples));
+                #[allow(unused_mut)] // Mutated only by the allocation build.
+                let mut live: [Vec<usize>; 2] = std::array::from_fn(|_| Vec::with_capacity(samples));
+                for iteration in 0..samples + 16 {
+                    // Alternate measurement order to reduce first-path bias.
+                    for offset in 0..2 {
+                        let index = (iteration + offset) % 2;
+                        let (old, scratch, routing) = if index == 0 {
+                            (&mut direct, &mut direct_scratch, &mut direct_routing)
+                        } else {
+                            (&mut concrete, &mut concrete_scratch, &mut concrete_routing)
+                        };
+                        if iteration < 16 {
+                            mounted_replay_sample(old, scratch, routing, &states, &claims, index == 0);
+                        } else {
+                            #[cfg(not(feature = "dhat-heap"))]
+                            {
+                                let start = std::time::Instant::now();
+                                mounted_replay_sample(old, scratch, routing, &states, &claims, index == 0);
+                                timings[index].push(start.elapsed().as_nanos() as u64);
+                            }
+                            #[cfg(feature = "dhat-heap")]
+                            {
+                                let profiler = dhat::Profiler::builder().testing().build();
+                                mounted_replay_sample(old, scratch, routing, &states, &claims, index == 0);
+                                let stats = dhat::HeapStats::get();
+                                drop(profiler);
+                                blocks[index].push(stats.total_blocks);
+                                bytes[index].push(stats.total_bytes);
+                                peaks[index].push(stats.max_bytes);
+                                live[index].push(stats.curr_bytes);
+                            }
+                        }
+                        // Checks and route polling are outside the sample.
+                        check_mounted_replay_fixture(old, routing, &states, &claims, paged);
+                    }
+                }
+                for (index, (old, scratch)) in [(&direct, &direct_scratch), (&concrete, &concrete_scratch)].into_iter().enumerate() {
+                    let mut ordered = timings[index].clone();
+                    ordered.sort_unstable();
+                    let percentile = |p: usize| (!ordered.is_empty())
+                        .then(|| ordered[(ordered.len() * p).div_ceil(100) - 1]);
+                    println!("GPUI_MOUNTED_REPLAY {}", serde_json::json!({
+                        "sources": count, "claims": claims.len(), "paged": paged,
+                        "path": if index == 0 { "deferred" } else { "concrete" },
+                        "samples": samples,
+                        "mode": if cfg!(feature = "dhat-heap") { "allocation" } else { "latency" },
+                        "p50_ns": percentile(50), "p95_ns": percentile(95), "p99_ns": percentile(99),
+                        "max_ns": ordered.last(), "draw_ns": timings[index],
+                        "allocation_blocks": blocks[index], "allocation_bytes": bytes[index],
+                        "scoped_peak_bytes": peaks[index], "scoped_live_bytes": live[index],
+                        "source_backing_inline_bytes": old.retained_inline_bytes()
+                            .saturating_add(scratch.retained_inline_bytes()),
+                    }));
+                }
+            }
+        }
+    }
+
     #[test]
     fn mounted_bound_replay_adopts_complete_store_and_sparse_binding_changes() {
         let states: Vec<_> = (0..256).map(|_| StateVersion::placement()).collect();
