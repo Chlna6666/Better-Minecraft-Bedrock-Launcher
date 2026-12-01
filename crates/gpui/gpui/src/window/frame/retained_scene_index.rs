@@ -143,6 +143,72 @@ pub(in crate::window) fn project_retained_segment(
     }
 }
 
+/// A contiguous entity chain is certified by its existing first/last
+/// identities and length. Its retained runs need only boundary links
+/// and links whose successor's physical page was cut.
+fn adopt_contiguous_chain(
+    entry: &Entry, old: &RecordPages<RetainedSceneSegment>,
+    plan: &RecordSplicePlan, owners: &RecordOwnerSplice<'_, RetainedSceneSegment>,
+    entering: &[usize], links: &mut Vec<(usize, Option<usize>)>,
+) -> Option<Option<Entry<usize>>> {
+    let first = old.position(entry.first)?;
+    let end = old.position(entry.last)?.checked_add(1)?;
+    if end.checked_sub(first)? != entry.len { return None; }
+    // Each item is a destination run and its optional committed start.
+    // No per-fragment descriptors are made for stable intervals.
+    let mut runs = smallvec::SmallVec::<[(Range<usize>, Option<usize>); 4]>::new();
+    let mut cursor = first;
+    for edit in &plan.edits {
+        if edit.old.end <= first { continue; }
+        if edit.old.start >= end { break; }
+        let stop = edit.old.start.min(end);
+        if cursor < stop {
+            runs.push((plan.retained_range(cursor..stop)?, Some(cursor)));
+        }
+        cursor = cursor.max(edit.old.end.min(end));
+    }
+    if cursor < end {
+        runs.push((plan.retained_range(cursor..end)?, Some(cursor)));
+    }
+    for &position in entering {
+        runs.push((position..position.checked_add(1)?, None));
+    }
+    runs.sort_unstable_by_key(|(range, _)| range.start);
+    if runs.is_empty() { return Some(None); }
+    let mut len = 0usize;
+    for (i, (target, source)) in runs.iter().enumerate() {
+        len = len.checked_add(target.len())?;
+        if let Some(source) = *source {
+            // A cut changes incoming identities, not the link stored
+            // in a relocated record itself. Visit only cut successors.
+            let successors = source.checked_add(1)?..source.checked_add(target.len())?;
+            for cut in owners.relocated_ranges(successors.clone()) {
+                for successor in cut.start.max(successors.start)..cut.end.min(successors.end) {
+                    let mapped = target.start + successor - source;
+                    links.try_reserve(1).ok()?;
+                    links.push((mapped - 1, Some(mapped)));
+                }
+            }
+        }
+        let next = runs.get(i + 1);
+        if next.is_some_and(|(next, _)| next.start < target.end) { return None; }
+        let unchanged = if let Some(source) = *source {
+            let last = source + target.len() - 1;
+            match next {
+                None => old.get(last)?.next_for_entity.is_none(),
+                Some((_, Some(successor))) if !owners.relocates_identity(*successor) =>
+                    old.get(last)?.next_for_entity == Some(old.identity(*successor)?),
+                _ => false,
+            }
+        } else { false };
+        if !unchanged {
+            links.try_reserve(1).ok()?;
+            links.push((target.end - 1, next.map(|(range, _)| range.start)));
+        }
+    }
+    Some(Some(Entry { first: runs.first()?.0.start, last: runs.last()?.0.end - 1, len }))
+}
+
 /// Prepared structural fragment adoption. Scene operation coordinates are
 /// certified separately from fragment table positions. Enclosing records
 /// crossing an edited operation range still need an explicit owner proof.
@@ -294,6 +360,19 @@ impl<'a> SegmentSplice<'a> {
         affected.extend(entering_positions.keys().copied());
         for &entity in &affected {
             if index.contains_key(&entity) { continue; }
+            if let Some(entry) = old.retained_scene_index.get(&entity) {
+                let first = old.retained_scene_segments.position(entry.first)?;
+                let last = old.retained_scene_segments.position(entry.last)?;
+                if last.checked_sub(first)?.checked_add(1)? == entry.len {
+                    let entering = entering_positions.remove(&entity).unwrap_or_default();
+                    if let Some(entry) = adopt_contiguous_chain(entry, &old.retained_scene_segments,
+                        fragments, &owners, &entering, &mut links)?
+                    {
+                        index.insert(entity, entry);
+                    }
+                    continue;
+                }
+            }
             let mut retained = old.retained_scene_index.get(&entity).into_iter()
                 .flat_map(|entry| entry.positions(&old.retained_scene_segments))
                 .inspect(|_| {

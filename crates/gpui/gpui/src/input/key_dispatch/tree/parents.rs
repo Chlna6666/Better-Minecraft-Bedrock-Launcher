@@ -45,61 +45,142 @@ impl Anchor {
     }
 }
 
+// Relative parent anchors are bounded by the u32 node domain. Reserve
+// two positive sentinels outside that domain instead of adding another
+// heap allocation or an Option<Anchor> tag to every directory summary.
+const NON_UNIFORM: i64 = i64::MAX;
+const NO_SECOND: i64 = i64::MAX;
+const UNKNOWN_EXTERNAL: i64 = i64::MAX - 1;
+
 #[derive(Clone, Copy)]
 struct Summary {
-    // Minimum parent rank relative to the first child. A root edge
-    // prevents an internal-forest proof.
+    // Root edges use ROOT_FLOOR; all real anchors are relative ranks.
     minimum: i64,
-    uniform: Option<Anchor>,
+    uniform: i64,
+    // When exact, minimum and external_second identify at most two
+    // distinct parents preceding this subtree (including a root edge).
+    // A saturated child never guesses which anchors survive a merge.
+    external_second: i64,
 }
 
 impl Summary {
     fn single(anchor: Anchor) -> Self {
-        Self { minimum: anchor.floor(), uniform: Some(anchor) }
+        let minimum = anchor.floor();
+        Self { minimum, uniform: minimum, external_second: NO_SECOND }
     }
+
+    fn uniform(self) -> Option<Anchor> {
+        match self.uniform {
+            NON_UNIFORM => None,
+            ROOT_FLOOR => Some(Anchor::Root),
+            parent => Some(Anchor::Relative(parent)),
+        }
+    }
+
     fn from_distances(edges: impl Iterator<Item = u32>) -> Self {
-        let mut summary: Option<Self> = None;
-        for (index, distance) in edges.enumerate() {
-            let next = Self::single(Anchor::from_distance(index, distance));
-            summary = Some(match summary {
-                None => next,
-                Some(previous) => Self::merge(previous, next, 0),
-            });
+        let mut edges = edges.enumerate();
+        let (_, first) = edges.next().expect("nonempty parent range");
+        let mut summary = Self::single(Anchor::from_distance(0, first));
+        for (index, distance) in edges {
+            let anchor = Anchor::from_distance(index, distance).floor();
+            if summary.uniform != anchor {
+                summary.uniform = NON_UNIFORM;
+            }
+            // Most dense edges are internal to their physical page.
+            // Do not run the subtree merge for each ordinary edge.
+            if anchor >= 0 || anchor == summary.minimum { continue; }
+            if summary.external_second == UNKNOWN_EXTERNAL {
+                summary.minimum = summary.minimum.min(anchor);
+            } else if anchor < summary.minimum {
+                summary.external_second = if summary.external_second == NO_SECOND {
+                    summary.minimum
+                } else {
+                    UNKNOWN_EXTERNAL
+                };
+                summary.minimum = anchor;
+            } else if summary.external_second != anchor {
+                summary.external_second = if summary.external_second == NO_SECOND {
+                    anchor
+                } else {
+                    UNKNOWN_EXTERNAL
+                };
+            }
         }
-        summary.expect("nonempty parent range")
+        summary
     }
+
+    fn shift_anchor(anchor: i64, offset: i64) -> i64 {
+        if anchor == ROOT_FLOOR { ROOT_FLOOR } else { anchor + offset }
+    }
+
     fn shift(self, offset: i64) -> Self {
+        let minimum = Self::shift_anchor(self.minimum, offset);
+        let external_second = match self.external_second {
+            NO_SECOND => NO_SECOND,
+            UNKNOWN_EXTERNAL if minimum >= 0 => NO_SECOND,
+            UNKNOWN_EXTERNAL => UNKNOWN_EXTERNAL,
+            second => {
+                let second = Self::shift_anchor(second, offset);
+                if second < 0 { second } else { NO_SECOND }
+            }
+        };
         Self {
-            minimum: if self.minimum == ROOT_FLOOR { ROOT_FLOOR } else { self.minimum + offset },
-            uniform: self.uniform.map(|anchor| anchor.shift(offset)),
+            minimum,
+            uniform: if self.uniform == NON_UNIFORM { NON_UNIFORM }
+                else { Self::shift_anchor(self.uniform, offset) },
+            external_second,
         }
     }
+
     fn merge(left: Self, right: Self, right_base: i64) -> Self {
         let right = right.shift(right_base);
+        let minimum = left.minimum.min(right.minimum);
+        let mut second = NO_SECOND;
+        if left.external_second == UNKNOWN_EXTERNAL || right.external_second == UNKNOWN_EXTERNAL {
+            second = UNKNOWN_EXTERNAL;
+        } else {
+            for anchor in [left.minimum, left.external_second, right.minimum, right.external_second] {
+                if anchor >= 0 || anchor == minimum { continue; }
+                if second == NO_SECOND || second == anchor {
+                    second = anchor;
+                } else {
+                    second = UNKNOWN_EXTERNAL;
+                    break;
+                }
+            }
+        }
         Self {
-            minimum: left.minimum.min(right.minimum),
-            uniform: left.uniform.filter(|anchor| Some(*anchor) == right.uniform),
+            minimum,
+            uniform: if left.uniform == right.uniform { left.uniform } else { NON_UNIFORM },
+            external_second: second,
         }
     }
+
     fn internal(self, base: usize, start: usize) -> bool {
         self.minimum != ROOT_FLOOR && self.minimum + base as i64 >= start as i64
     }
 
-    /// All non-root parents precede their child. The minimum parent
-    /// and last child therefore enclose every edge in this subtree.
-    /// One retained affine interval proves all distances unchanged.
     fn retained(self, base: usize, len: usize, target: usize, plan: &RecordSplicePlan) -> bool {
-        let first = if self.minimum == ROOT_FLOOR {
-            // Root edges are invariant; including the committed prefix
-            // is conservative when a mixed subtree also contains roots.
-            0
-        } else {
+        let first = if self.minimum == ROOT_FLOOR { 0 } else {
             let Ok(first) = usize::try_from(base as i64 + self.minimum) else { return false; };
             first
         };
         let Some(end) = base.checked_add(len) else { return false; };
-        plan.retained_range(first..end).is_some_and(|mapped|
+        if plan.retained_range(first..end).is_some_and(|mapped|
             mapped.start.checked_add(base - first) == Some(target))
+        { return true; }
+
+        // The children themselves are in a single retained affine run.
+        // Only parents preceding this subtree can have another mapping.
+        // Certify their exact anchors, not the possibly edited gap between
+        // them. Root edges never change on retained adoption.
+        if self.external_second == UNKNOWN_EXTERNAL { return false; }
+        [self.minimum, self.external_second].into_iter().all(|anchor| {
+            if anchor >= 0 || anchor == ROOT_FLOOR { return true; }
+            let Ok(parent) = usize::try_from(base as i64 + anchor) else { return false; };
+            plan.retained_range(parent..parent + 1).is_some_and(|mapped|
+                mapped.start.checked_add(base - parent) == Some(target))
+        })
     }
 }
 
@@ -130,7 +211,7 @@ impl Page {
     }
     fn from_edges_with_summary(edges: Vec<u32>, summary: Summary) -> Span {
         let len = edges.len();
-        let payload = match summary.uniform {
+        let payload = match summary.uniform() {
             Some(anchor) => Payload::Uniform(anchor),
             None => Payload::Distances(edges),
         };
@@ -157,7 +238,7 @@ impl Span {
         if range.start == 0 && range.end == self.len { return self.clone(); }
         let start = self.start + range.start;
         let len = range.len();
-        if let Some(anchor) = self.summary.uniform {
+        if let Some(anchor) = self.summary.uniform() {
             return Self {
                 page: self.page.clone(), start, len,
                 summary: Summary::single(anchor.shift(-(range.start as i64))),
@@ -233,7 +314,7 @@ impl Node {
     fn validate(&self, base: usize, start: usize, batch: bool,
         valid: &mut impl FnMut(Option<DispatchNodeId>) -> bool) -> bool {
         if self.summary.internal(base, start) { return true; }
-        if batch && let Some(anchor) = self.summary.uniform {
+        if batch && let Some(anchor) = self.summary.uniform() {
             return valid(anchor.parent(base));
         }
         match &self.kind {
@@ -241,7 +322,7 @@ impl Node {
                 let mut base = base;
                 for span in spans {
                     if !span.summary.internal(base, start) {
-                        if batch && let Some(anchor) = span.summary.uniform {
+                        if batch && let Some(anchor) = span.summary.uniform() {
                             if !valid(anchor.parent(base)) { return false; }
                         } else {
                             for offset in 0..span.len {
@@ -349,7 +430,7 @@ impl ParentStore {
         let summary = Summary::from_distances(self.pending.iter().copied());
         // Uniform sibling pages do not need to allocate or retain an
         // edge array. Keep the construction buffer for the next page.
-        let span = if let Some(anchor) = summary.uniform {
+        let span = if let Some(anchor) = summary.uniform() {
             let len = self.pending.len();
             self.pending.clear();
             Span::uniform(anchor, len)
@@ -440,7 +521,7 @@ impl ParentStore {
             self.append_tree(node, batch);
             return Some(());
         }
-        if batch && let Some(anchor) = node.summary.uniform {
+        if batch && let Some(anchor) = node.summary.uniform() {
             self.append_uniform(external(anchor.parent(base))?, node.len);
             return Some(());
         }
@@ -450,7 +531,7 @@ impl ParentStore {
                 for span in spans {
                     if span.summary.internal(base, start) {
                         self.append_span(span.clone());
-                    } else if batch && let Some(anchor) = span.summary.uniform {
+                    } else if batch && let Some(anchor) = span.summary.uniform() {
                         self.append_uniform(external(anchor.parent(base))?, span.len);
                     } else {
                         for offset in 0..span.len {
@@ -520,7 +601,7 @@ impl ParentStore {
             self.append_span(span.clone());
             return Some(());
         }
-        if span.summary.uniform.is_some() {
+        if span.summary.uniform().is_some() {
             let original = span.distance(0);
             let distance = Self::retained_distance(base, original, start, self.len, plan)?;
             if distance == original {
@@ -567,7 +648,7 @@ impl ParentStore {
             self.append_tree(node, true);
             return Some(());
         }
-        if let Some(anchor) = node.summary.uniform {
+        if let Some(anchor) = node.summary.uniform() {
             let original = encode(base, anchor.parent(base));
             let distance = Self::retained_distance(base, original, start, self.len, plan)?;
             if distance == original {
@@ -739,6 +820,29 @@ mod tests {
     }
 
     #[test]
+    fn bounded_external_anchors_are_exact_or_conservative() {
+        assert_eq!(std::mem::size_of::<Summary>(), 24);
+        let summary = Summary::from_distances([9, 2, 11, 1].into_iter());
+        // Relative anchors -9, -1, -9, 2.
+        assert_eq!(summary.minimum, -9);
+        assert_eq!(summary.external_second, -1);
+        assert_eq!(summary.uniform(), None);
+        let saturated = Summary::from_distances([9, 2, 5, 1].into_iter());
+        assert_eq!(saturated.external_second, UNKNOWN_EXTERNAL);
+        let plan = RecordSplicePlan::new(100, 1, &[(5..6, 0..1)]).unwrap();
+        assert!(summary.retained(10, 4, 10, &plan));
+        let retired = RecordSplicePlan::new(100, 1, &[(1..2, 0..1)]).unwrap();
+        assert!(!summary.retained(10, 4, 10, &retired));
+
+        // A shifted right subtree with unknown anchors can become
+        // entirely internal, allowing exact coverage at the parent.
+        let left = Summary::from_distances([1].into_iter());
+        let merged = Summary::merge(left, saturated, 10);
+        assert_eq!(merged.minimum, -1);
+        assert_eq!(merged.external_second, NO_SECOND);
+    }
+
+    #[test]
     fn retained_parent_adoption_shares_mixed_pages_and_rejects_retired_edges() {
         const N: usize = PAGE_LEN * 64;
         let mut old = ParentStore::default();
@@ -764,7 +868,7 @@ mod tests {
         target.push(Some(DispatchNodeId(0)));
         target.adopt_retained(&old, cut+1..N, &same).unwrap();
         assert_eq!(target.boundary_work().changed_edges, 0);
-        assert!(target.boundary_work().shared_mixed_spans > 0);
+        assert_eq!(target.boundary_work().visited_edges, 0);
         assert!(target.physical_pages().iter().any(|page| Rc::ptr_eq(page, old.physical_pages()[10])));
         assert_eq!(target.iter(cut+1..N).collect::<Vec<_>>(),
             old.iter(cut+1..N).collect::<Vec<_>>());
@@ -786,6 +890,33 @@ mod tests {
         rejected.adopt_retained(&old, 0..1, &bad).unwrap();
         assert!(rejected.adopt_retained(&old, 2..N, &bad).is_none());
         assert_eq!(old.parent(2), Some(DispatchNodeId(1)));
+    }
+
+    #[test]
+    fn saturated_external_anchor_summary_still_shares_unchanged_mixed_pages() {
+        const N: usize = PAGE_LEN * 4;
+        let mut old = ParentStore::default();
+        old.push(None);
+        for index in 1..N {
+            let parent = if index == 7 { 0 } else {
+                match index % 8 {
+                    0 => 0,
+                    1 if index > 1 => 1,
+                    2 if index > 2 => 2,
+                    _ => index - 1,
+                }
+            };
+            old.push(Some(DispatchNodeId(parent)));
+        }
+        old.freeze();
+        let same = RecordSplicePlan::new(N, 1, &[(6..7, 0..1)]).unwrap();
+        let mut target = ParentStore::default();
+        target.adopt_retained(&old, 0..6, &same).unwrap();
+        target.push(Some(DispatchNodeId(0)));
+        target.adopt_retained(&old, 7..N, &same).unwrap();
+        assert_eq!(target.boundary_work().changed_edges, 0);
+        assert!(target.boundary_work().shared_mixed_spans > 0);
+        assert_eq!(target.iter(7..N).collect::<Vec<_>>(), old.iter(7..N).collect::<Vec<_>>());
     }
 
     #[test]

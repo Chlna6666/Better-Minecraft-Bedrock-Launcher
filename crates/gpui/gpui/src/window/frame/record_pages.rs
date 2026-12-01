@@ -1007,6 +1007,12 @@ impl<'a, T> RecordOwnerSplice<'a, T> {
         !self.relocated.get(index).is_some_and(|cut| cut.start < range.end)
     }
 
+    /// Borrow only physical cuts intersecting the requested source run.
+    pub(in crate::window) fn relocated_ranges(&self, range: Range<usize>) -> impl Iterator<Item = &Range<usize>> {
+        let first = self.relocated.partition_point(|cut| cut.end <= range.start);
+        self.relocated[first..].iter().take_while(move |cut| cut.start < range.end)
+    }
+
     pub(in crate::window) fn relocates_identity(&self, old_position: usize) -> bool {
         let index = self.relocated.partition_point(|range| range.end <= old_position);
         self.relocated.get(index).is_some_and(|range| range.contains(&old_position))

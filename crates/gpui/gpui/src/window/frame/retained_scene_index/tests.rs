@@ -324,6 +324,7 @@ fn affected_long_fragment_chain_publishes_only_changed_successors() {
     let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
     // Equal-length adoption reuses physical slots, but an entering
     // occurrence and its predecessor are conservatively re-registered.
+    assert_eq!(candidate.retained_chain_visits, 0);
     assert_eq!(candidate.links, vec![(cut - 1, Some(cut)), (cut, Some(cut + 1))]);
     let retired = candidate.adopt(&mut old, &mut replacement);
     assert_eq!(retired.len(), 1);
@@ -357,4 +358,32 @@ fn fragment_tail_adoption_skips_the_entire_retained_entity_chain() {
     let entry = &old.retained_scene_index[&entity];
     assert_eq!(entry.len(), N + 2);
     assert_eq!(entry.positions(&old.retained_scene_segments).collect::<Vec<_>>(), (0..N + 2).collect::<Vec<_>>());
+}
+
+#[test]
+fn contiguous_fragment_middle_edits_patch_only_cut_successors() {
+    let mut old = frame();
+    let mut replacement = frame();
+    const N: usize = 4096;
+    let entity = EntityId::from(1_u64);
+    for position in 0..N {
+        let mut fragment = segment(1, position as f32);
+        fragment.scene_span = FragmentSceneSpan::Fixture(position..position + 1);
+        old.push_retained_scene_segment(fragment);
+    }
+    for position in 0..3 {
+        let mut fragment = segment(if position == 1 { 2 } else { 1 }, position as f32);
+        fragment.scene_span = FragmentSceneSpan::Fixture(position..position + 1);
+        replacement.push_retained_scene_segment(fragment);
+    }
+    let plan = RecordSplicePlan::new(N, 3, &[(33..34, 0..3), (2049..2052, 3..3)]).unwrap();
+    let candidate = SegmentSplice::prepare(&mut old, &replacement, &plan, &plan).unwrap();
+    assert_eq!(candidate.retained_chain_visits, 0);
+    assert!(candidate.links.len() < 256);
+    let retired = candidate.adopt(&mut old, &mut replacement);
+    assert_eq!(retired.len(), 4);
+    let entry = &old.retained_scene_index[&entity];
+    let expected = (0..N-1).filter(|&rank| rank != 34).collect::<Vec<_>>();
+    assert_eq!(entry.len(), expected.len());
+    assert_eq!(entry.positions(&old.retained_scene_segments).collect::<Vec<_>>(), expected);
 }
