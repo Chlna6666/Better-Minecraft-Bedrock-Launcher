@@ -672,6 +672,9 @@ impl WindowInvalidator {
     /// The row capture includes nested reads, but the list owner only owns
     /// its actual scoped reads. A retired leaf may never remove an own
     /// read of the list or a read by a different owner.
+    /// Entering parent-scoped Global reads use the ordinary bounded union.
+    /// Preserve prior Global routes and own-read provenance: aggregate row
+    /// coverage alone cannot prove which old parent Global reads retired.
     pub(super) fn prepare_boundary_leaf_parent(
         &self, owner: EntityId, entered: &crate::RenderDependencies,
         retired: &[EntityId],
@@ -1649,6 +1652,61 @@ mod view_invalidation_tests {
         let mut inner = invalidator.inner.borrow_mut();
         inner.mark_dependency_dirty(owner, Some(RowNotification::Entity(entering)));
         assert!(inner.pending_row_only.contains(&owner));
+    }
+
+    #[test]
+    fn boundary_leaf_parent_publishes_global_routes_without_losing_provenance() {
+        let invalidator = WindowInvalidator::new();
+        let owner = EntityId::from(1);
+        let departing = EntityId::from(2);
+        let entering = EntityId::from(3);
+        let stable = (TypeId::of::<u32>(), None);
+        let historical = (TypeId::of::<u64>(), Some(true));
+        let added = (TypeId::of::<u16>(), Some(false));
+        let mut log = crate::AppDependencies::default();
+        log.set_owner(Some(owner));
+        log.note_global_read(stable);
+        let start = log.dependency_read_index();
+        log.note_access(departing);
+        log.note_global_read(historical);
+        log.row_reads_since(start);
+        invalidator.commit_frame_dependencies(&mut log, &mut FxHashSet::default(),
+            &FxHashSet::default(), |_| true, |_| true);
+        let mut globals = vec![stable, added];
+        globals.sort_unstable();
+        let reads = crate::RenderDependencies {
+            entities: Rc::from([entering]),
+            globals: Rc::from(globals),
+            ..Default::default()
+        };
+        let prepared = invalidator.prepare_boundary_leaf_parent(owner, &reads, &[departing]).unwrap();
+        assert_eq!(prepared.added_globals, vec![added]);
+        assert!(prepared.removed_globals.is_empty());
+        assert_eq!(prepared.removed_entities, vec![departing]);
+        assert!(!invalidator.inner.borrow().global_read_dependencies.contains_key(&added));
+        invalidator.commit_boundary_row_reads_batch([prepared]);
+        {
+            let inner = invalidator.inner.borrow();
+            let entry = &inner.view_reads[&Some(owner)];
+            assert_eq!(entry.own_reads.globals.as_ref(), &[stable]);
+            for key in [stable, historical, added] {
+                assert!(entry.reads.globals.binary_search(&key).is_ok());
+                assert_eq!(inner.global_read_dependencies[&key].as_ref().unwrap().as_slice(), &[owner]);
+            }
+            assert!(!inner.render_dependencies.contains_key(&departing));
+            assert_eq!(inner.render_dependencies[&entering].as_ref().unwrap().as_slice(), &[owner]);
+        }
+        let prepared = invalidator.prepare_boundary_leaf_parent(owner, &reads, &[]).unwrap();
+        assert!(prepared.added_globals.is_empty());
+        assert!(Rc::ptr_eq(&prepared.merged.globals, &invalidator.inner.borrow().view_reads[&Some(owner)].reads.globals));
+        invalidator.commit_boundary_row_reads_batch([prepared]);
+        invalidator.set_dirty(false);
+        invalidator.invalidate_global_dependency(added.0, false);
+        assert!(!invalidator.is_dirty());
+        invalidator.invalidate_global_dependency(added.0, true);
+        assert!(invalidator.inner.borrow().pending_row_only.contains(&owner));
+        invalidator.invalidate_global_dependency(stable.0, true);
+        assert!(!invalidator.inner.borrow().pending_row_only.contains(&owner));
     }
 
     #[test]

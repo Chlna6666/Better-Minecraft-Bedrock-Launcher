@@ -2483,7 +2483,11 @@ impl Window {
                 scoped.insert(owner, (reads, own));
             });
             let parent = scoped.remove(&Some(owner)).map_or_else(RenderDependencies::default, |(reads, _)| reads);
-            if !parent.globals.is_empty() || !parent.states.is_empty()
+            // Parent-scoped Global reads from entering row work are
+            // covered by the certified row read union above and published
+            // by prepare_boundary_leaf_parent's bounded native route delta.
+            // Keep the state and foreign-Entity restrictions independent.
+            if !parent.states.is_empty()
                 || parent.entities.iter().any(|id| !entered_leaves.contains(id))
             { return None; }
             let mut child_states = RenderDependencies::default();
