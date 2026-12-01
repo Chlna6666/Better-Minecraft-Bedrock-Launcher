@@ -45,8 +45,8 @@ struct Slot {
 impl ElementStates {
     pub(super) fn begin_frame(&mut self) {
         debug_assert!(self.boundary.is_none());
-        // A normal frame can retain the exact committed access stream.
-        // Direct state access or non-identical publication revokes counts.
+        // A replay-only frame can publish native reference deltas.
+        // Direct state access or uncertified publication revokes counts.
         self.boundary_slots_validated = false;
         self.generation += 1;
         self.accessed = 0;
@@ -58,15 +58,23 @@ impl ElementStates {
         self.access_refs_valid = false;
     }
 
-    /// All slots were authenticated against the same complete access
-    /// multiset. No state callback ran, so neither liveness nor counts
-    /// need a second traversal. Per-slot generation is assigned lazily
-    /// on the next ordinary traversal, not on this replay.
-    pub(super) fn finish_replayed_frame(&mut self) -> bool {
-        debug_assert!(self.boundary.is_none());
-        if !self.access_refs_valid || self.accessed != 0 { return false; }
+    /// Adopt only changed reference counts for a replay-only ordinary
+    /// frame. No slot mutation occurs before complete delta validation.
+    /// The caller retains retired values through Frame publication.
+    pub(super) fn finish_replayed_delta<'a>(
+        &mut self, removed: impl Iterator<Item = &'a ElementStateKey>,
+        inserted: impl Iterator<Item = &'a ElementStateKey>,
+    ) -> Option<Vec<Box<dyn Any>>> {
+        if !self.access_refs_valid || self.accessed != 0 || self.boundary.is_some() { return None; }
+        let changes = self.reference_changes(removed, inserted)?;
+        let mut retired = Vec::new();
+        retired.try_reserve_exact(changes.values().filter(|&&count| count == 0).count()).ok()?;
+        self.apply_reference_changes(changes, &mut retired);
+        // Preserve the ordinary liveness sweep's bounded capacity policy
+        // after large replay-only retirements, without trimming hot slots.
+        if !retired.is_empty() { self.trim(16, false); }
         self.boundary_slots_validated = true;
-        true
+        Some(retired)
     }
 
     pub(super) fn take(&mut self, key: &ElementStateKey) -> Option<Box<dyn Any>> {
@@ -191,6 +199,19 @@ impl ElementStates {
         if self.boundary.as_ref()?.conflict { return None; }
         self.initialize_access_refs(committed)?;
         let boundary = self.boundary.as_ref()?;
+        let changes = self.reference_changes(removed, inserted)?;
+        if !boundary.fresh.keys().all(|key| changes.get(key).is_some_and(|count| *count != 0)) { return None; }
+        let retired_count = changes.values().filter(|&&count| count == 0).count();
+        self.slots.try_reserve(boundary.fresh.len()).ok()?;
+        let mut retired = Vec::new();
+        retired.try_reserve_exact(retired_count).ok()?;
+        Some(PreparedBoundaryStates { changes: BoundaryStateChanges::Delta(changes), retired })
+    }
+
+    fn reference_changes<'a>(
+        &self, removed: impl Iterator<Item = &'a ElementStateKey>,
+        inserted: impl Iterator<Item = &'a ElementStateKey>,
+    ) -> Option<FxHashMap<ElementStateKey, usize>> {
         let mut changes = FxHashMap::<ElementStateKey, usize>::default();
         for key in removed {
             let current = changes.entry(key.clone()).or_insert_with(||
@@ -198,21 +219,30 @@ impl ElementStates {
             *current = current.checked_sub(1)?;
         }
         for key in inserted {
-            if !self.slots.contains_key(key) && !boundary.fresh.contains_key(key) { return None; }
+            if !self.slots.contains_key(key)
+                && !self.boundary.as_ref().is_some_and(|boundary| boundary.fresh.contains_key(key))
+            { return None; }
             let current = changes.entry(key.clone()).or_insert_with(||
                 self.slots.get(key).map_or(0, |slot| slot.access_refs));
             *current = current.checked_add(1)?;
         }
-        if !boundary.fresh.keys().all(|key| changes.get(key).is_some_and(|count| *count != 0)) { return None; }
         // A key can occur in both retired and entering streams. Its
         // native slot needs no publication when the final count is equal.
         changes.retain(|key, count| self.slots.get(key)
             .is_none_or(|slot| slot.access_refs != *count));
-        let retired_count = changes.values().filter(|&&count| count == 0).count();
-        self.slots.try_reserve(boundary.fresh.len()).ok()?;
-        let mut retired = Vec::new();
-        retired.try_reserve_exact(retired_count).ok()?;
-        Some(PreparedBoundaryStates { changes: BoundaryStateChanges::Delta(changes), retired })
+        Some(changes)
+    }
+
+    fn apply_reference_changes(&mut self, changes: FxHashMap<ElementStateKey, usize>, retired: &mut Vec<Box<dyn Any>>) {
+        debug_assert!(self.access_refs_valid);
+        for (key, count) in changes {
+            if count == 0 {
+                let slot = self.slots.remove(&key).expect("validated retired state");
+                retired.extend(slot.value);
+            } else {
+                self.slots.get_mut(&key).expect("validated state").access_refs = count;
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -234,15 +264,7 @@ impl ElementStates {
                 self.access_refs_valid = false;
             }
             BoundaryStateChanges::Delta(changes) => {
-                debug_assert!(self.access_refs_valid);
-                for (key, count) in changes {
-                    if count == 0 {
-                        let slot = self.slots.remove(&key).expect("validated retired state");
-                        prepared.retired.extend(slot.value);
-                    } else {
-                        self.slots.get_mut(&key).expect("validated state").access_refs = count;
-                    }
-                }
+                self.apply_reference_changes(changes, &mut prepared.retired);
             }
         }
         // A boundary does not advance the ordinary state generation.
@@ -424,7 +446,7 @@ mod tests {
         assert!(states.commit_boundary(prepared).is_empty());
 
         states.begin_frame();
-        assert!(states.finish_replayed_frame());
+        assert!(states.finish_replayed_delta(std::iter::empty(), std::iter::empty()).unwrap().is_empty());
         assert_eq!(states.slots[&key].access_refs, 2);
         states.begin_boundary().unwrap();
         let prepared = states.prepare_boundary_delta(
@@ -435,7 +457,38 @@ mod tests {
 
         states.begin_frame();
         states.abandon_frame();
-        assert!(!states.finish_replayed_frame());
+        assert!(states.finish_replayed_delta(std::iter::empty(), std::iter::empty()).is_none());
+    }
+
+    #[test]
+    fn replayed_frame_publishes_only_changed_native_references() {
+        let kept = (GlobalElementId::default(), TypeId::of::<u64>());
+        let gone = (GlobalElementId::default(), TypeId::of::<u32>());
+        let mut states = ElementStates::default();
+        states.begin_frame();
+        states.store(kept.clone(), Box::new(8_u64));
+        states.store(gone.clone(), Box::new(9_u32));
+        states.finish_frame(std::iter::empty());
+        states.begin_boundary().unwrap();
+        let prepared = states.prepare_boundary_delta([&kept, &kept, &gone].into_iter(),
+            std::iter::empty(), std::iter::empty()).unwrap();
+        assert!(states.commit_boundary(prepared).is_empty());
+
+        states.begin_frame();
+        assert!(states.finish_replayed_delta([&gone, &gone].into_iter(),
+            std::iter::empty()).is_none());
+        assert_eq!(states.slots[&gone].access_refs, 1);
+        let retired = states.finish_replayed_delta([&gone, &kept].into_iter(),
+            [&kept, &kept].into_iter()).unwrap();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(states.slots[&kept].access_refs, 3);
+        assert!(!states.slots.contains_key(&gone));
+        states.begin_boundary().unwrap();
+        let prepared = states.prepare_boundary_delta(
+            std::iter::from_fn(|| -> Option<&ElementStateKey> { panic!("replay lost authenticated counts") }),
+            [&kept].into_iter(), std::iter::empty()).unwrap();
+        assert!(states.commit_boundary(prepared).is_empty());
+        assert_eq!(states.slots[&kept].access_refs, 2);
     }
 
     #[test]

@@ -202,6 +202,110 @@ impl NativeDirectoryNode for Node {
     fn entry_slice(entry: &Self::Entry, range: Range<usize>) -> Self::Entry { entry.slice(range) }
 }
 
+/// Transaction-local native access difference. Ranges refer to the
+/// original source ranks; repeated replacement occurrences are kept.
+#[derive(Default)]
+pub(super) struct AccessDelta {
+    pub(super) removed: SmallVec<[Range<usize>; 4]>,
+    pub(super) inserted: SmallVec<[Range<usize>; 4]>,
+    #[cfg(test)]
+    pub(super) shared_subtrees: usize,
+    #[cfg(test)]
+    pub(super) block_pairs: usize,
+}
+
+impl AccessDelta {
+    fn append(ranges: &mut SmallVec<[Range<usize>; 4]>, range: Range<usize>) {
+        if range.is_empty() { return; }
+        if let Some(last) = ranges.last_mut() && last.end == range.start {
+            last.end = range.end;
+        } else {
+            ranges.push(range);
+        }
+    }
+}
+
+/// A borrowed native subtree interval. Narrowing to a child changes
+/// only local coordinates; the original stream rank remains unchanged.
+#[derive(Clone, Copy)]
+struct AccessSlice<'a> {
+    node: &'a Node,
+    local: usize,
+    rank: usize,
+}
+
+impl<'a> AccessSlice<'a> {
+    fn advance(self, len: usize) -> Self {
+        Self { local: self.local + len, rank: self.rank + len, ..self }
+    }
+
+    fn narrow(mut self, len: usize) -> Self {
+        while let Kind::Branch(left, right) = &self.node.kind {
+            if self.local >= left.len {
+                self.local -= left.len;
+                self.node = right;
+            } else if len <= left.len - self.local {
+                self.node = left;
+            } else {
+                break;
+            }
+        }
+        self
+    }
+
+    fn partition(self, len: usize) -> usize {
+        match &self.node.kind {
+            Kind::Branch(left, _) => left.len - self.local,
+            Kind::Leaf(_) => len,
+        }
+    }
+
+    fn compare(self, other: Self, len: usize, delta: &mut AccessDelta) {
+        if len == 0 { return; }
+        let a = self.narrow(len);
+        let b = other.narrow(len);
+        // The same immutable subtree at the same local offset proves
+        // equality for the entire interval, even after rank relocation.
+        if std::ptr::eq(a.node, b.node) && a.local == b.local {
+            #[cfg(test)]
+            { delta.shared_subtrees += 1; }
+            return;
+        }
+        let split = a.partition(len).min(b.partition(len));
+        if split < len {
+            debug_assert!(split > 0);
+            a.compare(b, split, delta);
+            a.advance(split).compare(b.advance(split), len - split, delta);
+            return;
+        }
+        debug_assert!(matches!(&a.node.kind, Kind::Leaf(_)));
+        debug_assert!(matches!(&b.node.kind, Kind::Leaf(_)));
+        let mut offset = 0;
+        while offset < len {
+            let (left, left_local) = a.node.locate(a.local + offset).expect("native left slice");
+            let (right, right_local) = b.node.locate(b.local + offset).expect("native right slice");
+            let count = (left.len - left_local).min(right.len - right_local).min(len - offset);
+            #[cfg(test)]
+            { delta.block_pairs += 1; }
+            let same = match (&left.page, &right.page) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b)
+                    && left.start + left_local == right.start + right_local,
+                _ => false,
+            };
+            if !same {
+                if left.page.is_some() {
+                    AccessDelta::append(&mut delta.removed, a.rank + offset..a.rank + offset + count);
+                }
+                if right.page.is_some() {
+                    AccessDelta::append(&mut delta.inserted, b.rank + offset..b.rank + offset + count);
+                }
+            }
+            offset += count;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Directory(Option<Tree>);
 
@@ -252,6 +356,27 @@ impl Directory {
         }
         result.append_slice(self, range.end..self.len());
         *self = result;
+    }
+
+    /// Pair equal-length prefixes in native directory space, skipping
+    /// shared subtrees before inspecting their bounded physical leaves.
+    pub(super) fn edited_accesses(&self, old: Range<usize>, replacement: &Self,
+        fresh: Range<usize>, delta: &mut AccessDelta,
+    ) {
+        debug_assert!(old.start <= old.end && old.end <= self.len());
+        debug_assert!(fresh.start <= fresh.end && fresh.end <= replacement.len());
+        let paired = old.len().min(fresh.len());
+        if paired != 0 {
+            let a = AccessSlice { node: self.0.as_deref().expect("old access root"),
+                local: old.start, rank: old.start };
+            let b = AccessSlice { node: replacement.0.as_deref().expect("replacement access root"),
+                local: fresh.start, rank: fresh.start };
+            a.compare(b, paired, delta);
+        }
+        // Unpaired tails are logical insertions or retirements. The key
+        // iterator filters cancelled records; no retained node is opened.
+        AccessDelta::append(&mut delta.removed, old.start + paired..old.end);
+        AccessDelta::append(&mut delta.inserted, fresh.start + paired..fresh.end);
     }
 
     pub(super) fn clear(&mut self, pending: &mut Vec<Option<Key>>) {

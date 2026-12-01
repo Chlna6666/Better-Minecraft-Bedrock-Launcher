@@ -326,8 +326,13 @@ impl Window {
         let scene_finish_started_at = Instant::now();
         self.next_frame.finish(&mut self.rendered_frame);
         let accesses = &mut self.next_frame.accessed_element_states;
-        let exact_replay = accesses.finish_replay(&self.rendered_frame.accessed_element_states);
-        if !exact_replay || !self.element_states.finish_replayed_frame() {
+        let previous_accesses = &self.rendered_frame.accessed_element_states;
+        let retired_replay_states = accesses.finish_replay_delta(previous_accesses).and_then(|delta|
+            self.element_states.finish_replayed_delta(
+                delta.removed.into_iter().flat_map(|range| previous_accesses.keys(range)),
+                delta.inserted.into_iter().flat_map(|range| previous_accesses.keys(range)),
+            ));
+        if retired_replay_states.is_none() {
             self.element_states.finish_frame(accesses.keys(0..accesses.len()));
         }
         let scene_finish_time = scene_finish_started_at.elapsed();
@@ -536,6 +541,10 @@ impl Window {
         self.finish_debug_visualization_frame(cx);
         self.draw_deadline = None;
         self.last_generation_stats.scene_finish_elapsed = scene_finish_time;
+        // Release retired state only after the complete native frame
+        // and its dependency/input routing have been published.
+        drop(retired_replay_states);
+
         self.last_generation_stats.finalize_elapsed = finalize_started_at.elapsed();
 
         scene_finish_time

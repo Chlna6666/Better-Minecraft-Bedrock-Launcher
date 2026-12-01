@@ -109,13 +109,123 @@ impl Block {
     }
 }
 
-/// A transient proof that a normal frame replayed an exact prefix of
-/// the committed access stream, including its tombstones. Physical page
-/// sharing alone cannot prove multiplicity: a page may be replayed twice.
-struct ReplayPrefix {
+/// Native replay provenance, only while a warm ordinary frame is being
+/// built. Runs map surviving target occurrences to committed source
+/// ranks, independently of physical packing and fresh logical IDs.
+#[derive(Clone, Copy)]
+struct ReplayRun {
+    start: usize,
+    end: usize,
+    source: usize,
+}
+
+struct ReplayCoverage {
+    source: *const StateAccessLog,
     first: Option<AccessIdentity>,
     source_len: usize,
-    end: usize,
+    runs: smallvec::SmallVec<[ReplayRun; 2]>,
+}
+
+#[derive(Default)]
+pub(in crate::window) struct ReplayAccessDelta {
+    pub(in crate::window) removed: smallvec::SmallVec<[Range<usize>; 4]>,
+    pub(in crate::window) inserted: smallvec::SmallVec<[Range<usize>; 4]>,
+}
+
+impl ReplayCoverage {
+    fn matches(&self, source: &StateAccessLog) -> bool {
+        std::ptr::eq(self.source, source)
+            && self.first == source.logical_identity(0) && self.source_len == source.len
+    }
+
+    fn append(&mut self, start: usize, source: Range<usize>) {
+        if let Some(last) = self.runs.last_mut()
+            && last.end == start && last.source + (last.end - last.start) == source.start
+        {
+            last.end += source.len();
+        } else {
+            self.runs.push(ReplayRun { start, end: start + source.len(), source: source.start });
+        }
+    }
+
+    fn cancel(&mut self, range: Range<usize>) {
+        let first = self.runs.partition_point(|run| run.end <= range.start);
+        let end = self.runs.partition_point(|run| run.start < range.end);
+        if first >= end { return; }
+        let left = self.runs[first];
+        let right = self.runs[end - 1];
+        self.runs.drain(first..end);
+        if right.end > range.end {
+            self.runs.insert(first, ReplayRun {
+                start: range.end, end: right.end, source: right.source + (range.end - right.start),
+            });
+        }
+        if left.start < range.start {
+            self.runs.insert(first, ReplayRun { end: range.start, ..left });
+        }
+    }
+
+    fn move_to_end(&mut self, range: Range<usize>, destination: usize) {
+        let first = self.runs.partition_point(|run| run.end <= range.start);
+        let end = self.runs.partition_point(|run| run.start < range.end);
+        let mut moved = smallvec::SmallVec::<[ReplayRun; 4]>::new();
+        for run in &self.runs[first..end] {
+            let start = run.start.max(range.start);
+            let end = run.end.min(range.end);
+            moved.push(ReplayRun {
+                start: destination + (start - range.start),
+                end: destination + (end - range.start),
+                source: run.source + (start - run.start),
+            });
+        }
+        self.cancel(range);
+        for run in moved {
+            self.append(run.start, run.source..run.source + (run.end - run.start));
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        let keep = self.runs.partition_point(|run| run.start < len);
+        self.runs.truncate(keep);
+        if let Some(last) = self.runs.last_mut() { last.end = last.end.min(len); }
+    }
+
+    fn delta(self) -> ReplayAccessDelta {
+        // Exact ordered replay remains allocation-free.
+        if self.runs.len() == 1 && self.runs[0].source == 0
+            && self.runs[0].end - self.runs[0].start == self.source_len
+        { return ReplayAccessDelta::default(); }
+
+        // Sweep source intervals, not access records. The previous
+        // stream owns each source occurrence once. Reordered and repeated
+        // replays contribute their actual logical multiplicity.
+        let mut events = smallvec::SmallVec::<[(usize, bool); 8]>::new();
+        for run in self.runs {
+            events.push((run.source, true));
+            events.push((run.source + (run.end - run.start), false));
+        }
+        events.sort_unstable_by_key(|event| event.0);
+        let mut delta = ReplayAccessDelta::default();
+        let mut cursor = 0;
+        let mut count = 0usize;
+        let mut emit = |end: usize, count: usize| {
+            if cursor < end {
+                if count == 0 { delta.removed.push(cursor..end); }
+                else {
+                    for _ in 1..count { delta.inserted.push(cursor..end); }
+                }
+            }
+            cursor = end;
+        };
+        for (position, entered) in events {
+            emit(position, count);
+            if entered { count += 1; }
+            else { count -= 1; }
+        }
+        debug_assert_eq!(count, 0);
+        emit(self.source_len, count);
+        delta
+    }
 }
 
 #[derive(Default)]
@@ -126,7 +236,7 @@ pub(in crate::window) struct StateAccessLog {
     // One allocation per fresh writer; offsets are never rewound on truncate.
     next_identity: Option<AccessIdentity>,
     len: usize,
-    replay_prefix: Option<ReplayPrefix>,
+    replay_coverage: Option<ReplayCoverage>,
 }
 
 impl StateAccessLog {
@@ -136,17 +246,22 @@ impl StateAccessLog {
     /// reference counts. Cold frames do not build another access index.
     pub(in crate::window) fn begin_replay(&mut self, source: &Self) {
         debug_assert_eq!(self.len, 0);
-        self.replay_prefix = Some(ReplayPrefix {
-            first: source.logical_identity(0), source_len: source.len, end: 0,
+        self.replay_coverage = Some(ReplayCoverage {
+            source, first: source.logical_identity(0), source_len: source.len,
+            runs: Default::default(),
         });
     }
 
-    pub(in crate::window) fn finish_replay(&mut self, source: &Self) -> bool {
-        self.replay_prefix.take().is_some_and(|prefix| {
-            prefix.first == source.logical_identity(0)
-                && prefix.source_len == source.len
-                && prefix.end == source.len && self.len == source.len
-        })
+    pub(in crate::window) fn finish_replay_delta(&mut self, source: &Self) -> Option<ReplayAccessDelta> {
+        let coverage = self.replay_coverage.take()?;
+        if !coverage.matches(source) { return None; }
+        Some(coverage.delta())
+    }
+
+    #[cfg(test)]
+    fn finish_replay(&mut self, source: &Self) -> bool {
+        self.finish_replay_delta(source).is_some_and(|delta|
+            delta.removed.is_empty() && delta.inserted.is_empty())
     }
 
     pub(in crate::window) fn contains(&self, range: Range<usize>) -> bool {
@@ -255,7 +370,7 @@ impl StateAccessLog {
     }
 
     pub(in crate::window) fn push(&mut self, key: Option<Key>) {
-        self.replay_prefix = None;
+        self.replay_coverage = None;
         self.pack_sparse_tail();
         self.push_pending(key);
     }
@@ -311,14 +426,10 @@ impl StateAccessLog {
     pub(in crate::window) fn share(&mut self, source: &Self, range: Range<usize>) {
         assert!(source.contains(range.clone()));
         if range.is_empty() { return; }
-        // Keep the proof outside the writer: sharing a pending tail may
-        // internally call push, but is still one exact source replay.
-        let replay = self.replay_prefix.take().filter(|prefix| {
-            prefix.end == self.len && prefix.end == range.start
-                && prefix.source_len == source.len
-                && prefix.first == source.logical_identity(0)
-        });
-        let end = range.end;
+        // Sharing a pending tail may internally call push. Keep native
+        // provenance outside the writer until the entire run is appended.
+        let mut replay = self.replay_coverage.take().filter(|coverage| coverage.matches(source));
+        if let Some(coverage) = &mut replay { coverage.append(self.len, range.clone()); }
         for (start, block) in source.blocks_in(range.clone()) {
             let mut block = block.slice(range.start.saturating_sub(start)..(range.end - start).min(block.len));
             // A tiny fragment must not retain an almost entirely unused old
@@ -349,7 +460,7 @@ impl StateAccessLog {
             ..range.end.saturating_sub(pending_start)] {
             self.push(key.clone());
         }
-        self.replay_prefix = replay.map(|prefix| ReplayPrefix { end, ..prefix });
+        self.replay_coverage = replay;
     }
 
     /// Reference counts follow logical access multiplicity, not Rc page
@@ -362,49 +473,11 @@ impl StateAccessLog {
         if !self.pending.is_empty() || !replacement.pending.is_empty()
             || !plan.matches_sources(self.len, replacement.len)
         { return None; }
-        let mut removed = smallvec::SmallVec::<[Range<usize>; 4]>::new();
-        let mut inserted = smallvec::SmallVec::<[Range<usize>; 4]>::new();
-        fn append(ranges: &mut smallvec::SmallVec<[Range<usize>; 4]>, range: Range<usize>) {
-            if range.is_empty() { return; }
-            if let Some(last) = ranges.last_mut() && last.end == range.start {
-                last.end = range.end;
-            } else {
-                ranges.push(range);
-            }
-        }
-
+        let mut delta = directory::AccessDelta::default();
         for (old, fresh) in plan.edited_ranges(false).zip(plan.edited_ranges(true)) {
-            let (mut left, mut right) = (old.start, fresh.start);
-            let mut a = self.blocks_in(old.clone()).peekable();
-            let mut b = replacement.blocks_in(fresh.clone()).peekable();
-            while left < old.end && right < fresh.end {
-                let (a_start, a_block) = *a.peek()?;
-                let (b_start, b_block) = *b.peek()?;
-                let a_end = (a_start + a_block.len).min(old.end);
-                let b_end = (b_start + b_block.len).min(fresh.end);
-                let len = (a_end - left).min(b_end - right);
-                debug_assert!(len != 0);
-                let same = match (&a_block.page, &b_block.page) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => Rc::ptr_eq(a, b)
-                        && a_block.start + left - a_start == b_block.start + right - b_start,
-                    _ => false,
-                };
-                if !same {
-                    if a_block.page.is_some() { append(&mut removed, left..left + len); }
-                    if b_block.page.is_some() { append(&mut inserted, right..right + len); }
-                }
-                left += len;
-                right += len;
-                if left == a_end { a.next(); }
-                if right == b_end { b.next(); }
-            }
-            // Unpaired tails still visit only the edited domains.
-            // Tombstone blocks are filtered by keys().
-            append(&mut removed, left..old.end);
-            append(&mut inserted, right..fresh.end);
+            self.blocks.edited_accesses(old, &replacement.blocks, fresh, &mut delta);
         }
-        Some((removed, inserted))
+        Some((delta.removed, delta.inserted))
     }
 
     /// Prepare a variable-length state access stream without cloning keys
@@ -442,7 +515,7 @@ impl StateAccessLog {
     pub(in crate::window) fn cancel(&mut self, range: Range<usize>) {
         assert!(self.contains(range.clone()));
         if range.is_empty() { return; }
-        self.replay_prefix = None;
+        if let Some(coverage) = &mut self.replay_coverage { coverage.cancel(range.clone()); }
         let pending_start = self.len - self.pending.len();
         if range.start >= pending_start {
             self.pending[range.start - pending_start..range.end - pending_start].fill(None);
@@ -455,6 +528,12 @@ impl StateAccessLog {
     pub(in crate::window) fn move_to_end(&mut self, range: Range<usize>) {
         assert!(self.contains(range.clone()));
         if range.is_empty() { return; }
+        // Transfer provenance before cancelling the original target
+        // occurrences. Tombstone gaps stay gaps at their new ranks.
+        let mut replay = self.replay_coverage.take();
+        if let Some(coverage) = &mut replay {
+            coverage.move_to_end(range.clone(), self.len);
+        }
         self.freeze();
         let blocks: smallvec::SmallVec<[Block; 4]> = self.blocks_in(range.clone())
             .map(|(start, block)| block.slice(range.start.saturating_sub(start)..(range.end - start).min(block.len)))
@@ -466,11 +545,12 @@ impl StateAccessLog {
             block.identity = self.allocate(block.len);
             self.append(block);
         }
+        self.replay_coverage = replay;
     }
 
     pub(in crate::window) fn truncate(&mut self, len: usize) {
         if len >= self.len { return; }
-        if let Some(prefix) = &mut self.replay_prefix { prefix.end = len; }
+        if let Some(coverage) = &mut self.replay_coverage { coverage.truncate(len); }
         let pending_start = self.len - self.pending.len();
         if len >= pending_start {
             self.pending.truncate(len - pending_start);
@@ -484,7 +564,7 @@ impl StateAccessLog {
     }
 
     pub(in crate::window) fn clear(&mut self) {
-        self.replay_prefix = None;
+        self.replay_coverage = None;
         self.pending.clear();
         self.pending_identity = None;
         self.next_identity = None;
@@ -550,6 +630,74 @@ mod tests {
         other.share(&source, 0..130);
         next.share(&other, 0..130);
         assert!(!next.finish_replay(&source));
+    }
+
+    #[test]
+    fn replay_delta_tracks_reordered_duplicate_cancelled_and_truncated_runs() {
+        let mut old = StateAccessLog::default();
+        for i in 0..130 { old.push(Some(key(i % 13))); }
+        old.freeze();
+        old.cancel(8..18);
+        let mut next = StateAccessLog::default();
+        next.begin_replay(&old);
+        next.share(&old, 64..130);
+        next.share(&old, 0..64);
+        assert!(next.finish_replay(&old));
+
+        next.clear();
+        next.begin_replay(&old);
+        next.share(&old, 30..100);
+        next.share(&old, 0..50);
+        next.cancel(10..20);
+        next.cancel(65..80);
+        next.cancel(15..18); // repeated cancellation must not retire twice
+        next.truncate(105);
+        next.share(&old, 110..130);
+        next.move_to_end(5..35);
+        next.cancel(130..140);
+        next.truncate(148);
+        let delta = next.finish_replay_delta(&old).unwrap();
+        let mut counts = std::collections::HashMap::<Key, isize>::new();
+        for k in old.keys(0..old.len()) { *counts.entry(k.clone()).or_default() += 1; }
+        for k in delta.removed.into_iter().flat_map(|r| old.keys(r)) { *counts.entry(k.clone()).or_default() -= 1; }
+        for k in delta.inserted.into_iter().flat_map(|r| old.keys(r)) { *counts.entry(k.clone()).or_default() += 1; }
+        for k in next.keys(0..next.len()) { *counts.entry(k.clone()).or_default() -= 1; }
+        assert!(counts.values().all(|&count| count == 0));
+    }
+
+    #[test]
+    fn native_access_delta_skips_shared_subtrees_after_rank_relocation() {
+        let mut old = StateAccessLog::default();
+        const N: usize = PAGE_LEN * 1024;
+        for i in 0..N { old.push(Some(key(i % 17))); }
+        old.freeze();
+        let mut fresh = StateAccessLog::default();
+        for i in 0..7 { fresh.push(Some(key(i))); }
+        fresh.freeze();
+        // Share real directory nodes, not merely key-page allocations.
+        fresh.blocks.append_slice(&old.blocks, 0..N);
+        fresh.len += N;
+        let mut delta = directory::AccessDelta::default();
+        old.blocks.edited_accesses(0..N, &fresh.blocks, 7..N + 7, &mut delta);
+        assert!(delta.removed.is_empty() && delta.inserted.is_empty());
+        assert!(delta.shared_subtrees > 0);
+        assert_eq!(delta.block_pairs, 0);
+
+        let cut = N / 2 + 3;
+        fresh.cancel(cut + 7..cut + 9);
+        let mut delta = directory::AccessDelta::default();
+        old.blocks.edited_accesses(0..N, &fresh.blocks, 7..N + 7, &mut delta);
+        assert_eq!(delta.removed.as_slice(), &[cut..cut + 2]);
+        assert!(delta.inserted.is_empty());
+        assert!(delta.shared_subtrees > 0);
+        assert!(delta.block_pairs < 64, "stable directory leaves were traversed");
+
+        // Same subtree with a different local offset must not be
+        // cancelled by pointer identity alone.
+        let mut delta = directory::AccessDelta::default();
+        old.blocks.edited_accesses(0..63, &old.blocks, 1..64, &mut delta);
+        assert_eq!(delta.removed.as_slice(), &[0..63]);
+        assert_eq!(delta.inserted.as_slice(), &[1..64]);
     }
 
     #[test]
