@@ -1645,6 +1645,32 @@ struct StaticUniformBoundary {
     leaf_slots: Option<(Range<usize>, Range<usize>, Vec<usize>)>,
 }
 
+/// Native structural splices require a single consecutive edit interval
+/// per retained ancestor. Merge in physical record order and reject gaps
+/// rather than attributing another domain's edit to an unrelated owner.
+fn coalesce_structural_ancestor_edits(
+    slots: &mut Vec<(usize, Range<usize>)>,
+    fragments: &mut Vec<(usize, Range<usize>, Bounds<crate::ScaledPixels>)>,
+) -> Option<()> {
+    let mut valid = true;
+    slots.sort_unstable_by_key(|(index, edits)| (*index, edits.start));
+    slots.dedup_by(|next, previous| {
+        if next.0 != previous.0 { return false; }
+        if previous.1.end != next.1.start { valid = false; return false; }
+        previous.1.end = next.1.end;
+        true
+    });
+    fragments.sort_unstable_by_key(|(index, edits, _)| (*index, edits.start));
+    fragments.dedup_by(|next, previous| {
+        if next.0 != previous.0 { return false; }
+        if previous.1.end != next.1.start { valid = false; return false; }
+        previous.1.end = next.1.end;
+        previous.2 = previous.2.union(&next.2);
+        true
+    });
+    valid.then_some(())
+}
+
 /// Match the captured owners against their own native reservation interval.
 /// The dispatch forest separately proves global uniqueness of owner routes.
 fn matches_captured_reservations<'a>(
@@ -2441,77 +2467,86 @@ impl Window {
         let mut prepared_reads = SmallVec::<[super::lifecycle::BoundaryRowReads; 4]>::new();
         let mut routing = old.scroll_rows.notification_routing.borrow_mut();
         if structural_leaf {
-            let boundary = boundaries.first()?;
-            let owner = boundary.binding.owner;
-            let mut entered_leaves = FxHashSet::default();
+            // Every retiring route is checked against the committed reverse
+            // row directory before preparing any entering owner. A new
+            // read must not resurrect a route retired by another domain.
+            let mut retired_owners = FxHashSet::default();
             let mut retired_leaves = Vec::new();
-            // The scratch rows were certified in the native stream pass.
-            // Reuse their actual owner lists rather than resolving all
-            // reservation coordinates a second time.
-            for children in &entered_rows {
-                for &child in children {
-                    if !entered_leaves.insert(child) { return None; }
-                }
-            }
-            for row in boundary.membership.delta.exited.iter().cloned().flatten() {
-                let row_key = (boundary.key, row);
-                let record = old.scroll_rows.rows.get(&row_key)?;
-                // All old row coordinates were certified before executing
-                // any scratch callbacks; the committed Frame is unchanged.
-                let children: SmallVec<[crate::EntityId; 4]> =
-                    record.content.captured_view_slots().map(|(_, owner)| owner).collect();
-                if routing.cursor.is_none() {
-                    routing.build(&old.scroll_rows.rows, self.invalidator.row_notification_epoch());
-                }
-                for &child in &children {
-                    let readers = routing.edges.get(&RowDependencyKey::Entity(child))?;
-                    // The captured owner is already proven to occur in
-                    // this row's reads. A second reader rejects retirement.
-                    if retired_leaves.contains(&child) || readers.len() != 1 {
-                        return None;
+            let mut retired_domains = SmallVec::<[Range<usize>; 4]>::new();
+            for boundary in &boundaries {
+                let start = retired_leaves.len();
+                for row in boundary.membership.delta.exited.iter().cloned().flatten() {
+                    let row_key = (boundary.key, row);
+                    let record = old.scroll_rows.rows.get(&row_key)?;
+                    let children: SmallVec<[crate::EntityId; 4]> =
+                        record.content.captured_view_slots().map(|(_, owner)| owner).collect();
+                    if routing.cursor.is_none() {
+                        routing.build(&old.scroll_rows.rows, self.invalidator.row_notification_epoch());
                     }
-                    let mut exact = false;
-                    readers.visit(|reader| exact = reader == row_key);
-                    if !exact { return None; }
-                    retired_leaves.push(child);
-                    prepared_reads.push(self.invalidator.prepare_boundary_captured_owner(child, &children, None)?);
+                    for &child in &children {
+                        let readers = routing.edges.get(&RowDependencyKey::Entity(child))?;
+                        if owners.contains(&child) || !retired_owners.insert(child) || readers.len() != 1 {
+                            return None;
+                        }
+                        let mut exact = false;
+                        readers.visit(|reader| exact = reader == row_key);
+                        if !exact { return None; }
+                        retired_leaves.push(child);
+                        prepared_reads.push(self.invalidator.prepare_boundary_captured_owner(child, &children, None)?);
+                    }
                 }
+                retired_domains.push(start..retired_leaves.len());
             }
-            // Publish actual per-owner reads, not the row's aggregate
-            // snapshot. All child routes must be accounted for.
+
+            // The scratch dependency log is consumed once for the entire
+            // transaction. Attribute its reads to the actual list and row
+            // owners, never to the first list or the shared ancestor.
             let mut scoped = FxHashMap::default();
             cx.entities.finish_frame_dependencies().0.finish(|owner, reads, own| {
                 scoped.insert(owner, (reads, own));
             });
-            let parent = scoped.remove(&Some(owner)).map_or_else(RenderDependencies::default, |(reads, _)| reads);
-            // Parent-scoped Global reads from entering row work are
-            // covered by the certified row read union above and published
-            // by prepare_boundary_leaf_parent's bounded native route delta.
-            // Keep the state and foreign-Entity restrictions independent.
-            if !parent.states.is_empty()
-                || parent.entities.iter().any(|id| !entered_leaves.contains(id))
-            { return None; }
-            let mut child_states = RenderDependencies::default();
-            for children in entered_rows {
-                for &child in &children {
-                    let (reads, own) = scoped.remove(&Some(child)).unwrap_or_default();
-                    // Do not admit a new cross-row edge to an owner being
-                    // retired by this same transaction.
-                    if reads.entities.iter().any(|id| retired_leaves.contains(id)) {
-                        return None;
+            let mut entered_owners = FxHashMap::default();
+            let mut remaining = entered_rows.as_slice();
+            for ((boundary, retired), actual_reads) in boundaries.iter().zip(retired_domains).zip(&domain_reads) {
+                let owner = boundary.binding.owner;
+                let count = boundary.membership.delta.entered.iter().map(Range::len).sum::<usize>();
+                let (domain_rows, rest) = remaining.split_at_checked(count)?;
+                remaining = rest;
+                for children in domain_rows {
+                    for &child in children {
+                        if owners.contains(&child) || retired_owners.contains(&child)
+                            || entered_owners.insert(child, owner).is_some()
+                        { return None; }
                     }
-                    child_states.merge_replayed(&RenderDependencies {
-                        states: reads.states.clone(), ..Default::default()
-                    });
-                    prepared_reads.push(self.invalidator.prepare_boundary_captured_owner(
-                        child, &children, Some((reads, own)))?);
                 }
+                let parent = scoped.remove(&Some(owner)).map_or_else(RenderDependencies::default, |(reads, _)| reads);
+                // Globals use the existing bounded parent route union.
+                // Parent State reads and foreign Entity routes still reject.
+                if !parent.states.is_empty()
+                    || parent.entities.iter().any(|id| entered_owners.get(id) != Some(&owner))
+                { return None; }
+                let mut child_states = RenderDependencies::default();
+                for children in domain_rows {
+                    for &child in children {
+                        let (reads, own) = scoped.remove(&Some(child)).unwrap_or_default();
+                        if reads.entities.iter().any(|id| retired_owners.contains(id)) {
+                            return None;
+                        }
+                        child_states.merge_replayed(&RenderDependencies {
+                            states: reads.states.clone(), ..Default::default()
+                        });
+                        prepared_reads.push(self.invalidator.prepare_boundary_captured_owner(
+                            child, children, Some((reads, own)))?);
+                    }
+                }
+                if child_states.states.len() != actual_reads.states.len()
+                    || actual_reads.states.iter().any(|read| !child_states.states.contains(read))
+                { return None; }
+                prepared_reads.push(self.invalidator.prepare_boundary_leaf_parent(
+                    owner, &parent, &retired_leaves[retired],
+                )?);
             }
-            if !scoped.is_empty()
-                || child_states.states.len() != reads.states.len()
-                || reads.states.iter().any(|read| !child_states.states.contains(read))
-            { return None; }
-            prepared_reads.push(self.invalidator.prepare_boundary_leaf_parent(owner, &parent, &retired_leaves)?);
+            if !remaining.is_empty() || !scoped.is_empty() { return None; }
         }
         for &owner in owners {
             if structural_leaf { continue; }
@@ -2552,7 +2587,11 @@ impl Window {
         let mut text_edits: [[Vec<(Range<usize>, Range<usize>)>; 2]; 2] =
             std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
         let mut all_domain_edits = Vec::with_capacity(boundaries.len());
+        // Both native structural streams have identical edit ordinals,
+        // even when individual row owner counts differ between domains.
+        let mut structural_edits = SmallVec::<[Range<usize>; 4]>::new();
         for boundary in &boundaries {
+            let structural_start = slot_edits.len();
             let key = boundary.key;
             let membership = &boundary.membership;
             let old_range = boundary.binding.captured.clone();
@@ -2676,6 +2715,10 @@ impl Window {
             }
 
             all_domain_edits.push(domain_edits);
+            if structural_leaf {
+                if slot_edits.len() != fragment_edits.len() { return None; }
+                structural_edits.push(structural_start..slot_edits.len());
+            }
         }
 
         self.next_frame.painter.finish();
@@ -2984,102 +3027,104 @@ impl Window {
             ))
         } else { None };
         let mut slot_ancestors = Vec::new();
-        let mut fragment_ancestors = Vec::new();
         let mut enclosing_fragments = Vec::new();
         let mut leaf_bounds = Vec::new();
         if let Some((slot_plan, fragment_plan)) = &structural_plans {
-            let boundary = boundaries.first()?;
-            let (slots, fragments, offsets) = boundary.leaf_slots.as_ref()?;
-            let owner = boundary.binding.owner;
-            let path = old.dispatch_tree.view_path(owner);
-            let mut ancestor_owners = path.clone();
-            if !ancestor_owners.contains(&owner) { ancestor_owners.push(owner); }
-            for index in old.structural_ancestor_slots(&ancestor_owners)? {
-                let record = old.view_retention_records.get(index)?.record.as_ref()?;
-                let nested = record.nested_span(index)?;
-                let descendants = record.scene_segments.resolve(&old.retained_scene_segments)?;
-                if nested.start > slots.start || nested.end < slots.end
-                    || descendants.start > fragments.start || descendants.end < fragments.end
-                { return None; }
-                slot_ancestors.push((index, 0..slot_edits.len()));
-                fragment_ancestors.push((index, 0..fragment_edits.len()));
+            if structural_edits.len() != boundaries.len() || view_domains.len() != boundaries.len() {
+                return None;
             }
-            for entity in path.iter().copied().chain(
-                (!path.contains(&owner)).then_some(owner),
-            ) {
-                if let Some(entry) = old.retained_scene_index.get(&entity) {
-                    for index in entry.positions(&old.retained_scene_segments) {
-                        let fragment = &old.retained_scene_segments[index];
-                        let range = fragment.scene_range(old.scene())?;
-                        if range.start <= boundary.scene.start && range.end >= boundary.scene.end
-                        {
-                            enclosing_fragments.push((index, 0..scene_edits.len(), damage));
+            for ((boundary, edits), view_domain) in boundaries.iter().zip(&structural_edits).zip(&view_domains) {
+                let (slots, fragments, offsets) = boundary.leaf_slots.as_ref()?;
+                let owner = boundary.binding.owner;
+                let path = old.dispatch_tree.view_path(owner);
+                let mut ancestor_owners = path.clone();
+                if !ancestor_owners.contains(&owner) { ancestor_owners.push(owner); }
+                for index in old.structural_ancestor_slots(&ancestor_owners)? {
+                    let record = old.view_retention_records.get(index)?.record.as_ref()?;
+                    let nested = record.nested_span(index)?;
+                    let descendants = record.scene_segments.resolve(&old.retained_scene_segments)?;
+                    if nested.start > slots.start || nested.end < slots.end
+                        || descendants.start > fragments.start || descendants.end < fragments.end
+                    { return None; }
+                    slot_ancestors.push((index, edits.clone()));
+                }
+                for entity in path.iter().copied().chain(
+                    (!path.contains(&owner)).then_some(owner),
+                ) {
+                    if let Some(entry) = old.retained_scene_index.get(&entity) {
+                        for index in entry.positions(&old.retained_scene_segments) {
+                            let fragment = &old.retained_scene_segments[index];
+                            let range = fragment.scene_range(old.scene())?;
+                            if range.start <= boundary.scene.start && range.end >= boundary.scene.end
+                            {
+                                enclosing_fragments.push((index, view_domain.edits.scene.clone(), view_domain.damage));
+                            }
                         }
                     }
                 }
-            }
-            // The native splice requires position order, not dispatch order.
-            enclosing_fragments.sort_unstable_by_key(|(index, _, _)| *index);
-            enclosing_fragments.dedup_by_key(|(index, _, _)| *index);
-            let domain = fragment_plan.enclosing_edit_span(fragments.clone(), 0..fragment_edits.len())?;
-            let slot_domain = slot_plan.enclosing_edit_span(slots.clone(), 0..slot_edits.len())?;
-            let scene_domain = scene.enclosing_edit_span(boundary.scene.clone(), 0..scene_edits.len())?;
-            let new_rows = boundary.membership.captured.clone();
-            let old_rows = &boundary.binding.captured;
-            if scene_domain.len() != new_rows.len() || domain.len() != slot_domain.len() {
-                return None;
-            }
-            let mut fragment_cursor = domain.start;
-            let mut slot_cursor = slot_domain.start;
-            for (marker, row) in scene_domain.zip(new_rows) {
-                let (next_slots, next_fragments, source_fragments, source_frame) = if old_rows.contains(&row) {
-                    let index = row.checked_sub(old_rows.start)?;
-                    let start = *offsets.get(index)?;
-                    let end = *offsets.get(index.checked_add(1)?)?;
-                    let source = fragments.start.checked_add(start)?..fragments.start.checked_add(end)?;
-                    (
-                        slot_plan.retained_range(slots.start.checked_add(start)?..slots.start.checked_add(end)?)?,
-                        fragment_plan.retained_range(source.clone())?,
-                        source, old,
-                    )
-                } else {
-                    let index = fresh.scroll_rows.rows.get(&(boundary.key, row))?.paint.scene_range(fresh.scene())?.start;
-                    let start = *fresh_owner_offsets.get(index)?;
-                    let end = *fresh_owner_offsets.get(index.checked_add(1)?)?;
-                    (
-                        slot_plan.replacement_span(start..end)?,
-                        fragment_plan.replacement_span(start..end)?,
-                        start..end, fresh,
-                    )
-                };
-                if next_slots.start != slot_cursor || next_fragments.start != fragment_cursor
-                    || next_slots.len() != next_fragments.len()
-                { return None; }
-                slot_cursor = next_slots.end;
-                fragment_cursor = next_fragments.end;
-                let Some(crate::scene::PaintOperationRef::DeferredScroll(placement)) =
-                    candidate.paint.scene.paint_operations.view(marker) else { return None; };
-                if placement.visual_bounds().is_empty() { return None; }
-                let mut indices = next_fragments;
-                let mut source = source_fragments;
-                for (owner, bounds) in placement.captured_owner_bounds() {
-                    let index = indices.next()?;
-                    let previous = source_frame.retained_scene_segments.get(source.next()?)?;
-                    if previous.entity_id != owner { return None; }
-                    // A stable fragment retains its bounds and owner page
-                    // proof; do not invalidate it with an identical write.
-                    if previous.bounds != bounds {
-                        leaf_bounds.push((index, bounds));
-                    }
+                let domain = fragment_plan.enclosing_edit_span(fragments.clone(), edits.clone())?;
+                let slot_domain = slot_plan.enclosing_edit_span(slots.clone(), edits.clone())?;
+                let scene_domain = scene.enclosing_edit_span(boundary.scene.clone(), view_domain.edits.scene.clone())?;
+                let new_rows = boundary.membership.captured.clone();
+                let old_rows = &boundary.binding.captured;
+                if scene_domain.len() != new_rows.len() || domain.len() != slot_domain.len() {
+                    return None;
                 }
-                if indices.next().is_some() || source.next().is_some() { return None; }
+                let mut fragment_cursor = domain.start;
+                let mut slot_cursor = slot_domain.start;
+                for (marker, row) in scene_domain.zip(new_rows) {
+                    let (next_slots, next_fragments, source_fragments, source_frame) = if old_rows.contains(&row) {
+                        let index = row.checked_sub(old_rows.start)?;
+                        let start = *offsets.get(index)?;
+                        let end = *offsets.get(index.checked_add(1)?)?;
+                        let source = fragments.start.checked_add(start)?..fragments.start.checked_add(end)?;
+                        (
+                            slot_plan.retained_range(slots.start.checked_add(start)?..slots.start.checked_add(end)?)?,
+                            fragment_plan.retained_range(source.clone())?,
+                            source, old,
+                        )
+                    } else {
+                        let index = fresh.scroll_rows.rows.get(&(boundary.key, row))?.paint.scene_range(fresh.scene())?.start;
+                        let start = *fresh_owner_offsets.get(index)?;
+                        let end = *fresh_owner_offsets.get(index.checked_add(1)?)?;
+                        (
+                            slot_plan.replacement_span(start..end)?,
+                            fragment_plan.replacement_span(start..end)?,
+                            start..end, fresh,
+                        )
+                    };
+                    if next_slots.start != slot_cursor || next_fragments.start != fragment_cursor
+                        || next_slots.len() != next_fragments.len()
+                    { return None; }
+                    slot_cursor = next_slots.end;
+                    fragment_cursor = next_fragments.end;
+                    let Some(crate::scene::PaintOperationRef::DeferredScroll(placement)) =
+                        candidate.paint.scene.paint_operations.view(marker) else { return None; };
+                    if placement.visual_bounds().is_empty() { return None; }
+                    let mut indices = next_fragments;
+                    let mut source = source_fragments;
+                    for (owner, bounds) in placement.captured_owner_bounds() {
+                        let index = indices.next()?;
+                        let previous = source_frame.retained_scene_segments.get(source.next()?)?;
+                        if previous.entity_id != owner { return None; }
+                        // A stable fragment retains its bounds and owner page
+                        // proof; do not invalidate it with an identical write.
+                        if previous.bounds != bounds {
+                            leaf_bounds.push((index, bounds));
+                        }
+                    }
+                    if indices.next().is_some() || source.next().is_some() { return None; }
+                }
+                if fragment_cursor != domain.end || slot_cursor != slot_domain.end { return None; }
             }
-            if fragment_cursor != domain.end || slot_cursor != slot_domain.end { return None; }
+            // Shared ancestors own the union of their consecutive domain
+            // edits, not the full batch. Publish each ancestor only once.
+            coalesce_structural_ancestor_edits(&mut slot_ancestors, &mut enclosing_fragments)?;
         }
         let structure = if let Some((slot_plan, fragment_plan)) = &structural_plans {
             Some(super::view_retention::ViewStructureSplice::prepare(
                 &mut self.rendered_frame, &self.next_frame, slot_plan, fragment_plan, &scene, &candidate.paint.scene,
-                &slot_ancestors, &fragment_ancestors, &enclosing_fragments,
+                &slot_ancestors, &slot_ancestors, &enclosing_fragments,
             )?)
         } else { None };
         // A structural candidate certifies physical cut identities as
@@ -3322,11 +3367,13 @@ impl Window {
             { return None; }
             stable_rows.push(row);
         }
-        // The first structural leaf domain is independent, visible-only
-        // and single-list. Do not combine membership changes with other
-        // structural owners until their slot/fragment edit scopes compose.
+        // Compose disjoint visible Entity domains with distinct owners.
+        // Mixed structural/buffered/direct/stable-only batches and multiple
+        // lists sharing one dependency owner still require separate proofs.
         if boundaries.iter().any(|boundary| boundary.leaf_slots.is_some())
-            && (boundaries.len() != 1 || !moves.is_empty() || !stable_rows.is_empty())
+            && (boundaries.iter().any(|boundary| boundary.leaf_slots.is_none())
+                || boundaries.len() != owners.len()
+                || !moves.is_empty() || !stable_rows.is_empty())
         { return None; }
         // Stable-only batches use the ordinary placement fast path.
         if !boundaries.iter().any(|boundary| boundary.membership.captured != boundary.binding.captured)
@@ -3341,6 +3388,9 @@ impl Window {
         for pair in boundaries.windows(2) {
             let [a, b] = pair else { unreachable!() };
             if a.scene.end > b.scene.start || a.dispatch.end > b.dispatch.start
+                || a.leaf_slots.as_ref().zip(b.leaf_slots.as_ref()).is_some_and(
+                    |((a_slots, a_fragments, _), (b_slots, b_fragments, _))|
+                        a_slots.end > b_slots.start || a_fragments.end > b_fragments.start)
                 || a.hitboxes.end > b.hitboxes.start || a.mouse.end > b.mouse.start
                 || a.prepaint_states.end > b.prepaint_states.start || a.paint_states.end > b.paint_states.start
                 || (0..2).any(|phase| (0..2).any(|stream|
@@ -4620,6 +4670,24 @@ fn hitbox_range(prepaint: &RowPrepaint) -> Range<usize> {
 mod scoped_row_tests {
     use super::*;
     use crate::EntityId;
+
+    #[test]
+    fn structural_ancestor_edits_compose_only_owned_consecutive_domains() {
+        let left = crate::bounds(crate::point(crate::px(0.), crate::px(0.)),
+            crate::size(crate::px(20.), crate::px(10.))).scale(1.);
+        let right = crate::bounds(crate::point(crate::px(20.), crate::px(0.)),
+            crate::size(crate::px(20.), crate::px(10.))).scale(1.);
+        let mut slots = vec![(3, 2..4), (0, 2..4), (1, 0..2), (0, 0..2)];
+        let mut fragments = vec![(9, 2..4, right), (12, 2..4, right),
+            (9, 0..2, left), (4, 0..2, left)];
+        coalesce_structural_ancestor_edits(&mut slots, &mut fragments).unwrap();
+        assert_eq!(slots, vec![(0, 0..4), (1, 0..2), (3, 2..4)]);
+        assert_eq!(fragments, vec![(4, 0..2, left), (9, 0..4, left.union(&right)), (12, 2..4, right)]);
+        assert!(coalesce_structural_ancestor_edits(
+            &mut vec![(0, 0..1), (0, 2..3)], &mut Vec::new()).is_none());
+        assert!(coalesce_structural_ancestor_edits(
+            &mut Vec::new(), &mut vec![(9, 0..2, left), (9, 1..3, right)]).is_none());
+    }
 
     #[gpui::test]
     fn visible_entity_rows_keep_content_and_owner_routes_on_sibling_updates(cx: &mut crate::TestAppContext) {

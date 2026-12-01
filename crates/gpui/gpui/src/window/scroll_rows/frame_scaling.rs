@@ -325,6 +325,120 @@ fn row_frames(right_height: f32, samples: usize, warmup: usize) {
     app.quit();
 }
 
+// Keep additional identity and notification assertions out of the timed
+// benchmark. Different row heights give the domains unequal physical spans.
+#[gpui::test]
+fn multi_visible_owner_boundaries_share_stable_rows_and_publish_routes(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+
+    let heights = [24., 4.];
+    let roots = std::array::from_fn::<_, 3, _>(|_| Rc::new(Cell::new(0)));
+    let renders: [Vec<_>; 2] = std::array::from_fn(|_| (0..64).map(|_| Rc::new(Cell::new(0))).collect());
+    let children: [Rc<[Entity<Leaf>]>; 2] = cx.update(|app| std::array::from_fn(|side| {
+        renders[side].iter().map(|count| app.new(|_| Leaf {
+            height: heights[side], renders: count.clone(),
+        })).collect::<Vec<_>>().into()
+    }));
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        window.platform_window.as_test().unwrap().set_deferred_scroll_support(true);
+        let mut make_rows = |side: usize| cx.new(|_| Rows {
+            children: children[side].clone(),
+            scroll: UniformListScrollHandle::new(),
+            height: heights[side],
+            renders: roots[side + 1].clone(),
+        });
+        Pair { left: make_rows(0), right: make_rows(1), renders: roots[0].clone() }
+    });
+    let entering = cx.update(|window, app| {
+        window.draw(app).clear();
+        assert!(window.test_present().is_accepted());
+        for _ in 0..16 {
+            window.dispatch_event(wheel(8., -1.), app);
+            window.dispatch_event(wheel(208., -0.5), app);
+            window.draw(app).clear();
+            assert!(window.test_present().is_accepted());
+            if window.rendered_frame.scroll_rows.retained_uniform_builder_count() == 2 {
+                break;
+            }
+        }
+        let frame = &window.rendered_frame;
+        assert_eq!(frame.scroll_rows.retained_uniform_builder_count(), 2);
+        let keys: [u64; 2] = std::array::from_fn(|side| {
+            let owner = children[side][1].entity_id();
+            frame.scroll_rows.rows.iter().find(|(_, row)|
+                row.content.captured_view_slots().any(|(_, id)| id == owner)
+            ).map(|(key, _)| key.0).expect("captured list owner")
+        });
+        assert_ne!(keys[0], keys[1]);
+        let before = roots.each_ref().map(|count| count.get());
+        let leaf_before: [Vec<_>; 2] = std::array::from_fn(|side|
+            renders[side].iter().map(|count| count.get()).collect());
+        window.dispatch_event(wheel(8., -24.), app);
+        window.dispatch_event(wheel(208., -4.), app);
+
+        let frame = &window.rendered_frame;
+        let domains = keys.map(|key| {
+            let binding = &frame.scroll_rows.row_placements[&key];
+            let membership = binding.boundary_membership().expect("changed visible domain");
+            let entered: Vec<_> = membership.delta.entered.iter().cloned().flatten().collect();
+            let exited: Vec<_> = membership.delta.exited.iter().cloned().flatten().collect();
+            assert!(!entered.is_empty() && !exited.is_empty());
+            let kept = membership.delta.kept.start;
+            assert!(membership.delta.kept.contains(&kept));
+            let source = frame.scroll_rows.rows[&(key, kept)].content.clone();
+            (membership.captured, entered, exited, kept, source)
+        });
+        window.draw(app).clear();
+        assert_eq!(roots.each_ref().map(|count| count.get()), before);
+        let frame = &window.rendered_frame;
+        let mut entering = Vec::new();
+        for (side, (captured, entered, exited, kept, source)) in domains.into_iter().enumerate() {
+            let key = keys[side];
+            assert_eq!(frame.scroll_rows.row_placements[&key].captured, captured);
+            assert!(Arc::ptr_eq(&source, &frame.scroll_rows.rows[&(key, kept)].content));
+            for (row, count) in renders[side].iter().enumerate() {
+                assert_eq!(count.get(), leaf_before[side][row] + usize::from(entered.contains(&row)));
+                let owner = children[side][row].entity_id();
+                if entered.contains(&row) || row == kept {
+                    assert!(frame.dispatch_tree.has_view_route(owner));
+                    assert!(frame.retained_scene_index.contains_key(&owner));
+                    let (owners, _, _) = frame.scroll_rows.rows[&(key, row)]
+                        .captured_coordinates(frame).expect("adopted row coordinates");
+                    assert_eq!(owners.as_slice(), &[owner]);
+                }
+                if exited.contains(&row) {
+                    assert!(!frame.dispatch_tree.has_view_route(owner));
+                    assert!(!frame.retained_scene_index.contains_key(&owner));
+                    assert!(!frame.view_retention_records.iter().any(|slot| slot.owner == owner));
+                }
+            }
+            let row = entered[0];
+            entering.push((children[side][row].clone(), renders[side][row].clone()));
+        }
+        assert!(!window.invalidator.is_dirty());
+        assert!(window.test_present().is_accepted());
+        entering
+    });
+
+    // Both newly published dependency routes must still receive Entity
+    // notifications. Test-support flushes the dirty frame synchronously.
+    let before: Vec<_> = entering.iter().map(|(_, count)| count.get()).collect();
+    cx.update(|_, app| {
+        for (child, _) in &entering {
+            child.update(app, |_, cx| cx.notify());
+        }
+    });
+    cx.update(|window, _| {
+        assert!(!window.invalidator.is_dirty());
+        for ((child, count), before) in entering.iter().zip(before) {
+            assert!(count.get() > before);
+            assert!(window.rendered_frame.dispatch_tree.has_view_route(child.entity_id()));
+            assert!(window.rendered_frame.retained_scene_index.contains_key(&child.entity_id()));
+        }
+        assert!(window.test_present().is_accepted());
+    });
+}
+
 #[test]
 #[ignore = "explicit release-mode performance benchmark; not a timing assertion"]
 fn full_frame_scaling() {
