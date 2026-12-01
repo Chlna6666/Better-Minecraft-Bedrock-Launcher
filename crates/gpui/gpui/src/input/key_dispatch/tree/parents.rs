@@ -1,7 +1,7 @@
 //! Native relative parent topology. Internal forests share immutable
 //! owner subtrees; a uniform external-parent run needs only one remap.
 use super::{DispatchNodeId, NO_PARENT};
-use crate::window::NativeDirectoryNode;
+use crate::window::{NativeDirectoryNode, RecordSplicePlan};
 use std::{ops::Range, rc::Rc};
 
 const PAGE_LEN: usize = 512;
@@ -83,6 +83,23 @@ impl Summary {
     }
     fn internal(self, base: usize, start: usize) -> bool {
         self.minimum != ROOT_FLOOR && self.minimum + base as i64 >= start as i64
+    }
+
+    /// All non-root parents precede their child. The minimum parent
+    /// and last child therefore enclose every edge in this subtree.
+    /// One retained affine interval proves all distances unchanged.
+    fn retained(self, base: usize, len: usize, target: usize, plan: &RecordSplicePlan) -> bool {
+        let first = if self.minimum == ROOT_FLOOR {
+            // Root edges are invariant; including the committed prefix
+            // is conservative when a mixed subtree also contains roots.
+            0
+        } else {
+            let Ok(first) = usize::try_from(base as i64 + self.minimum) else { return false; };
+            first
+        };
+        let Some(end) = base.checked_add(len) else { return false; };
+        plan.retained_range(first..end).is_some_and(|mapped|
+            mapped.start.checked_add(base - first) == Some(target))
     }
 }
 
@@ -293,6 +310,8 @@ pub(super) struct BoundaryParentWork {
     pub(super) shared_subtrees: usize,
     pub(super) uniform_runs: usize,
     pub(super) visited_edges: usize,
+    pub(super) shared_mixed_spans: usize,
+    pub(super) changed_edges: usize,
 }
 
 #[derive(Default)]
@@ -379,6 +398,7 @@ impl ParentStore {
     }
     /// Boundary predicates are pure parent checks. Identical external
     /// parents in a uniform run are certified once, not once per child.
+    #[cfg(test)]
     pub(super) fn all_external_parents_boundary(&self, range: Range<usize>,
         valid: impl FnMut(Option<DispatchNodeId>) -> bool) -> bool {
         self.validate_range(range, true, valid)
@@ -404,24 +424,25 @@ impl ParentStore {
         { self.boundary_work.uniform_runs += 1; }
     }
     fn replay_edge(&mut self, index: usize, distance: u32, start: usize, batch: bool,
-        external: &mut impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>) {
+        external: &mut impl FnMut(Option<DispatchNodeId>) -> Option<Option<DispatchNodeId>>) -> Option<()> {
         #[cfg(test)]
         if batch { self.boundary_work.visited_edges += 1; }
         #[cfg(not(test))]
         let _ = batch;
         let parent = decode(index, distance);
         if parent.is_some_and(|parent| parent.0 >= start) { self.push_encoded(distance); }
-        else { self.push(external(parent)); }
+        else { self.push(external(parent)?); }
+        Some(())
     }
     fn replay_tree(&mut self, node: &Tree, base: usize, start: usize, batch: bool,
-        external: &mut impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>) {
+        external: &mut impl FnMut(Option<DispatchNodeId>) -> Option<Option<DispatchNodeId>>) -> Option<()> {
         if node.summary.internal(base, start) {
             self.append_tree(node, batch);
-            return;
+            return Some(());
         }
         if batch && let Some(anchor) = node.summary.uniform {
-            self.append_uniform(external(anchor.parent(base)), node.len);
-            return;
+            self.append_uniform(external(anchor.parent(base))?, node.len);
+            return Some(());
         }
         match &node.kind {
             Kind::Leaf(spans) => {
@@ -430,40 +451,166 @@ impl ParentStore {
                     if span.summary.internal(base, start) {
                         self.append_span(span.clone());
                     } else if batch && let Some(anchor) = span.summary.uniform {
-                        self.append_uniform(external(anchor.parent(base)), span.len);
+                        self.append_uniform(external(anchor.parent(base))?, span.len);
                     } else {
                         for offset in 0..span.len {
-                            self.replay_edge(base+offset, span.distance(offset), start, batch, external);
+                            self.replay_edge(base+offset, span.distance(offset), start, batch, external)?;
                         }
                     }
                     base += span.len;
                 }
             }
             Kind::Branch(left, right) => {
-                self.replay_tree(left, base, start, batch, external);
-                self.replay_tree(right, base+left.len, start, batch, external);
+                self.replay_tree(left, base, start, batch, external)?;
+                self.replay_tree(right, base+left.len, start, batch, external)?;
             }
         }
+        Some(())
     }
     fn replay_range(&mut self, source: &Self, range: Range<usize>, batch: bool,
-        mut external: impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>) {
+        mut external: impl FnMut(Option<DispatchNodeId>) -> Option<Option<DispatchNodeId>>) -> Option<()> {
         assert!(range.start <= range.end && range.end <= source.len);
-        if range.is_empty() { return; }
+        if range.is_empty() { return Some(()); }
         if let Some(selected) = source.selected(&range) {
-            self.replay_tree(&selected, range.start, range.start, batch, &mut external);
+            self.replay_tree(&selected, range.start, range.start, batch, &mut external)?;
         }
         let sealed = source.sealed_len();
         for index in range.start.max(sealed)..range.end {
-            self.replay_edge(index, source.pending[index-sealed], range.start, batch, &mut external);
+            self.replay_edge(index, source.pending[index-sealed], range.start, batch, &mut external)?;
         }
+        Some(())
     }
     pub(super) fn replay(&mut self, source: &Self, range: Range<usize>,
-        external: impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>) {
-        self.replay_range(source, range, false, external);
+        mut external: impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>) {
+        self.replay_range(source, range, false, |parent| Some(external(parent)))
+            .expect("infallible ordinary parent replay");
     }
+    #[cfg(test)]
     pub(super) fn replay_boundary(&mut self, source: &Self, range: Range<usize>,
-        external: impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>) {
-        self.replay_range(source, range, true, external);
+        mut external: impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>) {
+        self.replay_range(source, range, true, |parent| Some(external(parent)))
+            .expect("infallible test parent replay");
+    }
+
+    /// A replacement forest owns exactly one external attachment. Check
+    /// that attachment while adopting native pages, including uniform
+    /// sibling runs. A mismatching edge rejects the detached candidate.
+    pub(super) fn adopt_forest(&mut self, source: &Self, range: Range<usize>,
+        anchor: Option<DispatchNodeId>, parent: DispatchNodeId) -> Option<()> {
+        if parent.0 >= self.len { return None; }
+        self.replay_range(source, range, true, |old| (old == anchor).then_some(Some(parent)))
+    }
+
+    /// Remap an external parent only when its original occurrence is
+    /// retained. None (a root edge) is different from a retired parent.
+    fn retained_distance(index: usize, distance: u32, start: usize,
+        target: usize, plan: &RecordSplicePlan) -> Option<u32> {
+        let Some(parent) = decode(index, distance) else { return Some(NO_PARENT); };
+        if parent.0 >= start { return Some(distance); }
+        let mapped = plan.retained_range(parent.0..parent.0.checked_add(1)?)?.start;
+        let distance = target.checked_sub(mapped)?;
+        (distance != 0).then(|| u32::try_from(distance).ok()).flatten()
+    }
+
+    fn adopt_retained_span(&mut self, span: &Span, base: usize, start: usize,
+        plan: &RecordSplicePlan) -> Option<()> {
+        if span.summary.internal(base, start)
+            || span.summary.retained(base, span.len, self.len, plan)
+        {
+            self.append_span(span.clone());
+            return Some(());
+        }
+        if span.summary.uniform.is_some() {
+            let original = span.distance(0);
+            let distance = Self::retained_distance(base, original, start, self.len, plan)?;
+            if distance == original {
+                self.append_span(span.clone());
+            } else {
+                let parent = decode(self.len, distance);
+                self.append_uniform(parent, span.len);
+            }
+            return Some(());
+        }
+        // A mixed physical leaf is bounded. Inspect external edges once
+        // and allocate a replacement only on the first actual difference.
+        // Unchanged mixed pages preserve both their Rc and their summary.
+        let mut changed: Option<Vec<u32>> = None;
+        for offset in 0..span.len {
+            #[cfg(test)]
+            { self.boundary_work.visited_edges += 1; }
+            let original = span.distance(offset);
+            let distance = Self::retained_distance(base + offset, original, start,
+                self.len + offset, plan)?;
+            if distance != original {
+                #[cfg(test)]
+                { self.boundary_work.changed_edges += 1; }
+                let edges = changed.get_or_insert_with(||
+                    (0..span.len).map(|index| span.distance(index)).collect());
+                edges[offset] = distance;
+            }
+        }
+        if let Some(edges) = changed {
+            self.append_span(Page::from_edges(edges));
+        } else {
+            #[cfg(test)]
+            { self.boundary_work.shared_mixed_spans += 1; }
+            self.append_span(span.clone());
+        }
+        Some(())
+    }
+
+    fn adopt_retained_tree(&mut self, node: &Tree, base: usize, start: usize,
+        plan: &RecordSplicePlan) -> Option<()> {
+        if node.summary.internal(base, start)
+            || node.summary.retained(base, node.len, self.len, plan)
+        {
+            self.append_tree(node, true);
+            return Some(());
+        }
+        if let Some(anchor) = node.summary.uniform {
+            let original = encode(base, anchor.parent(base));
+            let distance = Self::retained_distance(base, original, start, self.len, plan)?;
+            if distance == original {
+                self.append_tree(node, true);
+            } else {
+                self.append_uniform(decode(self.len, distance), node.len);
+            }
+            return Some(());
+        }
+        match &node.kind {
+            Kind::Leaf(spans) => {
+                let mut base = base;
+                for span in spans {
+                    self.adopt_retained_span(span, base, start, plan)?;
+                    base += span.len;
+                }
+            }
+            Kind::Branch(left, right) => {
+                self.adopt_retained_tree(left, base, start, plan)?;
+                self.adopt_retained_tree(right, base + left.len, start, plan)?;
+            }
+        }
+        Some(())
+    }
+
+    /// Validate and adopt retained parent topology together, while the
+    /// candidate is detached. Failure discards only this candidate.
+    pub(super) fn adopt_retained(&mut self, source: &Self, range: Range<usize>,
+        plan: &RecordSplicePlan) -> Option<()> {
+        if range.is_empty() { return Some(()); }
+        if range.end > source.len || plan.retained_range(range.clone())?.start != self.len {
+            return None;
+        }
+        if let Some(selected) = source.selected(&range) {
+            self.adopt_retained_tree(&selected, range.start, range.start, plan)?;
+        }
+        let sealed = source.sealed_len();
+        for index in range.start.max(sealed)..range.end {
+            let original = source.pending[index - sealed];
+            let distance = Self::retained_distance(index, original, range.start, self.len, plan)?;
+            self.push_encoded(distance);
+        }
+        Some(())
     }
     pub(super) fn truncate(&mut self, len: usize) {
         assert!(len <= self.len);
@@ -567,12 +714,78 @@ mod tests {
         let mut target = ParentStore::default();
         target.push(None);
         target.push(Some(DispatchNodeId(0)));
-        target.replay_boundary(&source, range.clone(), |_| Some(DispatchNodeId(1)));
+        target.adopt_forest(&source, range.clone(), Some(DispatchNodeId(0)), DispatchNodeId(1)).unwrap();
         let work = target.boundary_work();
         assert_eq!(work.visited_edges, 0);
         assert!(work.uniform_runs < 64);
         assert_eq!(target.len(), range.len() + 2);
         assert!(target.iter(2..target.len()).all(|parent| parent == Some(DispatchNodeId(1))));
+    }
+
+    #[test]
+    fn forest_adoption_rejects_an_unowned_external_parent() {
+        let mut source = ParentStore::default();
+        source.push(None);
+        source.push(Some(DispatchNodeId(0)));
+        source.push(Some(DispatchNodeId(1)));
+        source.push(Some(DispatchNodeId(0)));
+        source.freeze();
+        let mut target = ParentStore::default();
+        target.push(None);
+        // Children at 2 and 3 have two different external owners.
+        assert!(target.adopt_forest(&source, 2..4, Some(DispatchNodeId(1)), DispatchNodeId(0)).is_none());
+        assert_eq!(source.parent(2), Some(DispatchNodeId(1)));
+        assert_eq!(source.parent(3), Some(DispatchNodeId(0)));
+    }
+
+    #[test]
+    fn retained_parent_adoption_shares_mixed_pages_and_rejects_retired_edges() {
+        const N: usize = PAGE_LEN * 64;
+        let mut old = ParentStore::default();
+        old.push(None);
+        for index in 1..N {
+            // Mixed chain/sibling edges within the same native pages.
+            old.push(Some(DispatchNodeId(if index % 7 == 0 { 0 } else { index - 1 })));
+        }
+        old.freeze();
+
+        let identity = RecordSplicePlan::new(N, 0, &[]).unwrap();
+        let mut target = ParentStore::default();
+        target.adopt_retained(&old, 0..N, &identity).unwrap();
+        assert_eq!(target.boundary_work().visited_edges, 0);
+        assert!(Rc::ptr_eq(target.root.as_ref().unwrap(), old.root.as_ref().unwrap()));
+
+        // A same-size replacement whose retired node has no surviving
+        // child. Every retained distance is identical, despite the gap.
+        let cut = 6;
+        let same = RecordSplicePlan::new(N, 1, &[(cut..cut+1, 0..1)]).unwrap();
+        let mut target = ParentStore::default();
+        target.adopt_retained(&old, 0..cut, &same).unwrap();
+        target.push(Some(DispatchNodeId(0)));
+        target.adopt_retained(&old, cut+1..N, &same).unwrap();
+        assert_eq!(target.boundary_work().changed_edges, 0);
+        assert!(target.boundary_work().shared_mixed_spans > 0);
+        assert!(target.physical_pages().iter().any(|page| Rc::ptr_eq(page, old.physical_pages()[10])));
+        assert_eq!(target.iter(cut+1..N).collect::<Vec<_>>(),
+            old.iter(cut+1..N).collect::<Vec<_>>());
+
+        let variable = RecordSplicePlan::new(N, 3, &[(cut..cut+1, 0..3)]).unwrap();
+        let mut target = ParentStore::default();
+        target.adopt_retained(&old, 0..cut, &variable).unwrap();
+        for _ in 0..3 { target.push(Some(DispatchNodeId(0))); }
+        target.adopt_retained(&old, cut+1..N, &variable).unwrap();
+        for index in cut+1..N {
+            let parent = old.parent(index).unwrap().0;
+            assert_eq!(target.parent(index+2), Some(DispatchNodeId(if parent > cut { parent+2 } else { parent })));
+        }
+        assert!(target.boundary_work().changed_edges > 0);
+        assert!(target.boundary_work().changed_edges < target.boundary_work().visited_edges);
+
+        let bad = RecordSplicePlan::new(N, 0, &[(1..2, 0..0)]).unwrap();
+        let mut rejected = ParentStore::default();
+        rejected.adopt_retained(&old, 0..1, &bad).unwrap();
+        assert!(rejected.adopt_retained(&old, 2..N, &bad).is_none());
+        assert_eq!(old.parent(2), Some(DispatchNodeId(1)));
     }
 
     #[test]

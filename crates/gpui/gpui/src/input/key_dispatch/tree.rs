@@ -751,15 +751,22 @@ impl DispatchTree {
             }
             parents.push((anchor, remap(parent)?));
         }
-        let mut replacement_parents = SmallVec::<[DispatchNodeId; 4]>::new();
+        let mut result = Self::new(Rc::clone(&self.keymap), Rc::clone(&self.action_registry));
         let mut offset = 0;
         let mut valid = true;
         plan.visit_ranges(|source, range| {
             if !valid { return; }
             valid = match source {
-                SpliceSource::Retained => self.parents.all_external_parents_boundary(range.clone(), |old| {
-                    old.is_none_or(|old| remap(old).is_some_and(|new| new.0 < offset))
-                }),
+                SpliceSource::Retained => {
+                    if result.parents.adopt_retained(&self.parents, range.clone(), plan).is_none() {
+                        false
+                    } else {
+                        result.nodes.seal_pending();
+                        result.nodes.share_boundary(&self.nodes, range.clone());
+                        result.route_nodes.append_retained(&self.route_nodes, &self.nodes, range.clone());
+                        true
+                    }
+                }
                 SpliceSource::Replacement => {
                     let anchor = replacement.parent(DispatchNodeId(range.start));
                     if let Some((_, parent)) = parents.iter().copied()
@@ -768,14 +775,15 @@ impl DispatchTree {
                         let admitted = parent.0 < offset
                             && !attachments.iter().any(|(anchor, _)| {
                                 anchor.is_some_and(|anchor| range.contains(&anchor.0))
-                            })
-                            && replacement.parents.all_external_parents_boundary(range.clone(), |old| {
-                                old == anchor
                             });
-                        if admitted {
-                            replacement_parents.push(parent);
+                        if admitted && result.parents.adopt_forest(&replacement.parents,
+                            range.clone(), anchor, parent).is_some()
+                        {
+                            result.replay_segment_nodes(range.clone(), replacement, None);
+                            true
+                        } else {
+                            false
                         }
-                        admitted
                     } else {
                         false
                     }
@@ -797,25 +805,6 @@ impl DispatchTree {
                 if let Some(id) = node.view_id { retired_views.insert(id); }
             }
         }
-        let mut result = Self::new(Rc::clone(&self.keymap), Rc::clone(&self.action_registry));
-        let mut replacement_parents = replacement_parents.into_iter();
-        plan.visit_ranges(|source, range| {
-            match source {
-                SpliceSource::Retained => {
-                    result.parents.replay_boundary(&self.parents, range.clone(), |old| old.map(|old| {
-                        remap(old).expect("validated retained parent")
-                    }));
-                    result.nodes.seal_pending();
-                    result.nodes.share_boundary(&self.nodes, range.clone());
-                    result.route_nodes.append_retained(&self.route_nodes, &self.nodes, range);
-                }
-                SpliceSource::Replacement => {
-                    let parent = replacement_parents.next().expect("validated forest attachment");
-                    result.replay_segment(range, replacement, None, |_| Some(parent));
-                }
-            }
-        });
-        debug_assert!(replacement_parents.next().is_none());
         // Do not silently change focus or view route precedence when an
         // independently materialized subtree conflicts with a retained one.
         if result.focus_routes_may_shadow || result.view_routes_may_shadow
@@ -843,12 +832,18 @@ impl DispatchTree {
         focus: Option<FocusId>,
         external_parent: impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>,
     ) -> ReusedSubtree {
-        let mut external_parent = external_parent;
+        assert!(self.nodes.len() + old_range.len() <= NO_PARENT as usize, "dispatch node index overflow");
+        self.parents.replay(&source.parents, old_range.clone(), external_parent);
+        self.replay_segment_nodes(old_range, source, focus)
+    }
+
+    // The parent store is already adopted. Both ordinary replay and a
+    // detached replacement forest generate fresh node occurrences.
+    fn replay_segment_nodes(&mut self, old_range: Range<usize>, source: &Self,
+        focus: Option<FocusId>) -> ReusedSubtree {
         let start = self.nodes.len();
-        let new_range = start..start + old_range.len();
+        debug_assert_eq!(self.parents.len(), start + old_range.len());
         let mut contains_focus = false;
-        assert!(new_range.end <= NO_PARENT as usize, "dispatch node index overflow");
-        self.parents.replay(&source.parents, old_range.clone(), &mut external_parent);
         // Ordinary replay generates distinct identities. The payload must
         // be installed before registering the sparse route occurrences.
         self.nodes.share(&source.nodes, old_range.clone());
