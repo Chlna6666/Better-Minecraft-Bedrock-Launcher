@@ -5645,3 +5645,6 @@ mod scoped_row_tests {
         assert!(!clean_owner_path(right, &path, std::iter::empty(), &dirty, &direct, false, false));
     }
 }
+
+#[cfg(test)]
+mod frame_scaling;
