@@ -411,10 +411,10 @@ impl Window {
             self.scale_factor,
         );
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
-        self.mounted_scroll_routing.get_mut().commit_registration_from(
-            self.rendered_frame.mounted_scroll_sources.len(),
+        self.mounted_scroll_routing.get_mut().commit_source_storage(
+            &mut self.rendered_frame.mounted_scroll_sources,
             &mut self.rendered_frame.mounted_scroll_registration,
-            &self.next_frame.mounted_scroll_sources,
+            &mut self.next_frame.mounted_scroll_sources,
         );
         self.rendered_frame.scroll_rows.inherit_notification_routing(
             &mut self.next_frame.scroll_rows,

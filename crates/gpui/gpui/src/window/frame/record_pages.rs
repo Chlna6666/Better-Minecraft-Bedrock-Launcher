@@ -25,6 +25,13 @@ pub(crate) struct RecordId(std::num::NonZeroU64);
 impl RecordId {
     pub(crate) const AMBIGUOUS: Self = Self(std::num::NonZeroU64::MAX);
 
+    pub(in crate::window) fn bits(self) -> u64 { self.0.get() }
+
+    pub(in crate::window) fn from_bits(bits: u64) -> Option<Self> {
+        let id = Self(std::num::NonZeroU64::new(bits)?);
+        (id != Self::AMBIGUOUS).then_some(id)
+    }
+
     fn new(page: u64, offset: usize) -> Self {
         debug_assert!(offset < PAGE_SIZE);
         Self(std::num::NonZeroU64::new((page << PAGE_BITS) | offset as u64).expect("nonzero page identity"))
@@ -618,6 +625,29 @@ impl<T> RecordPages<T> {
             store: self, front: self.extreme(self.root, 0), back: self.tail,
             remaining: self.pages.len(),
         }.flat_map(|node| node.records.iter())
+    }
+
+    /// Refresh payloads in rank order while preserving physical owners.
+    /// Seek once, then walk only the intersecting native pages.
+    pub(in crate::window) fn refresh_range(
+        &mut self, range: Range<usize>, values: &mut [T], mut refresh: impl FnMut(&mut T, &mut T),
+    ) {
+        assert!(self.contains_range(&range) && range.len() == values.len());
+        if range.is_empty() { return; }
+        let (mut page, mut offset) = self.locate(range.start).expect("live record range");
+        let mut cursor = 0;
+        while cursor < values.len() {
+            self.invalidate_boundary_path(page);
+            let records = &mut self.pages.get_mut(&page).expect("live page").records;
+            let count = (records.len() - offset).min(values.len() - cursor);
+            for (old, new) in records[offset..offset + count].iter_mut()
+                .zip(&mut values[cursor..cursor + count])
+            {
+                refresh(old, new);
+            }
+            cursor += count;
+            if cursor < values.len() { page = self.neighbor(page, 1); offset = 0; }
+        }
     }
 
     // Only order-independent invalidation may use this API. Borrow the

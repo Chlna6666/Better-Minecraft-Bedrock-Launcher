@@ -68,7 +68,9 @@ pub(super) enum MountedScrollBinding {
     View(u64),
 }
 
-use super::frame::{MouseIdentity, MouseListenerStore};
+use super::frame::{MouseIdentity, MouseListenerStore, RecordId, RecordPages, RecordOwnerSplice};
+use super::{RecordSplicePlan, SpliceSource};
+use std::ops::{Index, IndexMut, Range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MountedListener {
@@ -122,6 +124,16 @@ impl MountedScrollSource {
         self.read.status() == StateReadStatus::Unchanged
     }
 
+    /// A retained physical slot carries the same route membership.
+    /// Keep identical read snapshots and update only candidate metadata.
+    fn refresh_from(&mut self, candidate: &mut Self) {
+        debug_assert_eq!(self.read.id(), candidate.read.id());
+        if self.listener != candidate.listener { self.listener = candidate.listener; }
+        if self.owner != candidate.owner { self.owner = candidate.owner; }
+        if self.binding != candidate.binding { self.binding = candidate.binding; }
+        if self.read != candidate.read { std::mem::swap(&mut self.read, &mut candidate.read); }
+    }
+
     pub(super) fn publish_read(&mut self, read: StateRead) {
         debug_assert_eq!(self.read.id(), read.id());
         self.read = read;
@@ -143,9 +155,115 @@ impl MountedScrollSource {
     }
 }
 
+/// The build frame remains a compact append-only stream. Only qualified
+/// large structural edits promote the committed owner to native pages.
+pub(super) enum MountedSourceStorage {
+    Compact(Vec<MountedScrollSource>),
+    Paged(Box<RecordPages<MountedScrollSource>>),
+}
+
+impl Default for MountedSourceStorage {
+    fn default() -> Self { Self::Compact(Vec::new()) }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MountedSourceView<'a> {
+    Compact(&'a [MountedScrollSource]),
+    Paged(&'a RecordPages<MountedScrollSource>),
+}
+
+impl<'a> MountedSourceView<'a> {
+    fn len(self) -> usize {
+        match self { Self::Compact(s) => s.len(), Self::Paged(s) => s.len() }
+    }
+    fn is_empty(self) -> bool { self.len() == 0 }
+    fn paged(self) -> bool { matches!(self, Self::Paged(_)) }
+    fn get(self, ordinal: usize) -> Option<&'a MountedScrollSource> {
+        match self { Self::Compact(s) => s.get(ordinal), Self::Paged(s) => s.get(ordinal) }
+    }
+    fn iter(self) -> impl DoubleEndedIterator<Item = &'a MountedScrollSource> + 'a {
+        let (compact, paged) = match self {
+            Self::Compact(s) => (Some(s), None),
+            Self::Paged(s) => (None, Some(s)),
+        };
+        compact.into_iter().flat_map(|s| s.iter()).chain(paged.into_iter().flat_map(|s| s.iter()))
+    }
+    fn range(self, range: Range<usize>) -> impl Iterator<Item = &'a MountedScrollSource> + 'a {
+        let (compact, paged) = match self {
+            Self::Compact(s) => (Some(&s[range.clone()]), None),
+            Self::Paged(s) => (None, Some(s)),
+        };
+        compact.into_iter().flat_map(|s| s.iter()).chain(paged.into_iter().flat_map(move |s| s.range(range.clone())))
+    }
+    fn route_key(self, ordinal: usize) -> Option<usize> {
+        match self {
+            Self::Compact(s) => (ordinal < s.len()).then_some(ordinal),
+            Self::Paged(s) => native_route_word(s.identity(ordinal)?),
+        }
+    }
+    fn resolve_route(self, key: usize) -> Option<(usize, &'a MountedScrollSource)> {
+        match self {
+            Self::Compact(s) => Some((key, s.get(key)?)),
+            Self::Paged(s) => s.resolve(RecordId::from_bits(u64::try_from(key).ok()?)?),
+        }
+    }
+}
+
+fn native_route_word(id: RecordId) -> Option<usize> {
+    let word = usize::try_from(id.bits()).ok()?;
+    (word < SHARED_ROUTE).then_some(word)
+}
+
+impl MountedSourceStorage {
+    pub(super) fn view(&self) -> MountedSourceView<'_> {
+        match self { Self::Compact(s) => MountedSourceView::Compact(s), Self::Paged(s) => MountedSourceView::Paged(s) }
+    }
+    pub(super) fn len(&self) -> usize { self.view().len() }
+    pub(super) fn is_empty(&self) -> bool { self.len() == 0 }
+    pub(super) fn get(&self, index: usize) -> Option<&MountedScrollSource> { self.view().get(index) }
+    pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &MountedScrollSource> { self.view().iter() }
+    pub(super) fn compact_mut(&mut self) -> &mut Vec<MountedScrollSource> {
+        match self {
+            Self::Compact(s) => s,
+            Self::Paged(_) => panic!("build source storage must be compact"),
+        }
+    }
+    pub(super) fn push(&mut self, source: MountedScrollSource) { self.compact_mut().push(source); }
+    pub(super) fn clear(&mut self) {
+        match self {
+            Self::Compact(s) => s.clear(),
+            Self::Paged(_) => *self = Self::default(),
+        }
+    }
+    pub(super) fn capacity(&self) -> usize {
+        match self { Self::Compact(s) => s.capacity(), Self::Paged(s) => s.capacity() }
+    }
+    pub(super) fn shrink_to(&mut self, floor: usize) {
+        match self { Self::Compact(s) => s.shrink_to(floor), Self::Paged(s) => s.shrink_to(floor) }
+    }
+    fn promote(&mut self) -> &mut RecordPages<MountedScrollSource> {
+        if let Self::Compact(s) = self {
+            *self = Self::Paged(Box::new(std::mem::take(s).into_iter().collect()));
+        }
+        match self { Self::Paged(s) => s, Self::Compact(_) => unreachable!() }
+    }
+}
+
+impl Index<usize> for MountedSourceStorage {
+    type Output = MountedScrollSource;
+    fn index(&self, ordinal: usize) -> &Self::Output { self.get(ordinal).expect("mounted source rank") }
+}
+impl IndexMut<usize> for MountedSourceStorage {
+    fn index_mut(&mut self, ordinal: usize) -> &mut Self::Output {
+        match self { Self::Compact(s) => &mut s[ordinal], Self::Paged(s) => &mut s[ordinal] }
+    }
+}
+
 // State identity owns the route directory. A single source uses one
 // machine word; only repeated states allocate a shared occurrence list.
-// The high bit is outside the addressable Vec index domain.
+// Compact keys are ordinals; paged keys encode the native RecordId.
+// The high bit tags shared groups. Native promotion requires every
+// published identity to fit below that bit.
 const SHARED_ROUTE: usize = 1 << (usize::BITS - 1);
 
 // Inline and hashed storage are mutually exclusive. A small frame
@@ -356,7 +474,7 @@ const ROUTE_DELTA_LIMIT: usize = 8;
 // committed frame. The cursor is not a proof of candidate read versions.
 pub(super) type PreviousMountedRoutes<'a> = (
     &'a MountedStateRoutes,
-    &'a [MountedScrollSource],
+    MountedSourceView<'a>,
     Option<StateMutationCursor>,
 );
 
@@ -439,8 +557,20 @@ impl MountedScrollRegistration {
         if !self.borrowing {
             return ObservedRoute::from_slice(self.routes.get(id));
         }
-        let routes = previous.expect("live committed route directory").0.get(id);
-        let routes = &routes[..routes.partition_point(|&index| index < self.observed)];
+        let (index, sources, _) = previous.expect("live committed route directory");
+        let routes = index.get(id);
+        let mut projected = SmallVec::<[usize; ROUTE_DELTA_LIMIT]>::new();
+        let routes = if sources.paged() {
+            // Large shared buckets materialize the ordinal build path
+            // before entering here, bounding repeated projection work.
+            for &key in routes {
+                let (rank, _) = sources.resolve_route(key).expect("authenticated native route");
+                if rank < self.observed { projected.push(rank); }
+            }
+            projected.as_slice()
+        } else {
+            &routes[..routes.partition_point(|&index| index < self.observed)]
+        };
         if self.changes.is_empty() { return ObservedRoute::from_slice(routes); }
         // Only observed edits can affect this lookup. Count the
         // original prefix minus retired occurrences plus entering ones;
@@ -493,8 +623,10 @@ impl MountedScrollRegistration {
             None
         };
         let old_id = old_read.map(StateRead::id);
-        if self.borrowing && (previous.is_none() || self.changes.len() >= ROUTE_DELTA_LIMIT
-            && old_id != Some(key.1))
+        if self.borrowing && (previous.is_none()
+            || previous.is_some_and(|(routes, sources, _)| sources.paged()
+                && routes.get(key.1).len() > ROUTE_DELTA_LIMIT)
+            || self.changes.len() >= ROUTE_DELTA_LIMIT && old_id != Some(key.1))
         {
             self.materialize_observed(sources);
         }
@@ -602,7 +734,8 @@ impl MountedScrollRegistration {
             }
         }
         if self.failed { return; }
-        if self.borrowing && previous.is_none() {
+        if self.borrowing && (previous.is_none() || previous.is_some_and(|(routes, sources, _)|
+            sources.paged() && routes.get(read.id()).len() > ROUTE_DELTA_LIMIT)) {
             self.materialize_observed(sources);
         }
         let key = (owner, read.id());
@@ -652,6 +785,61 @@ impl MountedScrollRegistration {
         *self = Self::default();
         (exact, routes)
     }
+}
+
+// Paging is admitted only for large streams with bounded source edits.
+// Do not promote stable compact frames or tail-only growth/shrink.
+const MIN_PAGED_SOURCES: usize = 128;
+const SOURCE_EDIT_BUDGET: usize = 32;
+const SOURCE_GAP_LIMIT: usize = 8;
+
+type SourceGap = (Range<usize>, Range<usize>);
+
+/// Discover ordered retained runs without a second identity map. Source
+/// identity here is route membership; new listener/read/binding payloads
+/// are always supplied by the candidate, even for retained physical slots.
+fn source_gaps(old: MountedSourceView<'_>, next: &[MountedScrollSource])
+    -> Option<SmallVec<[SourceGap; 2]>>
+{
+    let mut gaps = SmallVec::<[SourceGap; 2]>::new();
+    let mut a = 0;
+    let mut b = 0;
+    let mut budget = SOURCE_EDIT_BUDGET;
+    while a < old.len() || b < next.len() {
+        let common = old.range(a..old.len()).zip(&next[b..])
+            .take_while(|(left, right)| left.read.id() == right.read.id()).count();
+        a += common;
+        b += common;
+        if a == old.len() && b == next.len() { break; }
+        if gaps.len() == SOURCE_GAP_LIMIT { return None; }
+        let old_left = old.len() - a;
+        let new_left = next.len() - b;
+        let mut alignment = None;
+        // Search only a bounded local gap. A matching state at its far
+        // edge is enough for correctness; ambiguous/dense edits may
+        // consume more budget and fall back to the compact stream.
+        'search: for cost in 1..=budget {
+            for removed in 0..=cost.min(old_left) {
+                let entered = cost - removed;
+                if entered > new_left { continue; }
+                let aligned = match (old.get(a + removed), next.get(b + entered)) {
+                    (Some(left), Some(right)) => left.read.id() == right.read.id(),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if aligned {
+                    alignment = Some((removed, entered, cost));
+                    break 'search;
+                }
+            }
+        }
+        let (removed, entered, cost) = alignment?;
+        gaps.push((a..a + removed, b..b + entered));
+        a += removed;
+        b += entered;
+        budget -= cost;
+    }
+    Some(gaps)
 }
 
 /// Sparse index over the committed mounted sources, not a second source
@@ -707,12 +895,154 @@ impl MountedScrollRouting {
         self.exact_bindings = exact;
     }
 
-    pub(super) fn reusable_routes<'a>(&'a self, sources: &'a [MountedScrollSource])
+    pub(super) fn reusable_routes<'a>(&'a self, sources: MountedSourceView<'a>)
         -> Option<PreviousMountedRoutes<'a>>
     {
         (self.index_authenticated && self.index.len == sources.len()
             && sources.len() >= Self::SPARSE_THRESHOLD)
             .then_some((&self.index, sources, self.cursor))
+    }
+
+    /// Full-frame publication owns both streams exclusively. The build
+    /// frame is always compact; adopt the previous physical pages only
+    /// after a complete bounded edit plan and route repair are prepared.
+    pub(super) fn commit_source_storage(
+        &mut self, current: &mut MountedSourceStorage,
+        registration: &mut MountedScrollRegistration,
+        previous: &mut MountedSourceStorage,
+    ) {
+        let was_paged = previous.view().paged();
+        let old_len = previous.len();
+        let new_len = current.len();
+        let certified_tail_only = registration.borrowing && registration.observed == new_len
+            && registration.changes.iter().all(|change| change.ordinal >= old_len);
+        if usize::BITS >= 64 && old_len >= MIN_PAGED_SOURCES && new_len >= MIN_PAGED_SOURCES
+            && (was_paged || (old_len != new_len && !certified_tail_only))
+        {
+            let next = current.compact_mut();
+            // A complete borrowed directory with identical membership
+            // already certified every rank; no additional gap discovery.
+            let gaps = if was_paged && registration.borrowing && registration.observed == new_len
+                && registration.changes.is_empty() && old_len == new_len
+            {
+                Some(SmallVec::new())
+            } else {
+                source_gaps(previous.view(), next)
+            };
+            if let Some(gaps) = gaps {
+                let shifted = gaps.iter().any(|(old, new)| old.len() != new.len()
+                    && old.end < old_len && new.end < new_len);
+                if (was_paged || shifted) && self.adopt_native_sources(
+                    previous.promote(), next, registration, &gaps, was_paged,
+                ).is_some() {
+                    // Move the owning directory itself, not its records.
+                    // The retired frame receives the recyclable build Vec.
+                    std::mem::swap(current, previous);
+                    return;
+                }
+            }
+        }
+
+        if let MountedSourceStorage::Compact(old) = previous {
+            self.commit_registration_from(new_len, registration, old);
+        } else {
+            // Native route keys cannot be reinterpreted as ordinals.
+            // Dense edits or shrinking below the threshold discard the
+            // paged directory and use the authenticated compact build.
+            let complete = !registration.active || registration.observed == new_len;
+            let (exact, routes) = registration.finish();
+            self.index = routes;
+            self.commit_frame(new_len, exact && complete);
+            self.index_authenticated = new_len >= Self::SPARSE_THRESHOLD
+                && self.index.len == new_len;
+        }
+    }
+
+    fn adopt_native_sources(
+        &mut self, old: &mut RecordPages<MountedScrollSource>, next: &mut [MountedScrollSource],
+        registration: &mut MountedScrollRegistration, gaps: &[SourceGap],
+        was_paged: bool,
+    ) -> Option<()> {
+        // Only entering payloads are copied to scratch pages. The
+        // candidate Vec also holds the authoritative refreshed metadata.
+        let mut entering = RecordPages::default();
+        let mut edits = SmallVec::<[SourceGap; 2]>::new();
+        for (old_range, new_range) in gaps {
+            let start = entering.len();
+            entering.extend(next[new_range.clone()].iter().cloned());
+            edits.push((old_range.clone(), start..entering.len()));
+        }
+        let plan = RecordSplicePlan::new(old.len(), entering.len(), &edits)?;
+        if plan.len() != next.len() { return None; }
+        let owners = RecordOwnerSplice::prepare(&plan, old, &entering)?;
+        let rebuild = !was_paged || !self.index_authenticated || self.index.len != old.len();
+        if rebuild && (0..old.len()).any(|rank| old.identity(rank).and_then(native_route_word).is_none()) {
+            return None;
+        }
+        let mut removed = SmallVec::<[(usize, usize); 8]>::new();
+        let mut added = SmallVec::<[(usize, usize); 8]>::new();
+        for range in plan.edited_ranges(false) {
+            for (offset, source) in old.range(range.clone()).enumerate() {
+                removed.push((source.read.id(), native_route_word(old.identity(range.start + offset)?)?));
+            }
+        }
+        for cut in owners.relocated_ranges(0..old.len()) {
+            let target = plan.retained_range(cut.clone())?;
+            for (offset, source) in old.range(cut.clone()).enumerate() {
+                let id = source.read.id();
+                removed.push((id, native_route_word(old.identity(cut.start + offset)?)?));
+                added.push((id, native_route_word(owners.destination_identity(old, target.start + offset)?)?));
+            }
+        }
+        for range in plan.edited_ranges(true).filter(|range| !range.is_empty()) {
+            let target = plan.replacement_span(range.clone())?;
+            for (offset, source) in entering.range(range).enumerate() {
+                added.push((source.read.id(), native_route_word(owners.destination_identity(old, target.start + offset)?)?));
+            }
+        }
+
+        // All fallible identity resolution is complete. No duplicate
+        // persistent index is needed: replace its representation once
+        // on promotion, then repair only retired/cut/entering routes.
+        if rebuild {
+            self.index.clear();
+            for (rank, source) in old.iter().enumerate() {
+                let key = native_route_word(old.identity(rank).expect("native source")).expect("representable source");
+                self.index.insert(source.read.id(), key);
+            }
+        }
+        for (id, key) in removed { self.index.remove(id, key); }
+        for (id, key) in added { self.index.insert(id, key); }
+        let mut position = 0;
+        plan.visit_ranges(|source, range| {
+            let end = position + range.len();
+            if matches!(source, SpliceSource::Retained) {
+                // Normal replay assigns fresh MouseIdentity values. The
+                // source owner survives, but its metadata must be refreshed.
+                old.refresh_range(range, &mut next[position..end], MountedScrollSource::refresh_from);
+            }
+            position = end;
+        });
+        let retired = owners.adopt(old, &mut entering);
+        debug_assert_eq!(old.len(), next.len());
+        debug_assert_eq!(self.index.len, next.len());
+        // Candidate observation is still required. A rejected/dense
+        // registration loses its cursor even if page adoption succeeds.
+        let complete = !registration.active || registration.observed == next.len();
+        let preserve_cursor = !rebuild && complete && registration.borrowing
+            && registration.cursor.is_some() && registration.cursor == self.cursor
+            && !registration.failed && registration.pending == 0;
+        if preserve_cursor {
+            self.dirty_states.extend_from_slice(&registration.dirty_states);
+            self.dirty_states.sort_unstable();
+            self.dirty_states.dedup();
+        }
+        let (exact, _) = registration.finish();
+        self.reset_frame_observation(old.len(), preserve_cursor);
+        self.exact_bindings = exact && complete;
+        self.index_authenticated = true;
+        drop(retired);
+        Some(())
     }
 
     #[cfg(test)]
@@ -794,14 +1124,14 @@ impl MountedScrollRouting {
     /// directory. Multiple reads of the same state may have different
     /// versions, so status is checked per occurrence, not per bucket.
     fn visit_dirty_states<'a>(
-        &mut self, sources: &'a [MountedScrollSource],
+        &mut self, sources: MountedSourceView<'a>,
         mut visit: impl FnMut(usize, &'a MountedScrollSource, StateReadStatus),
     ) {
         let index = &self.index;
         self.dirty_states.retain(|id| {
             let mut dirty = false;
-            for &ordinal in index.get(*id) {
-                let source = &sources[ordinal];
+            for &key in index.get(*id) {
+                let (ordinal, source) = sources.resolve_route(key).expect("authenticated mounted route");
                 let status = source.read.status();
                 if status != StateReadStatus::Unchanged {
                     dirty = true;
@@ -816,14 +1146,14 @@ impl MountedScrollRouting {
     /// or building a second dirty-index array. The order is unspecified;
     /// consumers requiring listener order sort only their actual hits.
     pub(super) fn visit_changed<'a>(
-        &mut self, sources: &'a [MountedScrollSource],
+        &mut self, sources: MountedSourceView<'a>,
         mut visit: impl FnMut(usize, &'a MountedScrollSource, StateReadStatus),
     ) {
         if sources.len() < Self::SPARSE_THRESHOLD {
             self.dirty_states.clear();
             self.validation.poll(
                 sources.iter().enumerate().map(|(index, source)| (index, &source.read)),
-                |index, status| visit(index, &sources[index], status),
+                |index, status| visit(index, sources.get(index).expect("mounted source"), status),
             );
             return;
         }
@@ -854,8 +1184,8 @@ impl MountedScrollRouting {
         // every occurrence before projecting dirty identities.
         if !self.index_authenticated && !self.index.is_empty() {
             let dirty = &mut self.dirty_states;
-            let valid = self.index.len == sources.len() && self.index.iter().all(|(id, index)| {
-                let Some(source) = sources.get(index) else { return false; };
+            let valid = self.index.len == sources.len() && self.index.iter().all(|(id, key)| {
+                let Some((_, source)) = sources.resolve_route(key) else { return false; };
                 if source.read.id() != id { return false; }
                 if !source.unchanged() && dirty.last() != Some(&id) { dirty.push(id); }
                 true
@@ -876,7 +1206,7 @@ impl MountedScrollRouting {
         let build = self.index.is_empty();
         for (ordinal, source) in sources.iter().enumerate() {
             let id = source.read.id();
-            if build { self.index.append(id, ordinal); }
+            if build { self.index.insert(id, sources.route_key(ordinal).expect("representable mounted identity")); }
             let status = source.read.status();
             if status != StateReadStatus::Unchanged {
                 if self.dirty_states.last() != Some(&id) {
@@ -894,7 +1224,7 @@ impl MountedScrollRouting {
     #[cfg(test)]
     fn changed_indices(&mut self, sources: &[MountedScrollSource]) -> SmallVec<[usize; 4]> {
         let mut dirty = SmallVec::new();
-        self.visit_changed(sources, |ordinal, _, _| dirty.push(ordinal));
+        self.visit_changed(MountedSourceView::Compact(sources), |ordinal, _, _| dirty.push(ordinal));
         dirty.sort_unstable();
         dirty
     }
@@ -903,16 +1233,16 @@ impl MountedScrollRouting {
 /// Locate a source range using the owning callback directory. Multiple
 /// states can share one callback; lower bounds preserve every occurrence.
 pub(super) fn mounted_source_range(
-    sources: &[MountedScrollSource], mouse: &MouseListenerStore,
+    sources: MountedSourceView<'_>, mouse: &MouseListenerStore,
     listeners: std::ops::Range<usize>,
 ) -> Option<std::ops::Range<usize>> {
     if listeners.start > listeners.end || listeners.end > mouse.len() { return None; }
-    fn lower(sources: &[MountedScrollSource], mouse: &MouseListenerStore, rank: usize) -> Option<usize> {
+    fn lower(sources: MountedSourceView<'_>, mouse: &MouseListenerStore, rank: usize) -> Option<usize> {
         let mut lo = 0;
         let mut hi = sources.len();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if sources[mid].listener_position(mouse)? < rank { lo = mid + 1; }
+            if sources.get(mid)?.listener_position(mouse)? < rank { lo = mid + 1; }
             else { hi = mid; }
         }
         Some(lo)
@@ -925,7 +1255,7 @@ pub(super) fn mounted_source_range(
 /// Ordinary replay creates new callback occurrences (unlike structural
 /// adoption). Rebind only the carried source records to those identities.
 pub(super) fn replay_scroll_sources(
-    source: &[MountedScrollSource], old_mouse: &MouseListenerStore,
+    source: MountedSourceView<'_>, old_mouse: &MouseListenerStore,
     target: &mut Vec<MountedScrollSource>, new_mouse: &mut MouseListenerStore,
     listeners: std::ops::Range<usize>,
 ) {
@@ -936,7 +1266,7 @@ pub(super) fn replay_scroll_sources(
     // Ordinary share allocates one contiguous run of fresh occurrences,
     // including page cuts. Reserve its first identity before sharing.
     let first = new_mouse.next_occurrence();
-    target.extend(source[range].iter().map(|entry| {
+    target.extend(source.range(range).map(|entry| {
         let old = entry.listener_position(old_mouse).expect("committed mounted listener");
         let identity = first.advance(old - listeners.start);
         MountedScrollSource { listener: MountedListener::Native(identity),
@@ -967,7 +1297,7 @@ impl Window {
     pub(super) fn changed_mounted_scroll_sources(&self) -> SmallVec<[(usize, &MountedScrollSource); 4]> {
         let sources = &self.rendered_frame.mounted_scroll_sources;
         let mut changed = SmallVec::new();
-        self.mounted_scroll_routing.borrow_mut().visit_changed(sources, |index, source, _| {
+        self.mounted_scroll_routing.borrow_mut().visit_changed(sources.view(), |index, source, _| {
             changed.push((index, source));
         });
         changed.sort_unstable_by_key(|(index, _)| *index);
@@ -984,9 +1314,9 @@ impl Window {
             listener, owner, version,
         ));
         let previous = self.mounted_scroll_routing.get_mut()
-            .reusable_routes(&self.rendered_frame.mounted_scroll_sources);
+            .reusable_routes(self.rendered_frame.mounted_scroll_sources.view());
         frame.mounted_scroll_registration.appended_with_previous(
-            &mut frame.mounted_scroll_sources, start, previous,
+            frame.mounted_scroll_sources.compact_mut(), start, previous,
         );
     }
 
@@ -1014,7 +1344,7 @@ impl Window {
         {
             let sources = &self.rendered_frame.mounted_scroll_sources;
             let mut routing = self.mounted_scroll_routing.borrow_mut();
-            routing.visit_changed(sources, |ordinal, source, status| {
+            routing.visit_changed(sources.view(), |ordinal, source, status| {
                 if status != StateReadStatus::Changed { return; }
                 if let Some((first, _)) = scrolled.iter_mut().find(|(_, owner)| *owner == source.owner) {
                     *first = (*first).min(ordinal);
@@ -1183,7 +1513,7 @@ mod tests {
         let mut candidate = Vec::new();
         let mut registration = MountedScrollRegistration::default();
         for (index, source) in old.iter().enumerate() {
-            let previous = routing.reusable_routes(&old);
+            let previous = routing.reusable_routes(MountedSourceView::Compact(&old));
             // A capture may precede its listener, including a duplicate
             // state whose later occurrence already exists in the old index.
             registration.claim_with_previous(&mut candidate, source.owner, Some(&source.read),
@@ -1208,7 +1538,7 @@ mod tests {
         // Abandoning a speculative frame must not touch the committed
         // route directory or mutation cursor.
         let mut abandoned = candidate.clone();
-        let previous = routing.reusable_routes(&candidate);
+        let previous = routing.reusable_routes(MountedSourceView::Compact(&candidate));
         registration.appended_with_previous(&mut abandoned, 0, previous);
         let read = abandoned[0].read.clone();
         registration.claim_with_previous(&mut abandoned, owner, Some(&read),
@@ -1225,7 +1555,7 @@ mod tests {
         next: &mut [MountedScrollSource],
     ) -> MountedScrollRegistration {
         let mut registration = MountedScrollRegistration::default();
-        let previous = routing.reusable_routes(old);
+        let previous = routing.reusable_routes(MountedSourceView::Compact(old));
         registration.appended_with_previous(next, 0, previous);
         if let Some(source) = next.first() {
             let owner = source.owner;
@@ -1235,6 +1565,176 @@ mod tests {
             );
         }
         registration
+    }
+
+    fn storage_dirty(routing: &mut MountedScrollRouting, storage: &MountedSourceStorage) -> Vec<usize> {
+        let mut dirty = Vec::new();
+        routing.visit_changed(storage.view(), |rank, _, _| dirty.push(rank));
+        dirty.sort_unstable();
+        dirty
+    }
+
+    fn storage_registration(routing: &MountedScrollRouting, old: &MountedSourceStorage,
+        next: &mut MountedSourceStorage) -> MountedScrollRegistration
+    {
+        let previous = routing.reusable_routes(old.view());
+        let sources = next.compact_mut();
+        let mut registration = MountedScrollRegistration::default();
+        registration.appended_with_previous(sources, 0, previous);
+        if let Some(source) = sources.first() {
+            let owner = source.owner;
+            let read = source.read.clone();
+            registration.claim_with_previous(sources, owner, Some(&read), MountedScrollBinding::Row(0), previous);
+        }
+        registration
+    }
+
+    #[test]
+    fn mounted_native_source_pages_adopt_middle_gaps_and_keep_stable_routes() {
+        if usize::BITS < 64 { return; }
+        let states: Vec<_> = (0..520).map(|_| StateVersion::placement()).collect();
+        let owner = EntityId::from(1);
+        let build = |ids: &[usize]| MountedSourceStorage::Compact(ids.iter().enumerate()
+            .map(|(rank, &id)| MountedScrollSource::new(rank, owner, &states[id])).collect());
+        let ids: Vec<_> = (0..512).collect();
+        let mut old = build(&ids);
+        let mut routing = MountedScrollRouting::default();
+        assert!(storage_dirty(&mut routing, &old).is_empty());
+
+        let mut first_ids = ids.clone();
+        first_ids.insert(37, 512);
+        let mut first = build(&first_ids);
+        let mut registration = storage_registration(&routing, &old, &mut first);
+        routing.commit_source_storage(&mut first, &mut registration, &mut old);
+        assert!(first.view().paged());
+        assert!(!old.view().paged());
+        assert_eq!(routing.index.len, first.len());
+        let stable_rank = 401;
+        let stable_id = first.view().route_key(stable_rank).unwrap();
+        let stable_ptr = &first[stable_rank] as *const MountedScrollSource;
+        let stable_state = first[stable_rank].read.id();
+        let cut_id = first.view().route_key(70).unwrap();
+
+        // Insertion and deletion in separated pages. Neither the stable
+        // suffix allocation nor its route key may be recreated.
+        let mut second_ids = first_ids.clone();
+        second_ids.insert(69, 513);
+        second_ids.remove(181);
+        let mut second = build(&second_ids);
+        let mut registration = storage_registration(&routing, &first, &mut second);
+        routing.commit_source_storage(&mut second, &mut registration, &mut first);
+        assert!(second.view().paged());
+        assert_eq!(second.view().route_key(stable_rank), Some(stable_id));
+        assert_eq!(&second[stable_rank] as *const MountedScrollSource, stable_ptr);
+        assert_eq!(routing.index.get(stable_state), &[stable_id]);
+        assert!(second.view().resolve_route(cut_id).is_none());
+        for (rank, &id) in second_ids.iter().enumerate() {
+            assert_eq!(second[rank].read.id(), StateRead::new(&states[id]).id());
+            let word = second.view().route_key(rank).unwrap();
+            assert!(routing.index.get(second[rank].read.id()).contains(&word));
+            assert_eq!(second.view().resolve_route(word).map(|(rank, _)| rank), Some(rank));
+            assert_eq!(second[rank].listener, MountedListener::Fixture(rank));
+        }
+        states[400].bump();
+        states[513].bump();
+        assert_eq!(storage_dirty(&mut routing, &second), vec![69, stable_rank]);
+        // A subsequent stable build keeps the same native identity.
+        let mut third = build(&second_ids);
+        let mut registration = storage_registration(&routing, &second, &mut third);
+        routing.commit_source_storage(&mut third, &mut registration, &mut second);
+        assert!(third.view().paged());
+        assert_eq!(third.view().route_key(stable_rank), Some(stable_id));
+        assert_eq!(&third[stable_rank] as *const MountedScrollSource, stable_ptr);
+        assert!(storage_dirty(&mut routing, &third).is_empty());
+    }
+
+    #[test]
+    fn mounted_native_routes_preserve_shared_snapshot_versions_and_compact_fallback() {
+        if usize::BITS < 64 { return; }
+        let states: Vec<_> = (0..260).map(|_| StateVersion::placement()).collect();
+        let owner = EntityId::from(1);
+        let mut old = MountedSourceStorage::Compact((0..256).map(|rank|
+            MountedScrollSource::new(rank, owner, &states[rank])).collect());
+        let mut routing = MountedScrollRouting::default();
+        assert!(storage_dirty(&mut routing, &old).is_empty());
+        let mut next = MountedSourceStorage::Compact(old.iter().cloned().collect());
+        next.compact_mut().insert(33, MountedScrollSource::new(33, EntityId::from(2), &states[201]));
+        let mut registration = storage_registration(&routing, &old, &mut next);
+        routing.commit_source_storage(&mut next, &mut registration, &mut old);
+        assert!(next.view().paged());
+        assert_eq!(routing.index.get(StateRead::new(&states[201]).id()).len(), 2);
+        states[201].bump();
+        assert_eq!(storage_dirty(&mut routing, &next), vec![33, 202]);
+        next[33].acknowledge(&states[201]);
+        assert_eq!(storage_dirty(&mut routing, &next), vec![202]);
+
+        // Dense reorder cannot adopt bounded gaps. Drop native routing,
+        // then construct ordinal coverage for the actual compact frame.
+        let mut dense = MountedSourceStorage::Compact(next.iter().rev().cloned().collect());
+        let mut registration = storage_registration(&routing, &next, &mut dense);
+        routing.commit_source_storage(&mut dense, &mut registration, &mut next);
+        assert!(!dense.view().paged());
+        assert_eq!(storage_dirty(&mut routing, &dense), vec![54]);
+        assert_eq!(routing.index.get(StateRead::new(&states[201]).id()), &[54, 223]);
+        next.clear();
+        assert!(next.is_empty() && !next.view().paged());
+
+        let mut small = MountedSourceStorage::Compact(dense.iter().take(2).cloned().collect());
+        let mut registration = storage_registration(&routing, &dense, &mut small);
+        routing.commit_source_storage(&mut small, &mut registration, &mut dense);
+        assert!(!small.view().paged());
+        assert!(routing.index.is_empty());
+    }
+
+    #[test]
+    fn mounted_native_dense_shared_buckets_bound_build_projection() {
+        if usize::BITS < 64 { return; }
+        let states: Vec<_> = (0..260).map(|_| StateVersion::placement()).collect();
+        let mut old = MountedSourceStorage::Compact((0..256).map(|rank| {
+            let state = if (100..164).contains(&rank) { 100 } else { rank };
+            MountedScrollSource::new(rank, EntityId::from(rank as u64 + 1), &states[state])
+        }).collect());
+        let mut routing = MountedScrollRouting::default();
+        assert!(storage_dirty(&mut routing, &old).is_empty());
+        let mut next = MountedSourceStorage::Compact(old.iter().cloned().collect());
+        next.compact_mut().insert(35, MountedScrollSource::new(35, EntityId::from(999), &states[256]));
+        let mut registration = storage_registration(&routing, &old, &mut next);
+        routing.commit_source_storage(&mut next, &mut registration, &mut old);
+        assert!(next.view().paged());
+        let state_id = StateRead::new(&states[100]).id();
+        assert_eq!(routing.index.get(state_id).len(), 64);
+        states[100].bump();
+        assert_eq!(storage_dirty(&mut routing, &next), (101..165).collect::<Vec<_>>());
+        let stable_routes = routing.index.get(state_id).to_vec();
+
+        // The shared bucket is too large for per-observation native
+        // projection. Build registration materializes once, while
+        // publication still adopts the same physical pages and routes.
+        let mut stable = MountedSourceStorage::Compact(next.iter().cloned().collect());
+        for rank in (101..165).step_by(2) { stable[rank].acknowledge(&states[100]); }
+        let mut registration = storage_registration(&routing, &next, &mut stable);
+        assert!(!registration.borrowing);
+        routing.commit_source_storage(&mut stable, &mut registration, &mut next);
+        assert!(stable.view().paged());
+        assert_eq!(routing.index.get(state_id), stable_routes.as_slice());
+        assert_eq!(storage_dirty(&mut routing, &stable), (102..165).step_by(2).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn mounted_compact_tail_growth_does_not_promote_source_storage() {
+        let states: Vec<_> = (0..130).map(|_| StateVersion::placement()).collect();
+        let owner = EntityId::from(1);
+        let mut old = MountedSourceStorage::Compact(states[..128].iter().enumerate()
+            .map(|(rank, state)| MountedScrollSource::new(rank, owner, state)).collect());
+        let mut routing = MountedScrollRouting::default();
+        assert!(storage_dirty(&mut routing, &old).is_empty());
+        let mut next = MountedSourceStorage::Compact(states.iter().enumerate()
+            .map(|(rank, state)| MountedScrollSource::new(rank, owner, state)).collect());
+        let mut registration = storage_registration(&routing, &old, &mut next);
+        routing.commit_source_storage(&mut next, &mut registration, &mut old);
+        assert!(!next.view().paged());
+        assert!(routing.index_authenticated);
+        assert_eq!(routing.index.get(StateRead::new(&states[129]).id()), &[129]);
     }
 
     #[test]
@@ -1424,7 +1924,7 @@ mod tests {
             let state = &states[if index == 20 { 19 } else { index }];
             let owner = if index == 20 { EntityId::from(2) } else { owner };
             let read = StateRead::new(state);
-            let previous = routing.reusable_routes(&old);
+            let previous = routing.reusable_routes(MountedSourceView::Compact(&old));
             registration.claim_with_previous(&mut next, owner, Some(&read),
                 MountedScrollBinding::Row(index as u64), previous);
             next.push(MountedScrollSource::new(index, owner, state));
@@ -1453,7 +1953,7 @@ mod tests {
 
         let mut registration = MountedScrollRegistration::default();
         let mut next = old[..28].to_vec();
-        let previous = routing.reusable_routes(&old);
+        let previous = routing.reusable_routes(MountedSourceView::Compact(&old));
         registration.appended_with_previous(&mut next, 0, previous);
         let read = next[0].read.clone();
         registration.claim_with_previous(&mut next, owner, Some(&read),
@@ -1509,7 +2009,7 @@ mod tests {
             let state = match index { 4 => 12, 12 => 4, 32 => 7, 33 => 33, _ => index };
             let source_owner = if index == 32 { EntityId::from(2) } else { owner };
             let read = StateRead::new(&states[state]);
-            let previous = routing.reusable_routes(&old);
+            let previous = routing.reusable_routes(MountedSourceView::Compact(&old));
             registration.claim_with_previous(&mut next, source_owner, Some(&read),
                 MountedScrollBinding::Row(index as u64), previous);
             next.push(MountedScrollSource::new(index, source_owner, &states[state]));
@@ -1543,7 +2043,7 @@ mod tests {
         let mut registration = MountedScrollRegistration::default();
         for index in 0..32 {
             let state = &states[(index + 1) % 32];
-            let previous = routing.reusable_routes(&old);
+            let previous = routing.reusable_routes(MountedSourceView::Compact(&old));
             registration.claim_with_previous(&mut next, owner, Some(&StateRead::new(state)),
                 MountedScrollBinding::Row(index as u64), previous);
             next.push(MountedScrollSource::new(index, owner, state));
@@ -1771,8 +2271,8 @@ mod tests {
             old.push(MouseListener::new::<MouseDownEvent>(Box::new(|_, _, _, _| {})));
         }
         old.freeze();
-        assert_eq!(mounted_source_range(&sources, &old, 20..30), Some(1..1));
-        assert_eq!(mounted_source_range(&sources, &old, 40..41), Some(1..3));
+        assert_eq!(mounted_source_range(MountedSourceView::Compact(&sources), &old, 20..30), Some(1..1));
+        assert_eq!(mounted_source_range(MountedSourceView::Compact(&sources), &old, 40..41), Some(1..3));
 
         let mut next = MouseListenerStore::default();
         next.share_boundary(&old, 0..20);
@@ -1781,14 +2281,14 @@ mod tests {
         next.freeze();
         assert_eq!(sources.iter().map(|source| source.listener_position(&next)).collect::<Vec<_>>(),
             vec![Some(0), Some(35), Some(35), Some(95)]);
-        assert_eq!(mounted_source_range(&sources, &next, 35..36), Some(1..3));
+        assert_eq!(mounted_source_range(MountedSourceView::Compact(&sources), &next, 35..36), Some(1..3));
 
         // Normal replay owns fresh callback identities, including a
         // replay of a span already present in the same target store.
         let mut replayed_mouse = MouseListenerStore::default();
         let mut replayed = Vec::new();
         for _ in 0..2 {
-            replay_scroll_sources(&sources, &next, &mut replayed, &mut replayed_mouse, 35..36);
+            replay_scroll_sources(MountedSourceView::Compact(&sources), &next, &mut replayed, &mut replayed_mouse, 35..36);
             replayed_mouse.share(&next, 35..36);
         }
         assert_eq!(replayed.len(), 4);

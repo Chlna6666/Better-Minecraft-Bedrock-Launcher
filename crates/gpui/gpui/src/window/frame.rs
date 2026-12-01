@@ -148,7 +148,7 @@ pub(crate) struct Frame {
     // Tombstones cancel speculative layout-state replay without shifting frame ranges.
     pub(super) accessed_element_states: state_access::StateAccessLog,
     pub(crate) mouse_listeners: MouseListenerStore,
-    pub(super) mounted_scroll_sources: Vec<super::scroll_dependencies::MountedScrollSource>,
+    pub(super) mounted_scroll_sources: super::scroll_dependencies::MountedSourceStorage,
     pub(super) mounted_scroll_registration: super::scroll_dependencies::MountedScrollRegistration,
     /// Whether the completed frame contains an application listener that needs every MouseMove
     /// sample, even when the hit-test result did not change. Computed once when the frame finishes
@@ -1025,7 +1025,7 @@ impl BoundaryCallbackCandidate<'_> {
         if !old.mounted_scroll_sources.is_empty() {
             for edit in &mouse_plan.edits {
                 if !edit.old.is_empty() && !super::scroll_dependencies::mounted_source_range(
-                    &old.mounted_scroll_sources, &old.mouse_listeners, edit.old.clone(),
+                    old.mounted_scroll_sources.view(), &old.mouse_listeners, edit.old.clone(),
                 )?.is_empty() { return None; }
             }
         }
@@ -1243,7 +1243,7 @@ impl Frame {
             window_active: false,
             accessed_element_states: state_access::StateAccessLog::default(),
             mouse_listeners: MouseListenerStore::default(),
-            mounted_scroll_sources: Vec::new(),
+            mounted_scroll_sources: Default::default(),
             mounted_scroll_registration: Default::default(),
             has_continuous_mouse_move_listener: false,
             dispatch_tree,
@@ -1600,11 +1600,11 @@ impl Frame {
         {
             self.mouse_listeners.shrink_to(FRAME_MIN_RETAINED_CAPACITY);
         }
-        trim_frame_vec_capacity(
-            &mut self.mounted_scroll_sources,
-            FRAME_MIN_RETAINED_CAPACITY,
-            FRAME_IDLE_TRIM_WATERMARK_MULTIPLIER,
-        );
+        if self.mounted_scroll_sources.capacity() > FRAME_MIN_RETAINED_CAPACITY
+            .max(self.mounted_scroll_sources.len()).saturating_mul(FRAME_IDLE_TRIM_WATERMARK_MULTIPLIER)
+        {
+            self.mounted_scroll_sources.shrink_to(FRAME_MIN_RETAINED_CAPACITY);
+        }
         trim_frame_vec_capacity(
             &mut self.layer_inputs,
             FRAME_MIN_RETAINED_CAPACITY,
@@ -1895,7 +1895,7 @@ mod publication_tests {
         assert!(BoundaryCallbackCandidate::prepare(&old, &replacement, &mouse, &empty).is_none());
         replacement.mounted_scroll_sources.clear();
 
-        let allocation = old.mounted_scroll_sources.as_ptr();
+        let allocation = &old.mounted_scroll_sources[0] as *const _;
         let capacity = old.mounted_scroll_sources.capacity();
         states[0].bump();
         states[1].bump();
@@ -1915,7 +1915,7 @@ mod publication_tests {
         assert_eq!(candidate.callbacks.mounted_reads.len(), 1);
         assert!(old.mounted_scroll_sources.iter().all(|source| !source.unchanged()));
         let retired = candidate.adopt(&mut old, &mut replacement).unwrap();
-        assert_eq!(old.mounted_scroll_sources.as_ptr(), allocation);
+        assert_eq!(&old.mounted_scroll_sources[0] as *const _, allocation);
         assert_eq!(old.mounted_scroll_sources.capacity(), capacity);
         assert_eq!(old.mounted_scroll_sources[0].listener_position(&old.mouse_listeners), Some(7));
         assert_eq!(old.mounted_scroll_sources[1].listener_position(&old.mouse_listeners), Some(17));

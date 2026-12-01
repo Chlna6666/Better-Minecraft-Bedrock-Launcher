@@ -467,14 +467,14 @@ impl Window {
         }
         let mounted_start = self.next_frame.mounted_scroll_sources.len();
         super::scroll_dependencies::replay_scroll_sources(
-            &self.rendered_frame.mounted_scroll_sources, &self.rendered_frame.mouse_listeners,
-            &mut self.next_frame.mounted_scroll_sources, &mut self.next_frame.mouse_listeners,
+            self.rendered_frame.mounted_scroll_sources.view(), &self.rendered_frame.mouse_listeners,
+            self.next_frame.mounted_scroll_sources.compact_mut(), &mut self.next_frame.mouse_listeners,
             range.start.mouse_listeners_index..range.end.mouse_listeners_index,
         );
         let previous = self.mounted_scroll_routing.get_mut()
-            .reusable_routes(&self.rendered_frame.mounted_scroll_sources);
+            .reusable_routes(self.rendered_frame.mounted_scroll_sources.view());
         self.next_frame.mounted_scroll_registration.appended_with_previous(
-            &mut self.next_frame.mounted_scroll_sources, mounted_start, previous,
+            self.next_frame.mounted_scroll_sources.compact_mut(), mounted_start, previous,
         );
         self.next_frame.mouse_listeners.share(
             &self.rendered_frame.mouse_listeners,
