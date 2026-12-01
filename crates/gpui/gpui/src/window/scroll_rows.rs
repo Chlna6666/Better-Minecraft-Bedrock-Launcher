@@ -52,7 +52,8 @@ enum RowPlacementSource {
 
 /// The factory owns captures independently of the short-lived list element.
 /// No AnyElement, element arena, or mutable App borrow survives publication.
-/// Only the existing buffered independent-row domain can retain a builder.
+/// Buffered placement and certified visible Entity row domains can retain
+/// a builder, including visible domains rebuilt by scoped notifications.
 #[derive(Clone)]
 #[allow(dead_code)] // Boundary execution must restore these native scopes.
 struct UniformRowBuilder {
@@ -3824,9 +3825,20 @@ impl Window {
         row_mask: crate::ContentMask<Pixels>,
     ) {
         let Some(binding) = plan.row_placement.as_mut() else { return; };
-        if !plan.allow_reuse || !plan.placement_only
-            || (!binding.buffered() && !(experimental_row_boundary_enabled()
-                && binding.row_revision.is_some() && binding.measurement().is_none()))
+        // Buffered builders still require placement-only admission. A
+        // versioned, fixed-height visible Entity domain also needs a fresh
+        // builder after scoped content draws: stable placement commits do
+        // not traverse the list and cannot recover a discarded factory.
+        // bind_uniform_row_placement has already authenticated the visible
+        // capture domain; remember_row_placement certifies the new markers
+        // and parent identities before retaining the factory.
+        if !plan.allow_reuse
+            || if binding.buffered() {
+                !plan.placement_only
+            } else {
+                !(experimental_row_boundary_enabled()
+                    && binding.row_revision.is_some() && binding.measurement().is_none())
+            }
         {
             return;
         }
@@ -4705,6 +4717,10 @@ mod scoped_row_tests {
             assert!(window.rendered_frame.dispatch_tree.has_view_route(second_id));
             assert!(window.rendered_frame.view_retention_records.iter().any(|slot|
                 slot.owner == second_id && slot.record.is_none()));
+            let binding = window.rendered_frame.scroll_rows.row_placements.values()
+                .next().expect("scoped notification retains row placement");
+            assert!(!binding.buffered());
+            assert!(binding.builder.is_some(), "scoped notification must publish a fresh visible row builder");
             assert!(window.test_present().is_accepted());
         });
 
@@ -4720,6 +4736,10 @@ mod scoped_row_tests {
             assert!(!window.invalidator.is_dirty(), "sibling notification frame must be committed");
             assert!(counts[1].get() > before.1);
             assert!(window.rendered_frame.retained_scene_index.contains_key(&second_id));
+            let binding = window.rendered_frame.scroll_rows.row_placements.values()
+                .next().expect("second notification retains row placement");
+            assert!(!binding.buffered());
+            assert!(binding.builder.is_some(), "sibling notification must retain boundary capability");
             assert!(window.test_present().is_accepted());
         });
 
@@ -4742,6 +4762,7 @@ mod scoped_row_tests {
             assert!(binding.row_revision.is_some());
             assert!(!binding.buffered());
             assert_eq!(binding.visible, binding.captured);
+            assert!(binding.builder.is_some(), "warm visible domain must own its builder");
             let before = counts.iter().map(|count| count.get()).collect::<Vec<_>>();
             let root_before = roots.get();
             window.dispatch_event(wheel(-1.), app);
@@ -4757,9 +4778,13 @@ mod scoped_row_tests {
             let previous = binding.captured.clone();
             let kept = previous.start + 1;
             let source = window.rendered_frame.scroll_rows.rows[&(key, kept)].content.clone();
+            assert!(binding.builder.is_some(), "stable placement must preserve the builder");
             window.dispatch_event(wheel(-24.), app);
-            let membership = window.rendered_frame.scroll_rows.row_placements[&key]
-                .boundary_membership().expect("independent visible leaf boundary");
+            let binding = &window.rendered_frame.scroll_rows.row_placements[&key];
+            assert!(binding.builder.is_some(), "wheel must preserve the committed builder until publication");
+            let (_, _, visible) = binding.sample_uniform().expect("valid uniform scroll sample");
+            assert_ne!(visible, binding.captured, "wheel must cross the visible membership");
+            let membership = binding.boundary_membership().expect("independent visible leaf boundary");
             let entered: Vec<_> = membership.delta.entered.iter().cloned().flatten().collect();
             let exited: Vec<_> = membership.delta.exited.iter().cloned().flatten().collect();
             assert!(!entered.is_empty() && !exited.is_empty());
