@@ -450,6 +450,16 @@ fn full_frame_scaling() {
     run_scaling(samples, WARMUP);
 }
 
+// Exercise reset/re-admission after a successful single- and multi-list
+// publication, not just a fresh window's first boundary. Keep the full
+// benchmark's sample count and assertions unchanged.
+#[test]
+fn repeated_boundary_lifecycle() {
+    for height in [24., 4., 1.] {
+        row_frames(height, 1, 2);
+    }
+}
+
 // CI verifies the actual benchmark fixture without pretending that one
 // sample on a shared runner establishes a performance baseline.
 #[test]

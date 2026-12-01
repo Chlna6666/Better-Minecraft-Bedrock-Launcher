@@ -1238,14 +1238,35 @@ impl TaffyLayoutEngine {
         );
         // Keep the lazy conversion monomorphized. Boxing this closure allocated
         // for every request, including the fingerprint-hit path that never calls it.
-        // Never overwrite a committed slot (including lingering offscreen
-        // slots) during the append-only transaction. Materialize a transient
-        // instead and reject the candidate after normal lifecycle execution.
-        let owner = if let Some(boundary) = self.detached_boundary.as_mut() {
-            if owner.is_some_and(|key| self.persistent_nodes.contains_key(&key)) {
-                boundary.rejected = true;
+        // Ordinary full frames can leave a previously visible row's key
+        // in the offscreen cache. That cache is not committed ownership:
+        // begin_detached_boundary certifies that every committed claim is
+        // active. Evict only an isolated, older, unclaimed cached leaf
+        // before creating its new native claim. No surviving parent or
+        // child may be modified, and the old ID is never reused in place.
+        // On cancellation only this optional cache entry stays evicted;
+        // all committed claims and native nodes remain intact.
+        let owner = if self.detached_boundary.is_some()
+            && let Some(key) = owner
+            && let Some(node) = self.persistent_nodes.get(&key)
+        {
+            let id = node.id;
+            if lingers && node.lingers && node.offscreen
+                && node.claimed_in_frame != self.request_frame
+                && node.claimed_in_frame != self.request_frame.wrapping_sub(1)
+                && self.taffy.parent(id.into()).is_none()
+                && self.taffy.child_count(id.into()) == 0
+            {
+                self.persistent_nodes.remove(&key);
+                self.computed_layouts.remove(&id);
+                self.remove_native_node(id);
+                owner
+            } else {
+                // Active ownership and connected cached subtrees still
+                // require a different transaction proof.
+                self.detached_boundary.as_mut().expect("active detached boundary").rejected = true;
                 None
-            } else { owner }
+            }
         } else { owner };
         let Some(key) = owner else {
             let style = build_style();
@@ -2259,6 +2280,78 @@ mod tests {
         assert_eq!(engine.taffy.total_node_count(), 1);
         assert_eq!(engine.persistent_nodes[&owner(&key)].id, root);
         assert!(engine.try_keep_detached_row_claims(&LayoutClaimBlocks::prepaint(0..1), root).is_some());
+    }
+
+    #[test]
+    fn detached_boundary_reclaims_only_isolated_offscreen_leaf_keys() {
+        let mut engine = TaffyLayoutEngine::new();
+        let stable_key = owner(&list_id());
+        let returning_key = owner(&row_id(1));
+        let cancelled_key = owner(&row_id(2));
+        let old = engine.request_layout(Some(returning_key), true, Style::default(), crate::px(16.), 1., &[]);
+        let cancelled = engine.request_layout(Some(cancelled_key), true, Style::default(), crate::px(16.), 1., &[]);
+        let stable = engine.request_layout(Some(stable_key), false, Style::default(), crate::px(16.), 1., &[]);
+        engine.clear();
+        assert_eq!(engine.request_layout(Some(stable_key), false, Style::default(), crate::px(16.), 1., &[]), stable);
+        engine.clear();
+        assert!(engine.persistent_nodes[&returning_key].offscreen);
+        assert!(engine.persistent_nodes[&cancelled_key].offscreen);
+        let committed = engine.committed_claim_log.clone();
+        let epoch = engine.request_frame;
+        assert_eq!(engine.begin_detached_boundary(&[]), Some(1));
+        let candidate = engine.request_layout(Some(cancelled_key), true, Style::default(), crate::px(16.), 1., &[]);
+        assert_ne!(candidate, cancelled);
+        assert_eq!(engine.claim_log_len(), 1);
+        assert!(engine.capture_detached_row_range(0..1).is_some());
+        assert!(engine.cancel_detached_boundary());
+        assert!(!engine.persistent_nodes.contains_key(&cancelled_key));
+        assert_eq!(engine.committed_claim_log, committed);
+        assert_eq!(engine.request_frame, epoch);
+        assert_eq!(engine.persistent_nodes[&stable_key].id, stable);
+        assert_eq!(engine.begin_detached_boundary(&[]), Some(1));
+        let entering = engine.request_layout(Some(returning_key), true, Style::default(), crate::px(16.), 1., &[]);
+        assert_ne!(entering, old);
+        let (root, local) = engine.capture_detached_row_range(0..1).unwrap();
+        assert_eq!(root, entering);
+        let claims = engine.detached_boundary_row_claims(root, &local).unwrap();
+        assert_eq!(claims.prepaint_blocks(), &[1..2]);
+        engine.commit_detached_boundary().unwrap();
+        assert_eq!(engine.request_frame, epoch);
+        assert_eq!(engine.committed_claim_log[0], committed[0]);
+        assert_eq!(engine.committed_claim_log[1].unwrap().id, entering);
+        assert_eq!(engine.persistent_nodes[&stable_key].id, stable);
+        assert_eq!(engine.taffy.total_node_count(), 2);
+        assert!(engine.try_keep_retained(&LayoutClaimBlocks::request(0..1), stable).is_some());
+        assert!(engine.try_keep_detached_row_claims(&claims, entering).is_some());
+    }
+
+    #[test]
+    fn detached_boundary_rejects_connected_offscreen_keys_without_mutation() {
+        let mut engine = TaffyLayoutEngine::new();
+        let child_key = owner(&row_id(1));
+        let parent_key = owner(&row_id(2));
+        let stable_key = owner(&list_id());
+        let child = engine.request_layout(Some(child_key), true, Style::default(), crate::px(16.), 1., &[]);
+        let parent = engine.request_layout(Some(parent_key), true, Style::default(), crate::px(16.), 1., &[child]);
+        let stable = engine.request_layout(Some(stable_key), false, Style::default(), crate::px(16.), 1., &[]);
+        engine.clear();
+        assert_eq!(engine.request_layout(Some(stable_key), false, Style::default(), crate::px(16.), 1., &[]), stable);
+        engine.clear();
+        assert!(engine.persistent_nodes[&child_key].offscreen);
+        assert!(engine.persistent_nodes[&parent_key].offscreen);
+        assert_eq!(engine.layout_parent(child), Some(parent));
+        let committed = engine.committed_claim_log.clone();
+        engine.begin_detached_boundary(&[]).unwrap();
+        engine.request_layout(Some(child_key), true, Style::default(), crate::px(16.), 1., &[]);
+        engine.request_layout(Some(parent_key), true, Style::default(), crate::px(16.), 1., &[]);
+        assert_eq!(engine.claim_log_len(), 0);
+        assert!(engine.commit_detached_boundary().is_none());
+        assert!(engine.cancel_detached_boundary());
+        assert_eq!(engine.committed_claim_log, committed);
+        assert_eq!(engine.persistent_nodes[&child_key].id, child);
+        assert_eq!(engine.persistent_nodes[&parent_key].id, parent);
+        assert_eq!(engine.layout_parent(child), Some(parent));
+        assert_eq!(engine.taffy.total_node_count(), 3);
     }
 
     #[test]
