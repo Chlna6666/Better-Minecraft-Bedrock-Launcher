@@ -2,6 +2,7 @@ use crate::ui::theme::ThemeColors;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default)]
 pub struct Document {
@@ -20,6 +21,9 @@ pub enum Block {
     List {
         ordered: bool,
         items: Vec<Vec<Span>>,
+    },
+    Table {
+        rows: Vec<Vec<Vec<Span>>>,
     },
     CodeBlock {
         language: Option<String>,
@@ -43,10 +47,13 @@ impl Document {
     pub fn linearize(&self) -> Vec<Item> {
         let mut items = Vec::with_capacity(self.blocks.len());
         for (block, value) in self.blocks.iter().enumerate() {
-            if let Block::List { items: list, .. } = value {
-                items.extend((0..list.len()).map(|index| Item {
-                    block, list_item: Some(index),
-                }));
+            let count = match value {
+                Block::List { items, .. } => Some(items.len()),
+                Block::Table { rows } => Some(rows.len()),
+                _ => None,
+            };
+            if let Some(count) = count {
+                items.extend((0..count).map(|index| Item { block, list_item: Some(index) }));
             } else {
                 items.push(Item { block, list_item: None });
             }
@@ -85,6 +92,9 @@ struct ParseState {
     emphasis_depth: usize,
     strike_depth: usize,
     active_link: Option<String>,
+    table_rows: Vec<Vec<Vec<Span>>>,
+    table_row: Vec<Vec<Span>>,
+    table_cell: Option<Vec<Span>>,
 }
 
 pub fn parse_document(markdown: &str) -> Document {
@@ -131,6 +141,23 @@ fn normalize_update_metadata_lines(markdown: &str) -> String {
     normalized
 }
 
+/// Shared variable-height GPUI list renderer. Callers own the native ListState
+/// for the displayed document; rows borrow the immutable document by index.
+pub fn render_list(
+    document: Arc<Document>,
+    items: Arc<Vec<Item>>,
+    state: ListState,
+    colors: ThemeColors,
+    is_dark: bool,
+) -> impl IntoElement {
+    list(state, move |index, _window, _cx| {
+        items.get(index).map_or_else(
+            || div().into_any_element(),
+            |item| render_item(&document, *item, &colors, is_dark),
+        )
+    }).size_full()
+}
+
 pub fn render_document(
     document: &Document,
     colors: &ThemeColors,
@@ -147,6 +174,12 @@ pub fn render_document(
 
 fn start_tag(tag: Tag<'_>, state: &mut ParseState) {
     match tag {
+        Tag::Table(_) => {
+            state.table_rows.clear();
+            state.table_row.clear();
+        }
+        Tag::TableHead | Tag::TableRow => state.table_row.clear(),
+        Tag::TableCell => state.table_cell = Some(Vec::new()),
         Tag::Heading { level, .. } => {
             state.current_heading = Some((level as u8, Vec::new()));
         }
@@ -185,6 +218,19 @@ fn start_tag(tag: Tag<'_>, state: &mut ParseState) {
 
 fn end_tag(tag_end: TagEnd, state: &mut ParseState, blocks: &mut Vec<Block>) {
     match tag_end {
+        TagEnd::TableCell => {
+            state.table_row.push(state.table_cell.take().unwrap_or_default());
+        }
+        TagEnd::TableHead | TagEnd::TableRow => {
+            if !state.table_row.is_empty() {
+                state.table_rows.push(std::mem::take(&mut state.table_row));
+            }
+        }
+        TagEnd::Table => {
+            if !state.table_rows.is_empty() {
+                blocks.push(Block::Table { rows: std::mem::take(&mut state.table_rows) });
+            }
+        }
         TagEnd::Heading { .. } => {
             if let Some((level, spans)) = state.current_heading.take()
                 && !spans.is_empty()
@@ -317,6 +363,9 @@ fn append_spans_to_current_item(spans: Vec<Span>, state: &mut ParseState) {
 }
 
 fn active_spans_mut(state: &mut ParseState) -> Option<&mut Vec<Span>> {
+    if state.table_cell.is_some() {
+        return state.table_cell.as_mut();
+    }
     if let Some((_, spans)) = state.current_heading.as_mut() {
         return Some(spans);
     }
@@ -443,6 +492,12 @@ pub fn render_item(
                     )),
             )
             .into_any_element()
+        }
+        Block::Table { rows } => {
+            let Some(index) = item.list_item else { return div().into_any_element(); };
+            rows.get(index).map_or_else(|| div().into_any_element(), |row| {
+                render_table_row(row, index == 0, colors, is_dark).into_any_element()
+            })
         }
         Block::CodeBlock { language, code } => div()
             .w_full()
@@ -574,6 +629,9 @@ fn render_block(block: &Block, colors: &ThemeColors, is_dark: bool) -> AnyElemen
             }
             list.into_any_element()
         }
+        Block::Table { rows } => div().w_full().flex().flex_col()
+            .children(rows.iter().enumerate().map(|(index, row)| render_table_row(row, index == 0, colors, is_dark)))
+            .into_any_element(),
         Block::CodeBlock { language, code } => {
             render_code_block(language.as_deref(), code, colors, is_dark).into_any_element()
         }
@@ -583,6 +641,16 @@ fn render_block(block: &Block, colors: &ThemeColors, is_dark: bool) -> AnyElemen
             .bg(colors.border)
             .into_any_element(),
     }
+}
+
+fn render_table_row(row: &[Vec<Span>], header: bool, colors: &ThemeColors, is_dark: bool) -> Div {
+    div().w_full().flex().items_start()
+        .border_b_1().border_color(colors.border)
+        .when(header, |element| element.bg(Hsla { a: 0.06, ..colors.text_primary }))
+        .children(row.iter().map(|cell| {
+            div().flex_1().min_w(px(0.)).px(px(8.)).py(px(6.))
+                .child(render_inline_styled_text(cell, colors, px(13.), px(20.), header, is_dark, true))
+        }))
 }
 
 fn render_inline_styled_text(
@@ -784,7 +852,7 @@ fn soft_wrap_markdown_text(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::ui::components::markdown::{Block, parse_document};
+    use super::{Block, Item, parse_document};
 
     #[test]
     fn native_list_items_index_the_original_document() {
@@ -795,6 +863,17 @@ mod tests {
         assert_eq!(rows[1], Item { block: 1, list_item: Some(0) });
         assert_eq!(rows[2], Item { block: 1, list_item: Some(1) });
         assert_eq!(rows[3], Item { block: 2, list_item: None });
+    }
+
+    #[test]
+    fn table_rows_index_original_cells() {
+        let document = parse_document("| Name | Version |\n| --- | --- |\n| Mod | **1.0** |");
+        let Block::Table { rows } = &document.blocks[0] else { panic!("expected table"); };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0][0].text, "Name");
+        assert_eq!(rows[1][1][0].text, "1.0");
+        assert!(rows[1][1][0].style.bold);
+        assert_eq!(document.linearize().len(), 2);
     }
 
     #[test]

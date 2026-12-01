@@ -178,7 +178,7 @@ pub(super) fn load_readme(cx: &mut App, modal_request: u64, file: SharedString) 
         }
         if matches!(&state.levilauncher_readme, ModReadmeState::Loading)
             || (state.levilauncher_readme_file.as_ref() == Some(&file)
-                && matches!(&state.levilauncher_readme, ModReadmeState::Ready(_)))
+                && matches!(&state.levilauncher_readme, ModReadmeState::Ready { .. }))
         {
             return None;
         }
@@ -200,10 +200,11 @@ pub(super) fn load_readme(cx: &mut App, modal_request: u64, file: SharedString) 
                 anyhow::bail!("README exceeds the 512 KiB display limit");
             }
             let document = crate::ui::components::markdown::parse_document(&text);
-            if document.linearize().len() > 2048 {
+            let items = document.linearize();
+            if items.len() > 2048 {
                 anyhow::bail!("README exceeds the 2048 item display limit");
             }
-            Ok::<_, anyhow::Error>(std::sync::Arc::new(document))
+            Ok::<_, anyhow::Error>((std::sync::Arc::new(document), std::sync::Arc::new(items)))
         });
         let result = task.await;
         cx.update_global(|state: &mut DownloadPageState, _| {
@@ -214,7 +215,11 @@ pub(super) fn load_readme(cx: &mut App, modal_request: u64, file: SharedString) 
                 return;
             }
             state.levilauncher_readme = match result {
-                Ok(document) => ModReadmeState::Ready(document),
+                Ok((document, items)) => ModReadmeState::Ready {
+                    list_state: gpui::ListState::new(items.len(), gpui::ListAlignment::Top, gpui::px(120.)),
+                    document,
+                    items,
+                },
                 Err(error) => ModReadmeState::Error(SharedString::from(error.to_string())),
             };
         })?;

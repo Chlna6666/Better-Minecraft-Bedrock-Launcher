@@ -3,7 +3,7 @@ use crate::tasks::task_manager::{self, TaskSnapshot};
 use crate::ui::animation::repeating_linear_motion;
 use crate::ui::components::adaptive::{ModalSpec, WindowMetrics, modal_size};
 use crate::ui::components::markdown::{
-    Document, Item, render_item,
+    Document, Item, render_list,
 };
 use crate::ui::components::modal;
 use crate::ui::state::i18n::I18n;
@@ -12,7 +12,6 @@ use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
 use crate::utils::format_bytes::{format, per_second};
 use crate::utils::updater::ReleaseSummary;
 use gpui::AnimationExt;
-use gpui::list;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::sync::Arc;
@@ -121,15 +120,8 @@ impl Render for UpdateMarkdownView {
         let colors = self.colors;
         let is_dark = self.dark;
 
-        list(self.list_state.clone(), move |index, _window, _cx| {
-            if let Some(item) = items.get(index) {
-                render_item(&document, *item, &colors, is_dark)
-            } else {
-                div().into_any_element()
-            }
-        })
-        .size_full()
-        .into_any_element()
+        render_list(document, items, self.list_state.clone(), colors, is_dark)
+            .into_any_element()
     }
 }
 

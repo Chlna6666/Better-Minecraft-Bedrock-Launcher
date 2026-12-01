@@ -125,7 +125,11 @@ pub(crate) enum ModReadmeState {
     #[default]
     Idle,
     Loading,
-    Ready(Arc<crate::ui::components::markdown::Document>),
+    Ready {
+        document: Arc<crate::ui::components::markdown::Document>,
+        items: Arc<Vec<crate::ui::components::markdown::Item>>,
+        list_state: gpui::ListState,
+    },
     Error(SharedString),
 }
 
@@ -134,7 +138,7 @@ impl ModReadmeState {
         match self {
             Self::Idle => 0,
             Self::Loading => 1,
-            Self::Ready(_) => 2,
+            Self::Ready { .. } => 2,
             Self::Error(_) => 3,
         }
     }

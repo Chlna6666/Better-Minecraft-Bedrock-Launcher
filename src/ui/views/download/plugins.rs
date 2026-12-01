@@ -146,7 +146,7 @@ pub(super) fn render(
         .gap(px(8.))
         .p(px(12.));
     if registry.catalog.is_none() && registry.loading {
-        list = list.children((0..5).map(|_| super::loading::catalog_skeleton_row(colors)));
+        list = list.children((0..5).map(|_| crate::ui::components::skeleton::catalog_skeleton_row(colors)));
     } else if entries.is_empty() {
         let message = registry.error.as_ref().map_or_else(
             || t!("DownloadPage.plugins_empty"),

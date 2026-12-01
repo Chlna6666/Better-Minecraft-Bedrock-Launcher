@@ -343,9 +343,11 @@ mod levilamina_projection_tests {
         state.levilauncher_readme = ModReadmeState::Loading;
         let loading = phase_signature(&state);
         assert_ne!(idle, loading);
-        state.levilauncher_readme = ModReadmeState::Ready(std::sync::Arc::new(
-            crate::ui::components::markdown::Document::default(),
-        ));
+        state.levilauncher_readme = ModReadmeState::Ready {
+            document: std::sync::Arc::new(crate::ui::components::markdown::Document::default()),
+            items: std::sync::Arc::new(Vec::new()),
+            list_state: gpui::ListState::new(0, gpui::ListAlignment::Top, gpui::px(120.)),
+        };
         assert_ne!(loading, phase_signature(&state));
     }
 }

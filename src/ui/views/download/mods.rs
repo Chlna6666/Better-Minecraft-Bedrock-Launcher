@@ -202,7 +202,7 @@ fn catalog_row_shell(colors: &ThemeColors) -> Div {
 }
 
 fn render_loading_state(colors: &ThemeColors, state: &DownloadPageState, window_height: Pixels) -> Div {
-    use super::loading::{skeleton_count, skeleton_text, static_block};
+    use crate::ui::components::skeleton::{skeleton_count, skeleton_text, static_block};
     let count = skeleton_count(window_height, ROW_HEIGHT, state.levilauncher_page_size.max(1));
     let block = |width, height| static_block(px(width), px(height), px(4.), colors.text_secondary, 0.10);
     let column = |width, placeholder| div().w(px(width)).flex_none().flex().justify_end()
@@ -838,7 +838,8 @@ pub(super) fn render_detail_modal_content(
                 })));
         }
     }
-    if detail_state == ModDetailState::Ready && !mod_entry.readmes.is_empty() {
+    if detail_state == ModDetailState::Ready && !mod_entry.readmes.is_empty()
+        && state.levilauncher_readme_file.is_none() {
         overview = overview.child(modal_separator(colors))
             .child(render_readme(colors, state, mod_entry, request_id));
     }
@@ -943,8 +944,16 @@ pub(super) fn render_detail_modal_content(
     } else {
         sections.child(overview).child(separator).child(configuration)
     };
-    let body = div().flex_1().min_h(px(0.)).overflow_y_scrollbar().px(px(20.)).py(px(14.))
-        .child(sections);
+    let readme_open = state.levilauncher_readme_file.is_some();
+    let body = if readme_open {
+        // One native scroll owner. The document replaces the overview while
+        // open; do not nest a virtual list in an unconstrained scroll div.
+        div().flex_1().min_h(px(0.)).px(px(20.)).py(px(14.))
+            .child(render_readme(colors, state, mod_entry, request_id))
+    } else {
+        div().flex_1().min_h(px(0.)).overflow_y_scrollbar().px(px(20.)).py(px(14.))
+            .child(sections)
+    };
 
     let install_mod_id = variant.map(|variant| format!("{mod_id}#{}", variant.label)).unwrap_or_default();
     let install_mod_version = current_ver.clone();
@@ -1008,6 +1017,7 @@ pub(super) fn render_detail_modal_content(
         .child(footer_actions);
 
     div().w(px(720.)).max_w(relative(0.94)).max_h(relative(0.92))
+        .when(readme_open, |element| element.h(relative(0.86)))
         .bg(colors.surface).rounded(px(crate::ui::theme::tokens::radius::SM))
         .border_1().border_color(colors.border).flex().flex_col().overflow_hidden()
         .child(header).child(body).child(footer)
@@ -1058,9 +1068,11 @@ fn render_readme(colors: &ThemeColors, state: &DownloadPageState, entry: &LeviLa
                         }
                     }))
         }
-        ModReadmeState::Ready(document) => panel.child(
-            div().w_full().min_w(px(0.)).overflow_hidden()
-                .child(crate::ui::components::markdown::render_document(document, colors, colors.bg.l < 0.5))
+        ModReadmeState::Ready { document, items, list_state } => panel.size_full().min_h(px(0.)).child(
+            div().flex_1().w_full().min_h(px(0.)).overflow_hidden()
+                .child(crate::ui::components::markdown::render_list(
+                    document.clone(), items.clone(), list_state.clone(), *colors, colors.bg.l < 0.5,
+                ))
         ),
     }
 }

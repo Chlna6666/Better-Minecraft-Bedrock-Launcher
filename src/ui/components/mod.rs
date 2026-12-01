@@ -18,6 +18,7 @@ pub mod minecraft_text;
 pub mod modal;
 pub mod page_shell;
 pub mod scroll;
+pub mod skeleton;
 pub mod slider;
 pub mod split_pane;
 pub mod tabs;

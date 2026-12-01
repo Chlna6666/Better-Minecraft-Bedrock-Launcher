@@ -321,7 +321,7 @@ fn render_loading_placeholder(
     state: &DownloadPageState,
     window_height: Pixels,
 ) -> Div {
-    use super::loading::{skeleton_count, skeleton_text, static_block};
+    use crate::ui::components::skeleton::{skeleton_count, skeleton_text, static_block};
     use crate::ui::theme::tokens::radius;
 
     let bar = |width, height| {

@@ -326,7 +326,7 @@ pub(crate) fn render_result_logo_placeholder(colors: ThemeColors) -> AnyElement 
 
 fn skeleton_row(colors: &ThemeColors, row: usize) -> Div {
     use crate::ui::theme::tokens::radius;
-    use crate::ui::views::download::loading::{skeleton_text, static_block};
+    use crate::ui::components::skeleton::{skeleton_text, static_block};
 
     let bar = |width, height| {
         static_block(px(width), px(height), px(radius::FULL), colors.text_secondary, 0.10)
@@ -370,7 +370,7 @@ pub(crate) fn render_aligned_placeholder(
     state: &DownloadPageState,
     window_height: Pixels,
 ) -> Div {
-    let skeleton_count = crate::ui::views::download::loading::skeleton_count(
+    let skeleton_count = crate::ui::components::skeleton::skeleton_count(
         window_height,
         super::RESULT_CARD_PITCH_PX,
         state.curseforge_page_size.max(1) as usize,
