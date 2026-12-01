@@ -10,6 +10,8 @@ import statistics
 import subprocess
 import tempfile
 
+from frame_scaling_stats import paired_publication
+
 PREFIX = "GPUI_FRAME_SCALING "
 MODULE = Path("crates/gpui/gpui/src/window/scroll_rows.rs")
 FIXTURE = MODULE.with_suffix("") / "frame_scaling.rs"
@@ -117,6 +119,8 @@ def main():
                 rows = run(checkouts[name], args.features, args.samples,
                            output / f"target-{name}", output / f"{index + 1}-{name}.log",
                            args.mode)
+                if args.mode == "latency":
+                    rows.extend(paired_publication(rows))
                 results[name].append(rows)
     (output / "samples.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     groups = {}
