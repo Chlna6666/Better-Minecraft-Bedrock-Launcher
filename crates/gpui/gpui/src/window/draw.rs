@@ -411,6 +411,11 @@ impl Window {
             self.scale_factor,
         );
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
+        self.mounted_scroll_routing.get_mut().commit_registration_from(
+            self.rendered_frame.mounted_scroll_sources.len(),
+            &mut self.rendered_frame.mounted_scroll_registration,
+            &self.next_frame.mounted_scroll_sources,
+        );
         self.rendered_frame.scroll_rows.inherit_notification_routing(
             &mut self.next_frame.scroll_rows,
             self.invalidator.row_notification_epoch(),
@@ -525,10 +530,7 @@ impl Window {
         self.record_entities_accessed(cx);
         self.commit_input_reads();
         self.checked_scroll_generation = None;
-        self.mounted_scroll_routing.get_mut().commit_registration(
-            self.rendered_frame.mounted_scroll_sources.len(),
-            &mut self.rendered_frame.mounted_scroll_registration,
-        );
+
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
