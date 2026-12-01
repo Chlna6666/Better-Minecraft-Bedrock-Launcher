@@ -1728,11 +1728,10 @@ mod boundary_update_tests {
     fn warm_structure(frame: &mut Frame) {
         let replacement = structural_leaf_frame(0, 1);
         let plan = RecordSplicePlan::new(frame.view_retention_records.len(), 0, &[]).unwrap();
-        let target = crate::scene::Scene {
-            paint_operations: frame.scene().paint_operations.with_spliced_ranges(
+        let target = crate::scene::Scene::from_operations_fixture(
+            frame.scene().paint_operations.with_spliced_ranges(
                 &replacement.scene().paint_operations, &[]).unwrap(),
-            ..Default::default()
-        };
+        );
         let candidate = ViewStructureSplice::prepare(frame, &replacement,
             &plan, &plan, &plan, &target, &[], &[], &[]).unwrap();
         assert_eq!(candidate.slots.projected_slots, 0);
@@ -1756,11 +1755,10 @@ mod boundary_update_tests {
             let source_len = old.view_retention_records.len();
             let edits = [(33..33+removed, 0..entering)];
             let plan = RecordSplicePlan::new(source_len, entering, &edits).unwrap();
-            let target = crate::scene::Scene {
-                paint_operations: old.scene().paint_operations.with_spliced_ranges(
+            let target = crate::scene::Scene::from_operations_fixture(
+                old.scene().paint_operations.with_spliced_ranges(
                     &replacement.scene().paint_operations, &edits).unwrap(),
-                ..Default::default()
-            };
+            );
             let candidate = ViewStructureSplice::prepare(&mut old, &replacement,
                 &plan, &plan, &plan, &target, &[], &[], &[]).unwrap();
             assert!(candidate.slots.projected_slots <= 64 + entering);
@@ -1805,11 +1803,10 @@ mod boundary_update_tests {
         let stable = old.retained_scene_segments.identity(4095).unwrap();
         let edits = [(33..34, 0..3)];
         let plan = RecordSplicePlan::new(4096, 3, &edits).unwrap();
-        let target = crate::scene::Scene {
-            paint_operations: old.scene().paint_operations.with_spliced_ranges(
+        let target = crate::scene::Scene::from_operations_fixture(
+            old.scene().paint_operations.with_spliced_ranges(
                 &replacement.scene().paint_operations, &edits).unwrap(),
-            ..Default::default()
-        };
+        );
         let candidate = ViewStructureSplice::prepare(&mut old, &replacement,
             &plan, &plan, &plan, &target, &[], &[], &[]).unwrap();
         assert_eq!(candidate.slots.projected_slots, 0);
@@ -1859,11 +1856,10 @@ mod boundary_update_tests {
                 let mut replacement = structural_leaf_frame(entering, 1_000_000 + iteration*8);
                 let edits = [(33..33+removed, 0..entering)];
                 let plan = RecordSplicePlan::new(old.view_retention_records.len(), entering, &edits).unwrap();
-                let target = crate::scene::Scene {
-                    paint_operations: old.scene().paint_operations.with_spliced_ranges(
+                let target = crate::scene::Scene::from_operations_fixture(
+                    old.scene().paint_operations.with_spliced_ranges(
                         &replacement.scene().paint_operations, &edits).unwrap(),
-                    ..Default::default()
-                };
+                );
                 let started = Instant::now();
                 let candidate = ViewStructureSplice::prepare(&mut old, &replacement,
                     &plan, &plan, &plan, &target, &[], &[], &[]).unwrap();
@@ -1907,24 +1903,22 @@ mod boundary_update_tests {
         let empty = RetainedPaintRange::capture(&source, &StateAccessLog::default(), &mouse, &InputHandlerStore::default(), TextAccessContext::fixture(), start.clone()..start.clone()).unwrap();
         assert!(stored.resolve(&source, &StateAccessLog::default(), &mouse, &InputHandlerStore::default(), TextAccessContext::fixture()) == Some(start.clone()..end.clone()));
         source.paint_operations.finish();
-        let target = Scene {
-            paint_operations: source.paint_operations.with_spliced_ranges(
+        let target = Scene::from_operations_fixture(
+            source.paint_operations.with_spliced_ranges(
                 &source.paint_operations, &[(1..1, 0..2)],
             ).unwrap(),
-            ..Scene::default()
-        };
+        );
         assert_eq!(stored.scene_range(&target), Some(6..9));
         assert_eq!(empty.scene_range(&target), Some(6..6));
         let projected = stored.resolve(&target, &StateAccessLog::default(), &mouse, &InputHandlerStore::default(), TextAccessContext::fixture()).unwrap();
         assert_eq!(projected.start.mouse_listeners_index, 2);
         assert_eq!(projected.end.mouse_listeners_index, 5);
         assert!(stored.project(&target, &StateAccessLog::default(), &mouse, &InputHandlerStore::default(), TextAccessContext::fixture(), projected).unwrap() == stored);
-        let removed = Scene {
-            paint_operations: source.paint_operations.with_spliced_ranges(
+        let removed = Scene::from_operations_fixture(
+            source.paint_operations.with_spliced_ranges(
                 &source.paint_operations, &[(4..7, 0..0)],
             ).unwrap(),
-            ..Scene::default()
-        };
+        );
         assert!(stored.resolve(&removed, &StateAccessLog::default(), &mouse, &InputHandlerStore::default(), TextAccessContext::fixture()).is_none());
     }
 
@@ -1944,23 +1938,21 @@ mod boundary_update_tests {
         let end = PaintIndex { scene_index: 5, mouse_listeners_index: 3, ..Default::default() };
         let stored = RetainedPaintRange::capture(&source, &StateAccessLog::default(), &mouse, &InputHandlerStore::default(), TextAccessContext::fixture(), start..end).unwrap();
         source.paint_operations.finish();
-        let shifted = Scene {
-            paint_operations: source.paint_operations.with_spliced_ranges(
+        let shifted = Scene::from_operations_fixture(
+            source.paint_operations.with_spliced_ranges(
                 &source.paint_operations, &[(1..1, 0..2)],
             ).unwrap(),
-            ..Scene::default()
-        };
+        );
         assert_eq!(stored.scene_range(&shifted), Some(6..7));
         let resolved = stored.resolve(&shifted, &StateAccessLog::default(), &mouse, &InputHandlerStore::default(), TextAccessContext::fixture()).unwrap();
         assert_eq!(resolved.start.mouse_listeners_index, 2);
         assert_eq!(resolved.end.mouse_listeners_index, 3);
         assert!(stored.project(&shifted, &StateAccessLog::default(), &mouse, &InputHandlerStore::default(), TextAccessContext::fixture(), resolved).unwrap() == stored);
-        let replaced = Scene {
-            paint_operations: source.paint_operations.with_spliced_ranges(
+        let replaced = Scene::from_operations_fixture(
+            source.paint_operations.with_spliced_ranges(
                 &source.paint_operations, &[(4..5, 0..1)],
             ).unwrap(),
-            ..Scene::default()
-        };
+        );
         assert!(stored.resolve(&replaced, &StateAccessLog::default(), &mouse, &InputHandlerStore::default(), TextAccessContext::fixture()).is_none());
     }
 

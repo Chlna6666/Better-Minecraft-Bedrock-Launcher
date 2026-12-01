@@ -77,6 +77,13 @@ mod time_dependent_extension_tests {
 }
 
 impl Scene {
+    /// Operations-only fixture for relative identity and splice tests.
+    /// This does not construct a renderable Scene or capture geometry.
+    #[cfg(test)]
+    pub(crate) fn from_operations_fixture(paint_operations: super::Operations) -> Self {
+        Self { paint_operations, ..Self::default() }
+    }
+
     pub(crate) fn account_storage(&self, accounting: &mut crate::diagnostics::frame_storage::Accounting) {
         use crate::diagnostics::frame_storage::Kind;
         self.paint_operations.account_storage(accounting);

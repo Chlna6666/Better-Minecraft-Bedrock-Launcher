@@ -290,12 +290,11 @@ fn actual_relative_fragments_keep_stable_spans_after_structural_shift() {
     old.painter.scene.paint_operations.finish();
     replacement.painter.scene.paint_operations.finish();
     let plan = RecordSplicePlan::new(96, 2, &[(33..34, 0..2)]).unwrap();
-    let target = Scene {
-        paint_operations: old.scene().paint_operations.with_spliced_ranges(
+    let target = Scene::from_operations_fixture(
+        old.scene().paint_operations.with_spliced_ranges(
             &replacement.scene().paint_operations, &[(33..34, 0..2)],
         ).unwrap(),
-        ..Scene::default()
-    };
+    );
     let stable = old.retained_scene_segments[80].scene_span.clone();
     let candidate = SegmentSplice::prepare_scoped(&mut old, &replacement, &plan, &plan, &target, &[]).unwrap();
     assert_eq!(candidate.spans.len(), 2, "only entering identities are reanchored");
