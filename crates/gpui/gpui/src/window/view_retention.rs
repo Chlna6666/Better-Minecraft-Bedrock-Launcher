@@ -1117,7 +1117,7 @@ impl ViewEnvelope {
 }
 
 impl ViewCoverage {
-    fn resolve(&self, old: &Frame, text: TextAccessContext<'_>) -> Option<ViewEnvelope> {
+    pub(super) fn resolve(&self, old: &Frame, text: TextAccessContext<'_>) -> Option<ViewEnvelope> {
         Some(ViewEnvelope {
             pre: self.prepaint.resolve(&old.accessed_element_states, &old.hitboxes, &old.dispatch_tree, text)?,
             paint: self.paint.resolve(old.scene(), &old.accessed_element_states, &old.mouse_listeners, &old.input_handlers, text)?,

@@ -33,8 +33,6 @@ struct RowPlacementBinding {
     buffered: bool,
     row_revision: Option<RowRevision>,
     proof: Option<Rc<RowPlacementTopology>>,
-    // Lazy proof of the existing captured membership run, not a second row index.
-    boundary_coverage: RefCell<Option<Rc<RowBoundaryCoverage>>>,
     builder: Option<UniformRowBuilder>,
 }
 
@@ -474,13 +472,182 @@ struct RowRun {
     end: usize,
 }
 
+/// The ordinary frame writes a flat sequence. On the first detached
+/// boundary the same native membership moves into bounded leaves; no
+/// parallel run index or per-binding coverage allocation is retained.
 #[derive(Default)]
 struct RowRuns {
     runs: Vec<RowRun>,
+    native: Option<Box<RowRunNode>>,
+}
+
+const ROW_RUN_LEAF: usize = 8;
+// A large list gets its own leaf instead of making unrelated nearby
+// lists pay its row-by-row fallback cost.
+const ROW_RUN_LEAF_ROWS: usize = 64;
+
+struct RowRunNode {
+    len: usize,
+    coverage: RefCell<Option<Rc<RowBoundaryCoverage>>>,
+    kind: RowRunKind,
+}
+
+enum RowRunKind {
+    Leaf(Vec<RowRun>),
+    Branch(Box<[RowRunNode; 2]>),
+}
+
+impl RowRunNode {
+    fn build(runs: &[RowRun]) -> Self {
+        let len = runs.len();
+        debug_assert!(len != 0);
+        let bounded = len <= ROW_RUN_LEAF && runs.iter().fold(0usize, |total, run|
+            total.saturating_add(run.end - run.start)) <= ROW_RUN_LEAF_ROWS;
+        let kind = if len == 1 || bounded {
+            RowRunKind::Leaf(runs.to_vec())
+        } else {
+            let (left, right) = runs.split_at(len / 2);
+            RowRunKind::Branch(Box::new([Self::build(left), Self::build(right)]))
+        };
+        Self { len, coverage: RefCell::default(), kind }
+    }
+
+    fn get(&self, index: usize) -> Option<&RowRun> {
+        if index >= self.len { return None; }
+        match &self.kind {
+            RowRunKind::Leaf(runs) => runs.get(index),
+            RowRunKind::Branch(children) => {
+                let left = &children[0];
+                if index < left.len { left.get(index) }
+                else { children[1].get(index - left.len) }
+            }
+        }
+    }
+
+    fn replace(&mut self, index: usize, list: u64, captured: Range<usize>) {
+        *self.coverage.get_mut() = None;
+        match &mut self.kind {
+            RowRunKind::Leaf(runs) => {
+                let run = &mut runs[index];
+                debug_assert_eq!(run.list, list);
+                run.start = captured.start;
+                run.end = captured.end;
+            }
+            RowRunKind::Branch(children) => {
+                let left = children[0].len;
+                if index < left { children[0].replace(index, list, captured); }
+                else { children[1].replace(index - left, list, captured); }
+            }
+        }
+    }
+
+    fn certificate(&self, frame: &super::Frame, text: TextAccessContext<'_>) -> Option<Rc<RowBoundaryCoverage>> {
+        if let Some(proof) = self.coverage.borrow().as_ref() { return Some(proof.clone()); }
+        let proof = match &self.kind {
+            RowRunKind::Leaf(runs) => RowBoundaryCoverage::capture_runs(frame, runs, text)?,
+            RowRunKind::Branch(children) => {
+                let left = children[0].certificate(frame, text)?;
+                let right = children[1].certificate(frame, text)?;
+                RowBoundaryCoverage::merge(frame, &left, &right, text)?
+            }
+        };
+        let proof = Rc::new(proof);
+        *self.coverage.borrow_mut() = Some(proof.clone());
+        Some(proof)
+    }
+
+    /// Skip an entire native owner when its closed relative envelope
+    /// survives. Changed membership slots are excluded before checking
+    /// the certificate, not discovered by scanning sibling list IDs.
+    fn visit_unpreserved(
+        &self, base: usize, changed: &[usize],
+        certify: &mut impl FnMut(&Self) -> bool,
+        visit: &mut impl FnMut(RowRun) -> Option<()>,
+    ) -> Option<()> {
+        let end = base + self.len;
+        let first = changed.partition_point(|slot| *slot < base);
+        let affected = changed.get(first).is_some_and(|slot| *slot < end);
+        if !affected && certify(self) { return Some(()); }
+        // Any descendant recapture or membership change revokes the
+        // enclosing aggregate. Unvisited child proofs stay resident.
+        *self.coverage.borrow_mut() = None;
+        match &self.kind {
+            RowRunKind::Branch(children) => {
+                children[0].visit_unpreserved(base, changed, certify, visit)?;
+                children[1].visit_unpreserved(base + children[0].len, changed, certify, visit)?;
+            }
+            RowRunKind::Leaf(runs) => {
+                for (offset, run) in runs.iter().copied().enumerate() {
+                    if changed.binary_search(&(base + offset)).is_err() { visit(run)?; }
+                }
+            }
+        }
+        Some(())
+    }
 }
 
 impl RowRuns {
+    fn len(&self) -> usize { self.native.as_ref().map_or(self.runs.len(), |root| root.len) }
+
+    fn get(&self, index: usize) -> Option<&RowRun> {
+        if let Some(root) = &self.native { root.get(index) } else { self.runs.get(index) }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &RowRun> {
+        let mut stack = SmallVec::<[&RowRunNode; 16]>::new();
+        if let Some(root) = self.native.as_deref() { stack.push(root); }
+        let mut leaf = self.runs.iter();
+        std::iter::from_fn(move || loop {
+            if let Some(run) = leaf.next() { return Some(run); }
+            match &stack.pop()?.kind {
+                RowRunKind::Leaf(runs) => leaf = runs.iter(),
+                RowRunKind::Branch(children) => {
+                    stack.push(&children[1]);
+                    stack.push(&children[0]);
+                }
+            }
+        })
+    }
+
+    fn prepare_native(&mut self) {
+        if self.native.is_none() && !self.runs.is_empty() {
+            let runs = std::mem::take(&mut self.runs);
+            self.native = Some(Box::new(RowRunNode::build(&runs)));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.native = None;
+        self.runs.clear();
+    }
+
+    fn replace(&mut self, index: usize, list: u64, captured: Range<usize>) {
+        if let Some(root) = &mut self.native {
+            root.replace(index, list, captured);
+        } else {
+            let run = &mut self.runs[index];
+            debug_assert_eq!(run.list, list);
+            run.start = captured.start;
+            run.end = captured.end;
+        }
+    }
+
+    fn visit_unpreserved(
+        &self, changed: &[usize], mut certify: impl FnMut(&RowRunNode) -> bool,
+        mut visit: impl FnMut(RowRun) -> Option<()>,
+    ) -> Option<()> {
+        if let Some(root) = &self.native {
+            root.visit_unpreserved(0, changed, &mut certify, &mut visit)
+        } else {
+            for (slot, run) in self.runs.iter().copied().enumerate() {
+                if changed.binary_search(&slot).is_err() { visit(run)?; }
+            }
+            Some(())
+        }
+    }
+
     fn record(&mut self, (list, row): RowKey) {
+        debug_assert!(self.native.is_none());
         if let Some(last) = self.runs.last_mut()
             && last.list == list
             && last.end == row
@@ -492,6 +659,7 @@ impl RowRuns {
     }
 
     fn normalize(&mut self) {
+        if self.native.is_some() { return; }
         if !self.runs.windows(2).all(|pair| {
             pair[0].list < pair[1].list
                 || (pair[0].list == pair[1].list && pair[0].end < pair[1].start)
@@ -519,39 +687,32 @@ impl RowRuns {
     /// An independently materialized domain owns one complete normalized
     /// run. Do not overwrite membership belonging to another list.
     fn single_run(&self, list: u64) -> Option<(usize, RowRun)> {
-        let index = self.runs.partition_point(|run| run.list < list);
-        let run = *self.runs.get(index)?;
-        if run.list != list || self.runs.get(index + 1).is_some_and(|next| next.list == list) {
+        let index = if self.native.is_some() {
+            let mut low = 0;
+            let mut high = self.len();
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if self.get(mid)?.list < list { low = mid + 1; } else { high = mid; }
+            }
+            low
+        } else {
+            self.runs.partition_point(|run| run.list < list)
+        };
+        let run = *self.get(index)?;
+        if run.list != list || self.get(index + 1).is_some_and(|next| next.list == list) {
             return None;
         }
         Some((index, run))
     }
 
-    /// Visit only sibling runs, excluding the already prepared native
-    /// membership slots. Both inputs are ordered; no list-key rescan or
-    /// binary search is needed for each sibling.
-    fn siblings<'a>(&'a self, changed: &'a [usize]) -> impl Iterator<Item = (&'a RowRun, bool)> + 'a {
-        let mut changed = changed.iter().copied().peekable();
-        self.runs.iter().enumerate().filter_map(move |(index, run)| {
-            if changed.peek() == Some(&index) {
-                changed.next();
-                return None;
-            }
-            let single = index.checked_sub(1).is_none_or(|previous|
-                self.runs[previous].list != run.list)
-                && self.runs.get(index + 1).is_none_or(|next| next.list != run.list);
-            Some((run, single))
-        })
-    }
-
     /// Old minus new, expressed as ranges. Never enumerate kept row keys.
     fn visit_retired(&self, next: &Self, mut visit: impl FnMut(RowRun)) {
-        let mut j = 0;
-        for old in &self.runs {
+        let mut next = next.iter().peekable();
+        for old in self.iter() {
             let mut start = old.start;
-            while let Some(kept) = next.runs.get(j) {
+            while let Some(kept) = next.peek().copied() {
                 if kept.list < old.list || (kept.list == old.list && kept.end <= start) {
-                    j += 1;
+                    next.next();
                     continue;
                 }
                 if kept.list != old.list || kept.start >= old.end {
@@ -565,7 +726,7 @@ impl RowRuns {
                     // This kept interval may also overlap the next old run.
                     break;
                 }
-                j += 1;
+                next.next();
             }
             if start < old.end {
                 visit(RowRun { list: old.list, start, end: old.end });
@@ -1081,7 +1242,7 @@ impl ScrollRows {
         self.rows.clear();
         *self.notification_routing.get_mut() = Default::default();
         self.changed_rows.clear();
-        self.membership.runs.clear();
+        self.membership.clear();
         self.row_placements.clear();
         self.topology_epoch = 0;
         self.oldest_notification_epoch = None;
@@ -1121,7 +1282,7 @@ impl ScrollRows {
         if self.changed_rows.capacity() > target.saturating_mul(4) {
             self.changed_rows.shrink_to(target);
         }
-        let run_target = current.membership.runs.len().max(4);
+        let run_target = current.membership.len().max(4);
         if self.membership.runs.capacity() > run_target.saturating_mul(4) {
             self.membership.runs.shrink_to(run_target);
         }
@@ -1206,7 +1367,7 @@ impl RowPlan {
                 buffered: proof.buffered(),
                 source: RowPlacementSource::Variable(proof), sampled, visible, captured,
                 source_read: Some(StateRead::new(&version)),
-                row_revision: None, proof: None, boundary_coverage: RefCell::default(), builder: None,
+                row_revision: None, proof: None, builder: None,
             });
         }
     }
@@ -1435,10 +1596,7 @@ impl BoundaryRowAdoption {
             || RowNotificationRouting::oldest_epoch(&old.rows, now),
         );
         for (key, membership_slot, binding) in self.bindings {
-            let run = &mut old.membership.runs[membership_slot];
-            debug_assert_eq!(run.list, key);
-            run.start = binding.captured.start;
-            run.end = binding.captured.end;
+            old.membership.replace(membership_slot, key, binding.captured.clone());
             old.row_placements.insert(key, binding);
         }
         if self.invalidate_topology {
@@ -1451,19 +1609,24 @@ impl BoundaryRowAdoption {
     }
 }
 
-/// Derived coverage of a complete native membership run. The existing
-/// RowPlacementBinding owns the proof; no row keys or payloads are copied.
-/// Relative identities keep it valid across qualified sibling publications.
+/// Closed relative coverage of native membership owners, built from
+/// bounded leaves or their existing child certificates. No row payload
+/// or separately ordered membership index is copied.
 struct RowBoundaryCoverage {
     phases: ViewCoverage,
     slots: Option<RecordSpan>,
 }
 
 impl RowBoundaryCoverage {
+    #[cfg(test)]
     fn capture(frame: &super::Frame, run: RowRun, text: TextAccessContext<'_>) -> Option<Self> {
+        Self::capture_runs(frame, &[run], text)
+    }
+
+    fn capture_runs(frame: &super::Frame, runs: &[RowRun], text: TextAccessContext<'_>) -> Option<Self> {
         let mut envelope = None;
         let mut slots: Option<Range<usize>> = None;
-        for row in run.start..run.end {
+        for (run, row) in runs.iter().flat_map(|run| (run.start..run.end).map(move |row| (run, row))) {
             let record = frame.scroll_rows.rows.get(&(run.list, row))?;
             let pre = record.prepaint.records.resolve(&frame.accessed_element_states,
                 &frame.hitboxes, &frame.dispatch_tree, text)?;
@@ -1492,6 +1655,22 @@ impl RowBoundaryCoverage {
                 None => None,
             },
         })
+    }
+
+    fn merge(frame: &super::Frame, left: &Self, right: &Self, text: TextAccessContext<'_>) -> Option<Self> {
+        let mut envelope = Some(left.phases.resolve(frame, text)?);
+        ViewEnvelope::include(&mut envelope, right.phases.resolve(frame, text)?)?;
+        let slots = match (&left.slots, &right.slots) {
+            (Some(a), Some(b)) => {
+                let a = a.resolve(&frame.view_retention_records)?;
+                let b = b.resolve(&frame.view_retention_records)?;
+                Some(RecordSpan::capture(&frame.view_retention_records,
+                    a.start.min(b.start)..a.end.max(b.end))?)
+            }
+            (Some(span), None) | (None, Some(span)) => Some(span.clone()),
+            (None, None) => None,
+        };
+        Some(Self { phases: ViewCoverage::capture(frame, text, envelope?)?, slots })
     }
 
     fn preserved(&self, old: &super::Frame, candidate: &super::frame::BoundaryRecordCandidate<'_>,
@@ -1788,7 +1967,6 @@ impl Window {
             binding.visible = membership.visible.clone();
             binding.captured = membership.captured.clone();
             binding.proof = None;
-            *binding.boundary_coverage.get_mut() = None;
             let mut plan = RowPlan {
                 key, revision: epoch.content, notification_epoch,
                 placement_only: true, allow_reuse: false,
@@ -2660,8 +2838,9 @@ impl Window {
             )?)
         } else { None };
         // A structural candidate certifies physical cut identities as
-        // well as logical retained membership. Validate sibling runs only
-        // after that candidate exists, but before the publication lease.
+        // well as logical retained membership. Move the native run owners
+        // out of the build sequence once, before sparse sibling admission.
+        self.rendered_frame.scroll_rows.membership.prepare_native();
         let old = &self.rendered_frame;
         let committed = text.with_source(TextAccessSource::Committed);
         let slot_structure = structure.as_ref().zip(structural_plans.as_ref())
@@ -2675,24 +2854,10 @@ impl Window {
             .map(|(_, slot, _)| *slot).collect();
         changed_slots.sort_unstable();
         changed_slots.dedup();
-        for (run, single) in old.scroll_rows.membership.siblings(&changed_slots) {
-            let binding = old.scroll_rows.row_placements.get(&run.list)
-                .filter(|binding| single && binding.captured == (run.start..run.end));
-            if let Some(binding) = binding {
-                let mut coverage = binding.boundary_coverage.borrow_mut();
-                if coverage.is_none() {
-                    *coverage = RowBoundaryCoverage::capture(old, *run, committed).map(Rc::new);
-                }
-                if coverage.as_ref().is_some_and(|proof|
-                    proof.preserved(old, &candidate, &maps, text, slot_structure).is_some())
-                {
-                    // No stable RowRecord access, projection, or update.
-                    continue;
-                }
-                // The candidate may retire an endpoint; rebuild only this
-                // domain if another boundary needs it.
-                *coverage = None;
-            }
+        old.scroll_rows.membership.visit_unpreserved(&changed_slots,
+            |node| node.certificate(old, committed).is_some_and(|proof|
+                proof.preserved(old, &candidate, &maps, text, slot_structure).is_some()),
+            |run| {
             for row in run.start..run.end {
                 let row_key = (run.list, row);
                 let record = old.scroll_rows.rows.get(&row_key)?;
@@ -2713,7 +2878,8 @@ impl Window {
                     });
                 }
             }
-        }
+            Some(())
+        })?;
         if let Some((slot_structure, slot_plan)) = slot_structure {
             for update in &mut updates {
                 let Some(range) = update.view_slots.take() else { continue; };
@@ -3148,7 +3314,7 @@ impl Window {
             buffered: plan.buffered_visible.is_some(),
             row_revision: plan.row_revision.clone(),
             proof: None,
-            boundary_coverage: RefCell::default(),
+           
             builder: None,
         });
         captured
@@ -4555,6 +4721,12 @@ mod scoped_row_tests {
         }
         let run = old.scroll_rows.membership.single_run(LIST).unwrap().1;
         let proof = RowBoundaryCoverage::capture(&old, run, text).unwrap();
+        // Exercise real aggregate phase and slot certificates over
+        // several native ownership groups with the same fixture rows.
+        let groups: Vec<_> = (0..ROWS).step_by(64).map(|start|
+            RowRun { list: LIST, start, end: (start + 64).min(ROWS) }).collect();
+        let aggregate = RowRunNode::build(&groups);
+        let aggregate_proof = aggregate.certificate(&old, text).unwrap();
         let original = old.scroll_rows.rows[&(LIST, ROWS-1)].prepaint.view_slots.clone();
         let builder_parent = old.dispatch_tree.node_identity(crate::DispatchNodeId(PREFIX+1)).unwrap();
         let empty = RecordSplicePlan::new(0, 0, &[]).unwrap();
@@ -4574,6 +4746,7 @@ mod scoped_row_tests {
         let cut_candidate = ViewStructureSplice::prepare(&mut old, &fresh, &cut, &empty, &scene,
             &candidate.paint.scene, &[], &[], &[]).unwrap();
         assert!(proof.preserved(&old, &candidate, &maps, text, Some((&cut_candidate, &cut))).is_none());
+        assert!(aggregate_proof.preserved(&old, &candidate, &maps, text, Some((&cut_candidate, &cut))).is_none());
         drop(cut_candidate);
 
         let structure = ViewStructureSplice::prepare(&mut old, &fresh, &slots, &empty, &scene,
@@ -4581,6 +4754,13 @@ mod scoped_row_tests {
         // The warm proof must not enumerate the retained row map at all.
         let saved_rows = std::mem::take(&mut old.scroll_rows.rows);
         assert!(proof.preserved(&old, &candidate, &maps, text, Some((&structure, &slots))).is_some());
+        let mut certified = 0;
+        aggregate.visit_unpreserved(0, &[], &mut |node| {
+            certified += 1;
+            node.certificate(&old, text).is_some_and(|proof|
+                proof.preserved(&old, &candidate, &maps, text, Some((&structure, &slots))).is_some())
+        }, &mut |_| panic!("stable native group must not enumerate row records")).unwrap();
+        assert_eq!(certified, 1);
         old.scroll_rows.rows = saved_rows;
         let record = &old.scroll_rows.rows[&(LIST, ROWS-1)];
         let prepaint = record.prepaint.records.resolve(&old.accessed_element_states,
@@ -4750,11 +4930,62 @@ mod scoped_row_tests {
         runs.normalize();
         let mut changed = [runs.single_run(3).unwrap().0, runs.single_run(4096).unwrap().0];
         changed.sort_unstable();
-        let siblings: Vec<_> = runs.siblings(&changed).collect();
+        runs.prepare_native();
+        let mut siblings = Vec::new();
+        runs.visit_unpreserved(&changed, |_| false, |run| {
+            siblings.push(run);
+            Some(())
+        }).unwrap();
         assert_eq!(siblings.len(), 4095);
-        assert!(siblings.iter().all(|(run, single)|
-            run.list != 3 && run.list != 4096 && *single == (run.list != 7)));
-        assert_eq!(siblings.iter().filter(|(run, _)| run.list == 7).count(), 2);
+        assert!(siblings.iter().all(|run| run.list != 3 && run.list != 4096));
+        assert_eq!(siblings.iter().filter(|run| run.list == 7).count(), 2);
+    }
+
+    #[test]
+    fn sparse_native_membership_skips_unrelated_run_groups() {
+        let mut runs = RowRuns::default();
+        for list in 0..4096 { runs.record((list, 0)); }
+        runs.normalize();
+        runs.prepare_native();
+        let changed = [runs.single_run(2048).unwrap().0];
+        let mut certified = 0;
+        let mut visited = Vec::new();
+        runs.visit_unpreserved(&changed, |_| { certified += 1; true }, |run| {
+            visited.push(run.list);
+            Some(())
+        }).unwrap();
+        assert!(certified <= 12);
+        assert!(visited.len() < ROW_RUN_LEAF);
+        assert!(!visited.contains(&2048));
+        assert_eq!(runs.iter().count(), 4096);
+        runs.replace(changed[0], 2048, 10..15);
+        assert_eq!(runs.single_run(2048).unwrap().1.start, 10);
+    }
+
+    #[test]
+    fn native_membership_isolates_large_runs_and_retires_across_storage_modes() {
+        let mut old = RowRuns::default();
+        for list in 0..8 {
+            for row in 0..1000 { old.record((list, row)); }
+        }
+        old.normalize();
+        old.prepare_native();
+        let changed = [old.single_run(3).unwrap().0];
+        old.visit_unpreserved(&changed, |_| true, |_| {
+            panic!("large stable sibling must not share a changed leaf")
+        }).unwrap();
+        let mut next = RowRuns::default();
+        for list in 0..8 {
+            for row in 1..1000 { next.record((list, row)); }
+        }
+        next.normalize();
+        let mut retired = Vec::new();
+        old.visit_retired(&next, |run| retired.push(run));
+        assert_eq!(retired, (0..8).map(|list| RowRun { list, start: 0, end: 1 }).collect::<Vec<_>>());
+        next.prepare_native();
+        let mut native_retired = Vec::new();
+        old.visit_retired(&next, |run| native_retired.push(run));
+        assert_eq!(native_retired, retired);
     }
 
     #[test]
@@ -4768,9 +4999,9 @@ mod scoped_row_tests {
         assert_eq!(run, RowRun { list: 3, start: 1, end: 3 });
         assert!(runs.single_run(7).is_none());
         assert!(runs.single_run(4).is_none());
-        runs.runs[slot].start = 4;
-        runs.runs[slot].end = 8;
-        assert_eq!(runs.runs, [
+        runs.prepare_native();
+        runs.replace(slot, 3, 4..8);
+        assert_eq!(runs.iter().copied().collect::<Vec<_>>(), [
             RowRun { list: 3, start: 4, end: 8 },
             RowRun { list: 7, start: 0, end: 1 },
             RowRun { list: 7, start: 2, end: 3 },
