@@ -552,19 +552,24 @@ impl DownloadPageView {
             None
         };
 
+        let mod_image_cache = BoundedImageCache::new(
+            BoundedImageCacheConfig {
+                max_items: 96,
+                max_bytes: 48 * 1024 * 1024,
+            },
+            cx,
+        );
+        cx.update_global(|state: &mut DownloadPageState, _| {
+            state.mod_image_cache = Some(mod_image_cache.downgrade());
+        });
+
         Self {
             _subscriptions: subscriptions,
             curseforge_resource_panel: cx.new(curseforge::ResourcePanelView::new),
             game_panel_view,
             mod_panel_cache: mods::ModPanelRenderCache::default(),
             native_mod_panel_cache: native::NativeModPanelRenderCache::default(),
-            mod_image_cache: BoundedImageCache::new(
-                BoundedImageCacheConfig {
-                    max_items: 96,
-                    max_bytes: 48 * 1024 * 1024,
-                },
-                cx,
-            ),
+            mod_image_cache,
             secondary_prefetch_scheduled: false,
             last_observed_tab,
             last_game_refresh_busy: cx.read_global(|state: &DownloadPageState, _| state.loading || state.force_refresh_next),
@@ -784,6 +789,7 @@ pub(super) fn render_download_page(
                 mod_panel_cache,
                 native_mod_panel_cache,
                 mod_image_cache,
+                window_height,
             )
             .into_any_element(),
         }

@@ -1,4 +1,4 @@
-use gpui::{App, Entity, Global, ScrollHandle, SharedString, Task, point, px};
+use gpui::{App, BoundedImageCache, Entity, Global, ScrollHandle, SharedString, Task, WeakEntity, point, px};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -118,6 +118,26 @@ pub(crate) enum ModDetailState {
     Loading,
     Ready,
     Error,
+}
+
+#[derive(Default)]
+pub(crate) enum ModReadmeState {
+    #[default]
+    Idle,
+    Loading,
+    Ready(Arc<crate::ui::components::markdown::Document>),
+    Error(SharedString),
+}
+
+impl ModReadmeState {
+    pub(crate) fn phase(&self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::Loading => 1,
+            Self::Ready(_) => 2,
+            Self::Error(_) => 3,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -290,6 +310,10 @@ pub struct DownloadPageState {
     pub levilauncher_page_size: usize,
     pub levilauncher_scroll: ScrollHandle,
     pub levilauncher_modal_open: bool,
+    pub(crate) mod_image_cache: Option<WeakEntity<BoundedImageCache>>,
+    pub(crate) levilauncher_readme_file: Option<SharedString>,
+    pub(crate) levilauncher_readme_request: u64,
+    pub(crate) levilauncher_readme: ModReadmeState,
     pub(crate) levilauncher_detail_state: ModDetailState,
     pub(crate) levilauncher_targets_started: bool,
     pub levilauncher_selected_mod: Option<crate::core::levilamina::LeviLaminaModEntry>,
@@ -437,6 +461,10 @@ impl Default for DownloadPageState {
             levilauncher_page_size: 20,
             levilauncher_scroll: ScrollHandle::new(),
             levilauncher_modal_open: false,
+            mod_image_cache: None,
+            levilauncher_readme_file: None,
+            levilauncher_readme_request: 0,
+            levilauncher_readme: ModReadmeState::Idle,
             levilauncher_detail_state: ModDetailState::Idle,
             levilauncher_targets_started: false,
             levilauncher_selected_mod: None,

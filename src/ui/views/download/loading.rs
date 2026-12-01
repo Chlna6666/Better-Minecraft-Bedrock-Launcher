@@ -11,13 +11,10 @@ const MOD_CARD_HEIGHT: f32 = 160.0;
 pub(super) fn should_render_loading(state: &DownloadPageState, tab: DownloadTab) -> bool {
     match tab {
         DownloadTab::Plugin | DownloadTab::Game | DownloadTab::ResourcePack => false,
-        DownloadTab::Mod => {
-            if state.levilauncher_selected_loader == "native" {
-                !state.native_mods_loaded && state.native_mods_error.is_none()
-            } else {
-                !state.levilauncher_loaded && state.levilauncher_error.is_none()
-            }
-        }
+        // LeviLamina owns its list skeleton; only the native card catalog
+        // uses this legacy card-shaped placeholder.
+        DownloadTab::Mod => state.levilauncher_selected_loader == "native"
+            && !state.native_mods_loaded && state.native_mods_error.is_none(),
     }
 }
 
@@ -60,8 +57,16 @@ pub(super) fn skeleton_text(id: SharedString, content: Div) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::skeleton_count;
+    use super::{should_render_loading, skeleton_count, DownloadPageState, DownloadTab};
     use gpui::px;
+
+    #[test]
+    fn levilamina_uses_its_own_list_skeleton_not_native_cards() {
+        let mut state = DownloadPageState::default();
+        assert!(!should_render_loading(&state, DownloadTab::Mod));
+        state.levilauncher_selected_loader = gpui::SharedString::from("native");
+        assert!(should_render_loading(&state, DownloadTab::Mod));
+    }
 
     #[test]
     fn skeleton_count_covers_initial_and_resized_windows() {

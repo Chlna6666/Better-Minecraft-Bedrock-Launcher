@@ -173,6 +173,8 @@ fn hash_levilamina_detail_phase(state: &DownloadPageState, hasher: &mut impl Has
     (state.levilauncher_detail_state as u8).hash(hasher);
     state.levilauncher_targets_started.hash(hasher);
     state.levilauncher_install_targets.len().hash(hasher);
+    state.levilauncher_readme_request.hash(hasher);
+    state.levilauncher_readme.phase().hash(hasher);
 }
 
 fn download_projection(
@@ -330,5 +332,20 @@ mod levilamina_projection_tests {
         assert_ne!(loading, ready);
         state.levilauncher_targets_started = true;
         assert_ne!(ready, phase_signature(&state));
+    }
+
+    #[test]
+    fn readme_result_invalidates_only_on_request_and_phase_changes() {
+        use crate::ui::views::download::state::ModReadmeState;
+        let mut state = DownloadPageState::default();
+        let idle = phase_signature(&state);
+        state.levilauncher_readme_request = 1;
+        state.levilauncher_readme = ModReadmeState::Loading;
+        let loading = phase_signature(&state);
+        assert_ne!(idle, loading);
+        state.levilauncher_readme = ModReadmeState::Ready(std::sync::Arc::new(
+            crate::ui::components::markdown::Document::default(),
+        ));
+        assert_ne!(loading, phase_signature(&state));
     }
 }

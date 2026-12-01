@@ -10,7 +10,7 @@ use crate::core::levilamina::{
 };
 use crate::ui::state::local_versions::LocalVersionsState;
 
-use super::state::{DownloadPageState, LeviLaminaModInstallTarget, ModDetailState};
+use super::state::{DownloadPageState, LeviLaminaModInstallTarget, ModDetailState, ModReadmeState};
 
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
@@ -29,6 +29,7 @@ pub(super) fn open_modal(mod_entry: LeviLaminaModEntry, prepare: bool, cx: &mut 
         state.levilauncher_selected_version = SharedString::from("");
         state.levilauncher_modal_open = true;
         state.levilauncher_detail_state = ModDetailState::Loading;
+        reset_readme(state);
         state.levilauncher_targets_started = prepare;
         state.levilauncher_install_target_path = None;
         state.levilauncher_install_target_version = SharedString::from("");
@@ -60,7 +61,11 @@ pub(super) fn open_modal(mod_entry: LeviLaminaModEntry, prepare: bool, cx: &mut 
             }
         })?;
         if ready && prepare {
-            cx.update(|cx| prepare_targets(cx))?;
+            cx.update(|cx| {
+                if cx.global::<DownloadPageState>().levilauncher_install_targets_request_id == request_id {
+                    prepare_targets(cx);
+                }
+            })?;
         }
         Ok::<(), anyhow::Error>(())
     }).detach_logged(cx);
@@ -129,6 +134,7 @@ pub(super) fn dismiss_modal(cx: &mut App) {
     cx.update_global(|state: &mut DownloadPageState, _| {
         state.levilauncher_modal_open = false;
         state.levilauncher_detail_state = ModDetailState::Idle;
+        reset_readme(state);
         state.levilauncher_targets_started = false;
         state.levilauncher_selected_mod = None;
         state.levilauncher_selected_version = SharedString::from("");
@@ -140,6 +146,80 @@ pub(super) fn dismiss_modal(cx: &mut App) {
         state.levilauncher_install_busy = false;
         state.levilauncher_install_error = None;
     });
+}
+
+fn reset_readme(state: &mut DownloadPageState) {
+    state.levilauncher_readme_file = None;
+    state.levilauncher_readme_request = 0;
+    state.levilauncher_readme = ModReadmeState::Idle;
+}
+
+pub(super) fn close_readme(cx: &mut App, modal_request: u64) {
+    cx.update_global(|state: &mut DownloadPageState, _| {
+        if state.levilauncher_install_targets_request_id == modal_request {
+            reset_readme(state);
+        }
+    });
+}
+
+/// Load only the explicitly selected descriptor, retaining one parsed document
+/// for the lifetime of the dialog, never adding README bodies to the catalog.
+pub(super) fn load_readme(cx: &mut App, modal_request: u64, file: SharedString) {
+    let request = cx.update_global(|state: &mut DownloadPageState, _| {
+        if !state.levilauncher_modal_open
+            || state.levilauncher_install_targets_request_id != modal_request
+            || state.levilauncher_detail_state != ModDetailState::Ready
+        {
+            return None;
+        }
+        let entry = state.levilauncher_selected_mod.as_ref()?;
+        if !entry.readmes.iter().any(|descriptor| descriptor.file.as_str() == file.as_ref()) {
+            return None;
+        }
+        if matches!(&state.levilauncher_readme, ModReadmeState::Loading)
+            || (state.levilauncher_readme_file.as_ref() == Some(&file)
+                && matches!(&state.levilauncher_readme, ModReadmeState::Ready(_)))
+        {
+            return None;
+        }
+        let package = entry.package_id.clone();
+        let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+        state.levilauncher_readme_file = Some(file.clone());
+        state.levilauncher_readme_request = request;
+        state.levilauncher_readme = ModReadmeState::Loading;
+        Some((package, request))
+    });
+    let Some((package, request)) = request else { return };
+    cx.spawn(async move |cx| {
+        let task = gpui_tokio::Tokio::spawn_result(cx, async move {
+            let text = crate::core::levilamina::mod_readme(&package, file.as_ref())
+                .await.map_err(anyhow::Error::msg)?;
+            // This view is not a browser. Reject oversized documents instead of
+            // allowing arbitrary remote content to inflate UI construction.
+            if text.len() > 512 * 1024 {
+                anyhow::bail!("README exceeds the 512 KiB display limit");
+            }
+            let document = crate::ui::components::markdown::parse_document(&text);
+            if document.linearize().len() > 2048 {
+                anyhow::bail!("README exceeds the 2048 item display limit");
+            }
+            Ok::<_, anyhow::Error>(std::sync::Arc::new(document))
+        });
+        let result = task.await;
+        cx.update_global(|state: &mut DownloadPageState, _| {
+            if !state.levilauncher_modal_open
+                || state.levilauncher_install_targets_request_id != modal_request
+                || state.levilauncher_readme_request != request
+            {
+                return;
+            }
+            state.levilauncher_readme = match result {
+                Ok(document) => ModReadmeState::Ready(document),
+                Err(error) => ModReadmeState::Error(SharedString::from(error.to_string())),
+            };
+        })?;
+        Ok::<(), anyhow::Error>(())
+    }).detach_logged(cx);
 }
 
 pub(super) fn compatible_releases(

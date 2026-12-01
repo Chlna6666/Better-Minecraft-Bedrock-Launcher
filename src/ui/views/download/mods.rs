@@ -5,13 +5,15 @@ use crate::ui::components::dropdown::{Dropdown, DropdownOption};
 use crate::ui::components::scroll::ScrollableElement as _;
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
-use crate::ui::views::download::state::{DownloadPageState, ModDetailState, ModSort};
+use crate::ui::views::download::state::{DownloadPageState, ModDetailState, ModReadmeState, ModSort};
 use gpui::*;
 
 const STARS_WIDTH: f32 = 76.;
 const DOWNLOADS_WIDTH: f32 = 96.;
 const UPDATED_WIDTH: f32 = 106.;
-const ACTION_WIDTH: f32 = 68.;
+const ACTION_WIDTH: f32 = 76.;
+const ROW_HEIGHT: f32 = 80.;
+const ACTION_HEIGHT: f32 = 34.;
 const DOWNLOAD_THRESHOLDS: [u64; 8] = [0, 100, 500, 1000, 5000, 10000, 50000, 100000];
 const STAR_THRESHOLDS: [u32; 8] = [0, 5, 10, 25, 50, 100, 250, 500];
 
@@ -138,6 +140,7 @@ pub(super) fn render_mod_panel(
     cache: &mut ModPanelRenderCache,
     native_cache: &mut NativeModPanelRenderCache,
     image_cache: &Entity<BoundedImageCache>,
+    window_height: Pixels,
 ) -> Div {
     let i18n = cx.global::<I18n>().clone();
     let native_source = cx.read_global(|state: &DownloadPageState, _cx| {
@@ -148,12 +151,11 @@ pub(super) fn render_mod_panel(
     }
     {
         let state = cx.global::<DownloadPageState>();
-        if state.levilauncher_loading && !state.levilauncher_loaded {
-            return render_loading_state(colors, &i18n);
-        }
-
         if let Some(err) = state.levilauncher_error.clone() {
             return render_error_state(colors, &err, &i18n);
+        }
+        if !state.levilauncher_loaded {
+            return render_loading_state(colors, state, window_height);
         }
     }
 
@@ -180,7 +182,7 @@ pub(super) fn render_mod_panel(
         .size_full()
         .flex()
         .flex_col()
-        .child(render_filters(colors, state, total_mods))
+        .child(render_filters(colors, state, Some(total_mods)))
         .child(render_list_header(colors, state))
         .child(
             div()
@@ -193,46 +195,41 @@ pub(super) fn render_mod_panel(
         .child(render_pagination(colors, page_index, total_pages, total_mods, &i18n))
 }
 
-fn render_loading_state(colors: &ThemeColors, _i18n: &I18n) -> Div {
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(16.))
-        .child(
-            div()
-                .w(px(64.))
-                .h(px(64.))
-                .rounded(px(crate::ui::theme::tokens::radius::MD))
-                .bg(Hsla {
-                    a: 0.08,
-                    ..colors.accent
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    svg()
-                        .path(lucide_gpui::icon!(refresh_cw))
-                        .size(px(32.))
-                        .text_color(colors.accent),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(15.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.text_primary)
-                .child(t!("LeviLaminaMods.loading")),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(colors.text_muted)
-                .child(t!("LeviLaminaMods.source")),
-        )
+fn catalog_row_shell(colors: &ThemeColors) -> Div {
+    div().w_full().h(px(ROW_HEIGHT)).flex_none().px(px(14.)).py(px(8.))
+        .flex().items_center().gap(px(12.))
+        .border_b_1().border_color(Hsla { a: 0.10, ..colors.border })
+}
+
+fn render_loading_state(colors: &ThemeColors, state: &DownloadPageState, window_height: Pixels) -> Div {
+    use super::loading::{skeleton_count, skeleton_text, static_block};
+    let count = skeleton_count(window_height, ROW_HEIGHT, state.levilauncher_page_size.max(1));
+    let block = |width, height| static_block(px(width), px(height), px(4.), colors.text_secondary, 0.10);
+    let column = |width, placeholder| div().w(px(width)).flex_none().flex().justify_end()
+        .child(block(placeholder, 10.));
+    div().size_full().flex().flex_col().overflow_hidden()
+        .child(render_filters(colors, state, None))
+        .child(render_list_header(colors, state))
+        .child(div().flex_1().min_h(px(0.)).overflow_hidden().flex().flex_col()
+            .children((0..count).map(|index| {
+                catalog_row_shell(colors)
+                    .child(div().flex_1().min_w(px(0.)).flex().items_center().gap(px(10.))
+                        .child(block(40., 40.).flex_none())
+                        .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                            skeleton_text(SharedString::from(format!("levilamina-skeleton-text-{index}")),
+                                div().w_full().flex().flex_col().gap(px(6.))
+                                    .child(block(144., 13.).max_w(relative(1.)))
+                                    .child(block(220., 10.).max_w(relative(1.)))
+                                    .child(block(290., 10.).max_w(relative(1.))))
+                        )))
+                    .child(column(STARS_WIDTH, 36.))
+                    .child(column(DOWNLOADS_WIDTH, 48.))
+                    .child(column(UPDATED_WIDTH, 76.))
+                    .child(block(ACTION_WIDTH, ACTION_HEIGHT).flex_none())
+            })))
+        .child(div().w_full().h(px(53.)).flex_none().bg(colors.surface)
+            .border_t_1().border_color(Hsla { a: 0.08, ..colors.border })
+            .flex().items_center().justify_center().child(block(104., 12.)))
 }
 
 fn render_error_state(colors: &ThemeColors, err: &SharedString, _i18n: &I18n) -> Div {
@@ -322,7 +319,7 @@ fn render_empty_state(colors: &ThemeColors, _i18n: &I18n) -> Div {
         )
 }
 
-fn render_filters(colors: &ThemeColors, state: &DownloadPageState, count: usize) -> Div {
+fn render_filters(colors: &ThemeColors, state: &DownloadPageState, count: Option<usize>) -> Div {
     let downloads = state.levilauncher_min_downloads;
     let stars = state.levilauncher_min_stars;
     let download_options = DOWNLOAD_THRESHOLDS.iter().map(|&value| {
@@ -387,7 +384,7 @@ fn render_filters(colors: &ThemeColors, state: &DownloadPageState, count: usize)
             }))
         })
         .child(div().ml_auto().text_color(colors.text_muted)
-            .child(t!("LeviLaminaMods.count", count = count)))
+            .child(count.map_or_else(|| t!("common.loading"), |count| t!("LeviLaminaMods.count", count = count))))
 }
 
 fn sort_header(
@@ -456,23 +453,26 @@ fn fallback_icon(colors: &ThemeColors) -> AnyElement {
         .into_any_element()
 }
 
+fn render_avatar(colors: &ThemeColors, url: &str, cache: Option<&Entity<BoundedImageCache>>) -> AnyElement {
+    let Some(cache) = cache.filter(|_| !url.trim().is_empty()) else {
+        return fallback_icon(colors);
+    };
+    let palette = *colors;
+    img(url.to_owned()).size(px(40.)).flex_none()
+        .rounded(px(crate::ui::theme::tokens::radius::SM))
+        .object_fit(ObjectFit::Cover).image_cache(cache)
+        .with_loading(move || fallback_icon(&palette))
+        .with_fallback(move || fallback_icon(&palette))
+        .into_any_element()
+}
+
 fn render_row(
     colors: &ThemeColors,
     entry: &LeviLaminaModEntry,
     index: usize,
     image_cache: &Entity<BoundedImageCache>,
 ) -> AnyElement {
-    let palette = *colors;
-    let avatar = if entry.avatar_url.trim().is_empty() {
-        fallback_icon(colors)
-    } else {
-        img(entry.avatar_url.clone()).size(px(40.)).flex_none()
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .object_fit(ObjectFit::Cover).image_cache(image_cache)
-            .with_loading(move || fallback_icon(&palette))
-            .with_fallback(move || fallback_icon(&palette))
-            .into_any_element()
-    };
+    let avatar = render_avatar(colors, &entry.avatar_url, Some(image_cache));
     let versions = entry.game_versions.iter().take(3).map(String::as_str).collect::<Vec<_>>().join(" · ");
     let versions = if entry.game_versions.len() > 3 {
         format!("{versions} +{}", entry.game_versions.len() - 3)
@@ -485,10 +485,7 @@ fn render_row(
     let id = entry.package_id.clone();
     let install_id = id.clone();
     let hover = Hsla { a: 0.05, ..colors.accent };
-    div().id(ElementId::NamedInteger("levilamina-row".into(), index as u64))
-        .w_full().min_h(px(68.)).px(px(14.)).py(px(8.))
-        .flex().items_center().gap(px(12.))
-        .border_b_1().border_color(Hsla { a: 0.10, ..colors.border })
+    catalog_row_shell(colors).id(ElementId::NamedInteger("levilamina-row".into(), index as u64))
         .hover(move |element| element.bg(hover))
         .child(div().id(ElementId::NamedInteger("levilamina-row-detail".into(), index as u64))
             .flex_1().min_w(px(0.)).flex().items_center().gap(px(12.)).cursor_pointer()
@@ -522,11 +519,21 @@ fn render_row(
         .child(div().w(px(UPDATED_WIDTH)).flex_none().flex().justify_end()
             .text_size(px(11.)).text_color(colors.text_muted).child(entry.updated_at.clone()))
         .on_click(move |_, _, cx| open_catalog_entry(cx, index, &id, false)))
-        .child(Button::new(ElementId::NamedInteger("levilamina-row-install".into(), index as u64))
-            .w(px(ACTION_WIDTH)).flex_none().text_size(px(12.))
-            .bg(Hsla { a: 0.08, ..colors.accent }).border_color(Hsla { a: 0.16, ..colors.accent })
-            .text_color(colors.accent).label(t!("common.install"))
-            .on_click(move |_, _, cx| open_catalog_entry(cx, index, &install_id, true)))
+        .child(div().id(ElementId::NamedInteger("levilamina-row-install".into(), index as u64))
+            .w(px(ACTION_WIDTH)).h(px(ACTION_HEIGHT)).flex_none()
+            .flex().items_center().justify_center().gap(px(5.))
+            .rounded(px(crate::ui::theme::tokens::radius::SM))
+            .bg(colors.accent).text_color(colors.btn_primary_text)
+            .cursor_pointer().hover({
+                let hover = colors.accent_hover;
+                move |style| style.bg(hover)
+            })
+            .child(svg().path(lucide_gpui::icon!(download)).size(px(14.)).flex_none().text_color(colors.btn_primary_text))
+            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child(t!("common.install")))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                open_catalog_entry(cx, index, &install_id, true);
+            }))
         .into_any_element()
 }
 
@@ -767,20 +774,11 @@ pub(super) fn render_detail_modal_content(
     .rounded(px(crate::ui::theme::tokens::radius::SM))
     .into_any_element();
 
+    let image_cache = state.mod_image_cache.as_ref().and_then(|cache| cache.upgrade());
     let header = div().w_full().flex_none().px(px(20.)).py(px(14.))
         .border_b_1().border_color(Hsla { a: 0.12, ..colors.border })
         .flex().items_center().gap(px(12.))
-        .child(if mod_entry.avatar_url.trim().is_empty() {
-            fallback_icon(colors)
-        } else {
-            let palette = *colors;
-            img(mod_entry.avatar_url.clone()).size(px(40.)).flex_none()
-                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                .object_fit(ObjectFit::Cover)
-                .with_loading(move || fallback_icon(&palette))
-                .with_fallback(move || fallback_icon(&palette))
-                .into_any_element()
-        })
+        .child(render_avatar(colors, &mod_entry.avatar_url, image_cache.as_ref()))
         .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(3.))
             .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD)
                 .text_color(colors.text_primary).overflow_hidden().text_ellipsis().child(mod_name))
@@ -840,9 +838,9 @@ pub(super) fn render_detail_modal_content(
                 })));
         }
     }
-    if !mod_entry.readmes.is_empty() {
-        overview = overview.child(info_row(colors, SharedString::from("README"),
-            mod_entry.readmes.iter().map(|readme| readme.file.as_str()).collect::<Vec<_>>().join(" · ")));
+    if detail_state == ModDetailState::Ready && !mod_entry.readmes.is_empty() {
+        overview = overview.child(modal_separator(colors))
+            .child(render_readme(colors, state, mod_entry, request_id));
     }
     let installed_label = match (selected_target, registration) {
         (Some(_), Some(record)) => format!("v{} · {}", record.version,
@@ -1013,6 +1011,58 @@ pub(super) fn render_detail_modal_content(
         .bg(colors.surface).rounded(px(crate::ui::theme::tokens::radius::SM))
         .border_1().border_color(colors.border).flex().flex_col().overflow_hidden()
         .child(header).child(body).child(footer)
+}
+
+fn render_readme(colors: &ThemeColors, state: &DownloadPageState, entry: &LeviLaminaModEntry, request_id: u64) -> Div {
+    let selected = state.levilauncher_readme_file.as_ref();
+    let busy = matches!(&state.levilauncher_readme, ModReadmeState::Loading);
+    let mut panel = div().w_full().min_w(px(0.)).flex().flex_col().gap(px(8.))
+        .child(section_title(colors, SharedString::from("README")))
+        .child(div().flex().flex_wrap().items_center().gap(px(6.))
+            .children(entry.readmes.iter().enumerate().map(|(index, descriptor)| {
+                let file = SharedString::from(descriptor.file.clone());
+                let active = selected == Some(&file);
+                let label = if descriptor.lang.is_empty() { file.clone() } else {
+                    SharedString::from(format!("{} · {}", descriptor.file, descriptor.lang))
+                };
+                let button = div().id(ElementId::NamedInteger("mod-readme-file".into(), index as u64))
+                    .flex().items_center().gap(px(5.)).px(px(8.)).py(px(6.))
+                    .rounded(px(crate::ui::theme::tokens::radius::SM))
+                    .bg(Hsla { a: if active { 0.14 } else { 0.05 }, ..colors.accent })
+                    .text_size(px(12.)).text_color(if active { colors.accent } else { colors.text_primary })
+                    .child(svg().path(lucide_gpui::icon!(file_text)).size(px(14.)).flex_none())
+                    .child(label);
+                if busy { button.into_any_element() } else {
+                    button.cursor_pointer().on_click(move |_, _, cx| {
+                        super::mod_install::load_readme(cx, request_id, file.clone());
+                    }).into_any_element()
+                }
+            })));
+    if let Some(file) = selected {
+        panel = panel.child(div().w_full().flex().items_center().gap(px(8.))
+            .child(div().flex_1().min_w(px(0.)).text_size(px(11.)).text_color(colors.text_muted)
+                .overflow_hidden().text_ellipsis().child(file.clone()))
+            .child(crate::ui::components::button::ghost_button(colors, "mod-readme-close", t!("common.close"))
+                .on_click(move |_, _, cx| super::mod_install::close_readme(cx, request_id))));
+    }
+    match &state.levilauncher_readme {
+        ModReadmeState::Idle => panel,
+        ModReadmeState::Loading => panel.child(status_notice(colors, t!("common.loading"), false)),
+        ModReadmeState::Error(error) => {
+            let file = selected.cloned();
+            panel.child(status_notice(colors, error.clone(), true))
+                .child(crate::ui::components::button::secondary_button(colors, "mod-readme-retry", t!("common.retry"))
+                    .on_click(move |_, _, cx| {
+                        if let Some(file) = file.clone() {
+                            super::mod_install::load_readme(cx, request_id, file);
+                        }
+                    }))
+        }
+        ModReadmeState::Ready(document) => panel.child(
+            div().w_full().min_w(px(0.)).overflow_hidden()
+                .child(crate::ui::components::markdown::render_document(document, colors, colors.bg.l < 0.5))
+        ),
+    }
 }
 
 fn modal_separator(colors: &ThemeColors) -> Div {
