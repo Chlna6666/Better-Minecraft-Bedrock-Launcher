@@ -198,7 +198,7 @@ fn repeated_window_resize_commits_exact_root_coverage_without_stale_cached_bound
             window.content_bounds_changed(cx);
             if grow_w != 0. || grow_h != 0. {
                 assert!(
-                    !window.force_view_cache_refresh(),
+                    !window.force_view_cache_refresh,
                     "pure client resize uses dependency-checked replay instead of a global cache barrier"
                 );
             }
@@ -239,7 +239,7 @@ fn unchanged_native_size_move_state_does_not_dirty_root(cx: &mut TestAppContext)
         window.live_resize_active = true;
         window.content_bounds_changed(cx);
         assert!(!window.invalidator.is_dirty());
-        assert!(!window.force_view_cache_refresh());
+        assert!(!window.force_view_cache_refresh);
         assert!(!window.force_full_redraw.get());
         assert!(!window.live_resize_active);
     });

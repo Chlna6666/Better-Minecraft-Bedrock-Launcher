@@ -381,7 +381,7 @@ impl AccessLog {
     }
 
     #[cfg(test)]
-    fn to_vec(&self) -> Vec<usize> {
+    pub(super) fn to_vec(&self) -> Vec<usize> {
         let mut ids = Vec::with_capacity(self.len());
         self.visit(0..self.len(), |slice| ids.extend_from_slice(slice));
         ids

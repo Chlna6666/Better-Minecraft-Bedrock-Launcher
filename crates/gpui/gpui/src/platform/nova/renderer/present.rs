@@ -47,7 +47,7 @@ enum SidecarBridgeCpuPhase {
 // debug_assertions: ordinary GPUI frames use the same consumer path.
 const SIDECAR_BRIDGE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn explicit_sidecar_bridge_trace(value: Option<&str>) -> bool {
     matches!(value, Some("1" | "true"))
 }

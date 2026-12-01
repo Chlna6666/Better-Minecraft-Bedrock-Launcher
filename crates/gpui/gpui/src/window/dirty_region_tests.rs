@@ -100,7 +100,7 @@ fn async_owner_refresh_preserves_sibling_window_caches(cx: &mut TestAppContext) 
             window.draw(app).clear();
             window.test_complete_frame(None, app);
             assert!(!window.invalidator.is_dirty());
-            assert!(!window.force_view_cache_refresh());
+            assert!(!window.force_view_cache_refresh);
         })
         .expect("initial draw");
     }
@@ -112,18 +112,18 @@ fn async_owner_refresh_preserves_sibling_window_caches(cx: &mut TestAppContext) 
             app.update(|app| {
                 app.update_window(sibling, |_, window, _| {
                     assert!(!window.invalidator.is_dirty());
-                    assert!(!window.force_view_cache_refresh());
+                    assert!(!window.force_view_cache_refresh);
                 })
                 .expect("clean sibling baseline");
                 app.update_window(owner, |_, window, _| {
                     window.refresh();
                     assert!(window.invalidator.is_dirty());
-                    assert!(window.force_view_cache_refresh());
+                    assert!(window.force_view_cache_refresh);
                 })
                 .expect("owner window still exists");
                 app.update_window(sibling, |_, window, _| {
                     assert!(!window.invalidator.is_dirty());
-                    assert!(!window.force_view_cache_refresh());
+                    assert!(!window.force_view_cache_refresh);
                 })
                 .expect("sibling cache remains clean before frame processing");
             })

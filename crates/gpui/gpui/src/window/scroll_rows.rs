@@ -4980,7 +4980,7 @@ mod scoped_row_tests {
         let actions = Rc::new(crate::ActionRegistry::default());
         let mut old = super::super::Frame::new(DispatchTree::new(keymap.clone(), actions.clone()));
         let mut fresh = super::super::Frame::new(DispatchTree::new(keymap, actions));
-        let root = old.dispatch_tree.push_node();
+        let dispatch_root = old.dispatch_tree.push_node();
         for index in 0..PREFIX+ROWS {
             old.dispatch_tree.push_node();
             old.dispatch_tree.pop_node();
@@ -5093,7 +5093,7 @@ mod scoped_row_tests {
             scene: &scene, dispatch: &dispatch, hitboxes: &empty, states: &empty,
             state_prepaint_edits: None, mouse: &empty, ime: &empty, text: None, text_prepaint_edits: None,
         };
-        let candidate = old.prepare_boundary_records(&fresh, &[], &empty, &empty, &dispatch, root,
+        let candidate = old.prepare_boundary_records(&fresh, &[], &empty, &empty, &dispatch, dispatch_root,
             &empty, &empty, true).unwrap();
 
         // Cutting a physical page that contains the first surviving

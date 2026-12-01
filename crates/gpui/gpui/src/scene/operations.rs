@@ -1147,6 +1147,7 @@ mod boundary_splice_tests {
         assert_eq!(positions.next().unwrap().0, expected[..2].iter().sum::<usize>());
         assert_eq!(positions.next_back().unwrap().0, expected[..63].iter().sum::<usize>());
         assert_eq!(positions.len(), 60);
+        drop(positions);
         let before = scene.segments.iter().map(|segment| segment.range.len()).collect::<Vec<_>>();
         scene.compact();
         assert!(before.into_iter().eq(scene.segments.iter().map(|segment| segment.range.len())));
