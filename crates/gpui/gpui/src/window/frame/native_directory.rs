@@ -9,6 +9,11 @@ pub(crate) trait NativeDirectoryNode: Sized {
     fn height(&self) -> u8;
     fn entries(&self) -> Option<&[Self::Entry]>;
     fn children(&self) -> (&Self::Owner, &Self::Owner);
+    // A logical overlay may project child ownership during structural joins.
+    fn owned_children(&self) -> (Self::Owner, Self::Owner) {
+        let (left, right) = self.children();
+        (left.clone(), right.clone())
+    }
     fn leaf(entries: Vec<Self::Entry>) -> Self::Owner;
     fn branch(left: Self::Owner, right: Self::Owner) -> Self::Owner;
     fn entry_len(entry: &Self::Entry) -> usize;
@@ -16,20 +21,20 @@ pub(crate) trait NativeDirectoryNode: Sized {
 
     fn balance(left: Self::Owner, right: Self::Owner) -> Self::Owner {
         if left.height() > right.height() + 1 {
-            let (a, b) = left.children();
+            let (a, b) = left.owned_children();
             if a.height() >= b.height() {
-                Self::branch(a.clone(), Self::branch(b.clone(), right))
+                Self::branch(a, Self::branch(b, right))
             } else {
-                let (b1, b2) = b.children();
-                Self::branch(Self::branch(a.clone(), b1.clone()), Self::branch(b2.clone(), right))
+                let (b1, b2) = b.owned_children();
+                Self::branch(Self::branch(a, b1), Self::branch(b2, right))
             }
         } else if right.height() > left.height() + 1 {
-            let (a, b) = right.children();
+            let (a, b) = right.owned_children();
             if b.height() >= a.height() {
-                Self::branch(Self::branch(left, a.clone()), b.clone())
+                Self::branch(Self::branch(left, a), b)
             } else {
-                let (a1, a2) = a.children();
-                Self::branch(Self::branch(left, a1.clone()), Self::branch(a2.clone(), b.clone()))
+                let (a1, a2) = a.owned_children();
+                Self::branch(Self::branch(left, a1), Self::branch(a2, b))
             }
         } else {
             Self::branch(left, right)
@@ -39,11 +44,11 @@ pub(crate) trait NativeDirectoryNode: Sized {
     // Structural joins never pack a stable complete leaf into a new one.
     fn join(left: Self::Owner, right: Self::Owner) -> Self::Owner {
         if left.height() > right.height() + 1 {
-            let (a, b) = left.children();
-            Self::balance(a.clone(), Self::join(b.clone(), right))
+            let (a, b) = left.owned_children();
+            Self::balance(a, Self::join(b, right))
         } else if right.height() > left.height() + 1 {
-            let (a, b) = right.children();
-            Self::balance(Self::join(left, a.clone()), b.clone())
+            let (a, b) = right.owned_children();
+            Self::balance(Self::join(left, a), b)
         } else {
             Self::branch(left, right)
         }
@@ -57,6 +62,10 @@ pub(crate) trait NativeDirectoryNode: Sized {
     }
 
     fn slice(node: &Self::Owner, range: Range<usize>) -> Option<Self::Owner> {
+        Self::slice_inner(node, range)
+    }
+
+    fn slice_inner(node: &Self::Owner, range: Range<usize>) -> Option<Self::Owner> {
         if range.is_empty() { return None; }
         debug_assert!(range.start <= range.end && range.end <= node.weight());
         if range.start == 0 && range.end == node.weight() { return Some(node.clone()); }

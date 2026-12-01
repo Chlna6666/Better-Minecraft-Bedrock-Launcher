@@ -24,6 +24,9 @@ struct Node {
 enum Kind {
     Leaf(Vec<Block>),
     Branch(Tree, Tree),
+    // The physical tree retains its original identities. This occurrence
+    // owns a dense logical interval independent of those identities.
+    Rebased(Tree),
 }
 
 impl Node {
@@ -46,10 +49,42 @@ impl Node {
         })
     }
 
+    fn rebase(mut source: Tree, first: AccessIdentity) -> Tree {
+        if source.dense && source.min == first { return source; }
+        // Replace the outer overlay instead of stacking wrappers on
+        // repeated frame replay. Descendants remain physically shared.
+        if let Kind::Rebased(inner) = &source.kind {
+            source = inner.clone();
+        }
+        Rc::new(Self {
+            len: source.len, slots: source.slots + 1, height: source.height,
+            dense: true, min: first, max: first.advance(source.len - 1),
+            kind: Kind::Rebased(source),
+        })
+    }
+
+    fn physical(&self) -> &Self {
+        match &self.kind {
+            Kind::Rebased(source) => source.physical(),
+            _ => self,
+        }
+    }
+
+    // Resolve tail editability, the last block, and leaf occupancy in
+    // a single descent. Never edit a physical subtree through an overlay.
+    fn editable_tail(&self) -> Option<(&Block, usize)> {
+        match &self.kind {
+            Kind::Rebased(_) => None,
+            Kind::Branch(_, right) => right.editable_tail(),
+            Kind::Leaf(items) => Some((items.last().unwrap(), items.len())),
+        }
+    }
+
     fn children(&self) -> (&Tree, &Tree) {
         match &self.kind {
             Kind::Branch(left, right) => (left, right),
             Kind::Leaf(_) => unreachable!("branch required"),
+            Kind::Rebased(source) => source.children(),
         }
     }
 
@@ -57,6 +92,7 @@ impl Node {
         match &self.kind {
             Kind::Leaf(items) => items.last().unwrap(),
             Kind::Branch(_, right) => right.last(),
+            Kind::Rebased(source) => source.last(),
         }
     }
 
@@ -76,6 +112,7 @@ impl Node {
                 self.min = left.min.min(right.min);
                 self.max = left.max.max(right.max);
             }
+            Kind::Rebased(_) => unreachable!("immutable rebased access subtree"),
         }
     }
 
@@ -87,6 +124,7 @@ impl Node {
                 else { items.push(item); }
             }
             Kind::Branch(_, right) => Self::edit_tail(right, item, merge),
+            Kind::Rebased(_) => unreachable!("immutable rebased access subtree"),
         }
         node.refresh();
     }
@@ -102,6 +140,7 @@ impl Node {
             Kind::Branch(left, right) => {
                 if index < left.len { left.identity_at(index) } else { right.identity_at(index - left.len) }
             }
+            Kind::Rebased(_) => unreachable!("dense rebased access subtree"),
         }
     }
 
@@ -125,6 +164,7 @@ impl Node {
             }
             Kind::Branch(left, right) => left.resolve(id, base)
                 .or_else(|| right.resolve(id, base + left.len)),
+            Kind::Rebased(_) => unreachable!("dense rebased access subtree"),
         }
     }
 
@@ -159,6 +199,7 @@ impl Node {
                     right.append_cancelled(range.start.saturating_sub(left.len)..range.end - left.len, output);
                 }
             }
+            Kind::Rebased(_) => unreachable!("dense rebased access subtree"),
         }
     }
 
@@ -180,6 +221,7 @@ impl Node {
                 Self::recycle(left, pending);
                 Self::recycle(right, pending);
             }
+            Kind::Rebased(source) => Self::recycle(source, pending),
         }
     }
 }
@@ -193,9 +235,29 @@ impl NativeDirectoryNode for Node {
         match &self.kind {
             Kind::Leaf(items) => Some(items),
             Kind::Branch(..) => None,
+            Kind::Rebased(source) => source.entries(),
         }
     }
     fn children(&self) -> (&Tree, &Tree) { Node::children(self) }
+    fn owned_children(&self) -> (Tree, Tree) {
+        let (left, right) = self.children();
+        if matches!(&self.kind, Kind::Rebased(_)) {
+            (Self::rebase(left.clone(), self.min),
+                Self::rebase(right.clone(), self.min.advance(left.len)))
+        } else {
+            (left.clone(), right.clone())
+        }
+    }
+    fn slice(node: &Tree, range: Range<usize>) -> Option<Tree> {
+        if range.is_empty() { return None; }
+        debug_assert!(range.end <= node.len);
+        if range.start == 0 && range.end == node.len { return Some(node.clone()); }
+        if let Kind::Rebased(source) = &node.kind {
+            let first = node.min.advance(range.start);
+            return Some(Self::rebase(Self::slice(source, range)?, first));
+        }
+        Self::slice_inner(node, range)
+    }
     fn leaf(entries: Vec<Self::Entry>) -> Tree { Node::leaf(entries) }
     fn branch(left: Tree, right: Tree) -> Tree { Node::branch(left, right) }
     fn entry_len(entry: &Self::Entry) -> usize { entry.len }
@@ -240,7 +302,9 @@ impl<'a> AccessSlice<'a> {
     }
 
     fn narrow(mut self, len: usize) -> Self {
-        while let Kind::Branch(left, right) = &self.node.kind {
+        loop {
+            self.node = self.node.physical();
+            let Kind::Branch(left, right) = &self.node.kind else { break; };
             if self.local >= left.len {
                 self.local -= left.len;
                 self.node = right;
@@ -257,6 +321,7 @@ impl<'a> AccessSlice<'a> {
         match &self.node.kind {
             Kind::Branch(left, _) => left.len - self.local,
             Kind::Leaf(_) => len,
+            Kind::Rebased(_) => unreachable!("physical access slice"),
         }
     }
 
@@ -319,9 +384,11 @@ impl Directory {
     pub(super) fn identity_at(&self, index: usize) -> Option<AccessIdentity> { self.0.as_ref()?.identity_at(index) }
 
     pub(super) fn push(&mut self, item: Block) {
-        if let Some(root) = self.0.as_mut() {
-            let merge = root.last().contiguous_with(&item);
-            if merge || root.tail_count() < LEAF_LIMIT {
+        if let Some(root) = self.0.as_mut()
+            && let Some((last, count)) = root.editable_tail()
+        {
+            let merge = last.contiguous_with(&item);
+            if merge || count < LEAF_LIMIT {
                 Node::edit_tail(root, item, merge);
                 return;
             }
@@ -330,8 +397,10 @@ impl Directory {
     }
 
     pub(super) fn pop(&mut self) -> Option<Block> {
-        let item = self.last()?.clone();
-        self.truncate(self.len() - item.len);
+        let mut item = self.last()?.clone();
+        let start = self.len() - item.len;
+        item.identity = self.identity_at(start).expect("logical tail identity");
+        self.truncate(start);
         Some(item)
     }
 
@@ -344,6 +413,24 @@ impl Directory {
         debug_assert!(range.end <= source.len());
         let selected = source.0.as_ref().and_then(|root| Node::slice(root, range));
         self.0 = Node::concat(self.0.take(), selected);
+    }
+
+    /// Adopt a physical directory interval under fresh logical IDs.
+    pub(super) fn append_rebased(&mut self, source: &Self, range: Range<usize>, first: AccessIdentity) {
+        debug_assert!(range.end <= source.len());
+        let selected = source.0.as_ref().and_then(|root| Node::slice(root, range))
+            .map(|root| Node::rebase(root, first));
+        self.0 = Node::concat(self.0.take(), selected);
+    }
+
+    pub(super) fn rebased_slice(&self, range: Range<usize>, first: AccessIdentity) -> Self {
+        let mut result = Self::default();
+        result.append_rebased(self, range, first);
+        result
+    }
+
+    pub(super) fn append_directory(&mut self, other: Self) {
+        self.0 = Node::concat(self.0.take(), other.0);
     }
 
     pub(super) fn cancel(&mut self, range: Range<usize>) {
@@ -405,6 +492,7 @@ impl Directory {
                     stack.push((right, start + left.len));
                     stack.push((left, start));
                 }
+                Kind::Rebased(source) => stack.push((source, start)),
             }
         })
     }
@@ -413,8 +501,11 @@ impl Directory {
     pub(super) fn shared_nodes(&self, other: &Self) -> usize {
         use std::collections::HashSet;
         fn collect(node: &Tree, set: &mut HashSet<*const Node>) {
-            if set.insert(Rc::as_ptr(node)) && let Kind::Branch(a, b) = &node.kind {
-                collect(a, set); collect(b, set);
+            if !set.insert(Rc::as_ptr(node)) { return; }
+            match &node.kind {
+                Kind::Branch(a, b) => { collect(a, set); collect(b, set); }
+                Kind::Rebased(source) => collect(source, set),
+                Kind::Leaf(_) => {}
             }
         }
         let (mut a, mut b) = (HashSet::new(), HashSet::new());
@@ -445,6 +536,15 @@ impl Directory {
                     assert_eq!(node.min, a.min.min(b.min));
                     assert_eq!(node.max, a.max.max(b.max));
                     check(a); check(b);
+                }
+                Kind::Rebased(source) => {
+                    assert!(!matches!(&source.kind, Kind::Rebased(_)));
+                    assert!(node.dense);
+                    assert_eq!(node.len, source.len);
+                    assert_eq!(node.height, source.height);
+                    assert_eq!(node.slots, source.slots + 1);
+                    assert_eq!(node.max, node.min.advance(node.len - 1));
+                    check(source);
                 }
             }
         }

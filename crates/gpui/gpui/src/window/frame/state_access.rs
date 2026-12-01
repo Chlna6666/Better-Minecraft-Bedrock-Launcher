@@ -11,6 +11,9 @@ use directory::Directory;
 
 // Bound the amount of unrelated ownership retained by a shared subrange.
 const PAGE_LEN: usize = 64;
+// Small fragments stay in the existing packed leaf writer. Larger
+// intervals can amortize a logical subtree overlay without key copies.
+const SUBTREE_ADOPTION_MIN: usize = PAGE_LEN * 2;
 
 static NEXT_ACCESS_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
@@ -455,7 +458,7 @@ impl StateAccessLog {
         let Some(last) = self.blocks.last() else { return; };
         let Some(page) = &last.page else { return; };
         if last.len * 4 >= page.len()
-            || self.next_identity != Some(last.identity.advance(last.len)) { return; }
+            || self.blocks.identity_at(self.blocks.len() - 1).map(|id| id.advance(1)) != self.next_identity { return; }
         let last = self.blocks.pop().unwrap();
         self.pending_identity = Some(last.identity);
         let page = last.page.unwrap();
@@ -491,6 +494,17 @@ impl StateAccessLog {
         // provenance outside the writer until the entire run is appended.
         let mut replay = self.replay_coverage.take().filter(|coverage| coverage.matches(source));
         if let Some(coverage) = &mut replay { coverage.append(self.len, range.clone()); }
+        // Large sealed intervals adopt a native subtree instead of
+        // constructing a Block for every shared physical page. Small
+        // intervals retain the original bounded-page packing policy.
+        if range.len() >= SUBTREE_ADOPTION_MIN && range.end <= source.blocks.len() {
+            self.freeze();
+            let first = self.allocate(range.len());
+            self.len += range.len();
+            self.blocks.append_rebased(&source.blocks, range, first);
+            self.replay_coverage = replay;
+            return;
+        }
         for (start, block) in source.blocks_in(range.clone()) {
             let mut block = block.slice(range.start.saturating_sub(start)..(range.end - start).min(block.len));
             // A tiny fragment must not retain an almost entirely unused old
@@ -561,10 +575,16 @@ impl StateAccessLog {
                     result.len += range.len();
                 }
                 super::SpliceSource::Replacement => {
-                    for (start, block) in replacement.blocks_in(range.clone()) {
-                        let mut block = block.slice(range.start.saturating_sub(start)..(range.end - start).min(block.len));
-                        block.identity = result.allocate(block.len);
-                        result.append(block);
+                    if range.len() >= SUBTREE_ADOPTION_MIN {
+                        let first = result.allocate(range.len());
+                        result.len += range.len();
+                        result.blocks.append_rebased(&replacement.blocks, range, first);
+                    } else {
+                        for (start, block) in replacement.blocks_in(range.clone()) {
+                            let mut block = block.slice(range.start.saturating_sub(start)..(range.end - start).min(block.len));
+                            block.identity = result.allocate(block.len);
+                            result.append(block);
+                        }
                     }
                 }
             }
@@ -596,15 +616,24 @@ impl StateAccessLog {
             coverage.move_to_end(range.clone(), self.len);
         }
         self.freeze();
-        let blocks: smallvec::SmallVec<[Block; 4]> = self.blocks_in(range.clone())
-            .map(|(start, block)| block.slice(range.start.saturating_sub(start)..(range.end - start).min(block.len)))
-            .collect();
-        self.cancel(range);
-        for mut block in blocks {
-            // The original coordinates remain tombstones; the appended
-            // visits are new occurrences, not aliases of those slots.
-            block.identity = self.allocate(block.len);
-            self.append(block);
+        let len = range.len();
+        if len >= SUBTREE_ADOPTION_MIN {
+            let first = self.allocate(len);
+            let moved = self.blocks.rebased_slice(range.clone(), first);
+            self.cancel(range);
+            // Retire original occurrences to tombstones and append the
+            // same physical subtree under a distinct logical interval.
+            self.blocks.append_directory(moved);
+            self.len += len;
+        } else {
+            let blocks: smallvec::SmallVec<[Block; 4]> = self.blocks_in(range.clone())
+                .map(|(start, block)| block.slice(range.start.saturating_sub(start)..(range.end - start).min(block.len)))
+                .collect();
+            self.cancel(range);
+            for mut block in blocks {
+                block.identity = self.allocate(block.len);
+                self.append(block);
+            }
         }
         self.replay_coverage = replay;
     }
@@ -782,6 +811,76 @@ mod tests {
         for k in delta.fresh.into_iter().flat_map(|r| next.keys(r)) { *counts.entry(k.clone()).or_default() += 1; }
         for k in next.keys(0..next.len()) { *counts.entry(k.clone()).or_default() -= 1; }
         assert!(counts.values().all(|&count| count == 0));
+    }
+
+    #[test]
+    fn consecutive_frame_replays_do_not_stack_root_identity_overlays() {
+        let mut original = StateAccessLog::default();
+        for i in 0..PAGE_LEN * 64 { original.push(Some(key(i))); }
+        original.freeze();
+        let len = original.len();
+        let mut current = StateAccessLog::default();
+        current.share(&original, 0..len);
+        let capacity = current.blocks.capacity();
+        for _ in 0..64 {
+            let mut next = StateAccessLog::default();
+            next.share(&current, 0..len);
+            next.freeze();
+            assert_eq!(next.blocks.capacity(), capacity);
+            assert!(next.blocks.shared_nodes(&original.blocks) > 0);
+            assert_ne!(next.logical_identity(0), current.logical_identity(0));
+            assert!(next.resolve_identity(current.logical_identity(0).unwrap()).is_none());
+            next.blocks.validate();
+            current = next;
+        }
+    }
+
+    #[test]
+    fn replay_and_replacement_adopt_physical_subtrees_with_unique_logical_ids() {
+        const N: usize = PAGE_LEN * 1024;
+        let mut old = StateAccessLog::default();
+        for i in 0..N { old.push(Some(key(i % 19))); }
+        old.freeze();
+        let mut next = StateAccessLog::default();
+        next.share(&old, 0..N);
+        next.share(&old, 0..N);
+        assert!(next.blocks.shared_nodes(&old.blocks) > 32);
+        let mut delta = directory::AccessDelta::default();
+        old.blocks.edited_accesses(0..N, &next.blocks, N..2 * N, &mut delta);
+        assert!(delta.removed.is_empty() && delta.inserted.is_empty());
+        assert_eq!(delta.block_pairs, 0);
+        assert!(delta.shared_subtrees > 0);
+        let first = next.logical_identity(0).unwrap();
+        let second = next.logical_identity(N).unwrap();
+        assert_ne!(first, second);
+        assert_ne!(first, old.logical_identity(0).unwrap());
+        let cut = N / 2 + 1;
+        let saved = next.logical_identity(cut).unwrap();
+        next.cancel(cut..cut + 2);
+        next.truncate(N + 13);
+        next.push(Some(key(999)));
+        next.freeze();
+        assert_eq!(next.resolve_identity(saved), Some(cut));
+        assert!(next.key(cut).is_none());
+        assert_eq!(next.resolve_identity(second), Some(N));
+        assert_eq!(next.key(N + 13), Some(&key(999)));
+        next.blocks.validate();
+        for i in 0..next.len() {
+            assert_eq!(next.resolve_identity(next.logical_identity(i).unwrap()), Some(i));
+        }
+
+        let plan = super::super::RecordSplicePlan::new(N, next.len(),
+            &[(0..0, 0..N), (N..N, 0..N)]).unwrap();
+        let mut adopted = old.with_spliced_records(&next, &plan).unwrap();
+        assert!(adopted.blocks.shared_nodes(&old.blocks) > 32);
+        assert_eq!(adopted.resolve_identity(old.logical_identity(0).unwrap()), Some(N));
+        let before = adopted.logical_identity(0).unwrap();
+        adopted.move_to_end(0..N);
+        assert_eq!(adopted.resolve_identity(before), Some(0));
+        assert!(adopted.key(0).is_none());
+        assert_ne!(adopted.logical_identity(3 * N), Some(before));
+        assert_eq!(adopted.key(3 * N), next.key(0));
+        adopted.blocks.validate();
     }
 
     #[test]
