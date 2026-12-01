@@ -57,11 +57,22 @@ impl Page {
     }
 }
 
+/// Identity of a replayed run. A repeated or out-of-order source run
+/// cannot claim the same logical callbacks a second time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::window) enum ReplayMouseIdentity {
+    Retained,
+    Fresh(MouseIdentity),
+}
+
 #[derive(Default)]
 pub(crate) struct MouseListenerStore {
     pages: Directory,
     pending: Vec<MouseListener>,
     next_identity: Option<MouseIdentity>,
+    // Ordered retained ranges from the single committed source frame.
+    // A fresh replay never extends this frontier.
+    replay_frontier: usize,
     len: usize,
 }
 
@@ -185,6 +196,26 @@ impl MouseListenerStore {
         self.share_pages(source, range, false);
     }
 
+    /// Normal Frame replay has one committed source. Retain identities
+    /// only for an ordered disjoint subsequence; ambiguous or repeated
+    /// ranges use the ordinary fresh occurrence allocation. This proof
+    /// costs one checkpoint, not a per-callback identity set.
+    pub(in crate::window) fn share_replay(
+        &mut self, source: &Self, range: Range<usize>,
+    ) -> ReplayMouseIdentity {
+        assert!(source.contains(&range));
+        if range.is_empty() { return ReplayMouseIdentity::Retained; }
+        if range.start >= self.replay_frontier {
+            self.replay_frontier = range.end;
+            self.share_boundary(source, range);
+            ReplayMouseIdentity::Retained
+        } else {
+            let first = self.next_occurrence();
+            self.share(source, range);
+            ReplayMouseIdentity::Fresh(first)
+        }
+    }
+
     /// Structural adoption must keep even short, complete native pages.
     /// Only an actually cut page clones bounded surviving callback handles.
     pub(in crate::window) fn share_boundary(&mut self, source: &Self, range: Range<usize>) {
@@ -248,6 +279,7 @@ impl MouseListenerStore {
         self.pages.clear();
         self.pending.clear();
         self.next_identity = None;
+        self.replay_frontier = 0;
         self.len = 0;
     }
 
@@ -295,6 +327,49 @@ mod tests {
         next.clear();
         next.push(MouseListener::new::<MouseDownEvent>(Box::new(|_, _, _, _| {})));
         assert!(next.resolve_span(before).is_none());
+    }
+
+    #[test]
+    fn ordered_mouse_replay_preserves_occurrences_but_duplicates_are_fresh() {
+        let mut old = MouseListenerStore::default();
+        for _ in 0..PAGE_SIZE * 5 + 7 {
+            old.push(MouseListener::new::<MouseDownEvent>(Box::new(|_, _, _, _| {})));
+        }
+        old.freeze();
+        let mut next = MouseListenerStore::default();
+        let mut expected = Vec::new();
+        for (range, retain) in [(1..65, true), (100..150, true), (45..110, false),
+            (65..75, false), (150..320, true), (320..327, true), (0..0, true)]
+        {
+            // Fresh app callbacks interleaved with retained/replayed ones.
+            let fresh = next.next_occurrence();
+            next.push(MouseListener::new::<MouseDownEvent>(Box::new(|_, _, _, _| {})));
+            expected.push(fresh);
+            let identity = next.share_replay(&old, range.clone());
+            assert_eq!(matches!(identity, ReplayMouseIdentity::Retained), retain);
+            match identity {
+                ReplayMouseIdentity::Retained => expected.extend(range.map(|i| old.identity_at(i).unwrap())),
+                ReplayMouseIdentity::Fresh(first) => {
+                    for (offset, i) in range.enumerate() {
+                        let id = first.advance(offset);
+                        assert_ne!(old.identity_at(i), Some(id));
+                        expected.push(id);
+                    }
+                }
+            }
+        }
+        next.freeze();
+        next.pages.validate();
+        assert_eq!(next.len(), expected.len());
+        let unique = expected.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(unique.len(), expected.len());
+        for (rank, id) in expected.into_iter().enumerate() {
+            assert_eq!(next.identity_at(rank), Some(id));
+            assert_eq!(next.resolve_identity(id), Some(rank));
+        }
+        next.clear();
+        assert_eq!(next.share_replay(&old, 0..1), ReplayMouseIdentity::Retained);
+        assert_eq!(next.identity_at(0), old.identity_at(0));
     }
 
     #[test]

@@ -465,21 +465,7 @@ impl Window {
             }
             self.next_frame.input_handlers.push(handler);
         }
-        let mounted_start = self.next_frame.mounted_scroll_sources.len();
-        super::scroll_dependencies::replay_scroll_sources(
-            self.rendered_frame.mounted_scroll_sources.view(), &self.rendered_frame.mouse_listeners,
-            self.next_frame.mounted_scroll_sources.compact_mut(), &mut self.next_frame.mouse_listeners,
-            range.start.mouse_listeners_index..range.end.mouse_listeners_index,
-        );
-        let previous = self.mounted_scroll_routing.get_mut()
-            .reusable_routes(self.rendered_frame.mounted_scroll_sources.view());
-        self.next_frame.mounted_scroll_registration.appended_with_previous(
-            self.next_frame.mounted_scroll_sources.compact_mut(), mounted_start, previous,
-        );
-        self.next_frame.mouse_listeners.share(
-            &self.rendered_frame.mouse_listeners,
-            range.start.mouse_listeners_index..range.end.mouse_listeners_index,
-        );
+        self.replay_mounted_mouse(range.start.mouse_listeners_index..range.end.mouse_listeners_index);
         self.next_frame.accessed_element_states.share(
             &self.rendered_frame.accessed_element_states,
             range.start.accessed_element_states_index..range.end.accessed_element_states_index,

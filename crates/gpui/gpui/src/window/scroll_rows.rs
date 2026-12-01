@@ -2283,6 +2283,7 @@ impl Window {
             || self.draw_was_degraded
             || self.requested_autoscroll.is_some()
             || !self.next_frame.mounted_scroll_sources.is_empty()
+            || self.next_frame.mounted_scroll_registration.has_deferred_sources()
             || !self.next_frame.input_handlers.is_empty()
             || !self.next_frame.cursor_styles.is_empty()
             || !self.next_frame.window_control_hitboxes.is_empty()
@@ -3881,6 +3882,7 @@ impl Window {
             }) {
                 binding.builder = None;
             }
+            self.materialize_mounted_replay_prefix();
             let frame = &mut self.next_frame;
             if frame.scroll_rows.row_placements.contains_key(&plan.key) {
                 // Overwritten capture keys are not uniquely registered.

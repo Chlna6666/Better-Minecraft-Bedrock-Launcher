@@ -11,7 +11,7 @@ pub(super) use state_access::{AccessSpan, StateAccessLog, StateBoundarySpan};
 pub(super) mod native_directory;
 mod mouse_listeners;
 pub(crate) use mouse_listeners::MouseListenerStore;
-pub(super) use mouse_listeners::{MouseIdentity, MouseSpan};
+pub(super) use mouse_listeners::{MouseIdentity, MouseSpan, ReplayMouseIdentity};
 mod record_pages;
 pub(crate) use record_pages::{RecordId, RecordPages, RecordSpan};
 pub(super) use record_pages::RecordOwnerSplice;
@@ -1021,7 +1021,8 @@ impl BoundaryCallbackCandidate<'_> {
         // Independent boundary publication cannot change mounted
         // membership. Certify only retired callback intervals. Retained
         // callbacks keep their native identities even when ranks shift.
-        if !replacement.mounted_scroll_sources.is_empty() { return None; }
+        if !replacement.mounted_scroll_sources.is_empty()
+            || replacement.mounted_scroll_registration.has_deferred_sources() { return None; }
         if !old.mounted_scroll_sources.is_empty() {
             for edit in &mouse_plan.edits {
                 if !edit.old.is_empty() && !super::scroll_dependencies::mounted_source_range(

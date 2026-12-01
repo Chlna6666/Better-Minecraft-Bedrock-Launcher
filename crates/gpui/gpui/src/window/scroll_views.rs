@@ -1003,6 +1003,9 @@ impl Window {
     /// Claim native mounted ownership at the actual capture insertion.
     /// Whole-view carry has no direct ownership and does not use this.
     fn remember_scroll_view(&mut self, key: u64, view: ScrollView) {
+        if view.binding.direct.as_ref().is_some_and(|direct| direct.child == view.owner) {
+            self.materialize_mounted_replay_prefix();
+        }
         let frame = &mut self.next_frame;
         if frame.scroll_views.views.get(&key).is_some_and(|previous|
             previous.binding.direct.as_ref().is_some_and(|direct| direct.child == previous.owner))

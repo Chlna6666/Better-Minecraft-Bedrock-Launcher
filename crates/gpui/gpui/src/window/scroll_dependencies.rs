@@ -68,7 +68,7 @@ pub(super) enum MountedScrollBinding {
     View(u64),
 }
 
-use super::frame::{MouseIdentity, MouseListenerStore, RecordId, RecordPages, RecordOwnerSplice};
+use super::frame::{MouseIdentity, MouseListenerStore, ReplayMouseIdentity, RecordId, RecordPages, RecordOwnerSplice};
 use super::{RecordSplicePlan, SpliceSource};
 use std::ops::{Index, IndexMut, Range};
 
@@ -514,6 +514,11 @@ pub(super) struct MountedScrollRegistration {
     active: bool,
     failed: bool,
     pending: usize,
+    // Transaction-local frontier of the committed unbound source stream.
+    // Its callback identities were retained by ordered native replay.
+    // Only bounded retired gaps need a temporary descriptor.
+    replay_prefix: usize,
+    replay_gaps: Vec<Range<usize>>,
     // The committed directory is borrowed, never moved out of the
     // live frame. Only the authenticated prefix participates in claims.
     borrowing: bool,
@@ -550,6 +555,35 @@ impl MountedScrollRegistration {
     }
 
     pub(super) fn invalidate(&mut self) { self.failed = true; }
+
+    pub(super) fn has_deferred_sources(&self) -> bool { self.replay_prefix != 0 }
+
+    fn defer_replay_prefix(
+        &mut self, range: &Range<usize>, compact_empty: bool, allow_gaps: bool,
+    ) -> bool {
+        if self.active || self.failed || !compact_empty || range.start < self.replay_prefix
+            || range.is_empty() { return false; }
+        if range.start != self.replay_prefix {
+            if !allow_gaps || self.replay_gaps.len() == SOURCE_GAP_LIMIT { return false; }
+            let retired = self.replay_gaps.iter().map(Range::len).sum::<usize>();
+            if range.start - self.replay_prefix > SOURCE_EDIT_BUDGET - retired { return false; }
+            self.replay_gaps.push(self.replay_prefix..range.start);
+        }
+        self.replay_prefix = range.end;
+        true
+    }
+
+    fn materialize_replay_prefix(&mut self, old: MountedSourceView<'_>, next: &mut Vec<MountedScrollSource>) {
+        let end = std::mem::take(&mut self.replay_prefix);
+        if end == 0 { return; }
+        debug_assert!(!self.active && next.is_empty());
+        let mut start = 0;
+        for gap in self.replay_gaps.drain(..) {
+            next.extend(old.range(start..gap.start).cloned());
+            start = gap.end;
+        }
+        next.extend(old.range(start..end).cloned());
+    }
 
     fn observed_routes(&self, id: usize,
         previous: Option<PreviousMountedRoutes<'_>>,
@@ -705,6 +739,7 @@ impl MountedScrollRegistration {
     pub(super) fn appended_with_previous(&mut self, sources: &mut [MountedScrollSource], start: usize,
         previous: Option<PreviousMountedRoutes<'_>>,
     ) {
+        debug_assert_eq!(self.replay_prefix, 0, "materialize retained source prefix before append");
         for index in start..sources.len() {
             sources[index].binding = None;
             if self.active && !self.failed { self.observe(sources, index, previous); }
@@ -720,6 +755,7 @@ impl MountedScrollRegistration {
         read: Option<&StateRead>, binding: MountedScrollBinding,
         previous: Option<PreviousMountedRoutes<'_>>,
     ) {
+        debug_assert_eq!(self.replay_prefix, 0, "materialize retained source prefix before claim");
         if self.failed { return; }
         let Some(read) = read else { self.failed = true; return; };
         // No capture: no directory construction. The first real claim
@@ -842,6 +878,37 @@ fn source_gaps(old: MountedSourceView<'_>, next: &[MountedScrollSource])
     Some(gaps)
 }
 
+type SourceRouteEdits = SmallVec<[(usize, usize); 8]>;
+
+fn prepare_source_route_delta(
+    old: &RecordPages<MountedScrollSource>, entering: &RecordPages<MountedScrollSource>,
+    plan: &RecordSplicePlan, owners: &RecordOwnerSplice<'_, MountedScrollSource>,
+) -> Option<(SourceRouteEdits, SourceRouteEdits)> {
+    let mut removed = SmallVec::<[(usize, usize); 8]>::new();
+    let mut added = SmallVec::<[(usize, usize); 8]>::new();
+    for range in plan.edited_ranges(false) {
+        for (offset, source) in old.range(range.clone()).enumerate() {
+            removed.push((source.read.id(), native_route_word(old.identity(range.start + offset)?)?));
+        }
+    }
+    for cut in owners.relocated_ranges(0..old.len()) {
+        let target = plan.retained_range(cut.clone())?;
+        for (offset, source) in old.range(cut.clone()).enumerate() {
+            let id = source.read.id();
+            removed.push((id, native_route_word(old.identity(cut.start + offset)?)?));
+            added.push((id, native_route_word(owners.destination_identity(old, target.start + offset)?)?));
+        }
+    }
+    for range in plan.edited_ranges(true).filter(|range| !range.is_empty()) {
+        let target = plan.replacement_span(range.clone())?;
+        for (offset, source) in entering.range(range).enumerate() {
+            added.push((source.read.id(), native_route_word(owners.destination_identity(old, target.start + offset)?)?));
+        }
+    }
+
+    Some((removed, added))
+}
+
 /// Sparse index over the committed mounted sources, not a second source
 /// registry. Small windows keep the existing allocation-free epoch path.
 #[derive(Default)]
@@ -853,6 +920,9 @@ pub(super) struct MountedScrollRouting {
     dirty_states: SmallVec<[usize; 4]>,
     validation: StateReadValidation,
     exact_bindings: bool,
+    // A frame without a capture claim owns no mounted bindings. Its
+    // source records can survive a complete unbound replay unchanged.
+    unclaimed: bool,
 }
 
 impl MountedScrollRouting {
@@ -911,8 +981,18 @@ impl MountedScrollRouting {
         registration: &mut MountedScrollRegistration,
         previous: &mut MountedSourceStorage,
     ) {
-        let was_paged = previous.view().paged();
         let old_len = previous.len();
+        if registration.has_deferred_sources() {
+            if self.unclaimed && current.is_empty() && !registration.active
+                && self.adopt_replayed_sources(previous, registration).is_some()
+            {
+                std::mem::swap(current, previous);
+                return;
+            }
+            registration.materialize_replay_prefix(previous.view(), current.compact_mut());
+        }
+        self.unclaimed = !registration.active;
+        let was_paged = previous.view().paged();
         let new_len = current.len();
         let certified_tail_only = registration.borrowing && registration.observed == new_len
             && registration.changes.iter().all(|change| change.ordinal >= old_len);
@@ -958,6 +1038,63 @@ impl MountedScrollRouting {
         }
     }
 
+    /// Adopt the actual unbound replay stream, not a reconstructed
+    /// candidate. Complete coverage has no record work at all. For
+    /// sparse retirement, repair only the authoritative old gaps/cuts.
+    fn adopt_replayed_sources(
+        &mut self, old: &mut MountedSourceStorage, registration: &mut MountedScrollRegistration,
+    ) -> Option<()> {
+        let end = registration.replay_prefix;
+        let old_len = old.len();
+        if end > old_len { return None; }
+        if end == old_len && registration.replay_gaps.is_empty() {
+            let (exact, _) = registration.finish();
+            self.exact_bindings = exact;
+            return Some(());
+        }
+
+        let retired = registration.replay_gaps.iter().map(Range::len).sum::<usize>()
+            .checked_add(old_len - end)?;
+        let new_len = old_len.checked_sub(retired)?;
+        if retired > SOURCE_EDIT_BUDGET || !self.index_authenticated || self.index.len != old_len
+            || new_len < (if old.view().paged() { MIN_PAGED_SOURCES } else { Self::SPARSE_THRESHOLD })
+        {
+            return None;
+        }
+        if registration.replay_gaps.is_empty() {
+            // A native tail shrink does not cut surviving physical IDs.
+            let view = old.view();
+            let mut removed = SmallVec::<[(usize, usize); 8]>::new();
+            for (offset, source) in view.range(end..old_len).enumerate() {
+                removed.push((source.read.id(), view.route_key(end + offset)?));
+            }
+            for (id, key) in removed { self.index.remove(id, key); }
+            match old {
+                MountedSourceStorage::Compact(sources) => sources.truncate(end),
+                MountedSourceStorage::Paged(sources) => sources.truncate(end),
+            }
+        } else {
+            let MountedSourceStorage::Paged(old) = old else { return None; };
+            let mut edits = SmallVec::<[SourceGap; 2]>::new();
+            edits.extend(registration.replay_gaps.iter().cloned().map(|gap| (gap, 0..0)));
+            if end < old_len { edits.push((end..old_len, 0..0)); }
+            let mut entering = RecordPages::default();
+            let plan = RecordSplicePlan::new(old_len, 0, &edits)?;
+            if plan.len() != new_len { return None; }
+            let owners = RecordOwnerSplice::prepare(&plan, old, &entering)?;
+            let (removed, added) = prepare_source_route_delta(old, &entering, &plan, &owners)?;
+            for (id, key) in removed { self.index.remove(id, key); }
+            for (id, key) in added { self.index.insert(id, key); }
+            let retired = owners.adopt(old, &mut entering);
+            drop(retired);
+        }
+        let (exact, _) = registration.finish();
+        self.reset_frame_observation(new_len, true);
+        self.exact_bindings = exact;
+        self.index_authenticated = true;
+        Some(())
+    }
+
     fn adopt_native_sources(
         &mut self, old: &mut RecordPages<MountedScrollSource>, next: &mut [MountedScrollSource],
         registration: &mut MountedScrollRegistration, gaps: &[SourceGap],
@@ -979,27 +1116,7 @@ impl MountedScrollRouting {
         if rebuild && (0..old.len()).any(|rank| old.identity(rank).and_then(native_route_word).is_none()) {
             return None;
         }
-        let mut removed = SmallVec::<[(usize, usize); 8]>::new();
-        let mut added = SmallVec::<[(usize, usize); 8]>::new();
-        for range in plan.edited_ranges(false) {
-            for (offset, source) in old.range(range.clone()).enumerate() {
-                removed.push((source.read.id(), native_route_word(old.identity(range.start + offset)?)?));
-            }
-        }
-        for cut in owners.relocated_ranges(0..old.len()) {
-            let target = plan.retained_range(cut.clone())?;
-            for (offset, source) in old.range(cut.clone()).enumerate() {
-                let id = source.read.id();
-                removed.push((id, native_route_word(old.identity(cut.start + offset)?)?));
-                added.push((id, native_route_word(owners.destination_identity(old, target.start + offset)?)?));
-            }
-        }
-        for range in plan.edited_ranges(true).filter(|range| !range.is_empty()) {
-            let target = plan.replacement_span(range.clone())?;
-            for (offset, source) in entering.range(range).enumerate() {
-                added.push((source.read.id(), native_route_word(owners.destination_identity(old, target.start + offset)?)?));
-            }
-        }
+        let (removed, added) = prepare_source_route_delta(old, &entering, &plan, &owners)?;
 
         // All fallible identity resolution is complete. No duplicate
         // persistent index is needed: replace its representation once
@@ -1017,8 +1134,8 @@ impl MountedScrollRouting {
         plan.visit_ranges(|source, range| {
             let end = position + range.len();
             if matches!(source, SpliceSource::Retained) {
-                // Normal replay assigns fresh MouseIdentity values. The
-                // source owner survives, but its metadata must be refreshed.
+                // Fresh and overlapping replay may change metadata.
+                // The source owner survives; identical fields stay put.
                 old.refresh_range(range, &mut next[position..end], MountedScrollSource::refresh_from);
             }
             position = end;
@@ -1252,26 +1369,35 @@ pub(super) fn mounted_source_range(
     Some(start..end)
 }
 
-/// Ordinary replay creates new callback occurrences (unlike structural
-/// adoption). Rebind only the carried source records to those identities.
-pub(super) fn replay_scroll_sources(
+/// Materialize only a selected source run. Retained native callback
+/// identities need no listener-position query or rebasing.
+fn materialize_scroll_replay(
+    source: MountedSourceView<'_>, old_mouse: &MouseListenerStore,
+    target: &mut Vec<MountedScrollSource>, source_range: Range<usize>,
+    listeners: Range<usize>, identity: ReplayMouseIdentity,
+) {
+    match identity {
+        ReplayMouseIdentity::Retained => target.extend(source.range(source_range).cloned()),
+        ReplayMouseIdentity::Fresh(first) => target.extend(source.range(source_range).map(|entry| {
+            let old = entry.listener_position(old_mouse).expect("committed mounted listener");
+            MountedScrollSource { listener: MountedListener::Native(first.advance(old - listeners.start)),
+                owner: entry.owner, read: entry.read.clone(), binding: entry.binding }
+        })),
+    }
+}
+
+#[cfg(test)]
+fn replay_scroll_sources(
     source: MountedSourceView<'_>, old_mouse: &MouseListenerStore,
     target: &mut Vec<MountedScrollSource>, new_mouse: &mut MouseListenerStore,
-    listeners: std::ops::Range<usize>,
+    listeners: Range<usize>,
 ) {
     if source.is_empty() || listeners.is_empty() { return; }
     let range = mounted_source_range(source, old_mouse, listeners.clone())
         .expect("committed mounted listener coverage");
     if range.is_empty() { return; }
-    // Ordinary share allocates one contiguous run of fresh occurrences,
-    // including page cuts. Reserve its first identity before sharing.
     let first = new_mouse.next_occurrence();
-    target.extend(source.range(range).map(|entry| {
-        let old = entry.listener_position(old_mouse).expect("committed mounted listener");
-        let identity = first.advance(old - listeners.start);
-        MountedScrollSource { listener: MountedListener::Native(identity),
-            owner: entry.owner, read: entry.read.clone(), binding: entry.binding }
-    }));
+    materialize_scroll_replay(source, old_mouse, target, range, listeners, ReplayMouseIdentity::Fresh(first));
 }
 
 #[cfg(test)]
@@ -1304,9 +1430,58 @@ impl Window {
         changed
     }
 
+    /// Replay the callback range and its mounted sources together. The
+    /// old frame stays authoritative until the final publication lease.
+    pub(super) fn replay_mounted_mouse(&mut self, listeners: Range<usize>) {
+        let old = &self.rendered_frame;
+        let next = &mut self.next_frame;
+        let source = old.mounted_scroll_sources.view();
+        let range = if source.is_empty() || listeners.is_empty() { 0..0 } else {
+            mounted_source_range(source, &old.mouse_listeners, listeners.clone())
+                .expect("committed mounted listener coverage")
+        };
+        if range.is_empty() {
+            // Non-mounted replay keeps the compact callback build path;
+            // avoid introducing tiny retained pages in unrelated views.
+            next.mouse_listeners.share(&old.mouse_listeners, listeners);
+            return;
+        }
+        let identity = next.mouse_listeners.share_replay(&old.mouse_listeners, listeners.clone());
+
+        let routing = self.mounted_scroll_routing.get_mut();
+        if matches!(identity, ReplayMouseIdentity::Retained)
+            && routing.unclaimed && source.len() >= MountedScrollRouting::SPARSE_THRESHOLD
+            && next.mounted_scroll_registration.defer_replay_prefix(
+                &range, next.mounted_scroll_sources.is_empty(), source.paged() && routing.index_authenticated,
+            )
+        {
+            return;
+        }
+
+        next.mounted_scroll_registration.materialize_replay_prefix(source, next.mounted_scroll_sources.compact_mut());
+        let start = next.mounted_scroll_sources.len();
+        materialize_scroll_replay(source, &old.mouse_listeners, next.mounted_scroll_sources.compact_mut(),
+            range, listeners, identity);
+        let previous = routing.reusable_routes(source);
+        next.mounted_scroll_registration.appended_with_previous(
+            next.mounted_scroll_sources.compact_mut(), start, previous,
+        );
+    }
+
+    /// Capture claims and fresh registrations require a concrete build
+    /// prefix. They still use the original complete binding admission.
+    pub(super) fn materialize_mounted_replay_prefix(&mut self) {
+        let frame = &mut self.next_frame;
+        frame.mounted_scroll_registration.materialize_replay_prefix(
+            self.rendered_frame.mounted_scroll_sources.view(),
+            frame.mounted_scroll_sources.compact_mut(),
+        );
+    }
+
     /// Register immediately before the native wheel listener is appended.
     /// Its committed snapshot survives whole-view and deferred paint replay.
     pub(crate) fn watch_mounted_scroll(&mut self, owner: EntityId, version: &StateVersion) {
+        self.materialize_mounted_replay_prefix();
         let frame = &mut self.next_frame;
         let start = frame.mounted_scroll_sources.len();
         let listener = frame.mouse_listeners.next_occurrence();
@@ -1587,6 +1762,134 @@ mod tests {
             registration.claim_with_previous(sources, owner, Some(&read), MountedScrollBinding::Row(0), previous);
         }
         registration
+    }
+
+    #[test]
+    fn mounted_unbound_complete_replay_adopts_store_without_materializing() {
+        use crate::{MouseDownEvent, window::hitbox::MouseListener};
+        let states: Vec<_> = (0..256).map(|_| StateVersion::placement()).collect();
+        let owner = EntityId::from(1);
+        let mut old_mouse = MouseListenerStore::default();
+        let mut old = MountedSourceStorage::default();
+        for state in &states {
+            old.push(MountedScrollSource::new_native(old_mouse.next_occurrence(), owner, state));
+            old_mouse.push(MouseListener::new::<MouseDownEvent>(Box::new(|_, _, _, _| {})));
+        }
+        old_mouse.freeze();
+        let mut routing = MountedScrollRouting::default();
+        let mut empty = MountedSourceStorage::default();
+        let mut registration = MountedScrollRegistration::default();
+        routing.commit_source_storage(&mut old, &mut registration, &mut empty);
+        assert!(routing.unclaimed);
+        assert!(storage_dirty(&mut routing, &old).is_empty());
+        states[17].bump();
+        assert_eq!(storage_dirty(&mut routing, &old), vec![17]);
+        let cursor = routing.cursor;
+        let pointer = &old[200] as *const _;
+        let mut next = MountedSourceStorage::default();
+        let mut next_mouse = MouseListenerStore::default();
+        for listeners in [0..37, 37..128, 128..256] {
+            let range = mounted_source_range(old.view(), &old_mouse, listeners.clone()).unwrap();
+            assert_eq!(next_mouse.share_replay(&old_mouse, listeners), ReplayMouseIdentity::Retained);
+            assert!(registration.defer_replay_prefix(&range, next.is_empty(), false));
+        }
+        assert!(next.is_empty() && registration.has_deferred_sources());
+        routing.commit_source_storage(&mut next, &mut registration, &mut old);
+        assert!(old.is_empty() && !registration.has_deferred_sources());
+        assert_eq!(&next[200] as *const _, pointer);
+        assert!(routing.cursor == cursor);
+        assert!(routing.index_authenticated && routing.exact_bindings());
+        assert_eq!(storage_dirty(&mut routing, &next), vec![17]);
+        for (rank, source) in next.iter().enumerate() {
+            assert_eq!(source.listener_position(&next_mouse), Some(rank));
+            assert_eq!(source.binding(), None);
+        }
+    }
+
+    #[test]
+    fn mounted_unbound_replay_retires_native_gaps_without_source_materialization() {
+        if usize::BITS < 64 { return; }
+        let states: Vec<_> = (0..512).map(|_| StateVersion::placement()).collect();
+        let owner = EntityId::from(1);
+        let mut old = MountedSourceStorage::Compact(states.iter().enumerate()
+            .map(|(rank, state)| MountedScrollSource::new(rank, owner, state)).collect());
+        old.promote();
+        let mut routing = MountedScrollRouting::default();
+        routing.unclaimed = true;
+        assert!(storage_dirty(&mut routing, &old).is_empty());
+        let stable_key = old.view().route_key(400).unwrap();
+        let stable_pointer = &old[400] as *const _;
+        let cut_key = old.view().route_key(37).unwrap();
+        let removed_key = old.view().route_key(35).unwrap();
+        states[35].bump();
+        states[400].bump();
+        assert_eq!(storage_dirty(&mut routing, &old), vec![35, 400]);
+        let cursor = routing.cursor;
+
+        let mut next = MountedSourceStorage::default();
+        let mut registration = MountedScrollRegistration::default();
+        for range in [0..35, 37..180, 181..510] {
+            assert!(registration.defer_replay_prefix(&range, next.is_empty(), true));
+        }
+        assert!(next.is_empty());
+        routing.commit_source_storage(&mut next, &mut registration, &mut old);
+        assert!(next.view().paged() && old.is_empty());
+        assert_eq!(next.len(), 507);
+        assert_eq!(next.view().route_key(397), Some(stable_key));
+        assert_eq!(&next[397] as *const _, stable_pointer);
+        assert!(next.view().resolve_route(cut_key).is_none());
+        assert!(next.view().resolve_route(removed_key).is_none());
+        assert!(routing.cursor == cursor);
+        assert_eq!(storage_dirty(&mut routing, &next), vec![397]);
+        let expected = (0..35).chain(37..180).chain(181..510).collect::<Vec<_>>();
+        for (rank, state) in expected.into_iter().enumerate() {
+            assert_eq!(next[rank].read.id(), StateRead::new(&states[state]).id());
+            assert!(routing.index.get(next[rank].read.id()).contains(&next.view().route_key(rank).unwrap()));
+        }
+    }
+
+    #[test]
+    fn mounted_deferred_replay_flushes_only_carried_ranges_before_claim() {
+        let states: Vec<_> = (0..64).map(|_| StateVersion::placement()).collect();
+        let owner = EntityId::from(1);
+        let old = MountedSourceStorage::Compact(states.iter().enumerate()
+            .map(|(rank, state)| MountedScrollSource::new(rank, owner, state)).collect());
+        let mut next = MountedSourceStorage::default();
+        let mut registration = MountedScrollRegistration::default();
+        assert!(registration.defer_replay_prefix(&(0..12), true, true));
+        assert!(registration.defer_replay_prefix(&(14..35), true, true));
+        assert!(!registration.defer_replay_prefix(&(10..15), true, true));
+        registration.materialize_replay_prefix(old.view(), next.compact_mut());
+        assert_eq!(next.len(), 33);
+        assert!(!registration.has_deferred_sources());
+        let read = StateRead::new(&states[14]);
+        registration.claim_with_previous(next.compact_mut(), owner, Some(&read), MountedScrollBinding::Row(7), None);
+        assert_eq!(next[12].binding(), Some(MountedScrollBinding::Row(7)));
+        assert!(registration.active && !registration.failed);
+        assert!(!registration.defer_replay_prefix(&(35..40), false, true));
+    }
+
+    #[test]
+    fn mounted_unbound_replay_tail_retirement_keeps_compact_allocation() {
+        let states: Vec<_> = (0..64).map(|_| StateVersion::placement()).collect();
+        let mut old = MountedSourceStorage::Compact(states.iter().enumerate().map(|(rank, state)|
+            MountedScrollSource::new(rank, EntityId::from(1), state)).collect());
+        let mut routing = MountedScrollRouting::default();
+        routing.unclaimed = true;
+        assert!(storage_dirty(&mut routing, &old).is_empty());
+        let pointer = &old[10] as *const _;
+        states[10].bump();
+        states[63].bump();
+        assert_eq!(storage_dirty(&mut routing, &old), vec![10, 63]);
+        let mut next = MountedSourceStorage::default();
+        let mut registration = MountedScrollRegistration::default();
+        assert!(registration.defer_replay_prefix(&(0..60), next.is_empty(), false));
+        routing.commit_source_storage(&mut next, &mut registration, &mut old);
+        assert_eq!(next.len(), 60);
+        assert!(!next.view().paged());
+        assert_eq!(&next[10] as *const _, pointer);
+        assert_eq!(storage_dirty(&mut routing, &next), vec![10]);
+        assert!(routing.index.get(StateRead::new(&states[63]).id()).is_empty());
     }
 
     #[test]
