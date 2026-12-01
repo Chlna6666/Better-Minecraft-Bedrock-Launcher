@@ -946,9 +946,11 @@ pub(super) fn render_detail_modal_content(
         // open; do not nest a virtual list in an unconstrained scroll div.
         div().flex_1().min_h(px(0.)).px(px(20.)).py(px(14.))
             .child(render_readme(colors, state, mod_entry, request_id))
+            .into_any_element()
     } else {
         div().flex_1().min_h(px(0.)).overflow_y_scrollbar().px(px(20.)).py(px(14.))
             .child(sections)
+            .into_any_element()
     };
 
     let install_mod_id = variant.map(|variant| format!("{mod_id}#{}", variant.label)).unwrap_or_default();
