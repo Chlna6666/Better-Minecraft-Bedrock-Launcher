@@ -4658,7 +4658,21 @@ mod scoped_row_tests {
         let first_id = children[0].entity_id();
         let second_id = children[1].entity_id();
         let old_source = cx.update(|window, app| {
+            use crate::{PlatformInput, ScrollDelta, ScrollWheelEvent, point};
             window.draw(app).clear();
+            assert!(window.test_present().is_accepted());
+            // Full cold-start frames intentionally do not enable row
+            // replay. Establish real visible-row captures via the same
+            // placement-scoped warmup as the nested boundary tests.
+            for _ in 0..2 {
+                window.dispatch_event(PlatformInput::ScrollWheel(ScrollWheelEvent {
+                    position: point(px(8.), px(48.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-1.))),
+                    ..Default::default()
+                }), app);
+                window.draw(app).clear();
+                assert!(window.test_present().is_accepted());
+            }
             let captured = &window.rendered_frame.scroll_rows.rows;
             let row = captured.values().find(|row|
                 row.content.captured_view_slots().any(|(_, owner)| owner == second_id)
@@ -5138,7 +5152,11 @@ mod scoped_row_tests {
                 proof.preserved(&old, &candidate, &maps, text, Some((&structure, &slots))).is_some())
         }, &mut |_| panic!("stable native group must not enumerate row records")).unwrap();
         assert_eq!(certified, 1);
-        let owners = [100_000];
+        // Topology routes use the encoded EntityId, not its slot index.
+        let owner = context.owner.as_u64();
+        assert_eq!(aggregate_proof.owners, (owner, owner));
+        let owners = [EntityId::from(100_000_u64).as_u64()];
+        assert_ne!(owners[0], owner);
         let changes = TopologyChanges { scene: &scene, moved: &[], owners: Some(&owners) };
         let mut visited_groups = 0;
         aggregate.visit_topology(&mut |node| {
@@ -5147,7 +5165,7 @@ mod scoped_row_tests {
                 proof.preserves_topology(&old, &changes))
         }, &mut |_| panic!("disjoint topology must keep the entire native group")).unwrap();
         assert_eq!(visited_groups, 1);
-        let affected = [1];
+        let affected = [owner];
         let changes = TopologyChanges { scene: &scene, moved: &[], owners: Some(&affected) };
         let mut invalidated = 0;
         aggregate.visit_topology(&mut |node| node.coverage.borrow().as_ref().is_some_and(|proof|
