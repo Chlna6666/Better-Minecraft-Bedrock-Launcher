@@ -153,7 +153,8 @@ pub fn render_list(
     list(state, move |index, _window, _cx| {
         items.get(index).map_or_else(
             || div().into_any_element(),
-            |item| render_item(&document, *item, &colors, is_dark),
+            |item| div().id(ElementId::NamedInteger("markdown-row".into(), index as u64))
+                .child(render_item(&document, *item, &colors, is_dark)).into_any_element(),
         )
     }).size_full()
 }
@@ -165,8 +166,9 @@ pub fn render_document(
 ) -> Div {
     let mut column = div().flex().flex_col().gap(px(6.));
 
-    for block in &document.blocks {
-        column = column.child(render_block(block, colors, is_dark));
+    for (index, block) in document.blocks.iter().enumerate() {
+        column = column.child(div().id(ElementId::NamedInteger("markdown-block".into(), index as u64))
+            .child(render_block(block, colors, is_dark)));
     }
 
     column
@@ -598,7 +600,7 @@ fn render_block(block: &Block, colors: &ThemeColors, is_dark: bool) -> AnyElemen
                 };
 
                 list = list.child(
-                    div()
+                    div().id(ElementId::NamedInteger("markdown-list-item".into(), index as u64))
                         .w_full()
                         .flex()
                         .items_start()
@@ -630,7 +632,10 @@ fn render_block(block: &Block, colors: &ThemeColors, is_dark: bool) -> AnyElemen
             list.into_any_element()
         }
         Block::Table { rows } => div().w_full().flex().flex_col()
-            .children(rows.iter().enumerate().map(|(index, row)| render_table_row(row, index == 0, colors, is_dark)))
+            .children(rows.iter().enumerate().map(|(index, row)| {
+                div().id(ElementId::NamedInteger("markdown-table-row".into(), index as u64))
+                    .child(render_table_row(row, index == 0, colors, is_dark))
+            }))
             .into_any_element(),
         Block::CodeBlock { language, code } => {
             render_code_block(language.as_deref(), code, colors, is_dark).into_any_element()
@@ -647,10 +652,25 @@ fn render_table_row(row: &[Vec<Span>], header: bool, colors: &ThemeColors, is_da
     div().w_full().flex().items_start()
         .border_b_1().border_color(colors.border)
         .when(header, |element| element.bg(Hsla { a: 0.06, ..colors.text_primary }))
-        .children(row.iter().map(|cell| {
-            div().flex_1().min_w(px(0.)).px(px(8.)).py(px(6.))
+        .children(row.iter().enumerate().map(|(index, cell)| {
+            div().id(ElementId::NamedInteger("markdown-table-cell".into(), index as u64))
+                .flex_1().min_w(px(0.)).px(px(8.)).py(px(6.))
                 .child(render_inline_styled_text(cell, colors, px(13.), px(20.), header, is_dark, true))
         }))
+}
+
+// Remote Markdown is untrusted: links are user-triggered and only ordinary
+// web URLs may be opened. Never pass file/custom schemes or credentials.
+fn web_link(destination: &str) -> Option<String> {
+    let url = url::Url::parse(destination).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    Some(url.to_string())
 }
 
 fn render_inline_styled_text(
@@ -675,6 +695,8 @@ fn render_inline_styled_text(
     };
     let mut combined_text = String::new();
     let mut highlights = Vec::new();
+    let mut link_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut link_urls = Vec::new();
 
     for span in spans {
         let mut text = span.text.clone();
@@ -685,8 +707,9 @@ fn render_inline_styled_text(
             continue;
         }
 
+        let link = span.style.link.as_deref().and_then(web_link);
         let mut color = colors.text_primary;
-        if span.style.link.is_some() {
+        if link.is_some() {
             color = colors.accent;
         }
         if span.style.code {
@@ -702,7 +725,7 @@ fn render_inline_styled_text(
             font_weight = FontWeight::BOLD;
         }
 
-        let underline = span.style.link.as_ref().map(|_| UnderlineStyle {
+        let underline = link.as_ref().map(|_| UnderlineStyle {
             thickness: px(1.),
             color: Some(colors.accent),
             wavy: false,
@@ -716,6 +739,18 @@ fn render_inline_styled_text(
         let range_start = combined_text.len();
         combined_text.push_str(&text);
         let range_end = combined_text.len();
+        if let Some(url) = link {
+            if link_urls.last() == Some(&url)
+                && link_ranges.last().is_some_and(|range| range.end == range_start)
+            {
+                if let Some(range) = link_ranges.last_mut() {
+                    range.end = range_end;
+                }
+            } else {
+                link_ranges.push(range_start..range_end);
+                link_urls.push(url);
+            }
+        }
         highlights.push((
             range_start..range_end,
             HighlightStyle {
@@ -739,12 +774,24 @@ fn render_inline_styled_text(
         return div().into_any_element();
     }
 
+    let text = StyledText::new(SharedString::from(combined_text)).with_highlights(highlights);
+    let text = if link_ranges.is_empty() {
+        text.into_any_element()
+    } else {
+        InteractiveText::new("markdown-links", text)
+            .on_click(link_ranges, move |index, _window, cx| {
+                if let Some(url) = link_urls.get(index) {
+                    cx.open_url(url);
+                }
+            })
+            .into_any_element()
+    };
     div()
         .w_full()
         .text_size(font_size)
         .line_height(line_height)
         .whitespace_normal()
-        .child(StyledText::new(SharedString::from(combined_text)).with_highlights(highlights))
+        .child(text)
         .into_any_element()
 }
 
@@ -863,6 +910,15 @@ mod tests {
         assert_eq!(rows[1], Item { block: 1, list_item: Some(0) });
         assert_eq!(rows[2], Item { block: 1, list_item: Some(1) });
         assert_eq!(rows[3], Item { block: 2, list_item: None });
+    }
+
+    #[test]
+    fn markdown_links_only_allow_web_urls() {
+        assert!(super::web_link("https://github.com/Test/Mod").is_some());
+        assert!(super::web_link("http://example.com").is_some());
+        for url in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,x", "custom:launch", "https://user:pass@example.com", "../README.md"] {
+            assert!(super::web_link(url).is_none(), "{url}");
+        }
     }
 
     #[test]
