@@ -44,7 +44,7 @@ def worktree(root, revision, fixture):
                             "--force", str(checkout)], check=True)
 
 
-def run(checkout, features, samples, target, log):
+def run(checkout, features, samples, target, log, mode):
     env = dict(os.environ, GPUI_FRAME_SCALING_SAMPLES=str(samples),
                CARGO_TARGET_DIR=str(target))
     command = ["cargo", "test", "--locked", "--release", "-p", "gpui",
@@ -59,7 +59,13 @@ def run(checkout, features, samples, target, log):
                if PREFIX in line]
     keys = {(row["scenario"], row["scale"]) for row in reports}
     if len(reports) != 15 or len(keys) != 15 or any(
-        row["samples"] != samples for row in reports
+        row["samples"] != samples or row.get("mode") != mode
+        or len(row["captured_rows"]) != samples
+        or any(len(row[field]) != samples for field in (
+            ("draw_ns", "dispatch_ns") if mode == "latency" else
+            ("allocation_blocks", "allocation_bytes", "scoped_peak_bytes", "scoped_live_bytes")
+        ))
+        for row in reports
     ):
         raise RuntimeError(f"incomplete benchmark: {log}")
     return reports
@@ -71,12 +77,22 @@ def main():
     parser.add_argument("--head", default="HEAD")
     parser.add_argument("--features", required=True,
                         help="same backend/features for both revisions")
-    parser.add_argument("--samples", type=int, default=256)
+    parser.add_argument("--mode", choices=("latency", "allocation"), default="latency")
+    parser.add_argument("--samples", type=int)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if not 100 <= args.samples <= 10_000 or args.rounds < 1:
-        parser.error("samples must be 100..10000; rounds must be positive")
+    if args.samples is None:
+        args.samples = 256 if args.mode == "latency" else 16
+    minimum = 100 if args.mode == "latency" else 1
+    if not minimum <= args.samples <= 10_000 or args.rounds < 1:
+        parser.error(f"samples must be {minimum}..10000; rounds must be positive")
+    features = args.features.replace(",", " ").split()
+    if "dhat-heap" in features and args.mode != "allocation":
+        parser.error("dhat-heap cannot be used for latency measurements")
+    if args.mode == "allocation" and "dhat-heap" not in features:
+        features.append("dhat-heap")
+    args.features = " ".join(features)
     root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
     refs = {name: git(root, "rev-parse", "--verify", ref + "^{commit}")
             for name, ref in (("base", args.base), ("head", args.head))}
@@ -85,7 +101,7 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     metadata = {"revisions": refs, "features": args.features,
-                "samples": args.samples, "rounds": args.rounds,
+                "samples": args.samples, "rounds": args.rounds, "mode": args.mode,
                 "fixture_revision": refs["head"],
                 "platform": platform.platform(), "machine": platform.machine(),
                 "cpu_count": os.cpu_count()}
@@ -99,7 +115,8 @@ def main():
             for name in order:
                 print(f"round {index + 1}: {name} {refs[name][:12]}", flush=True)
                 rows = run(checkouts[name], args.features, args.samples,
-                           output / f"target-{name}", output / f"{index + 1}-{name}.log")
+                           output / f"target-{name}", output / f"{index + 1}-{name}.log",
+                           args.mode)
                 results[name].append(rows)
     (output / "samples.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     groups = {}
@@ -114,16 +131,29 @@ def main():
         if len(base) != args.rounds or len(head) != args.rounds:
             raise RuntimeError(f"missing paired results: {scenario}/{scale}")
         row = {"scenario": scenario, "scale": scale}
-        for metric in ("p50_ns", "p95_ns", "p99_ns", "max_ns"):
-            old = statistics.median(item[metric] for item in base)
-            new = statistics.median(item[metric] for item in head)
+        metrics = ("p50_ns", "p95_ns", "p99_ns", "max_ns") if args.mode == "latency" else (
+            "allocation_blocks", "allocation_bytes", "scoped_peak_bytes", "scoped_live_bytes")
+        for metric in metrics:
+            def round_value(item):
+                value = item[metric]
+                if isinstance(value, list):
+                    return max(value) if metric == "scoped_peak_bytes" else statistics.median(value)
+                return value
+            old = statistics.median(round_value(item) for item in base)
+            new = statistics.median(round_value(item) for item in head)
             row[metric] = {"base": old, "head": new,
                            "change_percent": (new / old - 1) * 100 if old else None}
         row["captured_rows"] = {
             name: sorted({count for item in sides[name] for count in item["captured_rows"]})
             for name in sides
         }
-        row["matching_capture_counts"] = row["captured_rows"]["base"] == row["captured_rows"]["head"]
+        # Compare the actual workload sample-by-sample, not just the set
+        # of observed counts. A different capture sequence invalidates A/B.
+        row["matching_capture_counts"] = all(
+            a["captured_rows"] == b["captured_rows"] for a, b in zip(base, head)
+        )
+        if not row["matching_capture_counts"]:
+            raise RuntimeError(f"capture workload differs: {scenario}/{scale}")
         summary.append(row)
     (output / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"Reports: {output / 'summary.json'}")

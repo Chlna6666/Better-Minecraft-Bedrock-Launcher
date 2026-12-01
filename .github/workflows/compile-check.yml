@@ -149,6 +149,13 @@ jobs:
           cargo test -p gpui_3d --lib native_offscreen::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Validate native GPUI frame scaling fixture
+        shell: pwsh
+        run: |
+          cargo test --locked -p gpui --lib scoped_row_tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p gpui --lib frame_scaling_smoke -- --nocapture --test-threads=1
+
       - name: Test GPU-generated Section fusion and editor regression
         shell: pwsh
         run: |
@@ -347,6 +354,11 @@ jobs:
         run: |
           cargo test -p gpui --lib --features x11 input::key_dispatch
           cargo test -p gpui --lib --features x11 fast_dependencies
+
+      - name: Validate native GPUI frame scaling fixture
+        run: |
+          cargo test --locked -p gpui --lib --features x11 scoped_row_tests -- --test-threads=1
+          cargo test --locked -p gpui --lib --features x11 frame_scaling_smoke -- --nocapture --test-threads=1
 
       - name: Test editor four-Section fusion and removal recovery
         run: cargo test -p bmcbl --lib scene_registry::tests -- --nocapture
