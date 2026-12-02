@@ -207,6 +207,7 @@ pub(in crate::platform::nova) struct FrameUpload {
     pub(in crate::platform::nova) animation_values: Vec<u8>,
     pub(in crate::platform::nova) animated_primitives: Vec<AnimatedUpload>,
     pub(in crate::platform::nova) sampled_animation_values: Vec<crate::SceneAnimationValue>,
+    pub(in crate::platform::nova) root_animation_value_count: usize,
     pub(in crate::platform::nova) gpu_indexed_animation_slots:
         FxHashMap<crate::SceneAnimationId, u32>,
     pub(in crate::platform::nova) gpu_indexed_source_animation_ids:

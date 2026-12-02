@@ -359,6 +359,9 @@ impl FrameUpload {
         {
             write_scene_animation_value(self, &mut summary, value);
         }
+        if reset {
+            self.root_animation_value_count = self.sampled_animation_values.len();
+        }
 
         for batch in scene.prepared_batches() {
             match batch {
@@ -626,6 +629,64 @@ fn write_scene_animation_value(
 #[cfg(test)]
 mod retained_root_tests {
     use super::*;
+
+    #[test]
+    fn retained_animation_keeps_nested_samples_and_rebuilds_when_root_count_changes() {
+        let opacity = |id| crate::SceneAnimationValue {
+            animation_id: crate::SceneAnimationId(id),
+            property: crate::TransitionProperty::Opacity,
+            progress: 0.25,
+            from: [0.0; 4],
+            to: [1.0, 0.0, 0.0, 0.0],
+        };
+        let child_value = opacity(10);
+        let mut child = crate::scene::Painter::default();
+        child.push_animation_value(child_value);
+        child.finish();
+        let mut scene = crate::scene::Painter::default();
+        let bounds = crate::bounds(
+            crate::point(crate::ScaledPixels(0.), crate::ScaledPixels(0.)),
+            crate::size(crate::ScaledPixels(12.), crate::ScaledPixels(12.)),
+        );
+        scene.insert_primitive(crate::scene::PaintBlur {
+            order: 0,
+            layer_id: None,
+            animation_id: None,
+            bounds,
+            content_mask: crate::ContentMask::new(bounds),
+            radius: crate::ScaledPixels(0.),
+            opacity: 1.,
+            content: Arc::new(child.into_scene()),
+        });
+        scene.finish();
+
+        let mut upload = FrameUpload::default();
+        let mut cache = RetainedChunkCache::default();
+        let extent = DrawableSize { width: 32, height: 32 };
+        let mut root_value = opacity(20);
+        let mut summary = upload.encode(
+            &mut cache,
+            &scene,
+            &[root_value],
+            extent,
+            extent,
+            &RenderingParameters::system(),
+            false,
+            BackdropBlurQuality::Full,
+        );
+        assert_eq!(upload.sampled_animation_values, [root_value, child_value]);
+        let nested_bytes = upload.animation_values[PACKED_ANIMATION_VALUE_BYTES..].to_vec();
+
+        root_value.progress = 0.75;
+        upload.refresh_retained_animation_values(&scene, &[root_value], &mut summary);
+        assert_eq!(upload.sampled_animation_values, [root_value, child_value]);
+        assert_eq!(upload.animation_values[PACKED_ANIMATION_VALUE_BYTES..], nested_bytes);
+
+        upload.refresh_retained_animation_values(&scene, &[], &mut summary);
+        assert_eq!(upload.sampled_animation_values, [child_value]);
+        assert_eq!(upload.animation_values, nested_bytes);
+        assert_eq!(summary.animation_value_count, 1);
+    }
 
     #[test]
     fn scene_encode_generation_advances_only_when_repacking_the_scene() {
