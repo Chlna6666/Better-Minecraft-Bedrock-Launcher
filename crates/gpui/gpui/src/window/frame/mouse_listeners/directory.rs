@@ -1,6 +1,6 @@
 //! Persistent UI-thread callback directory. Relative subtree weights
 //! replace absolute page ends; a cut owns only its surviving callbacks.
-use super::{CONTINUOUS_MOVE, MouseIdentity, Page};
+use super::{CONTINUOUS_MOVE, MOVE, HitTest, HoverCoverage, MouseIdentity, Page};
 use super::super::native_directory::NativeDirectoryNode;
 use smallvec::SmallVec;
 use std::{ops::Range, rc::Rc};
@@ -13,6 +13,7 @@ struct Node {
     len: usize,
     capacity: usize,
     events: u8,
+    hover: HoverCoverage,
     height: u8,
     // All logical identities are consecutive and in stream order.
     dense: bool,
@@ -33,16 +34,18 @@ impl Node {
         let len = items.iter().map(|item| item.len()).sum();
         let capacity = items.iter().map(|item| item.items.capacity()).sum();
         let events = items.iter().fold(0, |mask, item| mask | item.events);
+        let hover = items.iter().fold(HoverCoverage::default(), |coverage, item| coverage.merge(item.hover));
         let min = items.iter().map(|item| item.identity).min().unwrap();
         let max = items.iter().map(|item| item.identity.advance(item.len() - 1)).max().unwrap();
         let dense = items.windows(2).all(|pair| pair[0].identity.advance(pair[0].len()) == pair[1].identity);
-        Rc::new(Self { len, capacity, events, height: 1, dense, min, max, kind: Kind::Leaf(items) })
+        Rc::new(Self { len, capacity, events, hover, height: 1, dense, min, max, kind: Kind::Leaf(items) })
     }
 
     fn branch(left: Tree, right: Tree) -> Tree {
         Rc::new(Self {
             len: left.len + right.len, capacity: left.capacity + right.capacity,
             events: left.events | right.events,
+            hover: left.hover.merge(right.hover),
             height: 1 + left.height.max(right.height),
             dense: left.dense && right.dense && left.max.advance(1) == right.min,
             min: left.min.min(right.min), max: left.max.max(right.max),
@@ -63,6 +66,7 @@ impl Node {
                 self.len = items.iter().map(|item| item.len()).sum();
                 self.capacity = items.iter().map(|item| item.items.capacity()).sum();
                 self.events = items.iter().fold(0, |mask, item| mask | item.events);
+                self.hover = items.iter().fold(HoverCoverage::default(), |coverage, item| coverage.merge(item.hover));
                 self.dense = items.windows(2).all(|pair| pair[0].identity.advance(pair[0].len()) == pair[1].identity);
                 self.min = items.iter().map(|item| item.identity).min().unwrap();
                 self.max = items.iter().map(|item| item.identity.advance(item.len() - 1)).max().unwrap();
@@ -71,6 +75,7 @@ impl Node {
                 self.len = left.len + right.len;
                 self.capacity = left.capacity + right.capacity;
                 self.events = left.events | right.events;
+                self.hover = left.hover.merge(right.hover);
                 self.dense = left.dense && right.dense && left.max.advance(1) == right.min;
                 self.min = left.min.min(right.min);
                 self.max = left.max.max(right.max);
@@ -192,6 +197,10 @@ impl Directory {
         }
     }
 
+    pub(super) fn move_capture_cursor(&self) -> Cursor<'_> {
+        Cursor::new(self.0.as_deref(), 0..self.len(), false, MOVE)
+    }
+
     #[cfg(test)]
     pub(super) fn shared_nodes(&self, other: &Self) -> usize {
         use std::collections::HashSet;
@@ -217,6 +226,7 @@ impl Directory {
                     assert_eq!(node.len, items.iter().map(|item| item.len()).sum::<usize>());
                     assert_eq!(node.capacity, items.iter().map(|item| item.items.capacity()).sum::<usize>());
                     assert_eq!(node.events, items.iter().fold(0, |mask, item| mask | item.events));
+                    assert_eq!(node.hover, items.iter().fold(HoverCoverage::default(), |coverage, item| coverage.merge(item.hover)));
                     assert_eq!(node.min, items.iter().map(|item| item.identity).min().unwrap());
                     assert_eq!(node.max, items.iter().map(|item| item.identity.advance(item.len() - 1)).max().unwrap());
                 }
@@ -227,6 +237,7 @@ impl Directory {
                     assert_eq!(node.len, a.len + b.len);
                     assert_eq!(node.capacity, a.capacity + b.capacity);
                     assert_eq!(node.events, a.events | b.events);
+                    assert_eq!(node.hover, a.hover.merge(b.hover));
                     assert_eq!(node.min, a.min.min(b.min));
                     assert_eq!(node.max, a.max.max(b.max));
                     check(a); check(b);
@@ -237,7 +248,7 @@ impl Directory {
     }
 }
 
-struct Cursor<'a> {
+pub(super) struct Cursor<'a> {
     stack: SmallVec<[(&'a Node, usize); 12]>,
     leaf: std::slice::Iter<'a, Page>,
     position: usize,
@@ -254,6 +265,15 @@ impl<'a> Cursor<'a> {
     }
 
     fn next(&mut self) -> Option<(usize, &'a Page)> {
+        self.next_inner(None)
+    }
+
+    pub(super) fn next_hover(&mut self, hit_test: &HitTest) -> Option<(usize, &'a Page)> {
+        self.next_inner(Some(hit_test))
+    }
+
+    #[inline]
+    fn next_inner(&mut self, hover: Option<&HitTest>) -> Option<(usize, &'a Page)> {
         loop {
             let item = if self.reverse { self.leaf.next_back() } else { self.leaf.next() };
             if let Some(page) = item {
@@ -266,14 +286,16 @@ impl<'a> Cursor<'a> {
                     start
                 };
                 if start < self.range.end && self.range.start < start + page.len()
-                    && (self.events == 0 || page.events & self.events != 0) {
+                    && (self.events == 0 || page.events & self.events != 0)
+                    && hover.is_none_or(|hit_test| page.hover.may_visit(hit_test)) {
                     return Some((start, page));
                 }
                 continue;
             }
             let (node, start) = self.stack.pop()?;
             if start >= self.range.end || start + node.len <= self.range.start
-                || (self.events != 0 && node.events & self.events == 0) { continue; }
+                || (self.events != 0 && node.events & self.events == 0)
+                || hover.is_some_and(|hit_test| !node.hover.may_visit(hit_test)) { continue; }
             match &node.kind {
                 Kind::Leaf(items) => {
                     self.leaf = items.iter();

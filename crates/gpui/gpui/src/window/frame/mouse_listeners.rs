@@ -1,6 +1,6 @@
 //! Immutable callback pages. Callbacks retain their existing interior
 //! mutability; a page never needs to be copied for event dispatch.
-use crate::{DispatchPhase, MouseMoveEvent, ScrollWheelEvent, window::hitbox::MouseListener};
+use crate::{App, DispatchPhase, MouseMoveEvent, ScrollWheelEvent, Window, window::hitbox::{HitTest, MouseListener}};
 use std::{any::TypeId, num::NonZeroU64, ops::Range, rc::Rc, sync::atomic::{AtomicU64, Ordering}};
 
 mod directory;
@@ -14,21 +14,53 @@ const CONTINUOUS_MOVE: u8 = 2;
 const WHEEL: u8 = 4;
 const BUBBLE_MOVE: u8 = 8;
 
-fn event_mask(listeners: &[MouseListener]) -> u8 {
+/// Native target coverage for capture. The empty interval is min > max.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HoverCoverage {
+    min: u64,
+    max: u64,
+    always: bool,
+}
+
+impl Default for HoverCoverage {
+    fn default() -> Self { Self { min: u64::MAX, max: 0, always: false } }
+}
+
+impl HoverCoverage {
+    fn merge(self, other: Self) -> Self {
+        Self { min: self.min.min(other.min), max: self.max.max(other.max),
+            always: self.always || other.always }
+    }
+
+    #[inline]
+    fn may_visit(self, hit_test: &HitTest) -> bool {
+        self.always || (self.min <= self.max
+            && hit_test.ids.iter().take(hit_test.hover_hitbox_count)
+                .any(|id| self.min <= id.0 && id.0 <= self.max))
+    }
+}
+
+fn summarize(listeners: &[MouseListener]) -> (u8, HoverCoverage) {
     let move_type = TypeId::of::<MouseMoveEvent>();
     let wheel_type = TypeId::of::<ScrollWheelEvent>();
     let mut mask = 0;
+    let mut hover = HoverCoverage::default();
     for listener in listeners {
         if listener.handles(move_type, false) {
             mask |= MOVE;
+            if let Some(target) = listener.inactive_hover_target() {
+                hover.min = hover.min.min(target.0);
+                hover.max = hover.max.max(target.0);
+            } else {
+                hover.always = true;
+            }
             if listener.accepts_phase(DispatchPhase::Bubble) { mask |= BUBBLE_MOVE; }
             if listener.handles(move_type, true) { mask |= CONTINUOUS_MOVE; }
         } else if listener.handles(wheel_type, false) {
             mask |= WHEEL;
         }
-        if mask == (MOVE | CONTINUOUS_MOVE | WHEEL | BUBBLE_MOVE) { break; }
     }
-    mask
+    (mask, hover)
 }
 
 #[inline]
@@ -72,6 +104,7 @@ struct Page {
     items: Rc<Vec<MouseListener>>,
     identity: MouseIdentity,
     events: u8,
+    hover: HoverCoverage,
 }
 
 impl Page {
@@ -81,8 +114,8 @@ impl Page {
         debug_assert!(!range.is_empty() && range.end <= self.len());
         if range.start == 0 && range.end == self.len() { return self.clone(); }
         let items = Rc::new(self.items[range.clone()].to_vec());
-        let events = event_mask(&items);
-        Self { items, identity: self.identity.advance(range.start), events }
+        let (events, hover) = summarize(&items);
+        Self { items, identity: self.identity.advance(range.start), events, hover }
     }
 
     fn listeners(&self, start: usize, range: Range<usize>) -> &[MouseListener] {
@@ -191,10 +224,10 @@ impl MouseListenerStore {
         (end.checked_sub(start)? == span.len).then_some(start..end)
     }
 
-    fn append_page(&mut self, items: Rc<Vec<MouseListener>>, identity: MouseIdentity, events: u8) {
+    fn append_page(&mut self, items: Rc<Vec<MouseListener>>, identity: MouseIdentity, events: u8, hover: HoverCoverage) {
         debug_assert!(!items.is_empty() && self.pending.is_empty());
         self.len += items.len();
-        self.pages.push(Page { items, identity, events });
+        self.pages.push(Page { items, identity, events, hover });
     }
 
     #[allow(dead_code)] // Full-order diagnostic and differential-test oracle.
@@ -212,6 +245,28 @@ impl MouseListenerStore {
             .flat_map(|(_, page)| page.items.iter())
             .chain(self.pending.iter())
             .filter(move |listener| listener.handles(event, unchanged) && listener.accepts_phase(phase))
+    }
+
+    /// Use the live hit test at every directory step. A preceding dynamic
+    /// callback may change it, so never prune against an event-wide snapshot.
+    pub(in crate::window) fn visit_move_capture(
+        &self, window: &mut Window, cx: &mut App,
+        mut visit: impl FnMut(&MouseListener, &mut Window, &mut App) -> bool,
+    ) {
+        let event_type = TypeId::of::<MouseMoveEvent>();
+        let mut cursor = self.pages.move_capture_cursor();
+        while let Some((_, page)) = cursor.next_hover(&window.mouse_hit_test) {
+            for listener in page.items.iter() {
+                if listener.handles(event_type, false) && !visit(listener, window, cx) {
+                    return;
+                }
+            }
+        }
+        for listener in &self.pending {
+            if listener.handles(event_type, false) && !visit(listener, window, cx) {
+                return;
+            }
+        }
     }
 
     pub(crate) fn range(&self, range: Range<usize>) -> impl Iterator<Item = &MouseListener> + '_ {
@@ -232,9 +287,9 @@ impl MouseListenerStore {
         if self.pending.is_empty() { return; }
         let identity = self.pending_identity().expect("pending mouse identity");
         let items = Rc::new(std::mem::take(&mut self.pending));
-        let events = event_mask(&items);
+        let (events, hover) = summarize(&items);
         self.len -= items.len();
-        self.append_page(items, identity, events);
+        self.append_page(items, identity, events, hover);
     }
 
     pub(crate) fn share(&mut self, source: &Self, range: Range<usize>) {
@@ -282,8 +337,8 @@ impl MouseListenerStore {
     }
 
     fn append_retained_cut(&mut self, listeners: &[MouseListener], identity: MouseIdentity) {
-        let events = event_mask(listeners);
-        self.append_page(Rc::new(listeners.to_vec()), identity, events);
+        let (events, hover) = summarize(listeners);
+        self.append_page(Rc::new(listeners.to_vec()), identity, events, hover);
     }
 
     /// Entering callbacks are new occurrences, even if their closure
@@ -301,7 +356,7 @@ impl MouseListenerStore {
             {
                 self.freeze();
                 let identity = self.allocate(page.items.len());
-                self.append_page(Rc::clone(&page.items), identity, page.events);
+                self.append_page(Rc::clone(&page.items), identity, page.events, page.hover);
             } else {
                 // Partial pages must not retain the retired callbacks in
                 // the complement. Copy only the bounded survivor handles.
@@ -573,6 +628,49 @@ mod tests {
             }
             store.pages.validate();
         }
+    }
+
+    #[test]
+    fn native_hover_coverage_prunes_unpainted_targets_but_keeps_leaves_and_dynamic_moves() {
+        let mut store = MouseListenerStore::default();
+        for page in 0..40 {
+            for local in 0..PAGE_SIZE {
+                let id = crate::HitboxId((page * PAGE_SIZE + local) as u64);
+                let listener = if page == 25 && local == 0 {
+                    MouseListener::new::<MouseMoveEvent>(Box::new(|_, _, _, _| {}))
+                } else {
+                    MouseListener::new_hover_style(
+                        id, page == 30 && local == 0, None, crate::Bounds::default(), true,
+                    )
+                };
+                store.push(listener);
+            }
+        }
+        let mut next = MouseListenerStore::default();
+        next.share_boundary(&store, 1..store.len() - 2);
+        next.freeze();
+        next.pages.validate();
+        let mut hit = HitTest::default();
+        hit.ids.push(crate::HitboxId((PAGE_SIZE * 3 + 7) as u64));
+        hit.hover_hitbox_count = 1;
+        // A scroll-only hit must not activate a native hover target.
+        hit.ids.push(crate::HitboxId((PAGE_SIZE * 17 + 4) as u64));
+        let mut cursor = next.pages.move_capture_cursor();
+        let mut pages = Vec::new();
+        while let Some((_, page)) = cursor.next_hover(&hit) {
+            pages.push(page);
+        }
+        assert_eq!(pages.len(), 3);
+        assert!(pages.iter().all(|page| page.hover.may_visit(&hit)));
+        assert!(pages.iter().any(|page| page.hover.always));
+        // Re-sample after the first admitted page: later callbacks may change
+        // the live hit-test set during capture.
+        let mut cursor = next.pages.move_capture_cursor();
+        assert!(cursor.next_hover(&hit).is_some());
+        hit.ids[0] = crate::HitboxId((PAGE_SIZE * 20 + 1) as u64);
+        let (_, page) = cursor.next_hover(&hit).unwrap();
+        assert!(!page.hover.always);
+        assert!(page.hover.may_visit(&hit));
     }
 
     #[test]

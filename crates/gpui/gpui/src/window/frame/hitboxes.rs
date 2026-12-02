@@ -305,7 +305,7 @@ impl HitboxStore {
     /// Only the matching rectangle needs projection, not every preceding
     /// hitbox. Returning a value also ends the frame borrow before paint.
     pub(in crate::window) fn bounds_for_id(&self, id: HitboxId) -> Option<Bounds<Pixels>> {
-        for span in self.spans.iter() {
+        for (_, span) in self.spans.range(0..self.spans.weight()) {
             if let Some(hitbox) = span.owner.find(span.start, span.len, id) {
                 return Some(span.translation.bounds(hitbox.bounds));
             }
@@ -599,6 +599,29 @@ mod tests {
         for (actual, before) in store.iter().zip(before) {
             assert_eq!(actual.bounds, before.bounds);
         }
+    }
+
+    #[test]
+    fn aligned_scroll_placement_reuses_unique_directory_and_detaches_shared_paths() {
+        let mut store = HitboxStore::default();
+        for index in 0..PAGE_LEN * 40 { store.push(hitbox(index)); }
+        store.freeze();
+        let range = PAGE_LEN * 8..PAGE_LEN * 20;
+        let initial = store.spans.root_address();
+        for _ in 0..4 {
+            store.translate_committed(range.clone(), point(px(1.), px(-1.)));
+            assert_eq!(store.spans.root_address(), initial);
+        }
+        let id = HitboxId((range.start + 1) as u64);
+        let before = store.bounds_for_id(id).unwrap();
+        let mut shared = HitboxStore::default();
+        shared.spans.append_slice(&store.spans, 0..store.len());
+        shared.len = store.len();
+        store.translate_committed(range.clone(), point(px(2.), px(-3.)));
+        assert_ne!(store.spans.root_address(), initial);
+        assert_eq!(shared.bounds_for_id(id), Some(before));
+        assert_eq!(store.bounds_for_id(id).unwrap().origin, before.origin + point(px(2.), px(-3.)));
+        assert_eq!(store.spans.len(), shared.spans.len());
     }
 
     #[test]

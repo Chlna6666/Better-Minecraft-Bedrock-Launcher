@@ -530,12 +530,12 @@ impl Window {
         let event_type = TypeId::of::<MouseMoveEvent>();
         let mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
 
-        for listener in mouse_listeners.matching(event_type, false, DispatchPhase::Capture) {
-            if !listener.handles_input_modality_transition(event_type) {
-                continue;
+        mouse_listeners.visit_move_capture(self, cx, |listener, window, cx| {
+            if listener.handles_input_modality_transition(event_type) {
+                listener.dispatch(&event, DispatchPhase::Capture, window, cx);
             }
-            listener.dispatch(&event, DispatchPhase::Capture, self, cx);
-        }
+            true
+        });
 
         for listener in mouse_listeners.matching(event_type, false, DispatchPhase::Bubble).rev() {
             if !listener.handles_input_modality_transition(event_type) {
@@ -760,12 +760,18 @@ impl Window {
 
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
         // special purposes, such as detecting events outside of a given Bounds.
-        for listener in mouse_listeners.matching(event_type, hit_test_unchanged, DispatchPhase::Capture) {
-            if !listener.dispatch(event, DispatchPhase::Capture, self, cx) {
-                continue;
-            }
-            if !cx.propagate_event {
-                break;
+        if event_type == TypeId::of::<MouseMoveEvent>() && !hit_test_unchanged {
+            mouse_listeners.visit_move_capture(self, cx, |listener, window, cx| {
+                !listener.dispatch(event, DispatchPhase::Capture, window, cx) || cx.propagate_event
+            });
+        } else {
+            for listener in mouse_listeners.matching(event_type, hit_test_unchanged, DispatchPhase::Capture) {
+                if !listener.dispatch(event, DispatchPhase::Capture, self, cx) {
+                    continue;
+                }
+                if !cx.propagate_event {
+                    break;
+                }
             }
         }
 

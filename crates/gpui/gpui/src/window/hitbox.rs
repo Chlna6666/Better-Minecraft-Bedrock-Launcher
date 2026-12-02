@@ -87,6 +87,15 @@ impl MouseListener {
         }
     }
 
+    /// Only native routes painted unhovered can be excluded by hitbox identity.
+    /// Dynamic handlers and painted-hovered routes require conservative admission.
+    pub(super) fn inactive_hover_target(&self) -> Option<HitboxId> {
+        match &self.callback {
+            MouseCallback::HoverStyle(route) if !route.was_hovered => Some(route.hitbox),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub(super) fn accepts_phase(&self, phase: DispatchPhase) -> bool {
         phase == DispatchPhase::Capture || matches!(&self.callback, MouseCallback::Dynamic(_))

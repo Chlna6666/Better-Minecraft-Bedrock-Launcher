@@ -223,12 +223,32 @@ impl<P: OccurrencePage> Node<P> {
         }
     }
 
-    fn map(node: &Tree<P>, edit: &mut impl FnMut(&mut P)) -> Tree<P> {
-        match &node.kind {
-            Kind::Leaf(items) => Self::leaf(items.iter().cloned().map(|mut item| {
-                edit(&mut item); item
-            }).collect()),
-            Kind::Branch(left, right) => Self::branch(Self::map(left, edit), Self::map(right, edit)),
+    /// Mutate whole existing pages without rejoining the directory.
+    /// The caller certifies page-aligned endpoints and edits payload only.
+    fn map_aligned(node: &mut Tree<P>, range: Range<usize>, edit: &mut impl FnMut(&mut P)) {
+        if range.is_empty() { return; }
+        match &mut Rc::make_mut(node).kind {
+            Kind::Leaf(items) => {
+                let mut start = 0;
+                for page in items {
+                    let end = start + page.len();
+                    if start >= range.end { break; }
+                    if end > range.start {
+                        debug_assert!(range.start <= start && end <= range.end);
+                        edit(page);
+                    }
+                    start = end;
+                }
+            }
+            Kind::Branch(left, right) => {
+                let len = left.weight;
+                if range.start < len {
+                    Self::map_aligned(left, range.start..range.end.min(len), edit);
+                }
+                if range.end > len {
+                    Self::map_aligned(right, range.start.saturating_sub(len)..range.end - len, edit);
+                }
+            }
         }
     }
 
@@ -339,10 +359,22 @@ impl<P: OccurrencePage> OccurrenceDirectory<P> {
 
     pub(crate) fn map_range(&mut self, range: Range<usize>, mut edit: impl FnMut(&mut P)) {
         if range.is_empty() { return; }
+        assert!(range.start <= range.end && range.end <= self.weight());
+        let aligned = self.locate(range.start).is_some_and(|(_, offset)| offset == 0)
+            && (range.end == self.weight() || self.locate(range.end).is_some_and(|(_, offset)| offset == 0));
+        if aligned {
+            Node::map_aligned(self.0.as_mut().expect("nonempty native range"), range, &mut edit);
+            return;
+        }
         let root = self.0.take().expect("nonempty native range");
         let left = Node::slice(&root, 0..range.start);
         let right = Node::slice(&root, range.end..root.weight);
-        let middle = Node::slice(&root, range).map(|node| Node::map(&node, &mut edit));
+        let mut middle = Node::slice(&root, range);
+        drop(root);
+        if let Some(node) = &mut middle {
+            let weight = node.weight;
+            Node::map_aligned(node, 0..weight, &mut edit);
+        }
         self.0 = Node::concat(Node::concat(left, middle), right);
     }
 
@@ -367,6 +399,11 @@ impl<P: OccurrencePage> OccurrenceDirectory<P> {
     #[cfg(test)]
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &P> {
         self.range(0..self.weight()).map(|(_, page)| page)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_address(&self) -> Option<*const ()> {
+        self.0.as_ref().map(|root| Rc::as_ptr(root).cast())
     }
 
     #[cfg(test)]
