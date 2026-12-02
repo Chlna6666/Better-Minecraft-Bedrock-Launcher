@@ -1,12 +1,44 @@
 //! Immutable callback pages. Callbacks retain their existing interior
 //! mutability; a page never needs to be copied for event dispatch.
-use crate::{MouseMoveEvent, window::hitbox::MouseListener};
+use crate::{MouseMoveEvent, ScrollWheelEvent, window::hitbox::MouseListener};
 use std::{any::TypeId, num::NonZeroU64, ops::Range, rc::Rc, sync::atomic::{AtomicU64, Ordering}};
 
 mod directory;
 use directory::Directory;
 
 const PAGE_SIZE: usize = 64;
+// A zero filter admits every page (including custom event types).
+// Summaries live on the existing immutable page/directory, not a second index.
+const MOVE: u8 = 1;
+const CONTINUOUS_MOVE: u8 = 2;
+const WHEEL: u8 = 4;
+
+fn event_mask(listeners: &[MouseListener]) -> u8 {
+    let move_type = TypeId::of::<MouseMoveEvent>();
+    let wheel_type = TypeId::of::<ScrollWheelEvent>();
+    let mut mask = 0;
+    for listener in listeners {
+        if listener.handles(move_type, false) {
+            mask |= MOVE;
+            if listener.handles(move_type, true) { mask |= CONTINUOUS_MOVE; }
+        } else if listener.handles(wheel_type, false) {
+            mask |= WHEEL;
+        }
+        if mask == (MOVE | CONTINUOUS_MOVE | WHEEL) { break; }
+    }
+    mask
+}
+
+#[inline]
+fn event_filter(event: TypeId, unchanged: bool) -> u8 {
+    if event == TypeId::of::<MouseMoveEvent>() {
+        if unchanged { CONTINUOUS_MOVE } else { MOVE }
+    } else if event == TypeId::of::<ScrollWheelEvent>() {
+        WHEEL
+    } else {
+        0
+    }
+}
 static NEXT_MOUSE_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 /// Logical callback occurrence, not the address of a shared closure.
@@ -37,7 +69,7 @@ impl MouseSpan {
 struct Page {
     items: Rc<Vec<MouseListener>>,
     identity: MouseIdentity,
-    continuous_move: bool,
+    events: u8,
 }
 
 impl Page {
@@ -47,9 +79,8 @@ impl Page {
         debug_assert!(!range.is_empty() && range.end <= self.len());
         if range.start == 0 && range.end == self.len() { return self.clone(); }
         let items = Rc::new(self.items[range.clone()].to_vec());
-        let continuous_move = items.iter().any(|listener|
-            listener.handles(TypeId::of::<MouseMoveEvent>(), true));
-        Self { items, identity: self.identity.advance(range.start), continuous_move }
+        let events = event_mask(&items);
+        Self { items, identity: self.identity.advance(range.start), events }
     }
 
     fn listeners(&self, start: usize, range: Range<usize>) -> &[MouseListener] {
@@ -158,14 +189,27 @@ impl MouseListenerStore {
         (end.checked_sub(start)? == span.len).then_some(start..end)
     }
 
-    fn append_page(&mut self, items: Rc<Vec<MouseListener>>, identity: MouseIdentity, continuous_move: bool) {
+    fn append_page(&mut self, items: Rc<Vec<MouseListener>>, identity: MouseIdentity, events: u8) {
         debug_assert!(!items.is_empty() && self.pending.is_empty());
         self.len += items.len();
-        self.pages.push(Page { items, identity, continuous_move });
+        self.pages.push(Page { items, identity, events });
     }
 
+    #[allow(dead_code)] // Full-order diagnostic and differential-test oracle.
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &MouseListener> + '_ {
         self.pages.range(0..self.pages.len()).flat_map(|(_, page)| page.items.iter()).chain(self.pending.iter())
+    }
+
+    /// Traverse only relevant native pages, preserving capture/bubble order.
+    /// The exact listener predicate remains authoritative within admitted pages.
+    pub(in crate::window) fn matching(
+        &self, event: TypeId, unchanged: bool,
+    ) -> impl DoubleEndedIterator<Item = &MouseListener> + '_ {
+        let filter = event_filter(event, unchanged);
+        self.pages.range_matching(0..self.pages.len(), filter)
+            .flat_map(|(_, page)| page.items.iter())
+            .chain(self.pending.iter())
+            .filter(move |listener| listener.handles(event, unchanged))
     }
 
     pub(crate) fn range(&self, range: Range<usize>) -> impl Iterator<Item = &MouseListener> + '_ {
@@ -186,10 +230,9 @@ impl MouseListenerStore {
         if self.pending.is_empty() { return; }
         let identity = self.pending_identity().expect("pending mouse identity");
         let items = Rc::new(std::mem::take(&mut self.pending));
-        let continuous_move = items.iter().any(|listener|
-            listener.handles(TypeId::of::<MouseMoveEvent>(), true));
+        let events = event_mask(&items);
         self.len -= items.len();
-        self.append_page(items, identity, continuous_move);
+        self.append_page(items, identity, events);
     }
 
     pub(crate) fn share(&mut self, source: &Self, range: Range<usize>) {
@@ -237,9 +280,8 @@ impl MouseListenerStore {
     }
 
     fn append_retained_cut(&mut self, listeners: &[MouseListener], identity: MouseIdentity) {
-        let continuous_move = listeners.iter().any(|listener|
-            listener.handles(TypeId::of::<MouseMoveEvent>(), true));
-        self.append_page(Rc::new(listeners.to_vec()), identity, continuous_move);
+        let events = event_mask(listeners);
+        self.append_page(Rc::new(listeners.to_vec()), identity, events);
     }
 
     /// Entering callbacks are new occurrences, even if their closure
@@ -257,7 +299,7 @@ impl MouseListenerStore {
             {
                 self.freeze();
                 let identity = self.allocate(page.items.len());
-                self.append_page(Rc::clone(&page.items), identity, page.continuous_move);
+                self.append_page(Rc::clone(&page.items), identity, page.events);
             } else {
                 // Partial pages must not retain the retired callbacks in
                 // the complement. Copy only the bounded survivor handles.
@@ -489,6 +531,40 @@ mod tests {
         }
         drop(old);
         assert!(retired.unwrap().upgrade().is_none());
+    }
+
+    #[test]
+    fn filtered_dispatch_matches_full_order_after_page_adoption() {
+        let mut old = MouseListenerStore::default();
+        for page in 0..40 {
+            for _ in 0..PAGE_SIZE {
+                let listener = match page % 5 {
+                    0 => MouseListener::new::<MouseDownEvent>(Box::new(|_, _, _, _| {})),
+                    1 => MouseListener::new::<ScrollWheelEvent>(Box::new(|_, _, _, _| {})),
+                    2 => MouseListener::new::<MouseMoveEvent>(Box::new(|_, _, _, _| {})),
+                    3 => MouseListener::new_hit_test_transition::<MouseMoveEvent>(Box::new(|_, _, _, _| {})),
+                    _ => MouseListener::new::<MouseDownEvent>(Box::new(|_, _, _, _| {})),
+                };
+                old.push(listener);
+            }
+        }
+        let mut next = MouseListenerStore::default();
+        next.share_boundary(&old, 13..PAGE_SIZE * 18 + 5);
+        next.share_boundary_replacement(&old, PAGE_SIZE * 30..old.len() - 3);
+        next.push(MouseListener::new::<ScrollWheelEvent>(Box::new(|_, _, _, _| {})));
+        for store in [&old, &next] {
+            for event in [TypeId::of::<MouseMoveEvent>(), TypeId::of::<ScrollWheelEvent>(), TypeId::of::<MouseDownEvent>()] {
+                for unchanged in [false, true] {
+                    let expected: Vec<_> = store.iter().filter(|listener| listener.handles(event, unchanged))
+                        .map(std::ptr::from_ref).collect();
+                    let actual: Vec<_> = store.matching(event, unchanged).map(std::ptr::from_ref).collect();
+                    assert_eq!(actual, expected);
+                    let reverse: Vec<_> = store.matching(event, unchanged).rev().map(std::ptr::from_ref).collect();
+                    assert_eq!(reverse, expected.into_iter().rev().collect::<Vec<_>>());
+                }
+            }
+            store.pages.validate();
+        }
     }
 
     #[test]

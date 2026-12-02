@@ -518,7 +518,7 @@ impl Window {
         let event_type = TypeId::of::<MouseMoveEvent>();
         let mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
 
-        for listener in mouse_listeners.iter() {
+        for listener in mouse_listeners.matching(event_type, false) {
             if !listener.handles_input_modality_transition(event_type) {
                 continue;
             }
@@ -527,7 +527,7 @@ impl Window {
             }
         }
 
-        for listener in mouse_listeners.iter().rev() {
+        for listener in mouse_listeners.matching(event_type, false).rev() {
             if !listener.handles_input_modality_transition(event_type) {
                 continue;
             }
@@ -752,10 +752,7 @@ impl Window {
 
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
         // special purposes, such as detecting events outside of a given Bounds.
-        for listener in mouse_listeners.iter() {
-            if !listener.handles(event_type, hit_test_unchanged) {
-                continue;
-            }
+        for listener in mouse_listeners.matching(event_type, hit_test_unchanged) {
             let Some(mut listener) = listener.listener_mut() else {
                 continue;
             };
@@ -767,10 +764,7 @@ impl Window {
 
         // Bubble phase, where most normal handlers do their work.
         if cx.propagate_event {
-            for listener in mouse_listeners.iter().rev() {
-                if !listener.handles(event_type, hit_test_unchanged) {
-                    continue;
-                }
+            for listener in mouse_listeners.matching(event_type, hit_test_unchanged).rev() {
                 let Some(mut listener) = listener.listener_mut() else {
                     continue;
                 };

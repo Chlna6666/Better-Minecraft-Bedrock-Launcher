@@ -1,6 +1,6 @@
 //! Persistent UI-thread callback directory. Relative subtree weights
 //! replace absolute page ends; a cut owns only its surviving callbacks.
-use super::{MouseIdentity, Page};
+use super::{CONTINUOUS_MOVE, MouseIdentity, Page};
 use super::super::native_directory::NativeDirectoryNode;
 use smallvec::SmallVec;
 use std::{ops::Range, rc::Rc};
@@ -12,7 +12,7 @@ type Tree = Rc<Node>;
 struct Node {
     len: usize,
     capacity: usize,
-    continuous_move: bool,
+    events: u8,
     height: u8,
     // All logical identities are consecutive and in stream order.
     dense: bool,
@@ -32,17 +32,17 @@ impl Node {
         debug_assert!(!items.is_empty() && items.len() <= LEAF_LIMIT);
         let len = items.iter().map(|item| item.len()).sum();
         let capacity = items.iter().map(|item| item.items.capacity()).sum();
-        let continuous_move = items.iter().any(|item| item.continuous_move);
+        let events = items.iter().fold(0, |mask, item| mask | item.events);
         let min = items.iter().map(|item| item.identity).min().unwrap();
         let max = items.iter().map(|item| item.identity.advance(item.len() - 1)).max().unwrap();
         let dense = items.windows(2).all(|pair| pair[0].identity.advance(pair[0].len()) == pair[1].identity);
-        Rc::new(Self { len, capacity, continuous_move, height: 1, dense, min, max, kind: Kind::Leaf(items) })
+        Rc::new(Self { len, capacity, events, height: 1, dense, min, max, kind: Kind::Leaf(items) })
     }
 
     fn branch(left: Tree, right: Tree) -> Tree {
         Rc::new(Self {
             len: left.len + right.len, capacity: left.capacity + right.capacity,
-            continuous_move: left.continuous_move || right.continuous_move,
+            events: left.events | right.events,
             height: 1 + left.height.max(right.height),
             dense: left.dense && right.dense && left.max.advance(1) == right.min,
             min: left.min.min(right.min), max: left.max.max(right.max),
@@ -62,7 +62,7 @@ impl Node {
             Kind::Leaf(items) => {
                 self.len = items.iter().map(|item| item.len()).sum();
                 self.capacity = items.iter().map(|item| item.items.capacity()).sum();
-                self.continuous_move = items.iter().any(|item| item.continuous_move);
+                self.events = items.iter().fold(0, |mask, item| mask | item.events);
                 self.dense = items.windows(2).all(|pair| pair[0].identity.advance(pair[0].len()) == pair[1].identity);
                 self.min = items.iter().map(|item| item.identity).min().unwrap();
                 self.max = items.iter().map(|item| item.identity.advance(item.len() - 1)).max().unwrap();
@@ -70,7 +70,7 @@ impl Node {
             Kind::Branch(left, right) => {
                 self.len = left.len + right.len;
                 self.capacity = left.capacity + right.capacity;
-                self.continuous_move = left.continuous_move || right.continuous_move;
+                self.events = left.events | right.events;
                 self.dense = left.dense && right.dense && left.max.advance(1) == right.min;
                 self.min = left.min.min(right.min);
                 self.max = left.max.max(right.max);
@@ -152,7 +152,7 @@ pub(super) struct Directory(Option<Tree>);
 impl Directory {
     pub(super) fn len(&self) -> usize { self.0.as_ref().map_or(0, |node| node.len) }
     pub(super) fn capacity(&self) -> usize { self.0.as_ref().map_or(0, |node| node.capacity) }
-    pub(super) fn has_continuous_move(&self) -> bool { self.0.as_ref().is_some_and(|node| node.continuous_move) }
+    pub(super) fn has_continuous_move(&self) -> bool { self.0.as_ref().is_some_and(|node| node.events & CONTINUOUS_MOVE != 0) }
     #[cfg(test)]
     pub(super) fn dense_start(&self) -> Option<MouseIdentity> { self.0.as_ref().filter(|node| node.dense).map(|node| node.min) }
     pub(super) fn resolve(&self, id: MouseIdentity) -> Option<usize> { self.0.as_ref()?.resolve(id, 0) }
@@ -179,10 +179,14 @@ impl Directory {
     /// Traverse intersecting pages in either direction without resolving
     /// every callback through the tree. Each page is yielded at most once.
     pub(super) fn range(&self, range: Range<usize>) -> impl DoubleEndedIterator<Item = (usize, &Page)> + '_ {
+        self.range_matching(range, 0)
+    }
+
+    pub(super) fn range_matching(&self, range: Range<usize>, events: u8) -> impl DoubleEndedIterator<Item = (usize, &Page)> + '_ {
         let range = range.start.min(self.len())..range.end.min(self.len());
         PageRange {
-            front: Cursor::new(self.0.as_deref(), range.clone(), false),
-            back: Cursor::new(self.0.as_deref(), range.clone(), true),
+            front: Cursor::new(self.0.as_deref(), range.clone(), false, events),
+            back: Cursor::new(self.0.as_deref(), range.clone(), true, events),
             lower: range.start,
             upper: range.end,
         }
@@ -212,7 +216,7 @@ impl Directory {
                     assert_eq!(node.dense, items.windows(2).all(|pair| pair[0].identity.advance(pair[0].len()) == pair[1].identity));
                     assert_eq!(node.len, items.iter().map(|item| item.len()).sum::<usize>());
                     assert_eq!(node.capacity, items.iter().map(|item| item.items.capacity()).sum::<usize>());
-                    assert_eq!(node.continuous_move, items.iter().any(|item| item.continuous_move));
+                    assert_eq!(node.events, items.iter().fold(0, |mask, item| mask | item.events));
                     assert_eq!(node.min, items.iter().map(|item| item.identity).min().unwrap());
                     assert_eq!(node.max, items.iter().map(|item| item.identity.advance(item.len() - 1)).max().unwrap());
                 }
@@ -222,7 +226,7 @@ impl Directory {
                     assert_eq!(node.dense, a.dense && b.dense && a.max.advance(1) == b.min);
                     assert_eq!(node.len, a.len + b.len);
                     assert_eq!(node.capacity, a.capacity + b.capacity);
-                    assert_eq!(node.continuous_move, a.continuous_move || b.continuous_move);
+                    assert_eq!(node.events, a.events | b.events);
                     assert_eq!(node.min, a.min.min(b.min));
                     assert_eq!(node.max, a.max.max(b.max));
                     check(a); check(b);
@@ -239,13 +243,14 @@ struct Cursor<'a> {
     position: usize,
     range: Range<usize>,
     reverse: bool,
+    events: u8,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(root: Option<&'a Node>, range: Range<usize>, reverse: bool) -> Self {
+    fn new(root: Option<&'a Node>, range: Range<usize>, reverse: bool, events: u8) -> Self {
         let mut stack = SmallVec::new();
         if !range.is_empty() && let Some(root) = root { stack.push((root, 0)); }
-        Self { stack, leaf: [].iter(), position: 0, range, reverse }
+        Self { stack, leaf: [].iter(), position: 0, range, reverse, events }
     }
 
     fn next(&mut self) -> Option<(usize, &'a Page)> {
@@ -260,13 +265,15 @@ impl<'a> Cursor<'a> {
                     self.position += page.len();
                     start
                 };
-                if start < self.range.end && self.range.start < start + page.len() {
+                if start < self.range.end && self.range.start < start + page.len()
+                    && (self.events == 0 || page.events & self.events != 0) {
                     return Some((start, page));
                 }
                 continue;
             }
             let (node, start) = self.stack.pop()?;
-            if start >= self.range.end || start + node.len <= self.range.start { continue; }
+            if start >= self.range.end || start + node.len <= self.range.start
+                || (self.events != 0 && node.events & self.events == 0) { continue; }
             match &node.kind {
                 Kind::Leaf(items) => {
                     self.leaf = items.iter();

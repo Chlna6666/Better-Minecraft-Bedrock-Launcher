@@ -1201,11 +1201,24 @@ impl Frame {
         for (hitboxes, delta) in placements {
             self.hitboxes.translate_committed(hitboxes.clone(), *delta);
         }
-        if !placements.is_empty() {
-            for layer in &mut self.layer_inputs {
+        if let Some((first_move, _)) = placements.first() {
+            // LayerInput publication is ordered by hitbox end (the same
+            // invariant used by rollback and hit testing). A prefix ending
+            // before the first move cannot contain a changed input record.
+            debug_assert!(self.layer_inputs.windows(2).all(|pair|
+                pair[0].hitboxes.end <= pair[1].hitboxes.end));
+            let first_layer = self.layer_inputs.partition_point(|layer|
+                layer.hitboxes.end <= first_move.start);
+            let single = placements.len() == 1;
+            for layer in &mut self.layer_inputs[first_layer..] {
                 if layer.geometry.is_none() { continue; }
-                let first = placements.partition_point(|(range, _)| range.end <= layer.hitboxes.start);
-                if placements.get(first).is_some_and(|(range, _)| range.start < layer.hitboxes.end) {
+                let intersects = if single {
+                    first_move.end > layer.hitboxes.start
+                } else {
+                    let first = placements.partition_point(|(range, _)| range.end <= layer.hitboxes.start);
+                    placements.get(first).is_some_and(|(range, _)| range.start < layer.hitboxes.end)
+                };
+                if intersects {
                     // The fixed clip remains valid, but the enclosing
                     // offset proof no longer describes every child.
                     layer.geometry = None;
