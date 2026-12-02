@@ -106,7 +106,7 @@ impl Arena {
     pub fn new(chunk_size: usize) -> Self {
         let chunk_size = NonZeroUsize::try_from(chunk_size).unwrap();
         Self {
-            chunks: vec![Chunk::new(chunk_size, DEFAULT_CHUNK_ALIGNMENT)],
+            chunks: Vec::new(),
             elements: Vec::new(),
             valid: Rc::new(Cell::new(true)),
             current_chunk_index: 0,
@@ -154,13 +154,15 @@ impl Arena {
     }
 
     fn force_clear(&mut self) {
-        self.valid.set(false);
-        self.valid = Rc::new(Cell::new(true));
+        if !self.elements.is_empty() {
+            self.valid.set(false);
+            self.valid = Rc::new(Cell::new(true));
+        }
         let used_chunks = self.current_chunk_index + 1;
         let used_elements = self.elements.len();
         self.elements.clear();
-        for chunk_index in 0..=self.current_chunk_index {
-            self.chunks[chunk_index].reset();
+        for chunk in self.chunks.iter_mut().take(used_chunks) {
+            chunk.reset();
         }
         self.current_chunk_index = 0;
         // Reclaim pathological high-water marks after sustained smaller
@@ -191,7 +193,9 @@ impl Arena {
         self.chunks.truncate(1);
         self.chunks.shrink_to_fit();
         self.elements.shrink_to_fit();
-        self.chunks[0].reset();
+        if let Some(chunk) = self.chunks.first_mut() {
+            chunk.reset();
+        }
         self.current_chunk_index = 0;
         self.low_usage_clears = 0;
     }
@@ -211,7 +215,9 @@ impl Arena {
         }
 
         let layout = alloc::Layout::new::<T>();
-        let ptr = if let Some(ptr) = self.chunks[self.current_chunk_index].allocate(layout) {
+        let ptr = if let Some(chunk) = self.chunks.get_mut(self.current_chunk_index)
+            && let Some(ptr) = chunk.allocate(layout)
+        {
             ptr.as_ptr()
         } else {
             self.allocate_next_chunk(layout)
@@ -231,7 +237,8 @@ impl Arena {
 
     #[inline(never)]
     fn allocate_next_chunk(&mut self, layout: alloc::Layout) -> *mut u8 {
-        self.current_chunk_index += 1;
+        let expanding = !self.chunks.is_empty();
+        self.current_chunk_index += usize::from(expanding);
         if let Some(chunk) = self.chunks.get_mut(self.current_chunk_index)
             && let Some(ptr) = chunk.allocate(layout)
         {
@@ -251,8 +258,10 @@ impl Arena {
             // insufficiently aligned for this frame's next allocation.
             self.chunks[self.current_chunk_index] = chunk;
         }
-        record_arena_chunk_expansion(1);
-        log::trace!("increased element arena capacity to {}kb", self.capacity() / 1024);
+        if expanding {
+            record_arena_chunk_expansion(1);
+            log::trace!("increased element arena capacity to {}kb", self.capacity() / 1024);
+        }
         ptr.as_ptr()
     }
 }
@@ -303,6 +312,16 @@ mod tests {
     use std::{cell::Cell, rc::Rc};
 
     use super::*;
+
+    #[test]
+    fn unused_arena_keeps_zero_capacity_through_clear_and_trim() {
+        let mut arena = Arena::new(64 * 1024);
+        arena.clear();
+        arena.trim();
+        assert_eq!(arena.capacity(), 0);
+        assert_eq!(*arena.alloc(|| 42_u64), 42);
+        assert_eq!(arena.capacity(), 64 * 1024);
+    }
 
     #[test]
     fn test_arena() {

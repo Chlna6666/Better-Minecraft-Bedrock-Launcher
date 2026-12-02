@@ -5,7 +5,8 @@ use lyon::math::{Vector, vector};
 use lyon::path::traits::SvgPathBuilder;
 use lyon::path::{ArcFlags, Polygon};
 use lyon::tessellation::{
-    BuffersBuilder, FillTessellator, FillVertex, StrokeTessellator, StrokeVertex, VertexBuffers,
+    BuffersBuilder, FillTessellator, FillVertex, StrokeTessellator, StrokeVertex, TessellationResult,
+    VertexBuffers,
 };
 
 pub use lyon::math::Transform;
@@ -13,7 +14,16 @@ pub use lyon::tessellation::{FillOptions, FillRule, StrokeOptions};
 
 use super::path::PathVertex;
 use crate::{Bounds, Path, Pixels, Point, point, px};
-use std::sync::Arc;
+use std::{cell::Cell, sync::Arc};
+
+type IndexedPath = VertexBuffers<lyon::math::Point, u16>;
+
+// Keep one small intermediate mesh per tessellating thread. Large paths own
+// their temporary allocation only until their expanded geometry is produced.
+const MAX_RETAINED_MESH_BYTES: usize = 16 * 1024;
+thread_local! {
+    static INDEXED_PATH: Cell<Option<IndexedPath>> = const { Cell::new(None) };
+}
 
 /// Style of the PathBuilder
 pub enum PathStyle {
@@ -260,18 +270,13 @@ impl PathBuilder {
         path: &lyon::path::Path,
         options: &FillOptions,
     ) -> Result<Path<Pixels>, Error> {
-        // Will contain the result of the tessellation.
-        let mut buffers: VertexBuffers<lyon::math::Point, u16> = VertexBuffers::new();
-        let mut tessellator = FillTessellator::new();
-
-        // Compute the tessellation.
-        tessellator.tessellate_path(
-            path,
-            options,
-            &mut BuffersBuilder::new(&mut buffers, |vertex: FillVertex| vertex.position()),
-        )?;
-
-        Ok(Self::build_path(buffers))
+        Self::tessellate(|buffers| {
+            FillTessellator::new().tessellate_path(
+                path,
+                options,
+                &mut BuffersBuilder::new(buffers, |vertex: FillVertex| vertex.position()),
+            )
+        })
     }
 
     fn tessellate_stroke(
@@ -306,22 +311,37 @@ impl PathBuilder {
             path
         };
 
-        // Will contain the result of the tessellation.
-        let mut buffers: VertexBuffers<lyon::math::Point, u16> = VertexBuffers::new();
-        let mut tessellator = StrokeTessellator::new();
+        Self::tessellate(|buffers| {
+            StrokeTessellator::new().tessellate_path(
+                path,
+                options,
+                &mut BuffersBuilder::new(buffers, |vertex: StrokeVertex| vertex.position()),
+            )
+        })
+    }
 
-        // Compute the tessellation.
-        tessellator.tessellate_path(
-            path,
-            options,
-            &mut BuffersBuilder::new(&mut buffers, |vertex: StrokeVertex| vertex.position()),
-        )?;
-
-        Ok(Self::build_path(buffers))
+    fn tessellate(
+        build: impl FnOnce(&mut IndexedPath) -> TessellationResult,
+    ) -> Result<Path<Pixels>, Error> {
+        let mut buffers = INDEXED_PATH.take().unwrap_or_else(VertexBuffers::new);
+        build(&mut buffers)?;
+        let path = Self::expand_mesh(&buffers);
+        let bytes = buffers.vertices.capacity() * std::mem::size_of::<lyon::math::Point>()
+            + buffers.indices.capacity() * std::mem::size_of::<u16>();
+        if bytes <= MAX_RETAINED_MESH_BYTES {
+            buffers.vertices.clear();
+            buffers.indices.clear();
+            INDEXED_PATH.set(Some(buffers));
+        }
+        Ok(path)
     }
 
     /// Builds a [`Path`] from a [`lyon::tessellation::VertexBuffers`].
     pub fn build_path(buffers: VertexBuffers<lyon::math::Point, u16>) -> Path<Pixels> {
+        Self::expand_mesh(&buffers)
+    }
+
+    fn expand_mesh(buffers: &IndexedPath) -> Path<Pixels> {
         if buffers.vertices.is_empty() {
             return Path::new(Point::default());
         }
@@ -376,5 +396,38 @@ mod tests {
         assert_eq!(actual.vertices, expected.vertices);
         assert_eq!(actual.bounds, expected.bounds);
         assert_eq!(actual.geometry_generation, expected.geometry_generation);
+    }
+
+    #[test]
+    fn repeated_tessellation_keeps_only_small_empty_scratch() {
+        for width in [1., 3.] {
+            let mut path = PathBuilder::stroke(px(1.));
+            path.move_to(point(px(2.), px(2.)));
+            path.line_to(point(px(12.), px(8.)));
+            let raw = path.raw.build();
+            let options = StrokeOptions::default().with_line_width(width);
+            let mut buffers = VertexBuffers::new();
+            StrokeTessellator::new()
+                .tessellate_path(
+                    &raw,
+                    &options,
+                    &mut BuffersBuilder::new(&mut buffers, |vertex: StrokeVertex| vertex.position()),
+                )
+                .unwrap();
+            let expected = PathBuilder::build_path(buffers);
+            let actual = PathBuilder::tessellate_stroke(None, &raw, &options).unwrap();
+            assert_eq!(actual.vertices, expected.vertices);
+            assert_eq!(actual.bounds, expected.bounds);
+            assert_eq!(actual.geometry_generation, expected.geometry_generation);
+            let scratch = INDEXED_PATH.take().expect("a small path keeps its mesh buffers");
+            assert!(scratch.vertices.is_empty() && scratch.indices.is_empty());
+            INDEXED_PATH.set(Some(scratch));
+        }
+        PathBuilder::tessellate(|mesh| {
+            mesh.indices.reserve(MAX_RETAINED_MESH_BYTES);
+            Ok(())
+        })
+        .unwrap();
+        assert!(INDEXED_PATH.take().is_none());
     }
 }
