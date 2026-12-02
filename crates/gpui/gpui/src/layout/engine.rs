@@ -606,6 +606,7 @@ impl TaffyLayoutEngine {
                 }
             });
         }
+        self.native_layout.trim_payload_capacity(floor);
         // Retire dead high slots after offscreen node removal. Never move
         // a live entry to a different slot or scan these tables every frame.
         if matches!(level, GpuiMemoryTrimLevel::Light) {

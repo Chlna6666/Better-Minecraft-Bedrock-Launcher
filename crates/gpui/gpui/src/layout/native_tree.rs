@@ -3,7 +3,9 @@
 //! No TaffyTree, shadow graph, callback registration or rounded layout copy
 //! participates in production layout. GPUI snaps absolute bounds itself.
 use crate::{Bounds, LayoutId, Pixels};
+use collections::FxHashSet;
 use slotmap::{DefaultKey, SlotMap};
+use smallvec::SmallVec;
 use taffy::{
     AvailableSpace, Cache, CacheTree, ClearState, DetailedGridInfo, DetailedLayoutInfo,
     Display, Layout, LayoutBlockContainer, LayoutContainingBlock, LayoutFlexboxContainer,
@@ -17,35 +19,35 @@ use super::layout_bounds::LayoutIdMap;
 
 type Result<T> = std::result::Result<T, TaffyError>;
 
+// Stable generational identity and compact topology. Large calculation
+// payloads occupy dense columns, not sparse generational slots.
 struct NativeLayoutNode {
-    style: Style,
-    layout: Layout,
-    cache: Cache,
+    dense: usize,
     parent: Option<NodeId>,
-    children: Vec<NodeId>,
-    // CSS out-of-flow children are not necessarily direct children of their
-    // containing block. Preserve Taffy's separate positioning relationship.
+    children: SmallVec<[NodeId; 1]>,
+}
+
+struct ColdLayout {
     hoisted: Vec<NodeId>,
     detailed: DetailedLayoutInfo,
 }
 
-impl NativeLayoutNode {
-    fn new(style: Style) -> Self {
-        Self {
-            style,
-            layout: Layout::new(),
-            cache: Cache::new(),
-            parent: None,
-            children: Vec::new(),
-            hoisted: Vec::new(),
-            detailed: DetailedLayoutInfo::None,
-        }
+impl Default for ColdLayout {
+    fn default() -> Self {
+        Self { hoisted: Vec::new(), detailed: DetailedLayoutInfo::None }
     }
 }
 
 #[derive(Default)]
 pub(super) struct NativeLayoutTree {
     nodes: SlotMap<DefaultKey, NativeLayoutNode>,
+    // The reverse identity column repairs only the relocated slot on removal.
+    // All columns share a dense index and contain exactly the live payloads.
+    identities: Vec<NodeId>,
+    styles: Vec<Style>,
+    layouts: Vec<Layout>,
+    caches: Vec<Cache>,
+    cold: Vec<Option<Box<ColdLayout>>>,
 }
 
 #[inline]
@@ -55,11 +57,22 @@ fn key(id: NodeId) -> DefaultKey {
 
 impl NativeLayoutTree {
     pub(super) fn new() -> Self {
-        Self { nodes: SlotMap::with_key() }
+        Self::default()
     }
 
     pub(super) fn new_leaf(&mut self, style: Style) -> Result<NodeId> {
-        Ok(self.nodes.insert(NativeLayoutNode::new(style)).into())
+        let dense = self.identities.len();
+        let id = NodeId::from(self.nodes.insert(NativeLayoutNode {
+            dense,
+            parent: None,
+            children: SmallVec::new(),
+        }));
+        self.identities.push(id);
+        self.styles.push(style);
+        self.layouts.push(Layout::new());
+        self.caches.push(Cache::new());
+        self.cold.push(None);
+        Ok(id)
     }
 
     pub(super) fn new_with_children(&mut self, style: Style, children: &[NodeId]) -> Result<NodeId> {
@@ -81,6 +94,11 @@ impl NativeLayoutTree {
         self.nodes.get_mut(key(id)).ok_or(TaffyError::InvalidInputNode(id))
     }
 
+    #[inline]
+    fn dense(&self, id: NodeId) -> usize {
+        self.nodes[key(id)].dense
+    }
+
     pub(super) fn parent(&self, id: NodeId) -> Option<NodeId> {
         self.nodes.get(key(id)).and_then(|node| node.parent)
     }
@@ -93,6 +111,15 @@ impl NativeLayoutTree {
         }
         for child in node.children {
             self.node_mut(child)?.parent = None;
+        }
+        let dense = node.dense;
+        let _ = self.identities.swap_remove(dense);
+        let _ = self.styles.swap_remove(dense);
+        let _ = self.layouts.swap_remove(dense);
+        let _ = self.caches.swap_remove(dense);
+        let _ = self.cold.swap_remove(dense);
+        if let Some(&moved) = self.identities.get(dense) {
+            self.nodes[key(moved)].dense = dense;
         }
         Ok(id)
     }
@@ -108,66 +135,114 @@ impl NativeLayoutTree {
     }
 
     pub(super) fn set_children(&mut self, parent: NodeId, children: &[NodeId]) -> Result<()> {
-        // Validate handles before mutating links. The GPUI request path ensures
-        // an acyclic, uniquely parented tree; it also tracks robbed parents.
-        self.node(parent)?;
-        for &child in children {
+        // Acyclic, unique children are guaranteed by the GPUI request path.
+        // Preserve common ends and never detach retained children on reorder.
+        let old = self.node(parent)?.children.as_slice();
+        let prefix = old.iter().zip(children).take_while(|(a, b)| a == b).count();
+        if prefix == old.len() && prefix == children.len() {
+            return Ok(());
+        }
+        let suffix = old[prefix..].iter().rev().zip(children[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b).count();
+        let old_end = old.len() - suffix;
+        let new_end = children.len() - suffix;
+        let entering = &children[prefix..new_end];
+        for &child in entering {
             self.node(child)?;
         }
 
-        // Reuse the existing allocation instead of creating a second child list.
+        // Only large replaced middles need a temporary membership index.
+        // Small edits, append, truncate and single swaps allocate nothing here.
         let mut old = std::mem::take(&mut self.node_mut(parent)?.children);
-        for child in old.drain(..) {
-            self.node_mut(child)?.parent = None;
+        let leaving = &old[prefix..old_end];
+        let membership = if leaving.len().saturating_mul(entering.len()) > 256 {
+            Some(entering.iter().copied().collect::<FxHashSet<_>>())
+        } else {
+            None
+        };
+        for &child in leaving {
+            let retained = membership.as_ref().map_or_else(
+                || entering.contains(&child),
+                |set| set.contains(&child),
+            );
+            if !retained {
+                self.node_mut(child)?.parent = None;
+            }
         }
-        for &child in children {
-            if let Some(previous) = self.parent(child) {
-                self.remove_child(previous, child)?;
+        for &child in entering {
+            match self.parent(child) {
+                Some(previous) if previous == parent => continue,
+                Some(previous) => { self.remove_child(previous, child)?; }
+                None => {}
             }
             self.node_mut(child)?.parent = Some(parent);
-            old.push(child);
         }
+
+        // Rewrite only the changed middle; relocate a stable suffix once if
+        // its index actually shifts. Keep the existing child allocation.
+        if children.len() > old.len() {
+            old.resize(children.len(), parent);
+        }
+        if suffix != 0 && old_end != new_end {
+            old.copy_within(old_end..old_end + suffix, new_end);
+        }
+        old[prefix..new_end].copy_from_slice(entering);
+        old.truncate(children.len());
         self.node_mut(parent)?.children = old;
         self.mark_dirty(parent)
     }
 
     pub(super) fn style(&self, id: NodeId) -> Result<&Style> {
-        Ok(&self.node(id)?.style)
+        Ok(&self.styles[self.node(id)?.dense])
     }
 
     pub(super) fn set_style(&mut self, id: NodeId, style: Style) -> Result<()> {
-        self.node_mut(id)?.style = style;
+        let dense = self.node(id)?.dense;
+        self.styles[dense] = style;
         self.mark_dirty(id)
     }
 
     pub(super) fn layout(&self, id: NodeId) -> Result<&Layout> {
-        Ok(&self.node(id)?.layout)
+        Ok(&self.layouts[self.node(id)?.dense])
     }
 
     // Independent subtree layout may replace the root's parent-assigned
     // location and order. Retain the new box size and measurement results.
     pub(super) fn restore_placement(&mut self, id: NodeId, placement: &Layout) {
-        let layout = &mut self.nodes[key(id)].layout;
+        let dense = self.dense(id);
+        let layout = &mut self.layouts[dense];
         layout.location = placement.location;
         layout.order = placement.order;
     }
 
     pub(super) fn dirty(&self, id: NodeId) -> Result<bool> {
-        Ok(self.node(id)?.cache.is_empty())
+        Ok(self.caches[self.node(id)?.dense].is_empty())
     }
 
     pub(super) fn mark_dirty(&mut self, mut id: NodeId) -> Result<()> {
         // Preserve the official tree's cache invalidation contract. An already
         // dirty node has already propagated invalidation to its ancestors.
         loop {
-            let node = self.node_mut(id)?;
-            if matches!(node.cache.clear(), ClearState::AlreadyEmpty) {
+            let node = self.node(id)?;
+            let (dense, parent) = (node.dense, node.parent);
+            if matches!(self.caches[dense].clear(), ClearState::AlreadyEmpty) {
                 break;
             }
-            let Some(parent) = node.parent else { break; };
+            let Some(parent) = parent else { break; };
             id = parent;
         }
         Ok(())
+    }
+
+    // Only explicit memory pressure shrinks the dense columns. Stable node
+    // identities and all topology links remain valid after reallocations.
+    pub(super) fn trim_payload_capacity(&mut self, floor: usize) {
+        let target = floor.max(self.identities.len());
+        self.identities.shrink_to(target);
+        self.styles.shrink_to(target);
+        self.layouts.shrink_to(target);
+        self.caches.shrink_to(target);
+        self.cold.shrink_to(target);
     }
 
     #[cfg(test)]
@@ -177,7 +252,7 @@ impl NativeLayoutTree {
 
     #[cfg(test)]
     pub(super) fn children(&self, id: NodeId) -> Result<&[NodeId]> {
-        Ok(&self.node(id)?.children)
+        Ok(self.node(id)?.children.as_slice())
     }
 
     #[cfg(test)]
@@ -280,19 +355,21 @@ impl<M> TraverseTree for NativeLayoutPass<'_, M> {}
 impl<M> NativeLayoutPass<'_, M>
 where M: FnMut(LayoutInput, NodeId, &Style) -> LayoutOutput,
 {
+    #[inline]
     fn dispatch(&mut self, id: NodeId, input: LayoutInput, block: Option<&mut BlockContext<'_>>) -> LayoutOutput {
         if input.run_mode == RunMode::PerformHiddenLayout {
             return compute_hidden_layout(self, id);
         }
         compute_cached_layout(self, id, input, |tree, id, input| {
             let node = &tree.tree.nodes[key(id)];
-            let mut output = match (node.style.display, !node.children.is_empty()) {
+            let dense = node.dense;
+            let mut output = match (tree.tree.styles[dense].display, !node.children.is_empty()) {
                 (Display::None, _) => compute_hidden_layout(tree, id),
                 (Display::Block, true) => compute_block_layout(tree, id, input, block),
                 (Display::FlowRoot, true) => compute_block_layout(tree, id, input, None),
                 (Display::Flex, true) => compute_flexbox_layout(tree, id, input),
                 (Display::Grid, true) => compute_grid_layout(tree, id, input),
-                (_, false) => (tree.measure)(input, id, &node.style),
+                (_, false) => (tree.measure)(input, id, &tree.tree.styles[dense]),
             };
             // Full layout alone positions absolute/fixed descendants. Preserve
             // the out-of-flow candidates in the official cache output.
@@ -312,22 +389,20 @@ where M: FnMut(LayoutInput, NodeId, &Style) -> LayoutOutput,
 
     #[inline]
     fn get_core_container_style(&self, id: NodeId) -> &Style {
-        &self.tree.nodes[key(id)].style
+        &self.tree.styles[self.tree.dense(id)]
     }
 
     #[inline]
     fn set_unrounded_layout(&mut self, id: NodeId, layout: &Layout) {
-        let previous = &mut self.tree.nodes[key(id)].layout;
+        let dense = self.tree.dense(id);
+        let previous = &mut self.tree.layouts[dense];
         if let Some(writes) = &mut self.writes {
             let moved = previous.location != layout.location;
-            let resized = previous.size != layout.size;
-            if moved || resized {
-                let id = LayoutId::from(id);
-                if (moved && writes.origins.get(&id).is_some())
-                    || (resized && writes.bounds.get(&id).is_some())
-                {
-                    writes.mutations.push(BoundsMutation { id, moved });
-                }
+            let id = LayoutId::from(id);
+            if (moved && writes.origins.get(&id).is_some())
+                || (previous.size != layout.size && writes.bounds.get(&id).is_some())
+            {
+                writes.mutations.push(BoundsMutation { id, moved });
             }
         }
         *previous = *layout;
@@ -342,17 +417,20 @@ where M: FnMut(LayoutInput, NodeId, &Style) -> LayoutOutput,
 impl<M> CacheTree for NativeLayoutPass<'_, M> {
     #[inline]
     fn cache_get(&mut self, id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
-        self.tree.nodes[key(id)].cache.get(input)
+        let dense = self.tree.dense(id);
+        self.tree.caches[dense].get(input)
     }
 
     #[inline]
     fn cache_store(&mut self, id: NodeId, input: &LayoutInput, output: LayoutOutput) {
-        self.tree.nodes[key(id)].cache.store(input, output);
+        let dense = self.tree.dense(id);
+        self.tree.caches[dense].store(input, output);
     }
 
     #[inline]
     fn cache_clear(&mut self, id: NodeId) {
-        self.tree.nodes[key(id)].cache.clear();
+        let dense = self.tree.dense(id);
+        self.tree.caches[dense].clear();
     }
 }
 
@@ -366,15 +444,22 @@ where M: FnMut(LayoutInput, NodeId, &Style) -> LayoutOutput,
     }
 
     fn clear_hoisted_children(&mut self, id: NodeId) {
-        self.tree.nodes[key(id)].hoisted.clear();
+        let dense = self.tree.dense(id);
+        if let Some(cold) = &mut self.tree.cold[dense] {
+            cold.hoisted.clear();
+        }
     }
 
     fn add_hoisted_children(&mut self, id: NodeId, hoisted: &[NodeId]) {
-        self.tree.nodes[key(id)].hoisted.extend_from_slice(hoisted);
+        if !hoisted.is_empty() {
+            let dense = self.tree.dense(id);
+            self.tree.cold[dense].get_or_insert_with(Default::default).hoisted.extend_from_slice(hoisted);
+        }
     }
 
     fn get_detailed_layout_info(&self, id: NodeId) -> &DetailedLayoutInfo {
-        &self.tree.nodes[key(id)].detailed
+        self.tree.cold[self.tree.dense(id)].as_deref()
+            .map_or(&DetailedLayoutInfo::None, |cold| &cold.detailed)
     }
 }
 
@@ -427,7 +512,8 @@ where M: FnMut(LayoutInput, NodeId, &Style) -> LayoutOutput,
     }
 
     fn set_detailed_grid_info(&mut self, id: NodeId, detail: DetailedGridInfo) {
-        self.tree.nodes[key(id)].detailed = DetailedLayoutInfo::Grid(Box::new(detail));
+        let dense = self.tree.dense(id);
+        self.tree.cold[dense].get_or_insert_with(Default::default).detailed = DetailedLayoutInfo::Grid(Box::new(detail));
     }
 }
 
@@ -555,6 +641,60 @@ mod tests {
                 assert!(!mutations[0].moved);
             }
         }
+    }
+
+    #[test]
+    fn dense_retirement_preserves_live_payloads_and_identity() {
+        let mut tree = NativeLayoutTree::new();
+        let retired = tree.new_leaf(sized(Display::Flex, 1., 2.)).unwrap();
+        let child = tree.new_leaf(sized(Display::Flex, 19., 27.)).unwrap();
+        let root = tree.new_with_children(Style::default(), &[child]).unwrap();
+        tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+        let root_layout = *tree.layout(root).unwrap();
+        let child_layout = *tree.layout(child).unwrap();
+        tree.remove(retired).unwrap();
+        assert!(tree.layout(retired).is_err());
+        assert_eq!(tree.dense(root), 0);
+        assert_eq!(tree.layout(root).unwrap(), &root_layout);
+        assert_eq!(tree.layout(child).unwrap(), &child_layout);
+        assert!(!tree.dirty(root).unwrap());
+        assert_eq!(tree.parent(child), Some(root));
+        assert_eq!(tree.children(root).unwrap(), &[child]);
+        let new = tree.new_leaf(Style::default()).unwrap();
+        assert_ne!(new, retired);
+        assert_eq!(tree.identities.len(), tree.total_node_count());
+        assert_eq!(tree.styles.len(), tree.identities.len());
+        assert_eq!(tree.layouts.len(), tree.identities.len());
+        assert_eq!(tree.caches.len(), tree.identities.len());
+        assert_eq!(tree.cold.len(), tree.identities.len());
+    }
+
+    #[test]
+    fn sparse_children_edits_keep_retained_links_and_cache() {
+        let mut tree = NativeLayoutTree::new();
+        let children: Vec<_> = (0..40).map(|_| tree.new_leaf(Style::default()).unwrap()).collect();
+        let root = tree.new_with_children(Style::default(), &children).unwrap();
+        tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+        tree.set_children(root, &children).unwrap();
+        assert!(!tree.dirty(root).unwrap());
+        let extra = tree.new_leaf(Style::default()).unwrap();
+        let mut next = children.clone();
+        next.insert(3, extra);
+        tree.set_children(root, &next).unwrap();
+        assert_eq!(tree.children(root).unwrap(), next.as_slice());
+        assert_eq!(tree.parent(extra), Some(root));
+        next.remove(3);
+        next.reverse();
+        tree.set_children(root, &next).unwrap();
+        assert_eq!(tree.children(root).unwrap(), next.as_slice());
+        assert_eq!(tree.parent(extra), None);
+        for child in children {
+            assert_eq!(tree.parent(child), Some(root));
+        }
+        let other = tree.new_leaf(Style::default()).unwrap();
+        tree.set_children(other, &[next[0]]).unwrap();
+        assert_eq!(tree.parent(next[0]), Some(other));
+        assert_eq!(tree.children(root).unwrap(), &next[1..]);
     }
 
     #[test]
