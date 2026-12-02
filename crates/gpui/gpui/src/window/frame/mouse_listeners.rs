@@ -601,7 +601,7 @@ mod tests {
                     2 => MouseListener::new::<MouseMoveEvent>(Box::new(|_, _, _, _| {})),
                     3 => MouseListener::new_hit_test_transition::<MouseMoveEvent>(Box::new(|_, _, _, _| {})),
                     4 => MouseListener::new_hover_style(
-                        crate::HitboxId(1), false, None, crate::Bounds::default(), true,
+                        crate::HitboxId::for_test(1), false, None, crate::Bounds::default(), true,
                     ),
                     _ => MouseListener::new::<MouseDownEvent>(Box::new(|_, _, _, _| {})),
                 };
@@ -635,7 +635,7 @@ mod tests {
         let mut store = MouseListenerStore::default();
         for page in 0..40 {
             for local in 0..PAGE_SIZE {
-                let id = crate::HitboxId((page * PAGE_SIZE + local) as u64);
+                let id = crate::HitboxId::for_test((page * PAGE_SIZE + local) as u64);
                 let listener = if page == 25 && local == 0 {
                     MouseListener::new::<MouseMoveEvent>(Box::new(|_, _, _, _| {}))
                 } else {
@@ -651,10 +651,10 @@ mod tests {
         next.freeze();
         next.pages.validate();
         let mut hit = HitTest::default();
-        hit.ids.push(crate::HitboxId((PAGE_SIZE * 3 + 7) as u64));
+        hit.ids.push(crate::HitboxId::for_test((PAGE_SIZE * 3 + 7) as u64));
         hit.hover_hitbox_count = 1;
         // A scroll-only hit must not activate a native hover target.
-        hit.ids.push(crate::HitboxId((PAGE_SIZE * 17 + 4) as u64));
+        hit.ids.push(crate::HitboxId::for_test((PAGE_SIZE * 17 + 4) as u64));
         let mut cursor = next.pages.move_capture_cursor();
         let mut pages = Vec::new();
         while let Some((_, page)) = cursor.next_hover(&hit) {
@@ -667,7 +667,7 @@ mod tests {
         // the live hit-test set during capture.
         let mut cursor = next.pages.move_capture_cursor();
         assert!(cursor.next_hover(&hit).is_some());
-        hit.ids[0] = crate::HitboxId((PAGE_SIZE * 20 + 1) as u64);
+        hit.ids[0] = crate::HitboxId::for_test((PAGE_SIZE * 20 + 1) as u64);
         let (_, page) = cursor.next_hover(&hit).unwrap();
         assert!(!page.hover.always);
         assert!(page.hover.may_visit(&hit));

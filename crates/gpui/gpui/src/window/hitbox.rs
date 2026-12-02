@@ -164,6 +164,11 @@ pub enum WindowControlArea {
 pub struct HitboxId(pub(super) u64);
 
 impl HitboxId {
+    #[cfg(test)]
+    pub(in crate::window) fn for_test(value: u64) -> Self {
+        Self(value)
+    }
+
     /// Checks if the hitbox with this ID is currently hovered. Except when handling
     /// `ScrollWheelEvent`, this is typically what you want when determining whether to handle mouse
     /// events or paint hover styles.
