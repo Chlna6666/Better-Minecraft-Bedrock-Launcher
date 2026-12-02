@@ -999,6 +999,11 @@ impl AnimationEngine {
             .collect()
     }
 
+    /// Query the presence of renderer timelines without cloning their payloads.
+    pub(crate) fn has_presentation_timelines(&self) -> bool {
+        self.timelines.values().any(|timeline| timeline.scene_animation.is_some())
+    }
+
     /// Snapshot active scene timelines for sampling outside the UI frame owner.
     pub(crate) fn presentation_timelines(&self) -> SmallVec<[SceneAnimationTimeline; 4]> {
         self.timelines

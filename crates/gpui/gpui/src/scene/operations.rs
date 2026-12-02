@@ -159,12 +159,21 @@ pub(super) enum ScopeChange {
     EndBlur,
     StartLayer,
     EndLayer,
+    // A sparse non-scope event. Nested blur content may own animation
+    // bindings even when the outer composite has no animation ID.
+    AnimatedDraw,
 }
 
 impl ScopeChange {
-    fn of(operation: PaintOperationRef<'_>) -> Self {
+    pub(super) fn of(operation: PaintOperationRef<'_>) -> Self {
         match operation {
-            PaintOperationRef::Primitive(_) => Self::None,
+            PaintOperationRef::Primitive(primitive) => {
+                if primitive.animation_id().is_some() || matches!(primitive, super::PrimitiveRef::Blur(_)) {
+                    Self::AnimatedDraw
+                } else {
+                    Self::None
+                }
+            }
             PaintOperationRef::DeferredScroll(_) => Self::DeferredScroll,
             PaintOperationRef::StartBlur(_) => Self::StartBlur,
             PaintOperationRef::EndBlur => Self::EndBlur,
@@ -266,6 +275,17 @@ impl Operations {
         self.boundary_at(self.len).flags & ScopeChange::StartLayer.mask() != 0
     }
 
+    /// Walk the existing native sparse directory instead of every static
+    /// operation on a presentation-only animation frame. Capture starts
+    /// are conservatively admitted; their exact animation ID is checked
+    /// by the consumer. Nested blur scenes recurse through their own stream.
+    pub(crate) fn animation_operations(
+        &self, range: Range<usize>,
+    ) -> impl Iterator<Item = (usize, PaintOperationRef<'_>)> + '_ {
+        self.scope_events(range, ScopeChange::AnimatedDraw.mask() | ScopeChange::StartBlur.mask())
+            .map(move |(index, _)| (index, self.view(index).expect("native animation operation")))
+    }
+
     pub(crate) fn deferred_scroll_indices(&self) -> impl Iterator<Item = usize> + '_ {
         self.scope_events(0..self.len, ScopeChange::DeferredScroll.mask()).map(|(index, _)| index)
     }
@@ -304,10 +324,9 @@ impl Operations {
     }
 
     pub(crate) fn push(&mut self, operation: PaintOperation) {
-        let change = ScopeChange::of(operation.as_ref());
         // Seal a marker-only run before the first ordinary append. A long
         // sequence of adjacent scroll rows still uses one marker page.
-        if change != ScopeChange::DeferredScroll
+        if !matches!(&operation, PaintOperation::DeferredScroll(_))
             && !self.pending.is_empty() && self.pending.is_scroll_only()
         {
             self.finish();
@@ -1376,6 +1395,33 @@ mod boundary_splice_tests {
         snapshot.share(&source, 4..8);
         assert_eq!(snapshot.logical_identity(3), source.logical_identity(3));
         assert_ne!(snapshot.logical_identity(4), source.logical_identity(4));
+    }
+
+    #[test]
+    fn animation_operations_follow_shared_and_spliced_native_pages() {
+        let mut unit = primitives(3);
+        unit.push(PaintOperation::Primitive(Primitive::Quad(Quad {
+            animation_id: Some(crate::SceneAnimationId(7)),
+            ..Quad::default()
+        })));
+        unit.push(PaintOperation::Primitive(Primitive::Quad(Quad::default())));
+        unit.finish();
+        let mut old = Operations::default();
+        for _ in 0..128 { old.share(&unit, 0..5); }
+        old.finish();
+        let next = old.with_spliced_ranges(&unit, &[(0..2, 0..1), (30..35, 0..5)]).unwrap();
+        next.segments.validate();
+        for range in [0..next.len(), 2..19, 100..250, next.len() - 4..next.len()] {
+            let expected: Vec<_> = next.range(range.clone()).views().enumerate()
+                .filter_map(|(offset, op)| match op {
+                    PaintOperationRef::Primitive(primitive) if primitive.animation_id().is_some() => Some(range.start + offset),
+                    _ => None,
+                }).collect();
+            let actual: Vec<_> = next.animation_operations(range).map(|(index, _)| index).collect();
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(old.animation_operations(0..old.len()).count(), 128);
+        assert!(unit.range_is_replayable(0..unit.len()));
     }
 
     #[test]

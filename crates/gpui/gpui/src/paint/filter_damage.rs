@@ -296,7 +296,7 @@ pub(crate) fn collect_backdrop_blur_animation_damage(
         if source_region.is_empty() {
             continue;
         }
-        for operation in scene.paint_operations.range(scanned_until..blur_index).views() {
+        for (_, operation) in scene.paint_operations.animation_operations(scanned_until..blur_index) {
             let damage = match operation {
                 PaintOperationRef::Primitive(primitive)
                     if animation_value_changed(

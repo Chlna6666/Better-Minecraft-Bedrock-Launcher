@@ -358,7 +358,7 @@ impl Scene {
     }
 
     pub(crate) fn collect_animation_ids_into(&self, ids: &mut FxHashSet<SceneAnimationId>) {
-        for operation in self.paint_operations.views() {
+        for (_, operation) in self.paint_operations.animation_operations(0..self.paint_operations.len()) {
             match operation {
                 PaintOperationRef::Primitive(primitive) => {
                     if let Some(animation_id) = primitive.animation_id() {

@@ -581,11 +581,7 @@ impl Window {
         // autonomous cadence out of the GPUI watchdog, but watch presentation-only requests that
         // still need a GPUI callback to submit a frame.
         let native_presentation_active = options.is_presentation_only()
-            && !self
-                .animation_engine
-                .borrow()
-                .presentation_timelines()
-                .is_empty();
+            && self.animation_engine.borrow().has_presentation_timelines();
         self.platform_window.request_frame(options);
         if !native_presentation_active {
             self.arm_platform_frame_watchdog(options);

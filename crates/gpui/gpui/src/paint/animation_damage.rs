@@ -24,7 +24,7 @@ pub(crate) fn gpu_sample_damage(
     }
     let mut damage = SmallVec::new();
     let mut changed_operations = SmallVec::<[usize; 8]>::new();
-    for (index, operation) in scene.paint_operations.views().enumerate() {
+    for (index, operation) in scene.paint_operations.animation_operations(0..scene.len()) {
         let animation_id = match operation {
             PaintOperationRef::Primitive(primitive) => primitive.animation_id(),
             PaintOperationRef::StartBlur(capture) => capture.animation_id,

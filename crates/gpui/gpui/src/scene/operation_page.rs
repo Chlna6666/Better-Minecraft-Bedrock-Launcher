@@ -191,7 +191,7 @@ impl OperationPage {
             12 => ScopeChange::StartBlur,
             13 => ScopeChange::EndLayer,
             14 => ScopeChange::EndBlur,
-            _ => ScopeChange::None,
+            _ => ScopeChange::of(self.view(index)),
         }
     }
 
@@ -390,9 +390,9 @@ impl OperationPage {
             self.scope_offsets.extend(0..self.indices.len());
         }
         self.indices.push(index);
-        if index.kind() >= 10 {
-            let position = self.indices.len() - 1;
-            let change = self.scope_change(position);
+        let position = self.indices.len() - 1;
+        let change = self.scope_change(position);
+        if change != ScopeChange::None {
             if !self.is_scroll_only() { self.scope_offsets.push(position); }
             self.scope.append(change);
         }
@@ -408,6 +408,7 @@ impl OperationPage {
     ) -> usize {
         let start = self.indices.len();
         let was_dense = self.is_scroll_only();
+        let source_start = range.start;
         let mut indices = source.indices[range].iter().peekable();
         macro_rules! append {
             ($kind:literal, $field:ident) => {{
@@ -433,7 +434,12 @@ impl OperationPage {
         if was_dense && self.indices.len() != start {
             self.scope_offsets.extend(0..start);
         }
-        self.indices.len() - start
+        let count = self.indices.len() - start;
+        for (index, change) in source.scope_events(source_start..source_start + count, ScopeChange::AnimatedDraw.mask()) {
+            self.scope_offsets.push(start + index - source_start);
+            self.scope.append(change);
+        }
+        count
     }
 
     pub(super) fn view(&self, index: usize) -> PaintOperationRef<'_> {
@@ -487,7 +493,13 @@ impl OperationPage {
                     if self.is_scroll_only() {
                         self.scope_offsets.extend(0..self.indices.len());
                     }
+                    let position = self.indices.len();
                     self.indices.push(index);
+                    let change = self.scope_change(position);
+                    if change != ScopeChange::None {
+                        self.scope_offsets.push(position);
+                        self.scope.append(change);
+                    }
                 }};
             }
             match index.kind() {
@@ -594,6 +606,31 @@ impl super::page_compaction::PagePayload for OperationPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn animation_events_survive_shared_compaction_and_layer_replay() {
+        let mut source = OperationPage::default();
+        for index in 0..20 {
+            source.push(PaintOperation::Primitive(Primitive::Quad(Quad {
+                animation_id: (index % 5 == 2).then_some(crate::SceneAnimationId(7)),
+                ..Quad::default()
+            })));
+        }
+        let mask = ScopeChange::AnimatedDraw.mask();
+        let events = |page: &OperationPage| page.scope_events(0..page.len(), mask)
+            .map(|(index, _)| index).collect::<Vec<_>>();
+        assert_eq!(events(&source), vec![2, 7, 12, 17]);
+        let mut shared = OperationPage::default();
+        shared.append_shared_range(&source, 1..4);
+        shared.append_shared_range(&source, 10..19);
+        assert_eq!(events(&shared), vec![1, 5, 10]);
+        let mut replay = OperationPage::default();
+        replay.push(PaintOperation::Primitive(Primitive::Quad(Quad::default())));
+        assert_eq!(replay.replay_layer_draws(&source, 5..18, 1), 13);
+        assert_eq!(events(&replay), vec![3, 8, 13]);
+        replay.clear();
+        assert!(events(&replay).is_empty());
+    }
+
     #[test]
     fn sorted_draw_payload_is_the_same_allocation_as_logical_operations() {
         let mut page = OperationPage::default();
