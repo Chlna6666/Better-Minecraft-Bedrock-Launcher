@@ -1,6 +1,6 @@
 use crate::{
     App, Bounds, DispatchPhase, Global, GlobalElementId, Hitbox, HitboxId,
-    MouseExitEvent, MouseMoveEvent, Pixels, SharedString, Style, Window, record_style_refine,
+    MouseExitEvent, Pixels, SharedString, Style, Window, record_style_refine,
 };
 use collections::HashMap;
 use refineable::Refineable;
@@ -94,22 +94,9 @@ impl Interactivity {
                 });
             }
 
-            window.on_mouse_hit_test_transition(move |_: &MouseMoveEvent, phase, window, cx| {
-                let hovered = group_hitbox.is_hovered(window);
-                if phase == DispatchPhase::Capture && hovered != was_hovered {
-                    if let Some(current_view) = current_view {
-                        window.notify_interactive_region(
-                            current_view,
-
-                            bounds,
-
-                            cx,
-                        );
-                    } else {
-                        window.refresh();
-                    }
-                }
-            });
+            window.on_hover_style_transition(
+                group_hitbox, was_hovered, current_view, bounds, false,
+            );
         }
     }
 

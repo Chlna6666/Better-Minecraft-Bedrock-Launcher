@@ -76,6 +76,18 @@ impl Window {
             )));
     }
 
+    /// Pure framework style invalidation; arbitrary hover/tooltip callbacks
+    /// continue to use the general transition registration.
+    pub(crate) fn on_hover_style_transition(
+        &mut self, hitbox: HitboxId, was_hovered: bool, owner: Option<EntityId>,
+        bounds: Bounds<Pixels>, track_hitbox_bounds: bool,
+    ) {
+        self.invalidator.debug_assert_paint();
+        self.next_frame.mouse_listeners.push(MouseListener::new_hover_style(
+            hitbox, was_hovered, owner, bounds, track_hitbox_bounds,
+        ));
+    }
+
     /// Register a key event listener on the window for the next frame. The type of event
     /// is determined by the first parameter of the given listener. When the next frame is rendered
     /// the listener will be cleared.
@@ -518,22 +530,18 @@ impl Window {
         let event_type = TypeId::of::<MouseMoveEvent>();
         let mouse_listeners = mem::take(&mut self.rendered_frame.mouse_listeners);
 
-        for listener in mouse_listeners.matching(event_type, false) {
+        for listener in mouse_listeners.matching(event_type, false, DispatchPhase::Capture) {
             if !listener.handles_input_modality_transition(event_type) {
                 continue;
             }
-            if let Some(mut listener) = listener.listener_mut() {
-                listener(&event, DispatchPhase::Capture, self, cx);
-            }
+            listener.dispatch(&event, DispatchPhase::Capture, self, cx);
         }
 
-        for listener in mouse_listeners.matching(event_type, false).rev() {
+        for listener in mouse_listeners.matching(event_type, false, DispatchPhase::Bubble).rev() {
             if !listener.handles_input_modality_transition(event_type) {
                 continue;
             }
-            if let Some(mut listener) = listener.listener_mut() {
-                listener(&event, DispatchPhase::Bubble, self, cx);
-            }
+            listener.dispatch(&event, DispatchPhase::Bubble, self, cx);
         }
 
         self.rendered_frame.mouse_listeners = mouse_listeners;
@@ -752,11 +760,10 @@ impl Window {
 
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
         // special purposes, such as detecting events outside of a given Bounds.
-        for listener in mouse_listeners.matching(event_type, hit_test_unchanged) {
-            let Some(mut listener) = listener.listener_mut() else {
+        for listener in mouse_listeners.matching(event_type, hit_test_unchanged, DispatchPhase::Capture) {
+            if !listener.dispatch(event, DispatchPhase::Capture, self, cx) {
                 continue;
-            };
-            listener(event, DispatchPhase::Capture, self, cx);
+            }
             if !cx.propagate_event {
                 break;
             }
@@ -764,11 +771,10 @@ impl Window {
 
         // Bubble phase, where most normal handlers do their work.
         if cx.propagate_event {
-            for listener in mouse_listeners.matching(event_type, hit_test_unchanged).rev() {
-                let Some(mut listener) = listener.listener_mut() else {
+            for listener in mouse_listeners.matching(event_type, hit_test_unchanged, DispatchPhase::Bubble).rev() {
+                if !listener.dispatch(event, DispatchPhase::Bubble, self, cx) {
                     continue;
-                };
-                listener(event, DispatchPhase::Bubble, self, cx);
+                }
                 if !cx.propagate_event {
                     break;
                 }

@@ -32,6 +32,34 @@ impl Translation {
 struct HitboxPage {
     records: Vec<Hitbox>,
     envelope: Option<PageEnvelope>,
+    min_id: u64,
+    max_id: u64,
+    dense_ids: bool,
+}
+
+impl HitboxPage {
+    fn new(records: Vec<Hitbox>) -> Self {
+        let envelope = PageEnvelope::new(&records);
+        let first = records[0].id.0;
+        let (mut min_id, mut max_id, mut dense_ids) = (first, first, true);
+        for (index, hitbox) in records.iter().enumerate().skip(1) {
+            let id = hitbox.id.0;
+            min_id = min_id.min(id);
+            max_id = max_id.max(id);
+            dense_ids &= first.checked_add(index as u64) == Some(id);
+        }
+        Self { records, envelope, min_id, max_id, dense_ids }
+    }
+
+    #[inline]
+    fn find(&self, start: usize, len: usize, id: HitboxId) -> Option<&Hitbox> {
+        if id.0 < self.min_id || id.0 > self.max_id { return None; }
+        if self.dense_ids {
+            let index = usize::try_from(id.0.checked_sub(self.min_id)?).ok()?;
+            return (start..start + len).contains(&index).then(|| &self.records[index]);
+        }
+        self.records[start..start + len].iter().find(|hitbox| hitbox.id == id)
+    }
 }
 
 struct PageEnvelope {
@@ -209,8 +237,7 @@ impl HitboxStore {
     fn seal_pending(&mut self) {
         if self.pending.is_empty() { return; }
         let records = std::mem::take(&mut self.pending);
-        let envelope = PageEnvelope::new(&records);
-        let owner = Rc::new(HitboxPage { records, envelope });
+        let owner = Rc::new(HitboxPage::new(records));
         self.spans.push(Span {
             start: 0, len: owner.records.len(),
             first: self.pending_first.take().expect("pending hitbox identity"),
@@ -278,12 +305,12 @@ impl HitboxStore {
     /// Only the matching rectangle needs projection, not every preceding
     /// hitbox. Returning a value also ends the frame borrow before paint.
     pub(in crate::window) fn bounds_for_id(&self, id: HitboxId) -> Option<Bounds<Pixels>> {
-        for (slice, translation) in self.slices(0..self.len) {
-            if let Some(hitbox) = slice.iter().find(|hitbox| hitbox.id == id) {
-                return Some(translation.bounds(hitbox.bounds));
+        for span in self.spans.iter() {
+            if let Some(hitbox) = span.owner.find(span.start, span.len, id) {
+                return Some(span.translation.bounds(hitbox.bounds));
             }
         }
-        None
+        self.pending.iter().find(|hitbox| hitbox.id == id).map(|hitbox| hitbox.bounds)
     }
 
     pub(in crate::window) fn any_at(&self, range: Range<usize>, position: Point<Pixels>, delta: Point<Pixels>) -> bool {
@@ -520,6 +547,26 @@ mod tests {
         let candidates: usize = store.candidate_slices(0..store.len(), position, Point::default())
             .map(|(slice, _)| slice.len()).sum();
         assert!(candidates < PAGE_LEN * 2, "unrelated pages should not be projected");
+    }
+
+    #[test]
+    fn id_lookup_matches_first_logical_occurrence_across_cuts_and_replays() {
+        let mut source = HitboxStore::default();
+        for index in 0..PAGE_LEN * 3 { source.push(hitbox(index)); }
+        source.freeze();
+        let mut target = HitboxStore::default();
+        target.share(&source, 20..PAGE_LEN + 5, point(px(3.), px(7.)));
+        target.share(&source, 0..PAGE_LEN * 3, Point::default());
+        target.freeze();
+        target.translate_committed(4..32, point(px(2.), px(-5.)));
+        // Mixed ID order and repeated IDs retain first-occurrence semantics.
+        for index in (1000..1000 + PAGE_LEN).rev() { target.push(hitbox(index)); }
+        target.push(hitbox(4000));
+        for index in (0..PAGE_LEN * 3).chain(990..1000 + PAGE_LEN).chain([4000, 9999]) {
+            let id = HitboxId(index as u64);
+            let expected = target.iter().find(|hitbox| hitbox.id == id).map(|hitbox| hitbox.bounds);
+            assert_eq!(target.bounds_for_id(id), expected, "id {index}");
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Immutable callback pages. Callbacks retain their existing interior
 //! mutability; a page never needs to be copied for event dispatch.
-use crate::{MouseMoveEvent, ScrollWheelEvent, window::hitbox::MouseListener};
+use crate::{DispatchPhase, MouseMoveEvent, ScrollWheelEvent, window::hitbox::MouseListener};
 use std::{any::TypeId, num::NonZeroU64, ops::Range, rc::Rc, sync::atomic::{AtomicU64, Ordering}};
 
 mod directory;
@@ -12,6 +12,7 @@ const PAGE_SIZE: usize = 64;
 const MOVE: u8 = 1;
 const CONTINUOUS_MOVE: u8 = 2;
 const WHEEL: u8 = 4;
+const BUBBLE_MOVE: u8 = 8;
 
 fn event_mask(listeners: &[MouseListener]) -> u8 {
     let move_type = TypeId::of::<MouseMoveEvent>();
@@ -20,19 +21,20 @@ fn event_mask(listeners: &[MouseListener]) -> u8 {
     for listener in listeners {
         if listener.handles(move_type, false) {
             mask |= MOVE;
+            if listener.accepts_phase(DispatchPhase::Bubble) { mask |= BUBBLE_MOVE; }
             if listener.handles(move_type, true) { mask |= CONTINUOUS_MOVE; }
         } else if listener.handles(wheel_type, false) {
             mask |= WHEEL;
         }
-        if mask == (MOVE | CONTINUOUS_MOVE | WHEEL) { break; }
+        if mask == (MOVE | CONTINUOUS_MOVE | WHEEL | BUBBLE_MOVE) { break; }
     }
     mask
 }
 
 #[inline]
-fn event_filter(event: TypeId, unchanged: bool) -> u8 {
+fn event_filter(event: TypeId, unchanged: bool, phase: DispatchPhase) -> u8 {
     if event == TypeId::of::<MouseMoveEvent>() {
-        if unchanged { CONTINUOUS_MOVE } else { MOVE }
+        if unchanged { CONTINUOUS_MOVE } else if phase == DispatchPhase::Bubble { BUBBLE_MOVE } else { MOVE }
     } else if event == TypeId::of::<ScrollWheelEvent>() {
         WHEEL
     } else {
@@ -203,13 +205,13 @@ impl MouseListenerStore {
     /// Traverse only relevant native pages, preserving capture/bubble order.
     /// The exact listener predicate remains authoritative within admitted pages.
     pub(in crate::window) fn matching(
-        &self, event: TypeId, unchanged: bool,
+        &self, event: TypeId, unchanged: bool, phase: DispatchPhase,
     ) -> impl DoubleEndedIterator<Item = &MouseListener> + '_ {
-        let filter = event_filter(event, unchanged);
+        let filter = event_filter(event, unchanged, phase);
         self.pages.range_matching(0..self.pages.len(), filter)
             .flat_map(|(_, page)| page.items.iter())
             .chain(self.pending.iter())
-            .filter(move |listener| listener.handles(event, unchanged))
+            .filter(move |listener| listener.handles(event, unchanged) && listener.accepts_phase(phase))
     }
 
     pub(crate) fn range(&self, range: Range<usize>) -> impl Iterator<Item = &MouseListener> + '_ {
@@ -538,11 +540,14 @@ mod tests {
         let mut old = MouseListenerStore::default();
         for page in 0..40 {
             for _ in 0..PAGE_SIZE {
-                let listener = match page % 5 {
+                let listener = match page % 6 {
                     0 => MouseListener::new::<MouseDownEvent>(Box::new(|_, _, _, _| {})),
                     1 => MouseListener::new::<ScrollWheelEvent>(Box::new(|_, _, _, _| {})),
                     2 => MouseListener::new::<MouseMoveEvent>(Box::new(|_, _, _, _| {})),
                     3 => MouseListener::new_hit_test_transition::<MouseMoveEvent>(Box::new(|_, _, _, _| {})),
+                    4 => MouseListener::new_hover_style(
+                        crate::HitboxId(1), false, None, crate::Bounds::default(), true,
+                    ),
                     _ => MouseListener::new::<MouseDownEvent>(Box::new(|_, _, _, _| {})),
                 };
                 old.push(listener);
@@ -555,12 +560,15 @@ mod tests {
         for store in [&old, &next] {
             for event in [TypeId::of::<MouseMoveEvent>(), TypeId::of::<ScrollWheelEvent>(), TypeId::of::<MouseDownEvent>()] {
                 for unchanged in [false, true] {
-                    let expected: Vec<_> = store.iter().filter(|listener| listener.handles(event, unchanged))
-                        .map(std::ptr::from_ref).collect();
-                    let actual: Vec<_> = store.matching(event, unchanged).map(std::ptr::from_ref).collect();
-                    assert_eq!(actual, expected);
-                    let reverse: Vec<_> = store.matching(event, unchanged).rev().map(std::ptr::from_ref).collect();
-                    assert_eq!(reverse, expected.into_iter().rev().collect::<Vec<_>>());
+                    for phase in [DispatchPhase::Capture, DispatchPhase::Bubble] {
+                        let expected: Vec<_> = store.iter().filter(|listener|
+                            listener.handles(event, unchanged) && listener.accepts_phase(phase))
+                            .map(std::ptr::from_ref).collect();
+                        let actual: Vec<_> = store.matching(event, unchanged, phase).map(std::ptr::from_ref).collect();
+                        assert_eq!(actual, expected);
+                        let reverse: Vec<_> = store.matching(event, unchanged, phase).rev().map(std::ptr::from_ref).collect();
+                        assert_eq!(reverse, expected.into_iter().rev().collect::<Vec<_>>());
+                    }
                 }
             }
             store.pages.validate();

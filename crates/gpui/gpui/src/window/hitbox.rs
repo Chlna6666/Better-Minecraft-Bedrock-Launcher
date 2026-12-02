@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    cell::{RefCell, RefMut},
+    cell::RefCell,
     rc::Rc,
 };
 
@@ -15,7 +15,23 @@ pub(crate) type AnyMouseListener =
 pub(crate) struct MouseListener {
     event_type: TypeId,
     dispatch_on_unchanged_hit_test: bool,
-    listener: Rc<RefCell<Option<AnyMouseListener>>>,
+    callback: MouseCallback,
+}
+
+#[derive(Clone)]
+enum MouseCallback {
+    Dynamic(Rc<RefCell<Option<AnyMouseListener>>>),
+    HoverStyle(Rc<HoverStyleRoute>),
+}
+
+// The paint-time sample belongs to this retained style route, not to the
+// preceding mouse event. An owner may not have repainted yet.
+struct HoverStyleRoute {
+    hitbox: HitboxId,
+    was_hovered: bool,
+    owner: Option<EntityId>,
+    bounds: Bounds<Pixels>,
+    track_hitbox_bounds: bool,
 }
 
 impl MouseListener {
@@ -23,7 +39,7 @@ impl MouseListener {
         Self {
             event_type: TypeId::of::<Event>(),
             dispatch_on_unchanged_hit_test: true,
-            listener: Rc::new(RefCell::new(Some(listener))),
+            callback: MouseCallback::Dynamic(Rc::new(RefCell::new(Some(listener)))),
         }
     }
 
@@ -31,7 +47,7 @@ impl MouseListener {
         Self {
             event_type: TypeId::of::<Event>(),
             dispatch_on_unchanged_hit_test: false,
-            listener: Rc::new(RefCell::new(Some(listener))),
+            callback: MouseCallback::Dynamic(Rc::new(RefCell::new(Some(listener)))),
         }
     }
 
@@ -55,8 +71,55 @@ impl MouseListener {
         self.event_type == event_type && !self.dispatch_on_unchanged_hit_test
     }
 
-    pub(super) fn listener_mut(&self) -> Option<RefMut<'_, AnyMouseListener>> {
-        RefMut::filter_map(self.listener.borrow_mut(), |listener| listener.as_mut()).ok()
+    pub(super) fn new_hover_style(
+        hitbox: HitboxId,
+        was_hovered: bool,
+        owner: Option<EntityId>,
+        bounds: Bounds<Pixels>,
+        track_hitbox_bounds: bool,
+    ) -> Self {
+        Self {
+            event_type: TypeId::of::<MouseMoveEvent>(),
+            dispatch_on_unchanged_hit_test: false,
+            callback: MouseCallback::HoverStyle(Rc::new(HoverStyleRoute {
+                hitbox, was_hovered, owner, bounds, track_hitbox_bounds,
+            })),
+        }
+    }
+
+    #[inline]
+    pub(super) fn accepts_phase(&self, phase: DispatchPhase) -> bool {
+        phase == DispatchPhase::Capture || matches!(&self.callback, MouseCallback::Dynamic(_))
+    }
+
+    #[inline]
+    pub(super) fn dispatch(
+        &self, event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App,
+    ) -> bool {
+        match &self.callback {
+            MouseCallback::Dynamic(listener) => {
+                let mut listener = listener.borrow_mut();
+                let Some(listener) = listener.as_mut() else { return false; };
+                listener(event, phase, window, cx);
+            }
+            MouseCallback::HoverStyle(route) => {
+                if phase == DispatchPhase::Capture
+                    && route.hitbox.is_hovered(window) != route.was_hovered
+                {
+                    if let Some(owner) = route.owner {
+                        let bounds = if route.track_hitbox_bounds {
+                            window.rendered_hitbox_bounds(route.hitbox).unwrap_or(route.bounds)
+                        } else {
+                            route.bounds
+                        };
+                        window.notify_interactive_region(owner, bounds, cx);
+                    } else {
+                        window.refresh();
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
