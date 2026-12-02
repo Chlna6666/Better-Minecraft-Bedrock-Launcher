@@ -481,6 +481,7 @@ impl Window {
         self.rendered_frame.clear();
         self.next_frame.clear();
         self.presentation_state = PresentationState::default();
+        *self.frame_clock_state.get_mut() = Default::default();
         self.next_frame_callbacks.borrow_mut().clear();
         self.invalidator.set_phase(DrawPhase::None);
         self.invalidator.set_dirty(false);
@@ -1398,23 +1399,11 @@ fn inert_mouse_click_storm_does_not_invalidate_sibling_window(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn mouse_down_with_listener_preserves_modality_refresh(cx: &mut TestAppContext) {
+fn mouse_down_with_button_listener_refreshes_only_with_hover(cx: &mut TestAppContext) {
     let window = cx.add_empty_window();
     let dispatched = Rc::new(Cell::new(0_usize));
     window.update(|window, cx| {
         window.has_completed_rendered_frame = true;
-        window.dispatch_event(
-            PlatformInput::KeyDown(KeyDownEvent {
-                keystroke: Keystroke::parse("a").unwrap(),
-                is_held: false,
-            }),
-            cx,
-        );
-        window.force_view_cache_refresh = false;
-        window.invalidator.set_dirty(false);
-        window.refreshing = false;
-        window.dirty_frame_scheduled = false;
-
         let count = dispatched.clone();
         window
             .rendered_frame
@@ -1424,23 +1413,43 @@ fn mouse_down_with_listener_preserves_modality_refresh(cx: &mut TestAppContext) 
                     count.set(count.get() + 1);
                 },
             )));
-        window.dispatch_event(
-            PlatformInput::MouseDown(MouseDownEvent {
-                button: MouseButton::Left,
-                position: point(px(8.), px(8.)),
-                modifiers: Modifiers::default(),
-                click_count: 1,
-                first_mouse: false,
-            }),
-            cx,
-        );
-        assert!(
-            window.force_view_cache_refresh,
-            "interactive input-modality changes must still reconcile hover/tooltip state"
-        );
+        for hover in [false, true] {
+            if hover {
+                window.rendered_frame.mouse_listeners.push(
+                    MouseListener::new_hit_test_transition::<MouseMoveEvent>(Box::new(
+                        |_, _, _, _| {},
+                    )),
+                );
+            }
+            window.rendered_frame.mouse_listeners.freeze();
+            window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: Keystroke::parse("a").unwrap(),
+                    is_held: false,
+                }),
+                cx,
+            );
+            window.force_view_cache_refresh = false;
+            window.invalidator.set_dirty(false);
+            window.refreshing = false;
+            window.dirty_frame_scheduled = false;
+
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(px(8.), px(8.)),
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            assert_eq!(window.force_view_cache_refresh, hover);
+            assert_eq!(window.invalidator.is_dirty(), hover);
+        }
         assert_eq!(
             dispatched.get(),
-            2,
+            4,
             "capture and bubble listeners must still execute"
         );
     });
@@ -1577,6 +1586,10 @@ fn input_modality_change_reconciles_framework_hover_without_full_cache_refresh(
         assert_eq!(transition_calls.get(), 4,
             "one real move reconciles geometry and modality in the same two phases");
         assert_eq!(application_mouse_moves.get(), 2);
+        window.dispatch_event(PlatformInput::TextPreedit("拼".into()), cx);
+        assert!(window.last_input_was_keyboard());
+        assert_eq!(transition_calls.get(), 6);
+        assert_eq!(application_mouse_moves.get(), 2);
         assert!(
             !window.force_view_cache_refresh,
             "input modality changes must not invalidate every cached view"
@@ -1589,18 +1602,22 @@ fn dirty_window_key_event_requests_frame_without_synchronous_draw(cx: &mut TestA
     let window = cx.add_empty_window();
     window.update(|window, cx| {
         let test_window = window.platform_window.as_test().unwrap().clone();
+        window.set_frame_clock(FrameClock::System);
+        window.run_platform_frame(PlatformFrameRequest::ui_commit(), cx);
+        assert!(window.has_completed_rendered_frame);
         let baseline = test_window.requested_frame_count();
-        window.refreshing = false;
-        window.invalidator.set_phase(DrawPhase::None);
         window.invalidator.set_dirty(true);
 
-        window.dispatch_event(
+        for input in [
             PlatformInput::KeyDown(KeyDownEvent {
                 keystroke: Keystroke::parse("a").unwrap(),
                 is_held: false,
             }),
-            cx,
-        );
+            PlatformInput::TextPreedit("拼".into()),
+            PlatformInput::TextInput("拼".into()),
+        ] {
+            window.dispatch_event(input, cx);
+        }
 
         assert!(
             window.invalidator.is_dirty(),

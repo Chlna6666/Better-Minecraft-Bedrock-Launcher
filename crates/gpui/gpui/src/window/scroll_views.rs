@@ -30,6 +30,9 @@ pub(super) struct ScrollHover {
 pub(super) struct ScrollViews {
     viewport: Option<ScrollViewport>,
     views: FxHashMap<u64, ScrollView>,
+    // Set by capture, carry and placement. Replacing a capture can leave this
+    // conservatively set until the frame is cleared.
+    may_have_stale_input: bool,
 }
 
 impl ScrollViews {
@@ -122,6 +125,7 @@ impl ScrollViews {
     pub(super) fn clear(&mut self) {
         self.viewport = None;
         self.views.clear();
+        self.may_have_stale_input = false;
     }
 
     pub(super) fn carry(&mut self, key: u64, previous: &Self) {
@@ -130,13 +134,14 @@ impl ScrollViews {
             // whole-view replay does not re-establish those ranges or
             // direct scroller ownership. Do not carry stale identities.
             if source.content.is_some() { return; }
-            self.views.entry(key).or_insert_with(|| {
+            let carried = self.views.entry(key).or_insert_with(|| {
                 let mut source = source.clone();
                 // Whole-view replay has not re-established sole-child
                 // ownership under the current scroller.
                 source.binding.direct = None;
                 source
             });
+            self.may_have_stale_input |= carried.stale_input;
         }
     }
 }
@@ -298,14 +303,23 @@ impl BoundaryScrollMove {
         let marker = frame.scroll_views.views[&self.member.key].content.as_ref()
             .expect("direct content capture").paint.scene_range(frame.scene())
             .expect("validated adopted direct content span").start;
-        let view = frame.scroll_views.views.get_mut(&self.member.key)
-            .expect("validated independent scroll movement");
-        view.binding.sampled = self.member.sampled;
-        view.binding.source_read = StateRead::new(&self.member.offset.version);
-        view.stale_input = self.member.stale_input;
+        self.member.adopt_scroll_input(&mut frame.scroll_views);
         // As in ordinary placement, an enclosing View's old position
         // proof may not be used to splice its moved native content.
         frame.invalidate_view_splice_for_marker(marker);
+    }
+}
+
+impl PlacementMember {
+    fn adopt_scroll_input(&self, scroll_views: &mut ScrollViews) {
+        let view = scroll_views
+            .views
+            .get_mut(&self.key)
+            .expect("validated scroll view");
+        view.binding.sampled = self.sampled;
+        view.binding.source_read = StateRead::new(&self.offset.version);
+        view.stale_input = self.stale_input;
+        scroll_views.may_have_stale_input |= self.stale_input;
     }
 }
 
@@ -712,10 +726,7 @@ impl Window {
             } else {
                 frame.invalidate_view_splice_for_marker(member.marker);
             }
-            let view = frame.scroll_views.views.get_mut(&member.key).expect("validated scroll view");
-            view.binding.sampled = member.sampled;
-            view.binding.source_read = StateRead::new(&member.offset.version);
-            view.stale_input = member.stale_input;
+            member.adopt_scroll_input(&mut frame.scroll_views);
             frame.mounted_scroll_sources[member.mounted_source].acknowledge(&member.offset.version);
         }
         let mut stale_rows = false;
@@ -1011,6 +1022,7 @@ impl Window {
         } else if overwritten {
             self.next_frame.mounted_scroll_registration.invalidate();
         }
+        self.next_frame.scroll_views.may_have_stale_input |= view.stale_input;
         self.next_frame.scroll_views.views.insert(key, view);
     }
 
@@ -1206,14 +1218,25 @@ impl Window {
         self.scroll_hover.deadline.is_some_and(|end| cx.background_executor().now() < end)
     }
 
+    pub(super) fn can_defer_scroll_hover_restore(&self, cx: &App) -> bool {
+        // As in GPUI Fast's hover freeze, redundant moves at the wheel position
+        // need not unfreeze hover. Pending timed recovery still owns the repaint.
+        self.scroll_hover.timer.is_some() && self.scroll_hover_deadline_active(cx)
+    }
+
     pub(super) fn scroll_hover_is_held(&self, cx: &App) -> bool {
         self.invalidator.scroll_content_revision().1 && self.scroll_hover_deadline_active(cx)
     }
 
     fn invalidate_scrolled_view_input(&mut self) -> bool {
+        let scroll_views = &self.rendered_frame.scroll_views;
         let row_owners = self.scroll_hover.row_owners.drain();
         self.invalidator.invalidate_dependent_views(
-            self.rendered_frame.scroll_views.views.values()
+            scroll_views
+                .may_have_stale_input
+                .then(|| scroll_views.views.values())
+                .into_iter()
+                .flatten()
                 .filter(|view| view.stale_input)
                 .map(|view| view.owner)
                 .chain(row_owners),
@@ -1261,9 +1284,9 @@ mod binding_tests {
     #[gpui::test]
     fn native_div_scroll_restores_click_after_placement(cx: &mut crate::TestAppContext) {
         use crate::{
-            Context, InteractiveElement, IntoElement, Modifiers, ParentElement, PlatformInput,
-            Render, ScrollDelta, ScrollHandle, ScrollWheelEvent, StatefulInteractiveElement,
-            Styled, div,
+            Context, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, Modifiers,
+            MouseMoveEvent, ParentElement, PlatformInput, Render, ScrollDelta, ScrollHandle,
+            ScrollWheelEvent, StatefulInteractiveElement, Styled, div,
         };
         use std::cell::Cell;
 
@@ -1310,6 +1333,35 @@ mod binding_tests {
             }
             window.draw(app).clear();
             assert_eq!(builds.get(), before);
+
+            let input_is_stale = |window: &Window| {
+                window
+                    .rendered_frame
+                    .scroll_views
+                    .views
+                    .values()
+                    .any(|view| view.stale_input)
+            };
+            assert!(input_is_stale(window));
+            assert!(!window.rendered_frame.has_continuous_mouse_move_listener);
+            let paint = window.rendered_frame.published_paint();
+            for input in [
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: pointer,
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }),
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: Keystroke::parse("a").unwrap(),
+                    is_held: false,
+                }),
+                PlatformInput::TextPreedit("拼".into()),
+                PlatformInput::TextInput("拼".into()),
+            ] {
+                window.dispatch_event(input, app);
+                assert!(Arc::ptr_eq(&paint, &window.rendered_frame.published_paint()));
+                assert!(input_is_stale(window));
+            }
         });
         cx.simulate_click(pointer, Modifiers::default());
         assert_eq!(selected.get(), Some(2));

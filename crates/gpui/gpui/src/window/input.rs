@@ -1,7 +1,7 @@
 use super::state::{FrameRequestReason, InputModality};
 use super::*;
 use crate::gestures::RecognizedTouchGesture;
-use crate::{ExternalPaths, TouchEvent, TouchPhase};
+use crate::{ExternalPaths, PlatformInputDispatchClass, TouchEvent, TouchPhase};
 
 mod control;
 
@@ -243,6 +243,8 @@ impl Window {
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         let event_started_at = Instant::now();
         let previous_input = self.input_read_snapshot();
+        let pointer_was_outside = self.pointer_outside;
+        let previous_mouse_position = self.mouse_position;
         // The leave position can still be inside a window-edge hitbox. Keep
         // the exit state until an actual positional input arrives, not until
         // a redraw. Adapted from GPUI Fast fast/pointer.rs (fd15f82).
@@ -261,12 +263,13 @@ impl Window {
             _ => {}
         }
         let event_name = platform_input_name(&event);
+        let dispatch_class = event.dispatch_class();
         #[cfg(feature = "profiler")]
         let _profile = crate::diagnostics::foreground_profiler::ForegroundWorkSpan::input(
             event_name,
             self.handle.window_id().as_u64(),
         );
-        if event.unconditionally_extends_recent_input() {
+        if dispatch_class.extends_recent_input_present() {
             self.last_input_timestamp.set(Instant::now());
             self.record_frame_request_reason(FrameRequestReason::Input);
         }
@@ -296,7 +299,7 @@ impl Window {
             && self.has_completed_rendered_frame
             && !matches!(&event, PlatformInput::MouseMove(_))
         {
-            if matches!(&event, PlatformInput::KeyDown(_)) {
+            if self.last_input_modality == InputModality::Keyboard {
                 // Keyboard input suppresses hover without moving the pointer.
                 // Real pointer moves reconcile modality and geometry together
                 // in their normal dispatch, never against the previous position.
@@ -307,16 +310,14 @@ impl Window {
                 self.default_prevented = false;
             } else {
                 // MouseDown/touch may restore hover and tooltip state even without a pointer
-                // move. Preserve the conservative transition for interactive subtrees.
-                // A completely noninteractive background, however, has no listeners or
-                // tooltips that could observe this transition: do not invalidate every
-                // cached view just because an inert mouse button was pressed.
-                let inert_mouse_down = matches!(&event, PlatformInput::MouseDown(_))
-                    && self.rendered_frame.mouse_listeners.is_empty()
+                // move. Button and wheel callbacks do not require a hover repaint.
+                // Explicit reads of the input modality are invalidated separately.
+                let mouse_down_without_hover = matches!(&event, PlatformInput::MouseDown(_))
+                    && !self.rendered_frame.mouse_listeners.has_mouse_move()
                     && self.rendered_frame.tooltip_requests.is_empty()
                     && self.tooltip_bounds.is_none()
                     && !cx.has_active_drag();
-                if !inert_mouse_down {
+                if !mouse_down_without_hover {
                     self.refresh();
                 }
             }
@@ -440,10 +441,21 @@ impl Window {
         }
 
         self.invalidate_input_reads(previous_input);
-        if matches!(&event, PlatformInput::ScrollWheel(_)) {
-            self.note_scroll_wheel_for_hover(cx);
-        } else {
-            self.refresh_scrolled_view_input(cx);
+        match dispatch_class {
+            PlatformInputDispatchClass::Scroll => self.note_scroll_wheel_for_hover(cx),
+            // These events use the committed focus/key tree or IME handler.
+            // Leave positional recovery pending until the next pointer event or its timer.
+            PlatformInputDispatchClass::Keyboard => {}
+            // A duplicate native move at the wheel position does not end the hover hold.
+            PlatformInputDispatchClass::PassivePointerMove
+                if !pointer_was_outside
+                    && !self.pointer_outside
+                    && self.mouse_position == previous_mouse_position
+                    && !input_modality_changed
+                    && !self.rendered_frame.has_continuous_mouse_move_listener
+                    && !cx.has_active_drag()
+                    && self.can_defer_scroll_hover_restore(cx) => {}
+            _ => self.refresh_scrolled_view_input(cx),
         }
         let binding_handled = if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(
@@ -500,6 +512,15 @@ impl Window {
                 self.platform_window.set_input_handler(input_handler);
                 cx.propagate_event = false;
             }
+        }
+
+        // Pending dirty work may be waiting on background pacing. A key or IME
+        // event can advance its request without running a draw in this callback.
+        if dispatch_class == PlatformInputDispatchClass::Keyboard
+            && !self.dirty_frame_scheduled
+            && self.invalidator.is_dirty()
+        {
+            self.schedule_dirty_frame();
         }
 
         let event_elapsed = event_started_at.elapsed();

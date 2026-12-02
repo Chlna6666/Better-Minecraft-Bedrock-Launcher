@@ -370,8 +370,16 @@ impl MouseListenerStore {
     }
 
     pub(crate) fn has_continuous_move(&self) -> bool {
-        self.pages.has_continuous_move()
+        self.pages.has_events(CONTINUOUS_MOVE)
             || self.pending.iter().any(|listener| listener.handles(TypeId::of::<MouseMoveEvent>(), true))
+    }
+
+    pub(in crate::window) fn has_mouse_move(&self) -> bool {
+        self.pages.has_events(MOVE)
+            || self
+                .pending
+                .iter()
+                .any(|listener| listener.handles(TypeId::of::<MouseMoveEvent>(), false))
     }
 
     pub(crate) fn clear(&mut self) {

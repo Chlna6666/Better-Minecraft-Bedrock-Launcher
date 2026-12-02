@@ -63,10 +63,6 @@ impl PlatformInput {
         }
     }
 
-    pub(crate) fn unconditionally_extends_recent_input(&self) -> bool {
-        self.dispatch_class().extends_recent_input_present()
-    }
-
     pub(crate) fn mouse_event(&self) -> Option<&dyn Any> {
         match self {
             PlatformInput::KeyDown { .. } => None,
@@ -146,7 +142,7 @@ mod text_input_tests {
             assert_eq!(input.dispatch_class(), PlatformInputDispatchClass::Keyboard);
             assert!(input.keyboard_event().is_none());
             assert!(input.mouse_event().is_none());
-            assert!(input.unconditionally_extends_recent_input());
+            assert!(input.dispatch_class().extends_recent_input_present());
         }
     }
 }

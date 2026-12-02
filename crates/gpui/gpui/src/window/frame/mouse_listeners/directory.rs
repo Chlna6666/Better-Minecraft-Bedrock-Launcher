@@ -1,6 +1,6 @@
 //! Persistent UI-thread callback directory. Relative subtree weights
 //! replace absolute page ends; a cut owns only its surviving callbacks.
-use super::{CONTINUOUS_MOVE, MOVE, HitTest, HoverCoverage, MouseIdentity, Page};
+use super::{MOVE, HitTest, HoverCoverage, MouseIdentity, Page};
 use super::super::native_directory::NativeDirectoryNode;
 use smallvec::SmallVec;
 use std::{ops::Range, rc::Rc};
@@ -157,7 +157,9 @@ pub(super) struct Directory(Option<Tree>);
 impl Directory {
     pub(super) fn len(&self) -> usize { self.0.as_ref().map_or(0, |node| node.len) }
     pub(super) fn capacity(&self) -> usize { self.0.as_ref().map_or(0, |node| node.capacity) }
-    pub(super) fn has_continuous_move(&self) -> bool { self.0.as_ref().is_some_and(|node| node.events & CONTINUOUS_MOVE != 0) }
+    pub(super) fn has_events(&self, events: u8) -> bool {
+        self.0.as_ref().is_some_and(|node| node.events & events != 0)
+    }
     #[cfg(test)]
     pub(super) fn dense_start(&self) -> Option<MouseIdentity> { self.0.as_ref().filter(|node| node.dense).map(|node| node.min) }
     pub(super) fn resolve(&self, id: MouseIdentity) -> Option<usize> { self.0.as_ref()?.resolve(id, 0) }

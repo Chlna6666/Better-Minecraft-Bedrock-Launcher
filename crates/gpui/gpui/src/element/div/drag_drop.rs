@@ -274,6 +274,10 @@ pub(crate) fn bind_drag_start_listeners(
         }
     });
 
+    if drag_listener.is_none() {
+        return;
+    }
+
     window.on_mouse_event({
         let hitbox = hitbox.clone();
         move |event: &MouseMoveEvent, phase, window, cx| {
