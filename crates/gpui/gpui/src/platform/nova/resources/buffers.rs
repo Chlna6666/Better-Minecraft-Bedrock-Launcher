@@ -22,8 +22,11 @@ pub(in crate::platform::nova) struct FrameResourceBuffers {
     pub(in crate::platform::nova) poly_sprite_buffer: BufferId,
     pub(in crate::platform::nova) poly_sprite_capacity: usize,
     pub(in crate::platform::nova) underline_buffer: BufferId,
+    pub(in crate::platform::nova) underline_capacity: usize,
     pub(in crate::platform::nova) backdrop_blur_pass_buffer: BufferId,
+    pub(in crate::platform::nova) backdrop_blur_pass_capacity: usize,
     pub(in crate::platform::nova) backdrop_blur_buffer: BufferId,
+    pub(in crate::platform::nova) backdrop_blur_capacity: usize,
     pub(in crate::platform::nova) animation_value_buffer: BufferId,
     pub(in crate::platform::nova) animation_value_capacity: usize,
 }
@@ -149,7 +152,7 @@ where
         Some(buffers) => buffers.underline_buffer,
         None => device.create_buffer(&BufferDescriptor {
             label: Some(format!("{label} underlines")),
-            size: (MAX_UNDERLINES * PACKED_UNDERLINE_BYTES) as u64,
+            size: (INITIAL_UNDERLINES * PACKED_UNDERLINE_BYTES) as u64,
             usage: BufferUsage::STORAGE | BufferUsage::COPY_DST,
             memory_location: MemoryLocation::CpuToGpu,
         })?,
@@ -158,7 +161,7 @@ where
         Some(buffers) => buffers.backdrop_blur_pass_buffer,
         None => device.create_buffer(&BufferDescriptor {
             label: Some(format!("{label} backdrop blur passes")),
-            size: (MAX_BACKDROP_BLURS * 2 * BACKDROP_BLUR_PASS_BYTES) as u64,
+            size: (INITIAL_BLUR_PASSES * BACKDROP_BLUR_PASS_BYTES) as u64,
             usage: BufferUsage::STORAGE | BufferUsage::COPY_DST,
             memory_location: MemoryLocation::CpuToGpu,
         })?,
@@ -167,7 +170,7 @@ where
         Some(buffers) => buffers.backdrop_blur_buffer,
         None => device.create_buffer(&BufferDescriptor {
             label: Some(format!("{label} backdrop blurs")),
-            size: (MAX_BACKDROP_BLURS * PACKED_BACKDROP_BLUR_BYTES) as u64,
+            size: (INITIAL_BLUR_RECORDS * PACKED_BACKDROP_BLUR_BYTES) as u64,
             usage: BufferUsage::STORAGE | BufferUsage::COPY_DST,
             memory_location: MemoryLocation::CpuToGpu,
         })?,
@@ -194,8 +197,11 @@ where
         poly_sprite_buffer,
         poly_sprite_capacity: INITIAL_POLY_SPRITES,
         underline_buffer,
+        underline_capacity: INITIAL_UNDERLINES,
         backdrop_blur_pass_buffer,
+        backdrop_blur_pass_capacity: INITIAL_BLUR_PASSES,
         backdrop_blur_buffer,
+        backdrop_blur_capacity: INITIAL_BLUR_RECORDS,
         animation_value_buffer,
         animation_value_capacity: INITIAL_ANIMATION_VALUES,
     })
