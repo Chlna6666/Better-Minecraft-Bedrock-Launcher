@@ -180,21 +180,25 @@ impl Window {
     }
 
     pub(super) fn reset_cursor_style(&self, cx: &mut App) {
-        // Set the cursor only if we're the active window.
         if self.is_window_hovered() {
-            let style = if matches!(self.window_decorations(), Decorations::Client { .. }) {
-                self.client_inset
-                    .and_then(|inset| resize_edge_hit_test(self, self.mouse_position(), inset))
-                    .map(resize_edge_cursor_style)
-                    .or_else(|| self.rendered_frame.cursor_style(self))
-                    .unwrap_or(CursorStyle::Arrow)
-            } else {
-                self.rendered_frame
-                    .cursor_style(self)
-                    .unwrap_or(CursorStyle::Arrow)
-            };
-            cx.platform.set_cursor_style(style);
+            self.set_resolved_cursor_style(self.client_resize_edge(self.mouse_position), cx);
         }
+    }
+
+    fn client_resize_edge(&self, position: Point<Pixels>) -> Option<ResizeEdge> {
+        if self.pointer_outside || !matches!(self.window_decorations(), Decorations::Client { .. }) {
+            return None;
+        }
+        self.client_inset
+            .and_then(|inset| resize_edge_hit_test(self, position, inset))
+    }
+
+    fn set_resolved_cursor_style(&self, resize_edge: Option<ResizeEdge>, cx: &mut App) {
+        let style = resize_edge
+            .map(resize_edge_cursor_style)
+            .or_else(|| self.rendered_frame.cursor_style(self))
+            .unwrap_or(CursorStyle::Arrow);
+        cx.platform.set_cursor_style(style);
     }
 
     /// Dispatch a given keystroke as though the user had typed it.
@@ -690,8 +694,8 @@ impl Window {
         } else if event.is::<MouseMoveEvent>() || event.is::<MouseDownEvent>() || event.is::<MouseUpEvent>() {
             self.pointer_outside = false;
         }
-        let mouse_position = event
-            .downcast_ref::<MouseMoveEvent>()
+        let mouse_move = event.downcast_ref::<MouseMoveEvent>();
+        let mouse_position = mouse_move
             .map(|event| event.position)
             .or_else(|| {
                 event
@@ -714,22 +718,17 @@ impl Window {
         let hit_test_unchanged = !geometry_changed && !hover_modality_changed;
         if geometry_changed {
             self.mouse_hit_test = hit_test;
-            self.reset_cursor_style(cx);
         }
 
-        let client_resize_edge = if self.pointer_outside {
-            None
-        } else if matches!(self.window_decorations(), Decorations::Client { .. }) {
-            self.client_inset
-                .and_then(|inset| resize_edge_hit_test(self, mouse_position, inset))
-        } else {
-            None
-        };
+        // Dispatch and cursor selection use the same geometry and edge result.
+        let client_resize_edge = self.client_resize_edge(mouse_position);
+        let reset_cursor = geometry_changed || (mouse_move.is_some() && client_resize_edge.is_some());
+        if reset_cursor && self.is_window_hovered() {
+            self.set_resolved_cursor_style(client_resize_edge, cx);
+        }
 
         if let Some(edge) = client_resize_edge {
-            if event.is::<MouseMoveEvent>() {
-                self.reset_cursor_style(cx);
-            } else if event
+            if event
                 .downcast_ref::<MouseDownEvent>()
                 .is_some_and(|mouse_down| mouse_down.button == MouseButton::Left)
             {
@@ -752,9 +751,7 @@ impl Window {
             return;
         }
 
-        let unpressed_mouse_move = event
-            .downcast_ref::<MouseMoveEvent>()
-            .is_some_and(|event| event.pressed_button.is_none());
+        let unpressed_mouse_move = mouse_move.is_some_and(|event| event.pressed_button.is_none());
         if unpressed_mouse_move
             && hit_test_unchanged
             && !cx.has_active_drag()
@@ -763,7 +760,9 @@ impl Window {
             // The hit-test set did not change, so all framework hover/tooltip transitions are
             // already stable. Cursor style still depends on the exact pointer coordinate for
             // client-side resize edges, therefore resolve it before skipping event traversal.
-            self.reset_cursor_style(cx);
+            if !reset_cursor && self.is_window_hovered() {
+                self.set_resolved_cursor_style(client_resize_edge, cx);
+            }
             record_skipped_pointer_frame();
             if log::log_enabled!(log::Level::Trace) {
                 log::trace!(
