@@ -102,6 +102,28 @@ fn upload_ring_aligns_allocations() {
 }
 
 #[test]
+fn regular_pages_grow_with_aligned_upload_demand() {
+    let desc = UploadRingAllocatorDesc {
+        page_size: 4096,
+        alignment: 256,
+        max_retained_idle_pages: 2,
+    };
+    let mut ring = UploadRingAllocator::with_page_size_floor(desc, 512).expect("descriptor");
+    assert_eq!(ring.stats().reserved_bytes, 0);
+    let first = ring.allocate(1).expect("small upload");
+    assert_eq!(ring.page_size(first.page_index), Some(512));
+    let second = ring.allocate(1).expect("fits the same page");
+    assert_eq!(second.page_index, first.page_index);
+    let third = ring.allocate(1).expect("new regular page");
+    assert_eq!(ring.page_size(third.page_index), Some(1024));
+    let batch = ring.allocate_batch(&[1600, 1600]).expect("grouped batch");
+    assert_eq!(batch[0].page_index, batch[1].page_index);
+    assert_eq!(ring.page_size(batch[0].page_index), Some(4096));
+    let large = ring.allocate(4097).expect("dedicated page");
+    assert_eq!(ring.page_size(large.page_index), Some(4352));
+}
+
+#[test]
 fn upload_ring_supports_dx12_texture_placement_alignment() {
     let mut ring = UploadRingAllocator::new(UploadRingAllocatorDesc {
         page_size: 2048,
@@ -150,6 +172,38 @@ fn pressure_trim_never_releases_busy_pages() {
 
     assert_eq!(ring.trim_idle_pages_to(0), 1);
     assert_eq!(ring.stats().busy_page_count, 1);
+}
+
+#[test]
+fn pressure_reclaims_oversized_idle_page_between_live_slots() {
+    let mut ring = UploadRingAllocator::new(UploadRingAllocatorDesc {
+        page_size: 512,
+        alignment: 256,
+        max_retained_idle_pages: 2,
+    })
+    .expect("valid descriptor");
+    let warm = ring.allocate(512).expect("regular page");
+    let oversized = ring.allocate(4096).expect("oversized page");
+    ring.retire_used_pages(1);
+    let busy = ring.allocate(512).expect("next submission");
+    ring.retire_used_pages(2);
+    let active = ring.allocate(512).expect("unsubmitted upload");
+    ring.complete_fence(1);
+
+    let (slots, released) = ring.reclaim_idle_pages(1);
+    assert_eq!(slots, active.page_index + 1);
+    assert_eq!(released, [oversized.page_index]);
+    assert_eq!(ring.page_size(oversized.page_index), None);
+    assert_eq!(ring.page_size(warm.page_index), Some(512));
+    assert_eq!(ring.page_size(busy.page_index), Some(512));
+    assert_eq!(ring.page_size(active.page_index), Some(512));
+    assert_eq!(ring.stats().reserved_bytes, 3 * 512);
+    assert_eq!(ring.stats().busy_page_count, 1);
+
+    ring.allocate(512).expect("reuse the retained regular page");
+    let replacement = ring.allocate(512).expect("reuse the reclaimed slot");
+    assert_eq!(replacement.page_index, oversized.page_index);
+    assert_eq!(ring.page_size(replacement.page_index), Some(512));
 }
 
 #[test]

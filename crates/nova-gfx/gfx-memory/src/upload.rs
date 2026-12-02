@@ -5,7 +5,7 @@ use crate::common::align_to;
 /// Transient upload ring allocator descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UploadRingAllocatorDesc {
-    /// Bytes in each upload page.
+    /// Regular page size. When a floor is configured, regular pages can be smaller.
     pub page_size: u64,
     /// Required allocation alignment.
     pub alignment: u64,
@@ -84,7 +84,8 @@ struct UploadPage {
 #[derive(Clone, Debug)]
 pub struct UploadRingAllocator {
     desc: UploadRingAllocatorDesc,
-    pages: Vec<UploadPage>,
+    page_size_floor: u64,
+    pages: Vec<Option<UploadPage>>,
 }
 
 impl UploadRingAllocator {
@@ -94,8 +95,30 @@ impl UploadRingAllocator {
     ///
     /// Returns [`Error::InvalidInput`] when the descriptor is invalid.
     pub fn new(desc: UploadRingAllocatorDesc) -> Result<Self> {
+        Self::with_page_size_floor(desc, desc.page_size)
+    }
+
+    /// Lets regular pages grow from a native allocation granularity up to the
+    /// descriptor's page size. Dedicated oversized uploads still use their
+    /// full aligned size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidInput`] for an invalid descriptor or a floor
+    /// outside the regular page size range.
+    pub fn with_page_size_floor(
+        desc: UploadRingAllocatorDesc,
+        page_size_floor: u64,
+    ) -> Result<Self> {
+        let desc = desc.validate()?;
+        if !(1..=desc.page_size).contains(&page_size_floor) {
+            return Err(Error::InvalidInput(
+                "upload page size floor must fit within a regular page".into(),
+            ));
+        }
         Ok(Self {
-            desc: desc.validate()?,
+            desc,
+            page_size_floor,
             pages: Vec::new(),
         })
     }
@@ -118,7 +141,13 @@ impl UploadRingAllocator {
     // Both sizes have been validated before any batch mutation. Page offsets are always aligned:
     // allocation advances by aligned spans, and fence completion resets an offset to zero.
     fn allocate_aligned(&mut self, size: u64, allocation_size: u64) -> UploadAllocation {
-        for (page_index, page) in self.pages.iter_mut().enumerate() {
+        let mut vacant = None;
+        let mut active_capacity = 0;
+        for (page_index, slot) in self.pages.iter_mut().enumerate() {
+            let Some(page) = slot else {
+                vacant.get_or_insert(page_index);
+                continue;
+            };
             if page.retire_fence.is_some() {
                 continue;
             }
@@ -135,15 +164,34 @@ impl UploadRingAllocator {
                     end_offset,
                 };
             }
+            if offset != 0 && page.size <= self.desc.page_size {
+                active_capacity = active_capacity.max(page.size);
+            }
         }
 
-        let page_size = self.desc.page_size.max(allocation_size);
-        let page_index = self.pages.len();
-        self.pages.push(UploadPage {
+        let page_size = if self.page_size_floor == self.desc.page_size
+            || allocation_size > self.desc.page_size
+        {
+            self.desc.page_size.max(allocation_size)
+        } else {
+            allocation_size
+                .checked_next_power_of_two()
+                .unwrap_or(self.desc.page_size)
+                .max(active_capacity.saturating_mul(2))
+                .max(self.page_size_floor)
+                .min(self.desc.page_size)
+        };
+        let page = UploadPage {
             size: page_size,
             offset: allocation_size,
             retire_fence: None,
-        });
+        };
+        let page_index = vacant.unwrap_or(self.pages.len());
+        if let Some(slot) = self.pages.get_mut(page_index) {
+            *slot = Some(page);
+        } else {
+            self.pages.push(Some(page));
+        }
         UploadAllocation {
             page_index,
             offset: 0,
@@ -228,7 +276,7 @@ impl UploadRingAllocator {
     /// Submit each allocation's bytes once before calling this method; do not submit an already
     /// retired range again. The backend must retain its native page until that fence completes.
     pub fn retire_used_pages(&mut self, fence_value: u64) {
-        for page in &mut self.pages {
+        for page in self.pages.iter_mut().flatten() {
             if page.offset > 0 && page.retire_fence.is_none() {
                 page.retire_fence = Some(fence_value);
             }
@@ -240,7 +288,7 @@ impl UploadRingAllocator {
     /// The owner must ensure no GPU command references these unretired ranges. Previously
     /// retired pages remain untouched, including pages whose fence has not yet completed.
     pub fn discard_unsubmitted(&mut self) {
-        for page in &mut self.pages {
+        for page in self.pages.iter_mut().flatten() {
             if page.retire_fence.is_none() {
                 page.offset = 0;
             }
@@ -249,7 +297,7 @@ impl UploadRingAllocator {
 
     /// Releases pages whose retire fence has completed back to the allocator.
     pub fn complete_fence(&mut self, completed_fence: u64) {
-        for page in &mut self.pages {
+        for page in self.pages.iter_mut().flatten() {
             if page
                 .retire_fence
                 .is_some_and(|retire_fence| retire_fence <= completed_fence)
@@ -278,19 +326,50 @@ impl UploadRingAllocator {
         let mut idle_pages = self
             .pages
             .iter()
+            .flatten()
             .filter(|page| page.retire_fence.is_none() && page.offset == 0)
             .count();
-        while idle_pages > max_retained_idle_pages {
-            let Some(page) = self.pages.last() else {
-                break;
-            };
-            if page.retire_fence.is_some() || page.offset > 0 {
-                break;
+        while let Some(slot) = self.pages.last() {
+            if let Some(page) = slot {
+                if idle_pages <= max_retained_idle_pages
+                    || page.retire_fence.is_some()
+                    || page.offset > 0
+                {
+                    break;
+                }
+                idle_pages -= 1;
             }
             self.pages.pop();
-            idle_pages = idle_pages.saturating_sub(1);
         }
         self.pages.len()
+    }
+
+    /// Reclaims idle pages under memory pressure, including pages between active slots.
+    ///
+    /// Only regular-sized pages count toward the retention target. Oversized idle
+    /// pages are always reclaimed. Active page indices stay valid. The caller must
+    /// release the returned native page slots before allocating from the ring again.
+    /// The first result is the length of the remaining slot range.
+    #[must_use]
+    pub fn reclaim_idle_pages(&mut self, max_retained_idle_pages: usize) -> (usize, Vec<usize>) {
+        let mut retained = 0;
+        let mut released = Vec::new();
+        for (index, slot) in self.pages.iter_mut().enumerate() {
+            let Some(page) = slot else { continue };
+            if page.retire_fence.is_some() || page.offset != 0 {
+                continue;
+            }
+            if page.size <= self.desc.page_size && retained < max_retained_idle_pages {
+                retained += 1;
+                continue;
+            }
+            *slot = None;
+            released.push(index);
+        }
+        while self.pages.last().is_some_and(Option::is_none) {
+            self.pages.pop();
+        }
+        (self.pages.len(), released)
     }
 
     /// Returns the configured normal staging page size. Individual uploads may allocate more.
@@ -304,6 +383,7 @@ impl UploadRingAllocator {
     pub fn stats(&self) -> UploadStats {
         self.pages
             .iter()
+            .flatten()
             .fold(UploadStats::default(), |mut stats, page| {
                 stats.reserved_bytes = stats.reserved_bytes.saturating_add(page.size);
                 stats.used_bytes = stats.used_bytes.saturating_add(page.offset);
@@ -318,7 +398,7 @@ impl UploadRingAllocator {
     /// Returns the native page size required for `page_index`.
     #[must_use]
     pub fn page_size(&self, page_index: usize) -> Option<u64> {
-        self.pages.get(page_index).map(|page| page.size)
+        self.pages.get(page_index)?.as_ref().map(|page| page.size)
     }
 }
 

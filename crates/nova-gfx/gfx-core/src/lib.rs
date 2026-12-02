@@ -487,9 +487,9 @@ pub struct DeviceTuning {
     ///
     /// Used by DX12 and Vulkan. Zero selects 64 MiB.
     pub pipeline_cache_limit_bytes: u64,
-    /// Bytes reserved by one transient upload-ring page.
+    /// Configured size of a regular transient upload page.
     ///
-    /// Used by DX12 and Vulkan. Zero selects 4 MiB.
+    /// Used by DX12 and Vulkan. Zero lets regular pages grow up to 4 MiB.
     pub upload_page_bytes: u64,
     /// Idle upload-ring pages retained for reuse.
     ///

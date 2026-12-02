@@ -344,7 +344,9 @@ impl Dx11Device {
             SurfaceDevice::destroy_swapchain(self, id)?;
             return Ok(next);
         }
-        self.resize_swapchain(id, config.size.width(), config.size.height())?;
+        if old.config.size != config.size || old.view.is_none() {
+            self.resize_swapchain(id, config.size.width(), config.size.height())?;
+        }
         self.swapchains.get_mut(id)?.config = config;
         Ok(id)
     }

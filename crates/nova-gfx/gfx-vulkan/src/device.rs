@@ -78,6 +78,7 @@ const DEFAULT_FRAME_SLOTS: u32 = 2;
 // Bound the wait so a hidden/occluded window cannot block the GPU owner indefinitely.
 const DEFAULT_PRESENT_TIMEOUT_NS: u64 = 8_000_000;
 const DEFAULT_UPLOAD_COMMAND_POOL_CAPACITY: usize = 4;
+const DEFAULT_UPLOAD_PAGE_FLOOR_BYTES: u64 = 64 * 1024;
 // GPU-completed command pools are recycled instead of recreated for each blur/frame pass.
 const DEFAULT_COMMAND_ENCODER_POOL_CAPACITY: usize = 16;
 const DEFAULT_PIPELINE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
@@ -480,7 +481,7 @@ impl VulkanDevice {
         })?;
         let tuning = desc.tuning;
         let upload_defaults = UploadRingAllocatorDesc::default();
-        let upload_ring = UploadRingAllocator::new(UploadRingAllocatorDesc {
+        let upload_desc = UploadRingAllocatorDesc {
             page_size: if tuning.upload_page_bytes == 0 {
                 upload_defaults.page_size
             } else {
@@ -492,7 +493,14 @@ impl VulkanDevice {
             } else {
                 tuning.upload_retained_idle_pages as usize
             },
-        })?;
+        };
+        let upload_ring = if tuning.upload_page_bytes == 0 {
+            // A small mapped buffer handles typical first-frame uploads. Grow
+            // only when the aligned upload batch needs more space.
+            UploadRingAllocator::with_page_size_floor(upload_desc, DEFAULT_UPLOAD_PAGE_FLOOR_BYTES)?
+        } else {
+            UploadRingAllocator::new(upload_desc)?
+        };
         let command_encoder_pool_capacity = if tuning.command_encoder_pool_capacity == 0 {
             DEFAULT_COMMAND_ENCODER_POOL_CAPACITY
         } else {
@@ -4539,7 +4547,9 @@ impl VulkanDevice {
     }
 
     fn trim_upload_pages(&mut self, retained_page_count: usize) -> Result<()> {
-        let released_pages = self.upload_pages.split_off(retained_page_count);
+        let released_pages = self
+            .upload_pages
+            .split_off(retained_page_count.min(self.upload_pages.len()));
         let mut first_error = None;
         for page in released_pages.into_iter().flatten() {
             if let Err(error) = self.destroy_buffer_now(page) {
@@ -4588,16 +4598,20 @@ impl VulkanDevice {
         } else {
             0
         };
-        let mut retained_page_count = self.upload_ring.trim_idle_pages_to(target_idle_pages);
-        if retained_page_count == 1
-            && self
-                .upload_ring
-                .page_size(0)
-                .is_some_and(|size| size > self.upload_ring.configured_page_size())
-        {
-            retained_page_count = self.upload_ring.trim_idle_pages_to(0);
+        let (retained_page_count, released_pages) =
+            self.upload_ring.reclaim_idle_pages(target_idle_pages);
+        let mut first_error = None;
+        for index in released_pages {
+            if let Some(page) = self.upload_pages.get_mut(index).and_then(Option::take)
+                && let Err(error) = self.destroy_buffer_now(page)
+            {
+                first_error.get_or_insert(error);
+            }
         }
         self.trim_upload_pages(retained_page_count)?;
+        if let Some(error) = first_error {
+            return Err(error);
+        }
 
         let retained_upload_commands = if matches!(level, MemoryTrimLevel::Moderate) {
             1

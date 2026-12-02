@@ -184,6 +184,21 @@ fn native_swapchains_resize_frame_waits_and_foreign_handles() {
                 })
                 .expect("present");
         }
+        let current = device.swapchains.get(chain).expect("active chain");
+        let (color, framebuffer) = (current.color, current.framebuffer);
+        let same_chain = device
+            .recreate_swapchain(
+                chain,
+                gfx_core::SurfaceConfig {
+                    present_mode: PresentMode::Fifo,
+                    ..config
+                },
+            )
+            .expect("change present mode");
+        assert_eq!(same_chain, chain);
+        let current = device.swapchains.get(chain).expect("active chain");
+        assert_eq!((current.color, current.framebuffer), (color, framebuffer));
+        assert_eq!(current.config.present_mode, PresentMode::Fifo);
         device.resize_swapchain(chain, 96, 80).expect("resize");
         device
             .render_and_present(&PresentFrameDescriptor {

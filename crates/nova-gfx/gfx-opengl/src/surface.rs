@@ -246,7 +246,8 @@ impl OpenGlDevice {
         id: SwapchainId,
         config: SurfaceConfig,
     ) -> Result<SwapchainId> {
-        if config.format != self.swapchains.get(id)?.config.format
+        let previous = self.swapchains.get(id)?.config;
+        if config.format != previous.format
             || !matches!(
                 config.alpha_mode,
                 CompositeAlphaMode::Auto
@@ -258,25 +259,27 @@ impl OpenGlDevice {
                 "OpenGL native window format cannot change".into(),
             ));
         }
-        self.resize_swapchain(id, config.size.width(), config.size.height())?;
-        // Bind the native window while only an immutable swapchain borrow is held.
-        // Acquiring get_mut first would overlap with make_window_current(&self).
-        self.make_window_current(&self.swapchains.get(id)?.window)?;
+        if config.size != previous.size {
+            self.resize_swapchain(id, config.size.width(), config.size.height())?;
+        }
+        if config.present_mode != previous.present_mode {
+            let window = &self.swapchains.get(id)?.window;
+            self.make_window_current(window)?;
+            let interval = if config.present_mode == PresentMode::Fifo {
+                SwapInterval::Wait(NonZeroU32::MIN)
+            } else {
+                SwapInterval::DontWait
+            };
+            let updated = window
+                .set_swap_interval(&self.context, interval)
+                .map_err(native);
+            let parked = self.park();
+            updated?;
+            parked?;
+        }
         let chain = self.swapchains.get_mut(id)?;
-        chain
-            .window
-            .set_swap_interval(
-                &self.context,
-                if config.present_mode == PresentMode::Fifo {
-                    SwapInterval::Wait(NonZeroU32::MIN)
-                } else {
-                    SwapInterval::DontWait
-                },
-            )
-            .map_err(native)?;
         chain.config = config;
         chain.present_limit = config.resolve_frame_latency(1, 1, 2) as usize;
-        self.park()?;
         Ok(id)
     }
     /// Copies the previously submitted frame into the window back buffer.

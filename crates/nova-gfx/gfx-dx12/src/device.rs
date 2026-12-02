@@ -102,6 +102,7 @@ mod platform {
                 D3D12_COMPARISON_FUNC_NEVER, D3D12_COMPARISON_FUNC_NOT_EQUAL,
                 D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF, D3D12_CPU_DESCRIPTOR_HANDLE,
                 D3D12_CULL_MODE_NONE, D3D12_DEFAULT_DEPTH_BIAS, D3D12_DEFAULT_DEPTH_BIAS_CLAMP,
+                D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
                 D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS, D3D12_DEPTH_STENCIL_DESC,
                 D3D12_DEPTH_STENCILOP_DESC, D3D12_DEPTH_WRITE_MASK_ALL,
                 D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_DESCRIPTOR_HEAP_DESC,
@@ -428,11 +429,19 @@ mod platform {
             )?;
             let heaps_elapsed = heaps_started_at.elapsed();
             let upload_started_at = Instant::now();
-            let upload_ring = UploadRingAllocator::new(UploadRingAllocatorDesc {
+            let upload_desc = UploadRingAllocatorDesc {
                 page_size: upload_page_bytes,
                 alignment: DX12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
                 max_retained_idle_pages: upload_retained_idle_pages,
-            })?;
+            };
+            let upload_ring = if tuning.upload_page_bytes == 0 {
+                UploadRingAllocator::with_page_size_floor(
+                    upload_desc,
+                    D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+                )?
+            } else {
+                UploadRingAllocator::new(upload_desc)?
+            };
             log::info!(
                 "nova-gfx DX12 device initialization: total_ms={} adapter_ms={} native_device_ms={} queue_fence_ms={} descriptor_heaps_ms={} upload_allocator_ms={}",
                 started_at.elapsed().as_millis(),
@@ -3381,15 +3390,12 @@ mod platform {
             } else {
                 0
             };
-            let mut retained_page_count = self.upload_ring.trim_idle_pages_to(target_idle_pages);
-            if retained_page_count == 1
-                && self
-                    .upload_ring
-                    .page_size(0)
-                    .is_some_and(|size| size > self.upload_ring.configured_page_size())
-            {
-                // Do not turn one giant, one-off upload into the permanent retained hot page.
-                retained_page_count = self.upload_ring.trim_idle_pages_to(0);
+            let (retained_page_count, released_pages) =
+                self.upload_ring.reclaim_idle_pages(target_idle_pages);
+            for index in released_pages {
+                if let Some(page) = self.upload_pages.get_mut(index) {
+                    *page = None;
+                }
             }
             self.trim_upload_pages(retained_page_count);
 

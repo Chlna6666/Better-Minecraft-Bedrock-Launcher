@@ -30,8 +30,11 @@ fn native_buffer_upload_reuses_completed_command_pool() {
     let mut device = VulkanDevice::new(&DeviceDescriptor::default()).unwrap();
     let target = buffer(&mut device, MemoryLocation::GpuOnly);
     ResourceDevice::write_buffer_batch(&mut device, [write(target, 0, &[1; 16])]).unwrap();
-    gfx_core::SubmissionDevice::wait_queue_idle(&mut device).unwrap();
-    device.poll_cleanup();
+    wait_upload(&mut device);
+    assert_eq!(
+        device.resource_stats().upload_capacity_bytes,
+        DEFAULT_UPLOAD_PAGE_FLOOR_BYTES
+    );
     let pool = device
         .upload_command_pool
         .iter()
@@ -40,8 +43,7 @@ fn native_buffer_upload_reuses_completed_command_pool() {
         .command_pool;
     for value in 2..8 {
         ResourceDevice::write_buffer_batch(&mut device, [write(target, 0, &[value; 16])]).unwrap();
-        gfx_core::SubmissionDevice::wait_queue_idle(&mut device).unwrap();
-        device.poll_cleanup();
+        wait_upload(&mut device);
         assert!(
             device
                 .upload_command_pool
@@ -55,6 +57,18 @@ fn native_buffer_upload_reuses_completed_command_pool() {
         .unwrap();
     assert_eq!(device.upload_ring.stats().reserved_bytes, 0);
     assert!(device.upload_command_pool.is_empty());
+}
+
+fn wait_upload(device: &mut VulkanDevice) {
+    if let Some(timeline) = &device.primary_timeline {
+        timeline
+            .wait_point(timeline.last())
+            .wait()
+            .expect("upload timeline completion");
+    } else {
+        gfx_core::SubmissionDevice::wait_queue_idle(device).expect("upload queue completion");
+    }
+    device.poll_cleanup();
 }
 
 #[test]

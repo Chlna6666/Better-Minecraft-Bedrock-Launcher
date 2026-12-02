@@ -9,6 +9,10 @@ fn native_buffer_upload_reuses_completed_pages_and_commands() {
     ResourceDevice::write_buffer_batch(&mut device, [write(target, 0, &[1; 16])]).unwrap();
     gfx_core::SubmissionDevice::wait_queue_idle(&mut device).unwrap();
     device.poll_cleanup();
+    assert_eq!(
+        device.resource_stats().upload_capacity_bytes,
+        D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64
+    );
     let page = windows::core::Interface::as_raw(&device.upload_pages[0].as_ref().unwrap().resource);
     let command = windows::core::Interface::as_raw(
         &device
