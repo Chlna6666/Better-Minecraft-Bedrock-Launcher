@@ -17,8 +17,11 @@ fn frame_buffers() -> FrameResourceBuffers {
         poly_sprite_buffer: BufferId::from_parts(8, 1),
         poly_sprite_capacity: INITIAL_POLY_SPRITES,
         underline_buffer: BufferId::from_parts(9, 1),
+        underline_capacity: INITIAL_UNDERLINES,
         backdrop_blur_pass_buffer: BufferId::from_parts(10, 1),
+        backdrop_blur_pass_capacity: INITIAL_BLUR_PASSES,
         backdrop_blur_buffer: BufferId::from_parts(11, 1),
+        backdrop_blur_capacity: INITIAL_BLUR_RECORDS,
         animation_value_buffer: BufferId::from_parts(12, 1),
         animation_value_capacity: INITIAL_ANIMATION_VALUES,
     }
@@ -105,6 +108,9 @@ fn initial_capacity_stays_small_for_every_growable_stream() {
         (INITIAL_PATH_SPRITES, MAX_PATH_SPRITES),
         (INITIAL_MONO_SPRITES, MAX_MONO_SPRITES),
         (INITIAL_POLY_SPRITES, MAX_POLY_SPRITES),
+        (INITIAL_UNDERLINES, MAX_UNDERLINES),
+        (INITIAL_BLUR_PASSES, MAX_BACKDROP_BLURS * 2),
+        (INITIAL_BLUR_RECORDS, MAX_BACKDROP_BLURS),
         (INITIAL_ANIMATION_VALUES, MAX_ANIMATION_VALUES),
     ] {
         assert!(initial > 0 && initial < limit);

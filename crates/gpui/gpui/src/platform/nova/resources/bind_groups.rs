@@ -186,7 +186,7 @@ pub(in crate::platform::nova) fn underline_resource_bindings(
             resource: BindingResource::Buffer(BufferBinding {
                 buffer: buffers.underline_buffer,
                 offset: 0,
-                size: (MAX_UNDERLINES * PACKED_UNDERLINE_BYTES) as u64,
+                size: (buffers.underline_capacity * PACKED_UNDERLINE_BYTES) as u64,
                 stride: Some(PACKED_UNDERLINE_BYTES as u32),
             }),
         },

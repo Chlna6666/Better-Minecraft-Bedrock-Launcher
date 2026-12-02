@@ -236,7 +236,7 @@ fn glyph_atlas_insert_update_remove() {
         .expect("update should succeed")
         .expect("update should return tile");
     assert_eq!(updated.bounds.size, size(DevicePixels(4), DevicePixels(4)));
-    assert_eq!(atlas.pending_upload_count_for_test(), 2);
+    assert_eq!(atlas.pending_upload_count_for_test(), 3);
     atlas.remove(&key);
     let missing = atlas
         .ensure_tile_with(key.clone(), &mut || Ok(None))
@@ -412,12 +412,9 @@ fn atlas_memory_profile_keeps_pending_tiles_until_retirement() {
     assert!(baseline_upload.used_bytes > 0);
     assert!(baseline_upload.capacity_bytes >= baseline_upload.used_bytes);
     let pages = atlas.texture_infos();
-    assert_eq!(pages.len(), NOVA_ATLAS_KIND_COUNT);
-    assert!(
-        pages
-            .iter()
-            .all(|page| page.size.width.0 == NOVA_STARTUP_ATLAS_SIZE as i32)
-    );
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].id.kind, AtlasTextureKind::Bgra);
+    assert_eq!(pages[0].size.width.0, NOVA_STARTUP_ATLAS_SIZE as i32);
     let key = AtlasKey::Image(RenderImageParams {
         image_id: ImageId(55),
         frame_slot: 0,
@@ -434,13 +431,15 @@ fn atlas_memory_profile_keeps_pending_tiles_until_retirement() {
         .expect("tile allocation");
     let (_, keys, tiles) = atlas.memory_profile();
     assert_eq!(keys, 1);
-    assert_eq!(tiles, baseline_tiles + 4 * 4 * 4);
+    assert_eq!(atlas.texture_infos().len(), 2);
+    let fallback_bytes = 3 * 3 * 4;
+    assert_eq!(tiles, baseline_tiles + fallback_bytes + 4 * 4 * 4);
     atlas.remove(&key);
     let (_, keys, pending_tiles) = atlas.memory_profile();
     assert_eq!(keys, 0);
     assert_eq!(pending_tiles, tiles);
     atlas.apply_pending_removals();
-    assert_eq!(atlas.memory_profile().2, baseline_tiles);
+    assert_eq!(atlas.memory_profile().2, baseline_tiles + fallback_bytes);
 }
 
 #[test]
@@ -596,11 +595,11 @@ fn image_atlas_insert_returns_tile_for_rgba_and_bgra() {
         rgba_tile.bounds.size,
         size(DevicePixels(1), DevicePixels(1))
     );
-    assert_eq!(
-        &atlas.pending_upload_bytes_for_test()[0..4],
-        &[30, 20, 10, 40]
-    );
-    let rgba_center_offset = (NOVA_ATLAS_SIZE.min(3) as usize + 1) * NOVA_ATLAS_BYTES_PER_PIXEL;
+    let padded_axis = 1 + 2 * rgba_tile.padding as usize;
+    let rgba_offset = padded_axis * padded_axis * NOVA_ATLAS_BYTES_PER_PIXEL;
+    let pixels = atlas.pending_upload_bytes_for_test();
+    assert_eq!(&pixels[rgba_offset..rgba_offset + 4], &[30, 20, 10, 40]);
+    let rgba_center_offset = rgba_offset + (padded_axis + 1) * NOVA_ATLAS_BYTES_PER_PIXEL;
     assert_eq!(
         &atlas.pending_upload_bytes_for_test()[rgba_center_offset..rgba_center_offset + 4],
         &[30, 20, 10, 40]
@@ -631,7 +630,7 @@ fn image_atlas_insert_returns_tile_for_rgba_and_bgra() {
         + (rgba_tile.padding as usize * 2))
         * (rgba_tile.bounds.size.height.0.max(1) as usize + (rgba_tile.padding as usize * 2))
         * NOVA_ATLAS_BYTES_PER_PIXEL;
-    let bgra_offset = padded_rgba_bytes;
+    let bgra_offset = rgba_offset + padded_rgba_bytes;
     assert_eq!(&pixels[bgra_offset..bgra_offset + 4], &[1, 2, 3, 4]);
 }
 
@@ -692,9 +691,10 @@ fn pending_atlas_upload_borrows_pixels_without_repeating_clean_upload() {
         .upload(
             |_| Ok(TextureId::from_parts(0, 0)),
             |writes| {
-                let [write] = writes else {
-                    panic!("expected exactly one atlas upload");
+                let [fallback, write] = writes else {
+                    panic!("expected one fallback and one image upload");
                 };
+                assert_eq!(fallback.descriptor.size.width(), 1 + tile.padding * 2);
                 let descriptor = write.descriptor;
                 let pixels = write.data;
                 assert_eq!(
@@ -770,13 +770,13 @@ fn pending_atlas_upload_updates_existing_tile_in_place() {
         })
         .expect("second update should succeed");
 
-    assert_eq!(atlas.pending_upload_count_for_test(), 1);
+    assert_eq!(atlas.pending_upload_count_for_test(), 2);
     frame_upload::queue::AtlasUpload::new(&atlas)
         .upload(
             |_| Ok(TextureId::from_parts(0, 0)),
             |writes| {
-                let [write] = writes else {
-                    panic!("expected one coalesced atlas upload");
+                let [_, write] = writes else {
+                    panic!("expected the fallback and one coalesced image upload");
                 };
                 let pixels = write.data;
                 assert!(

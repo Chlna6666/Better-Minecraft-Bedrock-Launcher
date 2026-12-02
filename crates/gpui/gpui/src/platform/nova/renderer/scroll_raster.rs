@@ -354,6 +354,7 @@ impl StaticStreams {
         }
         if !self.underlines.is_empty() {
             buffers.underline_buffer = upload!(underlines, &self.underlines, BufferUsage::STORAGE);
+            buffers.underline_capacity = self.underlines.len() / PACKED_UNDERLINE_BYTES;
         }
         if !self.mono.is_empty() {
             buffers.mono_sprite_buffer = upload!(mono, &self.mono, BufferUsage::STORAGE);
@@ -402,17 +403,7 @@ impl StaticStreams {
                 let (layout, mut entries) = match run.kind {
                     SourceKind::Quad => (renderer.quad_bind_group_layout, quad_resource_bindings(&buffers)),
                     SourceKind::Shadow => (renderer.shadow_bind_group_layout, shadow_resource_bindings(&buffers)),
-                    SourceKind::Underline => {
-                        let mut entries = underline_resource_bindings(&buffers);
-                        // The regular renderer uses a fixed maximum capacity;
-                        // this transient stream binds only its actual bytes.
-                        for entry in &mut entries {
-                            if entry.binding == 7 && let BindingResource::Buffer(binding) = &mut entry.resource {
-                                binding.size = self.underlines.len() as u64;
-                            }
-                        }
-                        (renderer.underline_bind_group_layout, entries)
-                    }
+                    SourceKind::Underline => (renderer.underline_bind_group_layout, underline_resource_bindings(&buffers)),
                     SourceKind::Mono(id) => (renderer.mono_sprite_bind_group_layout,
                         mono_atlas_resource_bindings(buffers, renderer.gpu_atlas_textures[&id].texture_view, renderer.atlas_sampler)),
                     SourceKind::Poly(id) => (renderer.poly_sprite_bind_group_layout,

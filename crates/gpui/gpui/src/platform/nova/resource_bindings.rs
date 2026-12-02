@@ -65,7 +65,7 @@ pub(super) fn backdrop_blur_pass_resource_bindings(
             resource: BindingResource::Buffer(BufferBinding {
                 buffer: buffers.backdrop_blur_pass_buffer,
                 offset: 0,
-                size: (MAX_BACKDROP_BLURS * 2 * BACKDROP_BLUR_PASS_BYTES) as u64,
+                size: (buffers.backdrop_blur_pass_capacity * BACKDROP_BLUR_PASS_BYTES) as u64,
                 stride: Some(BACKDROP_BLUR_PASS_BYTES as u32),
             }),
         },
@@ -111,7 +111,7 @@ pub(super) fn backdrop_blur_resource_bindings(
             resource: BindingResource::Buffer(BufferBinding {
                 buffer: buffers.backdrop_blur_buffer,
                 offset: 0,
-                size: (MAX_BACKDROP_BLURS * PACKED_BACKDROP_BLUR_BYTES) as u64,
+                size: (buffers.backdrop_blur_capacity * PACKED_BACKDROP_BLUR_BYTES) as u64,
                 stride: Some(PACKED_BACKDROP_BLUR_BYTES as u32),
             }),
         },

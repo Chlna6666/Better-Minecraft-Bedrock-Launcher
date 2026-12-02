@@ -81,19 +81,19 @@ impl BufferStream {
             ),
             Self::Underlines => (
                 buffers.underline_buffer,
-                MAX_UNDERLINES,
+                buffers.underline_capacity,
                 PACKED_UNDERLINE_BYTES,
                 MAX_UNDERLINES,
             ),
             Self::BlurPasses => (
                 buffers.backdrop_blur_pass_buffer,
-                MAX_BACKDROP_BLURS * 2,
+                buffers.backdrop_blur_pass_capacity,
                 BACKDROP_BLUR_PASS_BYTES,
                 MAX_BACKDROP_BLURS * 2,
             ),
             Self::BlurRecords => (
                 buffers.backdrop_blur_buffer,
-                MAX_BACKDROP_BLURS,
+                buffers.backdrop_blur_capacity,
                 PACKED_BACKDROP_BLUR_BYTES,
                 MAX_BACKDROP_BLURS,
             ),
@@ -132,9 +132,18 @@ impl BufferStream {
                 buffers.poly_sprite_buffer = buffer;
                 buffers.poly_sprite_capacity = capacity;
             }
-            Self::Underlines => buffers.underline_buffer = buffer,
-            Self::BlurPasses => buffers.backdrop_blur_pass_buffer = buffer,
-            Self::BlurRecords => buffers.backdrop_blur_buffer = buffer,
+            Self::Underlines => {
+                buffers.underline_buffer = buffer;
+                buffers.underline_capacity = capacity;
+            }
+            Self::BlurPasses => {
+                buffers.backdrop_blur_pass_buffer = buffer;
+                buffers.backdrop_blur_pass_capacity = capacity;
+            }
+            Self::BlurRecords => {
+                buffers.backdrop_blur_buffer = buffer;
+                buffers.backdrop_blur_capacity = capacity;
+            }
         }
     }
 }

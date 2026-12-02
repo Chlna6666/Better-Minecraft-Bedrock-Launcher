@@ -3,8 +3,7 @@ pub(super) const MAX_QUADS: usize = 8192;
 pub(super) const INITIAL_QUADS: usize = 1024;
 pub(super) const MAX_SHADOWS: usize = 4096;
 pub(super) const MAX_PATH_VERTICES: usize = 65_535;
-/// Initial per-frame path vertex capacity. Grows geometrically up to `MAX_PATH_VERTICES`.
-pub(super) const INITIAL_PATH_VERTICES: usize = 4095;
+pub(super) const INITIAL_PATH_VERTICES: usize = 6;
 pub(super) const MAX_PATH_SPRITES: usize = 4096;
 pub(super) const MAX_MONO_SPRITES: usize = 8192;
 pub(super) const MAX_POLY_SPRITES: usize = 4096;
@@ -22,6 +21,9 @@ pub(super) const INITIAL_SHADOWS: usize = 64;
 pub(super) const INITIAL_PATH_SPRITES: usize = 64;
 pub(super) const INITIAL_MONO_SPRITES: usize = 256;
 pub(super) const INITIAL_POLY_SPRITES: usize = 64;
+pub(super) const INITIAL_UNDERLINES: usize = 1;
+pub(super) const INITIAL_BLUR_PASSES: usize = 2;
+pub(super) const INITIAL_BLUR_RECORDS: usize = 1;
 pub(super) const INITIAL_ANIMATION_VALUES: usize = 64;
 // CPU-visible frame upload buffers are rewritten every frame. Keep one
 // buffer/bind-group slot per deferred submission so the CPU can upload the

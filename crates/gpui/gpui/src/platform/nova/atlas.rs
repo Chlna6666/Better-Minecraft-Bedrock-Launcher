@@ -14,14 +14,11 @@ pub(super) use super::queue::AtlasUploadStats;
 use super::queue::{PendingAtlasUpload, UploadArena};
 use super::atlas_encoding::{atlas_source_byte_len, encode_padded_atlas_upload};
 
-/// Small first-page size used by each atlas kind for fallback pixels and typical first-frame
-/// glyph/icon traffic. When this page fills, normal allocation keeps using 2048px pages.
+/// First-page size used when a format needs its fallback and initial tiles.
 pub(super) const NOVA_STARTUP_ATLAS_SIZE: u32 = 512;
 pub(super) const NOVA_DEFAULT_ATLAS_SIZE: u32 = 2048;
 pub(super) const NOVA_LARGE_IMAGE_ATLAS_SIZE: u32 = 4096;
 pub(super) const NOVA_MAX_ATLAS_SIZE: u32 = 16_384;
-#[cfg(test)]
-pub(super) const NOVA_ATLAS_SIZE: u32 = NOVA_DEFAULT_ATLAS_SIZE;
 pub(super) const NOVA_ATLAS_BYTES_PER_PIXEL: usize = 4;
 pub(super) const fn atlas_texture_format(kind: AtlasTextureKind) -> Format {
     match kind {
@@ -39,6 +36,7 @@ pub(super) const NOVA_ATLAS_TILE_PADDING: u32 = 1;
 pub(super) const NOVA_ATLAS_KIND_COUNT: usize = 4;
 const NOVA_DEDICATED_IMAGE_AXIS_THRESHOLD: u32 = 1536;
 const NOVA_DEDICATED_IMAGE_AREA_DIVISOR: u64 = 4;
+#[cfg(test)]
 pub(super) const NOVA_ATLAS_TEXTURE_KINDS: [AtlasTextureKind; NOVA_ATLAS_KIND_COUNT] = [
     AtlasTextureKind::Monochrome,
     AtlasTextureKind::Bgra,
@@ -210,7 +208,9 @@ impl NovaAtlas {
         )
     }
     pub(super) fn new() -> Self {
-        let state = NovaAtlasState::with_fallback_tiles();
+        let mut state = NovaAtlasState::default();
+        // The renderer starts with the BGRA binding shared by its frame slots.
+        state.initialize_fallback_tile(AtlasTextureKind::Bgra);
         Self {
             build_entries: Mutex::new(FxHashMap::default()),
             texture_set_generation: AtomicU64::new(state.texture_set_generation),
@@ -368,7 +368,7 @@ impl NovaAtlas {
                     next_tile_id,
                     ..Default::default()
                 };
-                state.initialize_fallback_tiles();
+                state.initialize_fallback_tile(AtlasTextureKind::Bgra);
                 state.placement_generation = placement_generation.wrapping_add(1);
                 // No per-identity proof survives a destructive reset.
                 state.scroll_damage_generation = previous_scroll_damage_generation.wrapping_add(1);
@@ -883,39 +883,30 @@ fn image_prefers_dedicated_texture(content_size: Size<DevicePixels>) -> bool {
 }
 
 impl NovaAtlasState {
-    fn with_fallback_tiles() -> Self {
-        let mut state = Self::default();
-        state.initialize_fallback_tiles();
-        state
-    }
-
-    fn initialize_fallback_tiles(&mut self) {
+    fn initialize_fallback_tile(&mut self, texture_kind: AtlasTextureKind) {
+        let index = atlas_kind_index(texture_kind);
+        if self.fallback_tiles[index].is_some() {
+            return;
+        }
+        // A format gets its compact shared page when it first needs a tile.
+        let list = &mut self.texture_lists[index];
+        if Self::push_texture_with_size(
+            texture_kind,
+            NOVA_STARTUP_ATLAS_SIZE,
+            NOVA_STARTUP_ATLAS_SIZE,
+            list,
+        )
+        .is_none()
+        {
+            return;
+        }
+        self.texture_set_generation = self.texture_set_generation.wrapping_add(1);
         let size = Size {
             width: DevicePixels(1),
             height: DevicePixels(1),
         };
-        for texture_kind in NOVA_ATLAS_TEXTURE_KINDS {
-            // A 1px fallback must not force a full 2048² allocation for every atlas kind before
-            // the first frame. Seed one compact page, then let ordinary allocations reuse it until
-            // full; the existing allocator still grows with 2048² pages afterwards.
-            let index = atlas_kind_index(texture_kind);
-            let startup_texture_created = {
-                let list = &mut self.texture_lists[index];
-                Self::push_texture_with_size(
-                    texture_kind,
-                    NOVA_STARTUP_ATLAS_SIZE,
-                    NOVA_STARTUP_ATLAS_SIZE,
-                    list,
-                )
-                .is_some()
-            };
-            if startup_texture_created {
-                self.texture_set_generation = self.texture_set_generation.wrapping_add(1);
-            }
-
-            let bytes = fallback_atlas_bytes(texture_kind);
-            self.fallback_tiles[index] = self.allocate_and_upload_kind(texture_kind, size, bytes);
-        }
+        let bytes = fallback_atlas_bytes(texture_kind);
+        self.fallback_tiles[index] = self.allocate_and_upload_kind(texture_kind, size, bytes);
     }
 
     pub(super) fn fallback_tile(&self, texture_kind: AtlasTextureKind) -> Option<AtlasTile> {
@@ -924,6 +915,7 @@ impl NovaAtlasState {
 
     #[cfg(test)]
     pub(super) fn disable_allocator_for_test(&mut self, texture_kind: AtlasTextureKind) {
+        self.initialize_fallback_tile(texture_kind);
         self.disabled_kinds.insert(texture_kind);
     }
 
@@ -933,8 +925,9 @@ impl NovaAtlasState {
         size: Size<DevicePixels>,
         pixels: TilePixels<'_>,
     ) -> Option<AtlasTile> {
+        let texture_kind = key.texture_kind();
+        self.initialize_fallback_tile(texture_kind);
         let Some(tile) = self.allocate_and_upload(&key, size, pixels) else {
-            let texture_kind = key.texture_kind();
             if self.full_kinds_logged.insert(texture_kind) {
                 log::warn!(
                     concat!(
@@ -962,7 +955,7 @@ impl NovaAtlasState {
         self.allocate_and_upload_kind_with_placement(key.texture_kind(), size, pixels, dedicated)
     }
 
-    fn allocate_and_upload_kind(
+    pub(super) fn allocate_and_upload_kind(
         &mut self,
         texture_kind: AtlasTextureKind,
         size: Size<DevicePixels>,
@@ -1242,7 +1235,8 @@ mod tests {
         }).expect("glyph batch");
         assert_eq!(builds, 4);
         assert!(tiles.iter().all(Option::is_some));
-        assert_eq!(atlas.pending_upload_count_for_test(), 4);
+        // The first monochrome batch also uploads its format's fallback tile.
+        assert_eq!(atlas.pending_upload_count_for_test(), 5);
         let repeated = atlas.ensure_glyphs_with(&params, &mut |_| {
             anyhow::bail!("resident glyph must not rebuild")
         }).expect("resident batch");
@@ -1251,7 +1245,7 @@ mod tests {
         let mut looked_up = [None; 4];
         atlas.lookup_glyphs(&keys, &mut looked_up);
         assert_eq!(looked_up, [tiles[3], None, tiles[0], tiles[3]]);
-        assert_eq!(atlas.pending_upload_count_for_test(), 4);
+        assert_eq!(atlas.pending_upload_count_for_test(), 5);
     }
 
     #[test]

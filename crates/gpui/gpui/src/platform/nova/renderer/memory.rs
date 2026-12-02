@@ -114,9 +114,9 @@ impl FrameResourceBuffers {
             self.path_sprite_capacity * PACKED_PATH_SPRITE_BYTES,
             self.mono_sprite_capacity * PACKED_MONO_SPRITE_BYTES,
             self.poly_sprite_capacity * PACKED_POLY_SPRITE_BYTES,
-            MAX_UNDERLINES * PACKED_UNDERLINE_BYTES,
-            MAX_BACKDROP_BLURS * 2 * BACKDROP_BLUR_PASS_BYTES,
-            MAX_BACKDROP_BLURS * PACKED_BACKDROP_BLUR_BYTES,
+            self.underline_capacity * PACKED_UNDERLINE_BYTES,
+            self.backdrop_blur_pass_capacity * BACKDROP_BLUR_PASS_BYTES,
+            self.backdrop_blur_capacity * PACKED_BACKDROP_BLUR_BYTES,
             self.animation_value_capacity * PACKED_ANIMATION_VALUE_BYTES,
         ]
     }

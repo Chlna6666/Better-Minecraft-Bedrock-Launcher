@@ -10,32 +10,19 @@ pub(super) fn verify_atlas_compaction<D>(
 {
     for kind in [AtlasTextureKind::Monochrome, AtlasTextureKind::Bgra] {
         let atlas = NovaAtlas::new();
-        *atlas.state.lock().expect("atlas") = NovaAtlasState::default();
-        let key = AtlasKey::Glyph(RenderGlyphParams {
-            font_id: FontId(1),
-            glyph_id: GlyphId(2),
-            font_size: px(14.0),
-            subpixel_variant: Point { x: 0, y: 0 },
-            scale_factor: 1.0,
-            grayscale_antialiasing: true,
-            is_emoji: kind == AtlasTextureKind::Bgra,
-            is_cjk: false,
-        });
-        assert_eq!(key.texture_kind(), kind);
         let pixels = if kind == AtlasTextureKind::Monochrome {
             vec![255; 256]
         } else {
             [20, 40, 80, 255].repeat(256)
         };
-        let old = atlas
-            .ensure_tile_with(key, &mut || {
-                Ok(Some((
-                    size(DevicePixels(16), DevicePixels(16)),
-                    Cow::Borrowed(&pixels),
-                )))
-            })
-            .expect("fixture allocation")
-            .expect("tile");
+        let old = {
+            // Create a sparse growth page directly to exercise GPU relocation.
+            let mut state = atlas.state.lock().expect("atlas");
+            *state = NovaAtlasState::default();
+            state
+                .allocate_and_upload_kind(kind, size(DevicePixels(16), DevicePixels(16)), &pixels)
+                .expect("tile")
+        };
         let descriptor = || AtlasResourceDescriptor {
             mono_sprite_bind_group_layout: resources.mono_sprite_bind_group_layout,
             poly_sprite_bind_group_layout: resources.poly_sprite_bind_group_layout,

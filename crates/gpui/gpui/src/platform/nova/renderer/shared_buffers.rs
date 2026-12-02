@@ -49,7 +49,10 @@ impl NovaRenderer {
         let (buffer, capacity, stride, hard_limit) =
             stream.allocation(self.frame_resources[slot].buffers);
         let required = stream_byte_len(&self.frame_upload, stream).div_ceil(stride);
-        let next_capacity = buffer_capacity::next_capacity(capacity, required, hard_limit)?;
+        let mut next_capacity = buffer_capacity::next_capacity(capacity, required, hard_limit)?;
+        if stream == BufferStream::PathVertices {
+            next_capacity = next_capacity.next_multiple_of(3);
+        }
         let shareable = self.retained_upload.stream_shareable(stream);
         let (_, _, dirty) = self.retained_upload.stream_state(slot, stream);
         let mut protected = false;
