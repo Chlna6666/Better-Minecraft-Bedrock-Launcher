@@ -165,7 +165,7 @@ pub(crate) use lifecycle::{
 pub use open::DEFAULT_WINDOW_SIZE;
 pub use options::*;
 pub(crate) use paint::GlyphPaintRequest;
-pub use paint::{PaintQuad, fill, outline, quad};
+pub use paint::{GlyphTransform, PaintQuad, ShapedGlyphPaint, fill, outline, quad};
 pub use paint_resources::{ImagePaintProgress, ImagePaintRequest, ImageSampling};
 pub use prompts::*;
 pub use state::{DispatchEventResult, Window};

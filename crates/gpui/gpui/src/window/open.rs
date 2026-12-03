@@ -496,6 +496,7 @@ impl Window {
             display_id,
             sprite_atlas,
             text_system,
+            glyph_executor: cx.background_executor().clone(),
             text_rendering_mode: cx.text_rendering_mode_cell(),
             default_text_style: cx.default_text_style.clone(),
             image_pipeline_config,
