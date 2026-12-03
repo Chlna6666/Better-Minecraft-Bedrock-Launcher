@@ -15,7 +15,7 @@ pub(super) fn verify_pixels<D>(
         ..Default::default()
     };
     let frame = resources.frame_resources[0];
-    let pipelines = resources.pipelines.alpha;
+    let pipelines = resources.pipelines.opaque;
     let mut bytes = Vec::new();
     write_quad(
         &mut bytes,
@@ -106,10 +106,14 @@ pub(super) fn verify_quad_clipping<D>(
     D: ResourceDevice + PresentationDevice + TextureTransferDevice,
 {
     let frame = resources.frame_resources[0];
-    let pipelines = resources.pipelines.alpha;
+    let pipelines = resources.pipelines.opaque;
     let quad_bounds = bounds(point(px(0.), px(0.)), size(px(16.), px(16.))).scale(1.);
     for pipeline in [pipelines.solid_quads, pipelines.quads] {
-        for mask_x in [4.25, 20.] {
+        for (mask_x, color, interior) in [
+            (4.25, crate::rgb(0xff0000), [0, 0, 255, 255]),
+            (4.25, crate::rgba(0xff000080), [0, 0, 128, 255]),
+            (20., crate::rgb(0xff0000), [0, 0, 255, 255]),
+        ] {
             let mask = bounds(point(px(mask_x), px(4.25)), size(px(7.5), px(7.5))).scale(1.);
             let mut bytes = Vec::new();
             write_quad(
@@ -117,7 +121,7 @@ pub(super) fn verify_quad_clipping<D>(
                 &Quad {
                     bounds: quad_bounds,
                     content_mask: crate::ContentMask::new(mask),
-                    background: crate::rgb(0xff0000).into(),
+                    background: color.into(),
                     ..Default::default()
                 },
             );
@@ -137,11 +141,7 @@ pub(super) fn verify_quad_clipping<D>(
                     let visible = mask_x < 16. && (4..12).contains(&x) && (4..12).contains(&y);
                     assert_eq!(
                         pixel(&pixels, x, y),
-                        if visible {
-                            [0, 0, 255, 255]
-                        } else {
-                            [0, 0, 0, 255]
-                        },
+                        if visible { interior } else { [0, 0, 0, 255] },
                         "quad mask at ({x}, {y})"
                     );
                 }

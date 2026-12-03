@@ -38,7 +38,7 @@ pub(super) fn verify<D: gfx_core::Device + TextureTransferDevice>(
         color_target(device, config.size),
     ];
     let draws = [0, 1].map(|index| Draw {
-        pipeline: resources[index].pipelines.alpha.underlines,
+        pipeline: resources[index].pipelines.opaque.underlines,
         bind_group: resources[index].frame_resources[0]
             .bind_groups
             .underline_bind_group,

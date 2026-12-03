@@ -28,6 +28,7 @@ pub(super) fn encode_images(upload: &mut FrameUpload, sprites: &[PolychromeSprit
 
 fn image(edge: f32) -> PolychromeSprite {
     PolychromeSprite {
+        transformation: Default::default(),
         order: 0,
         sampling: 0,
         animation_id: None,
@@ -137,7 +138,7 @@ fn image_specialization_preserves_merging_across_culled_batches() {
         encode_clipped_draw_commands(
             &upload,
             &pipelines,
-            pipelines.alpha,
+            pipelines.opaque,
             bind,
             bind,
             bind,
@@ -162,9 +163,9 @@ fn image_specialization_preserves_merging_across_culled_batches() {
         assert_eq!(
             draw.pipeline,
             if flags == [true, true] {
-                pipelines.alpha.poly_sprites_color
+                pipelines.opaque.poly_sprites_color
             } else {
-                pipelines.alpha.poly_sprites
+                pipelines.opaque.poly_sprites
             }
         );
     }

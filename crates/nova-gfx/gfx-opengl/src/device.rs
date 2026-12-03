@@ -203,14 +203,41 @@ impl OpenGlDevice {
         window_handle: RawWindowHandle,
     ) -> Result<Self> {
         #[cfg(target_os = "windows")]
-        let bootstrap = crate::bootstrap::Bootstrap::new()?;
-        #[cfg(target_os = "windows")]
-        let window_handle = {
+        {
+            if !matches!(display_handle, RawDisplayHandle::Windows(_)) {
+                return Err(Error::InvalidInput("WGL requires a Windows display".into()));
+            }
             if !matches!(window_handle, RawWindowHandle::Win32(_)) {
                 return Err(Error::InvalidInput("WGL requires a Win32 window".into()));
             }
-            bootstrap.window_handle()?
-        };
+            Self::new_wgl(desc)
+        }
+        #[cfg(target_os = "linux")]
+        // SAFETY: forwarded native handle and display lifetime requirements.
+        unsafe {
+            Self::initialize(desc, display_handle, window_handle)
+        }
+    }
+
+    /// Opens a WGL device using its own hidden bootstrap window.
+    ///
+    /// # Errors
+    /// Returns native initialization errors or missing OpenGL 4.5 capabilities.
+    #[cfg(target_os = "windows")]
+    pub fn new_wgl(desc: &DeviceDescriptor) -> Result<Self> {
+        let bootstrap = crate::bootstrap::Bootstrap::new()?;
+        let window = bootstrap.window_handle()?;
+        let display = RawDisplayHandle::Windows(raw_window_handle::WindowsDisplayHandle::new());
+        // SAFETY: the device owns the bootstrap HWND and its DC for the entire WGL lifetime.
+        unsafe { Self::initialize(desc, display, window, bootstrap) }
+    }
+
+    unsafe fn initialize(
+        desc: &DeviceDescriptor,
+        display_handle: RawDisplayHandle,
+        window_handle: RawWindowHandle,
+        #[cfg(target_os = "windows")] bootstrap: crate::bootstrap::Bootstrap,
+    ) -> Result<Self> {
         #[cfg(windows)]
         let preference = DisplayApiPreference::Wgl(Some(window_handle));
         #[cfg(target_os = "linux")]

@@ -9,6 +9,7 @@ struct PolychromeSprite {
     content_mask: ContentMask,
     corner_radii: Corners,
     tile: AtlasTile,
+    transformation: TransformationMatrix,
 }
 @group(0) @binding(9) var<storage, read> b_poly_sprites: array<PolychromeSprite>;
 

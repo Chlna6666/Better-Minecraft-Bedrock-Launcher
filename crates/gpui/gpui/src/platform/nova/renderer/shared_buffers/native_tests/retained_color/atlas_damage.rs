@@ -43,6 +43,7 @@ fn page(tiles: &[crate::AtlasTile], depth: usize) -> Arc<crate::window::Paint> {
         );
         begin_capture(&mut painter, region, children[index]);
         painter.insert_primitive(crate::PolychromeSprite {
+            transformation: Default::default(),
             order: 0,
             sampling: 0,
             grayscale: false,

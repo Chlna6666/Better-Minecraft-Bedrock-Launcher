@@ -316,7 +316,7 @@ impl StaticStreams {
             PrimitiveRef::MonochromeSprite(s) if s.tile.texture_id.kind == AtlasTextureKind::Monochrome
                 || (self.root_lcd && s.tile.texture_id.kind == AtlasTextureKind::Subpixel) =>
                 append!(mono, PACKED_MONO_SPRITE_BYTES, MAX_MONO_SPRITES, write_monochrome_sprite, s, SourceKind::Mono(s.tile.texture_id)),
-            PrimitiveRef::PolychromeSprite(s) if s.sampling != 2 &&
+            PrimitiveRef::PolychromeSprite(s) if s.sampling < 2 &&
                 matches!(s.tile.texture_id.kind, AtlasTextureKind::Bgra | AtlasTextureKind::Rgba) =>
                 append!(poly, PACKED_POLY_SPRITE_BYTES, MAX_POLY_SPRITES, write_polychrome_sprite, s, SourceKind::Poly(s.tile.texture_id)),
             _ => return None,
@@ -749,6 +749,7 @@ impl CompositeRecord {
             crate::size(ScaledPixels(self.raster.extent.width() as f32), ScaledPixels(self.raster.extent.height() as f32)));
         let start = bytes.len();
         write_polychrome_sprite(bytes, &PolychromeSprite {
+            transformation: Default::default(),
             order: 0, bounds, content_mask: ContentMask::new(bounds),
             corner_radii: Default::default(), grayscale: false, opacity: 1., sampling: 2, animation_id: None,
             tile: AtlasTile { texture_id: AtlasTextureId { index: u32::MAX, kind: AtlasTextureKind::Bgra },
@@ -1405,7 +1406,7 @@ impl NovaRenderer {
                                 background.is_none(), [raster.origin.x as f32 - region.x as f32, raster.origin.y as f32 - region.y as f32]);
                             let (global_buffer, global_offset) = projection.push(device, &mut resources, &globals)?;
                             let buffers = FrameResourceBuffers { global_buffer, ..source_buffers };
-                            let blend = if background.is_some() { self.pipelines.alpha } else { self.pipelines.premultiplied };
+                            let blend = if background.is_some() { self.pipelines.opaque } else { self.pipelines.transparent };
                             let mut commands = streams.commands(self, device, &mut resources, buffers, global_offset, blend, &[], None)?;
                             if paged {
                                 for command in &mut commands {
@@ -1608,7 +1609,7 @@ impl NovaRenderer {
             };
             let tile_buffers = FrameResourceBuffers { animation_value_buffer: placement_buffer,
                 animation_value_capacity: MAX_TILES, ..buffers };
-            let pipeline = if premultiplied { self.pipelines.premultiplied.poly_sprites } else { self.pipelines.alpha.poly_sprites };
+            let pipeline = if premultiplied { self.pipelines.transparent.poly_sprites } else { self.pipelines.opaque.poly_sprites };
             // Resolve live sampling leases before testing command identity.
             // An evicted/recreated view cannot reuse a stale descriptor ID.
             let mut tiles = Vec::with_capacity(reads.len());
@@ -1655,7 +1656,7 @@ impl NovaRenderer {
             let root_buffers = outside.streams.upload(device, &mut resources, buffers,
                 &pack_text_raster_params(&self.rendering_parameters), Some((&mut composite_slot.outside, unchanged)))?;
             composite_slot.outside.root = Arc::downgrade(&outside);
-            let blend = if premultiplied { self.pipelines.premultiplied } else { self.pipelines.alpha };
+            let blend = if premultiplied { self.pipelines.transparent } else { self.pipelines.opaque };
             let mut resident = std::mem::take(&mut composite_slot.outside.bindings);
             let root_commands = outside.streams.commands(self, device, &mut resources, root_buffers, 0, blend, &extension_steps, Some(&mut resident));
             self.scroll_composite_slots[slot].outside.bindings = resident;

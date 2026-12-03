@@ -176,7 +176,7 @@ fn target(renderer: &NovaRenderer) -> (TextureId, TextureViewId) {
 
 fn quad_step(renderer: &NovaRenderer) -> DrawCommand {
     DrawCommand {
-        pipeline: renderer.pipelines.alpha.quads,
+        pipeline: renderer.pipelines.opaque.quads,
         bind_groups: bind_group_list([renderer.quad_bind_group]),
         vertex_count: 4,
         instance_count: 1,

@@ -940,6 +940,7 @@ fn path_sprite_packer_matches_shader_storage_stride() {
 #[test]
 fn polychrome_sprite_packer_matches_shader_storage_stride() {
     let sprite = PolychromeSprite {
+        transformation: Default::default(),
         order: 0,
         sampling: 0,
         grayscale: false,
@@ -1614,7 +1615,7 @@ fn draw_steps_preserve_supported_batch_order_and_resources() {
         .batches
         .push(UploadedBatch::BackdropBlurs { first: 0, count: 1 });
     let pipelines = test_pipelines();
-    let blend_pipelines = pipelines.alpha;
+    let blend_pipelines = pipelines.opaque;
     let quad_set = test_bind_group_id(10);
     let shadow_set = test_bind_group_id(11);
     let path_set = test_bind_group_id(12);
@@ -1803,7 +1804,7 @@ fn draw_steps_merge_adjacent_compatible_draw_batches() {
     });
 
     let pipelines = test_pipelines();
-    let blend_pipelines = pipelines.alpha;
+    let blend_pipelines = pipelines.opaque;
     let quad_set = test_bind_group_id(10);
     let mono_set = test_bind_group_id(11);
 
@@ -1858,7 +1859,7 @@ fn draw_steps_merge_adjacent_compatible_draw_batches() {
 fn draw_steps_emit_zero_instance_clear_step_when_scene_is_empty() {
     let upload = FrameUpload::default();
     let pipelines = test_pipelines();
-    let blend_pipelines = pipelines.premultiplied;
+    let blend_pipelines = pipelines.transparent;
     let quad_set = test_bind_group_id(10);
 
     let steps = encode_draw_commands(
@@ -1909,7 +1910,7 @@ fn backdrop_blur_source_steps_stop_at_first_blur_batch() {
         count: 1,
     });
     let pipelines = test_pipelines();
-    let blend_pipelines = pipelines.alpha;
+    let blend_pipelines = pipelines.opaque;
     let quad_set = test_bind_group_id(10);
 
     let steps = encode_draw_commands(
@@ -1964,7 +1965,7 @@ fn present_draw_steps_continue_after_backdrop_blur_batch() {
         count: 1,
     });
     let pipelines = test_pipelines();
-    let blend_pipelines = pipelines.alpha;
+    let blend_pipelines = pipelines.opaque;
 
     let steps = encode_draw_commands(
         &upload,
@@ -3888,8 +3889,8 @@ fn test_blend_pipelines(base: u32) -> BlendPipelines {
 fn test_pipelines() -> Pipelines {
     Pipelines {
         filter_render_pass: RenderPassId::from_parts(1, 1),
-        alpha: test_blend_pipelines(0),
-        premultiplied: test_blend_pipelines(100),
+        opaque: test_blend_pipelines(0),
+        transparent: test_blend_pipelines(100),
         path_rasterization: test_render_pipeline_id(4),
         paths: test_render_pipeline_id(5),
         backdrop_blur_downsample: test_render_pipeline_id(6),

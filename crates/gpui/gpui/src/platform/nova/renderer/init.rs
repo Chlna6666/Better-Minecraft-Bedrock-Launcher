@@ -138,13 +138,18 @@ impl NovaRenderer {
                 let device_started_at = Instant::now();
                 // HandleError may come from a raw-window-handle build
                 // without std. Translate at the native renderer boundary.
+                #[cfg(target_os = "linux")]
                 let display = window.display_handle()
                     .map_err(|error| anyhow::anyhow!("getting OpenGL display handle: {error:?}"))?
                     .as_raw();
+                #[cfg(target_os = "linux")]
                 let window_handle = window.window_handle()
                     .map_err(|error| anyhow::anyhow!("getting OpenGL window handle: {error:?}"))?
                     .as_raw();
+                #[cfg(target_os = "linux")]
                 let backend = shared_opengl_device(renderer_options, display, window_handle)?;
+                #[cfg(target_os = "windows")]
+                let backend = shared_device(RendererBackend::NovaOpenGl, renderer_options)?;
                 let mut backend_guard = lock_backend(&backend);
                 let device = match &mut *backend_guard {
                     NovaBackend::OpenGl(device) => device,
@@ -169,7 +174,10 @@ impl NovaRenderer {
                         adapter_name: renderer_options.adapter_name.clone(),
                         power_preference: power_preference(renderer_options),
                         pipeline_cache_dir: renderer_options.pipeline_cache_dir.clone(),
+                        #[cfg(target_os = "linux")]
                         native_display: Some(display),
+                        #[cfg(target_os = "windows")]
+                        native_display: None,
                     },
                     surface_config.format,
                     || {

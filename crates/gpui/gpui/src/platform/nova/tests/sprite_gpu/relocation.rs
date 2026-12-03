@@ -72,6 +72,7 @@ pub(super) fn verify_atlas_compaction<D>(
             });
         } else {
             scene.insert_primitive(PolychromeSprite {
+                transformation: Default::default(),
                 order: 0,
                 sampling: 0,
                 grayscale: false,
@@ -158,7 +159,7 @@ pub(super) fn verify_atlas_compaction<D>(
             (
                 resources.frame_resources[0].buffers.mono_sprite_buffer,
                 &mono_bytes,
-                resources.pipelines.alpha.mono_sprites,
+                resources.pipelines.opaque.mono_sprites,
                 destination.mono_bind_groups[0],
             )
         } else {
@@ -168,7 +169,7 @@ pub(super) fn verify_atlas_compaction<D>(
             (
                 resources.frame_resources[0].buffers.poly_sprite_buffer,
                 &upload.poly_sprites,
-                resources.pipelines.alpha.poly_sprites,
+                resources.pipelines.opaque.poly_sprites,
                 destination.poly_bind_groups[0],
             )
         };

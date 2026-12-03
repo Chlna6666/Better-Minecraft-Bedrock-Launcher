@@ -50,7 +50,7 @@ pub(super) fn verify<D: gfx_core::Device + TextureTransferDevice>(
                         device,
                         &resources[index],
                         Draw {
-                            pipeline: resources[index].pipelines.alpha.shadows,
+                            pipeline: resources[index].pipelines.opaque.shadows,
                             bind_group: resources[index].frame_resources[0]
                                 .bind_groups
                                 .shadow_bind_group,
@@ -84,7 +84,7 @@ pub(super) fn verify<D: gfx_core::Device + TextureTransferDevice>(
     }
     println!("Gaussian shadow comparison: 45 cases, maximum channel error={maximum_error}/255");
     let draws = [0, 1].map(|index| Draw {
-        pipeline: resources[index].pipelines.alpha.shadows,
+        pipeline: resources[index].pipelines.opaque.shadows,
         bind_group: resources[index].frame_resources[0]
             .bind_groups
             .shadow_bind_group,

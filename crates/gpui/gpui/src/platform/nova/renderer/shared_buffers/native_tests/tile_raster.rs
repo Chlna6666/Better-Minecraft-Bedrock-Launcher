@@ -248,6 +248,7 @@ fn verify(backend: RendererBackend) {
             crate::size(crate::ScaledPixels(16.), crate::ScaledPixels(16.)),
         );
         composite.insert_primitive(PolychromeSprite {
+            transformation: Default::default(),
             order: 0,
             bounds,
             content_mask: crate::ContentMask::new(bounds),
@@ -280,8 +281,8 @@ fn verify(backend: RendererBackend) {
             entries: poly_atlas_resource_bindings(buffers, resident.1, renderer.atlas_sampler),
         }).expect("resident tile binding");
         for pipeline in [
-            renderer.pipelines.premultiplied.poly_sprites,
-            renderer.pipelines.premultiplied.poly_sprites_color,
+            renderer.pipelines.transparent.poly_sprites,
+            renderer.pipelines.transparent.poly_sprites_color,
         ] {
             let steps = [RenderCommand::Draw(DrawCommand {
                 pipeline,

@@ -43,7 +43,7 @@ pub(super) fn verify<D: gfx_core::Device + TextureTransferDevice>(
             atlas
         });
         let base_draws = [0, 1].map(|i| Draw {
-            pipeline: resources[i].pipelines.alpha.poly_sprites,
+            pipeline: resources[i].pipelines.opaque.poly_sprites,
             bind_group: atlases[i].poly_bind_groups[0],
             target: targets[i].1,
         });
@@ -93,7 +93,7 @@ pub(super) fn verify<D: gfx_core::Device + TextureTransferDevice>(
             }
             let mut draws = base_draws;
             if color_only {
-                draws[1].pipeline = resources[1].pipelines.alpha.poly_sprites_color;
+                draws[1].pipeline = resources[1].pipelines.opaque.poly_sprites_color;
             }
             let pixels = std::array::from_fn::<_, 2, _>(|i| {
                 comparison::render(device, &resources[i], draws[i], None);
@@ -128,6 +128,7 @@ pub(super) fn verify<D: gfx_core::Device + TextureTransferDevice>(
 fn image(edge: f32, grayscale: bool) -> PolychromeSprite {
     let area = bounds(point(px(8.25), px(12.25)), size(px(edge), px(edge))).scale(1.);
     PolychromeSprite {
+        transformation: Default::default(),
         order: 0,
         animation_id: None,
         sampling: 0,

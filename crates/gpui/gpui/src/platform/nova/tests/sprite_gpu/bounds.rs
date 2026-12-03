@@ -68,7 +68,7 @@ pub(super) fn verify<D>(
     encode_clipped_draw_commands(
         &upload,
         &resources.pipelines,
-        resources.pipelines.alpha,
+        resources.pipelines.opaque,
         frame.bind_groups.quad_bind_group,
         frame.bind_groups.shadow_bind_group,
         frame.path_bind_group,

@@ -751,9 +751,9 @@ impl NovaRenderer {
 
     fn current_blend_pipelines(&self) -> BlendPipelines {
         if self.surface_alpha.outputs_premultiplied_alpha() {
-            self.pipelines.premultiplied
+            self.pipelines.transparent
         } else {
-            self.pipelines.alpha
+            self.pipelines.opaque
         }
     }
 

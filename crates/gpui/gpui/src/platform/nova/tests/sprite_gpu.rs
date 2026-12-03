@@ -75,8 +75,14 @@ where
     verify_r8_transfers(device);
     relocation::verify_texture_copies(device);
     let config = SurfaceConfig::new(16, 16, Format::Bgra8Unorm).expect("config");
+    let pipeline_count = device.resource_stats().render_pipelines;
     let core = create_renderer_core(device, config, "sprite hardware gate", shaders.clone())
         .expect("production core");
+    assert_eq!(
+        device.resource_stats().render_pipelines - pipeline_count,
+        15,
+        "the Windows core shares its eight ordinary blend pipelines and keeps both LCD variants"
+    );
     let resources = create_renderer_resources(device, config, "sprite hardware gate", &core)
         .expect("production resources");
     let (target, view) = color_target(device, config.size);
@@ -105,7 +111,8 @@ where
         };
         let atlas = atlas_texture(device, &resources, kind);
         relocation::compact_heap(device, fragmented);
-        for sampling in [0, 1] {
+        let samplings: &[u32] = if kind == AtlasTextureKind::Subpixel { &[0, 1] } else { &[0, 1, 3] };
+        for &sampling in samplings {
             let (pipeline, set) = upload_sprite(
                 device,
                 &resources,
@@ -152,13 +159,20 @@ where
             } else {
                 [0, 0, 255, 255]
             };
-            // Stay away from tile edges: this tests atlas coordinates, not filter edge coverage.
-            for y in 4..12 {
-                for x in 4..12 {
+            // A rotated, half-size glyph covers [4, 12) on each axis, then the clip
+            // removes its first two columns. Both paths sample the original atlas tile.
+            let domain = if sampling == 3 { 0..16 } else { 4..12 };
+            for y in domain.clone() {
+                for x in domain.clone() {
+                    let pixel = if sampling == 3 && !((6..12).contains(&x) && (4..12).contains(&y)) {
+                        [0, 0, 0, 255]
+                    } else {
+                        expected
+                    };
                     let offset = y * pixels.bytes_per_row as usize + x * 4;
                     assert_eq!(
                         &pixels.bytes[offset..offset + 4],
-                        &expected,
+                        &pixel,
                         "{kind:?} sampling={sampling} at ({x},{y})"
                     );
                 }
@@ -365,10 +379,19 @@ fn upload_sprite<D: ResourceDevice>(
 ) -> (RenderPipelineId, BindGroupId) {
     let (kind, color) = appearance;
     let bounds = bounds(point(px(0.0), px(0.0)), size(px(16.0), px(16.0))).scale(1.0);
-    let mask = crate::ContentMask {
-        bounds,
-        corner_bounds: bounds,
-        ..Default::default()
+    let clip = if sampling == 3 {
+        Bounds::new(point(px(6.0), px(0.0)), size(px(10.0), px(16.0))).scale(1.0)
+    } else {
+        bounds
+    };
+    let mask = crate::ContentMask::new(clip);
+    let transformation = if sampling == 3 {
+        crate::TransformationMatrix {
+            rotation_scale: [[0.0, -0.5], [0.5, 0.0]],
+            translation: [0.75, 0.25],
+        }
+    } else {
+        Default::default()
     };
     let tile = AtlasTile {
         texture_id: AtlasTextureId { index: 1, kind },
@@ -376,7 +399,7 @@ fn upload_sprite<D: ResourceDevice>(
         ..test_atlas_tile()
     };
     let buffers = resources.frame_resources[0].buffers;
-    let pipelines = resources.pipelines.alpha;
+    let pipelines = resources.pipelines.opaque;
     let mut bytes = Vec::new();
     if matches!(
         kind,
@@ -386,13 +409,13 @@ fn upload_sprite<D: ResourceDevice>(
             &mut bytes,
             &MonochromeSprite {
                 order: 0,
-                pad: 0,
+                pad: if sampling == 3 { crate::MonochromeSpriteSampling::TransformedGlyph as u32 } else { 0 },
                 animation_id: None,
                 bounds,
                 content_mask: mask,
                 color,
                 tile,
-                transformation: Default::default(),
+                transformation,
             },
         );
         device
@@ -410,6 +433,7 @@ fn upload_sprite<D: ResourceDevice>(
         write_polychrome_sprite(
             &mut bytes,
             &PolychromeSprite {
+                transformation,
                 order: 0,
                 sampling,
                 grayscale: false,

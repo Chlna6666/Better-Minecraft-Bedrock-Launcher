@@ -9,9 +9,6 @@ impl NovaRenderer {
     /// retained, so regular window initialization can retry an unfinished preparation.
     #[cfg(target_os = "windows")]
     pub(crate) fn prepare_renderer(options: &RendererOptions) -> Result<()> {
-        if options.backend == RendererBackend::NovaOpenGl {
-            return Ok(());
-        }
         let started_at = Instant::now();
         let backend = shared_device(options.backend, options)?;
         let device_elapsed = started_at.elapsed();
@@ -28,6 +25,17 @@ impl NovaRenderer {
         };
         let core_started_at = Instant::now();
         match &mut *backend {
+            #[cfg(feature = "nova-gfx-opengl")]
+            NovaBackend::OpenGl(device) => {
+                shared_renderer_core(key, config.format, || {
+                    create_renderer_core(
+                        device,
+                        config,
+                        "gpui nova opengl",
+                        cached_opengl_shader_binaries()?,
+                    )
+                })?;
+            }
             #[cfg(feature = "nova-gfx-dx11")]
             NovaBackend::Dx11(device) => {
                 shared_renderer_core(key, config.format, || {
@@ -61,6 +69,7 @@ impl NovaRenderer {
                     )
                 })?;
             }
+            #[allow(unreachable_patterns)]
             _ => anyhow::bail!("{} cannot prepare a Windows renderer", options.backend),
         }
         log::info!(
