@@ -318,8 +318,6 @@ pub(super) fn cached_vulkan_shader_binaries() -> Result<ShaderBinaries> {
 }
 pub(super) struct BlendPipelineDescriptor<'a> {
     pub(super) label: &'a str,
-    pub(super) suffix: &'a str,
-    pub(super) blend_mode: BlendMode,
     pub(super) size: Extent2d,
     pub(super) color_format: Format,
     pub(super) render_pass: RenderPassId,

@@ -251,6 +251,7 @@ fn merged_glyph_batches_keep_animation_and_transform_uncullable() {
 fn relocated_sprite_draws_keep_independent_bounds_and_merge_coverage() {
     let source = glyph(4., crate::MonochromeSpriteSampling::Glyph);
     let sprite = |x, id, animation_id| crate::PolychromeSprite {
+        transformation: Default::default(),
         order: 0,
         sampling: 0,
         grayscale: false,

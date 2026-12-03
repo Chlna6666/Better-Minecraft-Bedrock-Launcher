@@ -321,6 +321,7 @@ pub(super) fn write_polychrome_sprite(bytes: &mut Vec<u8>, sprite: &PolychromeSp
     write_content_mask(bytes, &sprite.content_mask);
     write_corners(bytes, &sprite.corner_radii);
     write_atlas_tile(bytes, &sprite.tile);
+    write_transformation(bytes, &sprite.transformation);
 }
 
 pub(super) fn write_underline(bytes: &mut Vec<u8>, underline: &Underline) {

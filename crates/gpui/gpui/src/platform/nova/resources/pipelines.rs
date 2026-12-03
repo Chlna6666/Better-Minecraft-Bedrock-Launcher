@@ -21,85 +21,54 @@ where
             format: surface_config.format,
         }],
         depth_attachment: None,
-            sample_count: 1,
-            resolve_target: None,
-        })?;
-    let alpha = create_blend_pipelines(
-        device,
-        BlendPipelineDescriptor {
-            label,
-            suffix: "alpha",
-            blend_mode: BlendMode::Alpha,
-            size: surface_config.size,
-            color_format: surface_config.format,
-            render_pass,
-            quad_pipeline_layout: layouts.quad_pipeline_layout,
-            shadow_pipeline_layout: layouts.shadow_pipeline_layout,
-            mono_pipeline_layout: layouts.mono_pipeline_layout,
-            poly_pipeline_layout: layouts.poly_pipeline_layout,
-            underline_pipeline_layout: layouts.underline_pipeline_layout,
-            backdrop_blur_pipeline_layout: layouts.backdrop_blur_pipeline_layout,
-            solid_vertex: shaders.solid_vertex,
-            solid_fragment: shaders.solid_fragment,
-            quad_vertex: shaders.quad_vertex,
-            quad_fragment: shaders.quad_fragment,
-            shadow_vertex: shaders.shadow_vertex,
-            shadow_fragment: shaders.shadow_fragment,
-            mono_vertex: shaders.mono_vertex,
-            mono_fragment: shaders.mono_fragment,
-            #[cfg(target_os = "windows")]
-            subpixel_vertex: shaders.subpixel_vertex,
-            #[cfg(target_os = "windows")]
-            subpixel_fragment: shaders.subpixel_fragment,
-            #[cfg(target_os = "windows")]
-            subpixel_grayscale_fragment: shaders.subpixel_grayscale_fragment,
-            poly_vertex: shaders.poly_vertex,
-            poly_fragment: shaders.poly_fragment,
-            poly_color_fragment: shaders.poly_color_fragment,
-            underline_vertex: shaders.underline_vertex,
-            underline_fragment: shaders.underline_fragment,
-            backdrop_blur_vertex: shaders.backdrop_blur_vertex,
-            backdrop_blur_fragment: shaders.backdrop_blur_fragment,
-        },
-    )?;
-    let premultiplied = create_blend_pipelines(
-        device,
-        BlendPipelineDescriptor {
-            label,
-            suffix: "premultiplied",
-            blend_mode: BlendMode::PremultipliedAlpha,
-            size: surface_config.size,
-            color_format: surface_config.format,
-            render_pass,
-            quad_pipeline_layout: layouts.quad_pipeline_layout,
-            shadow_pipeline_layout: layouts.shadow_pipeline_layout,
-            mono_pipeline_layout: layouts.mono_pipeline_layout,
-            poly_pipeline_layout: layouts.poly_pipeline_layout,
-            underline_pipeline_layout: layouts.underline_pipeline_layout,
-            backdrop_blur_pipeline_layout: layouts.backdrop_blur_pipeline_layout,
-            solid_vertex: shaders.solid_vertex,
-            solid_fragment: shaders.solid_fragment,
-            quad_vertex: shaders.quad_vertex,
-            quad_fragment: shaders.quad_fragment,
-            shadow_vertex: shaders.shadow_vertex,
-            shadow_fragment: shaders.shadow_fragment,
-            mono_vertex: shaders.mono_vertex,
-            mono_fragment: shaders.mono_fragment,
-            #[cfg(target_os = "windows")]
-            subpixel_vertex: shaders.subpixel_vertex,
-            #[cfg(target_os = "windows")]
-            subpixel_fragment: shaders.subpixel_fragment,
-            #[cfg(target_os = "windows")]
-            subpixel_grayscale_fragment: shaders.subpixel_grayscale_fragment,
-            poly_vertex: shaders.poly_vertex,
-            poly_fragment: shaders.poly_fragment,
-            poly_color_fragment: shaders.poly_color_fragment,
-            underline_vertex: shaders.underline_vertex,
-            underline_fragment: shaders.underline_fragment,
-            backdrop_blur_vertex: shaders.backdrop_blur_vertex,
-            backdrop_blur_fragment: shaders.backdrop_blur_fragment,
-        },
-    )?;
+        sample_count: 1,
+        resolve_target: None,
+    })?;
+    let descriptor = BlendPipelineDescriptor {
+        label,
+        size: surface_config.size,
+        color_format: surface_config.format,
+        render_pass,
+        quad_pipeline_layout: layouts.quad_pipeline_layout,
+        shadow_pipeline_layout: layouts.shadow_pipeline_layout,
+        mono_pipeline_layout: layouts.mono_pipeline_layout,
+        poly_pipeline_layout: layouts.poly_pipeline_layout,
+        underline_pipeline_layout: layouts.underline_pipeline_layout,
+        backdrop_blur_pipeline_layout: layouts.backdrop_blur_pipeline_layout,
+        solid_vertex: shaders.solid_vertex,
+        solid_fragment: shaders.solid_fragment,
+        quad_vertex: shaders.quad_vertex,
+        quad_fragment: shaders.quad_fragment,
+        shadow_vertex: shaders.shadow_vertex,
+        shadow_fragment: shaders.shadow_fragment,
+        mono_vertex: shaders.mono_vertex,
+        mono_fragment: shaders.mono_fragment,
+        #[cfg(target_os = "windows")]
+        subpixel_vertex: shaders.subpixel_vertex,
+        #[cfg(target_os = "windows")]
+        subpixel_fragment: shaders.subpixel_fragment,
+        #[cfg(target_os = "windows")]
+        subpixel_grayscale_fragment: shaders.subpixel_grayscale_fragment,
+        poly_vertex: shaders.poly_vertex,
+        poly_fragment: shaders.poly_fragment,
+        poly_color_fragment: shaders.poly_color_fragment,
+        underline_vertex: shaders.underline_vertex,
+        underline_fragment: shaders.underline_fragment,
+        backdrop_blur_vertex: shaders.backdrop_blur_vertex,
+        backdrop_blur_fragment: shaders.backdrop_blur_fragment,
+    };
+    let transparent = create_blend_pipelines(device, &descriptor)?;
+    #[cfg(target_os = "windows")]
+    let opaque = BlendPipelines {
+        subpixel_sprites: create_subpixel_pipeline(
+            device,
+            &descriptor,
+            BlendMode::SubpixelDualSource,
+        )?,
+        ..transparent
+    };
+    #[cfg(not(target_os = "windows"))]
+    let opaque = transparent;
     let backdrop_blur_downsample = device
         .create_render_pipeline(
             &RenderPipelineDescriptor {
@@ -212,8 +181,8 @@ where
         .context("creating nova path render pipeline")?;
     Ok(Pipelines {
         filter_render_pass,
-        alpha,
-        premultiplied,
+        opaque,
+        transparent,
         path_rasterization,
         retained_clear,
         paths,

@@ -593,6 +593,7 @@ impl Window {
         ]);
 
         self.next_frame.painter.insert_primitive(PolychromeSprite {
+            transformation: Default::default(),
             order: 0,
             sampling: u32::from(sampling == ImageSampling::Nearest),
             grayscale,

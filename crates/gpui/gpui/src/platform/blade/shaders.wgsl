@@ -173,6 +173,14 @@ fn to_device_position_transformed(unit_vertex: vec2<f32>, bounds: Bounds, transf
     return to_device_position_impl(transformed);
 }
 
+// The displacement is relative to the raster rectangle so parent translation
+// and uniform scale can be applied to bounds before evaluating this vertex.
+fn transformed_glyph_position(unit_vertex: vec2<f32>, bounds: Bounds, transform: TransformationMatrix) -> vec2<f32> {
+    return bounds.origin
+        + transpose(transform.rotation_scale) * (unit_vertex * bounds.size)
+        + transform.translation * bounds.size;
+}
+
 fn to_tile_position(unit_vertex: vec2<f32>, tile: AtlasTile) -> vec2<f32> {
   let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
   return (vec2<f32>(tile.bounds.origin) + unit_vertex * vec2<f32>(tile.bounds.size)) / atlas_size;
@@ -1172,6 +1180,7 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
 struct MonochromeSprite {
     order: u32,
     pad: u32,
+    animation_words: vec2<u32>,
     bounds: Bounds,
     content_mask: ContentMask,
     color: Rgba,
@@ -1193,11 +1202,17 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     let sprite = b_mono_sprites[instance_id];
 
     var out = MonoSpriteVarying();
-    out.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
+    if (sprite.pad == 2u) {
+        let position = transformed_glyph_position(unit_vertex, sprite.bounds, sprite.transformation);
+        out.position = to_device_position_impl(position);
+        out.clip_distances = distance_from_clip_rect_impl(position, sprite.content_mask.bounds);
+    } else {
+        out.position = to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
+        out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask.bounds, sprite.transformation);
+    }
 
     out.tile_position = to_tile_position(unit_vertex, sprite.tile);
     out.color = rgba_to_vec4(sprite.color);
-    out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask.bounds, sprite.transformation);
     return out;
 }
 
@@ -1222,10 +1237,12 @@ struct PolychromeSprite {
     sampling: u32,
     grayscale: u32,
     opacity: f32,
+    animation_words: vec2<u32>,
     bounds: Bounds,
     content_mask: ContentMask,
     corner_radii: Corners,
     tile: AtlasTile,
+    transformation: TransformationMatrix,
 }
 var<storage, read> b_poly_sprites: array<PolychromeSprite>;
 
@@ -1242,10 +1259,16 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     let sprite = b_poly_sprites[instance_id];
 
     var out = PolySpriteVarying();
-    out.position = to_device_position(unit_vertex, sprite.bounds);
+    if (sprite.sampling == 3u) {
+        let position = transformed_glyph_position(unit_vertex, sprite.bounds, sprite.transformation);
+        out.position = to_device_position_impl(position);
+        out.clip_distances = distance_from_clip_rect_impl(position, sprite.content_mask.bounds);
+    } else {
+        out.position = to_device_position(unit_vertex, sprite.bounds);
+        out.clip_distances = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.content_mask.bounds);
+    }
     out.tile_position = to_tile_position(unit_vertex, sprite.tile);
     out.sprite_id = instance_id;
-    out.clip_distances = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.content_mask.bounds);
     return out;
 }
 
@@ -1264,10 +1287,18 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         let tile_max = sprite.tile.bounds.origin + sprite.tile.bounds.size - vec2<i32>(1);
         let texel = clamp(requested_texel, sprite.tile.bounds.origin, tile_max);
         sample = textureLoad(t_sprite, texel, 0);
+    } else if (sprite.sampling == 3u) {
+        let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
+        let lower = vec2<f32>(sprite.tile.bounds.origin) + vec2<f32>(0.5);
+        let upper = vec2<f32>(sprite.tile.bounds.origin + sprite.tile.bounds.size) - vec2<f32>(0.5);
+        sample = textureSampleLevel(t_sprite, s_sprite, clamp(input.tile_position, lower / atlas_size, upper / atlas_size), 0.0);
     } else {
         sample = textureSample(t_sprite, s_sprite, input.tile_position);
     }
-    let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    var distance = -0.5;
+    if (sprite.sampling != 3u) {
+        distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    }
 
     var color = sample;
     if ((sprite.grayscale & 0xFFu) != 0u) {

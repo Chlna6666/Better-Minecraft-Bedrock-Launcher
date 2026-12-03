@@ -1,4 +1,4 @@
-use crate::{Pixels, Point, Radians, ScaledPixels, Size};
+use crate::{Bounds, Pixels, Point, Radians, ScaledPixels, Size, point, size};
 
 /// A data type representing a 2 dimensional transformation that can be applied to an element.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -82,6 +82,50 @@ impl TransformationMatrix {
                     + self.rotation_scale[1][1] * other.translation[1],
             ],
         }
+    }
+
+    pub(crate) fn apply_scaled(&self, point: Point<ScaledPixels>) -> Point<ScaledPixels> {
+        self.apply(point.map(|value| Pixels(value.0)))
+            .map(|value| ScaledPixels(value.0))
+    }
+
+    pub(crate) fn transform_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        if *self == Self::unit() {
+            return bounds;
+        }
+        let first = self.apply_scaled(bounds.origin);
+        let (min, max) = [bounds.top_right(), bounds.bottom_left(), bounds.bottom_right()]
+            .into_iter()
+            .map(|point| self.apply_scaled(point))
+            .fold((first, first), |(min, max), corner| {
+                (min.min(&corner), max.max(&corner))
+            });
+        Bounds::new(min, size(max.x - min.x, max.y - min.y))
+    }
+
+    /// Encodes displacement at the rectangle origin in fractions of its size.
+    /// Scroll placement and inherited scale can then move or scale the rectangle first.
+    pub(crate) fn relative_to_bounds(mut self, bounds: Bounds<ScaledPixels>) -> Self {
+        let delta = self.apply_scaled(bounds.origin) - bounds.origin;
+        self.translation = [
+            delta.x.0 / bounds.size.width.0,
+            delta.y.0 / bounds.size.height.0,
+        ];
+        self
+    }
+
+    pub(crate) fn sprite_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        if *self == Self::unit() {
+            return bounds;
+        }
+        let offset = point(
+            bounds.size.width * self.translation[0],
+            bounds.size.height * self.translation[1],
+        );
+        let linear = Self { translation: [0.0, 0.0], ..*self };
+        let mut result = linear.transform_bounds(Bounds::new(Point::default(), bounds.size));
+        result.origin += bounds.origin + offset;
+        result
     }
 
     /// Apply transformation to a point, mainly useful for debugging

@@ -27,7 +27,7 @@ pub(super) struct DeviceKey {
     pub(super) power_preference: PowerPreference,
     /// Pipeline-cache root; cache ownership is part of the shared-device identity.
     pub(super) pipeline_cache_dir: Option<PathBuf>,
-    /// Native GL display connection; other APIs select adapters without one.
+    /// Native Linux GL display connection.
     pub(super) native_display: Option<::raw_window_handle::RawDisplayHandle>,
 }
 
@@ -104,6 +104,10 @@ pub(super) fn shared_device(
 
 fn create_backend(backend: RendererBackend, descriptor: &DeviceDescriptor) -> Result<NovaBackend> {
     match backend {
+        #[cfg(all(feature = "nova-gfx-opengl", target_os = "windows"))]
+        RendererBackend::NovaOpenGl => Ok(NovaBackend::OpenGl(
+            OpenGlDevice::new_wgl(descriptor).context("creating native WGL 4.5 context")?,
+        )),
         #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
         RendererBackend::NovaDx11 => Ok(NovaBackend::Dx11(
             Dx11Device::new(descriptor).context("creating nova DX11 device")?,
@@ -139,7 +143,7 @@ pub(super) fn discard_unused_device(
         adapter_name: options.adapter_name.clone(),
         power_preference: power_preference(options),
         pipeline_cache_dir: options.pipeline_cache_dir.clone(),
-        native_display: if backend == RendererBackend::NovaOpenGl {
+        native_display: if cfg!(target_os = "linux") && backend == RendererBackend::NovaOpenGl {
             native_display
         } else {
             None
@@ -157,10 +161,7 @@ pub(super) fn discard_unused_device(
     });
 }
 
-#[cfg(all(
-    feature = "nova-gfx-opengl",
-    any(target_os = "windows", target_os = "linux")
-))]
+#[cfg(all(feature = "nova-gfx-opengl", target_os = "linux"))]
 #[expect(
     unsafe_code,
     reason = "GL initialization borrows native handles retained by the platform owner"
@@ -185,8 +186,8 @@ pub(super) fn shared_opengl_device(
             pipeline_cache_dir: options.pipeline_cache_dir.clone(),
             tuning: gfx_core::DeviceTuning::default(),
         };
-        // SAFETY: the GPU owner is torn down before the native platform connection;
-        // initialization holds the window alive and WGL owns its bootstrap HWND.
+        // SAFETY: initialization holds the window alive and the GPU owner is
+        // torn down before the native platform connection.
         Ok(NovaBackend::OpenGl(
             unsafe { OpenGlDevice::new(&descriptor, display, window) }
                 .context("creating native OpenGL 4.5 context")?,

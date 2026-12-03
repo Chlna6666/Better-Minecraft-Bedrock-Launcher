@@ -14,8 +14,12 @@ use gpui::{
 };
 use sysinfo::{ProcessesToUpdate, System};
 
+#[path = "nova_window_smoke/shaped_glyphs.rs"]
+mod shaped_glyphs;
+
 struct SmokeWindow {
     image: Arc<RenderImage>,
+    glyphs: Option<shaped_glyphs::Fixture>,
 }
 
 impl Render for SmokeWindow {
@@ -29,13 +33,20 @@ impl Render for SmokeWindow {
             .bg(rgb(0x0010_1214))
             .text_color(rgb(0xffffff))
             .child("nova-gfx text and image")
+            .when_some(self.glyphs.clone(), |view, glyphs| view.child(glyphs.canvas()))
             .child(img(self.image.clone()).size(px(64.0)))
     }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    if std::env::var_os("RUST_LOG").is_some() {
+        env_logger::Builder::from_default_env()
+            .format_timestamp_micros()
+            .try_init()?;
+    }
     let started_at = Instant::now();
     let backend = requested_backend()?;
+    let glyphs = std::env::args().any(|arg| arg == "--shaped-glyphs");
     let first_frame_printed = Arc::new(AtomicBool::new(false));
     let initial_presents = gpui::diagnostics::performance_metrics::snapshot().direct_present_count;
     let image = Arc::new(RenderImage::from_raw_pixels(
@@ -61,13 +72,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     .run({
         let first_frame_printed = first_frame_printed.clone();
         move |cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(320.0), px(200.0)), cx);
+            let glyphs = glyphs.then(shaped_glyphs::Fixture::default);
+            let size = if glyphs.is_some() { size(px(460.0), px(340.0)) } else { size(px(320.0), px(200.0)) };
+            let bounds = Bounds::centered(None, size, cx);
+            let fixture = glyphs.clone();
             if let Err(error) = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                move |_, cx| cx.new(|_| SmokeWindow { image }),
+                move |_, cx| cx.new(|_| SmokeWindow { image, glyphs: fixture }),
             ) {
                 eprintln!("failed to open nova-gfx GPUI smoke window: {error:#}");
                 cx.quit();
@@ -91,11 +105,23 @@ fn main() -> Result<(), Box<dyn Error>> {
                                 metrics.direct_present_count - initial_presents
                             );
                             println!("actual_backend={}", metrics.renderer_backend);
+                            if let Some(duration) = metrics.first_frame_backend_draw_time {
+                                println!("first_frame_backend_draw_us={}", duration.as_micros());
+                            }
                             println!("process_memory_kib={}", process_memory_kib());
                             break;
                         }
                     }
-                    Timer::after(Duration::from_millis(750)).await;
+                    if let Some(glyphs) = glyphs {
+                        for _ in 0..100 {
+                            if glyphs.finished() {
+                                break;
+                            }
+                            Timer::after(Duration::from_millis(50)).await;
+                        }
+                    } else {
+                        Timer::after(Duration::from_millis(750)).await;
+                    }
                     let _ = cx.update(|cx| cx.quit());
                 }
             })

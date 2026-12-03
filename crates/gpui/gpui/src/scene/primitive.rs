@@ -193,6 +193,8 @@ impl<'a> PrimitiveRef<'a> {
                 shadow.bounds.dilate(margin)
             }
             Self::Blur(blur) => blur.bounds,
+            Self::MonochromeSprite(sprite) => sprite.transformed_bounds(),
+            Self::PolychromeSprite(sprite) => sprite.transformed_bounds(),
             _ => *self.bounds(),
         }
     }

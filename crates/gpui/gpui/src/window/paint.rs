@@ -1,6 +1,9 @@
 use super::*;
 use crate::{BackgroundExecutor, Rgba, SceneAnimationId, TextRenderingMode, TextSystem};
 
+mod shaped_glyphs;
+pub use shaped_glyphs::{GlyphTransform, ShapedGlyphPaint};
+
 /// A rectangle to be rendered in the window at the given position and size.
 /// Passed as an argument [`Window::paint_quad`].
 #[derive(Clone)]
@@ -118,13 +121,28 @@ pub(crate) struct GlyphPaintRequest {
     baseline: Point<ScaledPixels>,
     params: RenderGlyphParams,
     color: Hsla,
+    opacity: f32,
+    transform: Option<TransformationMatrix>,
+    ordered: bool,
+}
+
+#[derive(Clone, Copy)]
+struct GlyphPlacement {
+    baseline: Point<ScaledPixels>,
+    transform: Option<TransformationMatrix>,
+}
+
+impl GlyphPaintRequest {
+    fn placement(&self) -> GlyphPlacement {
+        GlyphPlacement { baseline: self.baseline, transform: self.transform }
+    }
 }
 
 type PreparedGlyph = (Bounds<DevicePixels>, AtlasTile);
 
 struct GlyphBatchMiss {
     params: RenderGlyphParams,
-    origins: SmallVec<[Point<ScaledPixels>; 4]>,
+    placements: SmallVec<[GlyphPlacement; 4]>,
     indices: SmallVec<[usize; 4]>,
 }
 
@@ -137,27 +155,31 @@ fn raster_origin(
 }
 
 fn glyph_visible(
-    baseline: Point<ScaledPixels>,
+    placement: GlyphPlacement,
     bounds: Bounds<DevicePixels>,
     context: &GlyphPaintContext,
 ) -> bool {
-    !bounds.is_zero()
-        && !glyph_is_clipped(
-            glyph_clip_bounds(raster_origin(baseline, bounds, context), bounds.size, context.scene_text_raster_scale),
-            context.content_mask.bounds,
-            context.animation_id,
-        )
+    if bounds.is_zero() {
+        return false;
+    }
+    let bounds = glyph_clip_bounds(
+        raster_origin(placement.baseline, bounds, context),
+        bounds.size,
+        context.scene_text_raster_scale,
+    );
+    let bounds = placement.transform.map_or(bounds, |transform| transform.transform_bounds(bounds));
+    !glyph_is_clipped(bounds, context.content_mask.bounds, context.animation_id)
 }
 
 fn prepare_glyph(
     text: &TextSystem,
     atlas: &dyn PlatformAtlas,
     params: &RenderGlyphParams,
-    origins: impl Iterator<Item = Point<ScaledPixels>>,
+    placements: impl Iterator<Item = GlyphPlacement>,
     context: &GlyphPaintContext,
 ) -> Result<Option<PreparedGlyph>> {
     let bounds = text.raster_bounds(params)?;
-    if !origins.into_iter().any(|origin| glyph_visible(origin, bounds, context)) {
+    if !placements.into_iter().any(|placement| glyph_visible(placement, bounds, context)) {
         return Ok(None);
     }
     let tile = atlas.ensure_glyph_with(params, &mut || text.rasterize_glyph(params))?;
@@ -178,7 +200,7 @@ fn prepare_misses(
     let mut visible = Vec::with_capacity(misses.len());
     for miss in misses {
         let bounds = text.raster_bounds(&miss.params)?;
-        if miss.origins.iter().copied().any(|origin| glyph_visible(origin, bounds, &context)) {
+        if miss.placements.iter().copied().any(|placement| glyph_visible(placement, bounds, &context)) {
             visible.push((miss.indices, bounds));
             params.push(miss.params);
         } else {
@@ -697,14 +719,18 @@ impl Window {
         context: &GlyphPaintContext,
     ) -> Result<()> {
         let request = self.glyph_request(origin, font_id, glyph_id, font_size, color, false, is_cjk, context);
+        self.paint_glyph_request(&request, context)
+    }
+
+    fn paint_glyph_request(&mut self, request: &GlyphPaintRequest, context: &GlyphPaintContext) -> Result<()> {
         let prepared = prepare_glyph(
             self.text_system(),
             self.sprite_atlas.as_ref(),
             &request.params,
-            std::iter::once(request.baseline),
+            std::iter::once(request.placement()),
             context,
         )?;
-        self.emit_glyph(&request, prepared, context);
+        self.emit_glyph(request, prepared, context);
         Ok(())
     }
 
@@ -738,15 +764,7 @@ impl Window {
         context: &GlyphPaintContext,
     ) -> Result<()> {
         let request = self.glyph_request(origin, font_id, glyph_id, font_size, crate::black(), true, false, context);
-        let prepared = prepare_glyph(
-            self.text_system(),
-            self.sprite_atlas.as_ref(),
-            &request.params,
-            std::iter::once(request.baseline),
-            context,
-        )?;
-        self.emit_glyph(&request, prepared, context);
-        Ok(())
+        self.paint_glyph_request(&request, context)
     }
 
     pub(crate) fn supports_glyph_batch(&self) -> bool {
@@ -774,6 +792,9 @@ impl Window {
         GlyphPaintRequest {
             baseline,
             color,
+            opacity: 1.0,
+            transform: None,
+            ordered: false,
             params: RenderGlyphParams {
                 font_id,
                 glyph_id,
@@ -794,36 +815,18 @@ impl Window {
         context: &GlyphPaintContext,
     ) {
         let Some((raster_bounds, tile)) = prepared else { return };
-        if !glyph_visible(request.baseline, raster_bounds, context) {
+        if !glyph_visible(request.placement(), raster_bounds, context) {
             return;
         }
         let bounds = Bounds {
             origin: raster_origin(request.baseline, raster_bounds, context),
             size: tile.bounds.size.map(|pixel| downsample_raster_pixel(pixel, context.scene_text_raster_scale)),
         };
-        if request.params.is_emoji {
-            self.next_frame.painter.insert_primitive(PolychromeSprite {
-                order: 0,
-                sampling: 0,
-                grayscale: false,
-                animation_id: context.animation_id,
-                bounds,
-                corner_radii: Default::default(),
-                content_mask: context.content_mask,
-                tile,
-                opacity: context.opacity,
-            });
+        let primitive = glyph_sprite(request, bounds, tile, context);
+        if request.ordered {
+            self.next_frame.painter.insert_ordered_glyph(primitive);
         } else {
-            self.next_frame.painter.insert_primitive(MonochromeSprite {
-                order: 0,
-                pad: MonochromeSpriteSampling::Glyph as u32,
-                animation_id: context.animation_id,
-                bounds,
-                content_mask: context.content_mask,
-                color: request.color.opacity(context.opacity).into(),
-                tile,
-                transformation: TransformationMatrix::unit(),
-            });
+            self.next_frame.painter.insert_primitive(primitive);
         }
     }
 
@@ -839,7 +842,7 @@ impl Window {
         let keys: SmallVec<[Option<&RenderGlyphParams>; 32]> = requests.iter().zip(&bounds)
             .map(|(request, bounds)| {
                 match *bounds {
-                    Some(bounds) if glyph_visible(request.baseline, bounds, context) => Some(&request.params),
+                    Some(bounds) if glyph_visible(request.placement(), bounds, context) => Some(&request.params),
                     _ => None,
                 }
             }).collect();
@@ -859,12 +862,12 @@ impl Window {
             }
             if let Some(miss) = misses.iter_mut().find(|miss| miss.params == request.params) {
                 miss.indices.push(index);
-                miss.origins.push(request.baseline);
+                miss.placements.push(request.placement());
             } else {
                 misses.push(GlyphBatchMiss {
                     params: request.params.clone(),
                     indices: smallvec::smallvec![index],
-                    origins: smallvec::smallvec![request.baseline],
+                    placements: smallvec::smallvec![request.placement()],
                 });
             }
         }
@@ -927,6 +930,49 @@ impl Window {
         self.scene_animation.and_then(|(animation_id, property)| {
             properties.contains(&property).then_some(animation_id)
         })
+    }
+}
+
+fn glyph_sprite(
+    request: &GlyphPaintRequest,
+    bounds: Bounds<ScaledPixels>,
+    tile: AtlasTile,
+    context: &GlyphPaintContext,
+) -> crate::scene::Primitive {
+    let transformation = request
+        .transform
+        .map_or_else(TransformationMatrix::unit, |matrix| matrix.relative_to_bounds(bounds));
+    let opacity = context.opacity * request.opacity;
+    if request.params.is_emoji {
+        PolychromeSprite {
+            order: 0,
+            sampling: if request.transform.is_some() { PolychromeSprite::TRANSFORMED_GLYPH } else { 0 },
+            grayscale: false,
+            animation_id: context.animation_id,
+            bounds,
+            corner_radii: Default::default(),
+            content_mask: context.content_mask,
+            tile,
+            opacity,
+            transformation,
+        }
+        .into()
+    } else {
+        MonochromeSprite {
+            order: 0,
+            pad: if request.transform.is_some() {
+                MonochromeSpriteSampling::TransformedGlyph
+            } else {
+                MonochromeSpriteSampling::Glyph
+            } as u32,
+            animation_id: context.animation_id,
+            bounds,
+            content_mask: context.content_mask,
+            color: request.color.opacity(opacity).into(),
+            tile,
+            transformation,
+        }
+        .into()
     }
 }
 

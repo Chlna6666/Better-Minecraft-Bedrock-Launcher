@@ -9,6 +9,7 @@ struct PolychromeSprite {
     content_mask: ContentMask,
     corner_radii: Corners,
     tile: AtlasTile,
+    transformation: TransformationMatrix,
 }
 @group(0) @binding(9) var<storage, read> b_poly_sprites: array<PolychromeSprite>;
 
@@ -27,6 +28,8 @@ struct PolySpriteVarying {
     @location(10) @interpolate(flat) texture_kind: u32,
     @location(11) @interpolate(flat) sampling: u32,
 }
+
+const TRANSFORMED_GLYPH_SAMPLING: u32 = 3u;
 
 @vertex
 fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> PolySpriteVarying {
@@ -48,11 +51,17 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     let corner_radii = animation_corners(sprite.corner_radii, animation);
 
     var out = PolySpriteVarying();
-    out.position = to_device_position(unit_vertex, bounds);
+    if (sprite.sampling == TRANSFORMED_GLYPH_SAMPLING) {
+        let position = transformed_glyph_position(unit_vertex, bounds, sprite.transformation);
+        out.position = to_device_position_impl(position);
+        out.clip_distances = distance_from_clip_rect_impl(position, content_mask.bounds);
+    } else {
+        out.position = to_device_position(unit_vertex, bounds);
+        out.clip_distances = distance_from_clip_rect(unit_vertex, bounds, content_mask.bounds);
+    }
     out.tile_position = to_tile_position(unit_vertex, sprite.tile);
     out.grayscale = sprite.grayscale;
     out.opacity = sprite.opacity * animation.opacity;
-    out.clip_distances = distance_from_clip_rect(unit_vertex, bounds, content_mask.bounds);
     out.content_mask_bounds = vec4<f32>(content_mask.corner_bounds.origin, content_mask.corner_bounds.size);
     out.content_mask_radii = vec4<f32>(content_mask.corner_radii.top_left, content_mask.corner_radii.top_right, content_mask.corner_radii.bottom_right, content_mask.corner_radii.bottom_left);
     out.bounds = vec4<f32>(bounds.origin, bounds.size);
@@ -75,13 +84,16 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 const RESIDENT_TILE_SAMPLING: u32 = 2u;
 
 fn blend_resident_tile(sample: vec4<f32>, coverage: f32) -> vec4<f32> {
-    if (globals.premultiplied_alpha != 0u) {
-        return sample * coverage;
-    }
-    return vec4<f32>(sample.rgb / max(sample.a, SHADER_EPSILON), sample.a * coverage);
+    return sample * coverage;
 }
 
 fn sample_poly_sprite(input: PolySpriteVarying) -> vec4<f32> {
+    if (input.sampling == TRANSFORMED_GLYPH_SAMPLING) {
+        let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
+        let lower = vec2<f32>(input.tile_origin) + vec2<f32>(0.5);
+        let upper = vec2<f32>(input.tile_origin + input.tile_size) - vec2<f32>(0.5);
+        return textureSampleLevel(t_sprite, s_sprite, clamp(input.tile_position, lower / atlas_size, upper / atlas_size), 0.0);
+    }
     if (input.sampling == 1u || input.sampling == RESIDENT_TILE_SAMPLING || input.texture_kind == 2u) {
         let atlas_size = max(vec2<i32>(1), vec2<i32>(textureDimensions(t_sprite, 0)));
         let requested_texel = vec2<i32>(floor(input.tile_position * vec2<f32>(atlas_size)));
@@ -105,8 +117,11 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let distance = quad_sdf_from_packed(content_position(input.position.xy), input.bounds, input.corner_radii);
-    let coverage = saturate(SDF_ANTIALIAS_THRESHOLD - distance);
+    var coverage = 1.0;
+    if (input.sampling != TRANSFORMED_GLYPH_SAMPLING) {
+        let distance = quad_sdf_from_packed(content_position(input.position.xy), input.bounds, input.corner_radii);
+        coverage = saturate(SDF_ANTIALIAS_THRESHOLD - distance);
+    }
     if (coverage <= 0.0) {
         return vec4<f32>(0.0);
     }

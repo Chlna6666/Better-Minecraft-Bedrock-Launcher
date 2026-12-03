@@ -291,10 +291,11 @@ fn static_raster_bounds(primitive: PrimitiveRef<'_>) -> Option<Bounds<ScaledPixe
     }
     match primitive {
         PrimitiveRef::Quad(_) | PrimitiveRef::Shadow(_) | PrimitiveRef::Underline(_) => {}
-        PrimitiveRef::PolychromeSprite(sprite) if sprite.sampling != 2
+        PrimitiveRef::PolychromeSprite(sprite) if sprite.sampling < 2
             && matches!(sprite.tile.texture_id.kind, crate::AtlasTextureKind::Bgra | crate::AtlasTextureKind::Rgba) => {}
         PrimitiveRef::MonochromeSprite(sprite)
-            if sprite.transformation == TransformationMatrix::unit()
+            if sprite.sampling() != crate::MonochromeSpriteSampling::TransformedGlyph
+                && sprite.transformation == TransformationMatrix::unit()
                 && (sprite.tile.texture_id.kind == crate::AtlasTextureKind::Monochrome
                     || (cfg!(target_os = "windows")
                         && sprite.tile.texture_id.kind == crate::AtlasTextureKind::Subpixel)) => {}

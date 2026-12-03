@@ -186,6 +186,14 @@ fn to_device_position_transformed(unit_vertex: vec2<f32>, bounds: Bounds, transf
     return to_device_position_impl(transformed);
 }
 
+// The displacement is relative to the raster rectangle so parent translation
+// and uniform scale can be applied to bounds before evaluating this vertex.
+fn transformed_glyph_position(unit_vertex: vec2<f32>, bounds: Bounds, transform: TransformationMatrix) -> vec2<f32> {
+    return bounds.origin
+        + transpose(transform.rotation_scale) * (unit_vertex * bounds.size)
+        + transform.translation * bounds.size;
+}
+
 fn to_tile_position(unit_vertex: vec2<f32>, tile: AtlasTile) -> vec2<f32> {
     let atlas_size = max(vec2<f32>(textureDimensions(t_sprite, 0)), vec2<f32>(1.0));
     return (vec2<f32>(tile.bounds.origin) + unit_vertex * vec2<f32>(tile.bounds.size)) / atlas_size;
@@ -249,10 +257,8 @@ fn over(below: vec4<f32>, above: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(color, alpha);
 }
 
-// Abstract away the final color transformation based on the
-// target alpha compositing mode.
+// Premultiply fragment RGB for source-over blending on both window surface types.
 fn blend_color(color: vec4<f32>, alpha_factor: f32) -> vec4<f32> {
     let alpha = color.a * alpha_factor;
-    let multiplier = select(1.0, alpha, globals.premultiplied_alpha != 0u);
-    return vec4<f32>(color.rgb * multiplier, alpha);
+    return vec4<f32>(color.rgb * alpha, alpha);
 }

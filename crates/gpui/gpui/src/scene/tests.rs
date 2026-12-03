@@ -1261,6 +1261,7 @@ fn flat_layer_replay_rebinds_a_dirty_prefix_in_logical_order() {
         ..Shadow::default()
     };
     let image = PolychromeSprite {
+        transformation: Default::default(),
         order: 0,
         sampling: 0,
         grayscale: false,

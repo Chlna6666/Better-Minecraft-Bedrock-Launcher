@@ -620,6 +620,20 @@ struct MonochromeSpriteFragmentInput {
   float4 clip_distance;
 };
 
+// Convert the glyph's rectangle-relative transform to the absolute coordinates
+// expected by the shared Metal sprite helpers.
+TransformationMatrix absolute_glyph_transform(Bounds_ScaledPixels bounds,
+                                               TransformationMatrix transform) {
+  float2 origin = float2(bounds.origin.x, bounds.origin.y);
+  float2 size = float2(bounds.size.width, bounds.size.height);
+  for (uint axis = 0; axis < 2; ++axis) {
+    transform.translation[axis] = transform.translation[axis] * size[axis] +
+        origin[axis] - transform.rotation_scale[axis][0] * origin.x -
+        transform.rotation_scale[axis][1] * origin.y;
+  }
+  return transform;
+}
+
 vertex MonochromeSpriteVertexOutput monochrome_sprite_vertex(
     uint unit_vertex_id [[vertex_id]], uint sprite_id [[instance_id]],
     constant float2 *unit_vertices [[buffer(SpriteInputIndex_Vertices)]],
@@ -630,10 +644,13 @@ vertex MonochromeSpriteVertexOutput monochrome_sprite_vertex(
     [[buffer(SpriteInputIndex_AtlasTextureSize)]]) {
   float2 unit_vertex = unit_vertices[unit_vertex_id];
   MonochromeSprite sprite = sprites[sprite_id];
+  TransformationMatrix transform = sprite.pad == 2
+      ? absolute_glyph_transform(sprite.bounds, sprite.transformation)
+      : sprite.transformation;
   float4 device_position =
-      to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation, viewport_size);
+      to_device_position_transformed(unit_vertex, sprite.bounds, transform, viewport_size);
   float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds,
-                                                 sprite.content_mask.bounds, sprite.transformation);
+                                                 sprite.content_mask.bounds, transform);
   float2 tile_position = to_tile_position(unit_vertex, sprite.tile, atlas_size);
   float4 color = rgba_to_float4(sprite.color);
   return MonochromeSpriteVertexOutput{
@@ -684,10 +701,17 @@ vertex PolychromeSpriteVertexOutput polychrome_sprite_vertex(
 
   float2 unit_vertex = unit_vertices[unit_vertex_id];
   PolychromeSprite sprite = sprites[sprite_id];
-  float4 device_position =
-      to_device_position(unit_vertex, sprite.bounds, viewport_size);
-  float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
-                                                 sprite.content_mask.bounds);
+  float4 device_position;
+  float4 clip_distance;
+  if (sprite.sampling == 3) {
+    TransformationMatrix transform = absolute_glyph_transform(sprite.bounds, sprite.transformation);
+    device_position = to_device_position_transformed(unit_vertex, sprite.bounds, transform, viewport_size);
+    clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds,
+                                                        sprite.content_mask.bounds, transform);
+  } else {
+    device_position = to_device_position(unit_vertex, sprite.bounds, viewport_size);
+    clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.content_mask.bounds);
+  }
   float2 tile_position = to_tile_position(unit_vertex, sprite.tile, atlas_size);
   return PolychromeSpriteVertexOutput{
       device_position,
@@ -712,11 +736,16 @@ fragment float4 polychrome_sprite_fragment(
   int2 requested_texel =
       int2(floor(input.tile_position * atlas_size));
   uint2 nearest_texel = uint2(clamp(requested_texel, tile_origin, tile_max));
-  float4 sample = sprite.sampling == 1
-                      ? atlas_texture.read(nearest_texel)
-                      : atlas_texture.sample(linear_sampler, input.tile_position);
-  float distance =
-      quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+  float2 uv = input.tile_position;
+  if (sprite.sampling == 3) {
+    uv = clamp(uv, (float2(tile_origin) + 0.5) / atlas_size,
+                  (float2(tile_max) + 0.5) / atlas_size);
+  }
+  float4 sample = sprite.sampling == 1 ? atlas_texture.read(nearest_texel)
+                                       : atlas_texture.sample(linear_sampler, uv);
+  float coverage = sprite.sampling == 3
+      ? 1.0
+      : saturate(0.5 - quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii));
 
   float4 color = sample;
   if (sprite.grayscale) {
@@ -725,7 +754,7 @@ fragment float4 polychrome_sprite_fragment(
     color.g = grayscale;
     color.b = grayscale;
   }
-  color.a *= sprite.opacity * saturate(0.5 - distance);
+  color.a *= sprite.opacity * coverage;
   return color;
 }
 

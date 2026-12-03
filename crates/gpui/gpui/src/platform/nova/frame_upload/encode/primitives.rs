@@ -68,10 +68,11 @@ impl FrameUpload {
             sprite.tile = *tile;
         }
         let visual_bounds = static_raster_visual_bounds(
-            sprite.bounds,
+            sprite.transformed_bounds(),
             sprite.content_mask.bounds,
             sprite.animation_id,
-            sprite.transformation != crate::TransformationMatrix::unit(),
+            sprite.sampling() != crate::MonochromeSpriteSampling::TransformedGlyph
+                && sprite.transformation != crate::TransformationMatrix::unit(),
         );
         Some((sprite, visual_bounds))
     }
@@ -158,7 +159,7 @@ impl FrameUpload {
                 sprite.tile = *tile;
             }
             let visual_bounds = static_raster_visual_bounds(
-                sprite.bounds,
+                sprite.transformed_bounds(),
                 sprite.content_mask.bounds,
                 sprite.animation_id,
                 false,
@@ -271,6 +272,7 @@ fn can_use_image_color_pipeline(
     full_resolution_viewport: Option<DrawableSize>,
 ) -> bool {
     if sprite.grayscale
+        || sprite.sampling == crate::PolychromeSprite::TRANSFORMED_GLYPH
         || sprite.animation_id.is_some()
         || !(sprite.opacity > 0.0)
         || sprite.bounds.size.width.0 * sprite.bounds.size.height.0 < MIN_COLOR_IMAGE_AREA

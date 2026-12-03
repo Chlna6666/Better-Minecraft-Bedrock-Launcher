@@ -64,7 +64,14 @@ fn sprite_varying(vertex_id: u32, instance_id: u32) -> MonoSpriteVarying {
     );
 
     var out = MonoSpriteVarying();
-    out.position = to_device_position_transformed(unit_vertex, bounds, sprite.transformation);
+    if (sprite.pad == 2u) {
+        let position = transformed_glyph_position(unit_vertex, bounds, sprite.transformation);
+        out.position = to_device_position_impl(position);
+        out.clip_distances = distance_from_clip_rect_impl(position, content_mask.bounds);
+    } else {
+        out.position = to_device_position_transformed(unit_vertex, bounds, sprite.transformation);
+        out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, bounds, content_mask.bounds, sprite.transformation);
+    }
     out.tile_position = to_tile_position(unit_vertex, sprite.tile);
     out.color = rgba_to_vec4(sprite.color);
     out.color.a *= animation.opacity;
@@ -75,7 +82,6 @@ fn sprite_varying(vertex_id: u32, instance_id: u32) -> MonoSpriteVarying {
             axis_aligned_identity &&
             phase_aligned,
     );
-    out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, bounds, content_mask.bounds, sprite.transformation);
     out.content_mask_bounds = vec4<f32>(content_mask.corner_bounds.origin, content_mask.corner_bounds.size);
     out.content_mask_radii = vec4<f32>(content_mask.corner_radii.top_left, content_mask.corner_radii.top_right, content_mask.corner_radii.bottom_right, content_mask.corner_radii.bottom_left);
     return out;

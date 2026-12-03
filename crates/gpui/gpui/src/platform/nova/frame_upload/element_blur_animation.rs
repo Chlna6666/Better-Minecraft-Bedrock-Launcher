@@ -244,6 +244,7 @@ mod tests {
         );
         child.insert_animated_primitive(
             crate::PolychromeSprite {
+                transformation: Default::default(),
                 order: 2,
                 sampling: 0,
                 grayscale: false,

@@ -42,7 +42,7 @@ pub(super) const PACKED_PATH_RASTERIZATION_VERTEX_BYTES: usize =
     PACKED_PATH_RASTERIZATION_TRIANGLE_BYTES / 3;
 pub(super) const PACKED_PATH_SPRITE_BYTES: usize = 16;
 pub(super) const PACKED_MONO_SPRITE_BYTES: usize = 144;
-pub(super) const PACKED_POLY_SPRITE_BYTES: usize = 128;
+pub(super) const PACKED_POLY_SPRITE_BYTES: usize = 152;
 pub(super) const PACKED_UNDERLINE_BYTES: usize = 96;
 pub(super) const PACKED_BACKDROP_BLUR_BYTES: usize = 136;
 #[cfg(test)]

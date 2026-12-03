@@ -93,6 +93,7 @@ fn image_preparation_profile() {
                         crate::size(crate::ScaledPixels(edge), crate::ScaledPixels(edge)),
                     );
                     crate::PolychromeSprite {
+                        transformation: Default::default(),
                         order: 0,
                         sampling: 0,
                         animation_id: None,

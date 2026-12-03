@@ -32,6 +32,7 @@ fn sprites_group_by_texture_and_sampling_within_draw_order() {
         };
         tile.tile_id = crate::TileId(index as u32);
         scene.insert_primitive(PolychromeSprite {
+            transformation: Default::default(),
             order: 0,
             sampling: 0,
             grayscale: false,

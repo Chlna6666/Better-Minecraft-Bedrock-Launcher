@@ -117,12 +117,22 @@ pub(crate) struct MonochromeSprite {
 pub(crate) enum MonochromeSpriteSampling {
     Glyph = 0,
     Linear = 1,
+    TransformedGlyph = 2,
 }
 
 impl MonochromeSprite {
+    pub(crate) fn transformed_bounds(&self) -> Bounds<ScaledPixels> {
+        if self.sampling() == MonochromeSpriteSampling::TransformedGlyph {
+            self.transformation.sprite_bounds(self.bounds)
+        } else {
+            self.bounds
+        }
+    }
+
     pub(crate) fn sampling(&self) -> MonochromeSpriteSampling {
         match self.pad {
             1 => MonochromeSpriteSampling::Linear,
+            2 => MonochromeSpriteSampling::TransformedGlyph,
             _ => MonochromeSpriteSampling::Glyph,
         }
     }
@@ -132,7 +142,7 @@ impl MonochromeSprite {
 #[repr(C)]
 pub(crate) struct PolychromeSprite {
     pub order: DrawOrder,
-    /// Sampling mode: 0 linear, 1 nearest, 2 resident premultiplied GPU tile.
+    /// Sampling mode: 0 linear, 1 nearest, 2 resident tile, 3 transformed glyph.
     pub sampling: u32,
     pub grayscale: bool,
     pub opacity: f32,
@@ -141,6 +151,19 @@ pub(crate) struct PolychromeSprite {
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
     pub tile: AtlasTile,
+    pub transformation: TransformationMatrix,
+}
+
+impl PolychromeSprite {
+    pub(crate) const TRANSFORMED_GLYPH: u32 = 3;
+
+    pub(crate) fn transformed_bounds(&self) -> Bounds<ScaledPixels> {
+        if self.sampling == Self::TRANSFORMED_GLYPH {
+            self.transformation.sprite_bounds(self.bounds)
+        } else {
+            self.bounds
+        }
+    }
 }
 
 /// The native backing content for a macOS painted surface.

@@ -372,7 +372,7 @@ pub(super) fn encode_tile_draw_commands(
     }
     let mut missing_binding = false;
     encode_clipped_draw_commands(
-        upload, pipelines, pipelines.premultiplied,
+        upload, pipelines, pipelines.transparent,
         quad_bind_group, shadow_bind_group, quad_bind_group,
         |texture_id| {
             let binding = sprite_bind_group(texture_id);

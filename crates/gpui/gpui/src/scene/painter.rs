@@ -296,6 +296,21 @@ impl Painter {
         self.insert_primitive_direct(primitive);
     }
 
+    pub(crate) fn insert_ordered_glyph(&mut self, primitive: Primitive) {
+        // A layer shares a draw order across atlas pages and primitive kinds.
+        // Reserve a nested order when its glyph could otherwise be texture-sorted.
+        if !self.layer_stack.is_empty() || self.scroll_capture.is_some() || self.is_capturing_blur() {
+            let bounds = Self::ordering_bounds(primitive.as_ref());
+            if !bounds.is_empty() {
+                self.push_layer(bounds);
+                self.insert_primitive(primitive);
+                self.pop_layer();
+            }
+        } else {
+            self.insert_primitive(primitive);
+        }
+    }
+
     fn insert_primitive_direct(&mut self, primitive: Primitive) {
         let Some(order) = self.order_for_primitive(primitive.as_ref()) else {
             return;
@@ -498,9 +513,12 @@ impl Painter {
         if primitive.animation_id().is_some() {
             primitive.content_mask().bounds
         } else {
-            primitive
-                .bounds()
-                .intersect(&primitive.content_mask().bounds)
+            match primitive {
+                PrimitiveRef::MonochromeSprite(_) | PrimitiveRef::PolychromeSprite(_) => {
+                    primitive.visual_bounds()
+                }
+                _ => primitive.bounds().intersect(&primitive.content_mask().bounds),
+            }
         }
     }
 
