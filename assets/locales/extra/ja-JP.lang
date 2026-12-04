@@ -1,3 +1,26 @@
 Debug.show_element_updates=要素の更新を表示
 Debug.show_element_updates_desc=このフレームで実際に Paint ライフサイクルが実行された要素と cached view の再利用状態を表示します。ページ切替が局所更新、キャッシュ再利用、または全ページ再描画かを直接判別できます。
 Debug.visual_legend=レイアウト：橙=margin · 青=border · 緑=padding · 紫=content · 赤=clip；要素キャッシュ：赤／橙=実際の再 Paint · 緑枠=View キャッシュヒット · 黄=bounds 変化によるミス · 赤枠=dirty／強制更新／再利用失敗 · 紫枠=その他のキャッシュキーまたは retained range ミス · 水色=progressive 再利用
+Import.compatibility.world_match=ワールドを最後に開いたバージョンと一致します。
+Import.compatibility.meets_requirements=コンテンツが指定するバージョン要件を満たしています。
+Import.compatibility.newer_world=ワールドを開くと更新される場合があります。一部のコンテンツやアドオンが動作せず、以前のバージョンで開けなくなる可能性があります。
+Import.compatibility.newer_content=最小バージョン要件を満たしています。新しいバージョンでは、一部のコンテンツ、アドオン、スクリプトが動作しない場合があります。
+Import.compatibility.older_world=ワールドを最後に開いたバージョンより古いため、一部のブロック、エンティティ、データを読み込めない場合があります。
+Import.compatibility.unknown=バージョン情報が不足しているため、互換性を判断できません。
+Import.compatibility.below_world_minimum=ワールドまたはテンプレートの要件より古いため、ゲームで開けない場合があります。
+Import.compatibility.below_engine_minimum=パックの最小エンジンバージョンを下回るため、リソース、ビヘイビアー、スクリプトを読み込めない場合があります。
+Import.compatibility.last_opened=ワールドを最後に開いたバージョン
+Import.compatibility.minimum_client=ワールドの最小クライアントバージョン
+Import.compatibility.template_base=テンプレートのベースバージョン
+Import.compatibility.minimum_engine=パックの最小エンジンバージョン
+Import.compatibility.preview=プレビュー版の実験的な機能は互換性に影響する場合があります。
+Import.targetVersion=インポート先のインスタンス
+Import.download_missing=未インストール
+Import.download_suggestion=一致するインスタンスがありません。{{version}} をインストールすると、自動でインポートされます。
+Import.download_action=ダウンロードしてインポート
+Import.download_resolving=ダウンロードできるバージョンを検索中…
+Import.download_launch_action=ダウンロードしてインポートし、起動
+Import.auto_launch_failed=インポートが完了しました。インスタンス一覧からゲームを起動してください。
+Import.download_failed=バージョンのダウンロードを開けませんでした：{{error}}
+Import.download_unavailable=ダウンロード一覧に利用可能な一致バージョンがありません。
+Import.download_target_not_found=インストール後に一致するインスタンスが見つかりませんでした。

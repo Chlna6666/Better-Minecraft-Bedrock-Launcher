@@ -14,9 +14,10 @@ const CLOSE_DURATION_SECS: f32 = 0.16;
 
 const TRIGGER_HEIGHT: f32 = 40.0;
 const MENU_MAX_HEIGHT: f32 = 240.0;
+const MENU_DETAIL_MAX_HEIGHT: f32 = 312.0;
 const MENU_ROW_HEIGHT: f32 = 32.0;
+const MENU_DETAIL_ROW_HEIGHT: f32 = 44.0;
 const MENU_GAP: f32 = 6.0;
-const MENU_ROW_PITCH: f32 = MENU_ROW_HEIGHT + MENU_GAP;
 const MENU_PADDING_TOP: f32 = 8.0;
 const MENU_PADDING_BOTTOM: f32 = 4.0;
 const MENU_WINDOW_EDGE_PADDING: f32 = 10.0;
@@ -28,19 +29,24 @@ const MENU_MIN_WIDTH: f32 = 120.0;
 #[derive(Clone, Eq, PartialEq)]
 pub struct DropdownOption {
     pub label: SharedString,
+    pub detail: Option<SharedString>,
 }
 
 impl From<&'static str> for DropdownOption {
     fn from(value: &'static str) -> Self {
         Self {
             label: SharedString::from(value),
+            detail: None,
         }
     }
 }
 
 impl From<SharedString> for DropdownOption {
     fn from(value: SharedString) -> Self {
-        Self { label: value }
+        Self {
+            label: value,
+            detail: None,
+        }
     }
 }
 
@@ -158,6 +164,7 @@ struct DropdownOverlaySnapshot {
     phase: DropdownPhase,
     animation_duration: Duration,
     menu_h: Pixels,
+    row_height: Pixels,
 }
 
 #[derive(Clone)]
@@ -305,12 +312,8 @@ fn phase_after_deadline(phase: DropdownPhase, now: Instant) -> DropdownPhase {
     }
 }
 
-fn min_preview_height() -> Pixels {
-    desired_dropdown_height(MENU_MIN_PREVIEW_ROWS)
-}
-
-fn desired_dropdown_height(option_count: f32) -> Pixels {
-    px(MENU_PADDING_TOP + MENU_ROW_PITCH * option_count + MENU_PADDING_BOTTOM)
+fn desired_dropdown_height(option_count: f32, row_height: Pixels) -> Pixels {
+    px(MENU_PADDING_TOP + MENU_PADDING_BOTTOM) + (row_height + px(MENU_GAP)) * option_count
 }
 
 fn choose_dropdown_direction(
@@ -334,19 +337,6 @@ fn choose_dropdown_direction(
     available_above > available_below
 }
 
-fn effective_dropdown_height(available_height: Pixels, desired_height: Pixels) -> Pixels {
-    if available_height <= px(0.0) {
-        return px(0.0);
-    }
-
-    let minimum_preview = min_preview_height().min(desired_height);
-    if available_height >= minimum_preview {
-        desired_height.min(available_height)
-    } else {
-        available_height.min(desired_height)
-    }
-}
-
 fn desired_dropdown_menu_width(
     widest_label: Pixels,
     trigger_width: Pixels,
@@ -361,7 +351,7 @@ fn desired_dropdown_menu_width(
         .min(max_width)
 }
 
-fn option_row(context: &DropdownOptionContext, index: usize) -> AnyElement {
+fn option_row(context: &DropdownOptionContext, index: usize, height: Pixels) -> AnyElement {
     let option = &context.options[index];
     let is_selected = index == context.selected_index;
     let item_bg = if is_selected {
@@ -383,11 +373,11 @@ fn option_row(context: &DropdownOptionContext, index: usize) -> AnyElement {
     let overlay_id = context.overlay_id.clone();
 
     div()
-        .h(px(MENU_ROW_PITCH))
+        .h(height + px(MENU_GAP))
         .pb(px(MENU_GAP))
         .child(
             div()
-                .h(px(MENU_ROW_HEIGHT))
+                .h(height)
                 .rounded(px(crate::ui::theme::tokens::radius::MD))
                 .px(px(10.))
                 .flex()
@@ -397,14 +387,33 @@ fn option_row(context: &DropdownOptionContext, index: usize) -> AnyElement {
                 .bg(item_bg)
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .font_weight(if is_selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(item_fg)
-                        .child(option.label.clone()),
+                        .min_w(px(0.))
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(13.))
+                                .font_weight(if is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(item_fg)
+                                .child(option.label.clone()),
+                        )
+                        .when_some(option.detail.clone(), |this, detail| {
+                            this.child(
+                                div()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_size(px(11.))
+                                    .text_color(context.colors.text_secondary)
+                                    .child(detail),
+                            )
+                        }),
                 )
                 .when(is_selected, |this| {
                     this.child(
@@ -412,6 +421,7 @@ fn option_row(context: &DropdownOptionContext, index: usize) -> AnyElement {
                             .path(lucide_gpui::icon!(check))
                             .w(px(16.))
                             .h(px(16.))
+                            .flex_shrink_0()
                             .opacity(0.9)
                             .text_color(item_fg),
                     )
@@ -478,17 +488,18 @@ pub fn render_overlay(window: &mut Window, state: &DropdownOverlayState) -> AnyE
         overlay_id: active.id.clone(),
     };
     let option_count = options.len();
+    let row_height = active.row_height;
     let option_list = uniform_list(
         active.scroll_id.clone(),
         option_count,
         move |range, _window, _cx| {
             range
-                .map(|index| option_row(&option_context, index))
+                .map(|index| option_row(&option_context, index, row_height))
                 .collect::<Vec<_>>()
         },
     )
     .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
-    .with_item_height(px(MENU_ROW_PITCH))
+    .with_item_height(row_height + px(MENU_GAP))
     .track_scroll(menu_scroll_handle)
     .h_full();
     // The reveal is a retained subtree composite: it captures the content
@@ -936,8 +947,13 @@ impl RenderOnce for Dropdown {
             snapshot
         });
         let menu_width = desired_dropdown_menu_width(widest_label, width, window_size.width);
-        let max_h = px(MENU_MAX_HEIGHT);
-        let desired_h = desired_dropdown_height(options.len() as f32);
+        let has_details = options.iter().any(|option| option.detail.is_some());
+        let (row_height, max_h) = if has_details {
+            (px(MENU_DETAIL_ROW_HEIGHT), px(MENU_DETAIL_MAX_HEIGHT))
+        } else {
+            (px(MENU_ROW_HEIGHT), px(MENU_MAX_HEIGHT))
+        };
+        let desired_h = desired_dropdown_height(options.len() as f32, row_height);
         let capped_h = desired_h.min(max_h);
         let available_space = trigger_bounds.clone().map(|bounds| {
             let safe_top = px(MENU_WINDOW_EDGE_PADDING);
@@ -955,14 +971,15 @@ impl RenderOnce for Dropdown {
                     return true;
                 }
 
-                let minimum_preview = min_preview_height().min(capped_h);
+                let minimum_preview =
+                    desired_dropdown_height(MENU_MIN_PREVIEW_ROWS, row_height).min(capped_h);
                 below < minimum_preview && above > below
             })
             .unwrap_or(false);
         let available_h = available_space
             .map(|(above, below)| if open_up { above } else { below })
             .unwrap_or(max_h);
-        let menu_h = effective_dropdown_height(available_h, capped_h);
+        let menu_h = available_h.min(capped_h);
         let safe_left = px(MENU_WINDOW_EDGE_PADDING);
         let safe_right = window_size.width - px(MENU_WINDOW_EDGE_PADDING);
         let max_left = (safe_right - menu_width).max(safe_left);
@@ -997,6 +1014,7 @@ impl RenderOnce for Dropdown {
             phase,
             animation_duration: state.read(cx).animation_duration,
             menu_h,
+            row_height,
         };
 
         let should_update_overlay = cx.read_global(|overlay: &DropdownOverlayState, _cx| {
@@ -1095,10 +1113,13 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn dropdown_height_matches_virtual_row_pitch() {
-        assert_eq!(desired_dropdown_height(0.0), px(12.0));
-        assert_eq!(desired_dropdown_height(1.0), px(50.0));
-        assert_eq!(desired_dropdown_height(3.0), px(126.0));
-        assert_eq!(min_preview_height(), px(126.0));
+        assert_eq!(desired_dropdown_height(0.0, px(MENU_ROW_HEIGHT)), px(12.0));
+        assert_eq!(desired_dropdown_height(1.0, px(MENU_ROW_HEIGHT)), px(50.0));
+        assert_eq!(desired_dropdown_height(3.0, px(MENU_ROW_HEIGHT)), px(126.0));
+        assert_eq!(
+            desired_dropdown_height(6.0, px(MENU_DETAIL_ROW_HEIGHT)),
+            px(312.0)
+        );
     }
 
     #[::core::prelude::v1::test]

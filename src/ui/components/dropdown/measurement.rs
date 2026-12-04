@@ -12,7 +12,11 @@ impl LabelMeasurement {
     pub(super) fn measure(window: &Window, options: Vec<DropdownOption>) -> Self {
         let font = Self::measurement_font(window);
         let width = options.iter().fold(px(0.0), |widest, option| {
-            widest.max(measure_label(window, &font, &option.label))
+            let label_width = measure_label(window, &font, &option.label, px(13.0));
+            let detail_width = option.detail.as_ref().map_or(px(0.0), |detail| {
+                measure_label(window, &font, detail, px(11.0))
+            });
+            widest.max(label_width).max(detail_width)
         });
         Self {
             font,
@@ -50,7 +54,7 @@ impl LabelMeasurement {
     }
 }
 
-fn measure_label(window: &Window, font: &Font, label: &SharedString) -> Pixels {
+fn measure_label(window: &Window, font: &Font, label: &SharedString, size: Pixels) -> Pixels {
     if label.is_empty() {
         return px(0.0);
     }
@@ -58,7 +62,7 @@ fn measure_label(window: &Window, font: &Font, label: &SharedString) -> Pixels {
         .text_system()
         .shape_line(
             label.clone(),
-            px(13.0),
+            size,
             &[TextRun {
                 len: label.len(),
                 font: font.clone(),

@@ -355,7 +355,9 @@ pub fn start_import_assets_task(
         request.file_paths.len()
     );
     let task_id = crate::tasks::task_manager::create_task(
-        crate::tasks::task_manager::TaskOptions::new(title, TaskStage::QUEUED).detail(detail),
+        crate::tasks::task_manager::TaskOptions::new(title, TaskStage::QUEUED)
+            .detail(detail)
+            .in_current_scope(),
     )?;
     crate::tasks::task_manager::register_cooperative_cancel(task_id.clone());
     let worker_task_id = task_id.clone();

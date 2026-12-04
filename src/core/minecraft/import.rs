@@ -1,7 +1,6 @@
 // src/core/minecraft/import.rs
 
 use anyhow::{Context, Result};
-use bedrock_nbt::NbtTag;
 use gpui::image::ImageFormat;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -15,10 +14,12 @@ use tracing::{debug, error, info, warn};
 use walkdir::WalkDir;
 use zip::ZipArchive;
 
-use crate::core::minecraft::level::decode_root;
 use crate::core::minecraft::paths::{GamePathOptions, resolve_target_parent};
 
+pub(crate) mod compatibility;
+pub(crate) mod download;
 mod entries;
+use compatibility::WorldVersions;
 
 // [修改] 预览信息结构体，现在包含完整的 manifest
 #[derive(Debug, Serialize, Clone)]
@@ -83,6 +84,8 @@ pub struct PackagePreview {
     pub manifest: Option<PartialManifest>,      // [新增]
     pub sub_packs: Option<Vec<PackagePreview>>, // [新增] 子包信息
     pub world_pack_references: Option<Vec<WorldPackReference>>,
+    #[serde(skip)]
+    pub(crate) world_versions: WorldVersions,
     pub valid: bool,                    // [新增] 规范校验
     pub invalid_reason: Option<String>, // [新增]
 }
@@ -234,6 +237,10 @@ pub struct ManifestHeader {
     pub uuid: Option<String>,
     pub description: Option<String>,
     pub version: Option<ManifestVersion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_engine_version: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_game_version: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -388,6 +395,7 @@ fn cape_pack_preview(
         manifest: None,
         sub_packs: None,
         world_pack_references: None,
+        world_versions: WorldVersions::default(),
         valid: true,
         invalid_reason: None,
     })
@@ -413,6 +421,7 @@ pub fn inspect_archive(path: &Path, preferred_lang: Option<&str>) -> Result<Pack
     let mut manifest_data = None;
     let mut sub_packs = Vec::new();
     let mut world_pack_references = Vec::new();
+    let mut world_versions = WorldVersions::default();
     let mut valid = true;
     let mut invalid_reason: Option<String> = None;
     let mut effective_type = target_type.clone();
@@ -438,6 +447,7 @@ pub fn inspect_archive(path: &Path, preferred_lang: Option<&str>) -> Result<Pack
                 scan.packs.len()
             );
             if let Ok(world_preview) = world_preview_from_zip(&mut archive, &world_root) {
+                world_versions = world_preview.world_versions;
                 if !world_preview.name.trim().is_empty() {
                     name = world_preview.name;
                 }
@@ -731,6 +741,7 @@ pub fn inspect_archive(path: &Path, preferred_lang: Option<&str>) -> Result<Pack
 
         if effective_type == ImportTargetType::WorldTemplate {
             let template_root = normalize_root_key(&root_prefix);
+            world_versions = WorldVersions::from_zip(&mut archive, &template_root).1;
             world_pack_references = world_pack_references_from_zip(&mut archive, &template_root);
             let mut seen = std::collections::HashSet::new();
             for pack in &scan.packs {
@@ -798,6 +809,7 @@ pub fn inspect_archive(path: &Path, preferred_lang: Option<&str>) -> Result<Pack
         } else {
             Some(sub_packs)
         },
+        world_versions,
         world_pack_references: if world_pack_references.is_empty() {
             None
         } else {
@@ -2213,15 +2225,9 @@ fn world_preview_from_dir(dir: &Path) -> Result<PackagePreview> {
 
     debug!("Read world dir preview: dir={:?}", dir);
 
-    // level.dat
-    let level_path = dir.join("level.dat");
-    if level_path.exists() {
-        let buf = fs::read(&level_path)?;
-        if let Ok(NbtTag::Compound(root)) = decode_root(&buf) {
-            if let Some(NbtTag::String(n)) = root.get("LevelName") {
-                name = n.clone();
-            }
-        }
+    let (level_name, world_versions) = WorldVersions::read(&dir.join("level.dat"));
+    if let Some(level_name) = level_name {
+        name = level_name;
     }
 
     if name.is_empty() {
@@ -2293,6 +2299,7 @@ fn world_preview_from_dir(dir: &Path) -> Result<PackagePreview> {
         manifest: None,
         sub_packs: None,
         world_pack_references: (!world_pack_references.is_empty()).then_some(world_pack_references),
+        world_versions,
         valid: true,
         invalid_reason: None,
     })
@@ -2317,6 +2324,7 @@ fn world_dir(dir: &Path, options: &GamePathOptions, overwrite: bool) -> Result<P
         manifest: None,
         sub_packs: None,
         world_pack_references: None,
+        world_versions: WorldVersions::default(),
         valid: true,
         invalid_reason: None,
     });
@@ -2772,6 +2780,11 @@ fn pack_preview_from_dir(
         manifest: Some(manifest),
         sub_packs: None, // [新增] 默认为 None
         world_pack_references: None,
+        world_versions: if detected_type == ImportTargetType::WorldTemplate {
+            WorldVersions::read(&dir.join("level.dat")).1
+        } else {
+            WorldVersions::default()
+        },
         valid,
         invalid_reason,
     })
@@ -3460,6 +3473,11 @@ fn pack_preview_from_zip<R: Read + Seek>(
         manifest: Some(manifest),
         sub_packs: None,
         world_pack_references: None,
+        world_versions: if pack.pack_type == ImportTargetType::WorldTemplate {
+            WorldVersions::from_zip(archive, &root_prefix).1
+        } else {
+            WorldVersions::default()
+        },
         valid,
         invalid_reason,
     })
@@ -3477,13 +3495,9 @@ fn world_preview_from_zip<R: Read + Seek>(
 
     debug!("Read world zip preview: root={}", root_prefix);
 
-    let level_path = format!("{}level.dat", root_prefix);
-    if let Some(buf) = read_zip_bytes_case_insensitive(archive, &level_path) {
-        if let Ok(NbtTag::Compound(root)) = decode_root(&buf) {
-            if let Some(NbtTag::String(n)) = root.get("LevelName") {
-                name = n.clone();
-            }
-        }
+    let (level_name, world_versions) = WorldVersions::from_zip(archive, root_prefix);
+    if let Some(level_name) = level_name {
+        name = level_name;
     }
 
     if name.is_empty() {
@@ -3542,6 +3556,7 @@ fn world_preview_from_zip<R: Read + Seek>(
         manifest: None,
         sub_packs: None,
         world_pack_references: (!world_pack_references.is_empty()).then_some(world_pack_references),
+        world_versions,
         valid: true,
         invalid_reason: None,
     })
@@ -3608,6 +3623,8 @@ pub fn archive_optimized(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bedrock_nbt::NbtTag;
+    use bedrock_world::LevelDatDocument;
     use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
     use std::io::Cursor;
     use zip::{ZipWriter, write::SimpleFileOptions};
@@ -3647,6 +3664,60 @@ mod tests {
             assert_eq!(preview.name, "Sulfur");
             assert!(preview.valid);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn world_archive_inspection_reads_level_dat_and_embedded_pack_requirements() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("world.mcworld");
+        let mut zip = ZipWriter::new(File::create(&path)?);
+        let options = SimpleFileOptions::default();
+        let version = |parts: [i32; 5]| NbtTag::List(parts.into_iter().map(NbtTag::Int).collect());
+        let root = NbtTag::Compound(indexmap::IndexMap::from([
+            (
+                "LevelName".to_string(),
+                NbtTag::String("Test World".to_string()),
+            ),
+            (
+                "lastOpenedWithVersion".to_string(),
+                version([1, 26, 65, 1, 0]),
+            ),
+            (
+                "MinimumCompatibleClientVersion".to_string(),
+                version([1, 26, 60, 0, 0]),
+            ),
+        ]));
+        zip.start_file("world/level.dat", options)?;
+        zip.write_all(&bedrock_world::level::encode(&LevelDatDocument::new(
+            10, root,
+        ))?)?;
+        zip.start_file("world/behavior_packs/demo/manifest.json", options)?;
+        zip.write_all(br#"{"format_version":2,"header":{"name":"Demo","uuid":"f7fecf88-9938-d80a-fd99-65a825564e85","version":[2,0,0],"min_engine_version":"1.26.70"},"modules":[{"type":"data"}]}"#)?;
+        zip.finish()?;
+
+        let preview = inspect_archive(&path, None)?;
+        assert_eq!(preview.name, "Test World");
+        let mut requirements = compatibility::Requirements::default();
+        requirements.include(&preview);
+        assert_eq!(
+            requirements.last_opened.map(|v| v.to_string()).as_deref(),
+            Some("1.26.65.1")
+        );
+        assert_eq!(
+            requirements
+                .minimum_client
+                .map(|v| v.to_string())
+                .as_deref(),
+            Some("1.26.60")
+        );
+        assert_eq!(
+            requirements
+                .minimum_engine
+                .map(|v| v.to_string())
+                .as_deref(),
+            Some("1.26.70")
+        );
         Ok(())
     }
 }

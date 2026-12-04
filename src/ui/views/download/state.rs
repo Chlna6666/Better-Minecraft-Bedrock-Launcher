@@ -1,4 +1,6 @@
-use gpui::{App, BoundedImageCache, Entity, Global, ScrollHandle, SharedString, Task, WeakEntity, point, px};
+use gpui::{
+    App, BoundedImageCache, Entity, Global, ScrollHandle, SharedString, Task, WeakEntity, point, px,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -73,6 +75,26 @@ pub struct GameDialogState {
     pub is_gdk: bool,
     pub file_name: SharedString,
     pub local_path: Option<SharedString>,
+    pub(crate) import_after: Option<ImportAfterInstall>,
+}
+
+impl GameDialogState {
+    pub(super) fn levilamina_versions(
+        &self,
+        support: &crate::core::levilamina::support::Database,
+    ) -> Vec<String> {
+        if self.is_gdk {
+            support.loader_versions(self.version.as_ref())
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ImportAfterInstall {
+    pub(crate) content: crate::core::minecraft::install::ContentImport,
+    pub(crate) launch: bool,
 }
 
 #[derive(Clone, Debug)]

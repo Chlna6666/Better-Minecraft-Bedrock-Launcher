@@ -1,3 +1,26 @@
 Debug.show_element_updates=요소 업데이트 표시
 Debug.show_element_updates_desc=이 프레임에서 실제로 Paint 수명 주기가 실행된 요소와 cached view 재사용 상태를 표시합니다. 페이지 전환이 국소 업데이트인지, 캐시 재사용인지, 전체 페이지 재그리기인지 창에서 바로 구분할 수 있습니다.
 Debug.visual_legend=레이아웃: 주황=margin · 파랑=border · 초록=padding · 보라=content · 빨강=clip; 요소 캐시: 빨강/주황=실제 재 Paint · 초록 테두리=View 캐시 적중 · 노랑=bounds 변화 캐시 미스 · 빨간 테두리=dirty/강제 새로고침/재사용 실패 · 보라 테두리=기타 캐시 키 또는 retained range 미스 · 청록=progressive 재사용
+Import.compatibility.world_match=월드를 마지막으로 열었던 버전과 일치합니다.
+Import.compatibility.meets_requirements=콘텐츠의 명시된 버전 요구 사항을 충족합니다.
+Import.compatibility.newer_world=월드를 열면 저장 데이터가 업그레이드될 수 있습니다. 일부 콘텐츠나 애드온이 호환되지 않거나 이전 버전에서 열리지 않을 수 있습니다.
+Import.compatibility.newer_content=최소 버전 요구 사항을 충족합니다. 더 높은 버전에서는 일부 콘텐츠, 애드온 또는 스크립트가 호환되지 않을 수 있습니다.
+Import.compatibility.older_world=월드를 마지막으로 열었던 버전보다 낮습니다. 일부 블록, 엔티티 또는 저장 데이터를 불러오지 못할 수 있습니다.
+Import.compatibility.unknown=버전 정보가 부족해 호환성을 판단할 수 없습니다.
+Import.compatibility.below_world_minimum=월드 또는 템플릿의 버전 요구 사항보다 낮아 게임에서 열리지 않을 수 있습니다.
+Import.compatibility.below_engine_minimum=팩의 최소 엔진 버전보다 낮아 리소스, 동작 또는 스크립트를 불러오지 못할 수 있습니다.
+Import.compatibility.last_opened=월드를 마지막으로 연 버전
+Import.compatibility.minimum_client=월드 최소 클라이언트 버전
+Import.compatibility.template_base=템플릿 기본 버전
+Import.compatibility.minimum_engine=팩 최소 엔진 버전
+Import.compatibility.preview=프리뷰의 실험 기능이 호환성에 영향을 줄 수 있습니다.
+Import.targetVersion=가져올 인스턴스
+Import.download_missing=설치되지 않음
+Import.download_suggestion=일치하는 인스턴스가 없습니다. {{version}}을 설치하면 자동으로 가져옵니다.
+Import.download_action=다운로드 후 가져오기
+Import.download_resolving=다운로드할 버전을 찾는 중…
+Import.download_launch_action=다운로드, 가져오기 및 실행
+Import.auto_launch_failed=콘텐츠를 가져왔습니다. 인스턴스 목록에서 게임을 실행하세요.
+Import.download_failed=버전 다운로드를 열 수 없습니다: {{error}}
+Import.download_unavailable=다운로드 목록에 일치하는 버전이 없습니다.
+Import.download_target_not_found=설치 후 일치하는 새 인스턴스를 찾을 수 없습니다.

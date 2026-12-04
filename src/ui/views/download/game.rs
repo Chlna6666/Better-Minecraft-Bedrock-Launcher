@@ -1,5 +1,4 @@
 use crate::tasks::task_manager::{self, TaskSnapshot};
-use crate::ui::views::tasks::task_stage_text;
 use crate::ui::components::dropdown::{Dropdown, DropdownOption};
 use crate::ui::components::icon::themed_icon;
 use crate::ui::components::input::{Input, InputState};
@@ -9,11 +8,12 @@ use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
 use crate::ui::views::download::state::{
     DownloadChannelFilter, DownloadLoaderFilter, DownloadPageState, GameDialogCdnResult,
-    GameDialogKind, GameDialogState,
+    GameDialogKind, GameDialogState, ImportAfterInstall,
 };
 use crate::ui::views::download::{
     DownloadTab, GamePanelObserveSignature, build_game_panel_observe_signature,
 };
+use crate::ui::views::tasks::task_stage_text;
 use crate::utils::file_ops;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -252,9 +252,8 @@ fn rebuild_game_panel_render_cache(
             DownloadChannelFilter::Beta => version.version_type == 1,
             DownloadChannelFilter::Preview => version.version_type >= 2,
         };
-        let loader_supported = state
-            .levilamina_support
-            .supports_game(version.version.as_ref());
+        let loader_supported = version.is_gdk
+            && state.levilamina_support.supports_game(version.version.as_ref());
         let loader_matches = match state.loader_filter {
             DownloadLoaderFilter::All => true,
             DownloadLoaderFilter::Vanilla => !loader_supported,
@@ -481,7 +480,7 @@ pub(super) fn render_game_panel(
                 local_path,
                 task_id.is_some(),
                 active_snapshot,
-                state.levilamina_support.supports_game(row.version.as_ref()),
+                row.is_gdk && state.levilamina_support.supports_game(row.version.as_ref()),
                 &row_icon_cache,
             ))
     })
@@ -1069,6 +1068,7 @@ fn render_version_row(
                         version_type: if is_preview { 2 } else { 0 },
                         md5: md5.clone(),
                         is_gdk,
+                        import_after: None,
                         file_name: file_name.clone(),
                         local_path: local_path.or_else(|| {
                             if local_ready {
@@ -1083,6 +1083,44 @@ fn render_version_row(
         })
         .when_some(active_task, |this, _snap| this);
     row.into_any_element()
+}
+
+pub(crate) fn open_content_install(
+    remote: crate::core::minecraft::remote_versions::RemoteMinecraftVersion,
+    import_after: ImportAfterInstall,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let window = crate::app::show_main_window(cx)
+        .ok_or_else(|| anyhow::anyhow!("{}", t!("Import.open_failed")))?;
+    crate::ui::navigation::navigate_to(cx, crate::ui::navigation::AppRoute::Download);
+    cx.update_global(|state: &mut DownloadPageState, _| state.tab = DownloadTab::Game);
+    let package_id = SharedString::from(remote.package_id);
+    let local_path = cx
+        .global::<DownloadPageState>()
+        .local_path_by_package
+        .get(&package_id)
+        .cloned();
+    let version = SharedString::from(remote.version);
+    let file_name = sanitize_game_file_name(&version, &version, remote.is_gdk);
+    window.update(cx, |_, window, cx| {
+        window.activate_window();
+        open_game_dialog(
+            window,
+            cx,
+            GameDialogState {
+                kind: GameDialogKind::ConfirmDownload,
+                version,
+                file_name,
+                package_id,
+                version_type: remote.version_type,
+                md5: remote.md5.map(SharedString::from),
+                is_gdk: remote.is_gdk,
+                local_path,
+                import_after: Some(import_after),
+            },
+        );
+    })?;
+    Ok(())
 }
 
 fn open_game_dialog(window: &mut Window, cx: &mut App, dialog: GameDialogState) {
@@ -1108,15 +1146,17 @@ fn open_game_dialog(window: &mut Window, cx: &mut App, dialog: GameDialogState) 
         state.game_dialog_cdn_results.clear();
         state.game_dialog_selected_cdn_base = selected_cdn_base;
         state.game_dialog_install_levilamina = false;
-        state.game_dialog_selected_levilamina_version = state
-            .levilamina_support
-            .loader_versions(dialog.version.as_ref())
+        state.game_dialog_selected_levilamina_version = dialog
+            .levilamina_versions(&state.levilamina_support)
             .into_iter()
             .next()
             .map(SharedString::from)
             .unwrap_or_else(|| SharedString::from(""));
     });
     if is_confirm_download {
+        if dialog.is_gdk {
+            super::ensure_levilamina_support_loaded(cx);
+        }
         let version_name_label = t!("DownloadPage.version_name");
         let folder_input = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
@@ -1373,13 +1413,33 @@ fn start_game_operation(
 
     close_game_dialog(cx);
 
-    let task_id = match crate::core::minecraft::install::start(request) {
+    let (launch_ready, launch_version) = dialog
+        .import_after
+        .as_ref()
+        .filter(|followup| followup.launch)
+        .map_or((None, None), |_| {
+            let (send, receive) = tokio::sync::oneshot::channel();
+            (Some(send), Some(receive))
+        });
+    let task_id = match crate::core::minecraft::install::start(request, launch_ready) {
         Ok(task_id) => task_id,
         Err(error) => {
             toast::error(cx, SharedString::from(error));
             return;
         }
     };
+    if let Some(launch_version) = launch_version {
+        cx.spawn(async move |cx| {
+            if let Ok(version) = launch_version.await {
+                let _ = cx.update(|cx| {
+                    if crate::ui::hooks::launcher::start((&version).into(), cx).is_none() {
+                        toast::error(cx, t!("Import.auto_launch_failed"));
+                    }
+                });
+            }
+        })
+        .detach();
+    }
     let task_key = SharedString::from(task_id.to_string());
     let task_snapshot = task_manager::snapshot_arc(task_id.as_ref());
     cx.update_global(|state: &mut DownloadPageState, _cx| {
@@ -1422,12 +1482,7 @@ fn build_game_install_request(
             url: apply_cdn_base(dialog.package_id.as_ref(), &base)?,
         }
     } else {
-        let package_id = if dialog.package_id.contains('_') {
-            dialog.package_id.to_string()
-        } else {
-            format!("{}_1", dialog.package_id)
-        };
-        GamePackageSource::Appx { package_id }
+        GamePackageSource::catalog(&dialog.package_id, false)?
     };
 
     Ok(GameInstallRequest {
@@ -1439,6 +1494,10 @@ fn build_game_install_request(
         force_download,
         levilamina_version,
         source,
+        content_import: dialog
+            .import_after
+            .as_ref()
+            .map(|followup| followup.content.clone()),
     })
 }
 
@@ -2537,7 +2596,13 @@ pub(super) fn render_game_dialog(
             ))
             .child(render_dialog_button(
                 colors,
-                if is_local_install_confirm {
+                if let Some(followup) = &dialog.import_after {
+                    if followup.launch {
+                        t!("Import.download_launch_action")
+                    } else {
+                        t!("Import.download_action")
+                    }
+                } else if is_local_install_confirm {
                     t!("DownloadPage.start_install")
                 } else {
                     t!("DownloadPage.start_download")
@@ -2555,13 +2620,19 @@ pub(super) fn render_game_dialog(
                         });
                         let levilamina_version =
                             cx.read_global(|state: &DownloadPageState, _cx| {
-                                let selected =
-                                    state.game_dialog_selected_levilamina_version.as_ref();
-                                (state.game_dialog_install_levilamina
-                                    && state
-                                        .levilamina_support
-                                        .supports_loader(dialog.version.as_ref(), selected))
-                                .then(|| selected.to_owned())
+                                if !state.game_dialog_install_levilamina {
+                                    return None;
+                                }
+                                let versions =
+                                    dialog.levilamina_versions(&state.levilamina_support);
+                                let index = versions
+                                    .iter()
+                                    .position(|version| {
+                                        version
+                                            == state.game_dialog_selected_levilamina_version.as_ref()
+                                    })
+                                    .unwrap_or(0);
+                                versions.into_iter().nth(index)
                             });
                         let force_download =
                             cx.update_global(|state: &mut DownloadPageState, _cx| {

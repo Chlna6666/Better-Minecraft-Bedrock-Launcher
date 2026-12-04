@@ -1,3 +1,4 @@
+mod compatibility;
 pub mod view;
 
 use std::cell::RefCell;
@@ -231,10 +232,10 @@ fn has_supported_extension(path: &Path, extensions: &[&str]) -> bool {
 
 fn options(cx: &mut App) -> WindowOptions {
     let mut options = WindowOptions::default();
-    let fixed_size = size(px(980.), px(720.));
-    options.window_bounds = Some(WindowBounds::centered(fixed_size, cx));
-    options.window_min_size = Some(fixed_size);
-    options.is_resizable = false;
+    let initial_size = size(px(980.), px(720.));
+    options.window_bounds = Some(WindowBounds::centered(initial_size, cx));
+    options.window_min_size = Some(size(px(600.), px(460.)));
+    options.is_resizable = true;
     options.is_minimizable = true;
     options.is_movable = true;
 

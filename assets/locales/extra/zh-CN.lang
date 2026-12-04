@@ -1,3 +1,26 @@
 Debug.show_element_updates=显示元素刷新
 Debug.show_element_updates_desc=高亮本帧真正执行 Paint 的元素，并显示 cached view 的缓存状态。切换页面时可直接判断是局部更新、缓存复用还是整页重绘。
 Debug.visual_legend=布局：橙=margin · 蓝=border · 绿=padding · 紫=content · 红=clip；元素缓存：红/橙=实际重新 Paint · 绿框=View 缓存命中 · 黄=bounds 变化导致缓存失效 · 红框=dirty/强制刷新/复用失败 · 紫框=其它缓存键或 retained range 失效 · 青=progressive 复用
+Import.compatibility.world_match=与地图最后打开的版本一致。
+Import.compatibility.meets_requirements=满足内容已声明的版本要求。
+Import.compatibility.newer_world=首次打开时可能升级存档，部分地图内容或附加包可能不兼容。升级后旧版本可能无法再打开。
+Import.compatibility.newer_content=满足最低版本要求。部分内容、附加包或脚本在更高版本中可能不兼容。
+Import.compatibility.older_world=低于地图最后打开的版本。部分方块、实体或存档数据可能无法读取。
+Import.compatibility.unknown=版本信息不足，无法判断兼容性。
+Import.compatibility.below_world_minimum=低于地图或模板的版本要求，游戏可能无法打开它。
+Import.compatibility.below_engine_minimum=低于包的最低引擎版本，资源、行为或脚本可能无法加载。
+Import.compatibility.last_opened=地图最后打开版本
+Import.compatibility.minimum_client=地图最低客户端版本
+Import.compatibility.template_base=模板基础版本
+Import.compatibility.minimum_engine=包最低引擎版本
+Import.compatibility.preview=预览版的实验性功能可能影响兼容性。
+Import.targetVersion=导入到实例
+Import.download_missing=尚未安装
+Import.download_suggestion=没有匹配的实例。建议下载安装 {{version}}，安装完成后会自动导入。
+Import.download_action=去下载并导入
+Import.download_resolving=正在匹配下载版本…
+Import.download_launch_action=下载、导入并启动
+Import.auto_launch_failed=资源已导入。请从实例列表启动游戏。
+Import.download_failed=无法打开版本下载：{{error}}
+Import.download_unavailable=下载目录中暂无可用的匹配版本。
+Import.download_target_not_found=安装后无法找到匹配的新实例。

@@ -1,3 +1,26 @@
 Debug.show_element_updates=Show element updates
 Debug.show_element_updates_desc=Highlight elements whose Paint lifecycle actually ran this frame and show cached-view reuse status. Page switches can be classified as local updates, cache reuse, or full-page repaint directly on the window.
 Debug.visual_legend=Layout: orange=margin · blue=border · green=padding · purple=content · red=clip; element cache: red/orange=actual repaint · green outline=View cache hit · yellow=bounds cache miss · red outline=dirty/forced refresh/reuse failure · purple outline=other cache key or retained-range miss · cyan=progressive reuse
+Import.compatibility.world_match=Matches the version that last opened the world.
+Import.compatibility.meets_requirements=Meets the declared version requirements.
+Import.compatibility.newer_world=Opening this world may upgrade it. Some world content or add-ons may be incompatible, and older versions may no longer open it.
+Import.compatibility.newer_content=Meets the minimum version requirement. Some content, add-ons, or scripts may be incompatible with newer versions.
+Import.compatibility.older_world=Older than the version that last opened the world. Some blocks, entities, or saved data may fail to load.
+Import.compatibility.unknown=There is too little version information to assess compatibility.
+Import.compatibility.below_world_minimum=Below the world or template's version requirement. The game may be unable to open it.
+Import.compatibility.below_engine_minimum=Below the pack's minimum engine version. Resources, behaviors, or scripts may fail to load.
+Import.compatibility.last_opened=World last opened with
+Import.compatibility.minimum_client=World minimum client
+Import.compatibility.template_base=Template base version
+Import.compatibility.minimum_engine=Pack minimum engine
+Import.compatibility.preview=Experimental features in Preview may affect compatibility.
+Import.targetVersion=Target instance
+Import.download_missing=Not installed
+Import.download_suggestion=No matching instance. Install {{version}} to import automatically once setup finishes.
+Import.download_action=Download and import
+Import.download_resolving=Finding a download…
+Import.download_launch_action=Download, import, and launch
+Import.auto_launch_failed=Content was imported. Start the game from the instance list.
+Import.download_failed=Could not open the version download: {{error}}
+Import.download_unavailable=The download catalog has no available matching version.
+Import.download_target_not_found=The matching instance could not be found after installation.

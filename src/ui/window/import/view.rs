@@ -1,8 +1,10 @@
+use super::compatibility;
 use crate::core::minecraft::assets::{
     CheckImportRequest, ImportAssetsRequest, check_import_conflict,
     discard_import_inspection_result, start_import_assets_task, start_import_inspection_task,
     take_import_inspection_result,
 };
+use crate::core::minecraft::import::compatibility::Requirements;
 use crate::core::minecraft::import::{
     ImportCheckResult, PackagePreview, PreviewIconData, PreviewImageFormat, WorldPackReference,
 };
@@ -10,13 +12,13 @@ use crate::core::version::launch_versions::folder_matches;
 use crate::launch::ImportLaunchContext;
 use crate::ui::components::dropdown::{self, Dropdown, DropdownOption};
 use crate::ui::components::minecraft_text::MinecraftFormattedText;
-use crate::ui::components::scroll::ScrollableElement;
+use crate::ui::components::scroll::{ScrollableElement, Scrollbar};
 use crate::ui::components::toast;
 use crate::ui::hooks::launcher;
 use crate::ui::hooks::launcher::{LaunchVersionDescriptor, LauncherSnapshot};
 use crate::ui::hooks::local_versions::{
-    VersionRefresh, build_type, detail_label, display_type, edition, enable_isolation,
-    ensure_loaded, isolation_label, primary_label, snapshot, target_root_path, type_summary_label,
+    VersionRefresh, build_type, edition, enable_isolation, ensure_loaded, isolation_label,
+    primary_label, snapshot, target_root_path, type_summary_label,
 };
 use crate::ui::state::i18n::I18n;
 #[cfg(target_os = "windows")]
@@ -33,6 +35,8 @@ use gpui::{InteractiveElement, ParentElement, Styled};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
+
+mod download;
 
 const IMPORT_WINDOW_NARROW_WIDTH_PX: f32 = 520.0;
 const IMPORT_WINDOW_COMPACT_WIDTH_PX: f32 = 420.0;
@@ -119,6 +123,11 @@ pub struct ImportWindowView {
     preview_index: Option<usize>,
     target: ImportWindowTarget,
     selected_folder: Option<SharedString>,
+    selection_is_manual: bool,
+    requirements: Requirements,
+    content_scroll: ScrollHandle,
+    instance_scroll: ScrollHandle,
+    finding_download: bool,
     status: Option<(StatusKind, SharedString)>,
     conflict: Option<ImportCheckResult>,
     conflict_count: usize,
@@ -294,6 +303,11 @@ impl ImportWindowView {
             batch_previews: Vec::new(),
             preview_index: None,
             selected_folder: target.version_folder.clone(),
+            selection_is_manual: false,
+            requirements: Requirements::default(),
+            content_scroll: ScrollHandle::new(),
+            instance_scroll: ScrollHandle::new(),
+            finding_download: false,
             target,
             status: None,
             conflict: None,
@@ -321,7 +335,7 @@ impl ImportWindowView {
 
     fn sync_selected_folder(&mut self, cx: &mut Context<Self>) {
         let snapshot = snapshot(cx);
-        if snapshot.versions.is_empty() {
+        if self.is_importing || self.finding_download {
             return;
         }
 
@@ -343,10 +357,21 @@ impl ImportWindowView {
                 .iter()
                 .any(|version| folder_matches(version.folder.as_ref(), selected.as_ref()))
         });
-        if !exists {
-            self.selected_folder =
-                Some(SharedString::from(snapshot.versions[0].folder.to_string()));
+        if exists && self.selection_is_manual {
+            return;
         }
+        self.selection_is_manual = false;
+        let ordered = compatibility::ordered_instances(self.requirements, &snapshot.versions);
+        self.selected_folder = ordered
+            .first()
+            .filter(|version| {
+                self.requirements.target_version().is_none()
+                    || self
+                        .requirements
+                        .match_priority(compatibility::game_version(version))
+                        .is_some()
+            })
+            .map(|version| SharedString::from(version.folder.clone()));
     }
 
     fn inspect_file(&mut self, cx: &mut Context<Self>) {
@@ -357,6 +382,7 @@ impl ImportWindowView {
         self.is_inspecting = true;
         self.preview_index = None;
         self.batch_previews.clear();
+        self.requirements = Requirements::default();
         self.status = None;
 
         let file_paths = self.file_paths.clone();
@@ -443,6 +469,9 @@ impl ImportWindowView {
                     let path_text = path.display().to_string();
                     match inspection.result {
                         Ok(preview) => {
+                            if preview.valid {
+                                this.requirements.include(&preview);
+                            }
                             debug!(
                                 "Import window inspect success: path={}, name={}, kind={}, valid={}",
                                 path_text, preview.name, preview.kind, preview.valid
@@ -473,6 +502,7 @@ impl ImportWindowView {
 
                 this.preview_index = preview_index;
                 this.batch_previews = entries;
+                this.sync_selected_folder(cx);
                 if failed > 0 {
                     let message = if total == 1 {
                         this.batch_previews
@@ -497,7 +527,7 @@ impl ImportWindowView {
     }
 
     pub(crate) fn append_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if self.is_importing || paths.is_empty() {
+        if self.is_importing || self.finding_download || paths.is_empty() {
             return;
         }
 
@@ -538,11 +568,15 @@ impl ImportWindowView {
             launch_after_import,
         } = options;
         let Some(selected_folder) = self.selected_folder.clone() else {
+            if self.suggested_download(&snapshot(cx)).is_some() {
+                self.start_download(launch_after_import, cx);
+                return;
+            }
             self.status = Some((StatusKind::Error, t!("Import.errors.no_selected_version")));
             cx.notify();
             return;
         };
-        if self.is_importing {
+        if self.is_importing || self.finding_download {
             return;
         }
         if self.has_invalid_or_failed_preview() {
@@ -568,7 +602,7 @@ impl ImportWindowView {
         let edition = edition(selected_version);
         let enable_isolation = enable_isolation(selected_version);
         let user_id = self.target_user_id(&selected_folder);
-        let launch_version = launch_version_descriptor(selected_version);
+        let launch_version = LaunchVersionDescriptor::from(selected_version);
         let file_paths = self
             .file_paths
             .iter()
@@ -888,10 +922,11 @@ impl ImportWindowView {
     }
 
     fn set_selected_folder(&mut self, folder: SharedString, cx: &mut Context<Self>) {
-        if self.target.lock_version {
+        if self.target.lock_version || self.finding_download {
             return;
         }
         self.selected_folder = Some(folder);
+        self.selection_is_manual = true;
         cx.notify();
     }
 
@@ -980,9 +1015,14 @@ impl Render for ImportWindowView {
         let use_two_column_layout = self.two_column_layout;
         let colors = self.theme_colors(frame_now, cx);
         let is_overlay = self.presentation == ImportPresentation::Overlay;
-        let content_padding = if is_overlay { 16.0 } else { 20.0 };
-        let column_gap = if is_overlay { 16.0 } else { 24.0 };
-        let sidebar_dropdown_width = px((window_width_px - 40.0).clamp(240.0, 520.0));
+        let content_padding = px(if is_overlay { 16.0 } else { 20.0 });
+        let instance_width = px((window_width_px * 0.37).clamp(304.0, 420.0));
+        let card_width = if use_two_column_layout {
+            instance_width
+        } else {
+            px(window_width_px) - content_padding * 2.
+        };
+        let dropdown_width = (card_width - px(50.)).max(px(200.));
         let versions = snapshot(cx);
         let launcher_snapshot = if self.presentation == ImportPresentation::Window
             || self.close_after_launch_completion
@@ -1005,9 +1045,58 @@ impl Render for ImportWindowView {
         let title = t!("Import.title");
         let processing_label = t!("Import.processing");
         let done_label = t!("Import.done");
-        let start_import_label = t!("Import.startImport");
-        let start_import_and_launch_label = t!("Import.startImportAndLaunch");
+        let download_target =
+            self.selected_folder.is_none() && self.suggested_download(&versions).is_some();
+        let start_import_label = if download_target {
+            t!("Import.download_action")
+        } else {
+            t!("Import.startImport")
+        };
+        let start_import_and_launch_label = if download_target {
+            t!("Import.download_launch_action")
+        } else {
+            t!("Import.startImportAndLaunch")
+        };
 
+        let preview = render_preview_card(self, &colors, cx);
+        let target = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(render_versions_card(
+                self,
+                &colors,
+                cx,
+                &versions,
+                dropdown_width,
+            ))
+            .children(render_status_box(self, &colors));
+        let content = if use_two_column_layout {
+            div()
+                .flex()
+                .gap(px(12.))
+                .child(
+                    scroll_pane(preview, &self.content_scroll, "import-preview", &colors).flex_1(),
+                )
+                .child(
+                    scroll_pane(target, &self.instance_scroll, "import-instance", &colors)
+                        .flex_none()
+                        .w(instance_width),
+                )
+        } else {
+            scroll_pane(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(target)
+                    .child(preview),
+                &self.content_scroll,
+                "import-preview",
+                &colors,
+            )
+        };
         let mut root = div()
             .relative()
             .size_full()
@@ -1025,91 +1114,7 @@ impl Render for ImportWindowView {
                     .flex_col()
                     .min_h(px(0.))
                     .child(render_window_header(self, &colors, title, window, cx))
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h(px(0.))
-                            .overflow_y_scrollbar()
-                            .px(px(content_padding))
-                            .py(px(if is_overlay { 14.0 } else { 18.0 }))
-                            .flex()
-                            .min_h(px(0.))
-                            .justify_center()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .max_w(px(1080.))
-                                    .min_h(px(0.))
-                                    .when(use_two_column_layout, |this| {
-                                        this.child(
-                                            div()
-                                                .w_full()
-                                                .flex()
-                                                .items_start()
-                                                .min_h(px(0.))
-                                                .gap(px(column_gap))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w(px(0.))
-                                                        .min_h(px(0.))
-                                                        .child(render_preview_card(
-                                                            self, &colors, cx,
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(if is_overlay {
-                                                            316.0
-                                                        } else {
-                                                            332.0
-                                                        }))
-                                                        .flex_none()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(14.))
-                                                        .child(render_versions_card(
-                                                            self,
-                                                            &colors,
-                                                            cx,
-                                                            &versions,
-                                                            px(if is_overlay {
-                                                                280.0
-                                                            } else {
-                                                                296.0
-                                                            }),
-                                                        ))
-                                                        .when_some(
-                                                            render_status_box(self, &colors),
-                                                            |this, status| this.child(status),
-                                                        ),
-                                                ),
-                                        )
-                                    })
-                                    .when(!use_two_column_layout, |this| {
-                                        this.child(
-                                            div()
-                                                .w_full()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(14.))
-                                                .child(render_preview_card(self, &colors, cx))
-                                                .child(render_versions_card(
-                                                    self,
-                                                    &colors,
-                                                    cx,
-                                                    &versions,
-                                                    sidebar_dropdown_width,
-                                                ))
-                                                .when_some(
-                                                    render_status_box(self, &colors),
-                                                    |this, status| this.child(status),
-                                                ),
-                                        )
-                                    }),
-                            ),
-                    )
+                    .child(content.flex_1().min_h(px(0.)).mx(content_padding))
                     .child(render_footer(
                         self,
                         &colors,
@@ -1124,12 +1129,17 @@ impl Render for ImportWindowView {
                         } else {
                             start_import_label
                         },
-                        if self.is_importing {
+                        if self.finding_download {
+                            t!("Import.download_resolving")
+                        } else if self.is_importing {
                             processing_label
                         } else {
                             start_import_and_launch_label
                         },
-                        versions.versions.is_empty() || self.has_invalid_or_failed_preview(),
+                        (!download_target
+                            && (self.selected_folder.is_none() || versions.versions.is_empty()))
+                            || self.finding_download
+                            || self.has_invalid_or_failed_preview(),
                         cx,
                     )),
             );
@@ -1195,6 +1205,38 @@ impl Render for ImportWindowView {
 
         root
     }
+}
+
+fn scroll_pane(
+    content: impl IntoElement,
+    scroll: &ScrollHandle,
+    id: &'static str,
+    colors: &ThemeColors,
+) -> Div {
+    div()
+        .relative()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .child(
+            div()
+                .id((id, 0_u32))
+                .size_full()
+                .overflow_y_scrollbar()
+                .track_scroll(scroll)
+                .pr(px(12.))
+                .py(px(16.))
+                .flex()
+                .flex_col()
+                .child(div().w_full().flex_none().child(content)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom_0()
+                .child(Scrollbar::new((id, 1_u32), scroll, colors)),
+        )
 }
 
 fn render_window_header(
@@ -1567,7 +1609,6 @@ fn render_preview_card(this: &ImportWindowView, colors: &ThemeColors, cx: &App) 
 
     if let Some(preview) = this.preview() {
         if is_world_preview(preview) {
-            let map_name_label = t!("Import.mapName");
             let map_type_label = t!("Import.mapType");
             let file_size_label = t!("Import.fileSize");
 
@@ -1621,26 +1662,20 @@ fn render_preview_card(this: &ImportWindowView, colors: &ThemeColors, cx: &App) 
                     div()
                         .w_full()
                         .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .child(preview_info_row(
-                            colors,
-                            map_name_label,
-                            SharedString::from(preview.name.clone()),
-                            lucide_gpui::icon!(map),
-                        ))
-                        .child(preview_info_row(
+                        .flex_wrap()
+                        .gap(px(12.))
+                        .child(div().flex_1().min_w(px(112.)).child(info_summary_row(
                             colors,
                             map_type_label,
                             ImportWindowView::kind_label(&preview.kind, cx),
                             lucide_gpui::icon!(map_pinned),
-                        ))
-                        .child(preview_info_row(
+                        )))
+                        .child(div().flex_1().min_w(px(112.)).child(info_summary_row(
                             colors,
                             file_size_label,
                             SharedString::from(format_size(preview.size)),
                             lucide_gpui::icon!(hard_drive_download),
-                        )),
+                        ))),
                 );
 
             if let Some(sub_packs) = &preview.sub_packs {
@@ -1691,7 +1726,6 @@ fn render_preview_card(this: &ImportWindowView, colors: &ThemeColors, cx: &App) 
         }
 
         if is_world_template_preview(preview) {
-            let template_name_label = t!("Import.templateName");
             let template_type_label = t!("Import.templateType");
             let template_version_label = t!("Import.templateVersion");
             let file_size_label = t!("Import.fileSize");
@@ -1748,34 +1782,28 @@ fn render_preview_card(this: &ImportWindowView, colors: &ThemeColors, cx: &App) 
                     div()
                         .w_full()
                         .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .child(preview_info_row(
-                            colors,
-                            template_name_label,
-                            SharedString::from(preview.name.clone()),
-                            lucide_gpui::icon!(package_open),
-                        ))
-                        .child(preview_info_row(
+                        .flex_wrap()
+                        .gap(px(12.))
+                        .child(div().flex_1().min_w(px(112.)).child(info_summary_row(
                             colors,
                             template_type_label,
                             ImportWindowView::kind_label(&preview.kind, cx),
                             lucide_gpui::icon!(layout_template),
-                        ))
-                        .when_some(preview.version.as_ref(), |this, version| {
-                            this.child(preview_info_row(
+                        )))
+                        .when_some(preview.version.as_ref(), |row, version| {
+                            row.child(div().flex_1().min_w(px(112.)).child(info_summary_row(
                                 colors,
                                 template_version_label,
                                 SharedString::from(version.clone()),
                                 lucide_gpui::icon!(tag),
-                            ))
+                            )))
                         })
-                        .child(preview_info_row(
+                        .child(div().flex_1().min_w(px(112.)).child(info_summary_row(
                             colors,
                             file_size_label,
                             SharedString::from(format_size(preview.size)),
                             lucide_gpui::icon!(hard_drive_download),
-                        )),
+                        ))),
                 );
 
             if let Some(sub_packs) = &preview.sub_packs {
@@ -2212,6 +2240,16 @@ fn render_versions_card(
     dropdown_width: Pixels,
 ) -> AnyElement {
     let i18n = cx.global::<I18n>();
+    let show_compatibility = !this.is_inspecting && this.preview().is_some();
+    let target_locked = this.target.lock_version;
+    let fallback_version = this
+        .target
+        .game_version
+        .as_deref()
+        .filter(|_| target_locked);
+    let ordered = compatibility::ordered_instances(this.requirements, &versions.versions);
+    let suggested_version = this.suggested_download(versions);
+    let show_download = suggested_version.is_some() || this.finding_download;
     let mut card = section_shell(colors).flex().flex_col().gap(px(10.)).child(
         div()
             .text_size(px(12.))
@@ -2228,33 +2266,48 @@ fn render_versions_card(
                     .text_color(colors.text_secondary)
                     .child(t!("Import.noVersions")),
             )
+            .when(show_compatibility, |card| {
+                card.child(compatibility::render(
+                    this.requirements,
+                    None,
+                    fallback_version,
+                    colors,
+                ))
+            })
+            .when(show_download, |card| {
+                card.child(download::render(this, suggested_version, colors, cx))
+            })
             .into_any_element();
     }
 
-    let selected_index = selected_version_index(this, versions);
-    let selected_version = selected_index.and_then(|index| versions.versions.get(index));
+    let selected_index = this.selected_folder.as_ref().and_then(|folder| {
+        ordered
+            .iter()
+            .position(|version| folder_matches(&version.folder, folder))
+    });
+    let selected_version = selected_index.map(|index| ordered[index]);
     let dropdown_label = selected_version
         .map(primary_label)
         .or_else(|| this.target.instance_name.clone())
+        .or_else(|| suggested_version.map(|version| SharedString::from(version.to_string())))
         .unwrap_or_else(|| t!("Import.noVersions"));
-    let dropdown_options = versions
-        .versions
+    let dropdown_options = ordered
         .iter()
         .map(|version| DropdownOption {
-            label: version_dropdown_label(version, i18n),
+            label: primary_label(version),
+            detail: Some(instance_version_label(version)),
         })
         .collect::<Vec<_>>();
     let view_handle = cx.entity().downgrade();
-    let folder_values = versions
-        .versions
+    let folder_values = ordered
         .iter()
         .map(|version| SharedString::from(version.folder.clone()))
         .collect::<Vec<_>>();
     let selected_meta = selected_version
-        .map(detail_label)
+        .map(instance_version_label)
         .or_else(|| this.target.game_version.clone())
+        .or_else(|| suggested_version.map(|_| t!("Import.download_missing")))
         .unwrap_or_else(|| t!("Import.noVersions"));
-    let target_locked = this.target.lock_version;
     let trigger_meta = if target_locked {
         t!("Import.locked_instance", meta = &selected_meta)
     } else {
@@ -2269,8 +2322,8 @@ fn render_versions_card(
             px(58.),
             dropdown_label,
             dropdown_options,
-            selected_index.unwrap_or(0),
-            !target_locked,
+            selected_index.unwrap_or(usize::MAX),
+            !target_locked && !this.finding_download,
             move |colors, _width, _trigger_height, enabled, motion, label| {
                 let chevron = svg()
                     .path(lucide_gpui::icon!(chevron_down))
@@ -2339,13 +2392,20 @@ fn render_versions_card(
                 }
             },
         ))
-        .child(info_summary_panel(
-            colors,
-            i18n,
-            selected_version,
-            selected_meta,
-            t!("Import.unknown"),
-        ));
+        .when(show_compatibility, |card| {
+            card.child(compatibility::render(
+                this.requirements,
+                selected_version,
+                fallback_version,
+                colors,
+            ))
+        })
+        .when(show_download, |card| {
+            card.child(download::render(this, suggested_version, colors, cx))
+        })
+        .when(selected_version.is_some() || target_locked, |card| {
+            card.child(info_summary_panel(colors, i18n, selected_version))
+        });
     card.into_any_element()
 }
 
@@ -2355,58 +2415,6 @@ fn is_world_preview(preview: &PackagePreview) -> bool {
 
 fn is_world_template_preview(preview: &PackagePreview) -> bool {
     preview.kind == "Import.worldTemplates"
-}
-
-fn preview_info_row(
-    colors: &ThemeColors,
-    label: SharedString,
-    value: SharedString,
-    icon_path: &'static str,
-) -> AnyElement {
-    div()
-        .w_full()
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .px(px(12.))
-        .py(px(10.))
-        .bg(Hsla {
-            a: 0.34,
-            ..colors.surface
-        })
-        .border_1()
-        .border_color(Hsla {
-            a: 0.06,
-            ..colors.border
-        })
-        .flex()
-        .items_start()
-        .gap(px(10.))
-        .child(icon(icon_path, 14.0, colors.text_muted))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_secondary)
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_primary)
-                        .child(value),
-                ),
-        )
-        .into_any_element()
 }
 
 fn render_embedded_pack_list(
@@ -2507,8 +2515,11 @@ fn render_world_pack_reference_list(
         .filter(|reference| matched_pack_name_for_reference(reference, sub_packs).is_some())
         .count();
     let unmatched_count = references.len().saturating_sub(matched_count);
-    let mut list = section_shell(colors)
-        .gap(px(10.))
+    let mut list = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
         .child(
             div()
                 .flex()
@@ -2599,14 +2610,14 @@ fn render_world_pack_reference_list(
                                 )),
                         ),
                 )
-                .child(preview_info_row(
+                .child(info_summary_row(
                     colors,
                     t!("Import.dependencyUuid"),
                     SharedString::from(reference.uuid.clone()),
                     lucide_gpui::icon!(tag),
                 ))
                 .when_some(matched_pack, |this, pack_name| {
-                    this.child(preview_info_row(
+                    this.child(info_summary_row(
                         colors,
                         t!("Import.matchedPack"),
                         pack_name,
@@ -2634,7 +2645,7 @@ fn render_world_pack_reference_list(
                     )
                 })
                 .when_some(reference.version.as_ref(), |this, version| {
-                    this.child(preview_info_row(
+                    this.child(info_summary_row(
                         colors,
                         t!("Import.packVersion"),
                         SharedString::from(version.clone()),
@@ -2642,7 +2653,7 @@ fn render_world_pack_reference_list(
                     ))
                 })
                 .when_some(reference.subpack.as_ref(), |this, subpack| {
-                    this.child(preview_info_row(
+                    this.child(info_summary_row(
                         colors,
                         t!("Import.subpackName"),
                         SharedString::from(subpack.clone()),
@@ -2675,12 +2686,7 @@ fn info_summary_panel(
     colors: &ThemeColors,
     i18n: &I18n,
     selected_version: Option<&crate::core::version::launch_versions::LaunchVersionEntry>,
-    selected_meta: SharedString,
-    unknown_label: SharedString,
 ) -> AnyElement {
-    let primary = selected_version
-        .map(primary_label)
-        .unwrap_or(unknown_label.clone());
     let target_path = selected_version
         .and_then(target_root_path)
         .unwrap_or_else(|| SharedString::from("-"));
@@ -2707,42 +2713,6 @@ fn info_summary_panel(
             a: 0.08,
             ..colors.border
         })
-        .child(
-            div()
-                .flex()
-                .gap(px(10.))
-                .items_center()
-                .child(icon(
-                    lucide_gpui::icon!(badge_info),
-                    16.0,
-                    colors.text_muted,
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .child(
-                            div()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(colors.text_primary)
-                                .child(primary),
-                        )
-                        .child(
-                            div()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_size(px(11.))
-                                .text_color(colors.text_secondary)
-                                .child(selected_meta),
-                        ),
-                ),
-        )
         .child(info_summary_row(
             colors,
             t!("Import.targetPath"),
@@ -2831,27 +2801,19 @@ fn selected_launch_version<'a>(
         .or_else(|| versions.versions.first())
 }
 
-fn launch_version_descriptor(
+fn instance_version_label(
     version: &crate::core::version::launch_versions::LaunchVersionEntry,
-) -> LaunchVersionDescriptor {
-    LaunchVersionDescriptor {
-        folder: SharedString::from(version.folder.clone()),
-        name: SharedString::from(version.name.clone()),
-        version: SharedString::from(version.version.clone()),
-        kind: SharedString::from(version.kind.clone()),
-        path: SharedString::from(version.path.clone()),
-        launch_args: None,
-    }
-}
-
-fn version_dropdown_label(
-    version: &crate::core::version::launch_versions::LaunchVersionEntry,
-    i18n: &I18n,
 ) -> SharedString {
-    let name = primary_label(version);
-    let game_version = detail_label(version);
-    let edition = display_type(version, i18n);
-    SharedString::from(format!("{name} · {game_version} ({edition})"))
+    let game_version = compatibility::game_version(version).map_or_else(
+        || t!("Import.unknown").to_string(),
+        |version| version.to_string(),
+    );
+    let edition = if compatibility::is_preview(version) {
+        t!("common.preview")
+    } else {
+        t!("common.release")
+    };
+    SharedString::from(format!("{game_version} · {edition}"))
 }
 
 fn render_status_box(this: &ImportWindowView, colors: &ThemeColors) -> Option<AnyElement> {
@@ -2900,6 +2862,7 @@ fn render_footer(
     let is_overlay = this.presentation == ImportPresentation::Overlay;
     div()
         .w_full()
+        .flex_shrink_0()
         .px(px(if is_overlay { 16.0 } else { 20.0 }))
         .py(px(if is_overlay { 12.0 } else { 14.0 }))
         .bg(Hsla {
@@ -2917,7 +2880,9 @@ fn render_footer(
         .gap(px(12.))
         .child(
             secondary_button(colors, import_label, disabled)
-                .w(px(if is_overlay { 156.0 } else { 180.0 }))
+                .flex_1()
+                .min_w(px(0.))
+                .max_w(px(if is_overlay { 156.0 } else { 180.0 }))
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -2929,7 +2894,9 @@ fn render_footer(
         )
         .child(
             primary_button(colors, import_and_launch_label, disabled)
-                .w(px(if is_overlay { 188.0 } else { 220.0 }))
+                .flex_1()
+                .min_w(px(0.))
+                .max_w(px(if is_overlay { 188.0 } else { 220.0 }))
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {

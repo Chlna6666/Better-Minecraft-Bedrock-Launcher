@@ -22,6 +22,8 @@ pub mod state;
 mod toolbar;
 mod version_import;
 
+pub(crate) use game::open_content_install;
+
 pub(crate) fn is_entity_released_error(error: &anyhow::Error) -> bool {
     error
         .chain()
@@ -890,11 +892,7 @@ pub fn render_download_overlay(
                 state
                     .game_dialog
                     .as_ref()
-                    .map(|dialog| {
-                        state
-                            .levilamina_support
-                            .loader_versions(dialog.version.as_ref())
-                    })
+                    .map(|dialog| dialog.levilamina_versions(&state.levilamina_support))
                     .unwrap_or_default(),
                 state.game_dialog_install_levilamina,
                 state.game_dialog_selected_levilamina_version.clone(),

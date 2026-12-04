@@ -1,3 +1,4 @@
+use crate::core::version::launch_versions::LaunchVersionEntry;
 use crate::tasks::TaskStage;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,6 +9,9 @@ use crate::tasks::task_manager::{
     self, ProgressUpdate, TaskFinishStatus, TaskOptions, TaskScope, TaskSnapshot, TaskType,
 };
 
+mod content;
+pub(crate) use content::ContentImport;
+
 static NEXT_GAME_INSTALL_ID: AtomicU64 = AtomicU64::new(1);
 const INSTALL_PROGRESS_TOTAL: u64 = 10_000;
 
@@ -15,6 +19,24 @@ const INSTALL_PROGRESS_TOTAL: u64 = 10_000;
 pub enum GamePackageSource {
     Appx { package_id: String },
     Gdk { url: String },
+}
+
+impl GamePackageSource {
+    pub(crate) fn catalog(package_id: &str, is_gdk: bool) -> Result<Self, String> {
+        if is_gdk {
+            let url = reqwest::Url::parse(package_id).map_err(|_| "missing_gdk_source")?;
+            if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+                return Err("missing_gdk_source".to_string());
+            }
+            return Ok(Self::Gdk { url: url.into() });
+        }
+        let package_id = if package_id.contains('_') {
+            package_id.to_owned()
+        } else {
+            format!("{package_id}_1")
+        };
+        Ok(Self::Appx { package_id })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -27,9 +49,13 @@ pub struct GameInstallRequest {
     pub force_download: bool,
     pub levilamina_version: Option<String>,
     pub source: GamePackageSource,
+    pub(crate) content_import: Option<ContentImport>,
 }
 
-pub fn start(request: GameInstallRequest) -> Result<Arc<str>, String> {
+pub(crate) fn start(
+    mut request: GameInstallRequest,
+    launch_ready: Option<tokio::sync::oneshot::Sender<LaunchVersionEntry>>,
+) -> Result<Arc<str>, String> {
     let operation_id = Arc::<str>::from(format!(
         "game-install-{}",
         NEXT_GAME_INSTALL_ID.fetch_add(1, Ordering::Relaxed)
@@ -61,9 +87,20 @@ pub fn start(request: GameInstallRequest) -> Result<Arc<str>, String> {
     let worker_operation_id = Arc::clone(&operation_id);
     let worker_child_task = Arc::clone(&active_child_task);
     let workflow = match scope.spawn_io(async move {
-        let outcome = run(&request, &worker_operation_id, &worker_child_task).await;
+        let mut reserved_folder = None;
+        let outcome = async {
+            if request.content_import.is_some() {
+                request.install_folder =
+                    ContentImport::reserve_folder(request.install_folder.clone()).await?;
+                reserved_folder = Some(
+                    crate::utils::file_ops::bmcbl_subdir("versions").join(&request.install_folder),
+                );
+            }
+            run(&request, &worker_operation_id, &worker_child_task).await
+        }
+        .await;
         match outcome {
-            Ok(local_path) => {
+            Ok((local_path, imported_version)) => {
                 // A successful return means every child transaction crossed its commit point.
                 // A late cancellation must not rewrite a fully committed install as incomplete.
                 task_manager::finish_task(
@@ -81,8 +118,14 @@ pub fn start(request: GameInstallRequest) -> Result<Arc<str>, String> {
                             .join(&request.install_folder),
                     ]);
                 }
+                if let Some((launch_ready, version)) = launch_ready.zip(imported_version) {
+                    let _ = launch_ready.send(version);
+                }
             }
             Err(message) => {
+                if let Some(folder) = reserved_folder {
+                    let _ = tokio::fs::remove_dir(folder).await;
+                }
                 warn!(
                     operation_id = %worker_operation_id,
                     %message,
@@ -132,7 +175,7 @@ async fn run(
     request: &GameInstallRequest,
     operation_id: &str,
     active_child_task: &Arc<Mutex<Option<String>>>,
-) -> Result<String, String> {
+) -> Result<(String, Option<LaunchVersionEntry>), String> {
     info!(
         operation_id,
         package_key = request.package_key,
@@ -146,11 +189,16 @@ async fn run(
             .await?
     };
 
-    let download_weight = if request.levilamina_version.is_some() {
+    let import_weight = if request.content_import.is_some() {
+        1_000
+    } else {
+        0
+    };
+    let download_weight = (if request.levilamina_version.is_some() {
         6_500
     } else {
         7_500
-    };
+    }) - import_weight;
     let extract_weight = 2_500;
 
     // Start the LeviLamina task before the game download so its package
@@ -219,18 +267,43 @@ async fn run(
             handle.task_id.as_ref(),
             operation_id,
             download_weight + extract_weight,
-            INSTALL_PROGRESS_TOTAL - download_weight - extract_weight,
+            INSTALL_PROGRESS_TOTAL - download_weight - extract_weight - import_weight,
             TaskStage::INSTALLING_LEVILAMINA,
         )
         .await?;
         set_active_child_task(active_child_task, None);
         require_completed(&loader_snapshot, "LeviLamina 安装")?;
     }
+    let imported_version = if let Some(content) = &request.content_import {
+        check_cancelled(operation_id)?;
+        wait_workflow_active(operation_id).await?;
+        let version = content.installed_version(&request.install_folder).await?;
+        set_game_install_stage(
+            operation_id,
+            TaskStage::INSTALLING_ASSETS,
+            t!("Import.content_task_title_plain").to_string(),
+        );
+        let import_task_id = content.start(&version).await?;
+        set_active_child_task(active_child_task, Some(import_task_id.clone()));
+        let imported = wait_for_child_progress(
+            &import_task_id,
+            operation_id,
+            INSTALL_PROGRESS_TOTAL - import_weight,
+            import_weight,
+            TaskStage::INSTALLING_ASSETS,
+        )
+        .await?;
+        set_active_child_task(active_child_task, None);
+        require_completed(&imported, "导入")?;
+        Some(version)
+    } else {
+        None
+    };
     info!(
         operation_id,
         extract_task_id, "game install workflow completed"
     );
-    Ok(package_path)
+    Ok((package_path, imported_version))
 }
 
 async fn download_package(
