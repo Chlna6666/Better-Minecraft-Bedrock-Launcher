@@ -1,5 +1,67 @@
 use super::*;
 
+struct ResizeAnimatedView;
+
+impl Render for ResizeAnimatedView {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        crate::div()
+            .w(window.viewport_size().width)
+            .h(px(120.))
+            .bg(crate::white())
+            .with_visual_animation(
+                "resize-transform",
+                Animation::from_spec(
+                    AnimationSpec::new(Duration::from_millis(240))
+                        .fill_mode(crate::FillMode::Forwards),
+                )
+                .with_property(AnimationProperty::scale_opacity(
+                    0.94,
+                    1.0,
+                    0.0,
+                    1.0,
+                    crate::TransformOrigin::CENTER,
+                )),
+            )
+            .expect("transform is a visual property")
+    }
+}
+
+#[gpui::test]
+fn viewport_resize_repositions_completed_transform_without_restarting(cx: &mut TestAppContext) {
+    let (_, visual) = cx.add_window_view(|window, _| {
+        window
+            .platform_window
+            .as_test()
+            .unwrap()
+            .set_scene_animation_owner(true);
+        ResizeAnimatedView
+    });
+    visual.update(|window, cx| {
+        window.draw(cx).clear();
+        assert!(window.test_present().is_accepted());
+        let completion = window.animation_engine.borrow().presentation_timelines()[0]
+            .sample_at(window.animation_time() + Duration::from_secs(1))
+            .completion
+            .unwrap();
+        window.presentation_animation_completed(completion);
+        window.draw(cx).clear();
+        assert!(window.test_present().is_accepted());
+
+        let mut new_size = window.viewport_size;
+        new_size.width += px(160.);
+        window.platform_window.as_test().unwrap().0.lock().bounds.size = new_size;
+        window.content_bounds_changed(cx);
+        window.live_resize_active = true;
+        window.draw(cx).clear();
+
+        let engine = window.animation_engine.borrow();
+        assert!(!engine.has_active_timelines(), "resize restarted the animation");
+        let samples = engine.scene_values(window.animation_time());
+        assert_eq!(samples[0].progress, 1.0);
+        assert_eq!(samples[0].to[2], new_size.width.0 * window.scale_factor() / 2.0);
+    });
+}
+
 struct ResizeCachedChild {
     renders: Rc<Cell<usize>>,
     clicks: Rc<Cell<usize>>,

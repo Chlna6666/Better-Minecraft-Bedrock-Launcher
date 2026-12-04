@@ -1409,26 +1409,37 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                                         | TransitionProperty::HorizontalEdgeSecond
                                 ) || state.bounds.origin == bounds.origin)
                                 && ((state.from == *from && state.to == *to)
-                                    || (state.bounds.size == bounds.size
+                                    || matches!(
+                                        property.property,
+                                        TransitionProperty::Transform | TransitionProperty::Rotation
+                                    )
+                                    || (property.property == TransitionProperty::ClipReveal
+                                        && state.bounds.size == bounds.size
                                         && state.property.resolved_values(
                                             state.bounds,
                                             window.scale_factor(),
                                             window.visual_scale(),
-                                        ) == (state.from, state.to)
-                                        && matches!(
-                                            property.property,
-                                            TransitionProperty::Transform
-                                                | TransitionProperty::Rotation
-                                                | TransitionProperty::ClipReveal
-                                        ))) =>
+                                        ) == (state.from, state.to))) =>
                         {
                             if state.from != *from || state.to != *to {
-                                let delta = bounds.origin - state.bounds.origin;
-                                let scale = window.scale_factor();
+                                // Resizing can move the resolved pivot without changing the track.
+                                let delta = match property.property {
+                                    TransitionProperty::Transform => {
+                                        [from[2] - state.from[2], from[3] - state.from[3]]
+                                    }
+                                    TransitionProperty::Rotation => {
+                                        [from[1] - state.from[1], from[2] - state.from[2]]
+                                    }
+                                    _ => {
+                                        let delta = (bounds.origin - state.bounds.origin)
+                                            * window.scale_factor();
+                                        [delta.x.0, delta.y.0]
+                                    }
+                                };
                                 window.translate_scene_animation_origin(
                                     global_id,
                                     property.property,
-                                    [delta.x.0 * scale, delta.y.0 * scale],
+                                    delta,
                                     *dirty_bounds,
                                 );
                             }

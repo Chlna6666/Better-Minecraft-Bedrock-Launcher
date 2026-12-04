@@ -641,11 +641,9 @@ impl AnimationEngine {
         property: TransitionProperty,
         delta: [f32; 2],
     ) -> bool {
-        let Some(indexed_element_id) = self.indexed_element_id(element_id).cloned() else {
-            return false;
-        };
+        // A forwards-filled value can outlive its entry in the active timeline index.
         let key = AnimationTimelineKey {
-            element_id: indexed_element_id,
+            element_id: self.shared_element_id(element_id),
             property,
         };
         if let Some(animation) = self
