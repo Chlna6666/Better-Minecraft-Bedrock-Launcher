@@ -1,4 +1,5 @@
 pub mod api;
+pub(crate) mod game;
 mod integrity;
 pub mod manager;
 mod md5;

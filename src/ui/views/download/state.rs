@@ -75,6 +75,7 @@ pub struct GameDialogState {
     pub is_gdk: bool,
     pub file_name: SharedString,
     pub local_path: Option<SharedString>,
+    pub(crate) cache_policy: crate::downloads::game::CachePolicy,
     pub(crate) import_after: Option<ImportAfterInstall>,
 }
 
@@ -230,7 +231,6 @@ pub struct DownloadPageState {
     pub local_files: HashSet<SharedString>,
     pub operations_by_package: HashMap<SharedString, DownloadOperation>,
     pub task_snapshots: HashMap<Arc<str>, Arc<crate::tasks::task_manager::TaskSnapshot>>,
-    pub force_download_by_package: HashMap<SharedString, bool>,
     pub force_refresh_next: bool,
     pub versions_request_id: u64,
     pub downloads_index_loaded: bool,
@@ -380,7 +380,6 @@ impl Default for DownloadPageState {
             local_files: HashSet::new(),
             operations_by_package: HashMap::new(),
             task_snapshots: HashMap::new(),
-            force_download_by_package: HashMap::new(),
             force_refresh_next: false,
             versions_request_id: 0,
             downloads_index_loaded: false,
@@ -616,7 +615,6 @@ impl DownloadPageState {
         self.versions.clear();
         self.local_path_by_package.clear();
         self.local_files.clear();
-        self.force_download_by_package.clear();
         self.downloads_index_loaded = false;
         self.downloads_index_loading = false;
         self.downloads_index_request_id = self.downloads_index_request_id.wrapping_add(1);

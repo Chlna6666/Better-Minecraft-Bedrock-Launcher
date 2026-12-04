@@ -269,6 +269,15 @@ impl Requirements {
         }
     }
 
+    pub(crate) fn matches_preferred(self, version: Option<Version>) -> bool {
+        let priority = self.match_priority(version);
+        if self.last_opened.is_some() {
+            priority == Some(0)
+        } else {
+            priority.is_some()
+        }
+    }
+
     pub(crate) fn order_key(
         self,
         version: Option<Version>,

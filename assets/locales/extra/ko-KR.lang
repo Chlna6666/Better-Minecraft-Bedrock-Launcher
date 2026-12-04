@@ -15,6 +15,7 @@ Import.compatibility.template_base=템플릿 기본 버전
 Import.compatibility.minimum_engine=팩 최소 엔진 버전
 Import.compatibility.preview=프리뷰의 실험 기능이 호환성에 영향을 줄 수 있습니다.
 Import.targetVersion=가져올 인스턴스
+Import.public_directory=공용 폴더
 Import.download_missing=설치되지 않음
 Import.download_suggestion=일치하는 인스턴스가 없습니다. {{version}}을 설치하면 자동으로 가져옵니다.
 Import.download_action=다운로드 후 가져오기

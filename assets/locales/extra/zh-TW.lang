@@ -15,6 +15,7 @@ Import.compatibility.template_base=範本基礎版本
 Import.compatibility.minimum_engine=套件最低引擎版本
 Import.compatibility.preview=預覽版的實驗性功能可能影響相容性。
 Import.targetVersion=匯入至執行個體
+Import.public_directory=共用目錄
 Import.download_missing=尚未安裝
 Import.download_suggestion=沒有相符的執行個體。建議安裝 {{version}}，安裝後會自動匯入。
 Import.download_action=下載並匯入

@@ -1,4 +1,5 @@
 use crate::core::version::launch_versions::LaunchVersionEntry;
+use crate::downloads::game::{self, Acquisition, CachePolicy, Package, Source};
 use crate::tasks::TaskStage;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,40 +16,13 @@ pub(crate) use content::ContentImport;
 static NEXT_GAME_INSTALL_ID: AtomicU64 = AtomicU64::new(1);
 const INSTALL_PROGRESS_TOTAL: u64 = 10_000;
 
-#[derive(Clone, Debug)]
-pub enum GamePackageSource {
-    Appx { package_id: String },
-    Gdk { url: String },
-}
-
-impl GamePackageSource {
-    pub(crate) fn catalog(package_id: &str, is_gdk: bool) -> Result<Self, String> {
-        if is_gdk {
-            let url = reqwest::Url::parse(package_id).map_err(|_| "missing_gdk_source")?;
-            if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-                return Err("missing_gdk_source".to_string());
-            }
-            return Ok(Self::Gdk { url: url.into() });
-        }
-        let package_id = if package_id.contains('_') {
-            package_id.to_owned()
-        } else {
-            format!("{package_id}_1")
-        };
-        Ok(Self::Appx { package_id })
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct GameInstallRequest {
-    pub package_key: String,
-    pub version_label: String,
-    pub file_name: String,
-    pub install_folder: String,
-    pub md5: Option<String>,
-    pub force_download: bool,
-    pub levilamina_version: Option<String>,
-    pub source: GamePackageSource,
+pub(crate) struct GameInstallRequest {
+    pub(crate) package_key: String,
+    pub(crate) version_label: String,
+    pub(crate) install_folder: String,
+    pub(crate) package: Package,
+    pub(crate) cache_policy: CachePolicy,
+    pub(crate) levilamina_version: Option<String>,
     pub(crate) content_import: Option<ContentImport>,
 }
 
@@ -179,15 +153,9 @@ async fn run(
     info!(
         operation_id,
         package_key = request.package_key,
-        file_name = request.file_name,
+        file_name = request.package.file_name,
         "game install workflow started"
     );
-    let local_path = if request.force_download {
-        None
-    } else {
-        crate::downloads::api::local_download_path(request.file_name.clone(), request.md5.clone())
-            .await?
-    };
 
     let import_weight = if request.content_import.is_some() {
         1_000
@@ -224,13 +192,8 @@ async fn run(
         None => None,
     };
 
-    let package_path = match local_path {
-        Some(path) => {
-            set_game_install_progress(operation_id, download_weight, TaskStage::DOWNLOADING_GAME);
-            path
-        }
-        None => download_package(request, operation_id, active_child_task, download_weight).await?,
-    };
+    let package_path =
+        download_package(request, operation_id, active_child_task, download_weight).await?;
     check_cancelled(operation_id)?;
     wait_workflow_active(operation_id).await?;
     let extract_task_id = start_extract(request, &package_path).await?;
@@ -312,37 +275,24 @@ async fn download_package(
     active_child_task: &Arc<Mutex<Option<String>>>,
     download_weight: u64,
 ) -> Result<String, String> {
+    check_cancelled(operation_id)?;
+    wait_workflow_active(operation_id).await?;
+    let task_id = match game::acquire(&request.package, request.cache_policy).await? {
+        Acquisition::Cached(path) => {
+            set_game_install_progress(operation_id, download_weight, TaskStage::DOWNLOADING_GAME);
+            return Ok(path.to_string_lossy().into_owned());
+        }
+        Acquisition::Downloading(task_id) => task_id,
+    };
     set_game_install_stage(
         operation_id,
         TaskStage::DOWNLOADING_GAME,
         "正在下载游戏包".to_string(),
     );
-    let task_id = match &request.source {
-        GamePackageSource::Appx { package_id } => {
-            crate::downloads::api::download_appx(
-                package_id.clone(),
-                request.file_name.clone(),
-                request.md5.clone(),
-                Some(request.force_download),
-                None,
-            )
-            .await?
-        }
-        GamePackageSource::Gdk { url } => {
-            crate::downloads::api::download_game_resource(
-                url.clone(),
-                request.file_name.clone(),
-                request.md5.clone(),
-                Some(request.force_download),
-                None,
-            )
-            .await?
-        }
-    };
 
     if !task_manager::set_task_labels(
         &task_id,
-        request.file_name.as_str(),
+        request.package.file_name.as_str(),
         Some(request.version_label.clone()),
     ) {
         warn!(
@@ -371,14 +321,12 @@ async fn download_package(
 }
 
 async fn start_extract(request: &GameInstallRequest, package_path: &str) -> Result<String, String> {
-    match request.source {
-        GamePackageSource::Gdk { .. } => {
-            crate::core::minecraft::gdk::unpack::start_unpack_gdk_task(
-                package_path,
-                &request.install_folder,
-            )
-        }
-        GamePackageSource::Appx { .. } => {
+    match &request.package.source {
+        Source::Gdk { .. } => crate::core::minecraft::gdk::unpack::start_unpack_gdk_task(
+            package_path,
+            &request.install_folder,
+        ),
+        Source::Appx { .. } => {
             crate::archive::api::extract_zip_appx(
                 format!("{}.appx", request.install_folder),
                 package_path.to_string(),

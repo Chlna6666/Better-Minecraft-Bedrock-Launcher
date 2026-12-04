@@ -15,6 +15,7 @@ Import.compatibility.template_base=模板基础版本
 Import.compatibility.minimum_engine=包最低引擎版本
 Import.compatibility.preview=预览版的实验性功能可能影响兼容性。
 Import.targetVersion=导入到实例
+Import.public_directory=公共目录
 Import.download_missing=尚未安装
 Import.download_suggestion=没有匹配的实例。建议下载安装 {{version}}，安装完成后会自动导入。
 Import.download_action=去下载并导入

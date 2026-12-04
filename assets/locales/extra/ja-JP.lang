@@ -15,6 +15,7 @@ Import.compatibility.template_base=テンプレートのベースバージョン
 Import.compatibility.minimum_engine=パックの最小エンジンバージョン
 Import.compatibility.preview=プレビュー版の実験的な機能は互換性に影響する場合があります。
 Import.targetVersion=インポート先のインスタンス
+Import.public_directory=共有フォルダー
 Import.download_missing=未インストール
 Import.download_suggestion=一致するインスタンスがありません。{{version}} をインストールすると、自動でインポートされます。
 Import.download_action=ダウンロードしてインポート

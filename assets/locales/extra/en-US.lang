@@ -15,6 +15,7 @@ Import.compatibility.template_base=Template base version
 Import.compatibility.minimum_engine=Pack minimum engine
 Import.compatibility.preview=Experimental features in Preview may affect compatibility.
 Import.targetVersion=Target instance
+Import.public_directory=Shared directory
 Import.download_missing=Not installed
 Import.download_suggestion=No matching instance. Install {{version}} to import automatically once setup finishes.
 Import.download_action=Download and import

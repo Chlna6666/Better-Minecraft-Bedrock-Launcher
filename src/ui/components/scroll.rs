@@ -17,6 +17,7 @@ pub(crate) struct Scrollbar {
     handle: ScrollHandle,
     colors: ThemeColors,
     on_scroll: Option<ScrollCallback>,
+    compact: bool,
 }
 
 #[derive(Default)]
@@ -51,12 +52,14 @@ impl ScrollbarGeometry {
         viewport: Pixels,
         max_scroll: Pixels,
         offset: Pixels,
+        max_thumb_height: Option<Pixels>,
     ) -> Option<Self> {
         if viewport <= px(0.) || max_scroll <= px(0.) || bounds.size.height <= px(0.) {
             return None;
         }
         let thumb_height = (bounds.size.height * (viewport / (viewport + max_scroll)))
             .max(px(24.))
+            .min(max_thumb_height.unwrap_or(bounds.size.height))
             .min(bounds.size.height);
         let travel = bounds.size.height - thumb_height;
         let progress = (-offset / max_scroll).clamp(0., 1.);
@@ -91,7 +94,13 @@ impl Scrollbar {
             handle: handle.clone(),
             colors: *colors,
             on_scroll: None,
+            compact: false,
         }
+    }
+
+    pub(crate) fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
 
     pub(crate) fn on_scroll(mut self, callback: impl Fn(&mut Window, &mut App) + 'static) -> Self {
@@ -177,20 +186,28 @@ impl Scrollbar {
     }
 
     fn paint(&self, geometry: ScrollbarGeometry, window: &mut Window) {
-        let track = Bounds::new(
-            point(geometry.track.left() + px(5.), geometry.track.top()),
-            size(px(2.), geometry.track.size.height),
-        );
-        window.paint_quad(fill(
-            track,
-            Hsla {
-                a: 0.35,
-                ..self.colors.border
-            },
-        ));
+        let mut thumb = geometry.thumb;
+        let mut color = self.colors.text_muted;
+        if self.compact {
+            thumb.origin.x += px(1.);
+            thumb.size.width -= px(2.);
+            color.a *= 0.65;
+        } else {
+            let track = Bounds::new(
+                point(geometry.track.left() + px(5.), geometry.track.top()),
+                size(px(2.), geometry.track.size.height),
+            );
+            window.paint_quad(fill(
+                track,
+                Hsla {
+                    a: 0.35,
+                    ..self.colors.border
+                },
+            ));
+        }
         window.paint_quad(PaintQuad {
             corner_radii: px(3.).into(),
-            ..fill(geometry.thumb, self.colors.text_muted)
+            ..fill(thumb, color)
         });
     }
 
@@ -207,6 +224,7 @@ impl Scrollbar {
                     handle.bounds().size.height,
                     handle.max_offset().height,
                     handle.offset().y,
+                    measure_scrollbar.compact.then_some(px(96.)),
                 );
                 if measure_state.read(cx).geometry_changed(geometry) {
                     measure_state.update(cx, |state, _| state.set_geometry(geometry));
@@ -299,7 +317,7 @@ mod tests {
     fn scrollbar_geometry_changes_only_on_real_updates() {
         let mut state = ScrollbarState::default();
         assert!(!state.geometry_changed(None));
-        let geometry = ScrollbarGeometry::new(track(), px(200.), px(600.), px(-300.));
+        let geometry = ScrollbarGeometry::new(track(), px(200.), px(600.), px(-300.), None);
         assert!(state.geometry_changed(geometry));
         state.set_geometry(geometry);
         assert!(!state.geometry_changed(geometry));
@@ -313,13 +331,14 @@ mod tests {
 
     #[test]
     fn scrollbar_hides_when_content_fits_or_layout_is_empty() {
-        assert!(ScrollbarGeometry::new(track(), px(200.), px(0.), px(0.)).is_none());
-        assert!(ScrollbarGeometry::new(track(), px(0.), px(100.), px(0.)).is_none());
+        assert!(ScrollbarGeometry::new(track(), px(200.), px(0.), px(0.), None).is_none());
+        assert!(ScrollbarGeometry::new(track(), px(0.), px(100.), px(0.), None).is_none());
     }
 
     #[test]
     fn thumb_tracks_scroll_extent_and_clamps_pointer_outside_track() {
-        let geometry = ScrollbarGeometry::new(track(), px(200.), px(600.), px(-300.)).unwrap();
+        let geometry =
+            ScrollbarGeometry::new(track(), px(200.), px(600.), px(-300.), None).unwrap();
         assert_eq!(geometry.thumb.size.height, px(50.));
         assert_eq!(geometry.thumb.top(), px(95.));
         assert_eq!(geometry.offset_at(px(120.), px(25.)), px(-300.));
@@ -328,8 +347,19 @@ mod tests {
     }
 
     #[test]
+    fn compact_thumb_caps_height_and_maps_the_entire_scroll_range() {
+        let geometry =
+            ScrollbarGeometry::new(track(), px(200.), px(20.), px(-10.), Some(px(96.))).unwrap();
+        assert_eq!(geometry.thumb.size.height, px(96.));
+        assert_eq!(geometry.thumb.top(), px(72.));
+        assert_eq!(geometry.offset_at(px(20.), px(0.)), px(0.));
+        assert_eq!(geometry.offset_at(px(124.), px(0.)), px(-20.));
+    }
+
+    #[test]
     fn minimum_thumb_still_reaches_both_ends() {
-        let geometry = ScrollbarGeometry::new(track(), px(200.), px(20000.), px(-20000.)).unwrap();
+        let geometry =
+            ScrollbarGeometry::new(track(), px(200.), px(20000.), px(-20000.), None).unwrap();
         assert_eq!(geometry.thumb.size.height, px(24.));
         assert_eq!(geometry.thumb.bottom(), track().bottom());
         assert_eq!(

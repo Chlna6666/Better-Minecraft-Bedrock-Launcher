@@ -1,11 +1,12 @@
+use std::collections::HashSet;
+
 use gpui::prelude::FluentBuilder as _;
 use gpui::{Hsla, ParentElement, SharedString, Styled, div, px};
 
 use crate::core::minecraft::import::compatibility::{Compatibility, Requirements, Version};
 use crate::core::minecraft::paths::Edition;
-use crate::core::version::launch_versions::LaunchVersionEntry;
-use crate::ui::hooks::local_versions::edition;
-use crate::ui::hooks::local_versions::enable_isolation;
+use crate::core::version::launch_versions::{LaunchVersionEntry, folder_matches};
+use crate::ui::hooks::local_versions::{edition, enable_isolation, target_root_path};
 use crate::ui::theme::ThemeColors;
 
 pub(super) fn game_version(instance: &LaunchVersionEntry) -> Option<Version> {
@@ -16,30 +17,41 @@ pub(super) fn is_preview(instance: &LaunchVersionEntry) -> bool {
     edition(instance) == Edition::Preview
 }
 
-pub(super) fn ordered_instances(
+pub(super) fn public_root(instance: &LaunchVersionEntry) -> Option<SharedString> {
+    target_root_path(instance).filter(|_| !enable_isolation(instance))
+}
+
+pub(super) fn ordered_instances<'a>(
     requirements: Requirements,
-    versions: &[LaunchVersionEntry],
-) -> Vec<&LaunchVersionEntry> {
-    let mut versions = versions.iter().collect::<Vec<_>>();
-    versions.sort_by_cached_key(|version| {
+    instances: &'a [LaunchVersionEntry],
+) -> Vec<&'a LaunchVersionEntry> {
+    let mut ordered = instances.iter().collect::<Vec<_>>();
+    ordered.sort_by_cached_key(|instance| {
         requirements.order_key(
-            game_version(version),
-            enable_isolation(version),
-            is_preview(version),
+            game_version(instance),
+            public_root(instance).is_none(),
+            is_preview(instance),
         )
     });
-    versions
+    let mut seen = HashSet::new();
+    ordered.retain(|instance| public_root(instance).is_none_or(|path| seen.insert(path)));
+    ordered
+}
+
+pub(super) fn same_target(left: &LaunchVersionEntry, right: &LaunchVersionEntry) -> bool {
+    folder_matches(&left.folder, &right.folder)
+        || public_root(left).is_some_and(|path| public_root(right).as_ref() == Some(&path))
 }
 
 pub(super) fn render(
     requirements: Requirements,
     instance: Option<&LaunchVersionEntry>,
-    fallback_version: Option<&str>,
+    fallback_version: Option<Version>,
     colors: &ThemeColors,
 ) -> impl gpui::IntoElement {
     let version = match instance {
         Some(instance) => game_version(instance),
-        None => fallback_version.and_then(|version| Version::installed(version, "")),
+        None => fallback_version,
     };
     let status = requirements.assess(version);
     let message = match status {

@@ -1068,6 +1068,7 @@ fn render_version_row(
                         version_type: if is_preview { 2 } else { 0 },
                         md5: md5.clone(),
                         is_gdk,
+                        cache_policy: Default::default(),
                         import_after: None,
                         file_name: file_name.clone(),
                         local_path: local_path.or_else(|| {
@@ -1116,6 +1117,7 @@ pub(crate) fn open_content_install(
                 md5: remote.md5.map(SharedString::from),
                 is_gdk: remote.is_gdk,
                 local_path,
+                cache_policy: Default::default(),
                 import_after: Some(import_after),
             },
         );
@@ -1130,10 +1132,7 @@ fn open_game_dialog(window: &mut Window, cx: &mut App, dialog: GameDialogState) 
         let selected_cdn_base = if dialog.is_gdk {
             reqwest::Url::parse(dialog.package_id.as_ref())
                 .ok()
-                .and_then(|url| {
-                    url.host_str()
-                        .map(|host| SharedString::from(format!("{}://{}", url.scheme(), host)))
-                })
+                .map(|url| SharedString::from(url.origin().ascii_serialization()))
         } else {
             None
         };
@@ -1194,16 +1193,11 @@ fn close_game_dialog(cx: &mut App) {
 }
 
 fn reopen_game_dialog_for_redownload(window: &mut Window, cx: &mut App, dialog: GameDialogState) {
-    let package_id = dialog.package_id.clone();
     let mut dialog = dialog;
     dialog.kind = GameDialogKind::ConfirmDownload;
     dialog.local_path = None;
+    dialog.cache_policy = crate::downloads::game::CachePolicy::Refresh;
     open_game_dialog(window, cx, dialog);
-    cx.update_global(|state: &mut DownloadPageState, _cx| {
-        state
-            .force_download_by_package
-            .insert(package_id.clone(), true);
-    });
 }
 
 fn sanitize_game_file_name(raw_name: &str, fallback: &str, is_gdk: bool) -> SharedString {
@@ -1373,7 +1367,6 @@ fn channel_label(_i18n: &I18n, version_type: i32) -> SharedString {
 fn start_game_operation(
     cx: &mut App,
     dialog: GameDialogState,
-    force_download: bool,
     install_folder_override: Option<SharedString>,
     selected_cdn_base: Option<SharedString>,
     levilamina_version: Option<String>,
@@ -1395,7 +1388,6 @@ fn start_game_operation(
         &dialog,
         file_name.as_ref(),
         install_folder.as_ref(),
-        force_download,
         selected_cdn_base.as_deref(),
         levilamina_version,
     ) {
@@ -1463,37 +1455,30 @@ fn build_game_install_request(
     dialog: &GameDialogState,
     file_name: &str,
     install_folder: &str,
-    force_download: bool,
     selected_cdn_base: Option<&str>,
     levilamina_version: Option<String>,
 ) -> Result<crate::core::minecraft::install::GameInstallRequest, String> {
-    use crate::core::minecraft::install::{GameInstallRequest, GamePackageSource};
+    use crate::core::minecraft::install::GameInstallRequest;
+    use crate::downloads::game::{Package, Source};
 
-    let source = if dialog.is_gdk {
-        let default_base = reqwest::Url::parse(dialog.package_id.as_ref())
-            .ok()
-            .map(|url| format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default()))
-            .filter(|base| !base.ends_with("://"));
-        let base = selected_cdn_base
-            .map(ToOwned::to_owned)
-            .or(default_base)
-            .ok_or_else(|| "missing_gdk_source".to_string())?;
-        GamePackageSource::Gdk {
-            url: apply_cdn_base(dialog.package_id.as_ref(), &base)?,
-        }
+    let source = if let (true, Some(base)) = (dialog.is_gdk, selected_cdn_base) {
+        let url = apply_cdn_base(dialog.package_id.as_ref(), base)?;
+        Source::catalog(&url, true)?
     } else {
-        GamePackageSource::catalog(&dialog.package_id, false)?
+        Source::catalog(&dialog.package_id, dialog.is_gdk)?
     };
 
     Ok(GameInstallRequest {
         package_key: dialog.package_id.to_string(),
         version_label: dialog.version.to_string(),
-        file_name: file_name.to_string(),
         install_folder: install_folder.to_string(),
-        md5: dialog.md5.as_ref().map(ToString::to_string),
-        force_download,
+        package: Package {
+            source,
+            file_name: file_name.to_owned(),
+            md5: dialog.md5.as_ref().map(ToString::to_string),
+        },
+        cache_policy: dialog.cache_policy,
         levilamina_version,
-        source,
         content_import: dialog
             .import_after
             .as_ref()
@@ -1506,33 +1491,19 @@ fn delete_game_local_file(cx: &mut App, dialog: GameDialogState) {
 
     let package_id = dialog.package_id.clone();
     let file_name = dialog.file_name.clone();
-    let md5_string = dialog.md5.clone().map(|value| value.to_string());
 
     cx.spawn(async move |cx| {
-        crate::downloads::api::delete_local_download(file_name.to_string()).await?;
+        if let Err(error) = crate::downloads::game::delete_cached(&file_name).await {
+            let _ = cx.update(|cx| toast::error(cx, SharedString::from(error)));
+            return;
+        }
 
-        let local_after =
-            crate::downloads::api::local_download_path(file_name.to_string(), md5_string)
-                .await
-                .ok()
-                .flatten();
-
-        if let Err(err) = cx.update_global(|state: &mut DownloadPageState, _cx| match local_after {
-            Some(path) => {
-                state
-                    .local_path_by_package
-                    .insert(package_id.clone(), SharedString::from(path));
-                state.local_files.insert(file_name.clone());
-            }
-            None => {
-                state.local_path_by_package.remove(&package_id);
-                state.local_files.remove(&file_name);
-            }
+        if let Err(err) = cx.update_global(|state: &mut DownloadPageState, _cx| {
+            state.local_path_by_package.remove(&package_id);
+            state.local_files.remove(&file_name);
         }) {
             warn!("update_global failed: {err:?}");
         }
-
-        Ok::<(), String>(())
     })
     .detach();
 }
@@ -2634,17 +2605,9 @@ pub(super) fn render_game_dialog(
                                     .unwrap_or(0);
                                 versions.into_iter().nth(index)
                             });
-                        let force_download =
-                            cx.update_global(|state: &mut DownloadPageState, _cx| {
-                                state
-                                    .force_download_by_package
-                                    .remove(&dialog.package_id)
-                                    .unwrap_or(false)
-                            });
                         start_game_operation(
                             cx,
                             dialog.clone(),
-                            force_download,
                             folder_name_override,
                             selected_cdn_base,
                             levilamina_version,

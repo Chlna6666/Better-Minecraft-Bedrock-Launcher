@@ -4,10 +4,11 @@ use crate::core::minecraft::assets::{
     discard_import_inspection_result, start_import_assets_task, start_import_inspection_task,
     take_import_inspection_result,
 };
-use crate::core::minecraft::import::compatibility::Requirements;
+use crate::core::minecraft::import::compatibility::{Requirements, Version};
 use crate::core::minecraft::import::{
     ImportCheckResult, PackagePreview, PreviewIconData, PreviewImageFormat, WorldPackReference,
 };
+use crate::core::minecraft::remote_versions::RemoteMinecraftVersion;
 use crate::core::version::launch_versions::folder_matches;
 use crate::launch::ImportLaunchContext;
 use crate::ui::components::dropdown::{self, Dropdown, DropdownOption};
@@ -127,7 +128,8 @@ pub struct ImportWindowView {
     requirements: Requirements,
     content_scroll: ScrollHandle,
     instance_scroll: ScrollHandle,
-    finding_download: bool,
+    download_lookup: Option<Task<()>>,
+    download_target: Option<Result<(RemoteMinecraftVersion, Version), SharedString>>,
     status: Option<(StatusKind, SharedString)>,
     conflict: Option<ImportCheckResult>,
     conflict_count: usize,
@@ -307,7 +309,8 @@ impl ImportWindowView {
             requirements: Requirements::default(),
             content_scroll: ScrollHandle::new(),
             instance_scroll: ScrollHandle::new(),
-            finding_download: false,
+            download_lookup: None,
+            download_target: None,
             target,
             status: None,
             conflict: None,
@@ -335,7 +338,7 @@ impl ImportWindowView {
 
     fn sync_selected_folder(&mut self, cx: &mut Context<Self>) {
         let snapshot = snapshot(cx);
-        if self.is_importing || self.finding_download {
+        if self.is_importing {
             return;
         }
 
@@ -351,25 +354,31 @@ impl ImportWindowView {
             return;
         }
 
-        let exists = self.selected_folder.as_ref().is_some_and(|selected| {
-            snapshot
-                .versions
-                .iter()
-                .any(|version| folder_matches(version.folder.as_ref(), selected.as_ref()))
-        });
-        if exists && self.selection_is_manual {
-            return;
+        if self.needs_download(&snapshot) {
+            self.resolve_download(cx);
+        }
+        let ordered = compatibility::ordered_instances(self.requirements, &snapshot.versions);
+        let download_available = self.suggested_download(&snapshot).is_some();
+        if self.selection_is_manual {
+            if let Some(selected) = selected_launch_version(self, &snapshot)
+                && let Some(target) = ordered
+                    .iter()
+                    .find(|instance| compatibility::same_target(selected, instance))
+            {
+                self.selected_folder = Some(SharedString::from(target.folder.clone()));
+                return;
+            }
+            if self.selected_folder.is_none() && download_available {
+                return;
+            }
         }
         self.selection_is_manual = false;
-        let ordered = compatibility::ordered_instances(self.requirements, &snapshot.versions);
         self.selected_folder = ordered
             .first()
             .filter(|version| {
-                self.requirements.target_version().is_none()
-                    || self
-                        .requirements
-                        .match_priority(compatibility::game_version(version))
-                        .is_some()
+                self.requirements
+                    .matches_preferred(compatibility::game_version(version))
+                    || (!download_available && self.download_lookup.is_none())
             })
             .map(|version| SharedString::from(version.folder.clone()));
     }
@@ -383,6 +392,8 @@ impl ImportWindowView {
         self.preview_index = None;
         self.batch_previews.clear();
         self.requirements = Requirements::default();
+        self.download_lookup = None;
+        self.download_target = None;
         self.status = None;
 
         let file_paths = self.file_paths.clone();
@@ -527,7 +538,7 @@ impl ImportWindowView {
     }
 
     pub(crate) fn append_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if self.is_importing || self.finding_download || paths.is_empty() {
+        if self.is_importing || paths.is_empty() {
             return;
         }
 
@@ -567,16 +578,7 @@ impl ImportWindowView {
             allow_shared_fallback,
             launch_after_import,
         } = options;
-        let Some(selected_folder) = self.selected_folder.clone() else {
-            if self.suggested_download(&snapshot(cx)).is_some() {
-                self.start_download(launch_after_import, cx);
-                return;
-            }
-            self.status = Some((StatusKind::Error, t!("Import.errors.no_selected_version")));
-            cx.notify();
-            return;
-        };
-        if self.is_importing || self.finding_download {
+        if self.is_importing {
             return;
         }
         if self.has_invalid_or_failed_preview() {
@@ -584,6 +586,18 @@ impl ImportWindowView {
             cx.notify();
             return;
         }
+        let Some(selected_folder) = self.selected_folder.clone() else {
+            if self.suggested_download(&snapshot(cx)).is_some() {
+                self.start_download(launch_after_import, cx);
+                return;
+            }
+            if self.download_lookup.is_some() {
+                return;
+            }
+            self.status = Some((StatusKind::Error, t!("Import.errors.no_selected_version")));
+            cx.notify();
+            return;
+        };
 
         self.launch_after_import = launch_after_import;
         self.is_importing = true;
@@ -921,11 +935,11 @@ impl ImportWindowView {
         }
     }
 
-    fn set_selected_folder(&mut self, folder: SharedString, cx: &mut Context<Self>) {
-        if self.target.lock_version || self.finding_download {
+    fn set_selected_folder(&mut self, folder: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.target.lock_version || self.is_importing {
             return;
         }
-        self.selected_folder = Some(folder);
+        self.selected_folder = folder;
         self.selection_is_manual = true;
         cx.notify();
     }
@@ -1129,16 +1143,13 @@ impl Render for ImportWindowView {
                         } else {
                             start_import_label
                         },
-                        if self.finding_download {
-                            t!("Import.download_resolving")
-                        } else if self.is_importing {
+                        if self.is_importing {
                             processing_label
                         } else {
                             start_import_and_launch_label
                         },
                         (!download_target
                             && (self.selected_folder.is_none() || versions.versions.is_empty()))
-                            || self.finding_download
                             || self.has_invalid_or_failed_preview(),
                         cx,
                     )),
@@ -1232,10 +1243,10 @@ fn scroll_pane(
         .child(
             div()
                 .absolute()
-                .top_0()
+                .top(px(16.))
                 .right_0()
-                .bottom_0()
-                .child(Scrollbar::new((id, 1_u32), scroll, colors)),
+                .bottom(px(16.))
+                .child(Scrollbar::new((id, 1_u32), scroll, colors).compact()),
         )
 }
 
@@ -2242,14 +2253,23 @@ fn render_versions_card(
     let i18n = cx.global::<I18n>();
     let show_compatibility = !this.is_inspecting && this.preview().is_some();
     let target_locked = this.target.lock_version;
-    let fallback_version = this
-        .target
-        .game_version
-        .as_deref()
-        .filter(|_| target_locked);
-    let ordered = compatibility::ordered_instances(this.requirements, &versions.versions);
-    let suggested_version = this.suggested_download(versions);
-    let show_download = suggested_version.is_some() || this.finding_download;
+    let fallback_version = target_locked
+        .then(|| {
+            this.target
+                .game_version
+                .as_deref()
+                .and_then(|version| Version::installed(version, ""))
+        })
+        .flatten();
+    let ordered = if target_locked {
+        selected_launch_version(this, versions)
+            .into_iter()
+            .collect()
+    } else {
+        compatibility::ordered_instances(this.requirements, &versions.versions)
+    };
+    let suggested_download = this.suggested_download(versions);
+    let show_download = this.needs_download(versions);
     let mut card = section_shell(colors).flex().flex_col().gap(px(10.)).child(
         div()
             .text_size(px(12.))
@@ -2258,7 +2278,7 @@ fn render_versions_card(
             .child(t!("Import.targetVersion")),
     );
 
-    if versions.versions.is_empty() {
+    if ordered.is_empty() && suggested_download.is_none() {
         return card
             .child(
                 div()
@@ -2275,44 +2295,68 @@ fn render_versions_card(
                 ))
             })
             .when(show_download, |card| {
-                card.child(download::render(this, suggested_version, colors, cx))
+                card.child(download::render(this, versions, colors))
             })
             .into_any_element();
     }
 
-    let selected_index = this.selected_folder.as_ref().and_then(|folder| {
+    let selected_instance_index = this.selected_folder.as_ref().and_then(|folder| {
         ordered
             .iter()
             .position(|version| folder_matches(&version.folder, folder))
     });
-    let selected_version = selected_index.map(|index| ordered[index]);
-    let dropdown_label = selected_version
-        .map(primary_label)
+    let selected_version = selected_instance_index.map(|index| ordered[index]);
+    let download_option = suggested_download.map(|(remote, version)| DropdownOption {
+        label: SharedString::from(version.to_string()),
+        detail: Some(SharedString::from(format!(
+            "{} · {}",
+            t!("Import.download_missing"),
+            platform_label(remote.is_gdk, remote.version_type != 0),
+        ))),
+    });
+    let selected_option = selected_version
+        .map(|version| instance_option(version, this.requirements, target_locked))
+        .or_else(|| download_option.clone());
+    let dropdown_label = selected_option
+        .as_ref()
+        .map(|option| option.label.clone())
         .or_else(|| this.target.instance_name.clone())
-        .or_else(|| suggested_version.map(|version| SharedString::from(version.to_string())))
-        .unwrap_or_else(|| t!("Import.noVersions"));
-    let dropdown_options = ordered
+        .unwrap_or_else(|| {
+            if this.download_lookup.is_some() {
+                t!("Import.download_resolving")
+            } else {
+                t!("Import.noVersions")
+            }
+        });
+    let selected_index = selected_instance_index
+        .map(|index| index + usize::from(download_option.is_some()))
+        .or_else(|| download_option.as_ref().map(|_| 0));
+    let mut folder_values = ordered
         .iter()
-        .map(|version| DropdownOption {
-            label: primary_label(version),
-            detail: Some(instance_version_label(version)),
-        })
+        .map(|version| Some(SharedString::from(version.folder.clone())))
+        .collect::<Vec<_>>();
+    if download_option.is_some() {
+        folder_values.insert(0, None);
+    }
+    let dropdown_options = download_option
+        .into_iter()
+        .chain(
+            ordered
+                .iter()
+                .map(|version| instance_option(version, this.requirements, target_locked)),
+        )
         .collect::<Vec<_>>();
     let view_handle = cx.entity().downgrade();
-    let folder_values = ordered
-        .iter()
-        .map(|version| SharedString::from(version.folder.clone()))
-        .collect::<Vec<_>>();
-    let selected_meta = selected_version
-        .map(instance_version_label)
+    let trigger_meta = selected_option
+        .and_then(|option| option.detail)
         .or_else(|| this.target.game_version.clone())
-        .or_else(|| suggested_version.map(|_| t!("Import.download_missing")))
-        .unwrap_or_else(|| t!("Import.noVersions"));
-    let trigger_meta = if target_locked {
-        t!("Import.locked_instance", meta = &selected_meta)
-    } else {
-        selected_meta.clone()
-    };
+        .map(|meta| {
+            if target_locked {
+                t!("Import.locked_instance", meta = &meta)
+            } else {
+                meta
+            }
+        });
 
     card = card
         .child(Dropdown::with_trigger(
@@ -2323,7 +2367,7 @@ fn render_versions_card(
             dropdown_label,
             dropdown_options,
             selected_index.unwrap_or(usize::MAX),
-            !target_locked && !this.finding_download,
+            !target_locked && folder_values.len() > 1,
             move |colors, _width, _trigger_height, enabled, motion, label| {
                 let chevron = svg()
                     .path(lucide_gpui::icon!(chevron_down))
@@ -2371,12 +2415,12 @@ fn render_versions_card(
                                             .text_color(colors.text_primary)
                                             .child(label.clone()),
                                     )
-                                    .child(
+                                    .children(trigger_meta.clone().map(|meta| {
                                         div()
                                             .text_size(px(11.))
                                             .text_color(colors.text_secondary)
-                                            .child(trigger_meta.clone()),
-                                    ),
+                                            .child(meta)
+                                    })),
                             ),
                     )
                     .child(chevron)
@@ -2396,12 +2440,12 @@ fn render_versions_card(
             card.child(compatibility::render(
                 this.requirements,
                 selected_version,
-                fallback_version,
+                fallback_version.or_else(|| suggested_download.map(|(_, version)| *version)),
                 colors,
             ))
         })
         .when(show_download, |card| {
-            card.child(download::render(this, suggested_version, colors, cx))
+            card.child(download::render(this, versions, colors))
         })
         .when(selected_version.is_some() || target_locked, |card| {
             card.child(info_summary_panel(colors, i18n, selected_version))
@@ -2691,7 +2735,13 @@ fn info_summary_panel(
         .and_then(target_root_path)
         .unwrap_or_else(|| SharedString::from("-"));
     let isolation = selected_version
-        .map(|version| isolation_label(version, i18n))
+        .map(|version| {
+            if compatibility::public_root(version).is_some() {
+                t!("Import.public_directory")
+            } else {
+                isolation_label(version, i18n)
+            }
+        })
         .unwrap_or_else(|| SharedString::from("-"));
     let version_type = selected_version
         .map(|version| type_summary_label(version, i18n))
@@ -2801,19 +2851,50 @@ fn selected_launch_version<'a>(
         .or_else(|| versions.versions.first())
 }
 
-fn instance_version_label(
+fn instance_option(
     version: &crate::core::version::launch_versions::LaunchVersionEntry,
-) -> SharedString {
-    let game_version = compatibility::game_version(version).map_or_else(
-        || t!("Import.unknown").to_string(),
-        |version| version.to_string(),
+    requirements: Requirements,
+    target_locked: bool,
+) -> DropdownOption {
+    let game_version = compatibility::game_version(version);
+    let public = !target_locked && compatibility::public_root(version).is_some();
+    let platform = platform_label(
+        build_type(version) == crate::core::minecraft::paths::BuildType::Gdk,
+        compatibility::is_preview(version),
     );
-    let edition = if compatibility::is_preview(version) {
+    let label = if public {
+        t!("Import.public_directory")
+    } else {
+        primary_label(version)
+    };
+    let detail = match (
+        public,
+        requirements.match_priority(game_version),
+        game_version,
+    ) {
+        (true, Some(0 | 1), Some(game_version)) => format!("{platform} · {game_version}"),
+        (true, _, _) => platform,
+        (false, _, Some(game_version)) => format!("{game_version} · {platform}"),
+        (false, _, None) => format!("{} · {platform}", t!("Import.unknown")),
+    };
+    DropdownOption {
+        label,
+        detail: Some(SharedString::from(detail)),
+    }
+}
+
+fn platform_label(gdk: bool, preview: bool) -> String {
+    let platform = if gdk {
+        t!("common.gdk")
+    } else {
+        t!("common.uwp")
+    };
+    let channel = if preview {
         t!("common.preview")
     } else {
         t!("common.release")
     };
-    SharedString::from(format!("{game_version} · {edition}"))
+    format!("{platform} · {channel}")
 }
 
 fn render_status_box(this: &ImportWindowView, colors: &ThemeColors) -> Option<AnyElement> {
