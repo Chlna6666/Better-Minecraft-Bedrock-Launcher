@@ -3,6 +3,7 @@ pub mod assets;
 pub mod capes;
 pub mod diagnostics;
 pub mod entity_avatar;
+pub(crate) mod game_package;
 pub mod gdk;
 pub mod import;
 pub mod install;

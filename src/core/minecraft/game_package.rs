@@ -1,12 +1,13 @@
 //! Acquires Minecraft game packages for installation workflows.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-use super::api::{local_file_ok, remove_download_temp, safe_file_name};
-use super::manager::{DownloadOptions, DownloadRequest, DownloaderManager};
-use super::wu_client::WuClient;
+use crate::downloads::api::{remove_download_temp, safe_file_name};
+use crate::downloads::manager::{DownloadOptions, DownloadRequest, DownloaderManager};
+use crate::downloads::verify_download_integrity;
+use crate::downloads::wu_client::WuClient;
 use crate::http::proxy::clients::download_client;
 use crate::result::CoreResult;
 use crate::tasks::TaskStage;
@@ -21,12 +22,12 @@ static RESERVED_PACKAGES: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
 #[derive(Clone, Debug)]
-pub(crate) enum Source {
+pub(crate) enum GamePackageSource {
     Appx { update_id: String, revision: String },
     Gdk { url: String },
 }
 
-impl Source {
+impl GamePackageSource {
     pub(crate) fn catalog(package_id: &str, is_gdk: bool) -> Result<Self, String> {
         if is_gdk {
             let url = reqwest::Url::parse(package_id).map_err(|_| "missing_gdk_source")?;
@@ -77,7 +78,7 @@ impl Source {
 
 #[derive(Debug)]
 pub(crate) struct Package {
-    pub(crate) source: Source,
+    pub(crate) source: GamePackageSource,
     pub(crate) file_name: String,
     pub(crate) md5: Option<String>,
 }
@@ -109,9 +110,14 @@ pub(crate) async fn acquire(package: &Package, policy: CachePolicy) -> Result<Ac
         && tokio::fs::metadata(&dest)
             .await
             .is_ok_and(|metadata| metadata.is_file() && metadata.len() != 0)
-        && local_file_ok(&dest, &package.md5).await
     {
-        return Ok(Acquisition::Cached(dest));
+        match verify_download_integrity(&dest, package.md5.as_deref()).await {
+            Ok(()) => return Ok(Acquisition::Cached(dest)),
+            Err(error) => {
+                tracing::debug!(path = %dest.display(), %error, "invalid cached game package");
+                let _ = remove_cached_file(&dest).await;
+            }
+        }
     }
 
     let task_id = create_task(
@@ -152,7 +158,7 @@ pub(crate) async fn acquire(package: &Package, policy: CachePolicy) -> Result<Ac
 
 async fn transfer(
     task_id: &str,
-    source: &Source,
+    source: &GamePackageSource,
     dest: PathBuf,
     md5: Option<String>,
 ) -> Result<CoreResult<PathBuf>, String> {
@@ -184,12 +190,16 @@ pub(crate) async fn delete_cached(file_name: &str) -> Result<(), String> {
     let file_name = safe_file_name(file_name);
     let _reservation = Reservation::new(&file_name)?;
     let dest = game_downloads_dir().join(file_name);
-    match tokio::fs::remove_file(&dest).await {
+    remove_cached_file(&dest).await
+}
+
+async fn remove_cached_file(dest: &Path) -> Result<(), String> {
+    match tokio::fs::remove_file(dest).await {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
-    remove_download_temp(&dest);
+    remove_download_temp(dest);
     Ok(())
 }
 
@@ -224,7 +234,7 @@ impl Drop for Reservation {
 
 #[cfg(test)]
 mod tests {
-    use super::{Acquisition, CachePolicy, Package, Source, acquire};
+    use super::{Acquisition, CachePolicy, GamePackageSource, Package, acquire};
     use crate::tasks::task_manager::{TaskSnapshot, remove_task, snapshot_arc};
     use std::path::Path;
     use std::sync::Arc;
@@ -290,7 +300,7 @@ mod tests {
         crate::utils::file_ops::create_initial_directories();
 
         let package = Package {
-            source: Source::Appx {
+            source: GamePackageSource::Appx {
                 update_id: MC_1_21_93_X64_UPDATE_ID.into(),
                 revision: MC_1_21_93_X64_REVISION.into(),
             },

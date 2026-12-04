@@ -211,7 +211,8 @@ platform input -> gpui window/entity update
 | `src/cli` | 终端命令行子命令、输出格式与退出码 |
 | `src/startup_args` | 启动程序的参数：快捷方式、文件关联、更新器与兼容别名 |
 | `src/core` | Minecraft/GDK/版本/账号/CurseForge/地图等领域逻辑 |
-| `src/downloads` | 下载任务、并发、WU 协议、校验 |
+| `src/core/minecraft/game_package.rs` | 游戏包来源、缓存策略和获取入口，供安装与导入共用 |
+| `src/downloads` | 传输任务、并发、Windows Update 协议与完整性校验 |
 | `src/config` | 配置结构、默认值、迁移、持久化 |
 | `src/plugins` | 插件加载、manifest、宿主服务和权限。引擎在 `bmcbl-plugin-runtime`，插件页面由 `src/ui/views/plugin` 使用 GPUI 呈现 |
 | `src/i18n` | 运行时多语言 |

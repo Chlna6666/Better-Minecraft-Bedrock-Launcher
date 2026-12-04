@@ -1,8 +1,8 @@
 use anyhow::{Context as _, Result};
 
 use super::compatibility::{Requirements, Version};
+use crate::core::minecraft::game_package::GamePackageSource;
 use crate::core::minecraft::remote_versions::{self, RemoteMinecraftVersion};
-use crate::downloads::game::Source;
 
 pub(crate) async fn resolve_target(
     requirements: Requirements,
@@ -26,7 +26,7 @@ fn select_target(
             if !remote.meta_present || matches!(remote.archival_status, Some(0 | 1)) {
                 return None;
             }
-            let source = Source::catalog(&remote.package_id, remote.is_gdk).ok()?;
+            let source = GamePackageSource::catalog(&remote.package_id, remote.is_gdk).ok()?;
             let packaged_version = gdk_package_version(&source);
             let version = packaged_version.or_else(|| Version::installed(&remote.version, ""))?;
             let matches_last_release = packaged_version.is_none()
@@ -50,8 +50,8 @@ fn select_target(
         .map(|(_, remote, version)| (remote.clone(), version))
 }
 
-fn gdk_package_version(source: &Source) -> Option<Version> {
-    let Source::Gdk { url } = source else {
+fn gdk_package_version(source: &GamePackageSource) -> Option<Version> {
+    let GamePackageSource::Gdk { url } = source else {
         return None;
     };
     // The public release label can omit the build: 26.65 ships as 1.26.6501.0.

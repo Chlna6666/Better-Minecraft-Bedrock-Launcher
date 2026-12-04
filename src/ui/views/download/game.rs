@@ -1196,7 +1196,7 @@ fn reopen_game_dialog_for_redownload(window: &mut Window, cx: &mut App, dialog: 
     let mut dialog = dialog;
     dialog.kind = GameDialogKind::ConfirmDownload;
     dialog.local_path = None;
-    dialog.cache_policy = crate::downloads::game::CachePolicy::Refresh;
+    dialog.cache_policy = crate::core::minecraft::game_package::CachePolicy::Refresh;
     open_game_dialog(window, cx, dialog);
 }
 
@@ -1458,14 +1458,14 @@ fn build_game_install_request(
     selected_cdn_base: Option<&str>,
     levilamina_version: Option<String>,
 ) -> Result<crate::core::minecraft::install::GameInstallRequest, String> {
+    use crate::core::minecraft::game_package::{GamePackageSource, Package};
     use crate::core::minecraft::install::GameInstallRequest;
-    use crate::downloads::game::{Package, Source};
 
     let source = if let (true, Some(base)) = (dialog.is_gdk, selected_cdn_base) {
         let url = apply_cdn_base(dialog.package_id.as_ref(), base)?;
-        Source::catalog(&url, true)?
+        GamePackageSource::catalog(&url, true)?
     } else {
-        Source::catalog(&dialog.package_id, dialog.is_gdk)?
+        GamePackageSource::catalog(&dialog.package_id, dialog.is_gdk)?
     };
 
     Ok(GameInstallRequest {
@@ -1493,7 +1493,7 @@ fn delete_game_local_file(cx: &mut App, dialog: GameDialogState) {
     let file_name = dialog.file_name.clone();
 
     cx.spawn(async move |cx| {
-        if let Err(error) = crate::downloads::game::delete_cached(&file_name).await {
+        if let Err(error) = crate::core::minecraft::game_package::delete_cached(&file_name).await {
             let _ = cx.update(|cx| toast::error(cx, SharedString::from(error)));
             return;
         }

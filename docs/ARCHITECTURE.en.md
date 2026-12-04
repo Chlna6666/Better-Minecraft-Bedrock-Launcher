@@ -195,7 +195,8 @@ channels. MERS alpha represents subsurface scattering, not opacity, and must not
 | `src/cli` | Terminal subcommands, output format and exit codes |
 | `src/startup_args` | Program-startup arguments for shortcuts, file associations, the updater and legacy aliases |
 | `src/core` | Minecraft/GDK, versions, accounts, CurseForge, maps, networking |
-| `src/downloads` | Download tasks, concurrency, WU protocol, verification |
+| `src/core/minecraft/game_package.rs` | Game package sources, cache policy, and acquisition shared by installation and import |
+| `src/downloads` | Transfer tasks, concurrency, the Windows Update protocol, and integrity verification |
 | `src/config` | Config structures, defaults, migration, persistence |
 | `src/plugins` | Plugin loading, manifests, WASM sandbox, UI DSL, packing |
 | `src/i18n` | Runtime localization |

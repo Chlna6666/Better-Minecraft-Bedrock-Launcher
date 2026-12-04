@@ -75,7 +75,7 @@ pub struct GameDialogState {
     pub is_gdk: bool,
     pub file_name: SharedString,
     pub local_path: Option<SharedString>,
-    pub(crate) cache_policy: crate::downloads::game::CachePolicy,
+    pub(crate) cache_policy: crate::core::minecraft::game_package::CachePolicy,
     pub(crate) import_after: Option<ImportAfterInstall>,
 }
 

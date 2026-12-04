@@ -13,7 +13,7 @@ use crate::tasks::task_manager::{
 };
 use crate::utils::file_ops;
 
-pub(super) fn safe_file_name(file_name: &str) -> String {
+pub(crate) fn safe_file_name(file_name: &str) -> String {
     Path::new(file_name)
         .file_name()
         .and_then(|s| s.to_str())
@@ -43,7 +43,7 @@ fn task_target_name(file_name: &str) -> String {
         .to_string()
 }
 
-pub(super) fn remove_download_temp(dest: &Path) {
+pub(crate) fn remove_download_temp(dest: &Path) {
     let temp_dest = crate::downloads::manager::temp_download_path(dest);
     if temp_dest.exists() {
         let _ = fs::remove_file(temp_dest);
@@ -54,7 +54,7 @@ fn mod_downloads_dir() -> PathBuf {
     file_ops::mod_downloads_dir()
 }
 
-pub(super) async fn local_file_ok(dest: &Path, md5: &Option<String>) -> bool {
+async fn local_file_ok(dest: &Path, md5: &Option<String>) -> bool {
     if !dest.exists() {
         return false;
     }

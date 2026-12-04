@@ -1,5 +1,5 @@
+use super::game_package::{self, Acquisition, CachePolicy, GamePackageSource, Package};
 use crate::core::version::launch_versions::LaunchVersionEntry;
-use crate::downloads::game::{self, Acquisition, CachePolicy, Package, Source};
 use crate::tasks::TaskStage;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -277,7 +277,7 @@ async fn download_package(
 ) -> Result<String, String> {
     check_cancelled(operation_id)?;
     wait_workflow_active(operation_id).await?;
-    let task_id = match game::acquire(&request.package, request.cache_policy).await? {
+    let task_id = match game_package::acquire(&request.package, request.cache_policy).await? {
         Acquisition::Cached(path) => {
             set_game_install_progress(operation_id, download_weight, TaskStage::DOWNLOADING_GAME);
             return Ok(path.to_string_lossy().into_owned());
@@ -322,11 +322,13 @@ async fn download_package(
 
 async fn start_extract(request: &GameInstallRequest, package_path: &str) -> Result<String, String> {
     match &request.package.source {
-        Source::Gdk { .. } => crate::core::minecraft::gdk::unpack::start_unpack_gdk_task(
-            package_path,
-            &request.install_folder,
-        ),
-        Source::Appx { .. } => {
+        GamePackageSource::Gdk { .. } => {
+            crate::core::minecraft::gdk::unpack::start_unpack_gdk_task(
+                package_path,
+                &request.install_folder,
+            )
+        }
+        GamePackageSource::Appx { .. } => {
             crate::archive::api::extract_zip_appx(
                 format!("{}.appx", request.install_folder),
                 package_path.to_string(),
