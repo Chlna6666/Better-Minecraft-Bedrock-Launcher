@@ -1,6 +1,8 @@
 use super::game_package::{self, Acquisition, CachePolicy, GamePackageSource, Package};
 use crate::core::version::launch_versions::LaunchVersionEntry;
+use crate::core::levilamina::{self, LeviLaminaInstallRequest};
 use crate::tasks::TaskStage;
+use std::{fs, io::ErrorKind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -23,13 +25,22 @@ pub(crate) struct GameInstallRequest {
     pub(crate) package: Package,
     pub(crate) cache_policy: CachePolicy,
     pub(crate) levilamina_version: Option<String>,
+    pub(crate) levilamina_mod: Option<LeviLaminaModInstall>,
     pub(crate) content_import: Option<ContentImport>,
+}
+
+pub(crate) struct LeviLaminaModInstall {
+    pub(crate) package_id: String,
+    pub(crate) version: String,
 }
 
 pub(crate) fn start(
     mut request: GameInstallRequest,
     launch_ready: Option<tokio::sync::oneshot::Sender<LaunchVersionEntry>>,
 ) -> Result<Arc<str>, String> {
+    if request.levilamina_mod.is_some() && request.levilamina_version.is_none() {
+        return Err("LeviLamina mod installation requires a loader version".to_string());
+    }
     let operation_id = Arc::<str>::from(format!(
         "game-install-{}",
         NEXT_GAME_INSTALL_ID.fetch_add(1, Ordering::Relaxed)
@@ -63,9 +74,9 @@ pub(crate) fn start(
     let workflow = match scope.spawn_io(async move {
         let mut reserved_folder = None;
         let outcome = async {
-            if request.content_import.is_some() {
+            if request.content_import.is_some() || request.levilamina_mod.is_some() {
                 request.install_folder =
-                    ContentImport::reserve_folder(request.install_folder.clone()).await?;
+                    reserve_folder(request.install_folder.clone()).await?;
                 reserved_folder = Some(
                     crate::utils::file_ops::bmcbl_subdir("versions").join(&request.install_folder),
                 );
@@ -145,6 +156,29 @@ pub(crate) fn start(
 
     Ok(operation_id)
 }
+
+async fn reserve_folder(preferred_name: String) -> Result<String, String> {
+    crate::tasks::runtime::blocking::run_io(move || {
+        let root = crate::utils::file_ops::bmcbl_subdir("versions");
+        fs::create_dir_all(&root)?;
+        for suffix in 1_u64.. {
+            let folder = if suffix == 1 {
+                preferred_name.clone()
+            } else {
+                format!("{preferred_name} ({suffix})")
+            };
+            match fs::create_dir(root.join(&folder)) {
+                Ok(()) => return Ok(folder),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("instance folder suffix exhausted")
+    })
+    .await?
+    .map_err(|error| error.to_string())
+}
+
 async fn run(
     request: &GameInstallRequest,
     operation_id: &str,
@@ -162,11 +196,12 @@ async fn run(
     } else {
         0
     };
+    let mod_weight = if request.levilamina_mod.is_some() { 1_000 } else { 0 };
     let download_weight = (if request.levilamina_version.is_some() {
         6_500
     } else {
         7_500
-    }) - import_weight;
+    }) - import_weight - mod_weight;
     let extract_weight = 2_500;
 
     // Start the LeviLamina task before the game download so its package
@@ -178,8 +213,8 @@ async fn run(
             let game_directory =
                 crate::utils::file_ops::bmcbl_subdir("versions").join(&request.install_folder);
             Some(
-                crate::core::levilamina::start_install_under_parent_when_game_ready(
-                    crate::core::levilamina::LeviLaminaInstallRequest::Loader {
+                levilamina::start_install_under_parent_when_game_ready(
+                    LeviLaminaInstallRequest::Loader {
                         game_directory,
                         game_version: request.version_label.clone(),
                         loader_version: loader_version.clone(),
@@ -230,12 +265,15 @@ async fn run(
             handle.task_id.as_ref(),
             operation_id,
             download_weight + extract_weight,
-            INSTALL_PROGRESS_TOTAL - download_weight - extract_weight - import_weight,
+            INSTALL_PROGRESS_TOTAL - download_weight - extract_weight - import_weight - mod_weight,
             TaskStage::INSTALLING_LEVILAMINA,
         )
         .await?;
         set_active_child_task(active_child_task, None);
         require_completed(&loader_snapshot, "LeviLamina 安装")?;
+    }
+    if let Some(mod_install) = &request.levilamina_mod {
+        install_levilamina_mod(request, mod_install, operation_id, active_child_task, import_weight, mod_weight).await?;
     }
     let imported_version = if let Some(content) = &request.content_import {
         check_cancelled(operation_id)?;
@@ -267,6 +305,39 @@ async fn run(
         extract_task_id, "game install workflow completed"
     );
     Ok((package_path, imported_version))
+}
+
+async fn install_levilamina_mod(
+    request: &GameInstallRequest,
+    mod_install: &LeviLaminaModInstall,
+    operation_id: &str,
+    active_child_task: &Arc<Mutex<Option<String>>>,
+    import_weight: u64,
+    mod_weight: u64,
+) -> Result<(), String> {
+    check_cancelled(operation_id)?;
+    wait_workflow_active(operation_id).await?;
+    let handle = levilamina::start_install_under_parent(LeviLaminaInstallRequest::Mod {
+        game_directory: crate::utils::file_ops::bmcbl_subdir("versions").join(&request.install_folder),
+        game_version: request.version_label.clone(),
+        package_id: mod_install.package_id.clone(),
+        version: mod_install.version.clone(),
+    }, operation_id)?;
+    set_active_child_task(active_child_task, Some(handle.task_id.to_string()));
+    set_game_install_stage(
+        operation_id,
+        TaskStage::INSTALLING_MOD,
+        t!("TaskStage.installing_mod").to_string(),
+    );
+    let snapshot = wait_for_child_progress(
+        &handle.task_id,
+        operation_id,
+        INSTALL_PROGRESS_TOTAL - import_weight - mod_weight,
+        mod_weight,
+        TaskStage::INSTALLING_MOD,
+    ).await?;
+    set_active_child_task(active_child_task, None);
+    require_completed(&snapshot, "Mod 安装")
 }
 
 async fn download_package(

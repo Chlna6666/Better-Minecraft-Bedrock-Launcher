@@ -197,7 +197,14 @@ impl PackageManifest {
             ..PackageVariant::default()
         };
         for variant in matches {
-            selected.dependencies.extend(variant.dependencies.clone());
+            selected.dependencies.extend(variant.dependencies.iter().map(|(id, requirement)| {
+                let requirement = if self.format_version == LIP_FORMAT_VERSION {
+                    render_template(requirement, self)
+                } else {
+                    requirement.clone()
+                };
+                (id.clone(), requirement)
+            }));
             selected.assets.extend(variant.assets.clone());
             selected
                 .preserve_files

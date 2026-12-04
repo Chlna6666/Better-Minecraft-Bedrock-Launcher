@@ -10,7 +10,7 @@ use crate::http::proxy::clients::client;
 const API: &str = "https://levimc.org/api/v4/mods";
 const LOADER: &str = "github.com/LiteLDev/LeviLamina";
 const DETAIL_CACHE_LIMIT: usize = 64;
-type DetailCell = Arc<OnceCell<Detail>>;
+type DetailCell = Arc<OnceCell<Arc<Detail>>>;
 static DETAILS: Lazy<Mutex<HashMap<String, DetailCell>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Deserialize)]
@@ -54,7 +54,15 @@ struct Detail {
     #[serde(default)]
     license: Option<String>,
     #[serde(default)]
-    readmes: Vec<ReadmeDescriptor>,
+    readmes: Vec<Readme>,
+}
+
+#[derive(Clone, Deserialize)]
+struct Readme {
+    #[serde(flatten)]
+    descriptor: ReadmeDescriptor,
+    #[serde(default)]
+    text: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -133,7 +141,7 @@ fn apply_detail(mut entry: LeviLaminaModEntry, detail: Detail) -> Result<LeviLam
     entry.author = detail.owner.filter(|owner| !owner.trim().is_empty())
         .unwrap_or_else(|| entry.package_id.split('/').nth(1).unwrap_or_default().to_owned());
     entry.license = detail.license.unwrap_or_default();
-    entry.readmes = detail.readmes;
+    entry.readmes = detail.readmes.into_iter().map(|readme| readme.descriptor).collect();
     entry.client_versions.clear();
     entry.all_versions.clear();
     entry.client_variants.clear();
@@ -188,10 +196,25 @@ fn valid_id(id: &str) -> bool {
 }
 
 pub async fn mod_detail(entry: LeviLaminaModEntry) -> Result<LeviLaminaModEntry, String> {
-    if !valid_id(&entry.package_id) {
+    let detail = detail(&entry.package_id).await?;
+    apply_detail(entry, clone_metadata(&detail))
+}
+
+fn clone_metadata(detail: &Detail) -> Detail {
+    Detail {
+        id: detail.id.clone(), owner: detail.owner.clone(), license: detail.license.clone(),
+        versions: detail.versions.clone(),
+        readmes: detail.readmes.iter().map(|readme| Readme {
+            descriptor: readme.descriptor.clone(), text: String::new(),
+        }).collect(),
+    }
+}
+
+async fn detail(package_id: &str) -> Result<Arc<Detail>, String> {
+    if !valid_id(package_id) {
         return Err("Invalid LeviMC package ID".to_string());
     }
-    let key = entry.package_id.to_ascii_lowercase();
+    let key = package_id.to_ascii_lowercase();
     loop {
         let cell = {
             let mut cache = DETAILS.lock().unwrap_or_else(|e| e.into_inner());
@@ -209,11 +232,19 @@ pub async fn mod_detail(entry: LeviLaminaModEntry) -> Result<LeviLaminaModEntry,
                 .clone()
         };
         let result = cell.get_or_try_init(|| async {
-            let detail: Detail = get_json(&format!("{API}/{}/index.json", entry.package_id)).await?;
-            if !detail.id.eq_ignore_ascii_case(&entry.package_id) {
+            let mut detail: Detail = get_json(&format!("{API}/{package_id}/index.json")).await?;
+            if !detail.id.eq_ignore_ascii_case(package_id) {
                 return Err("LeviMC v4 detail ID mismatch".to_string());
             }
-            Ok(detail)
+            let mut remaining = 2 * 1024 * 1024_usize;
+            for readme in &mut detail.readmes {
+                if let Some(bytes) = remaining.checked_sub(readme.text.len()) {
+                    remaining = bytes;
+                } else {
+                    readme.text = String::new();
+                }
+            }
+            Ok(Arc::new(detail))
         }).await;
         let current = {
             let mut cache = DETAILS.lock().unwrap_or_else(|e| e.into_inner());
@@ -225,37 +256,22 @@ pub async fn mod_detail(entry: LeviLaminaModEntry) -> Result<LeviLaminaModEntry,
             current
         };
         if current {
-            return apply_detail(entry, result?.clone());
+            return result.cloned();
         }
         // Refresh removed the cell while the request was in flight. Retry
         // against the new generation instead of publishing a detached result.
     }
 }
 
-/// Fetch README text only for an explicit detail request; the catalog cache
-/// retains descriptors rather than the potentially large document bodies.
+/// Reuse the project response for README language switches and reopened details.
 pub async fn mod_readme(package_id: &str, filename: &str) -> Result<String, String> {
-    if !valid_id(package_id) {
-        return Err("Invalid LeviMC package ID".to_string());
-    }
-    #[derive(Deserialize)]
-    struct Readme {
-        file: String,
-        text: String,
-    }
-    #[derive(Deserialize)]
-    struct Readmes {
-        id: String,
-        #[serde(default)]
-        readmes: Vec<Readme>,
-    }
-    let result: Readmes = get_json(&format!("{API}/{package_id}/index.json")).await?;
-    if !result.id.eq_ignore_ascii_case(package_id) {
-        return Err("LeviMC v4 detail ID mismatch".to_string());
-    }
-    let readme = result.readmes.into_iter().find(|readme| readme.file == filename)
+    let result = detail(package_id).await?;
+    let readme = result.readmes.iter().find(|readme| readme.descriptor.file == filename)
         .ok_or("README not found")?;
-    Ok(readme.text)
+    if readme.text.trim().is_empty() {
+        return Err("README is empty or exceeds the display cache budget".to_string());
+    }
+    Ok(readme.text.clone())
 }
 
 pub(super) fn clear_details() {

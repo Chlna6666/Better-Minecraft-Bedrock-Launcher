@@ -47,6 +47,15 @@ impl GamePackageSource {
         })
     }
 
+    pub(crate) fn gdk_version(&self) -> Option<String> {
+        let Self::Gdk { url } = self else {
+            return None;
+        };
+        let url = reqwest::Url::parse(url).ok()?;
+        let package = url.path_segments()?.next_back()?;
+        Some(package.split('_').nth(1)?.to_owned())
+    }
+
     async fn candidates(
         &self,
         client: &reqwest::Client,

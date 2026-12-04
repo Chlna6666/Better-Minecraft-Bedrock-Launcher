@@ -27,7 +27,9 @@ fn select_target(
                 return None;
             }
             let source = GamePackageSource::catalog(&remote.package_id, remote.is_gdk).ok()?;
-            let packaged_version = gdk_package_version(&source);
+            // The public release label can omit the build: 26.65 ships as 1.26.6501.0.
+            let packaged_version = source.gdk_version()
+                .and_then(|version| Version::installed(&version, ""));
             let version = packaged_version.or_else(|| Version::installed(&remote.version, ""))?;
             let matches_last_release = packaged_version.is_none()
                 && requirements.last_opened.is_some_and(|last| {
@@ -48,15 +50,6 @@ fn select_target(
             )
         })
         .map(|(_, remote, version)| (remote.clone(), version))
-}
-
-fn gdk_package_version(source: &GamePackageSource) -> Option<Version> {
-    let GamePackageSource::Gdk { url } = source else {
-        return None;
-    };
-    // The public release label can omit the build: 26.65 ships as 1.26.6501.0.
-    let version = url.rsplit('/').next()?.split('_').nth(1)?;
-    Version::installed(version, "")
 }
 
 #[cfg(test)]

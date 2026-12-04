@@ -27,6 +27,29 @@ fn package_id_preserves_client_variant() {
 }
 
 #[test]
+fn format3_resolves_release_placeholder_in_dependencies() -> Result<(), String> {
+    let dependency = "github.com/Test/Mod#client_quickjs";
+    let manifest = PackageManifest {
+        format_version: LIP_FORMAT_VERSION,
+        format_uuid: LIP_FORMAT_UUID.into(),
+        source_commit: None,
+        tooth: "github.com/Test/Mod".into(),
+        version: "0.22.4".into(),
+        info: PackageInfo::default(),
+        variants: vec![PackageVariant {
+            label: "client".into(),
+            platform: "win-x64".into(),
+            dependencies: HashMap::from([(dependency.into(), "{{version}}".into())]),
+            ..PackageVariant::default()
+        }],
+    };
+    let variant = manifest.select_variant("client")?;
+    assert_eq!(variant.dependencies[dependency], "0.22.4");
+    assert!(version_matches("0.22.4", &variant.dependencies[dependency]));
+    Ok(())
+}
+
+#[test]
 fn format4_default_variant_selects_only_client() -> Result<(), String> {
     let manifest = parse_toml(r#"
 format = 4

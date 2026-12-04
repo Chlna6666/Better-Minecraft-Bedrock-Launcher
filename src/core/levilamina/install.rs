@@ -87,6 +87,13 @@ pub fn start_install(request: LeviLaminaInstallRequest) -> Result<LeviLaminaInst
     start_install_with_parent(request, None, None)
 }
 
+pub(crate) fn start_install_under_parent(
+    request: LeviLaminaInstallRequest,
+    parent_id: &str,
+) -> Result<LeviLaminaInstallHandle, String> {
+    start_install_with_parent(request, Some(parent_id), None)
+}
+
 /// Starts the download phase immediately but holds installation until
 /// `game_ready` flips to `true`. Used by the game install workflow so the game
 /// package and the LeviLamina components download concurrently, while the

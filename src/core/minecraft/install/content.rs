@@ -1,6 +1,4 @@
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::ErrorKind;
 use std::sync::Arc;
 
 use crate::core::minecraft::assets::{ImportAssetsRequest, start_import_assets_task};
@@ -20,28 +18,6 @@ pub(crate) struct ContentImport {
 }
 
 impl ContentImport {
-    pub(super) async fn reserve_folder(preferred_name: String) -> Result<String, String> {
-        blocking::run_io(move || {
-            let root = bmcbl_subdir("versions");
-            fs::create_dir_all(&root)?;
-            for suffix in 1_u64.. {
-                let folder = if suffix == 1 {
-                    preferred_name.clone()
-                } else {
-                    format!("{preferred_name} ({suffix})")
-                };
-                match fs::create_dir(root.join(&folder)) {
-                    Ok(()) => return Ok(folder),
-                    Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-            unreachable!("instance folder suffix exhausted")
-        })
-        .await?
-        .map_err(|error| error.to_string())
-    }
-
     pub(super) async fn installed_version(
         &self,
         folder: &str,
