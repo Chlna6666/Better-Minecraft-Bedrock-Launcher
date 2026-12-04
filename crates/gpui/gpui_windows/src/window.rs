@@ -1129,8 +1129,12 @@ impl WindowsWindow {
         }
     }
 
-    fn request_first_presentable_frame(&self) {
-        let options = PlatformFrameRequest::ui_commit_and_presentation();
+    fn request_first_presentable_frame(&self, has_committed_scene: bool) {
+        let options = if has_committed_scene {
+            PlatformFrameRequest::presentation()
+        } else {
+            PlatformFrameRequest::ui_commit_and_presentation()
+        };
         let callback_registered = self.0.state.borrow().callbacks.request_frame.is_some();
         if !callback_registered {
             self.request_frame(options);
@@ -1325,7 +1329,7 @@ fn apply_window_background_appearance(
 }
 
 enum WindowsRendererState {
-    Initializing,
+    Initializing { has_committed_scene: bool },
     Ready(RenderOwner),
     Failed,
 }
@@ -1710,12 +1714,12 @@ impl WindowsWindow {
         if framebuffer_only && self.0.pending_renderer_size.get().is_some() {
             return PlatformFrameResult::Deferred;
         }
-        if matches!(
-            *self.0.renderer.borrow(),
-            WindowsRendererState::Initializing
-        ) {
-            // Renderer readiness explicitly requests the first presentable frame. An early
-            // visible background must not turn initialization into a VSync UI rebuild loop.
+        if let WindowsRendererState::Initializing {
+            has_committed_scene,
+        } = &mut *self.0.renderer.borrow_mut()
+        {
+            // The UI owner retains the committed scene and its pending presentation.
+            *has_committed_scene |= !framebuffer_only;
             return PlatformFrameResult::Deferred;
         }
         // A native event may overtake layout. Schedule its next generation, but
@@ -1946,7 +1950,9 @@ impl WindowsWindow {
             executor,
             power_event,
             end_session_event,
-            renderer: RefCell::new(WindowsRendererState::Initializing),
+            renderer: RefCell::new(WindowsRendererState::Initializing {
+                has_committed_scene: false,
+            }),
             no_redirection_bitmap_for_transparency,
             renderer_atlas,
             startup_background: RefCell::new(None),
@@ -2073,8 +2079,16 @@ impl WindowsWindow {
                     ),
                 );
                 renderer.set_frame_interval(self.0.ui_frame_cadence.get().interval());
-                *self.0.renderer.borrow_mut() = WindowsRendererState::Ready(renderer);
-                self.request_first_presentable_frame();
+                let previous = self
+                    .0
+                    .renderer
+                    .replace(WindowsRendererState::Ready(renderer));
+                self.request_first_presentable_frame(matches!(
+                    previous,
+                    WindowsRendererState::Initializing {
+                        has_committed_scene: true
+                    }
+                ));
             }
             Err(error) => {
                 *self.0.renderer.borrow_mut() = WindowsRendererState::Failed;
@@ -3255,6 +3269,24 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn present_framebuffer_only(&self, packet: PresentationPacket) -> PlatformFrameResult {
+        if !self.is_content_ready()
+            && matches!(*self.0.renderer.borrow(), WindowsRendererState::Ready(_))
+        {
+            // A retained UI scene can seed the first full draw only while it still
+            // describes the current HWND geometry. Refresh DPI and size first.
+            self.sync_current_native_size();
+            if packet.layout_epoch() == self.0.size_epoch.get()
+                && self.native_client_extent().is_some_and(|extent| {
+                    extent.width != 0
+                        && extent.height != 0
+                        && packet.layout_extent() == Some((extent.width, extent.height))
+                })
+            {
+                return self.submit_render_packet(packet, false);
+            }
+            self.request_first_presentable_frame(false);
+            return PlatformFrameResult::Deferred;
+        }
         self.submit_render_packet(packet, true)
     }
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
