@@ -322,7 +322,12 @@ pub(crate) fn run(bootstrap: AppBootstrap) -> Result<()> {
             }
             crate::ui::navigation::set_route(cx, crate::ui::navigation::AppRoute::Home);
             let open_window_started_at = Instant::now();
-            let main_window_opened = open_main_window(&bootstrap, cx);
+            let main_window_opened = open_main_window(
+                bootstrap.startup_check_updates,
+                &bootstrap.config.custom_style,
+                cx,
+            )
+            .is_some();
             let open_window_elapsed = open_window_started_at.elapsed();
             tracing::info!(
                 "startup_trace: pre_window total_ms={:.3} configure_runtime_ms={:.3} app_state_ms={:.3} plugin_init_ms={:.3} open_window_ms={:.3}",
@@ -510,11 +515,35 @@ fn build_state(cx: &mut App, bootstrap: &AppBootstrap) {
     }
 }
 
-fn open_main_window(bootstrap: &AppBootstrap, cx: &mut App) -> bool {
-    let startup_check_updates = bootstrap.startup_check_updates;
-    let startup_background_option = bootstrap.config.custom_style.background_option.clone();
-    let startup_local_image_path = bootstrap.config.custom_style.local_image_path.clone();
-    let startup_network_image_url = bootstrap.config.custom_style.network_image_url.clone();
+pub(crate) fn show_main_window(cx: &mut App) -> Option<gpui::AnyWindowHandle> {
+    let main_id = cx
+        .global::<crate::ui::window::debug::DebugState>()
+        .main_window_id;
+    if let Some(window) = cx
+        .windows()
+        .into_iter()
+        .find(|window| Some(window.window_id().as_u64()) == main_id)
+    {
+        return Some(window);
+    }
+    let config = crate::config::settings::read()
+        .unwrap_or_else(|_| crate::config::settings::default_config());
+    crate::ui::views::download::init(cx);
+    install_http_client(cx);
+    let window = open_main_window(false, &config.custom_style, cx)?;
+    start_services_when_visible(cx);
+    warmup(cx);
+    Some(window)
+}
+
+fn open_main_window(
+    startup_check_updates: bool,
+    style: &crate::config::settings::CustomStyle,
+    cx: &mut App,
+) -> Option<gpui::AnyWindowHandle> {
+    let startup_background_option = style.background_option.clone();
+    let startup_local_image_path = style.local_image_path.clone();
+    let startup_network_image_url = style.network_image_url.clone();
     let window_title = crate::utils::app_info::runtime_app_name();
     let window_options = main_window_options(&window_title, cx);
     let main_window = cx.open_window(window_options, move |window, cx| {
@@ -544,7 +573,7 @@ fn open_main_window(bootstrap: &AppBootstrap, cx: &mut App) -> bool {
                     debug_state.main_window_id = Some(handle.window_id().as_u64());
                 },
             );
-            true
+            Some(handle.into())
         }
         Err(error) => {
             eprintln!("Failed to open window: {error:?}");
@@ -554,7 +583,7 @@ fn open_main_window(bootstrap: &AppBootstrap, cx: &mut App) -> bool {
                 "open_main_window",
                 format!("Failed to open window: {error:#?}"),
             );
-            false
+            None
         }
     }
 }

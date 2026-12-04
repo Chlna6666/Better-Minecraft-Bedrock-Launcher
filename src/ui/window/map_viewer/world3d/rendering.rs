@@ -80,6 +80,7 @@ impl RenderSettings {
                 cloud_texture,
                 clouds: overworld && self.clouds,
                 reflections: self.reflections,
+                transparency: gpui_3d::ScreenTransparency::AlphaBlend,
                 resolution_scale: self.resolution_scale,
                 volumetric_fog: self.fog,
                 world_origin: Vec3::new(origin[0] as f32, origin[1] as f32, origin[2] as f32),
