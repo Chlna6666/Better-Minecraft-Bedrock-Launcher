@@ -78,7 +78,7 @@ fn uniform_list_with_renderer(id: ElementId, item_count: usize, render_items: Re
         decorations: Vec::new(),
         interactivity: Interactivity {
             element_id: Some(id),
-            base_style: Box::new(base_style),
+            base_style,
             ..Interactivity::new()
         },
         scroll_handle: None,
@@ -545,7 +545,8 @@ impl UniformList {
             let Some(mut item) = items.pop() else {
                 return (Size::default(), false);
             };
-            let cacheable = window.scroll_row_replay_is_enabled() && item.can_capture_scroll_paint();
+            let cacheable = window.scroll_row_replay_is_enabled()
+                && item.can_capture_scrolling_subtree(crate::ScrollCapture::MeasureRow);
             let available_space = size(AvailableSpace::MinContent, AvailableSpace::MinContent);
             (item.layout_as_root(available_space, window, cx), cacheable)
         })

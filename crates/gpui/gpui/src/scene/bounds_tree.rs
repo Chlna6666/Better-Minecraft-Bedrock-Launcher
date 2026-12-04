@@ -1,4 +1,5 @@
 use crate::{Bounds, ScaledPixels};
+use smallvec::SmallVec;
 use std::{
     cmp::{self, Ordering},
     fmt::Debug,
@@ -322,25 +323,9 @@ impl<U: Coordinate> BoundsTree<U> {
 
     fn attach_subtree(&mut self, sibling: usize, subtree: usize, ordering: u32) {
         let new_parent = Self::push_internal(&mut self.nodes, sibling, subtree);
+        self.replace_subtree(self.stack.last().copied(), sibling, new_parent);
 
-        // If there was an old parent, we need to update its children indices.
-        if let Some(old_parent) = self.stack.last().copied() {
-            let Node::Internal { left, right, .. } = &mut self.nodes[old_parent] else {
-                unreachable!();
-            };
-
-            let new_parent = u32::try_from(new_parent).expect("ordering tree index overflow");
-            if *left as usize == sibling {
-                *left = new_parent;
-            } else {
-                *right = new_parent;
-            }
-        } else {
-            // If the old parent was the root, the new parent is the new root.
-            self.root = Some(new_parent);
-        }
-
-        for node_index in self.stack.drain(..).rev() {
+        for &node_index in self.stack.iter().rev() {
             let Node::Internal {
                 max_order: max_ordering,
                 ..
@@ -353,6 +338,87 @@ impl<U: Coordinate> BoundsTree<U> {
             }
             *max_ordering = ordering;
         }
+        // Preserve the spatial insertion heuristic on ordinary trees. A
+        // monotonic stream can instead descend through nearly every leaf.
+        let leaves = self.nodes.len().div_ceil(2);
+        if self.stack.len() + 1 > 2 * leaves.ilog2() as usize + 4 {
+            self.rebalance_deep_path(new_parent);
+        }
+        self.stack.clear();
+    }
+
+    fn replace_subtree(&mut self, parent: Option<usize>, old: usize, new: usize) {
+        if let Some(parent) = parent {
+            let Node::Internal { left, right, .. } = &mut self.nodes[parent] else {
+                unreachable!();
+            };
+            let new = u32::try_from(new).expect("ordering tree index overflow");
+            if *left as usize == old {
+                *left = new;
+            } else {
+                debug_assert_eq!(*right as usize, old);
+                *right = new;
+            }
+        } else {
+            self.root = Some(new);
+        }
+    }
+
+    fn rebalance_deep_path(&mut self, mut child: usize) {
+        // Every sibling counted here is disjoint from the earlier ones.
+        // Treat a shared page as one leaf of the outer tree.
+        let mut leaves = 2;
+        for (offset, &parent) in self.stack.iter().enumerate().rev() {
+            let Node::Internal { left, right, .. } = self.nodes[parent] else {
+                unreachable!();
+            };
+            let sibling = if left as usize == child { right } else { left };
+            let total = leaves + self.leaf_count(sibling as usize);
+            if leaves > total * 2 / 3 {
+                let outer_parent = self.stack[..offset].last().copied();
+                let mut indices = SmallVec::with_capacity(total * 2 - 1);
+                self.collect_subtree(parent, &mut indices);
+                let balanced = self.rebuild_subtree(&indices);
+                self.replace_subtree(outer_parent, parent, balanced);
+                return;
+            }
+            child = parent;
+            leaves = total;
+        }
+    }
+
+    fn leaf_count(&self, index: usize) -> usize {
+        match self.nodes[index] {
+            Node::Internal { left, right, .. } => {
+                self.leaf_count(left as usize) + self.leaf_count(right as usize)
+            }
+            _ => 1,
+        }
+    }
+
+    fn collect_subtree(&self, index: usize, indices: &mut SmallVec<[usize; 32]>) {
+        match self.nodes[index] {
+            Node::Internal { left, right, .. } => {
+                self.collect_subtree(left as usize, indices);
+                indices.push(index);
+                self.collect_subtree(right as usize, indices);
+            }
+            _ => indices.push(index),
+        }
+    }
+
+    fn rebuild_subtree(&mut self, indices: &[usize]) -> usize {
+        if let [leaf] = indices {
+            return *leaf;
+        }
+        // In-order traversal places internal slots at odd indices. Keep
+        // the spatial ordering and reuse all original slots and payloads.
+        let middle = (indices.len() / 2) | 1;
+        let left = self.rebuild_subtree(&indices[..middle]);
+        let right = self.rebuild_subtree(&indices[middle + 1..]);
+        let index = indices[middle];
+        self.nodes[index] = Node::internal(&self.nodes, left, right);
+        index
     }
 
     fn find_max_ordering(&self, index: usize, bounds: &NodeBounds<U>, max_ordering: u32) -> u32 {
@@ -415,16 +481,7 @@ impl<U: Coordinate> BoundsTree<U> {
     }
 
     fn push_internal(nodes: &mut Vec<Node<U>>, left: usize, right: usize) -> usize {
-        let left_node = &nodes[left];
-        let right_node = &nodes[right];
-        let new_bounds = left_node.bounds().union(right_node.bounds());
-        let max_ordering = cmp::max(left_node.max_ordering(), right_node.max_ordering());
-        nodes.push(Node::Internal {
-            bounds: new_bounds,
-            left: u32::try_from(left).expect("ordering tree index overflow"),
-            right: u32::try_from(right).expect("ordering tree index overflow"),
-            max_order: max_ordering,
-        });
+        nodes.push(Node::internal(nodes, left, right));
         nodes.len() - 1
     }
 }
@@ -459,6 +516,17 @@ enum Node<U: Coordinate> {
 }
 
 impl<U: Coordinate> Node<U> {
+    fn internal(nodes: &[Self], left: usize, right: usize) -> Self {
+        let left_node = &nodes[left];
+        let right_node = &nodes[right];
+        Self::Internal {
+            bounds: left_node.bounds().union(right_node.bounds()),
+            left: u32::try_from(left).expect("ordering tree index overflow"),
+            right: u32::try_from(right).expect("ordering tree index overflow"),
+            max_order: cmp::max(left_node.max_ordering(), right_node.max_ordering()),
+        }
+    }
+
     fn bounds(&self) -> &NodeBounds<U> {
         match self {
             Node::Leaf { bounds, .. } => bounds,
@@ -542,6 +610,46 @@ mod tests {
         assert_eq!(tree.insert(bounds4), 1); // bounds4 does not overlap with bounds1, bounds2, or bounds3
         assert_eq!(tree.insert(bounds5), 1); // bounds5 does not overlap with any other bounds
         assert_eq!(tree.insert(bounds6), 2); // bounds6 overlaps with bounds4, so it should have a different order
+    }
+
+    #[test]
+    fn ordered_rectangles_keep_a_shallow_tree_and_exact_draw_order() {
+        let mut tree = BoundsTree::default();
+        for row in 0..4096 {
+            let bounds = Bounds::new(
+                Point { x: 0.0f32, y: row as f32 },
+                Size { width: 600.0, height: 1.5 },
+            );
+            assert_eq!(tree.insert(bounds), row + 1);
+        }
+        let mut pending = vec![(tree.root.unwrap(), 0)];
+        while let Some((index, depth)) = pending.pop() {
+            assert!(depth <= 29);
+            if let Node::Internal { left, right, .. } = tree.nodes[index] {
+                pending.push((left as usize, depth + 1));
+                pending.push((right as usize, depth + 1));
+            }
+        }
+        let first_row = Bounds::new(Point { x: 0.0, y: 0.0 }, Size { width: 600.0, height: 1. });
+        assert_eq!(tree.insert(first_row), 2);
+    }
+
+    #[test]
+    fn deep_rebuild_keeps_shared_pages_addressable() {
+        let mut tree = BoundsTree::default();
+        let rect = |x| Bounds::new(Point { x, y: 0.0f32 }, Size { width: 1.0, height: 1.0 });
+        for i in 0..256 {
+            let x = 3.0 * i as f32;
+            let order = i as u32 * 2 + 1;
+            tree.extend_ordered(i * 3..i * 3 + 2, None, [(rect(x), order), (rect(x + 1.0), order + 1)].into_iter());
+            assert_eq!(tree.insert(rect(x + 2.0)), 1);
+        }
+        for i in 0..256 {
+            let order = i as u32 * 2 + 1;
+            assert_eq!(tree.sorted_run_orders(i * 3..i * 3 + 2), Some((i * 3 + 2, order, order + 1)));
+        }
+        assert_eq!(tree.insert(rect(0.0)), 2);
+        assert_eq!(tree.insert(rect(766.0)), 513);
     }
 
     #[test]

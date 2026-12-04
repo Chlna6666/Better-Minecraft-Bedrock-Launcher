@@ -1,11 +1,14 @@
 use crate::{
-    App, Bounds, Half, LineLayout, Pixels, Point, Result, StrikethroughStyle, TextAlign,
-    UnderlineStyle, Window, WrapBoundary, black, point, px, size,
+    App, Bounds, FontId, Half, Hsla, LineLayout, Pixels, Point, Result, ShapedGlyph,
+    StrikethroughStyle, TextAlign, UnderlineStyle, Window, WrapBoundary, black, point, px, size,
 };
+use crate::window::GlyphPaintContext;
 
 use super::DecorationRun;
 use super::alignment::{aligned_origin_x, snap_baseline_offset_to_device_pixels};
 use super::background::max_background_padding;
+
+const MIN_BATCH_GLYPHS: usize = 16;
 
 pub(super) fn line(
     origin: Point<Pixels>,
@@ -31,6 +34,35 @@ pub(super) fn line(
         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
         let baseline_offset = point(px(0.), padding_top + layout.ascent);
         let glyph_context = window.glyph_paint_context();
+        // Short labels and table cells with one style can skip per-glyph
+        // wrap and decoration state. Keep position accumulation identical
+        // because a rounding difference can move a glyph's raster origin.
+        if wrap_boundaries.is_empty()
+            && let ([style], [run]) = (decoration_runs, layout.runs.as_slice())
+            && style.underline.is_none()
+            && style.strikethrough.is_none()
+            && style.len as usize == layout.len
+            && run.glyphs.len() < MIN_BATCH_GLYPHS
+            && run.glyphs.first().is_some_and(|glyph| glyph.index < layout.len)
+        {
+            if let Some(context) = glyph_context.as_ref() {
+                let mut glyph_origin = point(
+                    aligned_origin_x(origin, align_width.unwrap_or(layout.width), px(0.), &align, layout, None),
+                    origin.y,
+                );
+                let baseline = point(px(0.), snap_baseline_offset_to_device_pixels(
+                    origin.y, baseline_offset.y, scale_factor,
+                ));
+                let mut previous_x = Pixels::ZERO;
+                for glyph in &run.glyphs {
+                    glyph_origin.x += glyph.position.x - previous_x;
+                    previous_x = glyph.position.x;
+                    let position = glyph_origin + glyph.render_offset + baseline;
+                    paint_scalar_glyph(window, position, run.font_id, glyph, style.color, context)?;
+                }
+            }
+            return Ok(());
+        }
         let has_line_decoration = decoration_runs.iter().any(|run| {
             run.underline.is_some() || run.strikethrough.is_some()
         });
@@ -38,7 +70,7 @@ pub(super) fn line(
         // ordered path. Plain long lines can prepare bounded glyph batches.
         let batch_glyphs = !has_line_decoration
             && window.supports_glyph_batch()
-            && layout.runs.iter().map(|run| run.glyphs.len()).sum::<usize>() >= 16;
+            && layout.runs.iter().map(|run| run.glyphs.len()).sum::<usize>() >= MIN_BATCH_GLYPHS;
         let mut glyph_batch = smallvec::SmallVec::<[crate::window::GlyphPaintRequest; 32]>::new();
         let mut decoration_runs = decoration_runs.iter();
         let mut wraps = wrap_boundaries.iter().peekable();
@@ -233,24 +265,8 @@ pub(super) fn line(
                             window.paint_glyph_batch(&glyph_batch, context, text_system, cx.background_executor())?;
                             glyph_batch.clear();
                         }
-                    } else if glyph.is_emoji {
-                        window.paint_emoji_in_line(
-                            glyph_paint_origin,
-                            run.font_id,
-                            glyph.id,
-                            glyph.font_size,
-                            context,
-                        )?;
                     } else {
-                        window.paint_glyph_in_line(
-                            glyph_paint_origin,
-                            run.font_id,
-                            glyph.id,
-                            glyph.font_size,
-                            color,
-                            glyph.uses_stable_vertical_raster_frame(),
-                            context,
-                        )?;
+                        paint_scalar_glyph(window, glyph_paint_origin, run.font_id, glyph, color, context)?;
                     }
                 }
             }
@@ -291,4 +307,28 @@ pub(super) fn line(
 
         Ok(())
     })
+}
+
+#[inline]
+fn paint_scalar_glyph(
+    window: &mut Window,
+    position: Point<Pixels>,
+    font: FontId,
+    glyph: &ShapedGlyph,
+    color: Hsla,
+    context: &GlyphPaintContext,
+) -> Result<()> {
+    if glyph.is_emoji {
+        window.paint_emoji_in_line(position, font, glyph.id, glyph.font_size, context)
+    } else {
+        window.paint_glyph_in_line(
+            position,
+            font,
+            glyph.id,
+            glyph.font_size,
+            color,
+            glyph.uses_stable_vertical_raster_frame(),
+            context,
+        )
+    }
 }

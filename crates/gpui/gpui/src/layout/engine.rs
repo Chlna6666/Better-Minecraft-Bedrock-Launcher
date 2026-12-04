@@ -1326,13 +1326,10 @@ impl TaffyLayoutEngine {
                 self.native_layout.mark_dirty(id.into()).expect(EXPECT_MESSAGE);
                 self.layout_changes = self.layout_changes.wrapping_add(1);
             }
-            // Taffy 0.14 exposes allocation-free child traversal. The old
-            // children() call materialized a Vec on every stable node request,
-            // even when nothing changed in this subtree.
-            let child_order_unchanged = self.native_layout.child_count(id.into()) == children.len()
-                && children.iter().enumerate().all(|(index, child)| {
-                    self.native_layout.get_child_id(id.into(), index) == (*child).into()
-                });
+            // GPUI owns the topology. Compare its contiguous child slice
+            // directly instead of resolving the parent slot for every edge.
+            let child_order_unchanged = self.native_layout.children(id.into())
+                .expect(EXPECT_MESSAGE) == LayoutId::to_taffy_slice(children);
             if !child_order_unchanged {
                 Self::invalidate_changed_child_origins(
                     &self.native_layout, &mut self.unrounded_layout_origins,

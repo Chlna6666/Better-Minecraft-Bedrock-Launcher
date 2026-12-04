@@ -101,7 +101,7 @@ impl Interactivity {
                 hitbox.id, was_hovered, Some(current_view), hitbox.bounds, true,
             );
         }
-        let drag_cursor_style = self.base_style.as_ref().mouse_cursor;
+        let drag_cursor_style = self.base_style.mouse_cursor;
 
         let drag_listener = self.drag_listener.take();
         let drop_listeners = mem::take(&mut self.drop_listeners);

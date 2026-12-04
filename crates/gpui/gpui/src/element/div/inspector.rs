@@ -179,10 +179,10 @@ impl Interactivity {
             cx,
             |inspector_state: &mut Option<DivInspection>, _window| {
                 if let Some(inspector_state) = inspector_state {
-                    self.base_style = inspector_state.base_style.clone();
+                    self.base_style.clone_from(inspector_state.base_style.as_ref());
                 } else {
                     *inspector_state = Some(DivInspection {
-                        base_style: self.base_style.clone(),
+                        base_style: Box::new(self.base_style.clone()),
                         bounds: Default::default(),
                         content_size: Default::default(),
                     });

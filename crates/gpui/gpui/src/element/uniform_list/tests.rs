@@ -137,6 +137,58 @@ fn fixed_rows_do_not_render_a_measurement_sample(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn measured_canvas_rows_reuse_size_but_keep_live_callbacks(cx: &mut TestAppContext) {
+    use crate::{PlatformInput, ScrollDelta, ScrollWheelEvent};
+
+    struct CanvasRows {
+        builds: Rc<RefCell<Vec<usize>>>,
+        paints: Rc<RefCell<Vec<usize>>>,
+    }
+
+    impl Render for CanvasRows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let builds = self.builds.clone();
+            let paints = self.paints.clone();
+            uniform_list("canvas-rows", 100, move |range, _, _| {
+                builds.borrow_mut().extend(range.clone());
+                range.map(|index| {
+                    let paints = paints.clone();
+                    crate::div().h(px(24.)).w_full().child(canvas(
+                        |_, _, _| {},
+                        move |_, (), _, _| paints.borrow_mut().push(index),
+                    )).into_any_element()
+                }).collect()
+            })
+            .w(px(240.))
+            .h(px(120.))
+        }
+    }
+
+    let builds = Rc::new(RefCell::new(Vec::new()));
+    let paints = Rc::new(RefCell::new(Vec::new()));
+    let (_, cx) = cx.add_window_view(|_, _| CanvasRows {
+        builds: builds.clone(), paints: paints.clone(),
+    });
+    let wheel = || PlatformInput::ScrollWheel(ScrollWheelEvent {
+        position: point(px(6.), px(6.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+        ..Default::default()
+    });
+    cx.update(|window, app| {
+        window.draw(app).clear();
+        window.dispatch_event(wheel(), app);
+        window.draw(app).clear();
+        builds.borrow_mut().clear();
+        paints.borrow_mut().clear();
+        window.dispatch_event(wheel(), app);
+        window.draw(app).clear();
+        assert!(!builds.borrow().is_empty());
+        assert!(!builds.borrow().contains(&0), "row zero is only a size probe here");
+        assert_eq!(*builds.borrow(), *paints.borrow());
+    });
+}
+
+#[gpui::test]
 fn native_scroll_reuses_overlapping_uniform_rows(cx: &mut TestAppContext) {
     use crate::{PlatformInput, ScrollDelta, ScrollWheelEvent};
 

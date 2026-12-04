@@ -117,27 +117,38 @@ fn visit_changed_bounds(
         _ => false,
     };
     if !refined_identity_capture {
-        if current_changed.len() == previous_changed.len() {
-            for (current_operation, previous_operation) in
-                current_changed.views().zip(previous_changed.views())
-            {
+        let aligned = current_changed.len() == previous_changed.len();
+        if aligned {
+            let mut visit_pair = |current_operation, previous_operation| {
                 // Equal ordinary fills between changed siblings contribute no
                 // independent damage. Never skip filter/capture barriers here:
                 // their pixels may depend on earlier changed operations.
                 if unchanged_static_quad(current_operation, previous_operation) {
-                    continue;
+                    return;
                 }
                 if let (PaintOperationRef::DeferredScroll(current), PaintOperationRef::DeferredScroll(previous)) =
                     (current_operation, previous_operation)
                     && current.visit_changed_source_bounds(previous, &mut visit)
                 {
-                    continue;
+                    return;
                 }
                 if let Some(bounds) = previous_operation.visual_bounds() {
                     visit(bounds);
                 }
                 if let Some(bounds) = current_operation.visual_bounds() {
                     visit(bounds);
+                }
+            };
+            if skip_shared {
+                current_changed.visit_unshared_runs(previous_changed, |current, previous| {
+                    for (current, previous) in current.iter().zip(previous.iter()) {
+                        visit_pair(current, previous);
+                    }
+                    true
+                });
+            } else {
+                for (current, previous) in current_changed.views().zip(previous_changed.views()) {
+                    visit_pair(current, previous);
                 }
             }
         } else {

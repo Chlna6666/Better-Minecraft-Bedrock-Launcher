@@ -43,7 +43,10 @@ pub struct Canvas<T> {
 
 impl Canvas<()> {
     pub(crate) fn can_capture_scrolling_subtree(&self, capture: ScrollCapture) -> bool {
-        self.paths_only && super::div::capture_style(&self.style, capture)
+        // Request-layout only consumes the style. The ordinary callbacks
+        // remain opaque and may never be retained as a movable paint record.
+        (self.paths_only || capture == ScrollCapture::MeasureRow)
+            && super::div::capture_style(&self.style, capture)
     }
 }
 

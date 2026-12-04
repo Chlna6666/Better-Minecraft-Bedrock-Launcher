@@ -250,7 +250,6 @@ impl NativeLayoutTree {
         self.nodes.len()
     }
 
-    #[cfg(test)]
     pub(super) fn children(&self, id: NodeId) -> Result<&[NodeId]> {
         Ok(self.node(id)?.children.as_slice())
     }

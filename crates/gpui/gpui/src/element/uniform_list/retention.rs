@@ -1,5 +1,6 @@
 use super::*;
 use crate::window::scroll_rows::{RowListIdentity, RowRevision, UniformRowPlacement};
+use collections::VecDeque;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepaint(
@@ -39,18 +40,22 @@ pub(super) fn prepaint(
     if let RenderItems::Each(renderer) = render {
         window.retain_uniform_row_builder(&mut plan, renderer, content_mask);
     }
-    let reused: SmallVec<[bool; 64]> = range
+    let mut reused: VecDeque<_> = range
         .clone()
-        .map(|row| window.can_reuse_scroll_row(&plan, row, row_origin(row)))
+        .filter_map(|row| {
+            let origin = row_origin(row);
+            let replay = window.prepare_scroll_row_replay(&plan, row, origin)?;
+            Some((row, origin, replay))
+        })
         .collect();
 
     // GPUI Fast renders each contiguous missing run once. Kept rows never
     // call the row renderer, request layout, or prepaint their elements.
     let mut row = range.start;
     while row < range.end {
-        if reused[row - range.start] {
-            let prepaint = window.reuse_scroll_row(&plan, row, row_origin(row));
-            plan.record_prepaint(row, prepaint);
+        if reused.front().is_some_and(|&(index, _, _)| index == row) {
+            let (_, origin, replay) = reused.pop_front().unwrap();
+            window.reuse_scroll_row(&mut plan, row, origin, replay);
             frame.items.push((row, None));
             row += 1;
             continue;
@@ -60,10 +65,7 @@ pub(super) fn prepaint(
             // each missing row separately without changing batch semantics.
             row + 1
         } else {
-            reused[row - range.start..]
-                .iter()
-                .position(|&reused| reused)
-                .map_or(range.end, |distance| row + distance)
+            reused.front().map_or(range.end, |&(index, _, _)| index)
         };
         let read_start = cx.entities.dependency_read_index();
         match render {

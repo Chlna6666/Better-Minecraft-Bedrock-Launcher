@@ -793,25 +793,16 @@ pub(crate) struct TextAccessRange {
 pub(crate) struct TextAccessContext<'a> {
     cache: Option<&'a LineLayoutCache>,
     source: TextAccessSource,
-    admitted_replay: bool,
 }
 
 impl<'a> TextAccessContext<'a> {
     pub(crate) fn with_source(self, source: TextAccessSource) -> Self {
-        Self { source, admitted_replay: false, ..self }
-    }
-
-    /// Only for a row already admitted before a concurrent font
-    /// generation change. Preserve non-text replay, but make the old
-    /// text checkpoint a no-op and prevent recapture under the new font.
-    pub(crate) fn admitted_replay(self) -> Self {
-        debug_assert!(matches!(self.source, TextAccessSource::Committed));
-        Self { admitted_replay: true, ..self }
+        Self { source, ..self }
     }
 
     #[cfg(test)]
     pub(crate) fn fixture() -> Self {
-        Self { cache: None, source: TextAccessSource::Committed, admitted_replay: false }
+        Self { cache: None, source: TextAccessSource::Committed }
     }
 
     fn with_logs<T>(self, f: impl FnOnce(u64, &AccessLog, &AccessLog) -> Option<T>) -> Option<T> {
@@ -850,28 +841,19 @@ impl<'a> TextAccessContext<'a> {
     }
 
     pub(crate) fn resolve(self, span: TextAccessRange) -> Option<Range<LineLayoutIndex>> {
-        let resolved = self.with_logs(|generation, lines, wrapped| {
+        self.with_logs(|generation, lines, wrapped| {
             if span.generation != generation { return None; }
             let lines = lines.resolve_span(span.lines)?;
             let wrapped = wrapped.resolve_span(span.wrapped)?;
             Some(LineLayoutIndex::from_components(generation, lines.start, wrapped.start)
                 ..LineLayoutIndex::from_components(generation, lines.end, wrapped.end))
-        });
-        if resolved.is_some() || !self.admitted_replay
-            || !matches!(self.source, TextAccessSource::Committed)
-        { return resolved; }
-        let cache = self.cache?;
-        if cache.font_generation.load(Ordering::Acquire) == span.generation { return None; }
-        // reuse_layouts rejects a stale font generation before visiting
-        // either log. No stale occurrence may resolve into a new stream.
-        let empty = LineLayoutIndex::from_components(span.generation, 0, 0);
-        Some(empty.clone()..empty)
+        })
     }
 }
 
 impl LineLayoutCache {
     pub(crate) fn text_accesses(&self, source: TextAccessSource) -> TextAccessContext<'_> {
-        TextAccessContext { cache: Some(self), source, admitted_replay: false }
+        TextAccessContext { cache: Some(self), source }
     }
 
     pub(crate) fn boundary_layouts_ready(&self, generation: u64, prepared: bool) -> bool {
@@ -1767,13 +1749,13 @@ mod tests {
         assert!(committed.resolve(kept) == Some(index(1)..index(2)));
         assert!(prepared.resolve(kept).is_none());
         let plan = RecordSplicePlan::new(3, 2, &[(0..1, 0..2)]).unwrap();
-        let enter = || {
+        let enter = |wrap_width| {
             for text in ["fresh", "extra"] {
-                cache.layout_wrapped_line(text, px(14.), &runs, Some(px(80.)), None);
+                cache.layout_wrapped_line(text, px(14.), &runs, Some(wrap_width), None);
             }
             assert_eq!(cache.layout_index().components(), (0, 2, 2));
         };
-        enter();
+        enter(px(80.));
         cache.prepare_boundary_layouts(0, &plan, &plan).unwrap();
         assert!(cache.boundary_layouts_ready(0, true));
         assert!(committed.resolve(kept) == Some(index(1)..index(2)));
@@ -1785,7 +1767,9 @@ mod tests {
         assert!(prepared.resolve(abandoned).is_none());
         assert!(committed.resolve(kept) == Some(index(1)..index(2)));
 
-        enter();
+        // A wrapped cache hit records only the wrapped access. Use another
+        // width to exercise both occurrence streams again after cancellation.
+        enter(px(79.));
         cache.prepare_boundary_layouts(0, &plan, &plan).unwrap();
         let entering = prepared.capture(index(0)..index(2)).unwrap();
         assert!(entering != abandoned);
@@ -1796,11 +1780,15 @@ mod tests {
         assert!(committed.resolve(removed).is_none());
         assert!(prepared.resolve(entering).is_none());
 
+        let admitted = committed.resolve(kept).unwrap();
         generation.fetch_add(1, Ordering::Release);
         assert!(!cache.boundary_layouts_ready(0, false));
         assert!(committed.resolve(kept).is_none());
-        assert!(committed.admitted_replay().resolve(kept) == Some(index(0)..index(0)));
         assert!(current.capture(index(0)..index(0)).is_none());
+        // A row admitted in this draw can still replay its non-text ranges
+        // after a font change. Its already resolved text range is ignored.
+        cache.reuse_layouts(admitted);
+        assert_eq!(cache.layout_index().components(), (1, 0, 0));
     }
 
     #[test]

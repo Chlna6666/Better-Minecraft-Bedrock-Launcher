@@ -250,12 +250,9 @@ impl RowPlacementBinding {
         }
     }
 
-    fn measurement_unchanged(&self, invalidator: &WindowInvalidator) -> bool {
+    fn measurement_unchanged(&self, invalidator: &WindowInvalidator, font_generation: u64) -> bool {
         self.measurement().is_none_or(|measurement| {
-            invalidator.row_dependencies_unchanged(
-                measurement.notification_epoch.get(),
-                &measurement.reads,
-            ) && measurement.validation.unchanged(&measurement.reads.states)
+            measurement.unchanged(invalidator, font_generation)
         })
     }
 
@@ -1507,6 +1504,13 @@ pub(crate) struct RowPlan {
     // Both list implementations prepaint and paint rows in the same order.
     // The transient records therefore need no per-frame hash table.
     prepainted: VecDeque<(usize, RowPrepaint)>,
+    replay_paint: VecDeque<(usize, Range<PaintIndex>)>,
+}
+
+/// Resolved coordinates in the committed frame, consumed within one draw.
+pub(crate) struct RowReplay {
+    prepaint: Range<PrepaintStateIndex>,
+    paint: Range<PaintIndex>,
 }
 
 pub(crate) struct UniformRowPlacement<'a> {
@@ -2249,6 +2253,7 @@ impl Window {
                 buffered_visible: binding.buffered().then(|| membership.visible.clone()),
                 row_revision: binding.row_revision.clone(), context: builder.context.clone(),
                 previous_context: RefCell::new(None), hover_held: true, prepainted: VecDeque::new(),
+                replay_paint: VecDeque::new(),
             };
             let has_entering_rows = membership.delta.entered.iter().any(|range| !range.is_empty());
             let anchor = has_entering_rows.then(|| self.next_frame.dispatch_tree.push_node());
@@ -3258,7 +3263,7 @@ impl Window {
         if !self.global_ids.borrow().can_finish_partial_frame()
             || boundaries.iter().any(|boundary| {
                 boundary.sample_read.status() != crate::StateReadStatus::Unchanged
-                    || !boundary.binding.measurement_unchanged(&self.invalidator)
+                    || !boundary.binding.measurement_unchanged(&self.invalidator, self.text_system.font_generation())
             })
             || self.rendered_frame.scene().revision != source_revision
             || !self.rendered_frame.scroll_views.boundary_samples_unchanged(moves)
@@ -3432,7 +3437,7 @@ impl Window {
         if binding.revision != epoch.content
             || binding.row_revision.is_none() || builder.paint_context.is_none()
             || !matches!(&binding.source, RowPlacementSource::Uniform { .. })
-            || !binding.measurement_unchanged(&self.invalidator)
+            || !binding.measurement_unchanged(&self.invalidator, self.text_system.font_generation())
             || rows.membership.single_run(key)?.1 != (RowRun {
                 list: key, start: binding.captured.start, end: binding.captured.end,
             })
@@ -3543,11 +3548,20 @@ struct RowMeasurement {
     owner: crate::EntityId,
     index: usize,
     count: usize,
+    font_generation: u64,
     context: RetainedPaintContext,
     reads: RenderDependencies,
     notification_epoch: Cell<u64>,
     validation: StateReadValidation,
     size: Size<Pixels>,
+}
+
+impl RowMeasurement {
+    fn unchanged(&self, invalidator: &WindowInvalidator, font_generation: u64) -> bool {
+        self.font_generation == font_generation
+            && invalidator.row_dependencies_unchanged(self.notification_epoch.get(), &self.reads)
+            && self.validation.unchanged(&self.reads.states)
+    }
 }
 
 // Both the committed and current owner path must agree. A directly dirty
@@ -3744,14 +3758,14 @@ impl Window {
         let Some((owner, revision, placement_only)) = self.row_replay_admission(false) else {
             return measure(self, cx).0;
         };
+        let font_generation = self.text_system.font_generation();
         if let Some((previous_revision, previous)) = self.rendered_frame.scroll_rows.measurements.get(id)
             && previous.owner == owner
             && (!placement_only || *previous_revision == revision)
             && previous.index == index
             && previous.count == count
             && self.retained_paint_context_matches(&previous.context)
-            && self.invalidator.row_dependencies_unchanged(previous.notification_epoch.get(), &previous.reads)
-            && previous.validation.unchanged(&previous.reads.states)
+            && previous.unchanged(&self.invalidator, font_generation)
         {
             let size = previous.size;
             // A successfully validated immutable measurement may advance
@@ -3766,11 +3780,12 @@ impl Window {
         let notification_epoch = self.invalidator.row_notification_epoch();
         let start = cx.entities.dependency_read_index();
         let (size, cacheable) = measure(self, cx);
-        if cacheable {
+        if cacheable && self.text_system.font_generation() == font_generation {
             self.next_frame.scroll_rows.measurements.insert(id.clone(), (revision, Rc::new(RowMeasurement {
                 owner,
                 index,
                 count,
+                font_generation,
                 context,
                 reads: cx.entities.dependency_reads_since(start),
                 notification_epoch: Cell::new(notification_epoch),
@@ -3855,6 +3870,7 @@ impl Window {
             row_revision,
             hover_held: self.scroll_hover_is_held(cx),
             prepainted: VecDeque::new(),
+            replay_paint: VecDeque::new(),
             previous_context: RefCell::new(None),
             context: Rc::new(ListContext {
                 owner,
@@ -4077,7 +4093,7 @@ impl Window {
         if buffered && !hover_held {
             return Err(Outcome::Hover);
         }
-        if !binding.measurement_unchanged(&self.invalidator) {
+        if !binding.measurement_unchanged(&self.invalidator, self.text_system.font_generation()) {
             return Err(Outcome::CaptureDependencies);
         }
         let visible_delta = VisibleRangeDelta::between(&binding.visible, &visible);
@@ -4282,17 +4298,17 @@ impl Window {
         })
     }
 
-    pub(crate) fn can_reuse_scroll_row(
+    pub(crate) fn prepare_scroll_row_replay(
         &self,
         plan: &RowPlan,
         row: usize,
         origin: Point<Pixels>,
-    ) -> bool {
+    ) -> Option<RowReplay> {
         macro_rules! miss {
             ($reason:ident) => {{
                 #[cfg(feature = "bench-support")]
                 crate::diagnostics::retention_miss::record(crate::diagnostics::retention_miss::Miss::$reason);
-                return false;
+                return None;
             }};
         }
         if !plan.allow_reuse { miss!(RowAdmission); }
@@ -4340,26 +4356,28 @@ impl Window {
             miss!(RowTranslation);
         };
         let logical_delta = origin - record.prepaint.origin;
-        let Some(hitboxes) = record.hitbox_span(&self.rendered_frame) else { miss!(RowPrepaint); };
         if !record.content.covers(viewport, delta) { miss!(RowCoverage); }
-        let Some(prepaint) = record.prepaint.records.resolve(&self.rendered_frame.accessed_element_states, &self.rendered_frame.hitboxes, &self.rendered_frame.dispatch_tree, self.text_system.text_accesses(TextAccessSource::Committed)) else { miss!(RowPrepaint); };
+        let text = self.text_system.text_accesses(TextAccessSource::Committed);
+        let Some(prepaint) = record.prepaint.records.resolve(&self.rendered_frame.accessed_element_states, &self.rendered_frame.hitboxes, &self.rendered_frame.dispatch_tree, text) else { miss!(RowPrepaint); };
         if !self.can_reuse_prepaint(&prepaint) { miss!(RowPrepaint); }
-        let Some(paint) = record.paint.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states, &self.rendered_frame.mouse_listeners, &self.rendered_frame.input_handlers, self.text_system.text_accesses(TextAccessSource::Committed)) else { miss!(RowPaint); };
-        if !self.can_reuse_paint(&paint) { miss!(RowPaint); }
+        let hitboxes = prepaint.start.hitboxes_index..prepaint.end.hitboxes_index;
         if !plan.hover_held && self.hits_scroll_row(&self.rendered_frame.hitboxes, hitboxes, logical_delta) {
             miss!(RowHover);
         }
-        true
+        let Some(paint) = record.paint.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states, &self.rendered_frame.mouse_listeners, &self.rendered_frame.input_handlers, text) else { miss!(RowPaint); };
+        if !self.can_reuse_paint(&paint) { miss!(RowPaint); }
+        Some(RowReplay { prepaint, paint })
     }
 
     pub(crate) fn reuse_scroll_row(
         &mut self,
-        plan: &RowPlan,
+        plan: &mut RowPlan,
         row: usize,
         origin: Point<Pixels>,
-    ) -> RowPrepaint {
+        replay: RowReplay,
+    ) {
         let record = &self.rendered_frame.scroll_rows.rows[&(plan.key, row)];
-        let recorded = record.prepaint.records.resolve(&self.rendered_frame.accessed_element_states, &self.rendered_frame.hitboxes, &self.rendered_frame.dispatch_tree, self.text_system.text_accesses(TextAccessSource::Committed).admitted_replay()).expect("admitted row state span");
+        let RowReplay { prepaint: recorded, paint } = replay;
         let captured_views = record.content.has_captured_views().then(|| record.content.clone());
         let reads = record.prepaint.reads.clone();
         let validation = record.prepaint.validation.clone();
@@ -4390,7 +4408,7 @@ impl Window {
                 self.replayed_view_owners.insert(owner);
             }
         }
-        RowPrepaint {
+        plan.record_prepaint(row, RowPrepaint {
             row_revision,
             fixed_input_clip,
             origin,
@@ -4399,7 +4417,8 @@ impl Window {
             reads,
             validation,
             layout_claims,
-        }
+        });
+        plan.replay_paint.push_back((row, paint));
     }
 
     pub(crate) fn paint_planned_scroll_row(
@@ -4416,7 +4435,11 @@ impl Window {
             (Some(mut item), Some((plan, prepaint))) => {
                 self.paint_scroll_row(plan, row, &mut item, prepaint, cx)
             }
-            (None, Some((plan, prepaint))) => self.paint_reused_scroll_row(plan, row, prepaint, cx),
+            (None, Some((plan, prepaint))) => {
+                let (index, paint) = plan.replay_paint.pop_front().expect("retained row paint range");
+                assert_eq!(index, row);
+                self.paint_reused_scroll_row(plan, row, prepaint, paint, cx);
+            }
             (Some(mut item), None) => item.paint(self, cx),
             (None, None) => unreachable!("retained scroll row owns its prepaint records"),
         }
@@ -4473,10 +4496,16 @@ impl Window {
         self.remember_scroll_row(plan, row, prepaint, paint, content, false);
     }
 
-    fn paint_reused_scroll_row(&mut self, plan: &RowPlan, row: usize, prepaint: RowPrepaint, cx: &App) {
+    fn paint_reused_scroll_row(
+        &mut self,
+        plan: &RowPlan,
+        row: usize,
+        prepaint: RowPrepaint,
+        old_paint: Range<PaintIndex>,
+        cx: &App,
+    ) {
         let previous = &self.rendered_frame.scroll_rows.rows[&(plan.key, row)];
         let content = previous.content.clone();
-        let old_paint = previous.paint.resolve(self.rendered_frame.scene(), &self.rendered_frame.accessed_element_states, &self.rendered_frame.mouse_listeners, &self.rendered_frame.input_handlers, self.text_system.text_accesses(TextAccessSource::Committed).admitted_replay()).expect("admitted row paint span");
         let same_placement = previous.prepaint.origin == prepaint.origin;
         let mouse_geometry_stale = previous.paint.has_mouse_listeners()
             && (previous.mouse_geometry_stale || !same_placement);

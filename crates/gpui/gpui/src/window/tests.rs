@@ -27,6 +27,95 @@ impl Render for EmptyTestView {
     }
 }
 
+struct TextLeavesView {
+    show_text: bool,
+}
+
+impl Render for TextLeavesView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let mut root = crate::div().key_context("TextLeaves");
+        if self.show_text {
+            root = root
+                .child("static text")
+                .child(String::from("shared text"))
+                .child(crate::StyledText::new("styled text"));
+        }
+        root
+    }
+}
+
+#[gpui::test]
+fn pure_text_leaves_keep_the_ancestor_dispatch_route(cx: &mut TestAppContext) {
+    let (root, context) = cx.add_window_view(|_, _| TextLeavesView { show_text: false });
+    context.update(|window, cx| {
+        let node_count = window.rendered_frame.dispatch_tree.len();
+        let owner = root.entity_id();
+        root.update(cx, |view, cx| {
+            view.show_text = true;
+            cx.notify();
+        });
+        window.draw(cx).clear();
+        let tree = &window.rendered_frame.dispatch_tree;
+        assert_eq!(tree.len(), node_count);
+        assert!(tree.has_view_route(owner));
+    });
+}
+
+#[gpui::test]
+fn decorative_leaves_share_routes_and_keep_their_quads(cx: &mut TestAppContext) {
+    struct Tiles(bool);
+    impl Render for Tiles {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let root = crate::div().key_context("Tiles");
+            if self.0 {
+                root.child(crate::div().size(px(12.)).bg(crate::red()))
+                    .child(crate::div().key_context("Keyboard").size(px(12.)).bg(crate::blue()))
+            } else {
+                root
+            }
+        }
+    }
+
+    let (root, context) = cx.add_window_view(|_, _| Tiles(false));
+    context.update(|window, cx| {
+        let before = window.rendered_frame.dispatch_tree.len();
+        root.update(cx, |view, _| view.0 = true);
+        window.refresh();
+        window.draw(cx).clear();
+        assert_eq!(window.rendered_frame.scene().quads.len(), 2);
+        assert_eq!(window.rendered_frame.dispatch_tree.len(), before + 1);
+        assert!(window.rendered_frame.dispatch_tree.has_view_route(root.entity_id()));
+    });
+}
+
+#[gpui::test]
+fn passive_leaf_matches_regular_div_paint(cx: &mut TestAppContext) {
+    struct Tile(bool);
+    impl Render for Tile {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let tile = crate::div().size(px(32.)).bg(crate::red())
+                .border_1().border_color(crate::blue()).rounded(px(5.))
+                .opacity(0.6).scale(1.25);
+            if self.0 {
+                tile.id("regular-tile").into_any_element()
+            } else {
+                tile.into_any_element()
+            }
+        }
+    }
+
+    let (root, context) = cx.add_window_view(|_, _| Tile(false));
+    context.update(|window, cx| {
+        let passive: Vec<_> = window.rendered_frame.scene().quads.iter().copied().collect();
+        assert!(passive.len() > 1);
+        root.update(cx, |view, _| view.0 = true);
+        window.refresh();
+        window.draw(cx).clear();
+        let regular: Vec<_> = window.rendered_frame.scene().quads.iter().copied().collect();
+        assert_eq!(passive, regular);
+    });
+}
+
 /// Simulates the recent-input guard expiring *inside* a long-running render.
 /// The started generation must never upgrade to progressive-abortable because
 /// its early element states may already have been moved without snapshots.

@@ -14,6 +14,8 @@ use super::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScrollCapture {
+    /// Reuse only the sample size from request-layout. No callbacks are carried.
+    MeasureRow,
     Row,
     PositionalRow,
     RoundedViewport,

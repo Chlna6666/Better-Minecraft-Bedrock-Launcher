@@ -860,9 +860,9 @@ impl SceneLayers {
         }
         let mut old = self.frames.iter().peekable();
         let mut frames = Vec::with_capacity(self.frames.len());
-        // Native cache identities must stay unique, including newly
-        // revealed rows. Existing layers have already proved uniqueness.
-        let mut ids: FxHashSet<_> = self.frames.iter().map(|layer| layer.source_id).collect();
+        // Only revealed rows need new identity entries. The committed
+        // publication already proved its existing identities are unique.
+        let mut revealed_ids = FxHashSet::default();
         for (index, placement) in placements {
             while old.peek().is_some_and(|layer| layer.root_static_span().unwrap().start < *index) {
                 frames.push(old.next()?.clone());
@@ -880,7 +880,7 @@ impl SceneLayers {
                 }
             }
             if !placement.is_visible() { continue; }
-            if previous.is_none() && !ids.insert(geometry.id) { return None; }
+            if previous.is_none() && !revealed_ids.insert(geometry.id) { return None; }
             let viewport = placement.viewport();
             let (operations, coverage, delta, atlas_tiles) = placement.raster_source();
             let translation = [
@@ -901,6 +901,11 @@ impl SceneLayers {
                     translated_bounds(bounds, Point::default() - translation_point(geometry.source_origin))
                 }),
             }.share_publication(previous));
+        }
+        // Include the old rows that just left the viewport, matching
+        // the identity admission rules of the original publication.
+        if !revealed_ids.is_empty() && self.frames.iter().any(|layer| revealed_ids.contains(&layer.source_id)) {
+            return None;
         }
         frames.extend(old.cloned());
         for frame in &mut frames { LayerFrame::reset_adoption(frame); }

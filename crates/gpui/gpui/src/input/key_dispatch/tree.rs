@@ -554,6 +554,9 @@ impl DispatchTree {
     }
 
     pub fn set_active_node(&mut self, node_id: DispatchNodeId) {
+        if self.active_node_id() == Some(node_id) {
+            return;
+        }
         let next_node_parent = self.parent(node_id);
         while self.node_stack.last().copied() != next_node_parent && !self.node_stack.is_empty() {
             self.pop_node();
@@ -1173,11 +1176,9 @@ mod retained_dispatch_replay_tests {
         let plan = RecordSplicePlan::new(5, 6, &[(2..3, 2..4), (4..5, 5..6)]).unwrap();
         let attachments = [(Some(left_anchor), left_parent), (Some(right_anchor), right_parent)];
         let candidate = old.prepare_spliced_forests(&fresh, &plan, &attachments).unwrap();
-        let mut affected = Vec::new();
-        candidate.visit_changed_view_ancestors(&old, |owner| affected.push(owner.as_u64())).unwrap();
-        affected.sort_unstable();
-        affected.dedup();
-        assert_eq!(affected, [11, 12, 13, 14, 15]);
+        let mut affected = FxHashSet::default();
+        candidate.visit_changed_view_ancestors(&old, |owner| { affected.insert(owner); }).unwrap();
+        assert_eq!(affected, [left, retired, right, entered_left, entered_right].into_iter().collect());
         // Candidate routes are sparse; the retained ancestor owners
         // above come from native parent edges, not a full route map.
         assert_eq!(candidate.tree.view_node_ids.len(), 2);

@@ -166,6 +166,15 @@ impl Div {
         self.interactivity.hover_style.is_none() && self.interactivity_can_move(ScrollCapture::Row)
     }
 
+    fn is_passive_leaf(&self) -> bool {
+        self.children.is_empty()
+            && self.prepaint_listener.is_none()
+            && self.interactivity.element_id.is_none()
+            && self.interactivity.base_style.mouse_cursor.is_none()
+            && !clips_content(&self.interactivity.base_style)
+            && self.interactivity_is_reconciliation_transparent()
+    }
+
     fn interactivity_can_move(&self, capture: ScrollCapture) -> bool {
         let interactivity = &self.interactivity;
         let restore_input = capture == ScrollCapture::View;
@@ -231,7 +240,7 @@ pub(crate) fn capture_style(style: &StyleRefinement, capture: ScrollCapture) -> 
         // capture time. Its hits cannot be restored from that intersection.
         && (!clips_content(style) || match capture {
             ScrollCapture::View | ScrollCapture::PositionalRow => false,
-            ScrollCapture::Row => true,
+            ScrollCapture::Row | ScrollCapture::MeasureRow => true,
             ScrollCapture::RoundedViewport | ScrollCapture::ClippedRow => {
                 let corners = &style.corner_radii;
                 [corners.top_left, corners.top_right, corners.bottom_right, corners.bottom_left]
@@ -254,12 +263,14 @@ pub(crate) fn capture_style(style: &StyleRefinement, capture: ScrollCapture) -> 
 /// bounds of the children after the layout phase is complete.
 pub struct DivLayout {
     pub(crate) child_layout_ids: SmallVec<[LayoutId; 2]>,
+    pub(in crate::element) passive_leaf: bool,
 }
 
 /// Paint-time state for a [`Div`].
 pub struct DivPrepaint {
     hitbox: Option<Hitbox>,
     reconciliation_transparent: bool,
+    passive_leaf: bool,
     scroll_capture: Option<Box<crate::window::scroll_views::ScrollContentCapture>>,
 }
 
@@ -374,7 +385,10 @@ impl Element for Div {
 
         (
             layout_id,
-            DivLayout { child_layout_ids },
+            DivLayout {
+                child_layout_ids,
+                passive_leaf: global_id.is_none() && inspector_id.is_none() && self.is_passive_leaf(),
+            },
         )
     }
 
@@ -388,6 +402,15 @@ impl Element for Div {
         window: &mut Window,
         cx: &mut App,
     ) -> DivPrepaint {
+        if request_layout.passive_leaf && !window.is_inspector_picking(cx) {
+            self.interactivity.content_size = bounds.size;
+            return DivPrepaint {
+                hitbox: None,
+                reconciliation_transparent: false,
+                passive_leaf: true,
+                scroll_capture: None,
+            };
+        }
         let has_prepaint_listener = self.prepaint_listener.is_some();
         let mut children_bounds = Vec::with_capacity(if has_prepaint_listener {
             request_layout.child_layout_ids.len()
@@ -517,6 +540,7 @@ impl Element for Div {
                 DivPrepaint {
                     hitbox,
                     reconciliation_transparent,
+                    passive_leaf: false,
                     scroll_capture,
                 }
             },
@@ -534,6 +558,20 @@ impl Element for Div {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if prepaint.passive_leaf {
+            self.interactivity.hovered = None;
+            let style = self.interactivity.compute_style_internal(None, None, window, cx);
+            if style_is_reconciliation_transparent(&style, window, cx) {
+                window.record_element_traversal_only(bounds, cx);
+            } else if style.visibility == Visibility::Visible {
+                window.with_element_scale(bounds, style.scale, style.transform_origin, |window| {
+                    window.with_element_opacity(style.opacity, |window| {
+                        style.paint(bounds, window, cx, |_, _| {});
+                    });
+                });
+            }
+            return;
+        }
         if prepaint.reconciliation_transparent {
             window.record_element_traversal_only(bounds, cx);
             for child in &mut self.children {

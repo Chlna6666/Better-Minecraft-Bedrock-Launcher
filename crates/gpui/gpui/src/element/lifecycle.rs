@@ -5,7 +5,7 @@ use crate::{
 use derive_more::Deref;
 use smallvec::SmallVec;
 use std::{
-    any::Any,
+    any::{Any, TypeId},
     fmt::{self, Display},
     hash::{Hash, Hasher},
     mem,
@@ -449,7 +449,26 @@ impl<E: Element> Drawable<E> {
                         global_id.as_ref().expect("element id must have a corresponding global id").0.as_ref()
                     ));
                 }
-                let node_id = window.next_frame.dispatch_tree.push_node();
+                // Passive built-in leaves can paint under their ancestor's
+                // route. Keep native records for isolated roots and list
+                // rows, whose placement proofs can use their dispatch span.
+                let element_type = TypeId::of::<E>();
+                let inherited_dispatch = if element_type == TypeId::of::<crate::SharedString>()
+                    || element_type == TypeId::of::<&'static str>()
+                    || element_type == TypeId::of::<crate::StyledText>()
+                    || (element_type == TypeId::of::<crate::Div>()
+                        && !crate::fast::layout_key::is_laying_out_list_row(window)
+                        && !window.is_inspector_picking(cx)
+                        && (&request_layout as &dyn Any)
+                            .downcast_ref::<crate::DivLayout>()
+                            .is_some_and(|layout| layout.passive_leaf))
+                {
+                    window.next_frame.dispatch_tree.active_node_id()
+                } else {
+                    None
+                };
+                let node_id = inherited_dispatch
+                    .unwrap_or_else(|| window.next_frame.dispatch_tree.push_node());
                 let scope = crate::fast::layout_key::enter_prepaint_scope(window, fast_layout_key);
                 let prepaint = {
                     let _work = crate::window::element_work::begin_named(
@@ -462,7 +481,9 @@ impl<E: Element> Drawable<E> {
                     )
                 };
                 crate::fast::layout_key::exit_prepaint_scope(window, scope);
-                window.next_frame.dispatch_tree.pop_node();
+                if inherited_dispatch.is_none() {
+                    window.next_frame.dispatch_tree.pop_node();
+                }
                 if global_id.is_some() {
                     window.element_id_stack.pop();
                 }

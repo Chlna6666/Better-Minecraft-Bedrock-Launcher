@@ -686,32 +686,22 @@ impl Operations {
         {
             return None;
         }
-        let mut left = self.all().runs();
-        let mut right = previous.all().runs();
-        let mut a = left.next().unwrap_or_default();
-        let mut b = right.next().unwrap_or_default();
         let mut same_paint = true;
-        while !a.is_empty() && !b.is_empty() {
-            let count = a.len().min(b.len());
-            let current = a.range(0..count);
-            let old = b.range(0..count);
-            if !current.same_storage(old) {
-                if !current.owner.is_some_and(OperationPage::is_scroll_only)
-                    || !old.owner.is_some_and(OperationPage::is_scroll_only)
-                {
-                    return None;
-                }
-                for (current, old) in current.iter().zip(old.iter()) {
-                    let (PaintOperationRef::DeferredScroll(current), PaintOperationRef::DeferredScroll(old)) =
-                        (current, old) else { return None; };
-                    if !current.same_source_placement_domain(old) { return None; }
-                    same_paint &= current.same_paint(old);
-                }
+        let compatible = self.all().visit_unshared_runs(previous.all(), |current, old| {
+            if !current.owner.is_some_and(OperationPage::is_scroll_only)
+                || !old.owner.is_some_and(OperationPage::is_scroll_only)
+            {
+                return false;
             }
-            a = if count == a.len() { left.next().unwrap_or_default() } else { a.range(count..a.len()) };
-            b = if count == b.len() { right.next().unwrap_or_default() } else { b.range(count..b.len()) };
-        }
-        (a.is_empty() && b.is_empty()).then_some(same_paint)
+            for (current, old) in current.iter().zip(old.iter()) {
+                let (PaintOperationRef::DeferredScroll(current), PaintOperationRef::DeferredScroll(old)) =
+                    (current, old) else { return false; };
+                if !current.same_source_placement_domain(old) { return false; }
+                same_paint &= current.same_paint(old);
+            }
+            true
+        });
+        compatible.then_some(same_paint)
     }
 
     /// Compact operation indices first, then compact each typed allocation
@@ -1031,6 +1021,33 @@ impl<'a> OperationRange<'a> {
 
     pub(crate) fn views(self) -> impl DoubleEndedIterator<Item = PaintOperationRef<'a>> + Clone {
         self.runs().flat_map(OperationRun::iter)
+    }
+
+    /// Visit aligned slices backed by different storage. Callers must separately
+    /// account for any dynamic inputs that can change pixels on a shared page.
+    pub(crate) fn visit_unshared_runs<'b>(
+        self,
+        other: OperationRange<'b>,
+        mut visit: impl FnMut(OperationRun<'a>, OperationRun<'b>) -> bool,
+    ) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        let mut left = self.runs();
+        let mut right = other.runs();
+        let mut a = left.next().unwrap_or_default();
+        let mut b = right.next().unwrap_or_default();
+        while !a.is_empty() && !b.is_empty() {
+            let count = a.len().min(b.len());
+            let current = a.range(0..count);
+            let previous = b.range(0..count);
+            if !current.same_storage(previous) && !visit(current, previous) {
+                return false;
+            }
+            a = if count == a.len() { left.next().unwrap_or_default() } else { a.range(count..a.len()) };
+            b = if count == b.len() { right.next().unwrap_or_default() } else { b.range(count..b.len()) };
+        }
+        a.is_empty() && b.is_empty()
     }
 
     pub(crate) fn matches_views(

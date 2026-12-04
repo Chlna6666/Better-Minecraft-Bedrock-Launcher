@@ -481,3 +481,54 @@ fn aligned_static_quad_between_changed_siblings_does_not_expand_damage() {
     assert!(!source_damage.is_empty());
     assert!(source_damage.iter().all(|bounds| bounds.intersect(&middle).is_empty()));
 }
+
+#[test]
+fn aligned_shared_paint_pages_between_two_edits_stay_clean() {
+    use crate::scene::{Operations, PaintOperation, Primitive};
+
+    let rect = |x, width| Bounds::new(
+        crate::point(ScaledPixels(x), ScaledPixels(10.)),
+        crate::size(ScaledPixels(width), ScaledPixels(20.)),
+    );
+    let viewport = rect(0., 1000.);
+    let quad = |x| PaintOperation::Primitive(Primitive::Quad(Quad {
+        bounds: rect(x, 4.),
+        content_mask: crate::ContentMask::new(viewport),
+        ..Default::default()
+    }));
+    let middle = rect(100., 800.);
+    let mut previous = Operations::default();
+    previous.push(quad(10.));
+    for _ in 0..128 {
+        previous.push(PaintOperation::Primitive(Primitive::Shadow(crate::Shadow {
+            bounds: middle,
+            content_mask: crate::ContentMask::new(viewport),
+            ..Default::default()
+        })));
+    }
+    previous.push(quad(960.));
+    previous.finish();
+    let mut current = Operations::default();
+    current.push(quad(15.));
+    // Deliberately split a retained range at a different run boundary.
+    current.share(&previous, 1..63);
+    current.share(&previous, 63..129);
+    current.push(quad(965.));
+    current.finish();
+
+    let mut compared = 0;
+    assert!(current.all().visit_unshared_runs(previous.all(), |current, _| {
+        compared += current.len();
+        true
+    }));
+    assert_eq!(compared, 2);
+
+    let previous = crate::Scene::from_operations_fixture(previous);
+    let current = crate::Scene::from_operations_fixture(current);
+    let mut damage = Vec::new();
+    assert!(for_each_changed_bounds(
+        &current, 0..current.len(), &previous, 0..previous.len(), |area| damage.push(area),
+    ));
+    assert_eq!(damage.len(), 4);
+    assert!(damage.iter().all(|bounds| bounds.intersect(&middle).is_empty()));
+}

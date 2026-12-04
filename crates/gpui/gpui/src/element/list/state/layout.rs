@@ -119,6 +119,7 @@ impl StateInner {
         measured_items.clear();
         let mut item_layouts = std::mem::take(&mut self.item_layouts_scratch);
         item_layouts.clear();
+        let mut replays = collections::VecDeque::new();
         let mut rendered_height = padding.top;
         let mut max_item_width = px(0.);
         let mut scroll_top = self.logical_scroll_top();
@@ -163,13 +164,16 @@ impl StateInner {
             // identity of visible rows.
             if visible_height < available_height || item_size.is_none() {
                 let item_index = scroll_top.item_ix + ix;
-                let retained_size = item_size.filter(|_| {
-                    visible_height < available_height && retained_rows.is_some_and(|(plan, origin)| {
+                let retained = item_size.and_then(|size| {
+                    if visible_height >= available_height { return None; }
+                    retained_rows.and_then(|(plan, origin)| {
                         let item_origin = origin + Point::new(px(0.), visible_height);
-                        window.can_reuse_scroll_row(plan, item_index, item_origin)
+                        let replay = window.prepare_scroll_row_replay(plan, item_index, item_origin)?;
+                        Some((size, replay))
                     })
                 });
-                let (element, element_size, capture_reads) = if let Some(size) = retained_size {
+                let (element, element_size, capture_reads) = if let Some((size, replay)) = retained {
+                    replays.push_back((item_index, replay));
                     (None, size, None)
                 } else {
                     with_item_retained_key(window, item_index, |window| {
@@ -217,7 +221,7 @@ impl StateInner {
         // created after the forward pass but inserted at the front, so positional retained slots
         // are fundamentally invalid here; item-index keys keep their identity deterministic.
         if rendered_height - scroll_top.offset_in_item < available_height {
-            if item_layouts.iter().any(|row| row.element.is_none()) {
+            if !replays.is_empty() {
                 // Anchoring at the tail changes every row origin. Decide the
                 // actual placement in the ordinary pass before carrying input.
                 self.measured_items_scratch = measured_items;
@@ -356,6 +360,7 @@ impl StateInner {
             max_item_width,
             scroll_top,
             item_layouts,
+            replays,
             visible_rows: None,
             row_plan: None,
         }
@@ -403,7 +408,12 @@ impl StateInner {
                 let index = cursor.start().0;
                 let dy = if before { -added - height } else { added };
                 let origin = edge + Point::new(px(0.), dy);
-                let (element, capture_reads) = if window.can_reuse_scroll_row(plan, index, origin) {
+                let (element, capture_reads) = if let Some(replay) = window.prepare_scroll_row_replay(plan, index, origin) {
+                    if before {
+                        layout.replays.push_front((index, replay));
+                    } else {
+                        layout.replays.push_back((index, replay));
+                    }
                     (None, None)
                 } else {
                     let Some((element, reads)) = with_item_retained_key(window, index, |window| {
@@ -492,6 +502,7 @@ impl StateInner {
             if bounds.size.height > padding.top + padding.bottom {
                 let mut item_origin = bounds.origin + Point::new(px(0.), padding.top);
                 item_origin.y -= layout_response.scroll_top.offset_in_item + leading;
+                let replays = &mut layout_response.replays;
                 for item in &mut layout_response.item_layouts {
                     window.with_content_mask(
                         Some(mask),
@@ -506,8 +517,9 @@ impl StateInner {
                             });
                             if let Some(plan) = row_plan.as_mut() {
                                 if item.element.is_none() {
-                                    let prepaint = window.reuse_scroll_row(plan, item.index, item_origin);
-                                    plan.record_prepaint(item.index, prepaint);
+                                    let (index, replay) = replays.pop_front().expect("retained list row replay");
+                                    assert_eq!(index, item.index);
+                                    window.reuse_scroll_row(plan, item.index, item_origin, replay);
                                 } else if let (Some((start, read_start, clip_epoch)), Some(reads)) = (start, item.capture_reads.take()) {
                                     let prepaint_reads = cx.entities.row_reads_since(read_start);
                                     let mut reads = reads;
