@@ -1,13 +1,38 @@
-#[cfg(debug_assertions)]
-use crate::BorderStyle;
 use crate::{
-    App, Background, BackgroundTag, Bounds, ContentMask, Corners, DevicePixels, Edges, Hsla,
-    Pixels, Point, Rgba, Size, Style, TextStyleRefinement, Window, point, px, quad, size,
+    App, Background, BackgroundTag, BorderStyle, Bounds, ContentMask, Corners, DevicePixels, Edges,
+    Hsla, Pixels, Point, Rgba, Size, Style, TextStyleRefinement, Window, point, px, quad, size,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::Overflow;
+
+#[inline]
+pub(crate) fn paint_background_fill(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    background: Background,
+    corner_radii: Corners<Pixels>,
+    border_style: BorderStyle,
+) {
+    let mut border_color = match background.tag {
+        BackgroundTag::Solid | BackgroundTag::PatternSlash => background.solid,
+        BackgroundTag::LinearGradient => background
+            .colors
+            .first()
+            .map(|stop| stop.color)
+            .unwrap_or_default(),
+    };
+    border_color.a = 0.;
+    window.paint_quad(quad(
+        bounds,
+        corner_radii,
+        background,
+        Edges::default(),
+        border_color,
+        border_style,
+    ));
+}
 
 /// Use this struct for interfacing with the `debug_below` styling from your own elements.
 /// If a parent element has this style set on it, then this struct will be set as a global in GPUI.
@@ -326,29 +351,10 @@ impl Style {
         let rem_size = window.rem_size();
         window.paint_shadows(bounds, corner_radii, &self.box_shadow);
 
-        let background_color = self.background.as_ref().and_then(Fill::color);
-        if background_color.is_some_and(|color| !color.is_transparent()) {
-            let mut border_color = match background_color {
-                Some(color) => match color.tag {
-                    BackgroundTag::Solid => color.solid,
-                    BackgroundTag::LinearGradient => color
-                        .colors
-                        .first()
-                        .map(|stop| stop.color)
-                        .unwrap_or_default(),
-                    BackgroundTag::PatternSlash => color.solid,
-                },
-                None => Hsla::default().into(),
-            };
-            border_color.a = 0.;
-            window.paint_quad(quad(
-                bounds,
-                corner_radii,
-                background_color.unwrap_or_default(),
-                Edges::default(),
-                border_color,
-                self.border_style,
-            ));
+        if let Some(background) = self.background.as_ref().and_then(Fill::color)
+            && !background.is_transparent()
+        {
+            paint_background_fill(window, bounds, background, corner_radii, self.border_style);
         }
 
         continuation(window, cx);

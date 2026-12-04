@@ -400,6 +400,22 @@ impl Window {
         self.paint_animated_quad(quad, None);
     }
 
+    /// Test the same device-space intersection used to admit a static quad.
+    /// Capture owners can retain geometry outside its current viewport.
+    pub(crate) fn static_quad_is_outside_clip(&self, bounds: Bounds<Pixels>) -> bool {
+        if self.scene_animation.is_some()
+            || self.next_frame.painter.scroll_capture_index().is_some()
+            || self.next_frame.painter.is_capturing_blur()
+        {
+            return false;
+        }
+        let scale = self.scale_factor();
+        self.visual_bounds(bounds)
+            .scale(scale)
+            .intersect(&self.visual_content_mask().bounds.scale(scale))
+            .is_empty()
+    }
+
     /// Paint a two-state blinking quad on the native scene animation lane.
     ///
     /// Supply a stable element id while the blink should continue and change

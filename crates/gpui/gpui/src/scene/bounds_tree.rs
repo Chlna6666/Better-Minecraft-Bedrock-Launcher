@@ -72,6 +72,22 @@ impl<U: Coordinate> NodeBounds<U> {
             && self.min_y < other.max_y && self.max_y > other.min_y
     }
 
+    fn shares_full_edge(&self, other: &Self) -> bool {
+        if self.min_x == other.min_x && self.max_x == other.max_x {
+            (self.max_y == other.min_y || other.max_y == self.min_y)
+                && self.min_x < self.max_x
+                && self.min_y < self.max_y
+                && other.min_y < other.max_y
+        } else if self.min_y == other.min_y && self.max_y == other.max_y {
+            (self.max_x == other.min_x || other.max_x == self.min_x)
+                && self.min_y < self.max_y
+                && self.min_x < self.max_x
+                && other.min_x < other.max_x
+        } else {
+            false
+        }
+    }
+
     fn union(&self, other: &Self) -> Self {
         Self {
             min_x: min_value(self.min_x, other.min_x),
@@ -111,6 +127,9 @@ pub(crate) struct BoundsTree<U: Coordinate> {
     // A local leaf witnessing the root's greatest order. Shared pages can
     // raise the maximum without leaving a local witness.
     max_leaf: Option<usize>,
+    // When set, stack holds the path to the most recent local insertion.
+    // A touching rectangle of the same order can grow this leaf in place.
+    last_leaf: Option<usize>,
     nodes: Vec<Node<U>>,
     stack: Vec<usize>,
     // Exact source Paint ranges index the native shared nodes in this tree.
@@ -122,6 +141,7 @@ impl<U: Coordinate> BoundsTree<U> {
     pub fn clear(&mut self) {
         self.root = None;
         self.max_leaf = None;
+        self.last_leaf = None;
         self.nodes.clear();
         self.stack.clear();
         self.ordered_runs.clear();
@@ -185,6 +205,8 @@ impl<U: Coordinate> BoundsTree<U> {
             self.insert_ordered(bounds, order);
             return;
         }
+        self.last_leaf = None;
+        self.stack.clear();
         let page = previous.and_then(|old| {
             let i = old.ordered_runs.partition_point(|(run, _)| run.start < range.start);
             let (old_range, node) = old.ordered_runs.get(i)?;
@@ -223,7 +245,8 @@ impl<U: Coordinate> BoundsTree<U> {
             let right_cost = bounds.union(self.nodes[right].bounds()).half_perimeter();
             index = if left_cost < right_cost { left } else { right };
         }
-        self.attach_subtree(index, subtree, order);
+        let _ = self.attach_subtree(index, subtree, order);
+        self.stack.clear();
     }
 
     fn build_ordered_subtree(
@@ -245,12 +268,21 @@ impl<U: Coordinate> BoundsTree<U> {
 
     fn insert_internal(&mut self, new_bounds: Bounds<U>, retained_order: Option<u32>) -> u32 {
         let new_bounds = NodeBounds::from_bounds(&new_bounds);
+        if retained_order.is_none()
+            && let Some(order) = self.extend_last_leaf(&new_bounds)
+        {
+            return order;
+        }
+        self.stack.clear();
+        self.last_leaf = None;
+
         // If the tree is empty, make the root the new leaf.
         let Some(mut index) = self.root else {
             let order = retained_order.unwrap_or(1);
             let new_node = self.push_leaf(new_bounds, order);
             self.root = Some(new_node);
             self.max_leaf = Some(new_node);
+            self.last_leaf = retained_order.is_none().then_some(new_node);
             return order;
         };
 
@@ -317,11 +349,44 @@ impl<U: Coordinate> BoundsTree<U> {
         if ordering >= max_order {
             self.max_leaf = Some(new_node);
         }
-        self.attach_subtree(sibling, new_node, ordering);
+        let parent = self.attach_subtree(sibling, new_node, ordering);
+        if retained_order.is_none() && let Some(parent) = parent {
+            self.stack.push(parent);
+            self.last_leaf = Some(new_node);
+        } else {
+            self.stack.clear();
+        }
         ordering
     }
 
-    fn attach_subtree(&mut self, sibling: usize, subtree: usize, ordering: u32) {
+    fn extend_last_leaf(&mut self, new_bounds: &NodeBounds<U>) -> Option<u32> {
+        let leaf = self.last_leaf?;
+        let Node::Leaf { bounds, order } = &self.nodes[leaf] else {
+            unreachable!()
+        };
+        if !bounds.shares_full_edge(new_bounds) {
+            return None;
+        }
+
+        // Touching geometry contributes no overlap. The rest of the tree
+        // must assign the same order before the union can represent both.
+        let order = *order;
+        if self.find_max_ordering(self.root?, new_bounds, 0) + 1 != order {
+            return None;
+        }
+
+        for index in self.stack.iter().copied().chain(std::iter::once(leaf)) {
+            match &mut self.nodes[index] {
+                Node::Internal { bounds, .. } | Node::Leaf { bounds, .. } => {
+                    *bounds = bounds.union(new_bounds);
+                }
+                Node::Shared { .. } => unreachable!(),
+            }
+        }
+        Some(order)
+    }
+
+    fn attach_subtree(&mut self, sibling: usize, subtree: usize, ordering: u32) -> Option<usize> {
         let new_parent = Self::push_internal(&mut self.nodes, sibling, subtree);
         self.replace_subtree(self.stack.last().copied(), sibling, new_parent);
 
@@ -343,8 +408,9 @@ impl<U: Coordinate> BoundsTree<U> {
         let leaves = self.nodes.len().div_ceil(2);
         if self.stack.len() + 1 > 2 * leaves.ilog2() as usize + 4 {
             self.rebalance_deep_path(new_parent);
+            return None;
         }
-        self.stack.clear();
+        Some(new_parent)
     }
 
     fn replace_subtree(&mut self, parent: Option<usize>, old: usize, new: usize) {
@@ -491,6 +557,7 @@ impl<U: Coordinate> Default for BoundsTree<U> {
         BoundsTree {
             root: None,
             max_leaf: None,
+            last_leaf: None,
             nodes: Vec::new(),
             stack: Vec::new(),
             ordered_runs: Vec::new(),
@@ -610,6 +677,31 @@ mod tests {
         assert_eq!(tree.insert(bounds4), 1); // bounds4 does not overlap with bounds1, bounds2, or bounds3
         assert_eq!(tree.insert(bounds5), 1); // bounds5 does not overlap with any other bounds
         assert_eq!(tree.insert(bounds6), 2); // bounds6 overlaps with bounds4, so it should have a different order
+    }
+
+    #[test]
+    fn touching_rows_share_one_leaf_and_keep_future_overlap_orders() {
+        let rect = |x, y, width, height| {
+            Bounds::new(Point { x, y }, Size { width, height })
+        };
+        let mut tree = BoundsTree::default();
+        assert_eq!(tree.insert(rect(0.0f32, 0.0, 10.0, 4096.0)), 1);
+        for y in 0..4096 {
+            assert_eq!(tree.insert(rect(0.0, y as f32, 10.0, 1.0)), 2);
+        }
+        assert_eq!(tree.nodes.len(), 3);
+        assert_eq!(tree.insert(rect(9.0, 4094.5, 2.0, 1.0)), 3);
+        assert_eq!(tree.insert(rect(0.0, 4096.0, 10.0, 1.0)), 1);
+        assert_eq!(tree.insert(rect(0.0, 4097.0, 10.0, 1.0)), 1);
+        assert_eq!(tree.insert(rect(0.0, 4096.5, 1.0, 1.0)), 2);
+
+        tree.clear();
+        assert_eq!(tree.insert(rect(0.0, 0.0, 1.0, 1.0)), 1);
+        assert_eq!(tree.insert(rect(1.0, 0.0, 1.0, 1.0)), 1);
+        assert_eq!(tree.nodes.len(), 1);
+        // A partial shared edge would fill the empty upper-right corner.
+        assert_eq!(tree.insert(rect(2.0, 0.0, 1.0, 0.5)), 1);
+        assert_eq!(tree.insert(rect(2.0, 0.5, 1.0, 0.5)), 1);
     }
 
     #[test]

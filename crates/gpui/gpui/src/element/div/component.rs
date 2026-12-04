@@ -175,6 +175,57 @@ impl Div {
             && self.interactivity_is_reconciliation_transparent()
     }
 
+    fn paint_leaf_fill(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) -> bool {
+        let style = &self.interactivity.base_style;
+        let Some(background) = style.background.as_ref().and_then(Fill::color) else {
+            return false;
+        };
+        let corners = &style.corner_radii;
+        if background.is_transparent()
+            || style
+                .visibility
+                .is_some_and(|visibility| visibility != Visibility::Visible)
+            || style.opacity.is_some()
+            || style.scale.is_some_and(|scale| scale != 1.0)
+            || style.background_blur.is_some()
+            || style.filter_blur.is_some()
+            || style.transition.is_some()
+            || style
+                .box_shadow
+                .as_ref()
+                .is_some_and(|shadows| !shadows.is_empty())
+            || style.border_color.is_some_and(|color| !color.is_transparent())
+            || [
+                corners.top_left,
+                corners.top_right,
+                corners.bottom_right,
+                corners.bottom_left,
+            ]
+            .iter()
+            .any(|radius| radius.is_some_and(|radius| !radius.is_zero()))
+            || window.debug_visualization(cx).show_layout_bounds
+        {
+            return false;
+        }
+        #[cfg(debug_assertions)]
+        if style.debug == Some(true)
+            || style.debug_below == Some(true)
+            || cx.has_global::<crate::DebugBelow>()
+        {
+            return false;
+        }
+        if !window.static_quad_is_outside_clip(bounds) {
+            crate::paint_background_fill(
+                window,
+                bounds,
+                background,
+                Default::default(),
+                style.border_style.unwrap_or_default(),
+            );
+        }
+        true
+    }
+
     fn interactivity_can_move(&self, capture: ScrollCapture) -> bool {
         let interactivity = &self.interactivity;
         let restore_input = capture == ScrollCapture::View;
@@ -560,6 +611,9 @@ impl Element for Div {
     ) {
         if prepaint.passive_leaf {
             self.interactivity.hovered = None;
+            if self.paint_leaf_fill(bounds, window, cx) {
+                return;
+            }
             let style = self.interactivity.compute_style_internal(None, None, window, cx);
             if style_is_reconciliation_transparent(&style, window, cx) {
                 window.record_element_traversal_only(bounds, cx);

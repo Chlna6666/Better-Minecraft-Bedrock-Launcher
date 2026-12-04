@@ -90,29 +90,66 @@ fn decorative_leaves_share_routes_and_keep_their_quads(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn passive_leaf_matches_regular_div_paint(cx: &mut TestAppContext) {
-    struct Tile(bool);
+    #[derive(Default)]
+    struct Tile {
+        regular: bool,
+        decorated: bool,
+        clipped: bool,
+    }
     impl Render for Tile {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let tile = crate::div().size(px(32.)).bg(crate::red())
-                .border_1().border_color(crate::blue()).rounded(px(5.))
-                .opacity(0.6).scale(1.25);
-            if self.0 {
+            let mut tile = crate::div().absolute().size(px(32.)).bg(crate::red());
+            if self.decorated {
+                tile = tile
+                    .border_1()
+                    .border_color(crate::blue())
+                    .rounded(px(5.))
+                    .opacity(0.6)
+                    .scale(1.25);
+            }
+            if self.clipped {
+                tile = tile.left(px(80.));
+            }
+            let tile = if self.regular {
                 tile.id("regular-tile").into_any_element()
             } else {
                 tile.into_any_element()
-            }
+            };
+            crate::div().relative().size(px(40.)).overflow_hidden().child(tile)
         }
     }
 
-    let (root, context) = cx.add_window_view(|_, _| Tile(false));
+    let (root, context) = cx.add_window_view(|_, _| Tile::default());
     context.update(|window, cx| {
-        let passive: Vec<_> = window.rendered_frame.scene().quads.iter().copied().collect();
-        assert!(passive.len() > 1);
-        root.update(cx, |view, _| view.0 = true);
-        window.refresh();
-        window.draw(cx).clear();
-        let regular: Vec<_> = window.rendered_frame.scene().quads.iter().copied().collect();
-        assert_eq!(passive, regular);
+        for (decorated, clipped) in [(false, false), (false, true), (true, false)] {
+            let mut draw = |regular| {
+                root.update(cx, |view, _| {
+                    *view = Tile {
+                        regular,
+                        decorated,
+                        clipped,
+                    }
+                });
+                window.refresh();
+                window.draw(cx).clear();
+                window
+                    .rendered_frame
+                    .scene()
+                    .quads
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>()
+            };
+            let passive = draw(false);
+            assert_eq!(passive, draw(true));
+            if clipped {
+                assert!(passive.is_empty());
+            } else if decorated {
+                assert!(passive.len() > 1);
+            } else {
+                assert_eq!(passive.len(), 1);
+            }
+        }
     });
 }
 
