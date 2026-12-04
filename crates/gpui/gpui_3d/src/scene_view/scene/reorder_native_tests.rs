@@ -293,11 +293,8 @@ fn retained_transparent_order_matches_full_rebuild_pixels() {
     let mut outputs = Vec::new();
     for (index, camera) in [back, front, back].into_iter().enumerate() {
         state.prepared.update_camera(camera, 1.0).unwrap();
-        let start = state
-            .prepared
-            .draws
-            .partition_point(|draw| draw.material.alpha_mode != AlphaMode::Blend);
-        state.sync_reordered_blends(start).unwrap();
+        // Camera changes only the submission permutation. Exercise the
+        // retained draw bindings through the same emitter as the map view.
         if index == 1 {
             state
                 .sync_draw_resources(
@@ -328,8 +325,8 @@ fn retained_transparent_order_matches_full_rebuild_pixels() {
             .sync_buffers(&mut device, &renderer, layout, sampler, true, true, false)
             .unwrap();
         let reference = render(&mut device, &mut state, &renderer, cs, pass, target);
-        assert_eq!(
-            retained, reference,
+        assert!(
+            retained == reference,
             "camera {index}: retained slot/argument mapping differs"
         );
         outputs.push(retained);

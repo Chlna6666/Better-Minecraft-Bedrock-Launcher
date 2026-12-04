@@ -46,9 +46,6 @@ impl RendererResources {
             "vs_voxel"
         };
         let voxel_vertex_binary = embedded_shader(context, ShaderStage::Vertex, voxel_entry)?;
-        let entries = pass.entries();
-        let fragment_binary = embedded_shader(context, ShaderStage::Fragment, entries[0])?;
-        let voxel_fragment_binary = embedded_shader(context, ShaderStage::Fragment, entries[1])?;
         let mut resources = Self {
             pass,
             owns_layout: prototype.is_none(),
@@ -59,9 +56,8 @@ impl RendererResources {
             vertex_shader: None,
             voxel_vertex_shader: None,
             generated_vertex_shader: None,
-            fragment_shader: None,
-            voxel_fragment_shader: None,
-            pipelines: [None; 18],
+            fragments: FragmentShaders::default(),
+            pipelines: [None; PIPELINE_COUNT],
             pipeline_revision: 0,
             sampled: None,
             awaiting_pipeline_gpu: Vec::new(),
@@ -130,16 +126,7 @@ impl RendererResources {
                     label: Some("gpui_3d voxel vertex shader".into()),
                     binary: voxel_vertex_binary,
                 })?);
-            resources.fragment_shader =
-                Some(device.create_shader_module(&ShaderModuleDescriptor {
-                    label: Some("gpui_3d fragment shader".into()),
-                    binary: fragment_binary,
-                })?);
-            resources.voxel_fragment_shader =
-                Some(device.create_shader_module(&ShaderModuleDescriptor {
-                    label: Some("gpui_3d voxel fragment shader".into()),
-                    binary: voxel_fragment_binary,
-                })?);
+            resources.fragments.create(device, context, pass, None)?;
             let fallback_texture = device.create_texture(&TextureDescriptor {
                 label: Some("gpui_3d fallback texture".into()),
                 size: Extent2d::new(1, 1)?,

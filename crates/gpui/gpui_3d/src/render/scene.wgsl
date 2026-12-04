@@ -291,9 +291,7 @@ fn encode_object_id(instance_index: u32) -> vec3<f32> {
     return vec3<f32>(red, green, blue);
 }
 
-@fragment
-fn fs_scene(input: VertexOutput) -> @location(0) vec4<f32> {
-    let draw_params = draws[0u];
+fn offscreen_color(input: VertexOutput, draw_params: DrawParams) -> vec4<f32> {
     var base_color = draw_params.base_color * input.vertex_color;
     if ((draw_params.texture_flags & TEXTURE_FLAG_ALBEDO) != 0u) {
         if ((draw_params.texture_flags & TEXTURE_FLAG_UV) != 0u) {
@@ -302,11 +300,12 @@ fn fs_scene(input: VertexOutput) -> @location(0) vec4<f32> {
             base_color *= textureSample(albedo_texture, material_sampler, vec2<f32>(0.5, 0.5));
         }
     }
+    return base_color;
+}
+
+fn shade_offscreen(input: VertexOutput, draw_params: DrawParams, base_color: vec4<f32>) -> vec4<f32> {
     let alpha = clamp(base_color.a, 0.0, 1.0);
     let alpha_mode = draw_params.alpha_mode;
-    if (alpha_mode == ALPHA_MODE_MASK && alpha < draw_params.alpha_cutoff) {
-        discard;
-    }
 
     var surface_normal = normalize(input.world_normal);
     if (draw_params.normal_mapping_enabled != 0u) {
@@ -490,4 +489,20 @@ fn fs_scene(input: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(radiance * alpha, alpha);
     }
     return vec4<f32>(max(radiance, vec3<f32>(0.0)), 1.0);
+}
+
+@fragment
+fn fs_scene_unmasked(input: VertexOutput) -> @location(0) vec4<f32> {
+    let draw = draws[0u];
+    return shade_offscreen(input, draw, offscreen_color(input, draw));
+}
+
+@fragment
+fn fs_scene(input: VertexOutput) -> @location(0) vec4<f32> {
+    let draw = draws[0u];
+    let color = offscreen_color(input, draw);
+    if (draw.alpha_mode == ALPHA_MODE_MASK && clamp(color.a, 0.0, 1.0) < draw.alpha_cutoff) {
+        discard;
+    }
+    return shade_offscreen(input, draw, color);
 }

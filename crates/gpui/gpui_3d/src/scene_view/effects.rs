@@ -13,6 +13,16 @@ pub struct FlipbookTexture {
     pub seconds_per_frame: f32,
 }
 
+/// Compositing used for transparent surfaces in the screen-effects renderer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScreenTransparency {
+    /// Resolve screen-space refraction and water animation at the nearest surface.
+    #[default]
+    Transmission,
+    /// Composite all transparent materials back-to-front against opaque depth.
+    AlphaBlend,
+}
+
 /// Screen-space and atmospheric options. Disabled by default on ordinary SceneViews.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScreenEffects {
@@ -20,6 +30,8 @@ pub struct ScreenEffects {
     pub reflections: bool,
     /// Enables water refraction, absorption, Fresnel reflection and animated wave normals.
     pub water: bool,
+    /// Selects layered alpha blending or nearest-surface transmission.
+    pub transparency: ScreenTransparency,
     /// Enables height-dependent participating-media integration.
     pub volumetric_fog: bool,
     /// Enables material-driven cloud volumes; requires a cloud texture.
@@ -50,6 +62,7 @@ impl Default for ScreenEffects {
         Self {
             reflections: true,
             water: true,
+            transparency: ScreenTransparency::Transmission,
             volumetric_fog: true,
             clouds: true,
             cloud_texture: None,
@@ -66,14 +79,21 @@ impl Default for ScreenEffects {
     }
 }
 impl ScreenEffects {
+    pub(super) fn uses_water_effects(self) -> bool {
+        self.water && self.transparency == ScreenTransparency::Transmission
+    }
+
     pub(super) fn water_flipbooks(self) -> [Option<FlipbookTexture>; 2] {
+        if self.transparency == ScreenTransparency::AlphaBlend {
+            return [None; 2];
+        }
         [
             self.water_texture.or(self.water_flow_texture),
             self.water_flow_texture.or(self.water_texture),
         ]
     }
     pub(super) fn has_water_animation(self) -> bool {
-        self.water && self.water_flipbooks()[0].is_some()
+        self.uses_water_effects() && self.water_flipbooks()[0].is_some()
     }
     pub(super) fn texture_ids(self) -> [Option<TextureAssetId>; 3] {
         [

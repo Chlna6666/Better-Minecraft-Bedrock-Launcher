@@ -131,11 +131,12 @@ impl SceneResources {
                 &mut commands,
                 Some((&groups, pass.culling.arguments)),
                 true,
+                crate::ScreenTransparency::Transmission,
             )?;
             // Shadow casters are opaque or alpha-tested. Group identical
             // geometry pages/PSOs without touching any transparent order.
             if self.backend == BackendKind::Vulkan
-                && let Some(grouped) = super::super::renderer::group_indirect_commands(&commands, None)
+                && let Some(grouped) = super::super::renderer::group_indirect_commands(&commands, None, None)
             {
                 commands = grouped;
             }

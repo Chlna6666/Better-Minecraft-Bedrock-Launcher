@@ -376,12 +376,8 @@ fn voxel_color(input:VoxelOutput,draw:DrawParams)->vec4<f32> {
     }
     return color;
 }
-fn voxel_fragment(input:VoxelOutput,draw:DrawParams)->vec4<f32> {
-    let color=voxel_color(input,draw);
+fn shade_voxel_fragment(input:VoxelOutput,draw:DrawParams,color:vec4<f32>)->vec4<f32> {
     let alpha = clamp(color.a, 0.0, 1.0);
-    if (draw.alpha_mode == ALPHA_MODE_MASK && alpha < draw.alpha_cutoff) {
-        discard;
-    }
     var fog = 0.0;
     if (frame.fog_color.a > 0.0 && frame.shadow_settings.w <= 0.5) {
         fog = clamp((input.fog_distance - frame.fog_range.x)
@@ -404,6 +400,15 @@ fn voxel_fragment(input:VoxelOutput,draw:DrawParams)->vec4<f32> {
     }
     return vec4<f32>(rgb, 1.0);
 }
+fn voxel_fragment(input:VoxelOutput,draw:DrawParams)->vec4<f32>{
+    let color=voxel_color(input,draw);
+    if(draw.alpha_mode==ALPHA_MODE_MASK && clamp(color.a,0.0,1.0)<draw.alpha_cutoff){discard;}
+    return shade_voxel_fragment(input,draw,color);
+}
+@fragment fn fs_voxel_unmasked(input:VoxelOutput)->@location(0) vec4<f32>{
+    let draw=draws[input.draw_index];
+    return shade_voxel_fragment(input,draw,voxel_color(input,draw));
+}
 @fragment fn fs_voxel(input:VoxelOutput)->@location(0) vec4<f32>{
     return voxel_fragment(input,draws[input.draw_index]);
 }
@@ -414,7 +419,7 @@ fn voxel_fragment(input:VoxelOutput,draw:DrawParams)->vec4<f32> {
 }
 fn test_voxel_alpha(input:VoxelOutput,draw:DrawParams)->vec4<f32> {
     let color=voxel_color(input,draw);
-    if(draw.alpha_mode==ALPHA_MODE_MASK && color.a<draw.alpha_cutoff || color.a<0.001){discard;}
+    if((draw.alpha_mode==ALPHA_MODE_MASK && clamp(color.a,0.0,1.0)<draw.alpha_cutoff) || (draw.alpha_mode==ALPHA_MODE_BLEND && color.a<0.001)){discard;}
     return color;
 }
 fn encode_normal(n:vec3<f32>)->vec2<f32>{
@@ -443,9 +448,7 @@ struct VoxelAttributeTargets {
     @location(0) surface:vec4<f32>,
     @location(1) albedo:vec4<f32>,
 };
-@fragment fn fs_voxel_attributes_mrt(input:VoxelOutput)->VoxelAttributeTargets {
-    let draw=draws[input.draw_index];
-    let color=test_voxel_alpha(input,draw);
+fn voxel_attributes(input:VoxelOutput,draw:DrawParams,color:vec4<f32>)->VoxelAttributeTargets {
     var roughness=draw.roughness;var metallic=draw.metallic;
     if((draw.texture_flags&8u)!=0u){
         let p=textureSampleGrad(material_texture,material_sampler,voxel_tiled_uv(input),dpdx(input.uv),dpdy(input.uv));
@@ -459,6 +462,14 @@ struct VoxelAttributeTargets {
     let surface=vec4<f32>(encode_normal(surface_normal(input,draw)),clamp(roughness,0.06,1.0),kind);
     let base=select(color.rgb,srgb_linear(color.rgb),frame.sun_color.w>0.5);
     return VoxelAttributeTargets(surface,vec4<f32>(base,clamp(color.a,0.0,1.0)));
+}
+@fragment fn fs_voxel_attributes_mrt(input:VoxelOutput)->VoxelAttributeTargets {
+    let draw=draws[input.draw_index];
+    return voxel_attributes(input,draw,test_voxel_alpha(input,draw));
+}
+@fragment fn fs_voxel_attributes_opaque(input:VoxelOutput)->VoxelAttributeTargets {
+    let draw=draws[input.draw_index];
+    return voxel_attributes(input,draw,voxel_color(input,draw));
 }
 @fragment fn fs_voxel_shadow(input:VoxelOutput)->@location(0) vec4<f32>{
     let draw=draws[input.draw_index];

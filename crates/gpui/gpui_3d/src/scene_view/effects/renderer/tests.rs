@@ -1,3 +1,4 @@
+mod alpha_depth;
 mod indirect;
 mod light_tiles;
 mod materials;
@@ -24,6 +25,12 @@ fn capture_reuse_respects_visibility_and_fog() {
     assert!(!same_capture(&view, &fogged));
     let uncull = view.with_culling_disabled();
     assert!(!same_capture(&view, &uncull));
+    let effects = view.with_screen_effects(Some(ScreenEffects::default())).unwrap();
+    let layered = effects.with_screen_effects(Some(ScreenEffects {
+        transparency: crate::ScreenTransparency::AlphaBlend,
+        ..ScreenEffects::default()
+    })).unwrap();
+    assert!(!same_capture(&effects, &layered));
     assert!(same_capture(&uncull, &uncull.clone()));
 }
 
@@ -499,6 +506,27 @@ fn submit_draw<D: Device>(
 
 #[cfg(target_os = "windows")]
 #[test]
+#[ignore = "requires native D3D11 color/depth readback"]
+fn alpha_depth_dx11() {
+    alpha_depth::verify_alpha_depth(gfx_dx11::Dx11Device::new(&DeviceDescriptor::default()).unwrap());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "requires native D3D11 layered HDR color/depth readback"]
+fn alpha_depth_effects_dx11() {
+    alpha_depth::verify_layered_effects(gfx_dx11::Dx11Device::new(&DeviceDescriptor::default()).unwrap());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "requires native D3D12 color/depth readback"]
+fn alpha_depth_dx12() {
+    alpha_depth::verify_alpha_depth(gfx_dx12::Dx12Device::new(&DeviceDescriptor::default()).unwrap());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
 #[ignore = "requires D3D11; production screen pass color/depth and colored local lighting"]
 fn effects_dx11() {
     verify(gfx_dx11::Dx11Device::new(&DeviceDescriptor::default()).unwrap());
@@ -603,7 +631,7 @@ fn bindless_production_color_vulkan() {
         let explicit_pixels = TextureTransferDevice::read_texture(device, target.texture).unwrap().bytes;
         if actual_sets[0] == 2 && let Some(snapshot) = scene.sampled_snapshot(renderer) {
             let mut shared_commands = Vec::new();
-            scene.append_offscreen_steps(renderer, view.voxel_shader, &mut shared_commands).unwrap();
+            scene.append_offscreen_steps(renderer, view.voxel_shader, &mut shared_commands, crate::ScreenTransparency::Transmission).unwrap();
             assert_eq!(shared_commands.len(), commands.len());
             for (local, explicit) in shared_commands.iter().zip(&commands) {
                 assert_eq!(local.bind_groups(), &explicit.bind_groups()[..1]);
@@ -635,7 +663,7 @@ fn bindless_production_color_vulkan() {
             assert_eq!(shared_pixels, explicit_pixels, "pass-level sampled binding differs from per-draw binding");
         } else if actual_sets[0] == 2 {
             let mut banked_commands = Vec::new();
-            scene.append_offscreen_steps(renderer, view.voxel_shader, &mut banked_commands).unwrap();
+            scene.append_offscreen_steps(renderer, view.voxel_shader, &mut banked_commands, crate::ScreenTransparency::Transmission).unwrap();
             assert_eq!(banked_commands, commands, "banked offscreen commands must retain draw-local tables");
             let banks = commands.iter().map(|command| command.bind_groups()[1])
                 .collect::<std::collections::HashSet<_>>();

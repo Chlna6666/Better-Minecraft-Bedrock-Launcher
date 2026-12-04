@@ -193,9 +193,9 @@ pub struct PreparedScene {
     // until the successor has been computed and compared.
     blend_order_scratch: Vec<usize>,
     blend_positions: Vec<usize>,
-    /// Scratch Section-depth keys for the blended tail permutation, kept
+    /// Scratch view-depth keys for the blended tail permutation, kept
     /// allocated across frames so streaming never re-allocates the workspace.
-    blend_section_keys: Vec<f32>,
+    blend_depths: Vec<f32>,
     /// Set when the latest camera update changed the blended-tail render
     /// permutation. The tail keeps its camera-independent candidate order in
     /// the draw tables; only native command emission follows this permutation.
@@ -692,12 +692,15 @@ impl PreparedScene {
             && self.structural_delta.is_none()
             && (!self.gpu_culling || self.resident_prefix_order)
         {
-            for draw in &mut self.draws {
-                if self.gpu_culling && draw.material.alpha_mode != AlphaMode::Blend {
-                    continue;
+            if !self.gpu_culling {
+                for draw in self
+                    .draws
+                    .iter_mut()
+                    .take_while(|draw| draw.material.alpha_mode != AlphaMode::Blend)
+                {
+                    let center = (draw.bounds.min + draw.bounds.max) * 0.5;
+                    draw.view_depth = (center - camera.eye).dot(view_direction);
                 }
-                let center = (draw.bounds.min + draw.bounds.max) * 0.5;
-                draw.view_depth = (center - camera.eye).dot(view_direction);
             }
             self.refresh_blend_order(camera, view_direction, !self.gpu_culling);
         } else {
@@ -719,17 +722,9 @@ impl PreparedScene {
                         .iter()
                         .map(|&index| &self.candidates[index])
                         .filter(|draw| draw.material.alpha_mode == crate::AlphaMode::Blend)
-                        .map(|draw| {
-                            let center = (draw.bounds.min + draw.bounds.max) * 0.5;
-                            PreparedDraw {
-                                view_depth: (center - camera.eye).dot(view_direction),
-                                ..draw.clone()
-                            }
-                        }),
+                        .cloned(),
                 );
-                // Only the transparent tail needs an ordering pass, and it is
-                // Section-clustered (JE semantics): per-draw depth order would
-                // reshuffle committed rows on every camera move.
+                // The transparent order is published separately from resident rows.
                 self.refresh_blend_order(camera, view_direction, false);
             } else {
                 // CPU culling keeps the original material/mesh order.
@@ -801,30 +796,17 @@ impl PreparedScene {
         let start = self
             .draws
             .partition_point(|draw| draw.material.alpha_mode != AlphaMode::Blend);
-        // JE-style Section clustering: Sections order by distance and keep
-        // their candidate order internally. Per-draw depth sorting would
-        // reshuffle logical rows on every camera move.
-        let mut keys = std::mem::take(&mut self.blend_section_keys);
+        let mut keys = std::mem::take(&mut self.blend_depths);
         keys.clear();
-        let mut section = None;
-        let mut section_depth = f32::INFINITY;
-        let mut section_count = 0;
+        let mut previous = None;
+        let mut run_count = 0;
         for draw in &mut self.draws[start..] {
             let center = (draw.bounds.min + draw.bounds.max) * 0.5;
             draw.view_depth = (center - camera.eye).dot(direction);
-            if section != Some(draw.node) {
-                section = Some(draw.node);
-                section_count += 1;
-                section_depth = self
-                    .candidate_group_index
-                    .get(&draw.node)
-                    .and_then(|&index| self.candidate_groups.get(index))
-                    .map_or(f32::INFINITY, |group| {
-                        let center = (group.bounds.min + group.bounds.max) * 0.5;
-                        (center - camera.eye).dot(direction)
-                    });
-            }
-            keys.push(section_depth);
+            let bits = draw.view_depth.to_bits();
+            run_count += usize::from(previous != Some(bits));
+            previous = Some(bits);
+            keys.push(draw.view_depth);
         }
         let compare = |left: usize, right: usize| {
             keys[right].total_cmp(&keys[left]).then(left.cmp(&right))
@@ -837,7 +819,7 @@ impl PreparedScene {
                 compare(pair[0], pair[1]) != Ordering::Greater
             })
         {
-            self.blend_section_keys = keys;
+            self.blend_depths = keys;
             return;
         }
         let mut next = std::mem::take(&mut self.blend_order_scratch);
@@ -845,7 +827,7 @@ impl PreparedScene {
         let ordered = keys
             .windows(2)
             .all(|pair| pair[0].total_cmp(&pair[1]) != Ordering::Less);
-        if !ordered && keys.len() >= 512 && section_count <= keys.len() / 3 {
+        if !ordered && keys.len() >= 512 && run_count <= keys.len() / 3 {
             append_blend_run_order(&keys, &mut next, &mut self.blend_positions);
         } else {
             next.extend(0..keys.len());
@@ -862,7 +844,7 @@ impl PreparedScene {
         }
         std::mem::swap(&mut self.blend_order, &mut next);
         self.blend_order_scratch = next;
-        self.blend_section_keys = keys;
+        self.blend_depths = keys;
     }
 
     /// Releases retained traversal and output capacity after a large scene is no longer needed.
@@ -879,7 +861,7 @@ impl PreparedScene {
         self.blend_order.shrink_to_fit();
         self.blend_order_scratch.shrink_to_fit();
         self.blend_positions.shrink_to_fit();
-        self.blend_section_keys.shrink_to_fit();
+        self.blend_depths.shrink_to_fit();
     }
 }
 

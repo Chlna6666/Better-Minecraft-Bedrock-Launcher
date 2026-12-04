@@ -172,10 +172,6 @@ pub(super) struct SceneResources {
     native_command_sources: Vec<NativeCommandSource>,
     spare_native_command_sources: Vec<NativeCommandSource>,
     draw_addresses: Vec<DrawAddress>,
-    /// Test-only scratch for the retained transparent-reorder helper; the
-    /// GPU-culling path now renders the blended tail through blend_order.
-    #[cfg(test)]
-    reorder_positions: Vec<usize>,
     binding_cache: HashMap<DrawResourceKey, BindGroupId>,
     binding_index: binding_index::BindingIndex,
     last_binding_report: Option<Instant>,
@@ -884,8 +880,6 @@ impl SceneResources {
             native_command_sources: Vec::new(),
             spare_native_command_sources: Vec::new(),
             draw_addresses: Vec::new(),
-            #[cfg(test)]
-            reorder_positions: Vec::new(),
             binding_cache: HashMap::new(),
             binding_index: binding_index::BindingIndex::default(),
             last_binding_report: None,
@@ -3965,6 +3959,18 @@ impl SceneResources {
         ))
     }
 
+    /// Sort draw batches without moving resident rows or splitting instances.
+    pub(super) fn opaque_batch_rank(&self, index: usize) -> u8 {
+        let draw = &self.prepared.draws[self.batches[index].first_instance];
+        let eye = self.prepared.camera().map_or(crate::Vec3::ZERO, |camera| camera.eye);
+        let separation = (draw.bounds.min - eye).max(eye - draw.bounds.max).max(crate::Vec3::ZERO);
+        // Exponentially wider bands keep nearby occluders first. The
+        // innermost band covers the first 16 scene units.
+        let distance_squared = (separation.dot(separation) / (16.0 * 16.0)) as u32;
+        let band = (u32::BITS - distance_squared.leading_zeros()) as u8;
+        band + 33 * u8::from(draw.material.alpha_mode == AlphaMode::Mask)
+    }
+
     pub(super) fn native_command_delta(&self) -> Option<&crate::prepare::StructuralDrawDelta> {
         self.command_delta.as_ref()
     }
@@ -4031,14 +4037,15 @@ impl SceneResources {
         voxel_shader: bool,
         steps: &mut Vec<RenderCommand>,
     ) -> gpui::Result<()> {
-        self.append_pass_steps(renderer, voxel_shader, steps, None, false)
+        self.append_pass_steps(renderer, voxel_shader, steps, None, false, crate::ScreenTransparency::Transmission)
     }
 
     /// Native offscreen submission binds the sampled table at pass scope.
     pub(super) fn append_offscreen_steps(
         &self, renderer: &RendererResources, voxel_shader: bool, steps: &mut Vec<RenderCommand>,
+        transparency: crate::ScreenTransparency,
     ) -> gpui::Result<()> {
-        self.append_pass_steps(renderer, voxel_shader, steps, None, true)
+        self.append_pass_steps(renderer, voxel_shader, steps, None, true, transparency)
     }
 
     fn append_pass_steps(
@@ -4048,6 +4055,7 @@ impl SceneResources {
         steps: &mut Vec<RenderCommand>,
         shadow: Option<(&[BindGroupId], BufferId)>,
         pass_sampled: bool,
+        transparency: crate::ScreenTransparency,
     ) -> gpui::Result<()> {
         let shared_sampled = self.sampled_snapshot(renderer);
         let command_started = trace_timings().then(Instant::now);
@@ -4065,18 +4073,38 @@ impl SceneResources {
             && self.batches.len() == self.prepared.draws.len()
             && self.draw_resources.len() == self.prepared.draws.len()
             && self.draw_addresses.len() == self.prepared.draws.len();
+        let first_blended = self.first_blended_batch_index().unwrap_or(self.batches.len());
+        let batch_end = if renderer.draws_blends(transparency) { self.batches.len() } else { first_blended };
         if generated_singletons {
-            self.append_generated_singleton_range_inner(renderer, steps, 0..self.prepared.draws.len(), pass_sampled)?;
+            self.append_generated_singleton_range_inner(renderer, steps, 0..batch_end, pass_sampled, transparency)?;
         } else {
             let bounds_visible = self.prepared.bounds_visibility();
-            for (batch_index, batch) in self.batches.iter().enumerate() {
+            let blend_order = self.prepared.blended_order();
+            let ordered_blends = self.culling.is_some() && shadow.is_none();
+            let mut opaque_batches = Vec::new();
+            if shadow.is_none() {
+                opaque_batches.extend(0..first_blended);
+                opaque_batches.sort_by_cached_key(|&index| self.opaque_batch_rank(index));
+            }
+            let opaque_batches = opaque_batches.into_iter().chain(
+                (0..first_blended).take(if shadow.is_some() { first_blended } else { 0 }),
+            );
+            let blended_batches = (first_blended..batch_end).map(|index| {
+                if ordered_blends {
+                    first_blended + blend_order[index - first_blended]
+                } else {
+                    index
+                }
+            });
+            for batch_index in opaque_batches.chain(blended_batches) {
+                let batch = &self.batches[batch_index];
                 let index = batch.first_instance;
                 let draw = self
                     .prepared
                     .draws
                     .get(index)
                     .ok_or_else(|| anyhow!("GPUI 3D draw batch has an invalid first draw"))?;
-                if renderer.rejects_material(&draw.material)
+                if renderer.rejects_material(&draw.material, transparency)
                     || (shadow.is_some() && draw.material.alpha_mode == AlphaMode::Blend)
                 {
                     continue;
@@ -4124,17 +4152,17 @@ impl SceneResources {
                 let pipeline = if sampled.is_some() {
                     renderer.sampled_pipeline(
                         if mesh.generated.is_some() { 2 } else { usize::from(voxel) },
-                        draw.material.alpha_mode == AlphaMode::Blend, draw.raster_front_face(),
+                        draw.material.alpha_mode, draw.raster_front_face(),
                     )?
                 } else if mesh.generated.is_some() {
                     renderer.generated_pipeline(
-                        draw.material.alpha_mode == AlphaMode::Blend,
+                        draw.material.alpha_mode,
                         draw.raster_front_face(),
                     )?
                 } else {
                     renderer.pipeline(
                         voxel,
-                        draw.material.alpha_mode == AlphaMode::Blend,
+                        draw.material.alpha_mode,
                         draw.raster_front_face(),
                     )?
                 };
@@ -4225,18 +4253,20 @@ impl SceneResources {
         steps: &mut Vec<RenderCommand>,
         range: std::ops::Range<usize>,
     ) -> gpui::Result<()> {
-        self.append_generated_singleton_range_inner(renderer, steps, range, false)
+        self.append_generated_singleton_range_inner(renderer, steps, range, false, crate::ScreenTransparency::Transmission)
     }
 
     pub(super) fn append_offscreen_singleton_range(
         &self, renderer: &RendererResources, steps: &mut Vec<RenderCommand>, range: std::ops::Range<usize>,
+        transparency: crate::ScreenTransparency,
     ) -> gpui::Result<()> {
-        self.append_generated_singleton_range_inner(renderer, steps, range, true)
+        self.append_generated_singleton_range_inner(renderer, steps, range, true, transparency)
     }
 
     fn append_generated_singleton_range_inner(
         &self, renderer: &RendererResources, steps: &mut Vec<RenderCommand>, range: std::ops::Range<usize>,
         pass_sampled: bool,
+        transparency: crate::ScreenTransparency,
     ) -> gpui::Result<()> {
         if self.generated_singleton_command_count().is_none()
             || range.start > range.end
@@ -4268,7 +4298,7 @@ impl SceneResources {
             let draw = &self.prepared.draws[index];
             let bank = self.sampled_textures.as_ref().and_then(|table| table.bank_snapshot(draw));
             let sampled = shared_sampled.or(bank);
-            if renderer.rejects_material(&draw.material) {
+            if renderer.rejects_material(&draw.material, transparency) {
                 return Ok(());
             }
             let binding = self
@@ -4280,9 +4310,9 @@ impl SceneResources {
                 .get(index)
                 .ok_or_else(|| anyhow!("GPUI 3D draw address was not initialized"))?;
             let pipeline = if sampled.is_some() {
-                renderer.sampled_pipeline(2, draw.material.alpha_mode == AlphaMode::Blend, draw.raster_front_face())?
+                renderer.sampled_pipeline(2, draw.material.alpha_mode, draw.raster_front_face())?
             } else {
-                renderer.generated_pipeline(draw.material.alpha_mode == AlphaMode::Blend, draw.raster_front_face())?
+                renderer.generated_pipeline(draw.material.alpha_mode, draw.raster_front_face())?
             };
             steps.push(RenderCommand::DrawIndirect(DrawIndirectCommand {
                 pipeline,

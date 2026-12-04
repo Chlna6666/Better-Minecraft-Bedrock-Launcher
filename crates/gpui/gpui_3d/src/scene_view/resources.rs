@@ -4,7 +4,7 @@ use super::{
     METALLIC_ROUGHNESS_BINDING, NORMAL_MAP_BINDING, OCCLUSION_BINDING, SAMPLER_BINDING,
     TANGENT_BINDING, VERTEX_BINDING, VISIBLE_INSTANCE_BINDING,
 };
-use crate::TextureSampling;
+use crate::{AlphaMode, ScreenTransparency, TextureSampling};
 use anyhow::anyhow;
 use gfx_core::{
     AddressMode, BackendKind, BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindGroupLayoutId,
@@ -30,9 +30,8 @@ pub(super) struct RendererResources {
     vertex_shader: Option<ShaderModuleId>,
     voxel_vertex_shader: Option<ShaderModuleId>,
     generated_vertex_shader: Option<ShaderModuleId>,
-    fragment_shader: Option<ShaderModuleId>,
-    voxel_fragment_shader: Option<ShaderModuleId>,
-    pipelines: [Option<RenderPipelineId>; 18],
+    fragments: FragmentShaders,
+    pipelines: PipelineSet,
     // A handle generation independent of per-view geometry revisions.
     pub(super) pipeline_revision: u64,
     sampled: Option<SampledPipelines>,
@@ -51,9 +50,8 @@ struct SampledPipelines {
     geometry_layout: Option<BindGroupLayoutId>,
     layout: Option<BindGroupLayoutId>,
     pipeline_layout: Option<PipelineLayoutId>,
-    fragment: Option<ShaderModuleId>,
-    voxel_fragment: Option<ShaderModuleId>,
-    pipelines: [Option<RenderPipelineId>; 18],
+    fragments: FragmentShaders,
+    pipelines: PipelineSet,
 }
 
 impl SampledPipelines {
@@ -64,8 +62,7 @@ impl SampledPipelines {
                 *pipeline = None;
             }
         }
-        if let Some(id) = self.fragment { device.destroy_shader_module(id)?; self.fragment = None; }
-        if let Some(id) = self.voxel_fragment { device.destroy_shader_module(id)?; self.voxel_fragment = None; }
+        self.fragments.destroy(device)?;
         if self.owns_layout {
             if let Some(id) = self.pipeline_layout { device.destroy_pipeline_layout(id)?; self.pipeline_layout = None; }
             if let Some(id) = self.layout { device.destroy_bind_group_layout(id)?; self.layout = None; }
@@ -394,8 +391,8 @@ impl RendererResources {
     ) -> gpui::Result<Option<SampledPipelines>> {
         let mut sampled = SampledPipelines {
             capacity, owns_layout: inherited.is_none(),
-            geometry_layout: None, layout: None, pipeline_layout: None, fragment: None, voxel_fragment: None,
-            pipelines: [None; 18],
+            geometry_layout: None, layout: None, pipeline_layout: None, fragments: FragmentShaders::default(),
+            pipelines: [None; PIPELINE_COUNT],
         };
         let result: gpui::Result<()> = (|| {
             if let Some(inherited) = inherited {
@@ -415,15 +412,7 @@ impl RendererResources {
                     bind_group_layouts: vec![geometry, layout],
                 })?);
             }
-            let [fragment, voxel_fragment] = self.pass.entries();
-            sampled.fragment = Some(device.create_shader_module(&ShaderModuleDescriptor {
-                label: Some("gpui_3d sampled material fragment".into()),
-                binary: embedded_shader(context, ShaderStage::Fragment, &format!("{fragment}_bindless_{capacity}"))?,
-            })?);
-            sampled.voxel_fragment = Some(device.create_shader_module(&ShaderModuleDescriptor {
-                label: Some("gpui_3d sampled voxel fragment".into()),
-                binary: embedded_shader(context, ShaderStage::Fragment, &format!("{voxel_fragment}_bindless_{capacity}"))?,
-            })?);
+            sampled.fragments.create(device, context, self.pass, Some(capacity))?;
             // Every slot in the fixed array, including unused slots, must
             // reference a valid initialized sampled image.
             if self.sampled.is_none() {
@@ -452,10 +441,22 @@ impl RendererResources {
         }
     }
 
-    pub(super) fn rejects_material(&self, material: &crate::Material) -> bool {
-        material.alpha_mode == crate::AlphaMode::Blend
-            && (self.pass == PassKind::Shadow
-                || (self.pass == PassKind::Hdr && material.surface != crate::SurfaceKind::Standard))
+    pub(super) fn draws_blends(&self, transparency: ScreenTransparency) -> bool {
+        match self.pass {
+            PassKind::Shadow => false,
+            PassKind::AttributesMrt => transparency == ScreenTransparency::Transmission,
+            _ => true,
+        }
+    }
+
+    pub(super) fn rejects_material(
+        &self, material: &crate::Material, transparency: ScreenTransparency,
+    ) -> bool {
+        material.alpha_mode == AlphaMode::Blend
+            && (!self.draws_blends(transparency)
+                || (self.pass == PassKind::Hdr
+                    && transparency == ScreenTransparency::Transmission
+                    && material.surface != crate::SurfaceKind::Standard))
     }
     #[cfg(test)]
     pub(super) fn test_pipeline(
@@ -473,9 +474,8 @@ impl RendererResources {
             vertex_shader: None,
             voxel_vertex_shader: None,
             generated_vertex_shader: None,
-            fragment_shader: None,
-            voxel_fragment_shader: None,
-            pipelines: [Some(pipeline); 18],
+            fragments: FragmentShaders::default(),
+            pipelines: [Some(pipeline); PIPELINE_COUNT],
             pipeline_revision: 0,
             sampled: None,
             awaiting_pipeline_gpu: Vec::new(),
@@ -558,23 +558,23 @@ impl RendererResources {
     fn create_pipeline_set(
         &self, device: &mut dyn ExtensionDevice, context: &RendererExtensionContext,
         sampled: Option<&SampledPipelines>,
-    ) -> gpui::Result<[Option<RenderPipelineId>; 18]> {
-        let mut next = [None; 18];
+    ) -> gpui::Result<PipelineSet> {
+        let mut next = [None; PIPELINE_COUNT];
         for (index, slot) in next.iter_mut().enumerate() {
-            if index >= 12 && self.cull_shader.is_none() {
+            let variant = index / PIPELINES_PER_GEOMETRY;
+            if variant == 2 && self.cull_shader.is_none() {
                 continue;
             }
-            let mode = if (index / 3) % 2 == 0 {
-                PipelineMode::Opaque
-            } else {
-                PipelineMode::Blend
-            };
+            let mode = [AlphaMode::Opaque, AlphaMode::Mask, AlphaMode::Blend][index / 3 % 3];
+            if mode == AlphaMode::Mask && self.pass.opaque_entries().is_none() {
+                continue;
+            }
             let face = match index % 3 {
                 0 => None,
                 1 => Some(gfx_core::FrontFace::Ccw),
                 _ => Some(gfx_core::FrontFace::Cw),
             };
-            match create_pipeline(device, self, context, mode, index / 6, face, sampled) {
+            match create_pipeline(device, self, context, mode, variant, face, sampled) {
                 Ok(pipeline) => *slot = Some(pipeline),
                 Err(error) => {
                     for pipeline in next.into_iter().flatten() {
@@ -608,28 +608,28 @@ impl RendererResources {
     pub(super) fn pipeline(
         &self,
         voxel: bool,
-        blended: bool,
+        mode: AlphaMode,
         front_face: Option<gfx_core::FrontFace>,
     ) -> gpui::Result<RenderPipelineId> {
-        self.pipeline_variant(usize::from(voxel), blended, front_face, false)
+        self.pipeline_variant(usize::from(voxel), mode, front_face, false)
     }
     pub(super) fn generated_pipeline(
         &self,
-        blended: bool,
+        mode: AlphaMode,
         front_face: Option<gfx_core::FrontFace>,
     ) -> gpui::Result<RenderPipelineId> {
-        self.pipeline_variant(2, blended, front_face, false)
+        self.pipeline_variant(2, mode, front_face, false)
     }
     pub(super) fn sampled_pipeline(
-        &self, variant: usize, blended: bool, front_face: Option<gfx_core::FrontFace>,
+        &self, variant: usize, mode: AlphaMode, front_face: Option<gfx_core::FrontFace>,
     ) -> gpui::Result<RenderPipelineId> {
-        self.pipeline_variant(variant, blended, front_face, true)
+        self.pipeline_variant(variant, mode, front_face, true)
     }
 
     fn pipeline_variant(
         &self,
         variant: usize,
-        blended: bool,
+        mode: AlphaMode,
         front_face: Option<gfx_core::FrontFace>,
         sampled: bool,
     ) -> gpui::Result<RenderPipelineId> {
@@ -641,7 +641,13 @@ impl RendererResources {
         let pipelines = if sampled {
             &self.sampled.as_ref().ok_or_else(|| anyhow!("sampled pipeline unavailable"))?.pipelines
         } else { &self.pipelines };
-        pipelines[variant * 6 + usize::from(blended) * 3 + face]
+        let material_slot = match mode {
+            AlphaMode::Opaque => 0,
+            AlphaMode::Mask if self.pass.opaque_entries().is_some() => 1,
+            AlphaMode::Mask => 0,
+            AlphaMode::Blend => 2,
+        };
+        pipelines[variant * PIPELINES_PER_GEOMETRY + material_slot * 3 + face]
             .ok_or_else(|| anyhow!("GPUI 3D draw pipeline is unavailable"))
     }
     pub(super) fn destroy(&mut self, device: &mut dyn ExtensionDevice) -> gpui::Result<()> {
@@ -667,12 +673,7 @@ impl RendererResources {
         if let Some(shader) = self.generated_vertex_shader.take() {
             device.destroy_shader_module(shader)?;
         }
-        if let Some(shader) = self.voxel_fragment_shader.take() {
-            device.destroy_shader_module(shader)?;
-        }
-        if let Some(shader) = self.fragment_shader.take() {
-            device.destroy_shader_module(shader)?;
-        }
+        self.fragments.destroy(device)?;
         if let Some(shader) = self.vertex_shader.take() {
             device.destroy_shader_module(shader)?;
         }
@@ -759,10 +760,52 @@ pub(super) fn embedded_shader(
     Ok(artifact.to_binary(stage, entry_point)?)
 }
 
-#[derive(Clone, Copy)]
-enum PipelineMode {
-    Opaque,
-    Blend,
+const PIPELINES_PER_GEOMETRY: usize = 9;
+const PIPELINE_COUNT: usize = 3 * PIPELINES_PER_GEOMETRY;
+type PipelineSet = [Option<RenderPipelineId>; PIPELINE_COUNT];
+
+#[derive(Default)]
+struct FragmentShaders {
+    shared: [Option<ShaderModuleId>; 2],
+    opaque: [Option<ShaderModuleId>; 2],
+}
+
+impl FragmentShaders {
+    fn create(
+        &mut self,
+        device: &mut dyn ExtensionDevice,
+        context: &RendererExtensionContext,
+        pass: PassKind,
+        capacity: Option<u32>,
+    ) -> gpui::Result<()> {
+        let entries = [Some(pass.entries()), pass.opaque_entries()];
+        for (slots, entries) in [&mut self.shared, &mut self.opaque].into_iter().zip(entries) {
+            if let Some(entries) = entries {
+                for (slot, entry) in slots.iter_mut().zip(entries) {
+                    let entry = fragment_entry(entry, capacity);
+                    *slot = Some(device.create_shader_module(&ShaderModuleDescriptor {
+                        label: Some(entry.clone()),
+                        binary: embedded_shader(context, ShaderStage::Fragment, &entry)?,
+                    })?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn destroy(&mut self, device: &mut dyn ExtensionDevice) -> gpui::Result<()> {
+        for slot in self.shared.iter_mut().chain(&mut self.opaque) {
+            if let Some(shader) = *slot {
+                device.destroy_shader_module(shader)?;
+                *slot = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn fragment_entry(entry: &str, capacity: Option<u32>) -> String {
+    capacity.map_or_else(|| entry.into(), |capacity| format!("{entry}_bindless_{capacity}"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -791,6 +834,14 @@ impl PassKind {
             Self::Albedo => ["fs_scene_albedo", "fs_voxel_albedo"],
         }
     }
+    fn opaque_entries(self) -> Option<[&'static str; 2]> {
+        match self {
+            Self::Color => Some(["fs_main_unmasked", "fs_voxel_unmasked"]),
+            Self::Hdr => Some(["fs_hdr_unmasked", "fs_voxel_unmasked"]),
+            Self::AttributesMrt => Some(["fs_scene_attributes_opaque", "fs_voxel_attributes_opaque"]),
+            _ => None,
+        }
+    }
     fn is_attribute(self) -> bool {
         matches!(self, Self::AttributesMrt | Self::Shadow)
             || {
@@ -806,22 +857,30 @@ fn create_pipeline(
     device: &mut dyn ExtensionDevice,
     resources: &RendererResources,
     context: &RendererExtensionContext,
-    mode: PipelineMode,
+    mode: AlphaMode,
     variant: usize,
     front_face: Option<gfx_core::FrontFace>,
     sampled: Option<&SampledPipelines>,
 ) -> gpui::Result<RenderPipelineId> {
     let voxel = variant != 0;
-    let fragment = if let Some(sampled) = sampled {
-        if voxel { sampled.voxel_fragment } else { sampled.fragment }
-    } else if voxel { resources.voxel_fragment_shader } else { resources.fragment_shader };
-    let entry = resources.pass.entries()[usize::from(voxel)];
-    let fragment_entry = if let Some(sampled) = sampled { format!("{entry}_bindless_{}", sampled.capacity) } else { entry.into() };
-    let (label, blend, depth_write) = match (mode, voxel) {
-        (PipelineMode::Opaque, false) => ("gpui_3d opaque pipeline", false, true),
-        (PipelineMode::Blend, false) => ("gpui_3d blended pipeline", true, false),
-        (PipelineMode::Opaque, true) => ("gpui_3d voxel opaque pipeline", false, true),
-        (PipelineMode::Blend, true) => ("gpui_3d voxel blended pipeline", true, false),
+    let fragments = sampled.map_or(&resources.fragments, |sampled| &sampled.fragments);
+    let shader_index = usize::from(voxel);
+    let no_cutout = mode == AlphaMode::Opaque
+        || (mode == AlphaMode::Blend && matches!(resources.pass, PassKind::Color | PassKind::Hdr));
+    let opaque_entries = no_cutout
+        .then(|| resources.pass.opaque_entries())
+        .flatten();
+    let (entries, modules) = opaque_entries.map_or(
+        (resources.pass.entries(), &fragments.shared),
+        |entries| (entries, &fragments.opaque),
+    );
+    let fragment = modules[shader_index];
+    let fragment_entry = fragment_entry(entries[shader_index], sampled.map(|table| table.capacity));
+    let blend = mode == AlphaMode::Blend;
+    let label = match mode {
+        AlphaMode::Opaque => "gpui_3d opaque pipeline",
+        AlphaMode::Mask => "gpui_3d masked pipeline",
+        AlphaMode::Blend => "gpui_3d blended pipeline",
     };
     Ok(device.create_render_pipeline(
         &RenderPipelineDescriptor {
@@ -873,8 +932,9 @@ fn create_pipeline(
             },
             depth_state: Some(DepthState {
                 compare: CompareFunction::LessEqual,
-                write_enabled: depth_write || resources.pass.is_attribute(),
-
+                // The separate attribute target keeps the closest surface
+                // for the screen-space resolve, including water and glass.
+                write_enabled: !blend || resources.pass.is_attribute(),
                 stencil: None,
             }),
         },

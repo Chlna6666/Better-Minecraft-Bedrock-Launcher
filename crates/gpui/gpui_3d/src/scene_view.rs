@@ -50,7 +50,7 @@ mod sidecar_surface;
 mod resources;
 mod scene;
 mod shadow;
-pub use effects::{FlipbookTexture, ScreenEffects};
+pub use effects::{FlipbookTexture, ScreenEffects, ScreenTransparency};
 mod uploads;
 mod volume_texture;
 /// A prepared scene and camera snapshot rendered as a GPUI layout element through Nova.
@@ -879,7 +879,7 @@ impl RendererExtension for SceneView {
         self.continuous_presentation
             || sidecar::frame_required(self)
             || self.screen_effects.is_some_and(|effects| {
-                effects.water || effects.clouds && effects.cloud_texture.is_some()
+                effects.uses_water_effects() || effects.clouds && effects.cloud_texture.is_some()
             })
     }
     fn renderer_type(&self) -> std::any::TypeId {

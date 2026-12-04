@@ -1,8 +1,8 @@
 //! Per-view attachments, material shadows and frame encoding.
-use super::super::{SceneView, resources::RendererResources, scene::SceneResources};
+use super::super::{SceneView, command_runs::DrawPhases, resources::RendererResources, scene::SceneResources};
 use super::renderer::pass;
 use super::{
-    ScreenEffects, SHADOW_CASCADE_COUNT,
+    ScreenEffects, ScreenTransparency, SHADOW_CASCADE_COUNT,
     light_tiles::LightTiles,
     froxel::FroxelVolume,
     targets::{Target, Targets, uniform},
@@ -195,12 +195,13 @@ struct EffectGraphKey {
 struct CaptureCommandKey {
     scene: u64,
     pipelines: [u64; 2],
+    transparency: ScreenTransparency,
 }
 
 #[derive(Default)]
 struct CaptureCommands {
     cached: Option<(CaptureCommandKey, [Arc<[RenderCommand]>; 2])>,
-    run_pipelines: Option<[u64; 2]>,
+    run_pipelines: Option<([u64; 2], ScreenTransparency)>,
     runs: [super::super::command_runs::GeneratedRunCache; 2],
 }
 
@@ -312,14 +313,17 @@ impl EffectScene {
                 .context("screen scene preparation")?;
         }
         if capture_changed {
+            let transparency = view.screen_effects.map_or_else(ScreenTransparency::default, |settings| settings.transparency);
             let key = CaptureCommandKey {
                 scene: self.scene.command_revision,
                 pipelines: [resources[0].pipeline_revision, resources[1].pipeline_revision],
+                transparency,
             };
             let compact_limit = super::super::command_runs::compact_limit(device);
-            if self.capture_commands.run_pipelines != Some(key.pipelines) {
+            let pipelines = (key.pipelines, transparency);
+            if self.capture_commands.run_pipelines != Some(pipelines) {
                 self.capture_commands.runs = Default::default();
-                self.capture_commands.run_pipelines = Some(key.pipelines);
+                self.capture_commands.run_pipelines = Some(pipelines);
             }
             let compact = if compact_limit > 1 && self.scene.generated_command_visibility().is_none()
                 && let Some(count) = self.scene.generated_singleton_command_count()
@@ -327,10 +331,15 @@ impl EffectScene {
                 let first = self.scene.first_blended_batch_index();
                 let mut published = Vec::with_capacity(2);
                 for (index, renderer) in resources.iter().enumerate() {
+                    let phases = if index == 1 && transparency == ScreenTransparency::AlphaBlend {
+                        DrawPhases::DepthWriting
+                    } else {
+                        DrawPhases::All
+                    };
                     if let Some(stream) = self.capture_commands.runs[index].refresh(
                         self.scene.command_revision, count, first, self.scene.native_command_delta(),
-                        self.scene.blend_only_command_change, compact_limit,
-                        |range, output| self.scene.append_offscreen_singleton_range(renderer, output, range),
+                        self.scene.blend_only_command_change, compact_limit, Some(&self.scene), phases,
+                        |range, output| self.scene.append_offscreen_singleton_range(renderer, output, range, transparency),
                     )? {
                         published.push(stream);
                     } else { break; }
@@ -342,18 +351,17 @@ impl EffectScene {
             } else {
             let commands = self.capture_commands.get_or_build(key, || {
                 let mut opaque = Vec::new();
-                self.scene.append_offscreen_steps(resources[0], true, &mut opaque)?;
+                self.scene.append_offscreen_steps(resources[0], true, &mut opaque, transparency)?;
                 let mut attributes = Vec::new();
-                self.scene.append_offscreen_steps(resources[1], true, &mut attributes)?;
+                self.scene.append_offscreen_steps(resources[1], true, &mut attributes, transparency)?;
                 // Group once per immutable topology, never on a camera-only
                 // capture. Keep the existing indirect blend suffix contract.
-                if local.backend_kind() == BackendKind::Vulkan {
-                    let first_blend = self.scene.first_blended_batch_index();
-                    if let Some(grouped) = super::super::renderer::group_indirect_commands(&opaque, first_blend) {
-                        opaque = grouped;
-                    }
-                    if let Some(grouped) = super::super::renderer::group_indirect_commands(&attributes, first_blend) {
-                        attributes = grouped;
+                let first_blend = self.scene.first_blended_batch_index();
+                for commands in [&mut opaque, &mut attributes] {
+                    if let Some(grouped) = super::super::renderer::group_indirect_commands(
+                        commands, first_blend, self.scene.generated_singleton_command_count().map(|_| &self.scene),
+                    ) {
+                        *commands = grouped;
                     }
                 }
                 Ok([opaque.into(), attributes.into()])
@@ -376,6 +384,11 @@ impl EffectScene {
                 opaque,
                 true,
             );
+            // The sky resolve consumes total coverage from HDR alpha.
+            opaque_plan.color_load_op = LoadOp::Clear(ClearColor {
+                alpha: 0.,
+                ..ClearColor::default()
+            });
             opaque_plan.sampled_table = sampled_table;
             opaque_plan.run_plan = opaque_runs;
             passes.push(opaque_plan);
@@ -915,7 +928,7 @@ impl EffectScene {
                 [32., 8., ssr_hiz_levels as f32, time],
                 [
                     f32::from(settings.reflections),
-                    f32::from(settings.water),
+                    f32::from(settings.uses_water_effects()),
                     f32::from(settings.volumetric_fog),
                     f32::from(settings.clouds && settings.cloud_texture.is_some()),
                 ],
@@ -929,7 +942,7 @@ impl EffectScene {
                     settings.world_origin.x,
                     settings.world_origin.y,
                     settings.world_origin.z,
-                    0.,
+                    f32::from(settings.transparency == ScreenTransparency::AlphaBlend),
                 ],
                 [
                     f64::from(bounds.origin.x) as f32,
@@ -1188,7 +1201,7 @@ mod capture_command_tests {
     #[test]
     fn effects_capture_commands_reuse_arcs_until_geometry_or_pipeline_changes() {
         let mut cache = CaptureCommands::default();
-        let first = CaptureCommandKey { scene: 1, pipelines: [2, 3] };
+        let first = CaptureCommandKey { scene: 1, pipelines: [2, 3], transparency: ScreenTransparency::Transmission };
         let build = || -> gpui::Result<[Arc<[RenderCommand]>; 2]> { Ok(std::array::from_fn(|_| Arc::from([RenderCommand::Draw(DrawCommand {
             pipeline: RenderPipelineId::from_parts(1, 1),
             bind_groups: bind_group_list([BindGroupId::from_parts(1, 1)]),

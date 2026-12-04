@@ -113,5 +113,6 @@ pub use scene::{EvaluatedScene, LodLevel, Node, NodeError, NodeId, Occluder, Sce
 pub use scene_view::{
     DistanceFog, FlipbookTexture, ProjectionRegion, SceneView, SceneViewConfigError,
     SceneViewRaycastError, SceneViewRaycastScratch, SceneViewTextureError, ScreenEffects,
+    ScreenTransparency,
     VoxelDisplay, VoxelIllumination, VoxelShading, VoxelShadingError,
 };

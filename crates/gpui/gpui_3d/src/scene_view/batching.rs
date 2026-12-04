@@ -20,6 +20,7 @@ enum BatchKey {
         page: u64,
         size_class: u32,
         raster: u8,
+        masked: bool,
     },
     Singleton {
         material: u64,
@@ -335,6 +336,7 @@ fn batch_key_with_bank(
         page: resource.expect("quad resource was found").vertices.raw(),
         size_class,
         raster,
+        masked: draw.material.alpha_mode == AlphaMode::Mask,
     }
 }
 
@@ -447,6 +449,19 @@ mod tests {
             procedural_quads: true,
             allocation: None,
         }
+    }
+
+    #[test]
+    fn cutouts_and_opaques_cannot_share_a_quad_batch() {
+        let (scene, _) = fixture();
+        let mut draws = prepare(&scene);
+        draws.truncate(2);
+        Arc::make_mut(&mut draws[1].material).alpha_mode = AlphaMode::Mask;
+        let mesh = &draws[0].mesh;
+        let meshes = HashMap::from([(mesh_key(&draws[0], true), mock_quad_resources(mesh))]);
+        let batches = group_voxel_batches_from_meshes(&mut draws, &meshes);
+        assert_eq!(batches.len(), 2);
+        assert!(batches.iter().all(|batch| batch.instance_count == 1));
     }
 
     #[test]

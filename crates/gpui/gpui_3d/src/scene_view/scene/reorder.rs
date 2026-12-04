@@ -1,4 +1,4 @@
-//! Reorders transparent bindings while keeping GPU tables and argument addresses resident.
+//! Encodes instance records for resident geometry.
 
 use super::*;
 use crate::scene_view::gpu::encode_instance_records;
@@ -8,72 +8,6 @@ use crate::scene_view::gpu::encode_instance_records;
 mod native_tests;
 
 impl SceneResources {
-    /// Retained for native test coverage of the transparent-reorder helper.
-    /// The production GPU-culling path keeps the blended tail in its
-    /// camera-independent candidate order and renders it through
-    /// `blend_order`, so tables are never permuted for transparency anymore.
-    #[cfg(test)]
-    pub(super) fn sync_reordered_blends(&mut self, start: usize) -> gpui::Result<()> {
-        let first_batch = self
-            .batches
-            .partition_point(|batch| batch.first_instance < start);
-        let order = self.prepared.blended_order();
-        let end = first_batch + order.len();
-        if self.draw_resources.len() != end
-            || self.draw_resource_keys.len() != end
-            || self.draw_addresses.len() != end
-            || self.prepared.draws.len() - start != order.len()
-        {
-            return Err(anyhow!(
-                "GPUI 3D transparent order does not match resident bindings"
-            ));
-        }
-        crate::prepare::apply_order(
-            &mut self.draw_resources[first_batch..],
-            order,
-            &mut self.reorder_positions,
-        );
-        crate::prepare::apply_order(
-            &mut self.draw_resource_keys[first_batch..],
-            order,
-            &mut self.reorder_positions,
-        );
-        // Positional fast-path source IDs must follow precisely the same
-        // permutation as the associated BindGroups and Page metadata.
-        if self.draw_resource_sources.len() == end {
-            crate::prepare::apply_order(
-                &mut self.draw_resource_sources[first_batch..],
-                order,
-                &mut self.reorder_positions,
-            );
-        }
-        if self.native_command_sources.len() == end {
-            crate::prepare::apply_order(
-                &mut self.native_command_sources[first_batch..],
-                order,
-                &mut self.reorder_positions,
-            );
-        }
-        // The Generated Mapping source belongs to the same drawable as its
-        // BindGroup. Keep them together during camera-only blended sorting.
-        if self.generated_batch_sources.len() == end {
-            crate::prepare::apply_order(
-                &mut self.generated_batch_sources[first_batch..],
-                order,
-                &mut self.reorder_positions,
-            );
-        }
-        // A pending Page mapping was assembled for the former logical order.
-        // Any later direct sync must rebuild it after this permutation.
-        self.generated_pending_groups = None;
-        crate::prepare::apply_order(
-            &mut self.draw_addresses[first_batch..],
-            order,
-            &mut self.reorder_positions,
-        );
-        Ok(())
-    }
-
     pub(super) fn encode_draw_instances(
         &self,
         draws: &[PreparedDraw],

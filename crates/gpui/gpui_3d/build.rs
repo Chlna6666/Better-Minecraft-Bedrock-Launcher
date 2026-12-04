@@ -94,7 +94,7 @@ fn main() {
             concat!(include_str!("src/pbr.wgsl"), "\n", include_str!("src/scene_view.wgsl")),
             &[("albedo_texture", "albedo_index"), ("normal_map_texture", "normal_index"),
                 ("occlusion_texture", "occlusion_index"), ("metallic_roughness_texture", "metallic_roughness_index")],
-            &["fs_main", "fs_hdr", "fs_scene_surface", "fs_scene_albedo", "fs_scene_attributes_mrt", "fs_scene_shadow"],
+            &["fs_main", "fs_main_unmasked", "fs_hdr", "fs_hdr_unmasked", "fs_scene_attributes_opaque", "fs_scene_surface", "fs_scene_albedo", "fs_scene_attributes_mrt", "fs_scene_shadow"],
             capacity,
         ))
         .shader(sampled_table_variant(
@@ -102,7 +102,7 @@ fn main() {
                 include_str!("src/scene_view/voxel_lighting.wgsl")),
             &[("albedo_texture", "albedo_index"), ("normal_texture", "normal_index"),
                 ("material_texture", "metallic_roughness_index")],
-            &["fs_voxel", "fs_voxel_capture", "fs_voxel_surface", "fs_voxel_albedo", "fs_voxel_attributes_mrt", "fs_voxel_shadow"],
+            &["fs_voxel", "fs_voxel_unmasked", "fs_voxel_capture", "fs_voxel_attributes_opaque", "fs_voxel_surface", "fs_voxel_albedo", "fs_voxel_attributes_mrt", "fs_voxel_shadow"],
             capacity,
         ));
         }
@@ -203,7 +203,8 @@ fn main() {
                 // The scene-view shader uses the `instance_id` attribute, which MSL 1.2 adds.
                 .msl_version(MslVersion::V1_2)
                 .entry("vs_main", ShaderStage::Vertex)
-                .entry("fs_main", ShaderStage::Fragment),
+                .entry("fs_main", ShaderStage::Fragment)
+                .entry("fs_main_unmasked", ShaderStage::Fragment),
         )
         .shader(
             Shader::new("scene_attributes")
@@ -213,6 +214,8 @@ fn main() {
                     include_str!("src/scene_view.wgsl")
                 ))
                 .entry("fs_hdr", ShaderStage::Fragment)
+                .entry("fs_hdr_unmasked", ShaderStage::Fragment)
+                .entry("fs_scene_attributes_opaque", ShaderStage::Fragment)
                 .entry("fs_scene_surface", ShaderStage::Fragment)
                 .entry("fs_scene_albedo", ShaderStage::Fragment)
                 .entry("fs_scene_attributes_mrt", ShaderStage::Fragment)
@@ -284,7 +287,8 @@ fn main() {
                 .entry("vs_voxel", ShaderStage::Vertex)
                 .entry("vs_voxel_gpu", ShaderStage::Vertex)
                 .entry("vs_generated_voxel", ShaderStage::Vertex)
-                .entry("fs_voxel", ShaderStage::Fragment),
+                .entry("fs_voxel", ShaderStage::Fragment)
+                .entry("fs_voxel_unmasked", ShaderStage::Fragment),
         )
         .shader(
             Shader::new("voxel_attributes")
@@ -296,6 +300,7 @@ fn main() {
                     include_str!("src/scene_view/voxel_lighting.wgsl")
                 ))
                 .entry("fs_voxel_capture", ShaderStage::Fragment)
+                .entry("fs_voxel_attributes_opaque", ShaderStage::Fragment)
                 .entry("fs_voxel_surface", ShaderStage::Fragment)
                 .entry("fs_voxel_albedo", ShaderStage::Fragment)
                 .entry("fs_voxel_attributes_mrt", ShaderStage::Fragment)
@@ -321,7 +326,8 @@ fn main() {
                 ))
                 .msl_version(MslVersion::V1_2)
                 .entry("vs_scene", ShaderStage::Vertex)
-                .entry("fs_scene", ShaderStage::Fragment),
+                .entry("fs_scene", ShaderStage::Fragment)
+                .entry("fs_scene_unmasked", ShaderStage::Fragment),
         )
         .shader(
             Shader::new("offscreen_post")

@@ -244,9 +244,7 @@ fn encode_unlit_display_rgb(value: vec3<f32>) -> vec3<f32> {
     return select(low, high, rgb > vec3<f32>(0.0031308));
 }
 
-fn scene_fragment(input: VertexOutput,hdr:bool) -> vec4<f32> {
-    let draw_params = draws[input.draw_index];
-    if(hdr && draw_params.alpha_mode==ALPHA_MODE_BLEND && (draw_params.texture_flags&192u)!=0u){discard;}
+fn scene_color(input: VertexOutput, draw_params: DrawParams) -> vec4<f32> {
     var base_color = draw_params.base_color * input.vertex_color;
     if ((draw_params.texture_flags & TEXTURE_FLAG_ALBEDO) != 0u
         && (draw_params.texture_flags & TEXTURE_FLAG_UV) != 0u) {
@@ -256,6 +254,10 @@ fn scene_fragment(input: VertexOutput,hdr:bool) -> vec4<f32> {
         // one arbitrary texel; keep them on their authored colors instead.
         base_color *= textureSample(albedo_texture, material_sampler, vec2<f32>(0.5, 0.5));
     }
+    return base_color;
+}
+
+fn shade_scene(input: VertexOutput, draw_params: DrawParams, base_color: vec4<f32>, hdr: bool) -> vec4<f32> {
     let alpha = clamp(base_color.a, 0.0, 1.0);
     let alpha_mode = draw_params.alpha_mode;
     var edge_coverage = 1.0;
@@ -269,9 +271,6 @@ fn scene_fragment(input: VertexOutput,hdr:bool) -> vec4<f32> {
             input.barycentrics,
             input.edge_mask,
         );
-    }
-    if (alpha_mode == ALPHA_MODE_MASK && alpha < draw_params.alpha_cutoff) {
-        discard;
     }
 
     if (draw_params.shading_model == SHADING_MODEL_UNLIT) {
@@ -398,12 +397,32 @@ fn apply_fog(color: vec3<f32>, world_position: vec3<f32>) -> vec3<f32> {
         / max(frame.fog_range.y - frame.fog_range.x, 0.0001), 0.0, 1.0) * frame.fog_color.a;
     return mix(color, frame.fog_color.rgb, amount);
 }
+fn scene_fragment(input:VertexOutput,hdr:bool)->vec4<f32>{
+    let draw=draws[input.draw_index];
+    if(hdr && draw.alpha_mode==ALPHA_MODE_BLEND && (draw.texture_flags&192u)!=0u){discard;}
+    let color=scene_color(input,draw);
+    if(draw.alpha_mode==ALPHA_MODE_MASK && clamp(color.a,0.0,1.0)<draw.alpha_cutoff){discard;}
+    return shade_scene(input,draw,color,hdr);
+}
+@fragment fn fs_main_unmasked(input:VertexOutput)->@location(0) vec4<f32>{
+    let draw=draws[input.draw_index];
+    return shade_scene(input,draw,scene_color(input,draw),false);
+}
+@fragment fn fs_hdr_unmasked(input:VertexOutput)->@location(0) vec4<f32>{
+    let draw=draws[input.draw_index];
+    return shade_scene(input,draw,scene_color(input,draw),true);
+}
 @fragment fn fs_main(input:VertexOutput)->@location(0) vec4<f32>{return scene_fragment(input,false);}
 @fragment fn fs_hdr(input:VertexOutput)->@location(0) vec4<f32>{return scene_fragment(input,true);}
-fn scene_base(input:VertexOutput)->vec4<f32>{
-    let draw=draws[input.draw_index];var color=draw.base_color*input.vertex_color;
+fn scene_attribute_color(input:VertexOutput,draw:DrawParams)->vec4<f32>{
+    var color=draw.base_color*input.vertex_color;
     if((draw.texture_flags&1u)!=0u){var texel=textureSample(albedo_texture,material_sampler,input.uv);if((draw.texture_flags&64u)!=0u && frame.shadow_settings.w>2.5){texel=vec4<f32>(1.0,1.0,1.0,texel.a);}color*=texel;}
-    if(draw.alpha_mode==ALPHA_MODE_MASK && color.a<draw.alpha_cutoff || color.a<0.001){discard;}
+    return color;
+}
+fn scene_base(input:VertexOutput)->vec4<f32>{
+    let draw=draws[input.draw_index];
+    let color=scene_attribute_color(input,draw);
+    if((draw.alpha_mode==ALPHA_MODE_MASK && clamp(color.a,0.0,1.0)<draw.alpha_cutoff) || (draw.alpha_mode==ALPHA_MODE_BLEND && color.a<0.001)){discard;}
     return color;
 }
 fn oct_normal(n:vec3<f32>)->vec2<f32>{let p=n/(abs(n.x)+abs(n.y)+abs(n.z));return select(p.xy,(vec2<f32>(1.0)-abs(p.yx))*select(vec2<f32>(-1.0),vec2<f32>(1.0),p.xy>=vec2<f32>(0.0)),p.z<0.0);}
@@ -424,9 +443,7 @@ struct SceneAttributeTargets {
     @location(0) surface:vec4<f32>,
     @location(1) albedo:vec4<f32>,
 };
-@fragment fn fs_scene_attributes_mrt(input:VertexOutput)->SceneAttributeTargets {
-    let color=scene_base(input);
-    let draw=draws[input.draw_index];
+fn scene_attributes(input:VertexOutput,draw:DrawParams,color:vec4<f32>)->SceneAttributeTargets {
     var n=normalize(input.world_normal);
     if(draw.normal_mapping_enabled!=0u){n=apply_normal_map(input,n,draw);}
     var roughness=draw.roughness;var metallic=draw.metallic;
@@ -442,6 +459,13 @@ struct SceneAttributeTargets {
     let surface=vec4<f32>(oct_normal(n),clamp(roughness,0.06,1.0),
         select(kind,-1.0,draw.shading_model==SHADING_MODEL_UNLIT && !blended));
     return SceneAttributeTargets(surface,vec4<f32>(color.rgb,clamp(color.a,0.0,1.0)));
+}
+@fragment fn fs_scene_attributes_mrt(input:VertexOutput)->SceneAttributeTargets {
+    return scene_attributes(input,draws[input.draw_index],scene_base(input));
+}
+@fragment fn fs_scene_attributes_opaque(input:VertexOutput)->SceneAttributeTargets {
+    let draw=draws[input.draw_index];
+    return scene_attributes(input,draw,scene_attribute_color(input,draw));
 }
 @fragment fn fs_scene_shadow(input:VertexOutput)->@location(0) vec4<f32>{
     let draw=draws[input.draw_index];

@@ -403,9 +403,14 @@ fn fog_volume(direction:vec3<f32>,distance_limit:f32)->vec4<f32>{
 fn display_color(color:vec3<f32>)->vec3<f32>{let c=max(color*frame.options.x,vec3<f32>(0.0));let mapped=clamp((c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14),vec3<f32>(0.0),vec3<f32>(1.0));return select(mapped*12.92,1.055*pow(mapped,vec3<f32>(1.0/2.4))-0.055,mapped>vec3<f32>(0.0031308));}
 fn effects_shade(input:ScreenOutput)->vec4<f32>{
     let uv=input.uv;let at=pixel(uv);let depth=textureLoad(surface_depth,at,0).r;let p=world(select(uv,sampled_uv(at),depth<1.0),min(depth,0.99999));let plane=cross(dpdx(p),dpdy(p));let plane_length=length(plane);let covered=select(0.0,1.0,depth<1.0);let continuous_coverage=abs(dpdx(covered))+abs(dpdy(covered))==0.0;let receiver_normal=plane/max(plane_length,0.000001);let footprint=max(length(dpdx(p).xz),length(dpdy(p).xz));let ray=normalize(p-frame.eye.xyz);var color=vec3<f32>(0.0);var distance_limit=4096.0;
-    if(depth>=1.0){color=atmosphere(ray);}
+    let layers=textureSampleLevel(scene,linear_sampler,uv,0.0);
+    if(depth>=1.0){
+        // Resolved alpha includes opaque MSAA coverage and any blended
+        // layers. Sample zero can be clear at a partly covered edge.
+        color=layers.rgb+atmosphere(ray)*(1.0-clamp(layers.a,0.0,1.0));
+    }
     if(depth<1.0){distance_limit=length(p-frame.eye.xyz);let material=textureLoad(surfaces,at,0);var n=normal(material.xy);var albedo=load_material_albedo(at);let v=-ray;
-        if(material.w<0.0){color=textureSampleLevel(scene,linear_sampler,uv,0.0).rgb;}else{
+        if(material.w<0.0){color=layers.rgb;}else{
         let water=material.w>=2.0 && material.w<4.0;let glass=material.w>=4.0 && material.w<6.0;let blended=material.w>=6.0;let metallic=select(select(clamp(material.w,0.0,1.0),clamp(material.w-6.0,0.0,1.0),blended),0.0,water||glass);let coverage=select(1.0,albedo.a,blended);var roughness=material.z;
         let geometric=n;
         if(water && frame.flags.y>0.5){n=water_normal(p,n,footprint);roughness=0.08;
@@ -427,7 +432,7 @@ fn effects_shade(input:ScreenOutput)->vec4<f32>{
             let receiver=select(geometric,receiver_normal,continuous_coverage && plane_length>0.000001);
             visibility=shadow_visibility(p,receiver)*cloud_visibility(p);
         }
-        color=textureSampleLevel(scene,linear_sampler,uv,0.0).rgb;
+        color=layers.rgb;
         if(water||glass){
             let refracted=refraction_uv(uv,p,ray,n,depth,water);let behind_depth=textureLoad(opaque_depth,pixel(refracted),0).r;var behind=textureSampleLevel(scene,linear_sampler,refracted,0.0).rgb;
             let miss=behind_depth>=1.0;
@@ -452,6 +457,9 @@ fn effects_shade(input:ScreenOutput)->vec4<f32>{
             let direction=normalize(mix(reflected,n,roughness*roughness));var environment=atmosphere(direction);if(roughness<0.5){environment=sky(direction);}let reflection=mix(environment,hit.rgb,hit.a);
             let f0=select(mix(vec3<f32>(0.04),albedo.rgb,metallic),vec3<f32>(0.02),water);let fresnel=environment_reflectance(max(dot(n,v),0.0),roughness,metallic,f0);color=mix(color,reflection,clamp(fresnel,vec3<f32>(0.0),vec3<f32>(1.0))*coverage*frame.flags.x);}
     }
+    }
+    if(depth<1.0 && frame.origin.w>0.5 && layers.a<1.0){
+        color+=atmosphere(ray)*(1.0-layers.a);
     }
     let clouds=cloud_volume(frame.eye.xyz,ray,distance_limit);color=color*clouds.a+clouds.rgb;
     let fog=fog_volume(ray,distance_limit);color=color*fog.a+fog.rgb;

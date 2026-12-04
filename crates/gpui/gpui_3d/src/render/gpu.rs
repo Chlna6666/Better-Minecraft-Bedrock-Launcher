@@ -1189,10 +1189,10 @@ impl GpuState {
             .ok_or_else(|| RenderError::Preparation("mesh GPU resources are missing".into()))?;
         let instance_count = key.instance_count;
         let pipelines = self.pipelines()?;
-        let scene_pipeline = if material.alpha_mode == AlphaMode::Blend {
-            pipelines.blended_pipeline
-        } else {
-            pipelines.opaque_pipeline
+        let scene_pipeline = match material.alpha_mode {
+            AlphaMode::Opaque => pipelines.opaque_pipeline,
+            AlphaMode::Mask => pipelines.masked_pipeline,
+            AlphaMode::Blend => pipelines.blended_pipeline,
         };
         let index_count = part.index_count();
         Ok(BatchSteps {
@@ -2170,6 +2170,7 @@ struct Pipelines {
     bloom_pass: RenderPassId,
     shadow_pipeline: RenderPipelineId,
     opaque_pipeline: RenderPipelineId,
+    masked_pipeline: RenderPipelineId,
     blended_pipeline: RenderPipelineId,
     post_pipeline: RenderPipelineId,
     bloom_pipeline: RenderPipelineId,
@@ -2423,6 +2424,9 @@ impl Pipelines {
         let scene_fragment_shader =
             shader_module(device, backend, "fs_scene", ShaderStage::Fragment)?;
         scratch.shaders.push(scene_fragment_shader);
+        let unmasked_fragment_shader =
+            shader_module(device, backend, "fs_scene_unmasked", ShaderStage::Fragment)?;
+        scratch.shaders.push(unmasked_fragment_shader);
         let post_vertex_shader = shader_module(device, backend, "vs_post", ShaderStage::Vertex)?;
         scratch.shaders.push(post_vertex_shader);
         let post_fragment_shader =
@@ -2552,6 +2556,25 @@ impl Pipelines {
             "gpui_3d offscreen opaque pipeline",
             scene_vertex_shader,
             "vs_scene",
+            unmasked_fragment_shader,
+            "fs_scene_unmasked",
+            scene_pass,
+            scene_pipeline_layout,
+            SCENE_COLOR_FORMAT,
+            BlendMode::Replace,
+            Some(DepthState {
+                compare: CompareFunction::LessEqual,
+                write_enabled: true,
+
+                stencil: None,
+            }),
+        )?;
+        scratch.pipelines.push(opaque_pipeline);
+        let masked_pipeline = create_pipeline(
+            device,
+            "gpui_3d offscreen masked pipeline",
+            scene_vertex_shader,
+            "vs_scene",
             scene_fragment_shader,
             "fs_scene",
             scene_pass,
@@ -2565,14 +2588,14 @@ impl Pipelines {
                 stencil: None,
             }),
         )?;
-        scratch.pipelines.push(opaque_pipeline);
+        scratch.pipelines.push(masked_pipeline);
         let blended_pipeline = create_pipeline(
             device,
             "gpui_3d offscreen blended pipeline",
             scene_vertex_shader,
             "vs_scene",
-            scene_fragment_shader,
-            "fs_scene",
+            unmasked_fragment_shader,
+            "fs_scene_unmasked",
             scene_pass,
             scene_pipeline_layout,
             SCENE_COLOR_FORMAT,
@@ -2670,6 +2693,7 @@ impl Pipelines {
             bloom_pass,
             shadow_pipeline,
             opaque_pipeline,
+            masked_pipeline,
             blended_pipeline,
             post_pipeline,
             bloom_pipeline,
@@ -2688,6 +2712,7 @@ impl Pipelines {
                 shadow_fragment_shader,
                 scene_vertex_shader,
                 scene_fragment_shader,
+                unmasked_fragment_shader,
                 post_vertex_shader,
                 post_fragment_shader,
                 bloom_vertex_shader,
@@ -2701,6 +2726,7 @@ impl Pipelines {
     fn destroy<D: Device + ?Sized>(self, device: &mut D) -> Result<(), RenderError> {
         device.destroy_render_pipeline(self.shadow_pipeline)?;
         device.destroy_render_pipeline(self.opaque_pipeline)?;
+        device.destroy_render_pipeline(self.masked_pipeline)?;
         device.destroy_render_pipeline(self.blended_pipeline)?;
         device.destroy_render_pipeline(self.post_pipeline)?;
         device.destroy_render_pipeline(self.bloom_pipeline)?;

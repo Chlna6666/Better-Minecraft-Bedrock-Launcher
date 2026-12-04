@@ -1,6 +1,7 @@
 //! Producer-owned compressed generated draw streams. StructuralDrawDelta is
 //! expressed in canonical logical slots; preserve opaque runs directly and
 //! rebuild only edited ranges and the camera-sorted transparent suffix.
+use super::scene::SceneResources;
 use crate::prepare::StructuralDrawDelta;
 use gfx_core::{BindGroupList, DrawIndirectCommand, DrawRunPlan, RenderCommand, RenderPipelineId};
 use std::{collections::HashMap, ops::Range, sync::Arc};
@@ -33,11 +34,19 @@ pub(super) struct PublishedRuns {
     pub plan: Arc<DrawRunPlan>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum DrawPhases {
+    #[default]
+    All,
+    DepthWriting,
+}
+
 #[derive(Default)]
 pub(super) struct GeneratedRunCache {
     revision: Option<u64>,
     count: usize,
     opaque_count: usize,
+    phases: DrawPhases,
     limit: u32,
     opaque: Vec<Run>,
     published: Option<PublishedRuns>,
@@ -166,9 +175,11 @@ fn splice(
     Ok(Some(runs))
 }
 
-/// Match the flat renderer's stable first-seen pipeline/binding ordering,
-/// but visit only run representatives. The blend suffix is never reordered.
-fn grouped_runs(opaque: &[Run], blend: Vec<Run>, limit: u32) -> Vec<Run> {
+/// Group by pipeline and binding using only run representatives.
+/// The blend suffix keeps its camera order.
+fn grouped_runs(
+    opaque: &[Run], blend: Vec<Run>, limit: u32, order: Option<&SceneResources>,
+) -> Vec<Run> {
     let mut pipeline_slots = HashMap::<RenderPipelineId, usize>::new();
     let mut pipelines = Vec::<Vec<usize>>::new();
     let mut group_slots = HashMap::<(RenderPipelineId, BindGroupList), usize>::new();
@@ -189,8 +200,17 @@ fn grouped_runs(opaque: &[Run], blend: Vec<Run>, limit: u32) -> Vec<Run> {
         });
         append(&mut groups[gi], run.clone(), limit);
     }
-    // Match the uncompressed path when grouping provides no draw reuse.
-    if groups.len() == opaque.len() && opaque.iter().all(|run| run.len == 1) {
+    if let Some(scene) = order {
+        let rank = |group: usize| scene.opaque_batch_rank(groups[group][0].start());
+        for groups in &mut pipelines {
+            groups.sort_by_cached_key(|&group| rank(group));
+        }
+        pipelines.sort_by_cached_key(|groups| rank(groups[0]));
+    }
+    // Match the flat path when grouping has no effect.
+    if groups.len() == opaque.len() && opaque.iter().all(|run| run.len == 1)
+        && (order.is_none() || pipelines.iter().flatten().copied().eq(0..groups.len()))
+    {
         let mut result = opaque.to_vec();
         result.extend(blend);
         return result;
@@ -211,12 +231,13 @@ impl GeneratedRunCache {
     pub(super) fn refresh(
         &mut self, revision: u64, count: usize, first_blend: Option<usize>,
         delta: Option<&StructuralDrawDelta>, blend_only: bool, limit: u32,
+        order: Option<&SceneResources>, phases: DrawPhases,
         mut build: impl FnMut(Range<usize>, &mut Vec<RenderCommand>) -> gpui::Result<()>,
     ) -> gpui::Result<Option<PublishedRuns>> {
         let opaque_count = first_blend.unwrap_or(count);
         if limit < 2 || opaque_count > count { return Ok(None); }
         if self.revision == Some(revision) && self.limit == limit
-            && self.count == count && self.opaque_count == opaque_count
+            && self.count == count && self.opaque_count == opaque_count && self.phases == phases
         { return Ok(self.published.clone()); }
         let mut scratch = Vec::with_capacity(BUILD_CHUNK.min(count));
         let sequential = self.revision.is_some_and(|old| old.wrapping_add(1) == revision)
@@ -238,11 +259,13 @@ impl GeneratedRunCache {
         }
         let opaque = opaque.expect("validated canonical runs");
         let mut blend = Vec::new();
-        if !build_range(opaque_count..count, false, limit, &mut blend, &mut scratch, &mut build)? {
+        if phases == DrawPhases::All
+            && !build_range(opaque_count..count, false, limit, &mut blend, &mut scratch, &mut build)?
+        {
             *self = Self::default();
             return Ok(None);
         }
-        let runs = grouped_runs(&opaque, blend, limit);
+        let runs = grouped_runs(&opaque, blend, limit, order);
         let mut commands = Vec::with_capacity(runs.len());
         let mut lengths = Vec::with_capacity(runs.len());
         for run in runs {
@@ -255,6 +278,7 @@ impl GeneratedRunCache {
         self.revision = Some(revision);
         self.count = count;
         self.opaque_count = opaque_count;
+        self.phases = phases;
         self.limit = limit;
         self.opaque = opaque;
         self.published = Some(published.clone());
@@ -325,14 +349,14 @@ mod tests {
     #[test]
     fn structural_insert_reuses_survivor_runs_and_builds_only_edited_draws() {
         let mut cache = GeneratedRunCache::default();
-        let old = cache.refresh(1, 10000, None, None, false, 1024,
+        let old = cache.refresh(1, 10000, None, None, false, 1024, None, DrawPhases::All,
             |range, output| { output.extend(range.map(|slot| draw(slot, 1))); Ok(()) })
             .unwrap().unwrap();
         assert_eq!(old.commands.len(), 10);
         let delta = StructuralDrawDelta { previous_count: 10000,
             edits: vec![StructuralDrawEdit { old: 5000..5000, new: 5000..5003 }] };
         let mut built = 0;
-        let next = cache.refresh(2, 10003, None, Some(&delta), false, 1024,
+        let next = cache.refresh(2, 10003, None, Some(&delta), false, 1024, None, DrawPhases::All,
             |range, output| { built += range.len(); output.extend(range.map(|slot| draw(slot, 2))); Ok(()) })
             .unwrap().unwrap();
         assert_eq!(built, 3);
@@ -346,12 +370,39 @@ mod tests {
     }
 
     #[test]
+    fn depth_writing_stream_skips_blends_and_splices_opaque_edits() {
+        let mut cache = GeneratedRunCache::default();
+        let old = cache
+            .refresh(1, 8, Some(4), None, false, 64, None, DrawPhases::DepthWriting,
+                |range, output| {
+                    assert_eq!(range, 0..4);
+                    output.extend(range.map(|slot| draw(slot, 1)));
+                    Ok(())
+                })
+            .unwrap().unwrap();
+        assert_eq!(old.plan.logical_draw_count(), 4);
+        let delta = StructuralDrawDelta {
+            previous_count: 8,
+            edits: vec![StructuralDrawEdit { old: 2..2, new: 2..3 }],
+        };
+        let next = cache
+            .refresh(2, 9, Some(5), Some(&delta), false, 64, None, DrawPhases::DepthWriting,
+                |range, output| {
+                    assert_eq!(range, 2..3);
+                    output.extend(range.map(|slot| draw(slot, 2)));
+                    Ok(())
+                })
+            .unwrap().unwrap();
+        assert_eq!(next.plan.logical_draw_count(), 5);
+    }
+
+    #[test]
     fn blend_only_preserves_camera_order_and_does_not_visit_opaque_draws() {
         let mut cache = GeneratedRunCache::default();
-        cache.refresh(1, 104, Some(100), None, false, 64, |range, output| {
+        cache.refresh(1, 104, Some(100), None, false, 64, None, DrawPhases::All, |range, output| {
             output.extend(range.map(|slot| draw(slot, 1))); Ok(())
         }).unwrap();
-        let next = cache.refresh(2, 104, Some(100), None, true, 64, |range, output| {
+        let next = cache.refresh(2, 104, Some(100), None, true, 64, None, DrawPhases::All, |range, output| {
             assert_eq!(range, 100..104);
             output.extend([103, 101, 102, 100].map(|slot| draw(slot, 2))); Ok(())
         }).unwrap().unwrap();

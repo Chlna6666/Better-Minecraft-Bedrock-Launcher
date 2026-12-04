@@ -609,6 +609,7 @@ pub(super) fn same_capture(a: &SceneView, b: &SceneView) -> bool {
         && a.projection_region == b.projection_region
         && a.inset_max_pixels == b.inset_max_pixels
         && a.inset_fraction == b.inset_fraction
+        && a.screen_effects.map(|s| s.transparency) == b.screen_effects.map(|s| s.transparency)
         && a.screen_effects.is_some_and(|s| s.has_water_animation())
             == b.screen_effects.is_some_and(|s| s.has_water_animation())
 }

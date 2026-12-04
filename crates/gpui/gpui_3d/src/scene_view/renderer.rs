@@ -187,6 +187,7 @@ impl CachedCommands {
         draw_count: Option<usize>,
         blended_batch_start: Option<usize>,
         delta: Option<&StructuralDrawDelta>,
+        order: Option<&SceneResources>,
         build: impl FnOnce(&mut Vec<RenderCommand>) -> gpui::Result<()>,
         build_range: impl FnMut(std::ops::Range<usize>, &mut Vec<RenderCommand>) -> gpui::Result<()>,
     ) -> gpui::Result<(Arc<[RenderCommand]>, OffscreenCommandTraits)> {
@@ -203,6 +204,7 @@ impl CachedCommands {
             draw_count,
             blended_batch_start,
             delta,
+            order,
             build,
             build_range,
         )?;
@@ -325,6 +327,7 @@ impl CachedCommands {
         &mut self,
         revision: u64,
         blended_batch_start: Option<usize>,
+        order: Option<&SceneResources>,
         build: impl FnOnce(&mut Vec<RenderCommand>) -> gpui::Result<()>,
     ) -> gpui::Result<()> {
         if self.revision == Some(revision) {
@@ -334,7 +337,7 @@ impl CachedCommands {
         // Failed pipeline resolution must leave the prior cache intact.
         let mut next = Vec::new();
         build(&mut next)?;
-        let grouped = group_indirect_commands(&next, blended_batch_start).map(Arc::from);
+        let grouped = group_indirect_commands(&next, blended_batch_start, order).map(Arc::from);
         self.commands = next;
         self.grouped = grouped;
         self.generated_draw_count = None;
@@ -351,6 +354,7 @@ impl CachedCommands {
         draw_count: Option<usize>,
         blended_batch_start: Option<usize>,
         delta: Option<&StructuralDrawDelta>,
+        order: Option<&SceneResources>,
         build: impl FnOnce(&mut Vec<RenderCommand>) -> gpui::Result<()>,
         mut build_range: impl FnMut(std::ops::Range<usize>, &mut Vec<RenderCommand>) -> gpui::Result<()>,
     ) -> gpui::Result<()> {
@@ -372,7 +376,7 @@ impl CachedCommands {
                     next.len(),
                 );
             }
-            let grouped = group_indirect_commands(&next, blended_batch_start).map(Arc::from);
+            let grouped = group_indirect_commands(&next, blended_batch_start, order).map(Arc::from);
             self.commands = next;
             self.grouped = grouped;
             self.revision = Some(revision);
@@ -380,7 +384,7 @@ impl CachedCommands {
             self.blended_batch_start = blended_batch_start;
             return Ok(());
         }
-        self.rebuild(revision, blended_batch_start, build)?;
+        self.rebuild(revision, blended_batch_start, order, build)?;
         self.generated_draw_count = draw_count;
         Ok(())
     }
@@ -392,6 +396,7 @@ impl CachedCommands {
         blended_batch_start: Option<usize>,
         delta: Option<&StructuralDrawDelta>,
         steps: &mut Vec<RenderCommand>,
+        order: Option<&SceneResources>,
         build: impl FnOnce(&mut Vec<RenderCommand>) -> gpui::Result<()>,
         build_range: impl FnMut(std::ops::Range<usize>, &mut Vec<RenderCommand>) -> gpui::Result<()>,
     ) -> gpui::Result<()> {
@@ -400,6 +405,7 @@ impl CachedCommands {
             draw_count,
             blended_batch_start,
             delta,
+            order,
             build,
             build_range,
         )?;
@@ -552,12 +558,13 @@ fn generated_range_matches(commands: &[RenderCommand], range: std::ops::Range<us
 /// identical-state run as one native indirect call, so thousands of Section
 /// draws collapse into one native call per distinct binding state.
 ///
-/// Opaque draws are bucketed by pipeline and bind group only before the
-/// first blended batch. Every subsequent command keeps its original order.
+/// Group depth-writing draws by pipeline and binding before the blended suffix.
+/// When provided, the scene ranks whole groups using their first draw.
 /// Non-indirect lists return `None` and are published unchanged.
 pub(super) fn group_indirect_commands(
     commands: &[RenderCommand],
     blended_batch_start: Option<usize>,
+    order: Option<&SceneResources>,
 ) -> Option<Vec<RenderCommand>> {
     #[cfg(debug_assertions)]
     {
@@ -631,9 +638,22 @@ pub(super) fn group_indirect_commands(
             }
         }
     }
-    if groups.len() >= opaque_commands.len() {
-        // No coalescing possible. Do not allocate or clone a second Draw
-        // table solely to rediscover the original order.
+    if let Some(scene) = order {
+        let rank = |group: usize| {
+            let RenderCommand::DrawIndirect(draw) = &commands[groups[group].0] else {
+                unreachable!("opaque group contains only indirect commands");
+            };
+            scene.opaque_batch_rank((draw.offset / super::culling::ARGUMENT_STRIDE) as usize)
+        };
+        for groups in &mut pipeline_groups {
+            groups.sort_by_cached_key(|&group| rank(group));
+        }
+        pipeline_groups.sort_by_cached_key(|groups| rank(groups[0]));
+    }
+    if groups.len() == opaque_commands.len()
+        && (order.is_none() || pipeline_groups.iter().flatten().copied().eq(0..groups.len()))
+    {
+        // Each command already has its own state group in submission order.
         return None;
     }
     let mut grouped = Vec::with_capacity(commands.len());
@@ -1165,7 +1185,7 @@ mod tests {
         let geometry_a = BindGroupId::from_parts(20, 1);
         let geometry_b = BindGroupId::from_parts(21, 1);
         cache.refresh_sampled_snapshot(Some(first));
-        let (before, traits) = cache.shared_offscreen(1, Some(4), None, None, |commands| {
+        let (before, traits) = cache.shared_offscreen(1, Some(4), None, None, None, |commands| {
             for (index, geometry) in [geometry_a, geometry_b, geometry_a, geometry_b].into_iter().enumerate() {
                 commands.push(RenderCommand::DrawIndirect(DrawIndirectCommand {
                     pipeline: RenderPipelineId::from_parts(1, 1),
@@ -1181,6 +1201,7 @@ mod tests {
         let (filtered_before, _) = cache.filter_offscreen(1, (Arc::clone(&before), traits), Some((1, &[true, false, true, true])));
         cache.refresh_sampled_snapshot(Some(second));
         let (after, traits) = cache.shared_offscreen(1, Some(4), None, None,
+            None,
             |_| panic!("descriptor replacement must not rebuild commands"), |_, _| unreachable!()).unwrap();
         let (filtered_after, _) = cache.filter_offscreen(1, (Arc::clone(&after), traits), Some((1, &[true, false, true, true])));
         for (old, new) in before.iter().zip(after.iter()).chain(filtered_before.iter().zip(filtered_after.iter())) {
@@ -1204,7 +1225,7 @@ mod tests {
         let mut output = Vec::new();
         for revision in [1, 1, 2] {
             cache
-                .rebuild(revision, None, |steps| {
+                .rebuild(revision, None, None, |steps| {
                     builds += 1;
                     steps.push(RenderCommand::Draw(DrawCommand {
                         pipeline: RenderPipelineId::from_parts(revision as u32, 1),
@@ -1243,6 +1264,7 @@ mod tests {
             cache
                 .shared_offscreen(
                     rev,
+                    None,
                     None,
                     None,
                     None,
@@ -1292,6 +1314,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 |steps| {
                     steps.push(RenderCommand::Draw(DrawCommand {
                         pipeline: RenderPipelineId::from_parts(5, 1),
@@ -1317,6 +1340,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             |_| Err(anyhow::anyhow!("test build failure")),
             |_, _| Ok(()),
         );
@@ -1326,6 +1350,7 @@ mod tests {
         let (again, _) = cache
             .shared_offscreen(
                 5,
+                None,
                 None,
                 None,
                 None,
@@ -1344,6 +1369,7 @@ mod tests {
         let (shared, traits) = cache
             .shared_offscreen(
                 1,
+                None,
                 None,
                 None,
                 None,
@@ -1417,7 +1443,7 @@ mod tests {
             draw(64, 4),
             draw(80, 3),
         ];
-        let grouped = super::group_indirect_commands(&input, Some(3))
+        let grouped = super::group_indirect_commands(&input, Some(3), None)
             .expect("opaque batching should regroup three commands");
         let offsets = |commands: &[RenderCommand]| {
             commands
@@ -1449,7 +1475,7 @@ mod tests {
         assert_eq!(offsets(cache.commands.as_slice()), [0, 16, 32, 80, 48, 64]);
         assert_eq!(offsets(cache.grouped.as_deref().unwrap()), [0, 32, 16, 80, 48, 64]);
         // When every command is transparent, no global reorder is legal.
-        assert!(super::group_indirect_commands(&input[3..], Some(0)).is_none());
+        assert!(super::group_indirect_commands(&input[3..], Some(0), None).is_none());
 
         let delta = crate::prepare::StructuralDrawDelta {
             previous_count: 6,
@@ -1488,7 +1514,7 @@ mod tests {
                 })
             })
             .collect();
-        assert!(super::group_indirect_commands(&draws, None).is_none());
+        assert!(super::group_indirect_commands(&draws, None, None).is_none());
     }
 
     #[test]
@@ -1506,7 +1532,7 @@ mod tests {
                 })
             })
             .collect();
-        let grouped = super::group_indirect_commands(&draws, Some(4)).unwrap();
+        let grouped = super::group_indirect_commands(&draws, Some(4), None).unwrap();
         let offsets: Vec<_> = grouped
             .iter()
             .map(|command| match command {
@@ -2069,14 +2095,18 @@ impl RendererExtensionRenderer for SidecarGpuBackend {
             }
             let build = |output: &mut Vec<RenderCommand>| {
                 if pass_sampled {
-                    scene.append_offscreen_steps(&self.resources, scene_view.voxel_shader, output)
+                    scene.append_offscreen_steps(
+                        &self.resources, scene_view.voxel_shader, output, crate::ScreenTransparency::Transmission,
+                    )
                 } else {
                     scene.append_steps(&self.resources, scene_view.voxel_shader, output)
                 }
             };
             let build_range = |range: std::ops::Range<usize>, output: &mut Vec<RenderCommand>| {
                 if pass_sampled {
-                    scene.append_offscreen_singleton_range(&self.resources, output, range)
+                    scene.append_offscreen_singleton_range(
+                        &self.resources, output, range, crate::ScreenTransparency::Transmission,
+                    )
                 } else {
                     scene.append_generated_singleton_range(&self.resources, output, range)
                 }
@@ -2088,7 +2118,7 @@ impl RendererExtensionRenderer for SidecarGpuBackend {
                     && let Some(count) = generated_count
                     && let Some(published) = cache.generated_runs.refresh(
                         scene.command_revision, count, first_blended, scene.native_command_delta(),
-                        scene.blend_only_command_change, compact_limit, &build_range)?
+                        scene.blend_only_command_change, compact_limit, Some(scene), super::command_runs::DrawPhases::All, &build_range)?
                 {
                     let logical = published.plan.logical_draw_count();
                     capture_run_plan = Some(published.plan);
@@ -2107,6 +2137,7 @@ impl RendererExtensionRenderer for SidecarGpuBackend {
                     generated_count,
                     first_blended,
                     scene.native_command_delta(),
+                    generated_count.map(|_| &*scene),
                     build,
                     build_range,
                 )?;
@@ -2127,6 +2158,7 @@ impl RendererExtensionRenderer for SidecarGpuBackend {
                     first_blended,
                     scene.native_command_delta(),
                     steps,
+                    generated_count.map(|_| &*scene),
                     build,
                     build_range,
                 )?;
