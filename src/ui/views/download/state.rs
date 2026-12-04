@@ -269,6 +269,7 @@ pub struct DownloadPageState {
     pub curseforge_metadata_request_id: u64,
     pub curseforge_error: Option<SharedString>,
     pub curseforge_categories: Vec<CurseForgeCategoryEntry>,
+    pub curseforge_categories_revision: u64,
     pub curseforge_versions: Vec<SharedString>,
     pub curseforge_selected_root_id: Option<i32>,
     pub curseforge_selected_sub_id: Option<i32>,
@@ -335,11 +336,13 @@ pub struct DownloadPageState {
     pub levilauncher_page_index: usize,
     pub levilauncher_page_size: usize,
     pub levilauncher_scroll: ScrollHandle,
+    pub(crate) levilauncher_detail_scroll: ScrollHandle,
     pub levilauncher_modal_open: bool,
     pub(crate) mod_image_cache: Option<WeakEntity<BoundedImageCache>>,
     pub(crate) levilauncher_readme_file: Option<SharedString>,
     pub(crate) levilauncher_readme_request: u64,
     pub(crate) levilauncher_readme: ModReadmeState,
+    pub(super) levilauncher_readme_task: Option<gpui::Task<anyhow::Result<()>>>,
     pub(crate) levilauncher_detail_state: ModDetailState,
     pub(crate) levilauncher_targets_started: bool,
     pub levilauncher_selected_mod: Option<crate::core::levilamina::LeviLaminaModEntry>,
@@ -418,6 +421,7 @@ impl Default for DownloadPageState {
             curseforge_metadata_request_id: 0,
             curseforge_error: None,
             curseforge_categories: Vec::new(),
+            curseforge_categories_revision: 0,
             curseforge_versions: Vec::new(),
             curseforge_selected_root_id: None,
             curseforge_selected_sub_id: None,
@@ -485,11 +489,13 @@ impl Default for DownloadPageState {
             levilauncher_page_index: 0,
             levilauncher_page_size: 20,
             levilauncher_scroll: ScrollHandle::new(),
+            levilauncher_detail_scroll: ScrollHandle::new(),
             levilauncher_modal_open: false,
             mod_image_cache: None,
             levilauncher_readme_file: None,
             levilauncher_readme_request: 0,
             levilauncher_readme: ModReadmeState::Idle,
+            levilauncher_readme_task: None,
             levilauncher_detail_state: ModDetailState::Idle,
             levilauncher_targets_started: false,
             levilauncher_selected_mod: None,
@@ -651,6 +657,7 @@ impl DownloadPageState {
         self.curseforge_loading = false;
         self.curseforge_error = None;
         self.curseforge_categories.clear();
+        self.curseforge_categories_revision = self.curseforge_categories_revision.wrapping_add(1);
         self.curseforge_versions.clear();
         self.curseforge_selected_root_id = None;
         self.curseforge_selected_sub_id = None;

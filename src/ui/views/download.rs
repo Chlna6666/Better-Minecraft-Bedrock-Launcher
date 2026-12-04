@@ -737,7 +737,7 @@ pub(super) fn render_download_page(
     _window: &mut Window,
     cx: &mut Context<DownloadPageView>,
     colors: ThemeColors,
-    _window_width: Pixels,
+    window_width: Pixels,
     window_height: Pixels,
     curseforge_resource_panel: &Entity<curseforge::ResourcePanelView>,
     game_panel_view: Option<&Entity<game::DownloadGamePanelView>>,
@@ -791,7 +791,7 @@ pub(super) fn render_download_page(
                 mod_panel_cache,
                 native_mod_panel_cache,
                 mod_image_cache,
-                window_height,
+                size(window_width, window_height),
             )
             .into_any_element(),
         }

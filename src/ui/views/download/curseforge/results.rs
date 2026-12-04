@@ -149,12 +149,6 @@ impl ResultsListView {
                         || visible_slice_start != this.last_observed_visible_slice_start
                         || visible_slice_len != this.last_observed_visible_slice_len)
                 {
-                    let previous_page_index = this.last_observed_page_index;
-                    let previous_mod_count = this.last_observed_mod_count;
-                    let previous_results_loading = this.last_observed_results_loading;
-                    let previous_visible_slice_start = this.last_observed_visible_slice_start;
-                    let previous_visible_slice_len = this.last_observed_visible_slice_len;
-
                     this.last_observed_page_index = page_index;
                     this.last_observed_mod_count = mod_count;
                     this.last_observed_results_loading = results_loading;
@@ -170,24 +164,9 @@ impl ResultsListView {
                         visible_slice_len
                     );
 
-                    let _ = cx.update_global(|state: &mut DownloadPageState, _cx| {
-                        clamp_results_scroll(state)
-                    });
-
-                    let scroll_driven_only = current_tab == DownloadTab::ResourcePack
-                        && page_index == previous_page_index
-                        && mod_count == previous_mod_count
-                        && results_loading == previous_results_loading
-                        && (visible_slice_start != previous_visible_slice_start
-                            || visible_slice_len != previous_visible_slice_len);
-
-                    if scroll_driven_only {
-                        this.sync_result_images(cx);
-                        this.sync_visible_result_logo_reveal(cx);
-                    } else {
-                        this.sync_result_images(cx);
-                        this.sync_visible_result_logo_reveal(cx);
-                    }
+                    clamp_results_scroll(cx.global::<DownloadPageState>());
+                    this.sync_result_images(cx);
+                    this.sync_visible_result_logo_reveal(cx);
                     cx.notify();
                 } else if current_tab != DownloadTab::ResourcePack {
                     this.sync_result_images(cx);
@@ -376,7 +355,6 @@ pub(crate) fn render_aligned_placeholder(
         .min_w(px(0.))
         .overflow_hidden()
         .px(px(12.))
-        .py(px(12.))
         .flex()
         .flex_col()
         .children(crate::ui::components::skeleton::rows(

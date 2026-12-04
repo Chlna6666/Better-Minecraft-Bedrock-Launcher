@@ -1,10 +1,17 @@
 //! Bounded raster assets for untrusted remote documents. Uses GPUI's native
-//! asset loading and notification system rather than a second image cache.
+//! asset loading and notifications with a bounded cache across document visits.
 use crate::ui::theme::ThemeColors;
 use gpui::*;
-use std::{io::Cursor, sync::Arc, time::Duration};
+use image::ImageDecoder as _;
+use std::{
+    collections::VecDeque,
+    fs::File,
+    io::{BufRead, BufReader, Seek, SeekFrom},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::io::AsyncWriteExt as _;
 
-const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SOURCE_DIMENSION: u32 = 4096;
 const MAX_SOURCE_PIXELS: u64 = 8 * 1024 * 1024;
 const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
@@ -12,6 +19,20 @@ const MAX_OUTPUT_WIDTH: u32 = 1024;
 const MAX_OUTPUT_HEIGHT: u32 = 768;
 pub(crate) const MAX_DOCUMENT_IMAGES: usize = 12;
 static IMAGE_JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+const IMAGE_CACHE_LIMIT: usize = 12;
+const IMAGE_CACHE_TTL: Duration = Duration::from_secs(600);
+type CachedImage = (String, Instant, Arc<RenderImage>);
+static IMAGES: Mutex<VecDeque<CachedImage>> = Mutex::new(VecDeque::new());
+
+fn cached_image(url: &str) -> Option<Arc<RenderImage>> {
+    let mut images = IMAGES.lock().unwrap_or_else(|error| error.into_inner());
+    images.retain(|(_, loaded, _)| loaded.elapsed() < IMAGE_CACHE_TTL);
+    let index = images.iter().position(|(key, _, _)| key == url)?;
+    let entry = images.remove(index)?;
+    let image = entry.2.clone();
+    images.push_back(entry);
+    Some(image)
+}
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct RemoteImageKey {
@@ -122,23 +143,37 @@ impl Asset for BoundedRemoteImage {
 
     fn load(source: Self::Source, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
         let task = gpui_tokio::Tokio::spawn_result(cx, async move {
+            if let Some(image) = cached_image(source.url()) {
+                return Ok(image);
+            }
             let permit = IMAGE_JOBS.acquire().await?;
-            let bytes = tokio::time::timeout(
+            if let Some(image) = cached_image(source.url()) {
+                return Ok(image);
+            }
+            let mut file = tokio::time::timeout(
                 Duration::from_secs(20),
-                fetch_image_bytes(source.url()),
+                fetch_image(source.url()),
             ).await??;
             // Keep the concurrency permit until the blocking decoder actually
             // exits, including if the parent asset load is cancelled.
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                decode_raster(&bytes)
+                file.seek(SeekFrom::Start(0))?;
+                let image = decode_raster(BufReader::new(file))?;
+                let mut images = IMAGES.lock().unwrap_or_else(|error| error.into_inner());
+                images.retain(|(url, _, _)| url != source.url());
+                if images.len() >= IMAGE_CACHE_LIMIT {
+                    images.pop_front();
+                }
+                images.push_back((source.url, Instant::now(), image.clone()));
+                Ok(image)
             }).await?
         });
         async move { task.await.map_err(ImageCacheError::from) }
     }
 }
 
-async fn fetch_image_bytes(source: &str) -> anyhow::Result<Vec<u8>> {
+async fn fetch_image(source: &str) -> anyhow::Result<File> {
     let mut url = url::Url::parse(source)?;
     let client = crate::http::proxy::clients::document_image_client()
         .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -157,15 +192,15 @@ async fn fetch_image_bytes(source: &str) -> anyhow::Result<Vec<u8>> {
             continue;
         }
         anyhow::ensure!(response.status().is_success(), "document image HTTP {}", response.status());
-        anyhow::ensure!(response.content_length().is_none_or(|len| len <= MAX_RESPONSE_BYTES as u64),
-            "document image exceeds byte budget");
-        let mut bytes = Vec::new();
+        // Stream the compressed data to a temporary file so its size does not
+        // dictate the process's memory usage.
+        let file = tokio::task::spawn_blocking(tempfile::tempfile).await??;
+        let mut file = tokio::io::BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(file));
         while let Some(chunk) = response.chunk().await? {
-            anyhow::ensure!(chunk.len() <= MAX_RESPONSE_BYTES.saturating_sub(bytes.len()),
-                "document image exceeds byte budget");
-            bytes.extend_from_slice(&chunk);
+            file.write_all(&chunk).await?;
         }
-        return Ok(bytes);
+        file.flush().await?;
+        return Ok(file.into_inner().into_std().await);
     }
     anyhow::bail!("too many document image redirects");
 }
@@ -176,22 +211,21 @@ fn checked_dimensions(width: u32, height: u32) -> bool {
         && u64::from(width) * u64::from(height) <= MAX_SOURCE_PIXELS
 }
 
-fn decode_raster(bytes: &[u8]) -> anyhow::Result<Arc<RenderImage>> {
-    let format = image::guess_format(bytes)?;
-    anyhow::ensure!(matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP),
+fn decode_raster(input: impl BufRead + Seek) -> anyhow::Result<Arc<RenderImage>> {
+    let mut reader = image::ImageReader::new(input).with_guessed_format()?;
+    anyhow::ensure!(matches!(reader.format(), Some(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)),
         "unsupported document image format");
-    let reader = || {
-        let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(MAX_SOURCE_DIMENSION);
-        limits.max_image_height = Some(MAX_SOURCE_DIMENSION);
-        limits.max_alloc = Some(MAX_DECODE_BYTES);
-        reader.limits(limits);
-        reader
-    };
-    let (width, height) = reader().into_dimensions()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_DIMENSION);
+    limits.max_image_height = Some(MAX_SOURCE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
     anyhow::ensure!(checked_dimensions(width, height), "document image dimensions exceed budget");
-    let decoded = reader().decode()?;
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let decoded = image::DynamicImage::from_decoder(decoder)?;
     let decoded = if width > MAX_OUTPUT_WIDTH || height > MAX_OUTPUT_HEIGHT {
         decoded.thumbnail(MAX_OUTPUT_WIDTH, MAX_OUTPUT_HEIGHT)
     } else { decoded };
@@ -221,7 +255,9 @@ pub(crate) fn render(key: &RemoteImageKey, colors: &ThemeColors) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{checked_dimensions, decode_raster, repository_image_url};
+    use gpui::{DevicePixels, size};
+    use std::io::Cursor;
     #[test]
     fn relative_images_stay_inside_github_repository() {
         let package = "github.com/Test/Mod";
@@ -243,8 +279,9 @@ mod tests {
         let mut bytes = Cursor::new(Vec::new());
         image::RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]))
             .write_to(&mut bytes, image::ImageFormat::Png).expect("encode PNG");
-        let image = decode_raster(bytes.get_ref()).expect("decode PNG");
+        bytes.set_position(0);
+        let image = decode_raster(bytes).expect("decode PNG");
         assert_eq!(image.size(0), size(DevicePixels(2), DevicePixels(2)));
-        assert!(decode_raster(b"<svg/>").is_err());
+        assert!(decode_raster(Cursor::new(b"<svg/>")).is_err());
     }
 }

@@ -2,6 +2,28 @@ use crate::ui::theme::ThemeColors;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
+pub(super) fn detail_surface(colors: &ThemeColors) -> Div {
+    crate::ui::components::modal::surface(
+        Hsla { a: 0.92, ..colors.surface },
+        colors.border,
+        px(1000.),
+        px(580.),
+        px(18.),
+    )
+    .w(relative(0.92))
+    .h(relative(0.88))
+    .max_w(px(1040.))
+    .max_h(px(660.))
+}
+
+pub(super) fn document_skeleton(colors: &ThemeColors, label: SharedString) -> Div {
+    div().flex().flex_col().gap(px(12.))
+        .child(div().text_size(px(11.)).text_color(colors.text_muted).child(label))
+        .child(crate::ui::components::skeleton::text_lines(
+            colors, &[(176., 20.), (540., 12.), (460., 12.), (320., 12.)], px(10.),
+        ))
+}
+
 pub(crate) fn status_card(colors: &ThemeColors, text: &str, accent: Option<Hsla>) -> Div {
     let fg = accent.unwrap_or(colors.text_secondary);
     let mut card = crate::ui::components::page_shell::glass_card(colors);
@@ -19,7 +41,7 @@ pub(crate) fn status_card(colors: &ThemeColors, text: &str, accent: Option<Hsla>
     )
 }
 
-fn compact_result_tag(colors: &ThemeColors, label: SharedString, accent: bool) -> Div {
+pub(super) fn compact_result_tag(colors: &ThemeColors, label: SharedString, accent: bool) -> Div {
     let (background, border, text) = if accent {
         (
             Hsla {

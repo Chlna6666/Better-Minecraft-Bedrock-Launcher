@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -10,11 +11,11 @@ use crate::downloads::verified;
 use crate::plugins::{registry, runtime};
 use crate::tasks::task_manager::wait_for_task;
 use crate::ui::components::button::{ghost_button, primary_button, secondary_button};
-use crate::ui::components::markdown::{Document, parse_document, render_document};
+use crate::ui::components::markdown::{Document, Item, parse_document, render_list as render_readme_list};
 use crate::ui::components::page_shell::glass_card;
 use crate::ui::components::scroll::ScrollableElement as _;
 use crate::ui::components::toast;
-use crate::ui::components::{dialog, modal};
+use crate::ui::components::modal;
 use crate::ui::components::{plugin_icon, plugin_tags};
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
@@ -68,8 +69,23 @@ impl State {
 
 enum Readme {
     Loading,
-    Ready(Option<Document>),
+    Ready {
+        document: Arc<Document>,
+        items: Arc<Vec<Item>>,
+        list_state: ListState,
+    },
+    Empty,
     Error(String),
+}
+
+impl Readme {
+    fn ready(document: Document, items: Vec<Item>) -> Self {
+        Self::Ready {
+            list_state: ListState::new(items.len(), ListAlignment::Top, px(120.)),
+            document: Arc::new(document),
+            items: Arc::new(items),
+        }
+    }
 }
 
 impl Drop for Details {
@@ -386,12 +402,6 @@ fn summary(colors: &ThemeColors, plugin: &registry::Plugin) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(plugin.name.clone()),
         )
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(colors.text_secondary)
-                .child(plugin_metadata(plugin)),
-        )
         .when(!plugin.description.trim().is_empty(), |item| {
             item.child(
                 div()
@@ -404,8 +414,11 @@ fn summary(colors: &ThemeColors, plugin: &registry::Plugin) -> Div {
         .child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(14.))
+                .child(div().text_size(px(11.)).text_color(colors.text_secondary)
+                    .child(plugin_metadata(plugin)))
                 .children(package_downloads(colors, plugin))
                 .children(github_stars(colors, plugin)),
         )
@@ -457,7 +470,7 @@ fn install_button(
 
 pub(super) fn render_details(
     colors: &ThemeColors,
-    window: &Window,
+    _window: &Window,
     cx: &App,
 ) -> Option<AnyElement> {
     let state = cx.global::<DownloadPageState>();
@@ -467,11 +480,18 @@ pub(super) fn render_details(
     let details = state.plugin_catalog.details.as_ref()?;
     let plugin = &details.plugin;
     let busy = state.plugin_catalog.installing.contains(&plugin.id);
+    let image_cache = state.mod_image_cache.as_ref().and_then(|cache| cache.upgrade());
     let image = plugin
         .icon
         .as_ref()
         .and_then(|icon| icon.url(&plugin.id))
-        .map(img);
+        .map(|url| {
+            let image = img(url);
+            match &image_cache {
+                Some(cache) => image.image_cache(cache),
+                None => image,
+            }
+        });
     let header = div()
         .flex_none()
         .flex()
@@ -487,11 +507,17 @@ pub(super) fn render_details(
         .child(plugin_icon::render(colors, px(48.), image))
         .child(summary(colors, plugin).text_size(px(19.)));
     let readme = match &details.readme {
-        Readme::Loading => div()
-            .text_color(colors.text_secondary)
-            .child(t!("common.loading")),
-        Readme::Ready(Some(document)) => render_document(document, colors, colors.bg.l < 0.5),
-        Readme::Ready(None) => div()
+        Readme::Loading => super::common::document_skeleton(colors, t!("common.loading")),
+        Readme::Ready { document, items, list_state } => div()
+            .size_full()
+            .flex()
+            .child(div().flex_1().min_w(px(0.)).h_full().child(render_readme_list(
+                document.clone(), items.clone(), list_state.clone(), *colors, colors.bg.l < 0.5,
+            )))
+            .child(crate::ui::components::scroll::Scrollbar::for_list(
+                "plugin-readme-scrollbar", list_state, colors,
+            )),
+        Readme::Empty => div()
             .text_color(colors.text_secondary)
             .child(t!("PluginSettings.readme_empty")),
         Readme::Error(error) => {
@@ -508,16 +534,8 @@ pub(super) fn render_details(
                 )
         }
     };
-    let height = (window.bounds().size.height - px(64.))
-        .min(px(680.))
-        .max(px(0.));
-    let width = (window.bounds().size.width - px(32.))
-        .min(px(740.))
-        .max(px(0.));
-    let content = dialog::container(colors, width)
+    let content = super::common::detail_surface(colors)
         .debug_selector(|| "plugin-readme-dialog".to_string())
-        .h(height)
-        .shadow_lg()
         .child(header)
         .child(
             div()
@@ -525,7 +543,9 @@ pub(super) fn render_details(
                     "plugin-readme-{}-{}",
                     plugin.id, plugin.version
                 )))
-                .overflow_y_scrollbar()
+                .when(!matches!(&details.readme, Readme::Ready { .. }), |body| {
+                    body.overflow_y_scrollbar()
+                })
                 .flex_1()
                 .min_h(px(0.))
                 .px(px(24.))
@@ -573,7 +593,11 @@ fn open_details(cx: &mut App, plugin: registry::Plugin) {
         registry::readme(id, version, locale).await.map(|readme| {
             readme
                 .filter(|text| !text.trim().is_empty())
-                .map(|text| parse_document(&text))
+                .map(|text| {
+                    let document = parse_document(&text);
+                    let items = document.linearize();
+                    (document, items)
+                })
         })
     });
     let (readme, load) = match &job {
@@ -595,7 +619,8 @@ fn open_details(cx: &mut App, plugin: registry::Plugin) {
             .map_err(|error| error.to_string())
             .and_then(|result| result)
         {
-            Ok(document) => Readme::Ready(document),
+            Ok(Some((document, items))) => Readme::ready(document, items),
+            Ok(None) => Readme::Empty,
             Err(error) => Readme::Error(error),
         };
         let _ = cx.update_global(|state: &mut DownloadPageState, _| {
@@ -784,7 +809,11 @@ mod tests {
             state.page_index = 2;
             state.plugin_catalog.details = Some(Details {
                 plugin: sample_plugin("test-tools"),
-                readme: Readme::Ready(Some(parse_document(&"README paragraph.\n\n".repeat(80)))),
+                readme: {
+                    let document = parse_document(&"README paragraph.\n\n".repeat(80));
+                    let items = document.linearize();
+                    Readme::ready(document, items)
+                },
                 load: None,
             });
             cx.set_global(state);
@@ -792,7 +821,7 @@ mod tests {
         let (_, visual) = cx.add_window_view(|_, _| DetailsProbe);
         visual.simulate_resize(size(px(760.), px(460.)));
         let bounds = visual.debug_bounds("plugin-readme-dialog").unwrap();
-        assert!(bounds.size.width <= px(728.) && bounds.size.height <= px(396.));
+        assert!(bounds.size.width <= px(760. * 0.92) && bounds.size.height <= px(460. * 0.88));
         let close = visual.debug_bounds("plugin-readme-close").unwrap();
         assert!(close.origin.y + close.size.height <= bounds.origin.y + bounds.size.height);
         visual.simulate_click(close.center(), Modifiers::default());

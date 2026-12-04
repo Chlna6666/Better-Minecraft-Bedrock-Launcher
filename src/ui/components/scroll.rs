@@ -1,7 +1,7 @@
 use crate::ui::theme::ThemeColors;
 use gpui::{
     AnyElement, App, Bounds, DispatchPhase, Div, ElementId, Entity, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    IntoElement, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
     ParentElement, Pixels, RenderOnce, ScrollHandle, Stateful, StatefulInteractiveElement, Styled,
     Window, canvas, div, fill, point, px, size,
 };
@@ -14,16 +14,51 @@ type ScrollCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 #[derive(IntoElement)]
 pub(crate) struct Scrollbar {
     id: ElementId,
-    handle: ScrollHandle,
+    target: ScrollTarget,
     colors: ThemeColors,
     on_scroll: Option<ScrollCallback>,
     compact: bool,
+    transient: bool,
+}
+
+enum ScrollTarget {
+    Container(ScrollHandle),
+    List(ListState),
+}
+
+impl ScrollTarget {
+    fn metrics(&self) -> (Pixels, Pixels, Pixels) {
+        match self {
+            Self::Container(handle) => (handle.bounds().size.height, handle.max_offset().height, handle.offset().y),
+            Self::List(state) => (state.viewport_bounds().size.height, state.scrollbar_max_offset().height, state.scrollbar_offset().y),
+        }
+    }
+
+    fn set_offset(&self, offset: Pixels) {
+        match self {
+            Self::Container(handle) => handle.set_offset(point(handle.offset().x, offset)),
+            Self::List(state) => state.set_offset_from_scrollbar(point(px(0.), offset)),
+        }
+    }
+
+    fn set_dragging(&self, dragging: bool) {
+        if let Self::List(state) = self {
+            if dragging {
+                state.scrollbar_drag_started();
+            } else {
+                state.scrollbar_drag_ended();
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct ScrollbarState {
     geometry: Option<ScrollbarGeometry>,
     drag_offset: Option<Pixels>,
+    last_offset: Option<Pixels>,
+    hovered: bool,
+    hide_task: Option<gpui::Task<()>>,
 }
 
 impl ScrollbarState {
@@ -91,14 +126,32 @@ impl Scrollbar {
     ) -> Self {
         Self {
             id: id.into(),
-            handle: handle.clone(),
+            target: ScrollTarget::Container(handle.clone()),
             colors: *colors,
             on_scroll: None,
             compact: false,
+            transient: false,
+        }
+    }
+
+    pub(crate) fn for_list(id: impl Into<ElementId>, state: &ListState, colors: &ThemeColors) -> Self {
+        Self {
+            id: id.into(),
+            target: ScrollTarget::List(state.clone()),
+            colors: *colors,
+            on_scroll: None,
+            compact: false,
+            transient: false,
         }
     }
 
     pub(crate) fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    pub(crate) fn transient(mut self) -> Self {
+        self.transient = true;
         self.compact = true;
         self
     }
@@ -109,11 +162,11 @@ impl Scrollbar {
     }
 
     fn set_offset(&self, offset: Pixels, window: &mut Window, cx: &mut App) {
-        let previous = self.handle.offset();
-        if previous.y == offset {
+        let (_, _, previous) = self.target.metrics();
+        if previous == offset {
             return;
         }
-        self.handle.set_offset(point(previous.x, offset));
+        self.target.set_offset(offset);
         // ScrollHandle::set_offset only changes the shared scroll offset; it does
         // not schedule rendering. Request exactly one frame after an actual change.
         tracing::trace!(
@@ -137,6 +190,7 @@ impl Scrollbar {
         let Some(geometry) = state.read(cx).geometry else {
             return;
         };
+        self.target.set_dragging(true);
         let drag_offset = if geometry.thumb.contains(&event.position) {
             event.position.y - geometry.thumb.top()
         } else {
@@ -164,6 +218,7 @@ impl Scrollbar {
             };
             if !event.dragging() {
                 drag_state.update(cx, |state, _| state.drag_offset = None);
+                scrollbar.target.set_dragging(false);
                 return;
             }
             scrollbar.set_offset(
@@ -174,12 +229,17 @@ impl Scrollbar {
             cx.stop_propagation();
         });
         let drag_state = state.clone();
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+        let scrollbar = self.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase == DispatchPhase::Capture
                 && event.button == MouseButton::Left
                 && drag_state.read(cx).drag_offset.is_some()
             {
                 drag_state.update(cx, |state, _| state.drag_offset = None);
+                scrollbar.target.set_dragging(false);
+                if scrollbar.transient {
+                    window.refresh();
+                }
                 cx.stop_propagation();
             }
         });
@@ -217,23 +277,51 @@ impl Scrollbar {
         let paint_scrollbar = self.clone();
         let paint_state = state.clone();
         canvas(
-            move |bounds, _, cx| {
-                let handle = &measure_scrollbar.handle;
+            move |bounds, window, cx| {
+                let (viewport, max_scroll, offset) = measure_scrollbar.target.metrics();
                 let geometry = ScrollbarGeometry::new(
                     bounds,
-                    handle.bounds().size.height,
-                    handle.max_offset().height,
-                    handle.offset().y,
-                    measure_scrollbar.compact.then_some(px(96.)),
+                    viewport,
+                    max_scroll,
+                    offset,
+                    if measure_scrollbar.transient { Some(px(72.)) }
+                    else { measure_scrollbar.compact.then_some(px(96.)) },
                 );
                 if measure_state.read(cx).geometry_changed(geometry) {
+                    if geometry.is_none() && measure_state.read(cx).drag_offset.is_some() {
+                        measure_scrollbar.target.set_dragging(false);
+                    }
                     measure_state.update(cx, |state, _| state.set_geometry(geometry));
+                }
+                if measure_scrollbar.transient {
+                    let previous = measure_state.read(cx).last_offset;
+                    if previous != Some(offset) {
+                        let task = previous.filter(|_| geometry.is_some()).map(|_| {
+                            let weak = measure_state.downgrade();
+                            window.spawn(cx, async move |cx| {
+                                cx.background_executor().timer(std::time::Duration::from_millis(750)).await;
+                                let _ = cx.update(|window, cx| {
+                                    let _ = weak.update(cx, |state, _| state.hide_task = None);
+                                    window.refresh();
+                                });
+                            })
+                        });
+                        measure_state.update(cx, |state, _| {
+                            state.last_offset = Some(offset);
+                            state.hide_task = task;
+                        });
+                    }
                 }
                 geometry
             },
-            move |_, geometry, window, _| {
+            move |_, geometry, window, cx| {
                 if let Some(geometry) = geometry {
-                    paint_scrollbar.paint(geometry, window);
+                    let state = paint_state.read(cx);
+                    if !paint_scrollbar.transient || state.hovered
+                        || state.drag_offset.is_some() || state.hide_task.is_some()
+                    {
+                        paint_scrollbar.paint(geometry, window);
+                    }
                     paint_scrollbar.bind_drag(&paint_state, window);
                 }
             },
@@ -249,19 +337,26 @@ impl RenderOnce for Scrollbar {
         let scrollbar = Rc::new(self);
         let track = scrollbar.track(&state);
         let wheel_scrollbar = scrollbar.clone();
+        let hover_state = state.clone();
+        let transient = scrollbar.transient;
         div()
             .id(scrollbar.id.clone())
             .flex_none()
             .w(px(12.))
             .h_full()
+            .on_hover(move |hovered, window, cx| {
+                if transient {
+                    hover_state.update(cx, |state, _| state.hovered = *hovered);
+                    window.refresh();
+                }
+            })
             .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                 scrollbar.start_drag(event, &state, window, cx);
             })
             .on_scroll_wheel(move |event, window, cx| {
-                let offset = wheel_scrollbar.handle.offset().y
-                    + event.delta.pixel_delta(window.line_height()).y;
-                let max_scroll = wheel_scrollbar.handle.max_offset().height;
-                wheel_scrollbar.set_offset(offset.clamp(-max_scroll, px(0.)), window, cx);
+                let (_, max_scroll, offset) = wheel_scrollbar.target.metrics();
+                let delta = event.delta.pixel_delta(window.line_height()).y;
+                wheel_scrollbar.set_offset((offset + delta).clamp(-max_scroll, px(0.)), window, cx);
                 cx.stop_propagation();
             })
             .child(track)

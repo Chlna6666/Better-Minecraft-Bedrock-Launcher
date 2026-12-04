@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures::{StreamExt as _, TryStreamExt as _};
 use serde::Deserialize;
@@ -10,6 +11,9 @@ use crate::downloads::verified::{Request, valid_sha256};
 const ORIGIN: &str = "https://bmcbl-plugin.chlna6666.com";
 const MAX_PAGE_BYTES: usize = 128 * 1024;
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024;
+type ReadmeKey = (String, String, String);
+type CachedReadme = (ReadmeKey, Instant, Option<String>);
+static READMES: Mutex<VecDeque<CachedReadme>> = Mutex::new(VecDeque::new());
 
 #[derive(Clone, Default)]
 pub(crate) struct Catalog {
@@ -191,12 +195,29 @@ pub(crate) async fn readme(
     version: String,
     locale: String,
 ) -> Result<Option<String>, String> {
+    let key = (id.clone(), version.clone(), locale.clone());
+    {
+        let mut cache = READMES.lock().unwrap_or_else(|error| error.into_inner());
+        cache.retain(|(_, time, _)| time.elapsed() < Duration::from_secs(600));
+        if let Some((_, _, document)) = cache.iter().find(|(cached, _, _)| cached == &key) {
+            return Ok(document.clone());
+        }
+    }
     let package = crate::downloads::verified::fetch(package(&id, &version).await?).await?;
-    crate::tasks::runtime::blocking::run_io(move || {
+    let document = crate::tasks::runtime::blocking::run_io(move || {
         super::manifest::read_package_readme(&package, &id, &version, &locale)
             .map_err(|error| error.to_string())
     })
-    .await?
+    .await??;
+    if document.as_ref().is_none_or(|text| text.len() <= 512 * 1024) {
+        let mut cache = READMES.lock().unwrap_or_else(|error| error.into_inner());
+        cache.retain(|(cached, _, _)| cached != &key);
+        if cache.len() >= 16 {
+            cache.pop_front();
+        }
+        cache.push_back((key, Instant::now(), document.clone()));
+    }
+    Ok(document)
 }
 
 pub(crate) async fn package(id: &str, version: &str) -> Result<Request, String> {

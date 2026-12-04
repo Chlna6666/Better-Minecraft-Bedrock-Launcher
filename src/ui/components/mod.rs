@@ -25,3 +25,4 @@ pub mod split_pane;
 pub mod tabs;
 pub mod toast;
 pub mod toggle_switch;
+pub mod tooltip;

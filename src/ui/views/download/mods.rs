@@ -2,7 +2,8 @@ use super::native::NativeModPanelRenderCache;
 use crate::core::levilamina::{LeviLaminaModEntry, mod_matches_loader_version};
 use crate::ui::components::button::{Button, IconButton};
 use crate::ui::components::dropdown::{Dropdown, DropdownOption};
-use crate::ui::components::scroll::ScrollableElement as _;
+use crate::ui::components::scroll::{ScrollableElement as _, Scrollbar};
+use crate::ui::components::tabs::{TabItem, UnderlineTabs};
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
 use crate::ui::views::download::state::{DownloadPageState, ModDetailState, ModReadmeState, ModSort};
@@ -140,7 +141,7 @@ pub(super) fn render_mod_panel(
     cache: &mut ModPanelRenderCache,
     native_cache: &mut NativeModPanelRenderCache,
     image_cache: &Entity<BoundedImageCache>,
-    window_height: Pixels,
+    window_size: Size<Pixels>,
 ) -> Div {
     let i18n = cx.global::<I18n>().clone();
     let native_source = cx.read_global(|state: &DownloadPageState, _cx| {
@@ -155,7 +156,7 @@ pub(super) fn render_mod_panel(
             return render_error_state(colors, &err, &i18n);
         }
         if !state.levilauncher_loaded {
-            return render_loading_state(colors, state, window_height);
+            return render_loading_state(colors, state, window_size.height);
         }
     }
 
@@ -175,7 +176,8 @@ pub(super) fn render_mod_panel(
     let main_content = if total_mods == 0 {
         render_empty_state(colors, &i18n)
     } else {
-        render_list(colors, state, &cache.indices[start..end], image_cache)
+        let version_limit = if window_size.width < px(880.) { 1 } else { 3 };
+        render_list(colors, state, &cache.indices[start..end], image_cache, version_limit)
     };
 
     div()
@@ -212,8 +214,8 @@ fn render_loading_state(colors: &ThemeColors, state: &DownloadPageState, window_
         .child(div().flex_1().min_h(px(0.)).overflow_hidden().flex().flex_col()
             .children(rows(window_height, ROW_HEIGHT, state.levilauncher_page_size.max(1), |index| {
                 catalog_row_shell(colors)
-                    .child(div().flex_1().min_w(px(0.)).flex().items_center().gap(px(10.))
-                        .child(block(40., 40.).flex_none())
+                    .child(div().flex_1().min_w(px(0.)).flex().items_center().gap(px(12.))
+                        .child(block(44., 44.).flex_none())
                         .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(
                             skeleton_text(SharedString::from(format!("levilamina-skeleton-text-{index}")),
                                 text_lines(colors, &[(144., 13.), (220., 10.), (290., 10.)], px(6.)))
@@ -434,14 +436,15 @@ fn render_list(
     state: &DownloadPageState,
     indices: &[usize],
     image_cache: &Entity<BoundedImageCache>,
+    version_limit: usize,
 ) -> Div {
     div().w_full().flex().flex_col().children(indices.iter().map(|&index| {
-        render_row(colors, &state.levilauncher_all_mods[index], index, image_cache)
+        render_row(colors, &state.levilauncher_all_mods[index], index, image_cache, version_limit)
     }))
 }
 
-fn fallback_icon(colors: &ThemeColors) -> AnyElement {
-    div().size(px(40.)).flex_none()
+fn fallback_icon(colors: &ThemeColors, edge: Pixels) -> AnyElement {
+    div().size(edge).flex_none()
         .rounded(px(crate::ui::theme::tokens::radius::SM))
         .bg(Hsla { a: 0.08, ..colors.accent })
         .flex().items_center().justify_center()
@@ -449,16 +452,16 @@ fn fallback_icon(colors: &ThemeColors) -> AnyElement {
         .into_any_element()
 }
 
-fn render_avatar(colors: &ThemeColors, url: &str, cache: Option<&Entity<BoundedImageCache>>) -> AnyElement {
+fn render_avatar(colors: &ThemeColors, url: &str, cache: Option<&Entity<BoundedImageCache>>, edge: Pixels) -> AnyElement {
     let Some(cache) = cache.filter(|_| !url.trim().is_empty()) else {
-        return fallback_icon(colors);
+        return fallback_icon(colors, edge);
     };
     let palette = *colors;
-    img(url.to_owned()).size(px(40.)).flex_none()
+    img(url.to_owned()).size(edge).flex_none()
         .rounded(px(crate::ui::theme::tokens::radius::SM))
         .object_fit(ObjectFit::Cover).image_cache(cache)
-        .with_loading(move || fallback_icon(&palette))
-        .with_fallback(move || fallback_icon(&palette))
+        .with_loading(move || fallback_icon(&palette, edge))
+        .with_fallback(move || fallback_icon(&palette, edge))
         .into_any_element()
 }
 
@@ -467,17 +470,19 @@ fn render_row(
     entry: &LeviLaminaModEntry,
     index: usize,
     image_cache: &Entity<BoundedImageCache>,
+    version_limit: usize,
 ) -> AnyElement {
-    let avatar = render_avatar(colors, &entry.avatar_url, Some(image_cache));
-    let versions = entry.game_versions.iter().take(3).map(String::as_str).collect::<Vec<_>>().join(" · ");
-    let versions = if entry.game_versions.len() > 3 {
-        format!("{versions} +{}", entry.game_versions.len() - 3)
-    } else { versions };
-    let mut metadata = entry.package_id.clone();
-    for tag in entry.tags.iter().take(2) {
-        metadata.push_str(" · ");
-        metadata.push_str(tag);
-    }
+    let avatar = render_avatar(colors, &entry.avatar_url, Some(image_cache), px(44.));
+    let tag = |label| {
+        super::common::compact_result_tag(colors, label, false)
+            .min_w(px(0.))
+            .flex_initial()
+            .truncate()
+    };
+    let extra_versions = entry.game_versions.len().saturating_sub(version_limit);
+    let versions = entry.game_versions.iter().take(version_limit)
+        .map(|version| tag(version.clone().into()).flex_none());
+    let categories = visible_tags(&entry.tags).take(2).map(|category| tag(category.to_owned().into()));
     let id = entry.package_id.clone();
     let install_id = id.clone();
     let hover = Hsla { a: 0.05, ..colors.accent };
@@ -485,24 +490,23 @@ fn render_row(
         .hover(move |element| element.bg(hover))
         .child(div().id(ElementId::NamedInteger("levilamina-row-detail".into(), index as u64))
             .flex_1().min_w(px(0.)).flex().items_center().gap(px(12.)).cursor_pointer()
+        .child(avatar)
         .child(
-            div().flex_1().min_w(px(0.)).flex().items_center().gap(px(10.))
-                .child(avatar)
-                .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
-                    .child(div().flex().items_center().gap(px(8.)).min_w(px(0.))
-                        .child(div().min_w(px(0.)).overflow_hidden().text_ellipsis()
+            div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(3.))
+                    .child(div().flex().items_center().gap(px(4.)).min_w(px(0.))
+                        .child(div().min_w(px(0.)).truncate()
                             .text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors.text_primary).child(entry.name.clone()))
-                        .when(!versions.is_empty(), |element| element.child(
-                            div().flex_none().max_w(px(155.)).overflow_hidden().text_ellipsis()
-                                .text_size(px(10.)).text_color(colors.text_muted).child(versions)
-                        )))
-                    .child(div().text_size(px(11.)).text_color(colors.text_muted)
-                        .overflow_hidden().text_ellipsis().child(metadata))
+                        .children(versions)
+                        .children((extra_versions > 0).then(|| tag(format!("+{extra_versions}").into()).flex_none())))
+                    .child(div().flex().items_center().gap(px(4.)).min_w(px(0.))
+                        .child(div().min_w(px(0.)).truncate().text_size(px(11.))
+                            .text_color(colors.text_muted).child(entry.package_id.clone()))
+                        .children(categories))
                     .child(div().text_size(px(12.)).text_color(colors.text_secondary)
                         .overflow_hidden().text_ellipsis().child(if entry.description.is_empty() {
                             t!("LeviLaminaMods.no_description").to_string()
-                        } else { entry.description.clone() })))
+                        } else { entry.description.clone() }))
         )
         .child(div().w(px(STARS_WIDTH)).flex_none().flex().justify_end().items_center().gap(px(4.))
             .text_size(px(12.)).text_color(colors.text_secondary)
@@ -624,9 +628,6 @@ pub(super) fn render_detail_modal_content(
     let compact = window_width < px(700.);
     let mod_id = mod_entry.package_id.clone();
     let mod_name = mod_entry.name.clone();
-    let mod_desc = mod_entry.description.clone();
-    let mod_updated = mod_entry.updated_at.clone();
-    let mod_stars = mod_entry.stargazer_count;
 
     let state = cx.global::<DownloadPageState>();
     let targets = &state.levilauncher_install_targets;
@@ -667,14 +668,9 @@ pub(super) fn render_detail_modal_content(
     let registration_known = selected_target.is_some_and(|target| target.registrations.is_some());
     let unsupported_format = mod_entry.release_formats.get(&current_ver).is_some_and(|format| !matches!(*format, 3 | 4));
 
-    let mut version_options: Vec<DropdownOption> = Vec::with_capacity(versions.len());
-    for version in &versions {
-        let label = match mod_entry.release_formats.get(version) {
-            Some(format) => format!("{version} · Lip {format}"),
-            None => version.clone(),
-        };
-        version_options.push(DropdownOption::from(SharedString::from(label)));
-    }
+    let version_options = versions.iter().map(|version| {
+        DropdownOption::from(SharedString::from(version.clone()))
+    }).collect();
 
     let selected_version_index = versions.iter().position(|v| v == &current_ver).unwrap_or(usize::MAX);
 
@@ -774,7 +770,7 @@ pub(super) fn render_detail_modal_content(
     let header = div().w_full().flex_none().px(px(20.)).py(px(14.))
         .border_b_1().border_color(Hsla { a: 0.12, ..colors.border })
         .flex().items_center().gap(px(12.))
-        .child(render_avatar(colors, &mod_entry.avatar_url, image_cache.as_ref()))
+        .child(render_avatar(colors, &mod_entry.avatar_url, image_cache.as_ref(), px(40.)))
         .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(3.))
             .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD)
                 .text_color(colors.text_primary).overflow_hidden().text_ellipsis().child(mod_name))
@@ -783,77 +779,22 @@ pub(super) fn render_detail_modal_content(
         .child(IconButton::new("mod-modal-header-close", lucide_gpui::icon!(x))
             .icon_color(colors.text_muted).w(px(28.)).h(px(28.))
             .on_click(|_, _, cx| super::mod_install::dismiss_modal(cx)));
-
-    let mut overview = div().w_full().min_w(px(0.))
-        .flex().flex_col().gap(px(8.))
-        .child(section_title(colors, t!("LeviLaminaMods.overview")))
-        .child(div().text_size(px(13.)).line_height(px(19.)).text_color(colors.text_primary)
-            .child(if mod_desc.trim().is_empty() {
-                t!("LeviLaminaMods.no_description").to_string()
-            } else { mod_desc }))
-        .child(div().w_full().flex().flex_wrap().gap(px(16.))
-            .child(metric_item(colors, t!("LeviLaminaMods.column_stars"), mod_stars.to_string()))
-            .child(metric_item(colors, t!("LeviLaminaMods.column_downloads"), mod_entry.downloads.to_string()))
-            .child(metric_item(colors, t!("LeviLaminaMods.column_updated"), mod_updated)))
-        .when(!mod_entry.author.is_empty(), |element| element.child(
-            info_row(colors, t!("CurseForge.author"), mod_entry.author.clone())
-        ))
-        .when(!mod_entry.license.is_empty(), |element| element.child(
-            info_row(colors, t!("AboutSection.dependencies.license"), mod_entry.license.clone())
-        ))
-        .when(!mod_entry.game_versions.is_empty(), |element| element.child(
-            info_row(colors, SharedString::from("Minecraft"), mod_entry.game_versions.join(" · "))
-        ))
-        .when(!mod_entry.tags.is_empty(), |element| element.child(
-            div().flex().flex_wrap().gap(px(5.)).children(mod_entry.tags.iter().map(|tag| {
-                div().px(px(6.)).py(px(2.)).text_size(px(11.)).text_color(colors.text_muted)
-                    .bg(Hsla { a: 0.04, ..colors.text_primary })
-                    .rounded(px(crate::ui::theme::tokens::radius::XS)).child(tag.clone())
-            }))
-        ));
-    if detail_state == ModDetailState::Ready {
-        let release_count = mod_entry.client_versions.len();
-        overview = overview.child(info_row(colors, t!("LeviLaminaMods.client_releases"), release_count.to_string()));
-        if !targets_started && release_count != 0 {
-            let mut releases = mod_entry.client_versions.iter().take(8).map(|version| {
-                match mod_entry.release_formats.get(version) {
-                    Some(format) => format!("{version} · Lip {format}"),
-                    None => version.clone(),
-                }
-            }).collect::<Vec<_>>();
-            if release_count > 8 {
-                releases.push(format!("+{}", release_count - 8));
-            }
-            overview = overview.child(div().flex().flex_wrap().gap(px(6.))
-                .children(releases.into_iter().map(|release| {
-                    div().px(px(6.)).py(px(3.)).text_size(px(11.))
-                        .text_color(colors.text_secondary)
-                        .bg(Hsla { a: 0.04, ..colors.text_primary })
-                        .rounded(px(crate::ui::theme::tokens::radius::XS))
-                        .child(release)
-                })));
-        }
-    }
-    if detail_state == ModDetailState::Ready && !mod_entry.readmes.is_empty()
-        && state.levilauncher_readme_file.is_none() {
-        overview = overview.child(modal_separator(colors))
-            .child(render_readme(colors, state, mod_entry, request_id));
-    }
     let installed_label = match (selected_target, registration) {
         (Some(_), Some(record)) => format!("v{} · {}", record.version,
             if record.enabled { t!("LeviLaminaMods.enabled") } else { t!("LeviLaminaMods.disabled") }),
         (Some(target), None) if target.registrations.is_some() => t!("LeviLaminaMods.not_registered").to_string(),
         _ => t!("LeviLaminaMods.status_unknown").to_string(),
     };
+    let section = if targets_started { t!("LeviLaminaMods.install_configuration") } else { t!("LeviLaminaMods.overview") };
     let mut configuration = div().w_full().min_w(px(0.))
         .flex().flex_col().gap(px(10.))
-        .child(section_title(colors, t!("LeviLaminaMods.install_configuration")));
-    if detail_state == ModDetailState::Ready && !targets_started {
-        configuration = configuration.child(div().text_size(px(12.)).text_color(colors.text_muted)
-            .child(t!("LeviLaminaMods.prepare_hint")));
-    } else if detail_state == ModDetailState::Loading {
-        configuration = configuration.child(div().text_size(px(12.)).text_color(colors.text_muted)
-            .child(t!("common.loading")));
+        .child(section_title(colors, section));
+    if detail_state == ModDetailState::Loading {
+        configuration = configuration.child(if targets_started {
+            install_configuration_skeleton(colors)
+        } else {
+            crate::ui::components::skeleton::text_lines(colors, &[(440., 12.), (284., 12.), (156., 18.)], px(12.))
+        });
     } else if detail_state == ModDetailState::Error {
         configuration = configuration.child(crate::ui::components::button::secondary_button(
             colors, "mod-retry-detail", t!("common.retry"),
@@ -869,19 +810,11 @@ pub(super) fn render_detail_modal_content(
         }));
     } else if detail_state == ModDetailState::Ready && targets_started {
         if targets_loading {
-            configuration = configuration.child(status_notice(colors, t!("LeviLaminaMods.checking_instances"), false));
+            configuration = configuration.child(install_configuration_skeleton(colors));
         } else if targets.is_empty() {
             if install_error.is_none() {
                 configuration = configuration.child(status_notice(colors, t!("LeviLaminaMods.no_compatible_instances"), false));
             }
-            configuration = configuration.child(
-                crate::ui::components::button::secondary_button(colors, "mod-retry-targets", t!("common.retry"))
-                    .on_click(move |_, _, cx| {
-                        if cx.global::<DownloadPageState>().levilauncher_install_targets_request_id == request_id {
-                            super::mod_install::prepare_targets(cx);
-                        }
-                    }),
-            );
         } else {
             configuration = configuration
                 .child(div().w_full().flex().flex_wrap().items_start().gap(px(12.))
@@ -912,7 +845,8 @@ pub(super) fn render_detail_modal_content(
                     .child(info_row(colors, t!("LeviLaminaMods.variant"),
                         if variant.label.is_empty() { t!("LeviLaminaMods.default_variant").to_string() } else { format!("#{}", variant.label) }));
                 if let Some(format) = format {
-                    summary = summary.child(info_row(colors, SharedString::from("Lip"), format!("Format {format} · win-x64")));
+                    let manifest_format = t!("LeviLaminaMods.lip_manifest_format", format = format);
+                    summary = summary.child(info_row(colors, SharedString::from("Lip"), format!("{manifest_format} · win-x64")));
                 }
                 if !registration_known {
                     summary = summary.child(status_notice(colors, t!("LeviLaminaMods.registration_unknown_hint"), false));
@@ -931,26 +865,11 @@ pub(super) fn render_detail_modal_content(
     }
     configuration = configuration.children(install_error.map(|error| status_notice(colors, error, true)));
 
-    let separator = modal_separator(colors);
-    let sections = div().w_full().flex().flex_col().gap(px(14.));
-    let sections = if targets_started {
-        sections.child(configuration).child(separator).child(overview)
-    } else if detail_state == ModDetailState::Ready {
-        sections.child(overview)
+    let show_project = detail_state == ModDetailState::Ready && !targets_started;
+    let body = if show_project {
+        render_project(colors, state, mod_entry, request_id)
     } else {
-        sections.child(overview).child(separator).child(configuration)
-    };
-    let readme_open = state.levilauncher_readme_file.is_some();
-    let body = if readme_open {
-        // One native scroll owner. The document replaces the overview while
-        // open; do not nest a virtual list in an unconstrained scroll div.
-        div().flex_1().min_h(px(0.)).px(px(20.)).py(px(14.))
-            .child(render_readme(colors, state, mod_entry, request_id))
-            .into_any_element()
-    } else {
-        div().flex_1().min_h(px(0.)).overflow_y_scrollbar().px(px(20.)).py(px(14.))
-            .child(sections)
-            .into_any_element()
+        scroll_detail(colors, &state.levilauncher_detail_scroll, configuration)
     };
 
     let install_mod_id = variant.map(|variant| format!("{mod_id}#{}", variant.label)).unwrap_or_default();
@@ -960,6 +879,8 @@ pub(super) fn render_detail_modal_content(
         && !install_busy && !targets_loading && !unsupported_format
         && variant.is_some() && selected_target.is_some() && !current_ver.is_empty();
     let ready_to_prepare = detail_state == ModDetailState::Ready && !targets_started;
+    let needs_download = detail_state == ModDetailState::Ready && targets_started
+        && !targets_loading && targets.is_empty();
     let footer_hint = if ready_to_prepare {
         t!("LeviLaminaMods.prepare_hint")
     } else if detail_state == ModDetailState::Loading {
@@ -968,8 +889,12 @@ pub(super) fn render_detail_modal_content(
         t!("LeviLaminaMods.load_failed")
     } else if targets_loading {
         t!("LeviLaminaMods.checking_instances")
-    } else if targets.is_empty() {
-        t!("LeviLaminaMods.no_compatible_instances")
+    } else if needs_download {
+        if install_busy {
+            t!("common.processing")
+        } else {
+            t!("LeviLaminaMods.download_install_hint")
+        }
     } else if selected_target.is_none() {
         t!("LeviLaminaMods.select_game_version")
     } else if !can_install {
@@ -977,9 +902,7 @@ pub(super) fn render_detail_modal_content(
     } else {
         t!("LeviLaminaMods.install_task_hint")
     };
-    let mut footer_actions = div().flex_none().flex().items_center().gap(px(8.))
-        .child(crate::ui::components::button::secondary_button(colors, "mod-modal-close", t!("common.close"))
-            .on_click(|_, _, cx| super::mod_install::dismiss_modal(cx)));
+    let mut footer_actions = div().flex_none().flex().items_center().gap(px(8.));
     if ready_to_prepare {
         footer_actions = footer_actions.child(
             crate::ui::components::button::primary_button(colors, "mod-prepare-install", t!("LeviLaminaMods.prepare_install"))
@@ -989,6 +912,14 @@ pub(super) fn render_detail_modal_content(
                     }
                 }),
         );
+    } else if needs_download {
+        if !install_busy {
+            footer_actions = footer_actions.child(
+                crate::ui::components::button::primary_button(colors, "mod-download-install", t!("common.download"))
+                    .min_w(px(96.))
+                    .on_click(move |_, _, cx| super::mod_install::download_and_install(cx, request_id)),
+            );
+        }
     } else if targets_started && detail_state == ModDetailState::Ready {
         if can_install {
             footer_actions = footer_actions.child(
@@ -1007,72 +938,111 @@ pub(super) fn render_detail_modal_content(
                 .child(if install_busy { t!("LeviLaminaMods.installing") } else { install_label }));
         }
     }
-    let footer = div().flex_none().px(px(16.)).py(px(10.))
+    let footer = div().flex_none().min_h(px(64.)).px(px(16.)).py(px(10.))
         .border_t_1().border_color(Hsla { a: 0.12, ..colors.border })
         .flex().flex_wrap().items_center().gap(px(8.))
         .child(div().flex_1().min_w(px(120.)).text_size(px(11.)).text_color(colors.text_muted)
             .child(footer_hint))
         .child(footer_actions);
 
-    div().w(px(720.)).max_w(relative(0.94)).max_h(relative(0.92))
-        .when(readme_open, |element| element.h(relative(0.86)))
-        .bg(colors.surface).rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1().border_color(colors.border).flex().flex_col().overflow_hidden()
+    super::common::detail_surface(colors)
         .child(header).child(body).child(footer)
 }
 
-fn render_readme(colors: &ThemeColors, state: &DownloadPageState, entry: &LeviLaminaModEntry, request_id: u64) -> Div {
-    let selected = state.levilauncher_readme_file.as_ref();
-    let busy = matches!(&state.levilauncher_readme, ModReadmeState::Loading);
-    let mut panel = div().w_full().min_w(px(0.)).flex().flex_col().gap(px(8.))
-        .child(section_title(colors, SharedString::from("README")))
-        .child(div().flex().flex_wrap().items_center().gap(px(6.))
-            .children(entry.readmes.iter().enumerate().map(|(index, descriptor)| {
-                let file = SharedString::from(descriptor.file.clone());
-                let active = selected == Some(&file);
-                let label = if descriptor.lang.is_empty() { file.clone() } else {
-                    SharedString::from(format!("{} · {}", descriptor.file, descriptor.lang))
-                };
-                let button = div().id(ElementId::NamedInteger("mod-readme-file".into(), index as u64))
-                    .flex().items_center().gap(px(5.)).px(px(8.)).py(px(6.))
-                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                    .bg(Hsla { a: if active { 0.14 } else { 0.05 }, ..colors.accent })
-                    .text_size(px(12.)).text_color(if active { colors.accent } else { colors.text_primary })
-                    .child(svg().path(lucide_gpui::icon!(file_text)).size(px(14.)).flex_none())
-                    .child(label);
-                if busy { button.into_any_element() } else {
-                    button.cursor_pointer().on_click(move |_, _, cx| {
-                        super::mod_install::load_readme(cx, request_id, file.clone());
-                    }).into_any_element()
-                }
-            })));
-    if let Some(file) = selected {
-        panel = panel.child(div().w_full().flex().items_center().gap(px(8.))
-            .child(div().flex_1().min_w(px(0.)).text_size(px(11.)).text_color(colors.text_muted)
-                .overflow_hidden().text_ellipsis().child(file.clone()))
-            .child(crate::ui::components::button::ghost_button(colors, "mod-readme-close", t!("common.close"))
-                .on_click(move |_, _, cx| super::mod_install::close_readme(cx, request_id))));
+fn install_configuration_skeleton(colors: &ThemeColors) -> Div {
+    use crate::ui::components::skeleton::text_lines;
+    div().w_full().flex().flex_col().gap(px(16.))
+        .child(div().w_full().flex().flex_wrap().gap(px(12.))
+            .child(div().w(px(320.)).max_w(relative(1.))
+                .child(text_lines(colors, &[(112., 10.), (320., 32.)], px(6.))))
+            .child(div().w(px(196.)).max_w(relative(1.))
+                .child(text_lines(colors, &[(72., 10.), (196., 32.)], px(6.)))))
+        .child(text_lines(colors, &[(136., 12.), (360., 10.)], px(8.)))
+}
+
+fn render_project(colors: &ThemeColors, state: &DownloadPageState, entry: &LeviLaminaModEntry, request_id: u64) -> Div {
+    if let ModReadmeState::Ready { document, items, list_state } = &state.levilauncher_readme {
+        let (document, items, palette) = (document.clone(), items.clone(), *colors);
+        let rows = list(list_state.clone(), move |index, _, cx| {
+            if index == 0 {
+                let state = cx.global::<DownloadPageState>();
+                return state.levilauncher_selected_mod.as_ref().map_or_else(
+                    || div().into_any_element(),
+                    |entry| render_project_intro(&palette, state, entry, request_id).pt(px(14.)).into_any_element(),
+                );
+            }
+            div().id(ElementId::NamedInteger("mod-readme-row".into(), index as u64))
+                .children(items.get(index - 1).map(|item| {
+                    crate::ui::components::markdown::render_item(&document, *item, &palette, palette.bg.l < 0.5)
+                }))
+                .into_any_element()
+        }).size_full();
+        return div().flex_1().min_h(px(0.)).flex().overflow_hidden()
+            .child(div().flex_1().min_w(px(0.)).h_full().pl(px(20.)).pr(px(8.)).child(rows))
+            .child(Scrollbar::for_list("mod-readme-scrollbar", list_state, colors));
     }
+
+    let mut intro = render_project_intro(colors, state, entry, request_id);
     match &state.levilauncher_readme {
-        ModReadmeState::Idle => panel,
-        ModReadmeState::Loading => panel.child(status_notice(colors, t!("common.loading"), false)),
-        ModReadmeState::Error(error) => {
-            let file = selected.cloned();
-            panel.child(status_notice(colors, error.clone(), true))
-                .child(crate::ui::components::button::secondary_button(colors, "mod-readme-retry", t!("common.retry"))
-                    .on_click(move |_, _, cx| {
-                        if let Some(file) = file.clone() {
-                            super::mod_install::load_readme(cx, request_id, file);
-                        }
-                    }))
+        ModReadmeState::Loading => {
+            intro = intro.child(super::common::document_skeleton(colors, t!("common.loading")));
         }
-        ModReadmeState::Ready { document, items, list_state } => panel.size_full().min_h(px(0.)).child(
-            div().flex_1().w_full().min_h(px(0.)).overflow_hidden()
-                .child(crate::ui::components::markdown::render_list(
-                    document.clone(), items.clone(), list_state.clone(), *colors, colors.bg.l < 0.5,
-                ))
-        ),
+        ModReadmeState::Error(error) => {
+            intro = intro.child(status_notice(colors, error.clone(), true));
+            if let Some(file) = state.levilauncher_readme_file.clone() {
+                intro = intro.child(crate::ui::components::button::secondary_button(
+                    colors, "mod-readme-retry", t!("common.retry"),
+                ).on_click(move |_, _, cx| super::mod_install::load_readme(cx, request_id, file.clone())));
+            }
+        }
+        _ => {}
     }
+    scroll_detail(colors, &state.levilauncher_detail_scroll, intro)
+}
+
+fn scroll_detail(colors: &ThemeColors, scroll: &ScrollHandle, content: Div) -> Div {
+    div().flex_1().min_h(px(0.)).flex().overflow_hidden()
+        .child(div().id("mod-detail-scroll").flex_1().min_w(px(0.)).h_full()
+            .overflow_y_scroll().track_scroll(scroll).pl(px(20.)).pr(px(8.)).py(px(14.))
+            .child(content))
+        .child(Scrollbar::new("mod-detail-scrollbar", scroll, colors))
+}
+
+fn render_project_intro(colors: &ThemeColors, state: &DownloadPageState, entry: &LeviLaminaModEntry, request_id: u64) -> Div {
+    let tags = visible_tags(&entry.tags).collect::<Vec<_>>();
+    let readmes = entry.readmes.iter().map(|readme| {
+        let file = SharedString::from(readme.file.clone());
+        let active = state.levilauncher_readme_file.as_ref() == Some(&file);
+        TabItem::new(file.clone(), file.clone(), active, move |_, cx| {
+            super::mod_install::load_readme(cx, request_id, file.clone());
+        }).icon(lucide_gpui::icon!(book_open))
+    }).collect::<Vec<_>>();
+    div().w_full().min_w(px(0.)).flex().flex_col().gap(px(8.))
+        .child(section_title(colors, t!("LeviLaminaMods.overview")))
+        .child(div().text_size(px(13.)).line_height(px(19.)).text_color(colors.text_primary)
+            .child(if entry.description.trim().is_empty() {
+                t!("LeviLaminaMods.no_description").to_string()
+            } else { entry.description.clone() }))
+        .child(div().w_full().flex().flex_wrap().gap(px(16.))
+            .child(metric_item(colors, t!("LeviLaminaMods.column_stars"), entry.stargazer_count.to_string()))
+            .child(metric_item(colors, t!("LeviLaminaMods.column_downloads"), entry.downloads.to_string()))
+            .child(metric_item(colors, t!("LeviLaminaMods.column_updated"), entry.updated_at.clone())))
+        .when(!entry.author.is_empty(), |element| element.child(
+            info_row(colors, t!("CurseForge.author"), entry.author.clone())
+        ))
+        .when(!entry.license.is_empty(), |element| element.child(
+            info_row(colors, t!("AboutSection.dependencies.license"), entry.license.clone())
+        ))
+        .when(!entry.game_versions.is_empty(), |element| element.child(
+            info_row(colors, SharedString::from("Minecraft"), overview_tags(colors, entry.game_versions.iter().map(String::as_str)))
+        ))
+        .when(!tags.is_empty(), |element| element.child(
+            info_row(colors, SharedString::from("tag:"), overview_tags(colors, tags))
+        ))
+        .when(!readmes.is_empty(), |element| element
+            .child(modal_separator(colors))
+            .child(UnderlineTabs::new("mod-readme-tabs", colors, readmes))
+            .pb(px(6.)))
 }
 
 fn modal_separator(colors: &ThemeColors) -> Div {
@@ -1100,10 +1070,27 @@ fn metric_item(colors: &ThemeColors, label: SharedString, value: String) -> Div 
             .text_color(colors.text_primary).child(value))
 }
 
-fn info_row(colors: &ThemeColors, label: SharedString, value: impl Into<SharedString>) -> Div {
+fn visible_tags(tags: &[String]) -> impl Iterator<Item = &str> {
+    tags.iter().map(|tag| tag.trim()).filter(|tag| {
+        !tag.is_empty() && !tag.split_once(':').is_some_and(|(key, _)| {
+            key.eq_ignore_ascii_case("platform") || key.eq_ignore_ascii_case("type")
+        })
+    })
+}
+
+fn overview_tags<'a>(colors: &ThemeColors, tags: impl IntoIterator<Item = &'a str>) -> Div {
+    div().flex().flex_wrap().gap(px(5.)).children(tags.into_iter().map(|tag| {
+        div().max_w(relative(1.)).truncate().px(px(6.)).py(px(2.))
+            .text_size(px(11.)).text_color(colors.text_muted)
+            .bg(Hsla { a: 0.04, ..colors.text_primary })
+            .rounded(px(crate::ui::theme::tokens::radius::XS)).child(tag.to_owned())
+    }))
+}
+
+fn info_row(colors: &ThemeColors, label: SharedString, value: impl IntoElement) -> Div {
     div().w_full().flex().items_start().gap(px(10.))
         .child(div().flex_none().text_size(px(11.)).text_color(colors.text_muted).child(label))
-        .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(colors.text_primary).child(value.into()))
+        .child(div().flex_1().min_w(px(0.)).text_size(px(12.)).text_color(colors.text_primary).child(value))
 }
 
 fn start_mod_install(cx: &mut App, request_id: u64, package_id: String, version: String, expected_path: Option<&SharedString>) {
@@ -1212,7 +1199,7 @@ fn render_dependencies_list(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{LeviLaminaModEntry, ModSort, compare_entries, contains_ignore_ascii_case};
 
     #[test]
     fn catalog_search_matches_ascii_case_without_allocating_the_haystack() {

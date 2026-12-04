@@ -130,6 +130,14 @@ struct ParseState {
 }
 
 pub fn parse_document(markdown: &str) -> Document {
+    parse(markdown, false)
+}
+
+pub(crate) fn parse_repository_readme(markdown: &str) -> Document {
+    parse(markdown, true)
+}
+
+fn parse(markdown: &str, html_images: bool) -> Document {
     let markdown = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
     let normalized_markdown = normalize_update_metadata_lines(markdown);
     let mut options = Options::empty();
@@ -142,8 +150,14 @@ pub fn parse_document(markdown: &str) -> Document {
     let mut state = ParseState::default();
     let mut blocks = Vec::new();
 
-    for event in parser {
+    for (event, range) in parser.into_offset_iter() {
         match event {
+            Event::Start(Tag::HtmlBlock) if html_images => {
+                parse_html_images(&normalized_markdown[range], &mut state, &mut blocks);
+            }
+            Event::InlineHtml(html) if html_images => {
+                parse_html_images(&html, &mut state, &mut blocks);
+            }
             Event::Start(tag) => start_tag(tag, &mut state),
             Event::End(tag_end) => end_tag(tag_end, &mut state, &mut blocks),
             Event::Text(text) => push_text(&text, &mut state, false),
@@ -156,6 +170,20 @@ pub fn parse_document(markdown: &str) -> Document {
 
     flush_unclosed_state(&mut state, &mut blocks);
     Document { blocks }
+}
+
+fn parse_html_images(html: &str, state: &mut ParseState, blocks: &mut Vec<Block>) {
+    if !html.as_bytes().windows(4).any(|part| part.eq_ignore_ascii_case(b"<img")) {
+        return;
+    }
+    static IMAGES: std::sync::LazyLock<scraper::Selector> =
+        std::sync::LazyLock::new(|| scraper::Selector::parse("img").expect("valid image selector"));
+    for image in scraper::Html::parse_fragment(html).select(&IMAGES) {
+        if let Some(src) = image.attr("src").map(str::trim).filter(|src| !src.is_empty()) {
+            let alt = image.attr("alt").unwrap_or_default();
+            push_image(state, blocks, src.to_owned(), alt.to_owned());
+        }
+    }
 }
 
 fn normalize_update_metadata_lines(markdown: &str) -> String {
@@ -333,30 +361,7 @@ fn end_tag(tag_end: TagEnd, state: &mut ParseState, blocks: &mut Vec<Block>) {
         }
         TagEnd::Image => {
             if let Some((destination, alt)) = state.image.take() {
-                if state.current_paragraph.is_some()
-                    && state.current_heading.is_none()
-                    && state.item_stack.is_empty()
-                    && state.table_cell.is_none()
-                    && state.blockquote_depth == 0
-                {
-                    // Images have their own native List row. Flush preceding
-                    // text, then resume the paragraph after the image.
-                    let spans = state.current_paragraph.take().unwrap_or_default();
-                    if spans.iter().any(|span| !span.text.trim().is_empty()) {
-                        blocks.push(Block::Paragraph { spans });
-                    }
-                    blocks.push(Block::Image {
-                        destination, alt, link: state.active_link.clone(), source: None,
-                    });
-                    state.current_paragraph = Some(Vec::new());
-                } else {
-                    // Keep nested list/table/heading semantics intact.
-                    let link = state.active_link.clone().or(Some(destination));
-                    let text = if alt.is_empty() { "[Image]".to_owned() } else { format!("[{alt}]") };
-                    if let Some(spans) = active_spans_mut(state) {
-                        push_span(spans, &text, Style { link, ..Style::default() });
-                    }
-                }
+                push_image(state, blocks, destination, alt);
             }
         }
         TagEnd::CodeBlock => {
@@ -375,6 +380,28 @@ fn end_tag(tag_end: TagEnd, state: &mut ParseState, blocks: &mut Vec<Block>) {
             }
         }
         _ => {}
+    }
+}
+
+fn push_image(state: &mut ParseState, blocks: &mut Vec<Block>, destination: String, alt: String) {
+    if state.current_heading.is_none()
+        && state.item_stack.is_empty()
+        && state.table_cell.is_none()
+        && state.blockquote_depth == 0
+    {
+        // Images have their own List row. Resume a paragraph after flushing its preceding text.
+        if let Some(spans) = state.current_paragraph.as_mut() {
+            if spans.iter().any(|span| !span.text.trim().is_empty()) {
+                blocks.push(Block::Paragraph { spans: std::mem::take(spans) });
+            }
+        }
+        blocks.push(Block::Image { destination, alt, link: state.active_link.clone(), source: None });
+    } else {
+        let link = state.active_link.clone().or(Some(destination));
+        let text = if alt.is_empty() { "[Image]".to_owned() } else { format!("[{alt}]") };
+        if let Some(spans) = active_spans_mut(state) {
+            push_span(spans, &text, Style { link, ..Style::default() });
+        }
     }
 }
 
@@ -989,7 +1016,24 @@ fn soft_wrap_markdown_text(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Block, Item, parse_document};
+    use super::{Block, Item, parse_document, parse_repository_readme};
+
+    #[test]
+    fn repository_readme_renders_html_and_markdown_images_in_order() {
+        let text = "# Arke\n\n<div align=\"center\">\n<img src=\"./assets/ARKE_title.png\" width=\"50%\">\n</div>\n\nBefore <img src='assets/badge.png' alt='A &amp; B'> after.\n\n![ITRP](assets/showcase_ITRP.png)";
+        let mut document = parse_repository_readme(text);
+        document.prepare_remote_images(42, "github.com/LiteLDev/Arke", "README.md");
+        let images = document.blocks.iter().enumerate().filter_map(|(index, block)| match block {
+            Block::Image { source: Some(source), alt, .. } => Some((index, source.url(), alt.as_str())),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(images, [
+            (1, "https://raw.githubusercontent.com/LiteLDev/Arke/HEAD/assets/ARKE_title.png", ""),
+            (3, "https://raw.githubusercontent.com/LiteLDev/Arke/HEAD/assets/badge.png", "A & B"),
+            (5, "https://raw.githubusercontent.com/LiteLDev/Arke/HEAD/assets/showcase_ITRP.png", "ITRP"),
+        ]);
+        assert_eq!(parse_document(text).blocks.iter().filter(|block| matches!(block, Block::Image { .. })).count(), 1);
+    }
 
     #[test]
     fn native_list_items_index_the_original_document() {

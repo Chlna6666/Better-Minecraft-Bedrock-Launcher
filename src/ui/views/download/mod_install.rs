@@ -6,11 +6,16 @@ use tracing::warn;
 
 use crate::core::levilamina::support;
 use crate::core::levilamina::{
-    LeviLaminaModEntry, inspect_installation, mod_release_supports_loader,
+    LeviLaminaModEntry, client_variant_for_loader, inspect_installation, mod_release_supports_loader,
 };
+use crate::core::minecraft::game_package::{CachePolicy, GamePackageSource, Package};
+use crate::core::minecraft::import::compatibility::Version;
+use crate::core::minecraft::install::{self, GameInstallRequest, LeviLaminaModInstall};
+use crate::core::minecraft::remote_versions::{self, RemoteMinecraftVersion};
+use crate::tasks::task_manager;
 use crate::ui::state::local_versions::LocalVersionsState;
 
-use super::state::{DownloadPageState, LeviLaminaModInstallTarget, ModDetailState, ModReadmeState};
+use super::state::{DownloadOperation, DownloadPageState, LeviLaminaModInstallTarget, ModDetailState, ModReadmeState};
 
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
@@ -30,6 +35,7 @@ pub(super) fn open_modal(mod_entry: LeviLaminaModEntry, prepare: bool, cx: &mut 
         state.levilauncher_modal_open = true;
         state.levilauncher_detail_state = ModDetailState::Loading;
         reset_readme(state, cx);
+        state.levilauncher_detail_scroll = gpui::ScrollHandle::new();
         state.levilauncher_targets_started = prepare;
         state.levilauncher_install_target_path = None;
         state.levilauncher_install_target_version = SharedString::from("");
@@ -60,10 +66,22 @@ pub(super) fn open_modal(mod_entry: LeviLaminaModEntry, prepare: bool, cx: &mut 
                 }
             }
         })?;
-        if ready && prepare {
+        if ready {
             cx.update(|cx| {
-                if cx.global::<DownloadPageState>().levilauncher_install_targets_request_id == request_id {
+                let state = cx.global::<DownloadPageState>();
+                if state.levilauncher_install_targets_request_id != request_id {
+                    return;
+                }
+                if prepare {
                     prepare_targets(cx);
+                } else if let Some(entry) = &state.levilauncher_selected_mod {
+                    let locale = cx.global::<crate::ui::state::i18n::I18n>().locale();
+                    if let Some(readme) = entry.readmes.iter()
+                        .find(|readme| crate::i18n::Locale::from_code(&readme.lang) == Some(locale))
+                        .or_else(|| entry.readmes.first())
+                    {
+                        load_readme(cx, request_id, SharedString::from(readme.file.clone()));
+                    }
                 }
             })?;
         }
@@ -74,7 +92,7 @@ pub(super) fn open_modal(mod_entry: LeviLaminaModEntry, prepare: bool, cx: &mut 
 /// Discover local targets only for an explicit installation action. The
 /// project detail is already available; changing releases does not reread disk.
 pub(super) fn prepare_targets(cx: &mut App) {
-    let request = cx.update_global(|state: &mut DownloadPageState, _| {
+    let request = cx.update_global(|state: &mut DownloadPageState, cx| {
         if !state.levilauncher_modal_open
             || state.levilauncher_detail_state != ModDetailState::Ready
             || state.levilauncher_install_targets_loading
@@ -83,6 +101,8 @@ pub(super) fn prepare_targets(cx: &mut App) {
             return None;
         }
         let detail = state.levilauncher_selected_mod.clone()?;
+        reset_readme(state, cx);
+        state.levilauncher_detail_scroll = gpui::ScrollHandle::new();
         state.levilauncher_targets_started = true;
         state.levilauncher_install_targets_loading = true;
         state.levilauncher_install_targets.clear();
@@ -130,6 +150,133 @@ pub(super) fn prepare_targets(cx: &mut App) {
     }).detach_logged(cx);
 }
 
+pub(super) fn download_and_install(cx: &mut App, request_id: u64) {
+    let entry = cx.update_global(|state: &mut DownloadPageState, _| {
+        if state.levilauncher_install_targets_request_id != request_id
+            || state.levilauncher_detail_state != ModDetailState::Ready
+            || !state.levilauncher_targets_started
+            || state.levilauncher_install_targets_loading
+            || state.levilauncher_install_busy
+            || !state.levilauncher_install_targets.is_empty()
+        {
+            return None;
+        }
+        let entry = state.levilauncher_selected_mod.clone()?;
+        state.levilauncher_install_busy = true;
+        state.levilauncher_install_error = None;
+        Some(entry)
+    });
+    let Some(entry) = entry else { return };
+    cx.spawn(async move |cx| {
+        let plan = gpui_tokio::Tokio::spawn_result(cx, async move {
+            let (database, catalog) = tokio::try_join!(
+                async { support::database().await.map_err(anyhow::Error::msg) },
+                remote_versions::load(true),
+            )?;
+            if let Some(plan) = select_download(&entry, &database, &catalog) {
+                return Ok(plan);
+            }
+            support::clear_cache();
+            let database = support::database().await.map_err(anyhow::Error::msg)?;
+            select_download(&entry, &database, &catalog)
+                .ok_or_else(|| anyhow::Error::msg(t!("LeviLaminaMods.no_compatible_download").to_string()))
+        }).await;
+        cx.update(|cx| {
+            let state = cx.global::<DownloadPageState>();
+            if state.levilauncher_install_targets_request_id != request_id {
+                return;
+            }
+            let result = plan.map_err(|error| error.to_string())
+                .and_then(|plan| start_download(cx, plan));
+            match result {
+                Ok(()) => dismiss_modal(cx),
+                Err(error) => cx.update_global(|state: &mut DownloadPageState, _| {
+                    state.levilauncher_install_busy = false;
+                    state.levilauncher_install_error = Some(SharedString::from(error));
+                }),
+            }
+        })?;
+        Ok::<(), anyhow::Error>(())
+    }).detach_logged(cx);
+}
+
+fn select_download(
+    entry: &LeviLaminaModEntry,
+    database: &support::Database,
+    catalog: &[RemoteMinecraftVersion],
+) -> Option<GameInstallRequest> {
+    // The catalog is newest first. Automatic setup only selects stable packages.
+    catalog.iter().filter(|game| {
+        game.is_gdk && game.version_type == 0 && game.meta_present
+            && !matches!(game.archival_status, Some(0 | 1))
+    }).find_map(|game| {
+        let source = GamePackageSource::catalog(&game.package_id, true).ok()?;
+        let game_version = source.gdk_version()
+            .and_then(|version| Version::installed(&version, ""))
+            .map_or_else(|| game.version.clone(), |version| version.to_string());
+        if !entry.game_versions.is_empty()
+            && !entry.game_versions.iter().any(|version| game_version_matches(&game_version, version))
+        {
+            return None;
+        }
+        for loader_version in database.loader_versions(&game_version) {
+            if let Some((release, variant)) = compatible_releases(entry, &loader_version).into_iter()
+                .find_map(|release| {
+                    let variant = client_variant_for_loader(entry, &release, &loader_version)?;
+                    Some((release, variant))
+                })
+            {
+                let file_name = super::game::sanitize_game_file_name(&game.version, &game_version, true);
+                let install_folder = format!("{} LeviLamina", file_name.strip_suffix(".msixvc").unwrap_or(&file_name));
+                return Some(GameInstallRequest {
+                    package_key: game.package_id.clone(),
+                    version_label: game_version,
+                    install_folder,
+                    package: Package { source, file_name: file_name.to_string(), md5: game.md5.clone() },
+                    cache_policy: CachePolicy::Reuse,
+                    levilamina_version: Some(loader_version),
+                    levilamina_mod: Some(LeviLaminaModInstall {
+                        package_id: format!("{}#{}", entry.package_id, variant.label),
+                        version: release,
+                    }),
+                    content_import: None,
+                });
+            }
+        }
+        None
+    })
+}
+
+fn game_version_matches(game: &str, advertised: &str) -> bool {
+    let game = game.strip_prefix("1.").unwrap_or(game);
+    let advertised = advertised.strip_prefix("1.").unwrap_or(advertised);
+    game == advertised || game.strip_prefix(advertised).is_some_and(|suffix| suffix.starts_with('.'))
+}
+
+fn start_download(cx: &mut App, request: GameInstallRequest) -> Result<(), String> {
+    let package_id = SharedString::from(request.package_key.clone());
+    let file_name = SharedString::from(request.package.file_name.clone());
+    if cx.global::<DownloadPageState>().operations_by_package.get(&package_id)
+        .and_then(|operation| task_manager::snapshot_arc(&operation.task_id))
+        .is_some_and(|snapshot| !snapshot.is_terminal())
+    {
+        return Err(t!("LeviLaminaMods.download_in_progress").to_string());
+    }
+    let task_id = install::start(request, None)?;
+    let snapshot = task_manager::snapshot_arc(&task_id);
+    cx.update_global(|state: &mut DownloadPageState, _| {
+        state.operations_by_package.insert(package_id.clone(), DownloadOperation {
+            package_id,
+            file_name,
+            task_id: SharedString::from(task_id.to_string()),
+        });
+        if let Some(snapshot) = snapshot {
+            state.task_snapshots.insert(snapshot.id.clone(), snapshot);
+        }
+    });
+    Ok(())
+}
+
 pub(super) fn dismiss_modal(cx: &mut App) {
     cx.update_global(|state: &mut DownloadPageState, cx| {
         state.levilauncher_modal_open = false;
@@ -149,6 +296,7 @@ pub(super) fn dismiss_modal(cx: &mut App) {
 }
 
 fn reset_readme(state: &mut DownloadPageState, cx: &mut App) {
+    state.levilauncher_readme_task = None;
     if let ModReadmeState::Ready { document, .. } = &state.levilauncher_readme {
         document.release_remote_images(cx);
     }
@@ -157,21 +305,14 @@ fn reset_readme(state: &mut DownloadPageState, cx: &mut App) {
     state.levilauncher_readme = ModReadmeState::Idle;
 }
 
-pub(super) fn close_readme(cx: &mut App, modal_request: u64) {
-    cx.update_global(|state: &mut DownloadPageState, cx| {
-        if state.levilauncher_install_targets_request_id == modal_request {
-            reset_readme(state, cx);
-        }
-    });
-}
-
-/// Load only the explicitly selected descriptor, retaining one parsed document
+/// Load the selected descriptor, retaining one parsed document
 /// for the lifetime of the dialog, never adding README bodies to the catalog.
 pub(super) fn load_readme(cx: &mut App, modal_request: u64, file: SharedString) {
     let request = cx.update_global(|state: &mut DownloadPageState, cx| {
         if !state.levilauncher_modal_open
             || state.levilauncher_install_targets_request_id != modal_request
             || state.levilauncher_detail_state != ModDetailState::Ready
+            || state.levilauncher_targets_started
         {
             return None;
         }
@@ -179,9 +320,8 @@ pub(super) fn load_readme(cx: &mut App, modal_request: u64, file: SharedString) 
         if !entry.readmes.iter().any(|descriptor| descriptor.file.as_str() == file.as_ref()) {
             return None;
         }
-        if matches!(&state.levilauncher_readme, ModReadmeState::Loading)
-            || (state.levilauncher_readme_file.as_ref() == Some(&file)
-                && matches!(&state.levilauncher_readme, ModReadmeState::Ready { .. }))
+        if state.levilauncher_readme_file.as_ref() == Some(&file)
+            && matches!(&state.levilauncher_readme, ModReadmeState::Loading | ModReadmeState::Ready { .. })
         {
             return None;
         }
@@ -194,7 +334,7 @@ pub(super) fn load_readme(cx: &mut App, modal_request: u64, file: SharedString) 
         Some((package, request))
     });
     let Some((package, request)) = request else { return };
-    cx.spawn(async move |cx| {
+    let task = cx.spawn(async move |cx| {
         let task = gpui_tokio::Tokio::spawn_result(cx, async move {
             let text = crate::core::levilamina::mod_readme(&package, file.as_ref())
                 .await.map_err(anyhow::Error::msg)?;
@@ -203,7 +343,7 @@ pub(super) fn load_readme(cx: &mut App, modal_request: u64, file: SharedString) 
             if text.len() > 512 * 1024 {
                 anyhow::bail!("README exceeds the 512 KiB display limit");
             }
-            let mut document = crate::ui::components::markdown::parse_document(&text);
+            let mut document = crate::ui::components::markdown::parse_repository_readme(&text);
             document.prepare_remote_images(request, &package, file.as_ref());
             let items = document.linearize();
             if items.len() > 2048 {
@@ -221,7 +361,7 @@ pub(super) fn load_readme(cx: &mut App, modal_request: u64, file: SharedString) 
             }
             state.levilauncher_readme = match result {
                 Ok((document, items)) => ModReadmeState::Ready {
-                    list_state: gpui::ListState::new(items.len(), gpui::ListAlignment::Top, gpui::px(120.)),
+                    list_state: gpui::ListState::new(items.len() + 1, gpui::ListAlignment::Top, gpui::px(120.)),
                     document,
                     items,
                 },
@@ -229,7 +369,10 @@ pub(super) fn load_readme(cx: &mut App, modal_request: u64, file: SharedString) 
             };
         })?;
         Ok::<(), anyhow::Error>(())
-    }).detach_logged(cx);
+    });
+    cx.update_global(|state: &mut DownloadPageState, _| {
+        state.levilauncher_readme_task = Some(task);
+    });
 }
 
 pub(super) fn compatible_releases(

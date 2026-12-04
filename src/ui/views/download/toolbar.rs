@@ -24,6 +24,7 @@ const TOOLBAR_CONTROLS_MIN_WIDTH: f32 =
     SEARCH_WIDTH + PRIMARY_FILTER_WIDTH + SECONDARY_FILTER_WIDTH
         + 2.0 * CONTROL_HEIGHT + 4.0 * CONTROL_GAP;
 const TAB_INSET: f32 = 3.0;
+const TAB_GAP: f32 = 4.0;
 const TAB_HEIGHT: f32 = CONTROL_HEIGHT - 2.0 * (TAB_INSET + 1.0);
 
 pub(super) fn render_toolbar(colors: &ThemeColors, state: &DownloadPageState, i18n: &I18n) -> Div {
@@ -41,7 +42,7 @@ pub(super) fn render_toolbar(colors: &ThemeColors, state: &DownloadPageState, i1
         .w_full()
         .flex_none()
         .px(px(20.))
-        .py(px(12.))
+        .py(px(8.))
         .flex()
         .flex_wrap()
         .items_center()
@@ -138,8 +139,8 @@ fn render_tabs(colors: &ThemeColors, state: &DownloadPageState, i18n: &I18n) -> 
     let transition_seq = state.tab_anim_seq;
 
     let item_width = |tab| match tab {
-        DownloadTab::Plugin if i18n.locale().code() == "ja-JP" => 96.0,
-        _ => 82.0,
+        DownloadTab::Plugin if i18n.locale().code() == "ja-JP" => 93.0,
+        _ => 79.0,
     };
     let offset_before = |tab: DownloadTab| {
         [
@@ -150,7 +151,7 @@ fn render_tabs(colors: &ThemeColors, state: &DownloadPageState, i18n: &I18n) -> 
         ]
         .into_iter()
         .take(tab.index())
-        .map(item_width)
+        .map(|tab| item_width(tab) + TAB_GAP)
         .sum::<f32>()
     };
     let from_x = offset_before(from);
@@ -324,6 +325,7 @@ fn render_tabs(colors: &ThemeColors, state: &DownloadPageState, i18n: &I18n) -> 
             ..colors.settings_card_bg
         })
         .p(px(TAB_INSET))
+        .gap(px(TAB_GAP))
         .rounded(px(crate::ui::theme::tokens::radius::MD))
         .border_1()
         .border_color(Hsla {
@@ -376,7 +378,13 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
                 || state.curseforge_pending_page_index.is_some()
                 || state.curseforge_page_commit_task.is_some()
         }
-        DownloadTab::Mod => false,
+        DownloadTab::Mod => {
+            if state.levilauncher_selected_loader == "native" {
+                state.native_mods_loading
+            } else {
+                state.levilauncher_loading
+            }
+        }
         DownloadTab::Plugin => state.plugin_catalog.loading,
     };
 
@@ -481,19 +489,12 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
         div().into_any_element()
     };
 
-    let refresh = IconButton::new("download-refresh", if refresh_disabled {
-        lucide_gpui::icon!(loader_circle)
-    } else {
-        lucide_gpui::icon!(refresh_cw)
-    })
+    let refresh = IconButton::new("download-refresh", lucide_gpui::icon!(refresh_cw))
         .icon_color(colors.text_secondary)
         .w(px(CONTROL_HEIGHT))
         .h(px(CONTROL_HEIGHT))
         .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .bg(Hsla {
-            a: 0.05,
-            ..colors.text_secondary
-        })
+        .spinning(refresh_disabled)
         .disabled(refresh_disabled)
         .on_click(|_ev, window, cx: &mut App| {
             let refreshed_tab = cx.read_global(|s: &DownloadPageState, _cx| s.tab);
@@ -596,10 +597,6 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
                                 .w(px(CONTROL_HEIGHT))
                                 .h(px(CONTROL_HEIGHT))
                                 .rounded(px(crate::ui::theme::tokens::radius::MD))
-                                .bg(Hsla {
-                                    a: 0.06,
-                                    ..colors.text_secondary
-                                })
                                 .on_click(|_, window, cx| {
                                     super::version_import::pick_and_import_local_version(
                                         window, cx,

@@ -302,12 +302,7 @@ fn load(page_index_override: Option<usize>, cx: &mut App) {
                     // 关键：不再在这里 prune 图片缓存，让列表视图自己根据可视区管理
                     true
                 }) {
-                    Ok(true) => {
-                        if let Err(error) = cx.refresh() {
-                            tracing::trace!("curseforge results success refresh skipped: {error}");
-                        }
-                    }
-                    Ok(false) => {}
+                    Ok(_) => {}
                     Err(error) => tracing::warn!("curseforge results update failed: {error:?}"),
                 }
             }
@@ -329,12 +324,7 @@ fn load(page_index_override: Option<usize>, cx: &mut App) {
                     }
                     true
                 }) {
-                    Ok(true) => {
-                        if let Err(error) = cx.refresh() {
-                            tracing::trace!("curseforge results error refresh skipped: {error}");
-                        }
-                    }
-                    Ok(false) => {}
+                    Ok(_) => {}
                     Err(error) => {
                         tracing::warn!("curseforge results error update failed: {error:?}")
                     }

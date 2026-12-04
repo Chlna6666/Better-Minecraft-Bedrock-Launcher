@@ -377,7 +377,7 @@ fn render_loading_placeholder(
                 .min_w(px(0.))
                 .overflow_hidden()
                 .px(px(20.))
-                .py(px(16.))
+                .pt(px(4.))
                 .flex()
                 .flex_col()
                 .children(rows),
@@ -491,7 +491,7 @@ pub(super) fn render_game_panel(
     .min_h(px(0.))
     .min_w(px(0.))
     .px(px(20.))
-    .py(px(16.))
+    .pt(px(4.))
     .scrollbar_width(px(0.));
 
     let footer = div()
@@ -1200,7 +1200,7 @@ fn reopen_game_dialog_for_redownload(window: &mut Window, cx: &mut App, dialog: 
     open_game_dialog(window, cx, dialog);
 }
 
-fn sanitize_game_file_name(raw_name: &str, fallback: &str, is_gdk: bool) -> SharedString {
+pub(super) fn sanitize_game_file_name(raw_name: &str, fallback: &str, is_gdk: bool) -> SharedString {
     let mut value = raw_name
         .trim()
         .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
@@ -1479,6 +1479,7 @@ fn build_game_install_request(
         },
         cache_policy: dialog.cache_policy,
         levilamina_version,
+        levilamina_mod: None,
         content_import: dialog
             .import_after
             .as_ref()

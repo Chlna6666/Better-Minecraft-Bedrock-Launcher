@@ -72,6 +72,7 @@ pub struct IconButton {
     base: gpui::Div,
     icon_path: &'static str,
     icon_size: f32,
+    spinning: bool,
     icon_color: Option<gpui::Hsla>,
     label: Option<SharedString>,
     disabled: bool,
@@ -85,6 +86,7 @@ impl IconButton {
             base: div(),
             icon_path,
             icon_size: 18.0,
+            spinning: false,
             icon_color: None,
             label: None,
             disabled: false,
@@ -94,6 +96,11 @@ impl IconButton {
 
     pub fn icon_size(mut self, icon_size: f32) -> Self {
         self.icon_size = icon_size;
+        self
+    }
+
+    pub fn spinning(mut self, spinning: bool) -> Self {
+        self.spinning = spinning;
         self
     }
 
@@ -130,6 +137,21 @@ impl Styled for IconButton {
 impl RenderOnce for IconButton {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let icon_color = self.icon_color.unwrap_or(gpui::transparent_black());
+        use gpui::AnimationExt as _;
+        let icon = themed_icon(self.icon_path, self.icon_size, icon_color);
+        let icon = if self.spinning && !crate::core::ui_prefs::reduced_motion() {
+            icon.with_visual_animation(
+                "icon-button-spin",
+                crate::ui::animation::repeating_linear_motion(std::time::Duration::from_millis(900))
+                    .with_property(gpui::AnimationProperty::rotation(
+                        gpui::radians(0.0), gpui::radians(std::f32::consts::TAU),
+                    )),
+            )
+            .expect("icon rotation is a visual property")
+            .into_any_element()
+        } else {
+            icon.into_any_element()
+        };
         let mut button = self
             .base
             .id(self.id)
@@ -137,7 +159,7 @@ impl RenderOnce for IconButton {
             .items_center()
             .justify_center()
             .gap(px(6.))
-            .child(themed_icon(self.icon_path, self.icon_size, icon_color));
+            .child(icon);
 
         if self.disabled {
             button = button.opacity(0.45);

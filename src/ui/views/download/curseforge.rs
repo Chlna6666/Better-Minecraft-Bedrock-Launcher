@@ -1,10 +1,11 @@
+use crate::ui::components::scroll::Scrollbar;
 use crate::ui::components::dropdown::{Dropdown, DropdownOption};
 use crate::ui::components::html_renderer::render_document;
 use crate::ui::components::icon::themed_icon;
 use crate::ui::components::input::{Input, Paste};
 use crate::ui::components::modal;
 use crate::ui::hooks::local_versions::{
-    LocalVersionsSnapshot, dropdown_label, snapshot, use_versions,
+    LocalVersionsSnapshot, dropdown_label, snapshot,
 };
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
@@ -12,8 +13,6 @@ use crate::ui::views::download::state::{DownloadPageState, DownloadTab};
 use gpui::AnimationExt;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_hooks::{hook_element, hook_render};
-use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -41,6 +40,7 @@ pub(crate) fn on_api_source_changed(cx: &mut App) {
         state.curseforge_loading = false;
         state.curseforge_error = None;
         state.curseforge_categories.clear();
+        state.curseforge_categories_revision = state.curseforge_categories_revision.wrapping_add(1);
         state.curseforge_versions.clear();
         state.curseforge_selected_root_id = None;
         state.curseforge_selected_sub_id = None;
@@ -116,7 +116,7 @@ fn clamped_results_scroll_offset_y(state: &DownloadPageState) -> Pixels {
     scroll_handle.offset().y.clamp(-max_offset_y, px(0.))
 }
 
-fn clamp_results_scroll(state: &mut DownloadPageState) {
+fn clamp_results_scroll(state: &DownloadPageState) {
     let current_offset = state.curseforge_results_scroll.offset();
     let clamped_offset_y = clamped_results_scroll_offset_y(state);
 
@@ -129,66 +129,10 @@ fn clamp_results_scroll(state: &mut DownloadPageState) {
         .set_offset(point(px(0.), clamped_offset_y));
 }
 
-#[derive(Clone, PartialEq)]
-struct ResourcePanelSignature {
-    install_open: bool,
-    install_stage: crate::ui::views::download::state::CurseForgeInstallStage,
-    install_error: Option<SharedString>,
-    install_file_count: usize,
-    install_selected_file_id: Option<i32>,
-    install_target_folder: Option<SharedString>,
-    mod_page_open: bool,
-    mod_page_loading: bool,
-    mod_page_error: Option<SharedString>,
-    mod_page_mod_id: Option<i32>,
-    mod_page_mod: Option<crate::ui::views::download::state::CurseForgeModEntry>,
-    mod_page_document_revision: u64,
-}
-
-impl ResourcePanelSignature {
-    fn matches_state(&self, state: &DownloadPageState) -> bool {
-        self.install_open == state.curseforge_install_open
-            && self.install_stage == state.curseforge_install_stage
-            && self.install_error == state.curseforge_install_error
-            && self.install_file_count == state.curseforge_install_files.len()
-            && self.install_selected_file_id == state.curseforge_install_selected_file_id
-            && self.install_target_folder == state.curseforge_install_target_folder
-            && self.mod_page_open == state.curseforge_mod_page_open
-            && self.mod_page_loading == state.curseforge_mod_page_loading
-            && self.mod_page_error == state.curseforge_mod_page_error
-            && self.mod_page_mod_id == state.curseforge_mod_page_mod_id
-            && self.mod_page_mod == state.curseforge_mod_page_mod
-            && self.mod_page_document_revision == state.curseforge_mod_page_document_revision
-    }
-}
-
-fn resource_panel_signature(state: &DownloadPageState) -> ResourcePanelSignature {
-    ResourcePanelSignature {
-        install_open: state.curseforge_install_open,
-        install_stage: state.curseforge_install_stage,
-        install_error: state.curseforge_install_error.clone(),
-        install_file_count: state.curseforge_install_files.len(),
-        install_selected_file_id: state.curseforge_install_selected_file_id,
-        install_target_folder: state.curseforge_install_target_folder.clone(),
-        mod_page_open: state.curseforge_mod_page_open,
-        mod_page_loading: state.curseforge_mod_page_loading,
-        mod_page_error: state.curseforge_mod_page_error.clone(),
-        mod_page_mod_id: state.curseforge_mod_page_mod_id,
-        mod_page_mod: state.curseforge_mod_page_mod.clone(),
-        mod_page_document_revision: state.curseforge_mod_page_document_revision,
-    }
-}
-
-#[hook_element]
 pub(crate) struct ResourcePanelView {
-    _subscriptions: Vec<Subscription>,
     focus_handle: FocusHandle,
     sidebar: Entity<SidebarView>,
     content: Entity<ContentView>,
-    detail_image_cache: Entity<BoundedImageCache>,
-    initial_tab: crate::ui::views::download::state::DownloadTab,
-    last_signature: ResourcePanelSignature,
-    last_manage_selected_folder: Option<SharedString>,
     active: bool,
 }
 
@@ -197,75 +141,11 @@ impl ResourcePanelView {
         let cache = BoundedImageCache::new(detail_image_cache_config(), cx);
         cx.set_global(GlobalDetailImageCache(cache.clone()));
 
-        let (initial_tab, initial_signature) = cx.read_global(|state: &DownloadPageState, _cx| {
-            (state.tab, resource_panel_signature(state))
-        });
-
-        let mut subscriptions = vec![
-            cx.observe_global::<DownloadPageState>(|this, cx| {
-                if !this.active {
-                    return;
-                }
-                let state = cx.global::<DownloadPageState>();
-                let current_tab = state.tab;
-                let signature_changed = !this.last_signature.matches_state(state);
-                if current_tab != this.initial_tab || signature_changed {
-                    this.initial_tab = current_tab;
-                    if signature_changed {
-                        this.last_signature = resource_panel_signature(state);
-                    }
-                    cx.notify();
-                }
-            }),
-            cx.observe_global::<crate::ui::views::manage::state::ManagePageState>(|this, cx| {
-                if !this.active {
-                    return;
-                }
-                let folder = cx
-                    .global::<crate::ui::views::manage::state::ManagePageState>()
-                    .selected_folder
-                    .clone();
-                if this.last_manage_selected_folder == folder {
-                    return;
-                }
-                this.last_manage_selected_folder = folder;
-                let modal_visible = cx.read_global(|state: &DownloadPageState, _| {
-                    state.curseforge_install_open || state.curseforge_mod_page_open
-                });
-                if modal_visible {
-                    cx.notify();
-                }
-            }),
-        ];
-        subscriptions.push(
-            cx.observe_global::<crate::ui::state::theme::ThemeState>(|this, cx| {
-                if this.active {
-                    cx.notify();
-                }
-            }),
-        );
-        subscriptions.push(cx.observe_global::<I18n>(|this, cx| {
-            if this.active {
-                cx.notify();
-            }
-        }));
-        subscriptions.shrink_to_fit();
         Self {
-            _subscriptions: subscriptions,
             focus_handle: cx.focus_handle().tab_stop(true),
             sidebar: cx.new(SidebarView::new),
             content: cx.new(ContentView::new),
-            detail_image_cache: cache,
-            initial_tab,
-            last_signature: initial_signature,
-            last_manage_selected_folder: cx
-                .global::<crate::ui::views::manage::state::ManagePageState>()
-                .selected_folder
-                .clone(),
             active: false,
-            __gpui_hooks: RefCell::new(Vec::new()),
-            __gpui_hook_index: Cell::new(0),
-            __gpui_hook_count: Cell::new(0),
         }
     }
 
@@ -281,43 +161,14 @@ impl ResourcePanelView {
             .content
             .update(cx, |view, cx| view.set_active(active, cx));
         if active {
-            let (tab, signature) = cx.read_global(|state: &DownloadPageState, _| {
-                (state.tab, resource_panel_signature(state))
-            });
-            self.initial_tab = tab;
-            self.last_signature = signature;
-            self.last_manage_selected_folder = cx
-                .global::<crate::ui::views::manage::state::ManagePageState>()
-                .selected_folder
-                .clone();
             cx.notify();
         }
     }
 }
 
-#[hook_render]
 impl Render for ResourcePanelView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = window.animation_time();
-        let theme = cx.global::<crate::ui::state::theme::ThemeState>();
-        let colors = crate::ui::theme::lerp_theme_colors(
-            &crate::ui::theme::LightColors::theme(),
-            &crate::ui::theme::DarkColors::theme(),
-            theme.factor(now),
-            theme.accent,
-        );
-        let local_versions = use_versions(self, cx);
-        let state = cx.global::<DownloadPageState>();
-        let manage_state = cx.global::<crate::ui::views::manage::state::ManagePageState>();
-        render_resource_panel(
-            &colors,
-            state,
-            &self.sidebar,
-            &self.content,
-            &self.detail_image_cache,
-            manage_state.selected_folder.clone(),
-            &local_versions,
-        )
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        render_resource_panel(&self.sidebar, &self.content)
         .key_context("Download")
         .track_focus(&self.focus_handle)
         .on_mouse_down(MouseButton::Left, {
@@ -336,7 +187,7 @@ pub(crate) struct SidebarView {
     sidebar_image_cache: Entity<BoundedImageCache>,
     last_root_id: Option<i32>,
     last_sub_id: Option<i32>,
-    last_category_count: usize,
+    last_categories_revision: u64,
     last_loaded: bool,
     active: bool,
 }
@@ -349,19 +200,19 @@ impl SidebarView {
                 sidebar_image_cache: BoundedImageCache::new(sidebar_image_cache_config(), cx),
                 last_root_id: None,
                 last_sub_id: None,
-                last_category_count: 0,
+                last_categories_revision: 0,
                 last_loaded: false,
                 active: false,
             };
         }
 
-        let (last_root_id, last_sub_id, last_category_count, last_loaded) =
+        let (last_root_id, last_sub_id, last_categories_revision, last_loaded) =
             cx.read_global(|state: &DownloadPageState, _cx| {
                 (
                     state.curseforge_selected_root_id,
                     state.curseforge_selected_sub_id,
-                    state.curseforge_categories.len(),
-                    state.curseforge_loaded,
+                    state.curseforge_categories_revision,
+                    state.curseforge_loaded || state.curseforge_error.is_some(),
                 )
             });
         let subscriptions = vec![
@@ -369,24 +220,24 @@ impl SidebarView {
                 if !this.active {
                     return;
                 }
-                let (root_id, sub_id, category_count, loaded) =
+                let (root_id, sub_id, categories_revision, loaded) =
                     cx.read_global(|state: &DownloadPageState, _cx| {
                         (
                             state.curseforge_selected_root_id,
                             state.curseforge_selected_sub_id,
-                            state.curseforge_categories.len(),
-                            state.curseforge_loaded,
+                            state.curseforge_categories_revision,
+                            state.curseforge_loaded || state.curseforge_error.is_some(),
                         )
                     });
 
                 if root_id != this.last_root_id
                     || sub_id != this.last_sub_id
-                    || category_count != this.last_category_count
+                    || categories_revision != this.last_categories_revision
                     || loaded != this.last_loaded
                 {
                     this.last_root_id = root_id;
                     this.last_sub_id = sub_id;
-                    this.last_category_count = category_count;
+                    this.last_categories_revision = categories_revision;
                     this.last_loaded = loaded;
                     cx.notify();
                 }
@@ -408,7 +259,7 @@ impl SidebarView {
             sidebar_image_cache: BoundedImageCache::new(sidebar_image_cache_config(), cx),
             last_root_id,
             last_sub_id,
-            last_category_count,
+            last_categories_revision,
             last_loaded,
             active: false,
         }
@@ -420,17 +271,17 @@ impl SidebarView {
         }
         self.active = active;
         if active {
-            let (root, sub, count, loaded) = cx.read_global(|state: &DownloadPageState, _| {
+            let (root, sub, revision, loaded) = cx.read_global(|state: &DownloadPageState, _| {
                 (
                     state.curseforge_selected_root_id,
                     state.curseforge_selected_sub_id,
-                    state.curseforge_categories.len(),
-                    state.curseforge_loaded,
+                    state.curseforge_categories_revision,
+                    state.curseforge_loaded || state.curseforge_error.is_some(),
                 )
             });
             self.last_root_id = root;
             self.last_sub_id = sub;
-            self.last_category_count = count;
+            self.last_categories_revision = revision;
             self.last_loaded = loaded;
             cx.notify();
         }
@@ -453,27 +304,35 @@ impl Render for SidebarView {
     }
 }
 
+fn content_status(state: &DownloadPageState) -> (u64, bool, bool, bool) {
+    (
+        state.curseforge_results_list_seq,
+        state.curseforge_results_loading || state.curseforge_pending_page_index.is_some()
+            || state.curseforge_page_commit_task.is_some(),
+        state.curseforge_results_error.is_some() || state.curseforge_error.is_some(),
+        state.curseforge_loaded,
+    )
+}
+
 pub(crate) struct ContentView {
     _subscriptions: Vec<Subscription>,
     results_list: Entity<ResultsListView>,
-    last_tab: crate::ui::views::download::state::DownloadTab,
+    last_status: (u64, bool, bool, bool),
     active: bool,
 }
 
 impl ContentView {
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
-        let initial_tab = cx.read_global(|state: &DownloadPageState, _cx| state.tab);
+        let last_status = content_status(cx.global::<DownloadPageState>());
 
         let subscriptions = vec![
             cx.observe_global::<DownloadPageState>(|this, cx| {
                 if !this.active {
                     return;
                 }
-                // 关键：只在标签页变化时刷新
-                let current_tab = cx.read_global(|state: &DownloadPageState, _cx| state.tab);
-
-                if current_tab != this.last_tab {
-                    this.last_tab = current_tab;
+                let status = content_status(cx.global::<DownloadPageState>());
+                if status != this.last_status {
+                    this.last_status = status;
                     cx.notify();
                 }
             }),
@@ -491,7 +350,7 @@ impl ContentView {
         Self {
             _subscriptions: subscriptions,
             results_list: cx.new(ResultsListView::new),
-            last_tab: initial_tab,
+            last_status,
             active: false,
         }
     }
@@ -505,7 +364,7 @@ impl ContentView {
             .results_list
             .update(cx, |view, cx| view.set_active(active, cx));
         if active {
-            self.last_tab = cx.global::<DownloadPageState>().tab;
+            self.last_status = content_status(cx.global::<DownloadPageState>());
             cx.notify();
         }
     }
@@ -879,11 +738,7 @@ fn render_detail_files_panel(
                 ),
         )
         .when(files_loading, |this| {
-            this.child(status_card(
-                colors,
-                t!("CurseForgeInstall.loading_files").as_ref(),
-                None,
-            ))
+            this.child(super::common::document_skeleton(colors, t!("CurseForgeInstall.loading_files")))
         })
         .when_some(files_error, |this, error| {
             this.child(status_card(
@@ -991,21 +846,15 @@ fn render_detail_description_panel(
         })
 }
 
-pub(super) fn render_resource_panel(
-    _colors: &ThemeColors,
-    _state: &DownloadPageState,
-    sidebar: &Entity<SidebarView>,
-    content: &Entity<ContentView>,
-    _detail_image_cache: &Entity<BoundedImageCache>,
-    _selected_folder: Option<SharedString>,
-    _local_versions: &LocalVersionsSnapshot,
-) -> Div {
+fn render_resource_panel(sidebar: &Entity<SidebarView>, content: &Entity<ContentView>) -> Div {
     let body = div()
         .size_full()
         .flex()
         .overflow_hidden()
         .gap(px(20.))
-        .p(px(12.))
+        .px(px(12.))
+        .pt(px(4.))
+        .pb(px(8.))
         .min_h(px(0.))
         .min_w(px(0.))
         .when(should_render_sidebar(), |this| {
@@ -1256,6 +1105,21 @@ fn render_sidebar(
         }),
     ));
 
+    if root_items.is_empty() && !state.curseforge_loaded && state.curseforge_error.is_none() {
+        use crate::ui::components::skeleton::{skeleton_text, static_block};
+        let block = |width, height| {
+            static_block(px(width), px(height), px(4.), colors.text_secondary, 0.12)
+        };
+        let rows = div().flex().flex_col().gap(px(2.)).children(
+            [62., 46., 52., 65., 44.].into_iter().map(|width| {
+                div().h(px(40.)).px(px(12.)).flex().items_center().gap(px(10.))
+                    .child(block(18., 18.))
+                    .child(block(width, 11.))
+            }),
+        );
+        content = content.child(skeleton_text("cf-sidebar-category-loading".into(), rows));
+    }
+
     for c in root_items {
         let id = c.id;
         let label = localize_tag(i18n, c.name.as_ref(), Some(c.slug.as_ref()));
@@ -1466,7 +1330,9 @@ fn render_sidebar(
                 .child(t!("CurseForge.categories")),
         )
         .when_some(status, |this, status| this.child(status))
-        .child(scroll_area)
+        .child(div().flex_1().min_h(px(0.)).flex()
+            .child(scroll_area.min_w(px(0.)))
+            .child(Scrollbar::new("cf-sidebar-scrollbar", &state.curseforge_sidebar_scroll, colors).transient()))
 }
 
 fn render_content(
@@ -1478,24 +1344,6 @@ fn render_content(
 ) -> Div {
     let state = cx.global::<DownloadPageState>();
     let i18n = cx.global::<I18n>();
-    let shell = |child: Div| {
-        child
-            .size_full()
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .border_1()
-            .border_color(Hsla {
-                a: 0.06,
-                ..colors.border
-            })
-            .bg(Hsla {
-                a: 0.85,
-                ..colors.surface
-            })
-            .overflow_hidden()
-            .min_w(px(0.))
-            .min_h(px(0.))
-    };
-
     let show_initial_loading = !state.curseforge_loaded
         && state.curseforge_error.is_none()
         && state.curseforge_mods.is_empty();
@@ -1509,37 +1357,16 @@ fn render_content(
     let sub_name = state
         .curseforge_selected_sub_id
         .and_then(|id| state.curseforge_categories.iter().find(|c| c.id == id))
-        .map(|c| c.name.clone());
-
-    let version_label = if state.curseforge_selected_game_version.trim().is_empty() {
-        t!("CurseForge.all_versions")
-    } else {
-        state.curseforge_selected_game_version.clone()
-    };
-
-    let (sort_label, sort_is_default) = match state.curseforge_sort_field {
-        2 => (t!("CurseForge.sort_popularity"), false),
-        3 => (t!("CurseForge.sort_updated"), false),
-        4 => (t!("CurseForge.sort_name"), false),
-        6 => (t!("CurseForge.sort_downloads"), false),
-        _ => (t!("CurseForge.sort_featured"), true),
-    };
+        .map(|c| localize_tag(i18n, c.name.as_ref(), Some(c.slug.as_ref())));
 
     let search = state.search_query.trim();
 
     let status_chip = div()
-        .px(px(12.))
-        .h(px(28.))
-        .rounded(px(crate::ui::theme::tokens::radius::FULL))
-        .bg(Hsla {
-            a: 0.15,
-            ..colors.accent
-        })
-        .border_1()
-        .border_color(Hsla {
-            a: 0.35,
-            ..colors.accent
-        })
+        .flex_none()
+        .px(px(8.))
+        .h(px(20.))
+        .rounded_full()
+        .bg(Hsla { a: 0.10, ..colors.accent })
         .flex()
         .items_center()
         .child(
@@ -1560,51 +1387,10 @@ fn render_content(
                 }),
         );
 
-    let cf_chip = |label: SharedString,
-                   clickable: bool,
-                   on_click: Option<Box<dyn Fn(&mut Window, &mut App)>>| {
-        div()
-            .h(px(24.))
-            .px(px(10.))
-            .rounded(px(crate::ui::theme::tokens::radius::FULL))
-            .border_1()
-            .border_color(Hsla {
-                a: 0.08,
-                ..colors.border
-            })
-            .bg(Hsla {
-                a: 0.70,
-                ..colors.surface
-            })
-            .flex()
-            .items_center()
-            .text_size(px(12.))
-            .font_weight(FontWeight::BOLD)
-            .text_color(colors.text_secondary)
-            .when(clickable, |this| this.cursor_pointer())
-            .when_some(on_click, |this, on_click| {
-                this.on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
-                    on_click(window, cx);
-                })
-            })
-            .child(label)
-    };
-
     let topbar = div()
         .flex_none()
-        .m(px(12.))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .bg(Hsla {
-            a: 0.78,
-            ..colors.surface
-        })
-        .border_1()
-        .border_color(Hsla {
-            a: 0.06,
-            ..colors.border
-        })
         .px(px(12.))
-        .py(px(10.))
+        .py(px(4.))
         .flex()
         .items_center()
         .justify_between()
@@ -1668,38 +1454,6 @@ fn render_content(
                             )
                         }),
                 )
-                .child(cf_chip(
-                    version_label.clone(),
-                    !state.curseforge_selected_game_version.trim().is_empty(),
-                    Some(Box::new(move |_window, cx| {
-                        cx.update_global(|state: &mut DownloadPageState, cx| {
-                            if state.curseforge_selected_game_version.trim().is_empty() {
-                                return;
-                            }
-                            state.curseforge_selected_game_version = SharedString::from("");
-                            state.curseforge_page_index = 0;
-                            state.curseforge_disable_result_logos = true;
-                            invalidate_results_now(state, cx);
-                        });
-                        ensure_results_loaded(cx);
-                    })),
-                ))
-                .child(cf_chip(
-                    sort_label.clone(),
-                    !sort_is_default,
-                    Some(Box::new(move |_window, cx| {
-                        cx.update_global(|state: &mut DownloadPageState, cx| {
-                            if state.curseforge_sort_field == 1 {
-                                return;
-                            }
-                            state.curseforge_sort_field = 1;
-                            state.curseforge_page_index = 0;
-                            state.curseforge_disable_result_logos = true;
-                            invalidate_results_now(state, cx);
-                        });
-                        ensure_results_loaded(cx);
-                    })),
-                ))
                 .when(!search.is_empty(), |this| {
                     let input = state.search_input.clone();
                     let clipped = truncate_with_ellipsis(search, 16);
@@ -1774,33 +1528,17 @@ fn render_content(
             results_list.clone().into_any_element()
         });
 
-    let page_size = state.curseforge_page_size.max(1) as usize;
-    let _total_items = state
-        .curseforge_total_count
-        .map(|v| v as usize)
-        .unwrap_or_else(|| state.curseforge_mods.len());
-    let _total_pages = state
-        .curseforge_total_count
-        .map(|tot| ((tot as usize) + page_size - 1) / page_size)
-        .unwrap_or_else(|| {
-            if state.curseforge_has_more {
-                state.curseforge_page_index + 2
-            } else {
-                state.curseforge_page_index + 1
-            }
-        });
-
     let footer = div()
         .flex_none()
         .px(px(16.))
-        .py(px(12.))
+        .py(px(4.))
         .bg(Hsla {
             a: 0.30,
             ..colors.surface
         })
         .child(render_pager(cx, colors));
 
-    shell(div())
+    div().size_full().min_w(px(0.))
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -1886,6 +1624,7 @@ fn render_results_list(
     let default_install_target = default_install_target_for_results(cx);
     let results_scroll = cx.global::<DownloadPageState>().curseforge_results_scroll.clone();
     let handle = UniformListScrollHandle::with_base_handle(results_scroll.clone());
+    let scrollbar = Scrollbar::new("cf-results-scrollbar", &results_scroll, colors).transient();
     let list = uniform_list_each("curseforge-results-scroll", row_count, move |index, _, _| {
         div().w_full().h(px(RESULT_CARD_PITCH_PX)).pb(px(6.)).flex_none().child(
             render_result_card(
@@ -1913,7 +1652,9 @@ fn render_results_list(
             cx.stop_propagation();
         }
     });
-    let content = div().size_full().p(px(12.)).child(list);
+    let content = div().size_full().px(px(12.)).flex()
+        .child(div().flex_1().min_w(px(0.)).h_full().child(list))
+        .child(scrollbar);
 
     let mut content = div().size_full().relative().overflow_hidden().child(content);
     if show_loading_overlay {
@@ -3544,6 +3285,20 @@ fn render_install_modal(
     )
 }
 
+fn detail_skeleton(colors: &ThemeColors) -> Div {
+    use crate::ui::components::skeleton::{static_block, text_lines};
+
+    let block = |width, height| static_block(px(width), px(height), px(8.), colors.text_secondary, 0.10)
+        .max_w(relative(1.));
+    div().w_full().mt(px(12.)).flex().flex_wrap().items_start().gap(px(24.))
+        .child(div().w(px(400.)).max_w_full().flex().flex_col().gap(px(16.))
+            .child(block(400., 240.))
+            .child(div().flex().gap(px(10.)).child(block(192., 56.)).child(block(192., 56.))))
+        .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(16.))
+            .child(text_lines(colors, &[(152., 18.), (300., 36.), (300., 36.), (300., 36.)], px(8.)))
+            .child(text_lines(colors, &[(128., 16.), (300., 10.), (256., 10.)], px(8.))))
+}
+
 fn render_mod_page_modal(
     colors: &ThemeColors,
     i18n: &I18n,
@@ -3553,62 +3308,36 @@ fn render_mod_page_modal(
     local_versions: &LocalVersionsSnapshot,
     owner_view: EntityId,
 ) -> AnyElement {
+    let hover = Hsla { a: 0.09, ..colors.text_primary };
     let toolbar_button = |label: SharedString, icon_path: &'static str, primary: bool| {
-        div()
-            .h(px(42.))
-            .px(px(16.))
-            .rounded(px(crate::ui::theme::tokens::radius::MD))
-            .bg(if primary {
-                colors.accent
-            } else {
-                Hsla {
-                    a: 0.62,
-                    ..colors.surface
-                }
-            })
-            .border_1()
-            .border_color(Hsla {
-                a: 0.12,
-                ..colors.border
-            })
+        let fg = if primary { colors.accent } else { colors.text_primary };
+        use crate::ui::components::tooltip::{Tooltip, TooltipStatus};
+
+        let tooltip = if primary {
+            Tooltip::new(label).with_status(TooltipStatus::Info)
+        } else {
+            Tooltip::new(label)
+        };
+        tooltip.attach(div()
+            .id(icon_path)
+            .size(px(36.))
+            .rounded(px(crate::ui::theme::tokens::radius::SM))
+            .hover(move |button| button.bg(hover))
             .cursor_pointer()
+            .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(8.))
-            .text_size(px(12.))
-            .font_weight(FontWeight::BOLD)
-            .text_color(if primary {
-                colors.btn_primary_text
-            } else {
-                colors.text_primary
-            })
-            .child(themed_icon(
-                icon_path,
-                16.0,
-                if primary {
-                    colors.btn_primary_text
-                } else {
-                    colors.text_primary
-                },
-            ))
-            .child(label)
+            .child(themed_icon(icon_path, 16.0, fg)))
     };
 
     let icon_button = |icon_path: &'static str| {
         div()
-            .size(px(42.))
-            .rounded(px(crate::ui::theme::tokens::radius::MD))
-            .bg(Hsla {
-                a: 0.62,
-                ..colors.surface
-            })
-            .border_1()
-            .border_color(Hsla {
-                a: 0.12,
-                ..colors.border
-            })
+            .size(px(36.))
+            .rounded(px(crate::ui::theme::tokens::radius::SM))
+            .hover(move |button| button.bg(hover))
             .cursor_pointer()
+            .flex_none()
             .flex()
             .items_center()
             .justify_center()
@@ -3693,21 +3422,18 @@ fn render_mod_page_modal(
 
     let header = div()
         .px(px(28.))
-        .py(px(18.))
+        .pt(px(10.))
+        .pb(px(4.))
         .flex()
         .items_center()
         .justify_between()
         .gap(px(16.))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.10,
-            ..colors.border
-        })
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(12.))
+                .gap(px(8.))
+                .flex_1()
                 .min_w(px(0.))
                 .child(
                     toolbar_button(
@@ -3730,14 +3456,12 @@ fn render_mod_page_modal(
                                 .text_size(px(15.))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(colors.text_primary)
-                                .child(t!("CurseForge.detail_title")),
+                                .truncate()
+                                .child(state.curseforge_mod_page_mod.as_ref().map_or_else(
+                                    || t!("CurseForge.detail_title"),
+                                    |entry| entry.name.clone(),
+                                )),
                         )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(colors.text_muted)
-                                .child(t!("CurseForge.detail_hint")),
-                        ),
                 ),
         )
         .when_some(state.curseforge_mod_page_mod.clone(), |this, mod_entry| {
@@ -3818,12 +3542,13 @@ fn render_mod_page_modal(
         div()
             .flex_1()
             .min_h(px(0.))
-            .p(px(20.))
-            .child(status_card(
-                colors,
-                t!("CurseForgeMod.loading").as_ref(),
-                None,
-            ))
+            .overflow_hidden()
+            .px(px(28.))
+            .pt(px(4.))
+            .pb(px(22.))
+            .child(div().text_size(px(11.)).text_color(colors.text_muted)
+                .child(t!("CurseForgeMod.loading")))
+            .child(detail_skeleton(colors))
             .into_any_element()
     } else if let Some(err) = state.curseforge_mod_page_error.as_ref() {
         div()
@@ -3958,7 +3683,8 @@ fn render_mod_page_modal(
                         }
                     })
                     .px(px(28.))
-                    .py(px(22.))
+                    .pt(px(4.))
+                    .pb(px(22.))
                     .child(
                         div()
                             .flex()
@@ -4212,20 +3938,7 @@ fn render_mod_page_modal(
     };
 
     modal::dismissible_layer(
-        modal::surface(
-            Hsla {
-                a: 0.92,
-                ..colors.surface
-            },
-            colors.border,
-            px(1000.),
-            px(580.),
-            px(18.),
-        )
-        .w(relative(0.92))
-        .h(relative(0.88))
-        .max_w(px(1040.))
-        .max_h(px(660.))
+        super::common::detail_surface(colors)
         .min_w(px(580.))
         .min_h(px(380.))
         .child(header)

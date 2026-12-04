@@ -1229,13 +1229,10 @@ impl MainWindowView {
         );
         self.notify_download_page(cx);
 
-        let load_task = gpui_tokio::Tokio::spawn_result(cx, async move {
+        let categories_task = gpui_tokio::Tokio::spawn_result(cx, async move {
             let client =
                 crate::core::curseforge::CurseForgeClient::new().map_err(anyhow::Error::msg)?;
-            let (categories, versions) =
-                tokio::join!(client.fetch_categories(), client.fetch_game_versions());
-
-            let mut entries = categories
+            let mut entries = client.fetch_categories().await
                 .map_err(anyhow::Error::msg)?
                 .into_iter()
                 .map(
@@ -1251,13 +1248,13 @@ impl MainWindowView {
                 )
                 .collect::<Vec<_>>();
             entries.sort_by_key(|entry| entry.id);
-            let version_entries = versions
-                .map_err(anyhow::Error::msg)?
-                .into_iter()
-                .map(SharedString::from)
-                .collect::<Vec<_>>();
-
-            Ok::<_, anyhow::Error>((entries, version_entries))
+            Ok::<_, anyhow::Error>(entries)
+        });
+        let versions_task = gpui_tokio::Tokio::spawn_result(cx, async move {
+            let client =
+                crate::core::curseforge::CurseForgeClient::new().map_err(anyhow::Error::msg)?;
+            let versions = client.fetch_game_versions().await.map_err(anyhow::Error::msg)?;
+            Ok::<_, anyhow::Error>(versions.into_iter().map(SharedString::from).collect::<Vec<_>>())
         });
 
         let download_page_view = self.download_page_view.as_ref().map(Entity::downgrade);
@@ -1265,10 +1262,10 @@ impl MainWindowView {
             .global::<crate::ui::views::download::state::DownloadPageState>()
             .curseforge_view_epoch;
         cx.spawn(async move |_this, cx| {
-            let result = load_task.await;
-            match result {
-                Ok((entries, version_entries)) => {
-                    match cx.update_global(
+            let categories = categories_task.await;
+            let category_status = match categories {
+                Ok(entries) => {
+                    let applied = cx.update_global(
                         |s: &mut crate::ui::views::download::state::DownloadPageState, _cx| {
                             if s.curseforge_view_epoch != curseforge_view_epoch
                                 || s.curseforge_metadata_request_id != request_id
@@ -1276,6 +1273,27 @@ impl MainWindowView {
                                 return false;
                             }
                             s.curseforge_categories = entries;
+                            s.curseforge_categories_revision = s.curseforge_categories_revision.wrapping_add(1);
+                            true
+                        },
+                    )?;
+                    if !applied {
+                        return Ok(());
+                    }
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            };
+            let versions = versions_task.await;
+            match category_status.and(versions) {
+                Ok(version_entries) => {
+                    match cx.update_global(
+                        |s: &mut crate::ui::views::download::state::DownloadPageState, _cx| {
+                            if s.curseforge_view_epoch != curseforge_view_epoch
+                                || s.curseforge_metadata_request_id != request_id
+                            {
+                                return false;
+                            }
                             s.curseforge_versions = version_entries;
                             s.curseforge_loaded = true;
                             s.curseforge_loading = false;
