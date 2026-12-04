@@ -34,7 +34,16 @@ static ABSOLUTE_PATH: Lazy<Regex> = Lazy::new(|| {
     ).expect("valid absolute-path regex")
 });
 
-/// Protect log files, DevTools' latest.log tail, and the optional OS console.
+/// Local development logs retain the original context. Exporters always redact.
+pub(crate) fn local_log_text(input: &str) -> Cow<'_, str> {
+    if cfg!(debug_assertions) {
+        Cow::Borrowed(input)
+    } else {
+        redact_log_text(input)
+    }
+}
+
+/// Redact diagnostic output before export and in release log sinks.
 /// The regular expressions execute on the asynchronous file-writer thread for
 /// managed logs, never on UI, scene, download-progress or GPU-owner hot paths.
 pub(crate) fn redact_log_text(input: &str) -> Cow<'_, str> {

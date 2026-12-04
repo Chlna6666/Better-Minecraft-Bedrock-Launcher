@@ -202,14 +202,13 @@ where
     }
 }
 
-// Optional attached terminal output is redacted too. A complete formatted event
-// is accumulated before writing, so tokens split across fmt::Write calls cannot leak.
+// Accumulate a complete formatted event before applying the local log policy.
 #[derive(Default)]
-struct RedactedConsoleWriter {
+struct ConsoleLogWriter {
     bytes: Vec<u8>,
 }
 
-impl std::io::Write for RedactedConsoleWriter {
+impl std::io::Write for ConsoleLogWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -220,13 +219,13 @@ impl std::io::Write for RedactedConsoleWriter {
     }
 }
 
-impl Drop for RedactedConsoleWriter {
+impl Drop for ConsoleLogWriter {
     fn drop(&mut self) {
         if self.bytes.is_empty() {
             return;
         }
         let decoded = String::from_utf8_lossy(&self.bytes);
-        let output = crate::utils::log_privacy::redact_log_text(&decoded);
+        let output = crate::utils::log_privacy::local_log_text(&decoded);
         let _ = crate::utils::console_output::write_stdout(&output);
     }
 }
@@ -414,7 +413,7 @@ pub fn init_logging(
     let console_color_enabled =
         console_enabled && crate::utils::console_output::supports_ansi_stdout();
     let console_layer = tracing_subscriber::fmt::layer()
-        .with_writer(RedactedConsoleWriter::default)
+        .with_writer(ConsoleLogWriter::default)
         .with_timer(UptimeTimer) // 使用启动时间计时器
         .with_ansi(console_color_enabled) // 仅在 VT 实际可用时输出 ANSI
         .with_target(true) // 显示目标模块
