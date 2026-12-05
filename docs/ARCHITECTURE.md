@@ -61,7 +61,7 @@ gfx-<backend> -> gfx-core (+ gfx-memory / gfx-shader)
   `gpui` 不得依赖 BMCBL 应用层。
 - **窗口系统隔离**：`gfx-core` 不依赖 `winit`/`raw-window-handle`；native surface 由各 backend
   的 `SurfaceDevice::SurfaceTarget` 定义。
-- **应用框架不拥有业务**：`egpui` 只提供生命周期、运行时、UI bridge、i18n 与持久任务抽象；
+- **应用框架不拥有业务**：`egpui` 只提供生命周期、运行时、UI bridge、i18n、通用系统托盘/通知/单实例与持久任务抽象；
   下载/存档/地图等语义留在 `src/`。
 - **领域 crate 不依赖 UI/GPU**：`bedrock-*` 负责 Bedrock 数据与 CPU 渲染，不依赖 `gpui`。
 - **Bedrock 场景构建在领域层**：`bedrock-scene` 将已解码的区块与结构转换为带材质的面、网格和体素描述，
@@ -123,7 +123,7 @@ gfx-<backend> -> gfx-core (+ gfx-memory / gfx-shader)
 | `gpui_hooks` / `gpui_hooks_macros` | GPUI hooks 与宏 | 只封装 UI 状态复用模式 |
 | `gpui_macros` | GPUI 派生宏镜像 | 与上游宏保持行为一致 |
 | `lucide_gpui` | Lucide 图标资产到 GPUI 的适配 | 构建期生成图标数据 |
-| `egpui` | 桌面应用 host、Tokio/Rayon 运行时、任务 scope、UI bridge、i18n、持久任务 | 不包含路由、下载、地图等产品语义 |
+| `egpui` | 桌面应用 host、Tokio/Rayon 运行时、任务 scope、UI bridge、i18n、系统托盘/通知/单实例、持久任务 | 不包含路由、下载、地图等产品语义 |
 | `egpui-build` / `egpui-manifest` | `App.toml`/manifest 校验、资源索引、平台打包计划 | 构建期契约，不执行打包工具 |
 | `nova-gfx` 族 | 后端无关图形 API 与 DX11/DX12/Vulkan/OpenGL/Metal/WebGL 实现 | 纯图形库，详见 [CRATES](CRATES.md) |
 | `bedrock-world` | Bedrock 世界/level.dat/NBT/玩家/区块读写与多版本语义 | 拥有 Bedrock 世界语义 |

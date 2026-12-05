@@ -48,3 +48,30 @@ Backend-to-GPUI data flow has three explicit choices:
 
 All three APIs apply data on GPUI's foreground executor. Producers send owned
 `Send + 'static` snapshots or events and never retain GPUI handles.
+
+## Desktop services
+
+Enable the `desktop` feature. With default-features disabled, it avoids linking a
+second GPUI revision. The default gpui-integration feature retains the
+existing GPUI host and adapters.
+
+- desktop::instance: per-user/profile OS lock and activation without forwarding
+  arguments. Use a trusted local directory and keep the guard while running.
+- desktop::tray: create and drop on the UI thread, consume native menu events
+  over a bounded async receiver. Linux needs a StatusNotifierItem host (no GTK).
+  Windows tray anchors position application-owned popups within the work area at
+  the display DPI; the application draws the popup. Windows callers can opt into a custom right-click menu without changing the native-menu default.
+- desktop::taskbar (Windows): attach to the caller's main native window, supply
+  Explorer thumbnail artwork and buttons, and consume commands over a bounded
+  channel. Explorer continues to own and draw its thumbnail container. The bridge
+  can refresh the currently shown preview and reports Shell light, dark, or
+  high-contrast appearance for caller-rendered button glyphs.
+- desktop::notification: Linux desktop notification service, macOS app bundle
+  and notification permission, Windows Toast with a registered AUMID. Portable
+  Windows apps can use the tray notification with a stable tray GUID instead.
+- I18nService::use_system_locale: negotiate the system's preferred languages
+  against application-provided Fluent catalogs, with source-language fallback.
+
+```powershell
+cargo test --locked -p egpui --no-default-features --features desktop
+```

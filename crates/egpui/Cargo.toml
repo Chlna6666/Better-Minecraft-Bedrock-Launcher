@@ -2,7 +2,7 @@
 name = "egpui"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.92"
 publish = false
 description = "Application framework and runtime host for the egpui desktop stack"
 homepage = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher"
@@ -16,13 +16,18 @@ categories = ["gui"]
 name = "egpui"
 doctest = false
 
+[features]
+default = ["gpui-integration"]
+gpui-integration = ["dep:gpui", "dep:gpui_platform"]
+desktop = ["dep:notify", "dep:notify-rust", "dep:mac-usernotifications", "dep:tray-icon", "dep:windows-sys", "dep:windows"]
+
 [dependencies]
 anyhow = "1.0.100"
 egpui-manifest = { path = "../egpui-manifest" }
 fluent-bundle = "0.16.0"
 futures-util = "0.3.31"
-gpui = { path = "../gpui/gpui" }
-gpui_platform = { path = "../gpui/gpui_platform" }
+gpui = { optional = true, path = "../gpui/gpui" }
+gpui_platform = { optional = true, path = "../gpui/gpui_platform" }
 rayon = "1.11.0"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.145"
@@ -30,9 +35,28 @@ thiserror = "2.0.17"
 tokio = { version = "1.48.0", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7.16", features = ["rt"] }
 unic-langid = "0.9.6"
+sys-locale = "0.3.2"
+notify = { version = "8", optional = true }
+
+[target.'cfg(any(windows, target_os = "linux", target_os = "macos", target_os = "freebsd"))'.dependencies]
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"], optional = true }
+[target.'cfg(any(windows, target_os = "linux", target_os = "freebsd"))'.dependencies]
+notify-rust = { version = "4.19", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mac-usernotifications = { version = "0.3.1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"], optional = true }
+
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
-gpui = { path = "../gpui/gpui", features = ["wayland", "x11"] }
+gpui = { optional = true, path = "../gpui/gpui", features = ["wayland", "x11"] }
 
 [lints.rust]
 unsafe_code = "warn"

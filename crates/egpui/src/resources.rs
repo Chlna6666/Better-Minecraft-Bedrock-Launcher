@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read},
@@ -8,9 +7,13 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use anyhow::anyhow;
-use gpui::{AssetSource, SharedString};
 use thiserror::Error;
+#[cfg(feature = "gpui-integration")]
+use {
+    anyhow::anyhow,
+    gpui::{AssetSource, SharedString},
+    std::borrow::Cow,
+};
 
 /// A normalized namespaced resource identifier such as `app:icons/save.svg`.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -547,6 +550,7 @@ impl ResourceResolver {
 }
 
 /// GPUI's legacy asset interface backed by a namespaced resource resolver.
+#[cfg(feature = "gpui-integration")]
 #[derive(Clone)]
 pub struct ResolverAssetSource {
     resolver: ResourceResolver,
@@ -554,6 +558,7 @@ pub struct ResolverAssetSource {
     maximum_asset_bytes: usize,
 }
 
+#[cfg(feature = "gpui-integration")]
 impl ResolverAssetSource {
     /// Creates a GPUI adapter with an explicit per-asset allocation limit.
     #[must_use]
@@ -570,6 +575,7 @@ impl ResolverAssetSource {
     }
 }
 
+#[cfg(feature = "gpui-integration")]
 impl AssetSource for ResolverAssetSource {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         let id = ResourceId::new(format!("{}:{path}", self.namespace))?;

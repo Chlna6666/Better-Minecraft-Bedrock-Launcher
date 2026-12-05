@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 
-/// Observable lifecycle stages owned by [`crate::ApplicationHost`].
+/// Observable lifecycle stages owned by the application host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum LifecycleState {
@@ -26,6 +26,7 @@ pub struct ApplicationLifecycle {
 }
 
 impl ApplicationLifecycle {
+    #[cfg(feature = "gpui-integration")]
     pub(crate) fn new() -> Self {
         Self {
             state: Arc::new(AtomicU8::new(LifecycleState::Constructed as u8)),
@@ -44,6 +45,7 @@ impl ApplicationLifecycle {
         }
     }
 
+    #[cfg(feature = "gpui-integration")]
     pub(crate) fn transition_to(&self, state: LifecycleState) {
         self.state.store(state as u8, Ordering::Release);
     }

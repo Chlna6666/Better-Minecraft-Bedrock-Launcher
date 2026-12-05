@@ -61,8 +61,8 @@ gfx-<backend> -> gfx-core (+ gfx-memory / gfx-shader)
   application or any UI concept. `gpui` must not depend on BMCBL application code.
 - **Windowing stays at the edge.** `gfx-core` has no `winit`/`raw-window-handle` dependency;
   each backend defines native targets through `SurfaceDevice::SurfaceTarget`.
-- **The framework owns no product logic.** `egpui` provides lifecycle, runtime, UI bridges, i18n
-  and durable-task abstractions; downloads, worlds and maps remain in `src/`.
+- **The framework owns no product logic.** `egpui` provides lifecycle, runtime, UI bridges, i18n,
+  desktop tray/notifications/single-instance services, and durable-task abstractions; downloads, worlds and maps remain in `src/`.
 - **Domain crates stay free of UI/GPU policy.** `bedrock-*` handles Bedrock data and CPU
   rendering without depending on `gpui`.
 - **Bedrock scene construction belongs to the domain layer.** `bedrock-scene` converts decoded
@@ -113,7 +113,7 @@ loss and in-flight resource reuse need failure paths.
 | `gpui_hooks` / `gpui_hooks_macros` | Hooks and their macros | UI state reuse only |
 | `gpui_macros` | Procedural-macro mirror for GPUI | Keep behaviour aligned with upstream macros |
 | `lucide_gpui` | Lucide icon assets for GPUI | Icons generated at build time |
-| `egpui` | Desktop host, Tokio/Rayon runtime, task scopes, UI bridges, i18n, durable tasks | No routes, downloads, maps or product policy |
+| `egpui` | Desktop host, Tokio/Rayon runtime, task scopes, UI bridges, i18n, desktop tray/notifications/single-instance services, durable tasks | No routes, downloads, maps or product policy |
 | `egpui-build` / `egpui-manifest` | Manifest validation, resource indexing, platform bundle plans | Build-time contracts only |
 | `nova-gfx` family | Backend-neutral graphics API and backends | Pure graphics library; see [CRATES](CRATES.md) |
 | `bedrock-world` | Bedrock world, level.dat, NBT, players, chunks, versions | Owns Bedrock world semantics |

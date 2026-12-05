@@ -223,14 +223,19 @@ pub struct I18nService {
     changes: watch::Sender<LocaleSnapshot>,
 }
 
-/// Configuration for registering one catalog resource. JS/TS-style parameter object
-/// so the entry point stays a short action with typed inputs.
+/// Configuration for registering one catalog resource.
 pub struct CatalogRegistration<'a, N> {
+    /// Resource resolver.
     pub resolver: &'a ResourceResolver,
+    /// Local resource identifier.
     pub resource: &'a ResourceId,
+    /// Catalog namespace.
     pub namespace: N,
+    /// Catalog locale.
     pub locale: LocaleId,
+    /// Writing direction.
     pub direction: LocaleDirection,
+    /// Read limit in bytes.
     pub maximum_bytes: usize,
 }
 
@@ -380,6 +385,42 @@ impl I18nService {
         Ok(())
     }
 
+    /// Negotiates the system's preferred locales against the installed catalogs.
+    ///
+    /// If none matches, the configured source locale is used.
+    ///
+    /// # Errors
+    /// Returns an error if no source catalog is available or state is poisoned.
+    pub fn use_system_locale(&self) -> Result<(), I18nError> {
+        self.use_preferred_locales(sys_locale::get_locales())
+    }
+
+    /// Negotiates an ordered list of locale tags, falling back to the source.
+    ///
+    /// # Errors
+    /// Returns an error if no source catalog is available or state is poisoned.
+    pub fn use_preferred_locales(
+        &self,
+        locales: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<(), I18nError> {
+        for locale in locales {
+            if let Ok(locale) = LocaleId::new(locale.as_ref()) {
+                match self.set_locale(locale) {
+                    Ok(()) => return Ok(()),
+                    Err(I18nError::LocaleUnavailable(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        let source = self
+            .state
+            .read()
+            .map_err(|_| I18nError::Poisoned)?
+            .source_locale
+            .clone();
+        self.set_locale(source)
+    }
+
     /// Returns the current locale snapshot.
     ///
     /// # Errors
@@ -420,6 +461,7 @@ impl I18nService {
                 locale: state.active_locale.clone(),
             });
         };
+        let mut missing_value = None;
         for locale in locale_fallbacks(&state.active_locale, &state.source_locale) {
             let Some(bundle) = catalogs.get(&locale) else {
                 continue;
@@ -432,12 +474,11 @@ impl I18nService {
                     .get_attribute(attribute)
                     .map(|attribute| attribute.value()),
                 None => fluent_message.value(),
-            }
-            .ok_or_else(|| I18nError::MissingValue {
-                namespace: Arc::from(namespace),
-                message: Arc::from(message),
-                locale: locale.clone(),
-            })?;
+            };
+            let Some(pattern) = pattern else {
+                missing_value.get_or_insert(locale);
+                continue;
+            };
             let fluent_arguments = arguments.fluent();
             let mut errors = Vec::new();
             let formatted = bundle.format_pattern(pattern, Some(&fluent_arguments), &mut errors);
@@ -450,6 +491,13 @@ impl I18nService {
                 });
             }
             return Ok(formatted.into_owned());
+        }
+        if let Some(locale) = missing_value {
+            return Err(I18nError::MissingValue {
+                namespace: Arc::from(namespace),
+                message: Arc::from(message),
+                locale,
+            });
         }
         Err(I18nError::MissingMessage {
             namespace: Arc::from(namespace),
@@ -548,6 +596,43 @@ mod tests {
                 .expect("format"),
             "3 files"
         );
+    }
+
+    #[test]
+    fn preferred_locale_uses_parent_and_falls_back_for_missing_attribute() {
+        let en = LocaleId::new("en").unwrap();
+        let service = I18nService::new(en.clone(), en.clone());
+        for (locale, source) in [
+            (en, "open = Open\n    .description = Open the app"),
+            (LocaleId::new("zh").unwrap(), "open = 打开"),
+        ] {
+            service
+                .register_catalog(I18nCatalog {
+                    namespace: Arc::from("app"),
+                    locale,
+                    direction: LocaleDirection::LeftToRight,
+                    source: source.to_owned(),
+                })
+                .unwrap();
+        }
+        service
+            .use_preferred_locales(["fr-FR", "zh-Hans-CN"])
+            .unwrap();
+        assert_eq!(service.snapshot().unwrap().locale.as_str(), "zh-Hans-CN");
+        assert_eq!(
+            service
+                .format("app", "open", &MessageArguments::new())
+                .unwrap(),
+            "打开"
+        );
+        assert_eq!(
+            service
+                .format("app", "open.description", &MessageArguments::new())
+                .unwrap(),
+            "Open the app"
+        );
+        service.use_preferred_locales(["fr-FR"]).unwrap();
+        assert_eq!(service.snapshot().unwrap().locale.as_str(), "en");
     }
 
     #[test]
