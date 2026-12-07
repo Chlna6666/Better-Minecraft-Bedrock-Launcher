@@ -2,14 +2,14 @@
     not(any(
         all(
             feature = "nova-gfx-opengl",
-            any(target_os = "windows", target_os = "linux")
+            any(target_os = "windows", target_os = "linux", target_os = "android")
         ),
         all(feature = "nova-gfx-dx11", target_os = "windows"),
         all(feature = "nova-gfx-dx12", target_os = "windows"),
         all(feature = "nova-gfx-metal", target_os = "macos"),
         all(
             feature = "nova-gfx-vulkan",
-            any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+            any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
         )
     )),
     allow(

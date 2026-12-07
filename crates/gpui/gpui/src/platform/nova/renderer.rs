@@ -158,6 +158,14 @@ impl NovaRendererAtlas {
     pub fn platform_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.0.clone()
     }
+
+    /// Invalidate logical placements after the surface's GPU atlas has been destroyed.
+    #[cfg(target_os = "android")]
+    #[doc(hidden)]
+    pub fn invalidate_residency(&self) {
+        self.0.trim(crate::GpuiMemoryTrimLevel::Aggressive);
+    }
+
 }
 
 #[doc(hidden)]
@@ -811,7 +819,7 @@ impl NovaRenderer {
         let next_target: PathMaskTarget = match &mut *lock_backend(&self.backend) {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             NovaBackend::OpenGl(device) => {
                 create_path_mask_target(device, "gpui nova opengl", descriptor)?
@@ -830,7 +838,7 @@ impl NovaRenderer {
             }
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             NovaBackend::Vulkan(device) => {
                 create_path_mask_target(device, "gpui nova vulkan", descriptor)?
@@ -838,14 +846,14 @@ impl NovaRenderer {
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             NovaBackend::Unavailable => {
@@ -862,7 +870,7 @@ impl NovaRenderer {
         match &mut *lock_backend(&self.backend) {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             NovaBackend::OpenGl(device) => destroy_path_mask_target(device, old_target, "OpenGL"),
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
@@ -873,20 +881,20 @@ impl NovaRenderer {
             NovaBackend::Metal(device) => destroy_path_mask_target(device, old_target, "Metal"),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             NovaBackend::Vulkan(device) => destroy_path_mask_target(device, old_target, "Vulkan"),
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             NovaBackend::Unavailable => {}
@@ -1072,7 +1080,7 @@ impl NovaRenderer {
             match &mut *lock_backend(&self.backend) {
                 #[cfg(all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ))]
                 NovaBackend::OpenGl(device) => {
                     let targets = create_backdrop_blur_target_chain(
@@ -1111,7 +1119,7 @@ impl NovaRenderer {
                 }
                 #[cfg(all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 ))]
                 NovaBackend::Vulkan(device) => {
                     let targets = create_backdrop_blur_target_chain(
@@ -1124,14 +1132,14 @@ impl NovaRenderer {
                 #[cfg(not(any(
                     all(
                         feature = "nova-gfx-opengl",
-                        any(target_os = "windows", target_os = "linux")
+                        any(target_os = "windows", target_os = "linux", target_os = "android")
                     ),
                     all(feature = "nova-gfx-dx11", target_os = "windows"),
                     all(feature = "nova-gfx-dx12", target_os = "windows"),
                     all(feature = "nova-gfx-metal", target_os = "macos"),
                     all(
                         feature = "nova-gfx-vulkan",
-                        any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                        any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                     )
                 )))]
                 NovaBackend::Unavailable => {
@@ -1756,7 +1764,7 @@ impl NovaRenderer {
         let (new_buffer, new_bind_group) = match &mut *lock_backend(&self.backend) {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             NovaBackend::OpenGl(device) => create_grown_quad_resources(
                 device,
@@ -1791,7 +1799,7 @@ impl NovaRenderer {
             )?,
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             NovaBackend::Vulkan(device) => create_grown_quad_resources(
                 device,
@@ -1803,14 +1811,14 @@ impl NovaRenderer {
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             NovaBackend::Unavailable => {
@@ -1831,7 +1839,7 @@ impl NovaRenderer {
         match &mut *lock_backend(&self.backend) {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             NovaBackend::OpenGl(device) => retire_replaced_quad_resources(
                 device,
@@ -1856,7 +1864,7 @@ impl NovaRenderer {
             ),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             NovaBackend::Vulkan(device) => retire_replaced_quad_resources(
                 device,
@@ -1867,14 +1875,14 @@ impl NovaRenderer {
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             NovaBackend::Unavailable => {}
@@ -1926,7 +1934,7 @@ impl NovaRenderer {
         let (new_buffer, new_bind_group) = match &mut *lock_backend(&self.backend) {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             NovaBackend::OpenGl(device) => create_grown_path_rasterization_resources(
                 device,
@@ -1961,7 +1969,7 @@ impl NovaRenderer {
             )?,
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             NovaBackend::Vulkan(device) => create_grown_path_rasterization_resources(
                 device,
@@ -1973,14 +1981,14 @@ impl NovaRenderer {
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             NovaBackend::Unavailable => {
@@ -2002,7 +2010,7 @@ impl NovaRenderer {
         match &mut *lock_backend(&self.backend) {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             NovaBackend::OpenGl(device) => retire_replaced_path_rasterization_resources(
                 device,
@@ -2033,7 +2041,7 @@ impl NovaRenderer {
             ),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             NovaBackend::Vulkan(device) => retire_replaced_path_rasterization_resources(
                 device,
@@ -2044,14 +2052,14 @@ impl NovaRenderer {
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             NovaBackend::Unavailable => {}
@@ -2133,7 +2141,7 @@ impl NovaRenderer {
         let result = match &mut *lock_backend(&self.backend) {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             NovaBackend::OpenGl(device) => sync_gpu_atlas_textures(
                 &self.atlas,
@@ -2172,7 +2180,7 @@ impl NovaRenderer {
             ),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             NovaBackend::Vulkan(device) => sync_gpu_atlas_textures(
                 &self.atlas,
@@ -2185,14 +2193,14 @@ impl NovaRenderer {
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             NovaBackend::Unavailable => Ok(()),

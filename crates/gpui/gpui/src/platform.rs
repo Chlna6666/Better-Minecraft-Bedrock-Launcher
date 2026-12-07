@@ -3,7 +3,7 @@ mod app_menu;
 pub mod atlas;
 mod bootstrap;
 mod clipboard;
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", target_os = "android"))]
 mod cosmic_text_system;
 mod display;
 #[doc(hidden)]
@@ -74,7 +74,8 @@ pub(crate) fn advance_text_rasterization_generation() {
     target_os = "windows",
     target_os = "macos",
     target_os = "linux",
-    target_os = "freebsd"
+    target_os = "freebsd",
+    target_os = "android"
 ))]
 #[doc(hidden)]
 pub mod nova;
@@ -100,7 +101,7 @@ pub(crate) use bootstrap::TestDispatcher;
 pub use bootstrap::windows_manifest_path;
 pub use bootstrap::enumerate_gpu_adapters;
 pub use clipboard::*;
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos", target_os = "android"))]
 #[doc(hidden)]
 pub use cosmic_text_system::CosmicTextSystem;
 pub use display::*;
@@ -114,7 +115,8 @@ pub use keyboard::*;
     target_os = "windows",
     target_os = "macos",
     target_os = "linux",
-    target_os = "freebsd"
+    target_os = "freebsd",
+    target_os = "android"
 ))]
 pub use nova::{NovaRenderer, NovaRendererAtlas};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

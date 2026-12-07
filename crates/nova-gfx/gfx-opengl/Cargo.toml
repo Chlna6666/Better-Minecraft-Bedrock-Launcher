@@ -31,6 +31,9 @@ glutin = { version = "0.32.3", default-features = false, features = ["wgl"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 glutin = { version = "0.32.3", default-features = false, features = ["egl", "x11", "wayland"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+glutin = { version = "0.32.3", default-features = false, features = ["egl"] }
+
 [dev-dependencies]
 gfx-core = { version = "0.1.0", path = "../gfx-core", features = ["conformance"] }
 gfx-shader = { path = "../gfx-shader" }

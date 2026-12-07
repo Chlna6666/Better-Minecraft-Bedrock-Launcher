@@ -23,7 +23,7 @@ categories = ["gui"]
 license = "Apache-2.0"
 repository = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher"
 
-[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies.gfx-opengl]
+[target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))'.dependencies.gfx-opengl]
 path = "../../nova-gfx/gfx-opengl"
 optional = true
 
@@ -622,10 +622,10 @@ package = "gpui_util"
 version = "1"
 optional = true
 
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.gfx-core]
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))'.dependencies.gfx-core]
 path = "../../nova-gfx/gfx-core"
 
-[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.gfx-vulkan]
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "android"))'.dependencies.gfx-vulkan]
 path = "../../nova-gfx/gfx-vulkan"
 optional = true
 

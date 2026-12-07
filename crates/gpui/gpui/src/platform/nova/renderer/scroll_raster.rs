@@ -1087,13 +1087,13 @@ impl NovaRenderer {
         match &mut *lock_backend(&self.backend) {
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
             NovaBackend::Dx11(device) => for slot in slots { slot.destroy(device); },
-            #[cfg(all(feature = "nova-gfx-opengl", any(target_os = "windows", target_os = "linux")))]
+            #[cfg(all(feature = "nova-gfx-opengl", any(target_os = "windows", target_os = "linux", target_os = "android")))]
             NovaBackend::OpenGl(device) => for slot in slots { slot.destroy(device); },
             #[cfg(all(feature = "nova-gfx-dx12", target_os = "windows"))]
             NovaBackend::Dx12(device) => for slot in slots { slot.destroy(device); },
             #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]
             NovaBackend::Metal(device) => for slot in slots { slot.destroy(device); },
-            #[cfg(all(feature = "nova-gfx-vulkan", any(target_os = "windows", target_os = "linux", target_os = "freebsd")))]
+            #[cfg(all(feature = "nova-gfx-vulkan", any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")))]
             NovaBackend::Vulkan(device) => for slot in slots { slot.destroy(device); },
             #[allow(unreachable_patterns)]
             _ => {}
@@ -1111,13 +1111,13 @@ impl NovaRenderer {
             match &mut *lock_backend(&self.backend) {
                 #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
                 NovaBackend::Dx11(device) => resources.destroy(device),
-                #[cfg(all(feature = "nova-gfx-opengl", any(target_os = "windows", target_os = "linux")))]
+                #[cfg(all(feature = "nova-gfx-opengl", any(target_os = "windows", target_os = "linux", target_os = "android")))]
                 NovaBackend::OpenGl(device) => resources.destroy(device),
                 #[cfg(all(feature = "nova-gfx-dx12", target_os = "windows"))]
                 NovaBackend::Dx12(device) => resources.destroy(device),
                 #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]
                 NovaBackend::Metal(device) => resources.destroy(device),
-                #[cfg(all(feature = "nova-gfx-vulkan", any(target_os = "windows", target_os = "linux", target_os = "freebsd")))]
+                #[cfg(all(feature = "nova-gfx-vulkan", any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")))]
                 NovaBackend::Vulkan(device) => resources.destroy(device),
                 #[allow(unreachable_patterns)]
                 _ => {}
@@ -1217,13 +1217,13 @@ impl NovaRenderer {
         let supported = match &*lock_backend(&backend) {
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
             NovaBackend::Dx11(_) => true,
-            #[cfg(all(feature = "nova-gfx-opengl", any(target_os = "windows", target_os = "linux")))]
+            #[cfg(all(feature = "nova-gfx-opengl", any(target_os = "windows", target_os = "linux", target_os = "android")))]
             NovaBackend::OpenGl(_) => true,
             #[cfg(all(feature = "nova-gfx-dx12", target_os = "windows"))]
             NovaBackend::Dx12(_) => true,
             #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]
             NovaBackend::Metal(_) => true,
-            #[cfg(all(feature = "nova-gfx-vulkan", any(target_os = "windows", target_os = "linux", target_os = "freebsd")))]
+            #[cfg(all(feature = "nova-gfx-vulkan", any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")))]
             NovaBackend::Vulkan(_) => true,
             #[allow(unreachable_patterns)]
             _ => false,
@@ -1246,13 +1246,13 @@ impl NovaRenderer {
         let result = match &mut *lock_backend(&backend) {
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
             NovaBackend::Dx11(device) => self.scroll_raster_present(device, &plans, &packet.paint.scene, slot, packet.frame_time),
-            #[cfg(all(feature = "nova-gfx-opengl", any(target_os = "windows", target_os = "linux")))]
+            #[cfg(all(feature = "nova-gfx-opengl", any(target_os = "windows", target_os = "linux", target_os = "android")))]
             NovaBackend::OpenGl(device) => self.scroll_raster_present(device, &plans, &packet.paint.scene, slot, packet.frame_time),
             #[cfg(all(feature = "nova-gfx-dx12", target_os = "windows"))]
             NovaBackend::Dx12(device) => self.scroll_raster_present(device, &plans, &packet.paint.scene, slot, packet.frame_time),
             #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]
             NovaBackend::Metal(device) => self.scroll_raster_present(device, &plans, &packet.paint.scene, slot, packet.frame_time),
-            #[cfg(all(feature = "nova-gfx-vulkan", any(target_os = "windows", target_os = "linux", target_os = "freebsd")))]
+            #[cfg(all(feature = "nova-gfx-vulkan", any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")))]
             NovaBackend::Vulkan(device) => self.scroll_raster_present(device, &plans, &packet.paint.scene, slot, packet.frame_time),
             #[allow(unreachable_patterns)]
             _ => Ok(None),

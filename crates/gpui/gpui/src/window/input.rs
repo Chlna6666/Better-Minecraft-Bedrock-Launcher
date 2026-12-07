@@ -594,6 +594,11 @@ impl Window {
         }
 
         if tapped && self.invalidator.is_dirty() {
+            // Android touch and Choreographer share one Looper. Keep the commit
+            // for the native frame rather than rendering inside ACTION_UP.
+            #[cfg(target_os = "android")]
+            self.schedule_interactive_animation_frame();
+            #[cfg(not(target_os = "android"))]
             self.draw(cx).clear();
         }
 

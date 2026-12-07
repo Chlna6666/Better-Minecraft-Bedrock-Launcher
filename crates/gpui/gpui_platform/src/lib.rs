@@ -1,6 +1,6 @@
 //! Native composition root for GPUI applications.
 
-#![cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#![cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "macos", target_os = "android"))]
 
 use std::rc::Rc;
 
@@ -43,6 +43,11 @@ pub fn current_platform(headless: bool, options: RendererOptions) -> Rc<dyn Plat
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         gpui_linux::current_platform(headless, options)
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (headless, options);
+        gpui_android::current_platform().expect("GPUI Android requires a bound Activity Surface on the UI thread")
     }
     #[cfg(target_os = "macos")]
     Rc::new(gpui_macos::MacPlatform::with_renderer_options(headless, options))

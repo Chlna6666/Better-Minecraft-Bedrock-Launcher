@@ -5,7 +5,7 @@ use gfx_core::SurfaceDevice as _;
 pub(super) enum NovaBackend {
     #[cfg(all(
         feature = "nova-gfx-opengl",
-        any(target_os = "windows", target_os = "linux")
+        any(target_os = "windows", target_os = "linux", target_os = "android")
     ))]
     OpenGl(OpenGlDevice),
     #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
@@ -16,20 +16,20 @@ pub(super) enum NovaBackend {
     Metal(MetalDevice),
     #[cfg(all(
         feature = "nova-gfx-vulkan",
-        any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+        any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
     ))]
     Vulkan(VulkanDevice),
     #[cfg(not(any(
         all(
             feature = "nova-gfx-opengl",
-            any(target_os = "windows", target_os = "linux")
+            any(target_os = "windows", target_os = "linux", target_os = "android")
         ),
         all(feature = "nova-gfx-dx11", target_os = "windows"),
         all(feature = "nova-gfx-dx12", target_os = "windows"),
         all(feature = "nova-gfx-metal", target_os = "macos"),
         all(
             feature = "nova-gfx-vulkan",
-            any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+            any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
         )
     )))]
     Unavailable,
@@ -84,7 +84,7 @@ impl NovaBackend {
             }
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => {
                 gfx_core::SubmissionDevice::wait_queue_idle(device)?;
@@ -107,7 +107,7 @@ impl NovaBackend {
         match self {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             Self::OpenGl(_) => Ok(gfx_core::BackendKind::OpenGl),
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
@@ -118,20 +118,20 @@ impl NovaBackend {
             Self::Metal(_) => Ok(gfx_core::BackendKind::Metal),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(_) => Ok(gfx_core::BackendKind::Vulkan),
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             Self::Unavailable => anyhow::bail!("nova-gfx backend is unavailable"),
@@ -145,7 +145,7 @@ impl NovaBackend {
         match self {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             Self::OpenGl(device) => callback(device),
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
@@ -156,20 +156,20 @@ impl NovaBackend {
             Self::Metal(device) => callback(device),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => callback(device),
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             Self::Unavailable => anyhow::bail!("nova-gfx backend is unavailable"),
@@ -180,7 +180,7 @@ impl NovaBackend {
         match self {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             Self::OpenGl(device) => gfx_core::Backend::adapter_name(device),
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
@@ -191,20 +191,20 @@ impl NovaBackend {
             Self::Metal(_) => "nova-gfx Metal",
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => gfx_core::Backend::adapter_name(device),
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             Self::Unavailable => "nova-gfx unavailable",
@@ -217,7 +217,7 @@ impl NovaBackend {
         match self {
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => match device.reserve_present_frame(_swapchain) {
                 Ok(ready) => Ok(ready),
@@ -236,7 +236,7 @@ impl NovaBackend {
         match self {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             Self::OpenGl(device) => Ok(gfx_core::PresentationDevice::poll_present_readiness(
                 device, swapchain,
@@ -255,7 +255,7 @@ impl NovaBackend {
             )?),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => Ok(gfx_core::PresentationDevice::poll_present_readiness(
                 device, swapchain,
@@ -263,14 +263,14 @@ impl NovaBackend {
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             Self::Unavailable => Ok(true),
@@ -285,7 +285,7 @@ impl NovaBackend {
         match self {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             Self::OpenGl(device) => Ok(device.request_frame_ready(_swapchain, callback)?),
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
@@ -296,20 +296,20 @@ impl NovaBackend {
             Self::Metal(device) => Ok(device.request_frame_ready(_swapchain, callback)?),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => Ok(device.request_frame_ready(_swapchain, callback)?),
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             Self::Unavailable => {
@@ -327,7 +327,7 @@ impl NovaBackend {
         match self {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             Self::OpenGl(device) => Ok(device.set_frame_latency_limit(_swapchain, _limit)?),
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
@@ -336,7 +336,7 @@ impl NovaBackend {
             Self::Dx12(device) => Ok(device.set_frame_latency_limit(_swapchain, _limit)?),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => Ok(device.set_frame_latency_limit(_swapchain, _limit)?),
             #[allow(unreachable_patterns)]
@@ -355,7 +355,7 @@ impl NovaBackend {
             Self::Dx12(device) => device.presentation_feedback(_swapchain),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => gfx_core::PresentationDevice::presentation_feedback(device, _swapchain),
             #[allow(unreachable_patterns)]
@@ -370,7 +370,7 @@ impl NovaBackend {
         match self {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             Self::OpenGl(device) => device.surface_capabilities(swapchain),
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
@@ -381,20 +381,20 @@ impl NovaBackend {
             Self::Metal(device) => device.surface_capabilities(swapchain),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => device.surface_capabilities(swapchain),
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             Self::Unavailable => gfx_core::SurfaceCapabilities::default(),
@@ -409,7 +409,7 @@ impl NovaBackend {
         match self {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             Self::OpenGl(device) => Ok(device.set_swapchain_source_extent(swapchain, extent)?),
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
@@ -418,7 +418,7 @@ impl NovaBackend {
             Self::Dx12(device) => Ok(device.set_swapchain_source_extent(swapchain, extent)?),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => Ok(device.set_swapchain_source_extent(swapchain, extent)?),
             #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]
@@ -442,7 +442,7 @@ impl NovaBackend {
         match self {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             Self::OpenGl(device) => Ok(gfx_core::PresentationDevice::present_previous_frame(
                 device, swapchain, target,
@@ -461,7 +461,7 @@ impl NovaBackend {
             )?),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => Ok(gfx_core::PresentationDevice::present_previous_frame(
                 device, swapchain, target,
@@ -469,14 +469,14 @@ impl NovaBackend {
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             Self::Unavailable => {
@@ -493,7 +493,7 @@ impl NovaBackend {
         match self {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             Self::OpenGl(_) => "nova-opengl",
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
@@ -504,20 +504,20 @@ impl NovaBackend {
             Self::Metal(_) => "nova-metal",
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(_) => "nova-vulkan",
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             Self::Unavailable => "nova-unavailable",
@@ -528,7 +528,7 @@ impl NovaBackend {
         match self {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             Self::OpenGl(device) => device.async_capabilities(),
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
@@ -539,20 +539,20 @@ impl NovaBackend {
             Self::Metal(device) => device.async_capabilities(),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => device.async_capabilities(),
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             Self::Unavailable => AsyncCapabilities::default(),
@@ -563,7 +563,7 @@ impl NovaBackend {
         match self {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             Self::OpenGl(device) => Ok(device.poll_submission(submission)?),
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
@@ -574,20 +574,20 @@ impl NovaBackend {
             Self::Metal(device) => Ok(device.poll_submission(submission)?),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => Ok(device.poll_submission(submission)?),
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             Self::Unavailable => Ok(SubmissionStatus::Complete),
@@ -600,7 +600,7 @@ impl NovaBackend {
         _callback: Box<dyn FnOnce() + Send + 'static>,
     ) -> Result<bool> {
         match self {
-            #[cfg(all(feature = "nova-gfx-opengl", any(target_os = "windows", target_os = "linux")))]
+            #[cfg(all(feature = "nova-gfx-opengl", any(target_os = "windows", target_os = "linux", target_os = "android")))]
             Self::OpenGl(device) => Ok(device.request_submission_ready(_submission, _callback)?),
             #[cfg(all(feature = "nova-gfx-dx12", target_os = "windows"))]
             Self::Dx12(device) => Ok(device.request_submission_ready(_submission, _callback)?),
@@ -610,7 +610,7 @@ impl NovaBackend {
             Self::Metal(device) => Ok(device.request_submission_ready(_submission, _callback)?),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => Ok(device.request_submission_ready(_submission, _callback)?),
             #[allow(unreachable_patterns)]
@@ -621,7 +621,7 @@ impl NovaBackend {
     pub(super) fn poll_submission_with_frame_timestamps(&mut self, submission: SubmissionId)
         -> Result<(SubmissionStatus, Option<gfx_core::FrameGpuTimestamps>)> {
         match self {
-            #[cfg(all(feature = "nova-gfx-opengl", any(target_os = "windows", target_os = "linux")))]
+            #[cfg(all(feature = "nova-gfx-opengl", any(target_os = "windows", target_os = "linux", target_os = "android")))]
             Self::OpenGl(device) => Ok(device.poll_submission_with_frame_timestamps(submission)?),
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
             Self::Dx11(device) => Ok(device.poll_submission_with_frame_timestamps(submission)?),
@@ -629,7 +629,7 @@ impl NovaBackend {
             Self::Dx12(device) => Ok(device.poll_submission_with_frame_timestamps(submission)?),
             #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]
             Self::Metal(device) => Ok(device.poll_submission_with_frame_timestamps(submission)?),
-            #[cfg(all(feature = "nova-gfx-vulkan", any(target_os = "windows", target_os = "linux", target_os = "freebsd")))]
+            #[cfg(all(feature = "nova-gfx-vulkan", any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")))]
             Self::Vulkan(device) => Ok(device.poll_submission_with_frame_timestamps(submission)?),
             #[allow(unreachable_patterns)]
             _ => Ok((self.poll_submission(submission)?, None)),
@@ -640,7 +640,7 @@ impl NovaBackend {
         match self {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             Self::OpenGl(device) => Ok(device.wait_submission(submission)?),
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
@@ -651,20 +651,20 @@ impl NovaBackend {
             Self::Metal(device) => Ok(device.wait_submission(submission)?),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => Ok(device.wait_submission(submission)?),
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             Self::Unavailable => Ok(()),
@@ -681,7 +681,7 @@ impl NovaBackend {
         match self {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             // The renderer has already retired its own post-SwapBuffers GL syncs.
             // Resize replaces only its FBO/color attachments; unrelated windows'
@@ -695,20 +695,20 @@ impl NovaBackend {
             Self::Metal(_) => Ok(false),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => Ok(!device.prepare_swapchain_resize(swapchain)?),
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             Self::Unavailable => {
@@ -732,7 +732,7 @@ impl NovaBackend {
         }
         #[allow(unreachable_patterns)]
         match self {
-            #[cfg(all(feature = "nova-gfx-opengl", any(target_os = "windows", target_os = "linux")))]
+            #[cfg(all(feature = "nova-gfx-opengl", any(target_os = "windows", target_os = "linux", target_os = "android")))]
             Self::OpenGl(device) => trim(device, cache, max_age),
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
             Self::Dx11(device) => trim(device, cache, max_age),
@@ -740,7 +740,7 @@ impl NovaBackend {
             Self::Dx12(device) => trim(device, cache, max_age),
             #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]
             Self::Metal(device) => trim(device, cache, max_age),
-            #[cfg(all(feature = "nova-gfx-vulkan", any(target_os = "windows", target_os = "linux", target_os = "freebsd")))]
+            #[cfg(all(feature = "nova-gfx-vulkan", any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")))]
             Self::Vulkan(device) => trim(device, cache, max_age),
             _ => Ok(()),
         }
@@ -750,7 +750,7 @@ impl NovaBackend {
         match self {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             Self::OpenGl(device) => Ok(device.trim_memory(level)?),
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
@@ -761,20 +761,20 @@ impl NovaBackend {
             Self::Metal(device) => Ok(device.trim_memory(level)?),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => Ok(device.trim_memory(level)?),
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             Self::Unavailable => Ok(()),

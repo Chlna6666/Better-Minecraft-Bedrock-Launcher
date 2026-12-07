@@ -73,7 +73,7 @@ pub(super) fn create_shader(
         BackendKind::Dx11 => artifacts::scene_view_dx11_shader(entry),
         #[cfg(target_os = "windows")]
         BackendKind::Dx12 => artifacts::scene_view_dx12_shader(entry),
-        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android"))]
         BackendKind::Vulkan => artifacts::scene_view_vulkan_shader(entry),
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         BackendKind::OpenGl => artifacts::scene_view_opengl_shader(entry),

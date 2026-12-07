@@ -120,7 +120,7 @@ impl NovaRenderer {
             match &mut *lock_backend(&self.backend) {
                 #[cfg(all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ))]
                 NovaBackend::OpenGl(device) => {
                     let attachments = pending_surface::acquire_resize_attachments(
@@ -327,7 +327,7 @@ impl NovaRenderer {
                 }
                 #[cfg(all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 ))]
                 NovaBackend::Vulkan(device) => {
                     // WSI may resolve a different extent from the requested client size.
@@ -392,14 +392,14 @@ impl NovaRenderer {
                 #[cfg(not(any(
                     all(
                         feature = "nova-gfx-opengl",
-                        any(target_os = "windows", target_os = "linux")
+                        any(target_os = "windows", target_os = "linux", target_os = "android")
                     ),
                     all(feature = "nova-gfx-dx11", target_os = "windows"),
                     all(feature = "nova-gfx-dx12", target_os = "windows"),
                     all(feature = "nova-gfx-metal", target_os = "macos"),
                     all(
                         feature = "nova-gfx-vulkan",
-                        any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                        any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                     )
                 )))]
                 NovaBackend::Unavailable => {
@@ -481,7 +481,7 @@ impl NovaRenderer {
     ) -> Result<bool> {
         #[cfg(all(
             feature = "nova-gfx-vulkan",
-            any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+            any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
         ))]
         if self.pending_drawable_size.is_none() {
             // Outdated-surface recovery may replace WSI images independently of
@@ -593,7 +593,7 @@ impl NovaRenderer {
         match &*lock_backend(&self.backend) {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             NovaBackend::OpenGl(_) => Ok(requested),
             #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
@@ -604,7 +604,7 @@ impl NovaRenderer {
             NovaBackend::Metal(_) => Ok(requested),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             NovaBackend::Vulkan(device) => Ok(SurfaceAlphaState::new(
                 gfx_core::SurfaceDevice::resolve_composite_alpha(
@@ -616,14 +616,14 @@ impl NovaRenderer {
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             NovaBackend::Unavailable => Ok(requested),
@@ -707,7 +707,7 @@ impl NovaRenderer {
         ) = match &mut *lock_backend(&self.backend) {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             NovaBackend::OpenGl(device) => {
                 self.swapchain =
@@ -819,7 +819,7 @@ impl NovaRenderer {
             }
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             NovaBackend::Vulkan(device) => {
                 let _same_swapchain =
@@ -852,14 +852,14 @@ impl NovaRenderer {
             #[cfg(not(any(
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(feature = "nova-gfx-dx11", target_os = "windows"),
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(feature = "nova-gfx-metal", target_os = "macos"),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 )
             )))]
             NovaBackend::Unavailable => {

@@ -14,6 +14,8 @@
 Windows 使用 WGL，Linux 使用 EGL（X11 或 Wayland）。context 与 GPU 资源归渲染线程所有；
 Linux display connection 必须比 device 活得更久。
 
+Android 上的 `OpenGlDevice` 为同一 Nova 渲染器提供 EGL/OpenGL ES 3.2 Device，配套使用 GLSL ES 产物。顶点与片元阶段分别要求至少六个存储缓冲区块，并要求 `GL_EXT_texture_format_BGRA8888`。没有纹理视图扩展的驱动，可零拷贝引用格式相同且覆盖完整 mip 范围的纹理；部分范围视图明确返回不支持。ES 顶点着色器负责裁剪空间转换，不依赖 `GL_EXT_clip_control`。独立的 `GlesSurface` 仍只用于呈现探针。参见 [Android 预览](../../gpui/gpui_android/README.zh-CN.md)。
+
 WGSL 在构建期翻译为 GLSL 4.50；驱动在 pipeline 创建时编译/链接 GLSL。资源反射把逻辑
 binding 映射到紧凑的 native UBO/SSBO 槽与 combined texture/sampler uniform。clip control
 保持 top-left origin 与 0..1 depth。

@@ -48,7 +48,7 @@ fn submit_presentation_buffers(
     match &mut *lock_backend(backend) {
         #[cfg(all(
             feature = "nova-gfx-opengl",
-            any(target_os = "windows", target_os = "linux")
+            any(target_os = "windows", target_os = "linux", target_os = "android")
         ))]
         NovaBackend::OpenGl(device) => upload_buffer_batch(device, batch),
         #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
@@ -59,20 +59,20 @@ fn submit_presentation_buffers(
         NovaBackend::Metal(device) => upload_buffer_batch(device, batch),
         #[cfg(all(
             feature = "nova-gfx-vulkan",
-            any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+            any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
         ))]
         NovaBackend::Vulkan(device) => upload_buffer_batch(device, batch),
         #[cfg(not(any(
             all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ),
             all(feature = "nova-gfx-dx11", target_os = "windows"),
             all(feature = "nova-gfx-dx12", target_os = "windows"),
             all(feature = "nova-gfx-metal", target_os = "macos"),
             all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             )
         )))]
         NovaBackend::Unavailable => {

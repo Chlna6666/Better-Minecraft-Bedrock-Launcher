@@ -214,12 +214,12 @@ impl NovaRenderer {
             NovaBackend::Dx12(device) => create_target(device, descriptor)?,
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             NovaBackend::OpenGl(device) => create_target(device, descriptor)?,
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             NovaBackend::Vulkan(device) => create_target(device, descriptor)?,
             #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]
@@ -229,11 +229,11 @@ impl NovaRenderer {
                 all(feature = "nova-gfx-dx12", target_os = "windows"),
                 all(
                     feature = "nova-gfx-opengl",
-                    any(target_os = "windows", target_os = "linux")
+                    any(target_os = "windows", target_os = "linux", target_os = "android")
                 ),
                 all(
                     feature = "nova-gfx-vulkan",
-                    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 ),
                 all(feature = "nova-gfx-metal", target_os = "macos")
             )))]

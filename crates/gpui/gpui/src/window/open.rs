@@ -318,6 +318,23 @@ impl Window {
                 }));
             }
         }));
+        #[cfg(target_os = "android")]
+        platform_window.on_render_resources_lost(Box::new({
+            let cx = cx.to_async();
+            let executor = cx.foreground_executor().clone();
+            move || {
+                let mut cx = cx.clone();
+                executor.spawn(async move {
+                    let _ = ignore_window_not_found(handle.update(&mut cx, |_, window, _| {
+                        window.animated_image_slots.clear();
+                        window.image_paint_tile_cache.clear();
+                        window.element_states.release_image_bitmaps();
+                        window.force_full_redraw.set(true);
+                        window.refresh();
+                    }));
+                }).detach();
+            }
+        }));
         platform_window.on_active_status_change(Box::new({
             let cx = cx.to_async();
             let foreground_executor = cx.foreground_executor().clone();

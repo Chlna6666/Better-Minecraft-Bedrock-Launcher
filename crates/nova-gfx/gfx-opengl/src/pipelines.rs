@@ -221,6 +221,26 @@ impl OpenGlDevice {
                     } else {
                         glow::MAX_SHADER_STORAGE_BUFFER_BINDINGS
                     }) as u32;
+                    #[cfg(target_os = "android")]
+                    let slot = if !uniform {
+                        // The size of BUFFER_BINDING is one. A zero-size sizing query
+                        // reports zero on Adreno; directly request the one known value.
+                        let mut linked_slot = -1;
+                        (self.program_resource)(
+                            program.0.get(), glow::SHADER_STORAGE_BLOCK, index, 1,
+                            &glow::BUFFER_BINDING, 1, std::ptr::null_mut(), &mut linked_slot,
+                        );
+                        let actual = u32::try_from(linked_slot)
+                            .map_err(|_| Error::Backend("OpenGL ES storage block has no linked binding".into()))?;
+                        if slots.iter().any(|(&logical, &slot)| (logical == binding.binding) != (slot == actual)) {
+                            return Err(Error::InvalidInput("linked OpenGL ES storage block bindings overlap or disagree".into()));
+                        }
+                        slots.insert(binding.binding, actual);
+                        actual
+                    } else {
+                        *slots.entry(binding.binding).or_insert(next)
+                    };
+                    #[cfg(not(target_os = "android"))]
                     let slot = *slots.entry(binding.binding).or_insert(next);
                     if slot >= limit {
                         return Err(Error::Unavailable(
@@ -229,7 +249,7 @@ impl OpenGlDevice {
                     }
                     if uniform {
                         self.gl.uniform_block_binding(program, index, slot);
-                    } else {
+                    } else if !cfg!(target_os = "android") {
                         self.gl.shader_storage_block_binding(program, index, slot);
                     }
                     if !buffers.iter().any(|buffer: &BufferSlot| {

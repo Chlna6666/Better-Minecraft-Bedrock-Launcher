@@ -122,7 +122,7 @@ fn create_backend(backend: RendererBackend, descriptor: &DeviceDescriptor) -> Re
         )),
         #[cfg(all(
             feature = "nova-gfx-vulkan",
-            any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+            any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
         ))]
         RendererBackend::NovaVulkan => Ok(NovaBackend::Vulkan(
             VulkanDevice::new(descriptor).context("creating nova Vulkan device")?,
@@ -143,7 +143,7 @@ pub(super) fn discard_unused_device(
         adapter_name: options.adapter_name.clone(),
         power_preference: power_preference(options),
         pipeline_cache_dir: options.pipeline_cache_dir.clone(),
-        native_display: if cfg!(target_os = "linux") && backend == RendererBackend::NovaOpenGl {
+        native_display: if cfg!(any(target_os = "linux", target_os = "android")) && backend == RendererBackend::NovaOpenGl {
             native_display
         } else {
             None
@@ -161,7 +161,7 @@ pub(super) fn discard_unused_device(
     });
 }
 
-#[cfg(all(feature = "nova-gfx-opengl", target_os = "linux"))]
+#[cfg(all(feature = "nova-gfx-opengl", any(target_os = "linux", target_os = "android")))]
 #[expect(
     unsafe_code,
     reason = "GL initialization borrows native handles retained by the platform owner"
@@ -190,7 +190,7 @@ pub(super) fn shared_opengl_device(
         // torn down before the native platform connection.
         Ok(NovaBackend::OpenGl(
             unsafe { OpenGlDevice::new(&descriptor, display, window) }
-                .context("creating native OpenGL 4.5 context")?,
+                .context("creating native EGL context")?,
         ))
     })
 }

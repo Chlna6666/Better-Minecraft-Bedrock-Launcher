@@ -12,6 +12,36 @@ impl WgslModule {
     /// # Errors
     /// Returns a GLSL error for unsupported resources, features or translation failures.
     pub fn compile_glsl(&self, stage: ShaderStage, entry_point: &str) -> Result<ShaderBinary> {
+        self.compile_glsl_for(stage, entry_point, naga::back::glsl::Version::Desktop(450))
+    }
+
+    /// Translates a WGSL entry point to native GLSL ES 3.10 and resource reflection.
+    ///
+    /// Vertex output Y and depth are converted for the default ES clip space;
+    /// offscreen logical row zero still maps to physical texture row zero.
+    /// The ES driver must also meet the entry point's per-stage resource limits;
+    /// for example, ES 3.1 alone does not guarantee vertex-stage storage buffers.
+    /// This produces source, not a guarantee that a particular device can run it.
+    ///
+    /// # Errors
+    /// Returns a GLSL error for unsupported resources, features or translation failures.
+    pub fn compile_glsl_es(&self, stage: ShaderStage, entry_point: &str) -> Result<ShaderBinary> {
+        self.compile_glsl_for(
+            stage,
+            entry_point,
+            naga::back::glsl::Version::Embedded {
+                version: 310,
+                is_webgl: false,
+            },
+        )
+    }
+
+    fn compile_glsl_for(
+        &self,
+        stage: ShaderStage,
+        entry_point: &str,
+        version: naga::back::glsl::Version,
+    ) -> Result<ShaderBinary> {
         use gfx_core::{
             BindingType, GlslBufferBinding, GlslShader, GlslTextureBinding, ShaderCode,
         };
@@ -54,11 +84,29 @@ impl WgslModule {
                 }
             }
         }
-        // The GL4.5 device uses ClipControl(UPPER_LEFT, ZERO_TO_ONE), keeping offscreen
+        // The device uses ClipControl(UPPER_LEFT, ZERO_TO_ONE), keeping offscreen
         // row zero and fragment coordinates consistent with CPU uploads and WGSL.
+        let es = matches!(version, glsl::Version::Embedded { .. });
+        let mut binding_map = glsl::BindingMap::new();
+        if es {
+            // ES exposes linked storage bindings, but cannot assign them after linking.
+            // Choose stable block slots across all entry points of the same WGSL module.
+            let mut storage: Vec<_> = self.module.global_variables.iter()
+                .filter_map(|(_, var)| {
+                    matches!(var.space, naga::AddressSpace::Storage { .. }).then_some(var.binding).flatten()
+                })
+                .collect();
+            storage.sort_unstable_by_key(|binding| binding.binding);
+            storage.dedup();
+            for (slot, binding) in storage.into_iter().enumerate() {
+                let slot = u8::try_from(slot).map_err(|_| ShaderError::Glsl("too many ES storage buffer bindings".into()))?;
+                binding_map.insert(binding, slot);
+            }
+        }
         let options = glsl::Options {
-            version: glsl::Version::Desktop(450),
-            writer_flags: glsl::WriterFlags::empty(),
+            version,
+            writer_flags: if es { glsl::WriterFlags::ADJUST_COORDINATE_SPACE } else { glsl::WriterFlags::empty() },
+            binding_map,
             ..Default::default()
         };
         let pipeline = glsl::PipelineOptions {
@@ -207,6 +255,32 @@ pub(super) fn core_format_from_storage(format: naga::StorageFormat) -> Result<gf
 mod tests {
     use super::*;
     use gfx_core::{BindingType, ShaderCode};
+
+    #[test]
+    fn es_and_desktop_keep_reflection_but_use_distinct_profiles() {
+        let module = WgslModule::parse(
+            "@group(0) @binding(31) var<storage,read> values:array<vec4<f32>>; \
+             @vertex fn vs(@builtin(instance_index) i:u32)->@builtin(position) vec4<f32>{return values[i];}",
+        )
+        .unwrap();
+        let ShaderCode::Glsl(es) = module.compile_glsl_es(ShaderStage::Vertex, "vs").unwrap().code
+        else {
+            panic!("GLSL ES");
+        };
+        let ShaderCode::Glsl(desktop) = module.compile_glsl(ShaderStage::Vertex, "vs").unwrap().code
+        else {
+            panic!("desktop GLSL");
+        };
+        assert!(es.source.starts_with("#version 310 es"));
+        assert!(desktop.source.starts_with("#version 450 core"));
+        assert!(es.source.contains("naga_vs_first_instance"));
+        assert!(es.source.contains("-gl_Position.y"));
+        assert!(es.source.contains("binding = 0"));
+        assert!(!desktop.source.contains("-gl_Position.y"));
+        assert_eq!(es.buffers.len(), desktop.buffers.len());
+        assert_eq!(es.buffers[0].binding, 31);
+        assert_eq!(es.buffers[0].kind, BindingType::StorageBuffer);
+    }
 
     #[test]
     fn storage_image_reflection_records_slot_format_and_access() {

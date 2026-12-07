@@ -167,6 +167,7 @@ members = [
     "crates/egpui-manifest",
     "crates/gpui/gpui",
     "crates/gpui/gpui_3d",
+    "crates/gpui/gpui_android",
     "crates/gpui/gpui_hooks",
     "crates/gpui/gpui_hooks_macros",
     "crates/gpui/gpui_linux",

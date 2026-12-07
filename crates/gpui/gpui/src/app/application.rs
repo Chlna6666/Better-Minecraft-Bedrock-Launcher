@@ -214,6 +214,16 @@ impl Application {
         self
     }
 
+    /// Launches without consuming the handle on a platform with an externally owned event loop.
+    #[doc(hidden)]
+    #[cfg(target_os = "android")]
+    pub fn run_on_android<F>(&self, on_finish_launching: F)
+    where
+        F: 'static + FnOnce(&mut App),
+    {
+        Self(self.0.clone()).run(on_finish_launching);
+    }
+
     /// Start the application. The provided callback will be called once the
     /// app is fully launched.
     pub fn run<F>(self, on_finish_launching: F)

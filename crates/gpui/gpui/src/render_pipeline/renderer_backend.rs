@@ -281,7 +281,7 @@ impl RendererBackend {
             #[cfg(all(target_os = "windows", feature = "nova-gfx-dx11"))]
             Self::NovaDx11,
             #[cfg(all(
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd"),
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android"),
                 feature = "nova-gfx-vulkan"
             ))]
             Self::NovaVulkan,

@@ -291,10 +291,13 @@ impl OpenGlDevice {
                 .viewport(viewport_x, viewport_y, viewport_width, viewport_height);
             self.gl.disable(glow::SCISSOR_TEST);
             self.gl.depth_mask(true);
-            if formats.iter().any(|format| format.is_srgb()) {
-                self.gl.enable(glow::FRAMEBUFFER_SRGB);
-            } else {
-                self.gl.disable(glow::FRAMEBUFFER_SRGB);
+            // GLES applies conversion to sRGB attachments without a core enable toggle.
+            if !cfg!(target_os = "android") {
+                if formats.iter().any(|format| format.is_srgb()) {
+                    self.gl.enable(glow::FRAMEBUFFER_SRGB);
+                } else {
+                    self.gl.disable(glow::FRAMEBUFFER_SRGB);
+                }
             }
             if let Some((x, y, width, height)) = clear_scissor {
                 self.gl.enable(glow::SCISSOR_TEST);
@@ -536,9 +539,10 @@ impl OpenGlDevice {
             }
             if state.pipeline != Some(pipeline_key) {
                 self.gl.use_program(Some(pipeline.native));
-                self.gl.front_face(match pipeline.desc.raster.front_face {
-                    FrontFace::Ccw => glow::CCW,
-                    FrontFace::Cw => glow::CW,
+                // Desktop clip control adjusts winding; ES flips Y in the vertex shader.
+                self.gl.front_face(match (pipeline.desc.raster.front_face, cfg!(target_os = "android")) {
+                    (FrontFace::Ccw, false) | (FrontFace::Cw, true) => glow::CCW,
+                    (FrontFace::Cw, false) | (FrontFace::Ccw, true) => glow::CW,
                 });
                 if let Some(face) = pipeline.desc.raster.cull_mode {
                     self.gl.enable(glow::CULL_FACE);

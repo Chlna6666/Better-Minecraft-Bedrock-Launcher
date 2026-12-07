@@ -21,3 +21,6 @@ gpui_linux = { path = "../gpui_linux", features = ["wayland", "x11"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_macos = { path = "../gpui_macos" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+gpui_android = { path = "../gpui_android" }

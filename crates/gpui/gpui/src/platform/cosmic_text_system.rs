@@ -2458,7 +2458,12 @@ fn matching_family_from_font_description<'a>(
         .map(str::to_owned)
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "android")]
+fn platform_font_name(_font_system: &FontSystem) -> String {
+    "Roboto".to_owned()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android")))]
 fn platform_font_name(_font_system: &FontSystem) -> String {
     "IBM Plex Sans".to_owned()
 }
@@ -2555,7 +2560,17 @@ fn minimal_startup_font_system() -> (FontSystem, bool) {
         return (FontSystem::new_with_locale_and_db(locale, database), false);
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        let mut db = cosmic_text::fontdb::Database::new();
+        db.load_fonts_dir("/system/fonts");
+        db.load_fonts_dir("/product/fonts");
+        db.set_sans_serif_family("Roboto");
+        let locale = std::env::var("LANG").unwrap_or_else(|_| "en-US".to_owned());
+        (FontSystem::new_with_locale_and_db(locale, db), true)
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
     {
         let locale = std::env::var("LANG").unwrap_or_else(|_| "en-US".to_owned());
         let database = cosmic_text::fontdb::Database::new();

@@ -20,11 +20,17 @@ impl Texture {
 #[derive(Clone, Copy)]
 pub(crate) struct View {
     pub(crate) native: glow::NativeTexture,
+    pub(crate) alias: bool,
     pub(crate) target: u32,
     pub(crate) size: Extent2d,
     pub(crate) format: Format,
     pub(crate) usage: TextureUsage,
     pub(crate) sample_count: u32,
+}
+
+pub(crate) struct TextureAlias {
+    pub(crate) views: usize,
+    pub(crate) source_alive: bool,
 }
 pub(crate) struct Mirror {
     pub(crate) size: u64,
@@ -36,8 +42,13 @@ pub(crate) struct BindGroup {
     pub(crate) mirrors: Vec<Mirror>,
 }
 pub(crate) fn format(value: Format) -> (u32, u32, u32) {
+    const BGRA8_EXT: u32 = 0x93A1;
     match value {
         Format::R8Unorm => (glow::R8, glow::RED, glow::UNSIGNED_BYTE),
+        // GLES rejects BGRA uploads into RGBA8 immutable storage even when BGRA is exposed.
+        Format::Bgra8Unorm if cfg!(target_os = "android") => {
+            (BGRA8_EXT, glow::BGRA, glow::UNSIGNED_BYTE)
+        }
         Format::Bgra8Unorm => (glow::RGBA8, glow::BGRA, glow::UNSIGNED_BYTE),
         Format::Bgra8UnormSrgb => (glow::SRGB8_ALPHA8, glow::BGRA, glow::UNSIGNED_BYTE),
         Format::Rgba8Unorm => (glow::RGBA8, glow::RGBA, glow::UNSIGNED_BYTE),
@@ -321,6 +332,9 @@ impl ResourceDevice for OpenGlDevice {
     }
     fn create_texture(&mut self, desc: &TextureDescriptor) -> Result<TextureId> {
         desc.validate()?;
+        if cfg!(target_os = "android") && desc.format == Format::Bgra8UnormSrgb {
+            return Err(Error::Unavailable("OpenGL ES has no native sRGB BGRA upload format; use RGBA sRGB".into()));
+        }
         let (width, height) = native_extent(desc.size)?;
         // A multisampled texture must be bound to the multisample target; GL rejects
         // rebinding one texture object to a different target.
@@ -541,11 +555,12 @@ impl ResourceDevice for OpenGlDevice {
             .layers()
             .max(texture.desc.dimension.mip_depth(desc.base_mip_level));
         self.park()?;
-        // SAFETY: source has immutable storage; the new name has never been bound and the
-        // validated mip range shares native storage without a texture copy.
-        let view = unsafe {
+        let alias = self.view_texture.is_none();
+        let view = if let Some(view_texture) = self.view_texture {
+            // SAFETY: the view's generated name is not bound; storage is immutable.
+            unsafe {
             let view = self.gl.create_texture().map_err(native)?;
-            (self.view_texture)(
+            view_texture(
                 view.0.get(),
                 target,
                 texture.native.0.get(),
@@ -555,16 +570,28 @@ impl ResourceDevice for OpenGlDevice {
                 0,
                 layers,
             );
-            view
-        };
-        if let Err(error) = self.check() {
-            unsafe {
+            if let Err(error) = self.check() {
                 self.gl.delete_texture(view);
+                return Err(error);
             }
-            return Err(error);
-        }
+            view
+            }
+        } else {
+            // The alias is equivalent only when it exposes the same complete range.
+            // Keep native storage alive if the source handle is retired before its views.
+            if desc.base_mip_level != 0 || desc.mip_level_count != texture.desc.mip_level_count {
+                return Err(Error::Unavailable("OpenGL ES partial-mip texture views require a texture-view extension".into()));
+            }
+            let state = self.texture_aliases.entry(texture.native).or_insert(TextureAlias {
+                views: 0,
+                source_alive: true,
+            });
+            state.views += 1;
+            texture.native
+        };
         Ok(self.views.insert(View {
             native: view,
+            alias,
             target,
             size,
             format: desc.format,
@@ -574,6 +601,9 @@ impl ResourceDevice for OpenGlDevice {
     }
     fn create_sampler(&mut self, desc: &SamplerDescriptor) -> Result<SamplerId> {
         desc.validate()?;
+        if cfg!(target_os = "android") && desc.lod_bias != 0.0 {
+            return Err(Error::Unavailable("OpenGL ES does not support native sampler LOD bias".into()));
+        }
         self.park()?;
         let address = |value| match value {
             AddressMode::ClampToEdge => glow::CLAMP_TO_EDGE,
@@ -624,8 +654,10 @@ impl ResourceDevice for OpenGlDevice {
                 .sampler_parameter_f32(sampler, glow::TEXTURE_MIN_LOD, desc.lod_min_clamp);
             self.gl
                 .sampler_parameter_f32(sampler, glow::TEXTURE_MAX_LOD, desc.lod_max_clamp);
-            self.gl
-                .sampler_parameter_f32(sampler, glow::TEXTURE_LOD_BIAS, desc.lod_bias);
+            if !cfg!(target_os = "android") {
+                self.gl
+                    .sampler_parameter_f32(sampler, glow::TEXTURE_LOD_BIAS, desc.lod_bias);
+            }
             if let Some(compare) = desc.compare {
                 self.gl.sampler_parameter_i32(
                     sampler,
@@ -735,16 +767,29 @@ impl ResourceDevice for OpenGlDevice {
     fn destroy_texture(&mut self, id: TextureId) -> Result<()> {
         self.park()?;
         let texture = self.textures.take(id)?;
-        unsafe {
-            self.gl.delete_texture(texture.native);
+        if let Some(alias) = self.texture_aliases.get_mut(&texture.native) {
+            alias.source_alive = false;
+        } else {
+            unsafe { self.gl.delete_texture(texture.native) };
         }
         self.check()
     }
     fn destroy_texture_view(&mut self, id: TextureViewId) -> Result<()> {
         self.park()?;
         let view = self.views.take(id)?;
-        unsafe {
-            self.gl.delete_texture(view.native);
+        if view.alias {
+            let state = self.texture_aliases.get_mut(&view.native)
+                .ok_or_else(|| Error::Backend("OpenGL ES texture alias ownership lost".into()))?;
+            state.views -= 1;
+            if state.views == 0 {
+                let source_alive = state.source_alive;
+                self.texture_aliases.remove(&view.native);
+                if !source_alive {
+                    unsafe { self.gl.delete_texture(view.native) };
+                }
+            }
+        } else {
+            unsafe { self.gl.delete_texture(view.native) };
         }
         self.check()
     }
@@ -815,7 +860,12 @@ impl OpenGlDevice {
             ));
         }
         self.park()?;
-        let (_, external, kind) = format(texture.desc.format);
+        let (_, mut external, kind) = format(texture.desc.format);
+        let swizzle_bgra = cfg!(target_os = "android") && external == glow::BGRA;
+        if swizzle_bgra {
+            // GLES guarantees RGBA/UNSIGNED_BYTE readback from normalized color targets.
+            external = glow::RGBA;
+        }
         let size = texture.desc.size;
         let row = size.width() * texture.desc.format.bytes_per_pixel();
         let mut bytes = vec![0; row as usize * size.height() as usize];
@@ -844,11 +894,11 @@ impl OpenGlDevice {
             } else {
                 glow::COLOR_ATTACHMENT0
             });
-            self.gl.draw_buffer(if depth {
+            self.gl.draw_buffers(&[if depth {
                 glow::NONE
             } else {
                 glow::COLOR_ATTACHMENT0
-            });
+            }]);
             self.gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
             self.gl.read_pixels(
                 0,
@@ -876,6 +926,11 @@ impl OpenGlDevice {
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
         self.check()?;
+        if swizzle_bgra {
+            for pixel in bytes.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
         Ok(TextureReadback {
             format: texture.desc.format,
             size,

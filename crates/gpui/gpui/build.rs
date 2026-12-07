@@ -640,6 +640,13 @@ fn generate_nova_shader_bytes() {
                 .entry("fs_backdrop_blur", ShaderStage::Fragment),
         );
 
+    let shaders = if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android")
+        && env::var_os("CARGO_FEATURE_NOVA_GFX_OPENGL").is_some()
+    {
+        shaders.android_gles_artifacts()
+    } else {
+        shaders
+    };
     if let Err(error) = shaders.emit() {
         println!("cargo::error={error}");
         std::process::exit(1);

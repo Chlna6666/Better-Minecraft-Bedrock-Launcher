@@ -210,6 +210,7 @@ pub struct ShaderSet {
     shaders: Vec<Shader>,
     backend_selection: BackendSelection,
     dx12_artifact_policy: Dx12ArtifactPolicy,
+    android_gles_artifacts: bool,
 }
 
 impl ShaderSet {
@@ -221,6 +222,7 @@ impl ShaderSet {
             shaders: Vec::new(),
             backend_selection: BackendSelection::Features,
             dx12_artifact_policy: Dx12ArtifactPolicy::RequireBytecode,
+            android_gles_artifacts: false,
         }
     }
 
@@ -238,6 +240,16 @@ impl ShaderSet {
     /// accept startup compilation must opt into [`Dx12ArtifactPolicy::AllowRuntimeCompilation`].
     pub fn dx12_artifact_policy(mut self, policy: Dx12ArtifactPolicy) -> Self {
         self.dx12_artifact_policy = policy;
+        self
+    }
+
+    /// Explicitly emit reflected GLSL ES 3.10 source for an Android target.
+    ///
+    /// This opts in only to shader artifacts, not to a renderer. The ES table has
+    /// separate names from the desktop OpenGL table and is not enabled implicitly by
+    /// [`BackendSelection::Platform`]. Non-Android targets ignore this option.
+    pub fn android_gles_artifacts(mut self) -> Self {
+        self.android_gles_artifacts = true;
         self
     }
 
@@ -277,7 +289,7 @@ impl ShaderSet {
             .collect();
         validate(&self.name, &shaders)?;
 
-        let backends = enabled_backends(&target_os, self.backend_selection);
+        let backends = self.backends(&target_os);
 
         for shader in &shaders {
             for path in shader.watched_files() {
@@ -299,6 +311,14 @@ impl ShaderSet {
 
         let table_path = out_dir.join("shaders_bytes.rs");
         write_artifact(&table_path, generated.as_bytes())
+    }
+
+    fn backends(&self, target_os: &str) -> Vec<Backend> {
+        let mut backends = enabled_backends(target_os, self.backend_selection);
+        if target_os == "android" && self.android_gles_artifacts {
+            backends.push(Backend::OpenGlEs);
+        }
+        backends
     }
 
     fn emit_backend(
@@ -385,22 +405,25 @@ impl ShaderSet {
     > {
         let shader = prepared.shader;
         match backend {
-            Backend::OpenGl => {
-                let binary = prepared
-                    .module
-                    .compile_glsl(stage, entry_point)
-                    .map_err(|error| Error::Translate {
-                        shader: shader.name.clone(),
-                        entry_point: entry_point.into(),
-                        message: error.to_string(),
-                    })?;
+            Backend::OpenGl | Backend::OpenGlEs => {
+                let is_es = backend == Backend::OpenGlEs;
+                let binary = if is_es {
+                    prepared.module.compile_glsl_es(stage, entry_point)
+                } else {
+                    prepared.module.compile_glsl(stage, entry_point)
+                }
+                .map_err(|error| Error::Translate {
+                    shader: shader.name.clone(),
+                    entry_point: entry_point.into(),
+                    message: error.to_string(),
+                })?;
                 let gfx_core::ShaderCode::Glsl(glsl) = binary.code else {
                     return Err(Error::Invalid(
                         "OpenGL translation did not produce GLSL".into(),
                     ));
                 };
                 Ok((
-                    "glsl",
+                    if is_es { "gles" } else { "glsl" },
                     "include_str",
                     "Glsl",
                     glsl.source.as_bytes().to_vec(),
@@ -516,6 +539,7 @@ impl<'a> PreparedShader<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Backend {
     OpenGl,
+    OpenGlEs,
     Dx11,
     Dx12,
     Vulkan,
@@ -526,6 +550,7 @@ impl Backend {
     fn slug(self) -> &'static str {
         match self {
             Self::OpenGl => "opengl",
+            Self::OpenGlEs => "opengl_es",
             Self::Dx11 => "dx11",
             Self::Dx12 => "dx12",
             Self::Vulkan => "vulkan",
@@ -536,6 +561,7 @@ impl Backend {
     fn upper(self) -> &'static str {
         match self {
             Self::OpenGl => "OPENGL",
+            Self::OpenGlEs => "OPENGL_ES",
             Self::Dx11 => "DX11",
             Self::Dx12 => "DX12",
             Self::Vulkan => "VULKAN",
@@ -547,6 +573,7 @@ impl Backend {
     fn artifact_kind(self) -> &'static str {
         match self {
             Self::OpenGl => "GLSL 4.50 and resource reflection generated at build time",
+            Self::OpenGlEs => "GLSL ES 3.10 and resource reflection generated at build time",
             Self::Dx11 => "precompiled D3D11 SM5.0 bytecode embedded at build time",
             Self::Dx12 if cfg!(target_os = "windows") => {
                 "precompiled D3D bytecode embedded at build time"
@@ -579,13 +606,54 @@ fn enabled_backends(target_os: &str, selection: BackendSelection) -> Vec<Backend
     if requested("NOVA_GFX_DX12") && target_os == "windows" {
         backends.push(Backend::Dx12);
     }
-    if requested("NOVA_GFX_VULKAN") && matches!(target_os, "windows" | "linux" | "freebsd") {
+    if requested("NOVA_GFX_VULKAN") && matches!(target_os, "windows" | "linux" | "freebsd" | "android") {
         backends.push(Backend::Vulkan);
     }
     if requested("NOVA_GFX_METAL") && target_os == "macos" {
         backends.push(Backend::Metal);
     }
     backends
+}
+
+#[cfg(test)]
+mod gles_tests {
+    use super::*;
+
+    #[test]
+    fn gles_artifacts_require_explicit_opt_in_on_android_only() {
+        let defaults = ShaderSet::new("test").backend_selection(BackendSelection::Platform);
+        assert_eq!(defaults.backends("android"), vec![Backend::Vulkan]);
+        let enabled = defaults.android_gles_artifacts();
+        assert_eq!(
+            enabled.backends("android"),
+            vec![Backend::Vulkan, Backend::OpenGlEs]
+        );
+        assert_eq!(
+            enabled.backends("linux"),
+            vec![Backend::OpenGl, Backend::Vulkan]
+        );
+    }
+
+    #[test]
+    fn gles_artifact_uses_separate_table_and_reflected_source() {
+        let shader = Shader::new("sample")
+            .wgsl("@group(0) @binding(4) var<uniform> color: vec4<f32>; @fragment fn fs() -> @location(0) vec4<f32> { return color; }")
+            .entry("fs", ShaderStage::Fragment);
+        let prepared = PreparedShader::new(&shader).unwrap();
+        let (extension, _, _, payload, glsl, _) = ShaderSet::new("test")
+            .compile_entry(
+                Path::new(""),
+                Backend::OpenGlEs,
+                &prepared,
+                "fs",
+                ShaderStage::Fragment,
+            )
+            .unwrap();
+        assert_eq!(Backend::OpenGlEs.slug(), "opengl_es");
+        assert_eq!(extension, "gles");
+        assert!(payload.starts_with(b"#version 310 es"));
+        assert_eq!(glsl.unwrap().buffers[0].binding, 4);
+    }
 }
 
 /// Validates the shaders that apply to the current target.

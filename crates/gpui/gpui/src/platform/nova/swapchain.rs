@@ -2,7 +2,7 @@ use super::*;
 
 #[cfg(all(
     feature = "nova-gfx-opengl",
-    any(target_os = "windows", target_os = "linux")
+    any(target_os = "windows", target_os = "linux", target_os = "android")
 ))]
 pub(super) fn resize_opengl_swapchain(
     device: &mut OpenGlDevice,
@@ -54,7 +54,7 @@ pub(super) fn resize_dx12_swapchain(
 
 #[cfg(all(
     feature = "nova-gfx-vulkan",
-    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
 ))]
 pub(super) fn resize_vulkan_swapchain(
     device: &mut VulkanDevice,

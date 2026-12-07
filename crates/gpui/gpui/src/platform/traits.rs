@@ -136,12 +136,35 @@ pub trait Platform: 'static {
         &self,
         options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>>;
+    /// Native file import with optional extension hints.
+    fn prompt_for_files(
+        &self,
+        options: PathPromptOptions,
+        _extensions: &[&str],
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        self.prompt_for_paths(options)
+    }
+
+    /// Save an existing local file through a document provider. The source must
+    /// stay readable until completion. The result is a display name, not a path.
+    fn export_document(
+        &self, _source: &Path, _name: &str, _mime: &str,
+    ) -> oneshot::Receiver<Result<Option<String>>> {
+        let (sender, receiver) = oneshot::channel();
+        let _ = sender.send(Err(anyhow::anyhow!("document provider export is not supported")));
+        receiver
+    }
+
     fn prompt_new_path(
         &self,
         directory: &Path,
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>>;
     fn can_select_mixed_paths(&self) -> bool;
+    /// Open an application installed by the operating system.
+    fn open_installed_application(&self, _application_id: &str) -> Result<()> {
+        Err(anyhow::anyhow!("opening an installed application by ID is unsupported"))
+    }
     fn reveal_path(&self, path: &Path);
     fn open_with_system(&self, path: &Path);
 
@@ -336,6 +359,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
     /// Registers a callback for presentation visibility transitions.
     fn on_visibility_change(&self, _callback: Box<dyn FnMut(WindowVisibility)>) {}
+    /// Notifies GPUI when the native renderer lost atlas residency with its surface.
+    #[cfg(target_os = "android")]
+    fn on_render_resources_lost(&self, _callback: Box<dyn FnMut()>) {}
+
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>);
     fn on_moved(&self, callback: Box<dyn FnMut()>);

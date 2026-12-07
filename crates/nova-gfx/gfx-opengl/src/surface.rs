@@ -56,6 +56,7 @@ impl SurfaceDevice for OpenGlDevice {
                 | RawWindowHandle::Xlib(_)
                 | RawWindowHandle::Xcb(_)
                 | RawWindowHandle::Wayland(_)
+                | RawWindowHandle::AndroidNdk(_)
         ) {
             return Err(Error::InvalidInput(
                 "unsupported OpenGL window handle".into(),
@@ -306,7 +307,9 @@ impl OpenGlDevice {
         // instead of undefined black backbuffer pixels or scaled UI controls.
         unsafe {
             self.gl.disable(glow::SCISSOR_TEST);
-            self.gl.disable(glow::FRAMEBUFFER_SRGB);
+            if !cfg!(target_os = "android") {
+                self.gl.disable(glow::FRAMEBUFFER_SRGB);
+            }
             self.gl
                 .bind_framebuffer(glow::READ_FRAMEBUFFER, Some(chain.framebuffer));
             self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);

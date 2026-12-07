@@ -26,6 +26,27 @@ impl App {
         self.platform.prompt_for_paths(options)
     }
 
+    /// Prompt for readable files and pass allowed extensions to the native picker,
+    /// when supported. Extensions omit the leading dot.
+    pub fn prompt_for_files(
+        &self,
+        options: PathPromptOptions,
+        extensions: &[&str],
+    ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+        self.platform.prompt_for_files(options, extensions)
+    }
+
+    /// Export a completed file to a document provider; returns its display name
+    /// or None on cancellation, never a filesystem path.
+    pub fn export_document(
+        &self,
+        source: &Path,
+        suggested_name: &str,
+        mime: &str,
+    ) -> oneshot::Receiver<Result<Option<String>>> {
+        self.platform.export_document(source, suggested_name, mime)
+    }
+
     /// Prompt the user to select a new file path.
     pub fn prompt_new_path(
         &self,
@@ -33,6 +54,11 @@ impl App {
         suggested_name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         self.platform.prompt_new_path(directory, suggested_name)
+    }
+
+    /// Open an application installed by the operating system.
+    pub fn open_installed_application(&self, application_id: &str) -> Result<()> {
+        self.platform.open_installed_application(application_id)
     }
 
     /// Reveal a path in the platform file manager.

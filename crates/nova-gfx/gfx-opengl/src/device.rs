@@ -1,7 +1,7 @@
 use crate::{
     pipelines::{Pipeline, Shader},
     registry::Registry,
-    resources::{BindGroup, Buffer, Texture, View},
+    resources::{BindGroup, Buffer, Texture, TextureAlias, View},
     surface::Swapchain,
 };
 use gfx_core::*;
@@ -16,7 +16,7 @@ use glutin::{
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     ffi::CString,
     num::NonZeroU32,
     sync::atomic::{AtomicU32, Ordering},
@@ -32,6 +32,14 @@ enum ProbeTarget {
 static NEXT_DEVICE: AtomicU32 = AtomicU32::new(1);
 pub(crate) fn native(error: impl std::fmt::Display) -> Error {
     Error::Backend(format!("OpenGL: {error}"))
+}
+
+fn context_api() -> ContextApi {
+    if cfg!(target_os = "android") {
+        ContextApi::Gles(Some(Version::new(3, 2)))
+    } else {
+        ContextApi::OpenGl(Some(Version::new(4, 5)))
+    }
 }
 pub(crate) fn one() -> NonZeroU32 {
     NonZeroU32::MIN
@@ -57,7 +65,9 @@ pub struct OpenGlDevice {
     parking_is_current: Cell<bool>,
     pub(crate) display: Display,
     pub(crate) config: Config,
-    pub(crate) view_texture: unsafe extern "system" fn(u32, u32, u32, u32, u32, u32, u32, u32),
+    pub(crate) view_texture: Option<unsafe extern "system" fn(u32, u32, u32, u32, u32, u32, u32, u32)>,
+    #[cfg(target_os = "android")]
+    pub(crate) program_resource: unsafe extern "system" fn(u32, u32, u32, i32, *const u32, i32, *mut i32, *mut i32),
     pub(crate) indirect_count: Option<IndirectCountFns>,
     pub(crate) multi_draw: Option<MultiDrawFns>,
     pub(crate) draw_run_plans: Vec<std::sync::Arc<gfx_core::DrawRunPlan>>,
@@ -68,6 +78,7 @@ pub struct OpenGlDevice {
     pub(crate) buffers: Registry<Buffer>,
     pub(crate) textures: Registry<Texture>,
     pub(crate) views: Registry<View>,
+    pub(crate) texture_aliases: HashMap<glow::NativeTexture, TextureAlias>,
     pub(crate) samplers: Registry<glow::NativeSampler>,
     pub(crate) layouts: Registry<BindGroupLayoutDescriptor>,
     pub(crate) sets: Registry<BindGroup>,
@@ -186,7 +197,7 @@ fn probe_sample_zero_4x(
 }
 
 impl OpenGlDevice {
-    /// Opens WGL on Windows or EGL on Linux, requesting OpenGL 4.5 core.
+    /// Opens desktop OpenGL 4.5 core or, on Android, OpenGL ES 3.2 through EGL.
     ///
     /// WGL retains a private bootstrap HWND. EGL uses the initial window to select
     /// a compatible configuration; the driver selects its native GPU.
@@ -212,7 +223,7 @@ impl OpenGlDevice {
             }
             Self::new_wgl(desc)
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         // SAFETY: forwarded native handle and display lifetime requirements.
         unsafe {
             Self::initialize(desc, display_handle, window_handle)
@@ -240,7 +251,7 @@ impl OpenGlDevice {
     ) -> Result<Self> {
         #[cfg(windows)]
         let preference = DisplayApiPreference::Wgl(Some(window_handle));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let preference = DisplayApiPreference::Egl;
         // SAFETY: caller retains the native connection and window for this owner device.
         let display = unsafe { Display::new(display_handle, preference) }.map_err(native)?;
@@ -248,8 +259,12 @@ impl OpenGlDevice {
             .with_alpha_size(8)
             .with_depth_size(0)
             .with_surface_type(ConfigSurfaceTypes::WINDOW | ConfigSurfaceTypes::PBUFFER)
-            .compatible_with_native_window(window_handle)
-            .build();
+            .compatible_with_native_window(window_handle);
+        let template = if cfg!(target_os = "android") {
+            template.with_api(glutin::config::Api::GLES3)
+        } else {
+            template
+        }.build();
         let config = unsafe { display.find_configs(template) }
             .map_err(native)?
             .min_by_key(|config| config.num_samples())
@@ -257,7 +272,7 @@ impl OpenGlDevice {
                 Error::Unavailable("no compatible OpenGL window/pbuffer format".into())
             })?;
         let attributes = ContextAttributesBuilder::new()
-            .with_context_api(ContextApi::OpenGl(Some(Version::new(4, 5))))
+            .with_context_api(context_api())
             .build(Some(window_handle));
         // SAFETY: these owned objects share one display and a live native window.
         let context = unsafe { display.create_context(&config, &attributes) }.map_err(native)?;
@@ -275,34 +290,59 @@ impl OpenGlDevice {
                 display.get_proc_address(&CString::new(name).expect("GL procedure name"))
             })
         };
-        let clip_control = display.get_proc_address(c"glClipControl");
-        let texture_view = display.get_proc_address(c"glTextureView");
-        if clip_control.is_null() || texture_view.is_null() {
+        let (clip_control, texture_view, required_version) = if cfg!(target_os = "android") {
+            let extensions = gl.supported_extensions();
+            if !extensions.contains("GL_EXT_texture_format_BGRA8888") {
+                return Err(Error::Unavailable("OpenGL ES requires GL_EXT_texture_format_BGRA8888 for BGRA color resources".into()));
+            }
+            let texture_view = if extensions.contains("GL_EXT_texture_view") {
+                display.get_proc_address(c"glTextureViewEXT")
+            } else if extensions.contains("GL_OES_texture_view") {
+                display.get_proc_address(c"glTextureViewOES")
+            } else {
+                std::ptr::null()
+            };
+            // ES shaders do their own clip-space conversion before rasterization.
+            (std::ptr::null(), texture_view, 32)
+        } else {
+            (display.get_proc_address(c"glClipControl"), display.get_proc_address(c"glTextureView"), 45)
+        };
+        if !cfg!(target_os = "android") && (clip_control.is_null() || texture_view.is_null()) {
             return Err(Error::Unavailable(
-                "OpenGL 4.5 clip-control/texture-view procedures missing".into(),
+                "OpenGL clip-control/texture-view procedures missing".into(),
             ));
         }
-        let clip_control: unsafe extern "system" fn(u32, u32) =
-            unsafe { std::mem::transmute(clip_control) };
-        let view_texture = unsafe {
+        let view_texture = (!texture_view.is_null()).then(|| unsafe {
             std::mem::transmute::<
                 *const std::ffi::c_void,
                 unsafe extern "system" fn(u32, u32, u32, u32, u32, u32, u32, u32),
             >(texture_view)
+        });
+        #[cfg(target_os = "android")]
+        let program_resource = {
+            let address = display.get_proc_address(c"glGetProgramResourceiv");
+            if address.is_null() {
+                return Err(Error::Unavailable("OpenGL ES program-resource reflection is unavailable".into()));
+            }
+            // SAFETY: this core ES 3.1 function signature is stable across EGL drivers.
+            unsafe { std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32, u32, u32, i32, *const u32, i32, *mut i32, *mut i32)>(address) }
         };
         // SAFETY: GL calls use the current context; integer capabilities describe this driver.
         let (name, vao, framebuffer, uniform_alignment, storage_alignment) = unsafe {
             if gl.get_parameter_i32(glow::MAJOR_VERSION) * 10
                 + gl.get_parameter_i32(glow::MINOR_VERSION)
-                < 45
+                < required_version
                 || gl.get_parameter_i32(glow::MAX_VERTEX_SHADER_STORAGE_BLOCKS) < 6
                 || gl.get_parameter_i32(glow::MAX_FRAGMENT_SHADER_STORAGE_BLOCKS) < 6
             {
                 return Err(Error::Unavailable(
-                    "OpenGL 4.5 with six vertex/fragment storage blocks required".into(),
+                    format!("OpenGL {required_version} profile with six vertex and six fragment storage blocks required"),
                 ));
             }
-            clip_control(glow::UPPER_LEFT, glow::ZERO_TO_ONE);
+            if !clip_control.is_null() {
+                let clip_control: unsafe extern "system" fn(u32, u32) = std::mem::transmute(clip_control);
+                clip_control(glow::UPPER_LEFT, glow::ZERO_TO_ONE);
+            }
             gl.disable(glow::DITHER);
             (
                 gl.get_parameter_string(glow::RENDERER),
@@ -367,7 +407,7 @@ impl OpenGlDevice {
                 })
             }
         } else { None };
-        let multi_draw = if compute.capabilities.indirect_draw {
+        let multi_draw = if !cfg!(target_os = "android") && compute.capabilities.indirect_draw {
             let arrays = display.get_proc_address(c"glMultiDrawArraysIndirect");
             let elements = display.get_proc_address(c"glMultiDrawElementsIndirect");
             if arrays.is_null() || elements.is_null() { None } else {
@@ -387,7 +427,7 @@ impl OpenGlDevice {
         let sample_zero_4x = if max_samples_cap >= 4 {
             probe_sample_zero_4x(&gl, &display, framebuffer)
         } else { None };
-        log::info!("created native OpenGL 4.5 device: renderer={name}");
+        log::info!("created native OpenGL device: renderer={name} version={}", unsafe { gl.get_parameter_string(glow::VERSION) });
         Ok(Self {
             binding_cache: RefCell::new(crate::bindings::Cache::default()),
             index_rebase: RefCell::new(crate::indirect::IndexRebase::default()),
@@ -398,6 +438,8 @@ impl OpenGlDevice {
             display,
             config,
             view_texture,
+            #[cfg(target_os = "android")]
+            program_resource,
             indirect_count,
             multi_draw,
             draw_run_plans: Vec::new(),
@@ -417,6 +459,7 @@ impl OpenGlDevice {
             buffers: Registry::default(),
             textures: Registry::default(),
             views: Registry::default(),
+            texture_aliases: HashMap::new(),
             samplers: Registry::default(),
             layouts: Registry::default(),
             sets: Registry::default(),
@@ -493,6 +536,9 @@ impl OpenGlDevice {
 
     // Share the existing bounded timer-query pool with native offscreen probes.
     pub(crate) fn begin_frame_probe(&mut self) -> Result<Option<(glow::NativeQuery, glow::NativeQuery)>> {
+        if cfg!(target_os = "android") {
+            return Ok(None);
+        }
         self.park()?;
         self.retire_gpu_work();
         if self.pending_gpu_work.len() >= 64 {
@@ -779,10 +825,10 @@ impl SubmissionDevice for OpenGlDevice {
         if !self.wakes.initialized() {
             #[cfg(windows)]
             let window = Some(self._bootstrap.window_handle()?);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             let window = None;
             let attributes = ContextAttributesBuilder::new()
-                .with_context_api(ContextApi::OpenGl(Some(Version::new(4, 5))))
+                .with_context_api(context_api())
                 .with_sharing(&self.context)
                 .build(window);
             // SAFETY: the same live config/display and a shared context;
@@ -848,7 +894,7 @@ impl SubmissionDevice for OpenGlDevice {
 impl DiagnosticsDevice for OpenGlDevice {
     fn frame_gpu_timestamps_supported(&self) -> bool {
         // This backend requires desktop GL 4.5; timestamp queries are core.
-        true
+        !cfg!(target_os = "android")
     }
 
     fn last_frame_gpu_timestamps(&mut self) -> Result<Option<FrameGpuTimestamps>> {
@@ -949,7 +995,14 @@ impl Drop for OpenGlDevice {
                 self.gl.delete_sampler(*sampler);
             }
             for view in self.views.values() {
-                self.gl.delete_texture(view.native);
+                if !view.alias {
+                    self.gl.delete_texture(view.native);
+                }
+            }
+            for (&native, alias) in &self.texture_aliases {
+                if !alias.source_alive {
+                    self.gl.delete_texture(native);
+                }
             }
             for texture in self.textures.values() {
                 self.gl.delete_texture(texture.native);

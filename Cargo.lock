@@ -3948,6 +3948,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_android"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-task",
+ "futures",
+ "gpui",
+ "raw-window-handle",
+ "smol",
+ "uuid",
+]
+
+[[package]]
 name = "gpui_collections"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4133,6 +4146,7 @@ name = "gpui_platform"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "gpui_android",
  "gpui_linux",
  "gpui_macos",
  "gpui_windows",

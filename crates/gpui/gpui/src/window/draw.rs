@@ -909,9 +909,13 @@ impl Window {
             .presentation_state
             .active_paint()
             .unwrap_or_else(|| self.rendered_frame.published_paint());
-        let animation_engine = self.animation_engine.borrow();
-        let timelines = animation_engine.presentation_timelines();
-        drop(animation_engine);
+        // UI-owned platforms already supply the sampled values below. Sending their
+        // timelines too repeats sampling and damage analysis on the renderer.
+        let timelines = if self.platform_window.owns_scene_animations() {
+            self.animation_engine.borrow().presentation_timelines()
+        } else {
+            Default::default()
+        };
         let mut packet = PresentationPacket::new(
             paint,
             self.presentation_state

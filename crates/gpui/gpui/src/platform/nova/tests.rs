@@ -2713,7 +2713,7 @@ fn nova_dx12_build_artifacts_are_precompiled_dxbc() {
 fn nova_production_shader_entries_compile_for_enabled_backends() {
     #[cfg(all(
         feature = "nova-gfx-vulkan",
-        any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+        any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
     ))]
     compile_nova_shader_binaries(compile_wgsl_to_spirv)
         .expect("nova production shaders should compile to SPIR-V");
@@ -2762,7 +2762,7 @@ fn nova_optional_shader_entries_compile_for_enabled_backends() {
 
     #[cfg(all(
         feature = "nova-gfx-vulkan",
-        any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+        any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
     ))]
     compile_optional_entries(compile_wgsl_to_spirv, "SPIR-V");
 

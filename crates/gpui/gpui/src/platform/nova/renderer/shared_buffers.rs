@@ -178,14 +178,14 @@ impl NovaRenderer {
             NovaBackend::Dx12(device) => self.apply_static_versions(device, actions),
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             NovaBackend::OpenGl(device) => self.apply_static_versions(device, actions),
             #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]
             NovaBackend::Metal(device) => self.apply_static_versions(device, actions),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             NovaBackend::Vulkan(device) => self.apply_static_versions(device, actions),
             #[allow(unreachable_patterns)]

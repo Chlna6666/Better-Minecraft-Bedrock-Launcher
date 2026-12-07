@@ -99,12 +99,12 @@ impl NovaRenderer {
             NovaBackend::Dx12(device) => compact!(device),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             NovaBackend::Vulkan(device) => compact!(device),
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             NovaBackend::OpenGl(device) => compact!(device),
             #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]

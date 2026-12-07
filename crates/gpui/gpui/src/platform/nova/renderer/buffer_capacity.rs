@@ -209,14 +209,14 @@ impl NovaRenderer {
             NovaBackend::Dx12(device) => self.resize_stream_buffers(device, current, sizes),
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             NovaBackend::OpenGl(device) => self.resize_stream_buffers(device, current, sizes),
             #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]
             NovaBackend::Metal(device) => self.resize_stream_buffers(device, current, sizes),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             NovaBackend::Vulkan(device) => self.resize_stream_buffers(device, current, sizes),
             #[allow(unreachable_patterns)]

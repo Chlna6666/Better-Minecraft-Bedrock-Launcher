@@ -1,0 +1,15 @@
+[package]
+name = "gpui_android"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[target.'cfg(target_os = "android")'.dependencies]
+gpui = { path = "../gpui", default-features = false, features = ["nova-gfx-vulkan", "nova-gfx-opengl"] }
+anyhow = "1"
+async-task = "4"
+futures = "0.3"
+raw-window-handle = "0.6"
+smol = "2"
+uuid = "1"

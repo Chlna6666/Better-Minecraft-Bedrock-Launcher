@@ -18,6 +18,8 @@ The native backend requires desktop OpenGL 4.5 core. It uses WGL on Windows and
 EGL on Linux (X11 or Wayland), with a context and GPU resources owned by the
 rendering thread. Linux display connections must outlive the device.
 
+On Android `OpenGlDevice` provides an EGL/OpenGL ES 3.2 device for the same Nova renderer with GLSL ES artifacts. It requires six storage blocks in each graphics stage and `GL_EXT_texture_format_BGRA8888`. Drivers without a texture-view extension can alias complete, format-identical mip ranges without copying; partial views return unsupported. ES vertex shaders adapt clip space without `GL_EXT_clip_control`. The separate `GlesSurface` remains only a presentation probe. See the [Android preview](../../gpui/gpui_android/README.md).
+
 WGSL is translated to GLSL 4.50 at build time; the native driver compiles and
 links GLSL when pipelines are created. Resource reflection maps logical bindings
 to compact native UBO/SSBO slots and combined texture/sampler uniforms. Clip

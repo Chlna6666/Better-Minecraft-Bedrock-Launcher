@@ -3,6 +3,39 @@ use crate::Styled;
 
 struct NativeFiniteView;
 
+struct RetainedMotionView;
+
+impl Render for RetainedMotionView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        crate::div()
+            .size(px(10.))
+            .bg(crate::white())
+            .with_visual_animation(
+                "shared-motion-packet",
+                Animation::new(Duration::from_secs(10)).with_opacity(0.2, 1.0),
+            )
+            .expect("opacity is a presentation property")
+    }
+}
+
+#[gpui::test]
+fn only_native_owners_receive_animation_timelines(cx: &mut TestAppContext) {
+    let (_, window) = cx.add_window_view(|_, _| RetainedMotionView);
+    window.update(|window, _| {
+        let surface = window.platform_window.as_test().unwrap().clone();
+        surface.capture_submitted_packets();
+        assert!(window.test_present().is_accepted());
+        let ui_packet = surface.take_submitted_packet().expect("UI-owned packet");
+        assert!(!ui_packet.presentation_animation_values.is_empty());
+        assert!(ui_packet.presentation_animation_timelines.is_empty());
+
+        surface.set_scene_animation_owner(true);
+        assert!(window.test_present().is_accepted());
+        let native_packet = surface.take_submitted_packet().expect("native-owned packet");
+        assert_eq!(native_packet.presentation_animation_timelines.len(), 1);
+    });
+}
+
 impl Render for NativeFiniteView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         crate::div()

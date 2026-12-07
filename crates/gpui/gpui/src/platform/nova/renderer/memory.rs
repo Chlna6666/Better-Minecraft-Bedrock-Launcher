@@ -56,12 +56,12 @@ impl NovaBackend {
             Self::Dx12(device) => device.compact_memory(),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => device.compact_memory(),
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             Self::OpenGl(device) => device.compact_memory(),
             #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]
@@ -78,12 +78,12 @@ impl NovaBackend {
             Self::Dx12(device) => (device.resource_stats(), device.memory_budget()),
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             Self::Vulkan(device) => (device.resource_stats(), device.memory_budget()),
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             Self::OpenGl(device) => (device.resource_stats(), device.memory_budget()),
             #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]

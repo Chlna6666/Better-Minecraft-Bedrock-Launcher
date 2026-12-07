@@ -100,7 +100,12 @@ impl NovaRenderer {
         let width = drawable_size.width.0.max(1) as u32;
         let height = drawable_size.height.0.max(1) as u32;
         log::info!("renderer_path=nova-gfx backend={backend}");
-        let mut surface_config = SurfaceConfig::new(width, height, Format::Bgra8Unorm)
+        let surface_format = if cfg!(target_os = "android") {
+            Format::Rgba8Unorm
+        } else {
+            Format::Bgra8Unorm
+        };
+        let mut surface_config = SurfaceConfig::new(width, height, surface_format)
             .context("creating nova-gfx surface config")?;
         surface_config.present_mode = backend_present_mode(backend, renderer_options);
         if backend == RendererBackend::NovaOpenGl
@@ -132,21 +137,21 @@ impl NovaRenderer {
         match backend {
             #[cfg(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             ))]
             RendererBackend::NovaOpenGl => {
                 let device_started_at = Instant::now();
                 // HandleError may come from a raw-window-handle build
                 // without std. Translate at the native renderer boundary.
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 let display = window.display_handle()
                     .map_err(|error| anyhow::anyhow!("getting OpenGL display handle: {error:?}"))?
                     .as_raw();
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 let window_handle = window.window_handle()
                     .map_err(|error| anyhow::anyhow!("getting OpenGL window handle: {error:?}"))?
                     .as_raw();
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 let backend = shared_opengl_device(renderer_options, display, window_handle)?;
                 #[cfg(target_os = "windows")]
                 let backend = shared_device(RendererBackend::NovaOpenGl, renderer_options)?;
@@ -174,7 +179,7 @@ impl NovaRenderer {
                         adapter_name: renderer_options.adapter_name.clone(),
                         power_preference: power_preference(renderer_options),
                         pipeline_cache_dir: renderer_options.pipeline_cache_dir.clone(),
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
                         native_display: Some(display),
                         #[cfg(target_os = "windows")]
                         native_display: None,
@@ -448,7 +453,7 @@ impl NovaRenderer {
             }
             #[cfg(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             ))]
             RendererBackend::NovaVulkan => {
                 let device_started_at = Instant::now();
@@ -469,7 +474,12 @@ impl NovaRenderer {
                     gfx_core::SurfaceDevice::resolve_composite_alpha(
                         device,
                         surface,
-                        surface_alpha.swapchain_mode,
+                        if cfg!(target_os = "android") && !transparent {
+                            // Android's compositor may expose only INHERIT for an opaque SurfaceView.
+                            CompositeAlphaMode::Auto
+                        } else {
+                            surface_alpha.swapchain_mode
+                        },
                     )
                     .context("resolving nova Vulkan surface alpha mode")?,
                 );
@@ -537,7 +547,7 @@ impl NovaRenderer {
             }
             #[cfg(not(all(
                 feature = "nova-gfx-vulkan",
-                any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+                any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
             )))]
             RendererBackend::NovaVulkan => {
                 anyhow::bail!(
@@ -546,10 +556,10 @@ impl NovaRenderer {
             }
             #[cfg(not(all(
                 feature = "nova-gfx-opengl",
-                any(target_os = "windows", target_os = "linux")
+                any(target_os = "windows", target_os = "linux", target_os = "android")
             )))]
             RendererBackend::NovaOpenGl => {
-                anyhow::bail!("OpenGL requires nova-gfx-opengl on Windows or Linux")
+                anyhow::bail!("OpenGL requires nova-gfx-opengl on Windows, Linux or Android")
             }
             RendererBackend::Auto | RendererBackend::HeadlessTest => {
                 anyhow::bail!("{backend} is not a concrete nova-gfx renderer")

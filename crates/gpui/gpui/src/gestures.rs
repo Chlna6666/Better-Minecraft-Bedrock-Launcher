@@ -280,6 +280,7 @@ pub(crate) struct TouchGestureRecognizer {
     state: TouchGestureState,
     momentum: Option<Momentum>,
     last_tap: Option<CompletedTap>,
+    tap_blocked: bool,
 }
 
 #[derive(Debug)]
@@ -344,6 +345,7 @@ impl TouchGestureRecognizer {
             state: TouchGestureState::Idle,
             momentum: None,
             last_tap: None,
+            tap_blocked: false,
         }
     }
 
@@ -362,6 +364,13 @@ impl TouchGestureRecognizer {
         let mut recognized = SmallVec::new();
         match event.phase {
             TouchPhase::Started => {
+                if !matches!(self.state, TouchGestureState::Idle) {
+                    // A second contact must not turn the primary release into a click.
+                    self.tap_blocked = true;
+                    self.last_tap = None;
+                    return recognized;
+                }
+                self.tap_blocked = false;
                 let caught_fling = if let Some(momentum) = self.momentum.take() {
                     recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
                         momentum.position,
@@ -498,6 +507,14 @@ impl TouchGestureRecognizer {
             TouchPhase::Ended => {
                 match mem::replace(&mut self.state, TouchGestureState::Idle) {
                     TouchGestureState::Pending { touch, .. } if touch.id == event.id => {
+                        // Short swipes may reach the release before a distinct MOVE.
+                        if self.tap_blocked
+                            || (event.position - touch.start_position).magnitude()
+                                > f64::from(self.tuning.touch_slop)
+                        {
+                            self.last_tap = None;
+                            return recognized;
+                        }
                         let count = match &self.last_tap {
                             Some(tap)
                                 if now.duration_since(tap.time)
@@ -517,7 +534,7 @@ impl TouchGestureRecognizer {
                         recognized.push(RecognizedTouchGesture::Tap {
                             down: MouseDownEvent {
                                 button: MouseButton::Left,
-                                position: event.position,
+                                position: touch.start_position,
                                 modifiers: Modifiers::default(),
                                 click_count: count,
                                 first_mouse: false,
@@ -882,6 +899,34 @@ mod tests {
             panic!("expected scroll gesture");
         };
         scroll.delta.pixel_delta(px(16.0))
+    }
+
+    #[test]
+    fn release_far_from_touch_down_without_move_cannot_click() {
+        let mut gesture = TouchGestureRecognizer::new(GestureTuning::default());
+        let at = Instant::now();
+        let id = TouchId(1);
+        gesture.handle_event_at(&touch_event(id, TouchPhase::Started, 20.0, None), at);
+        assert!(gesture.handle_event_at(
+            &touch_event(id, TouchPhase::Ended, 80.0, None),
+            at + Duration::from_millis(10),
+        ).is_empty());
+    }
+
+    #[test]
+    fn two_contacts_do_not_tap_but_next_single_contact_does() {
+        let mut gesture = TouchGestureRecognizer::new(GestureTuning::default());
+        let at = Instant::now();
+        let primary = TouchId(1);
+        let secondary = TouchId(2);
+        gesture.handle_event_at(&touch_event(primary, TouchPhase::Started, 20.0, None), at);
+        gesture.handle_event_at(&touch_event(secondary, TouchPhase::Started, 30.0, None), at);
+        assert!(gesture.handle_event_at(&touch_event(secondary, TouchPhase::Ended, 30.0, None), at).is_empty());
+        assert!(gesture.handle_event_at(&touch_event(primary, TouchPhase::Ended, 20.0, None), at).is_empty());
+        gesture.handle_event_at(&touch_event(primary, TouchPhase::Started, 20.0, None), at);
+        let tap = gesture.handle_event_at(&touch_event(primary, TouchPhase::Ended, 21.0, None), at);
+        assert!(matches!(tap.as_slice(), [RecognizedTouchGesture::Tap { down, up }]
+            if down.position.y == px(20.0) && up.position.y == px(21.0)));
     }
 
     #[test]

@@ -255,15 +255,19 @@ fn generated_nova_shader_binaries(
 
 #[cfg(all(
     feature = "nova-gfx-opengl",
-    any(target_os = "windows", target_os = "linux")
+    any(target_os = "windows", target_os = "linux", target_os = "android")
 ))]
 pub(super) fn cached_opengl_shader_binaries() -> Result<ShaderBinaries> {
     static CACHE: std::sync::OnceLock<ShaderCacheEntry> = std::sync::OnceLock::new();
     static REPORTED: std::sync::Once = std::sync::Once::new();
 
-    let binaries = cached_shader_binaries(&CACHE, nova_opengl_shader)?;
+    #[cfg(target_os = "android")]
+    use super::shader_artifacts::{nova_opengl_es_shader as artifact, NOVA_OPENGL_ES_SHADER_ARTIFACT_KIND as KIND};
+    #[cfg(not(target_os = "android"))]
+    use super::shader_artifacts::{nova_opengl_shader as artifact, NOVA_OPENGL_SHADER_ARTIFACT_KIND as KIND};
+    let binaries = cached_shader_binaries(&CACHE, artifact)?;
     REPORTED.call_once(|| {
-        log::info!("nova OpenGL shader artifacts: {NOVA_OPENGL_SHADER_ARTIFACT_KIND}");
+        log::info!("nova OpenGL shader artifacts: {KIND}");
     });
     Ok(binaries)
 }
@@ -304,7 +308,7 @@ pub(super) fn cached_metal_shader_binaries() -> Result<ShaderBinaries> {
 
 #[cfg(all(
     feature = "nova-gfx-vulkan",
-    any(target_os = "windows", target_os = "linux", target_os = "freebsd")
+    any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
 ))]
 pub(super) fn cached_vulkan_shader_binaries() -> Result<ShaderBinaries> {
     static CACHE: std::sync::OnceLock<ShaderCacheEntry> = std::sync::OnceLock::new();

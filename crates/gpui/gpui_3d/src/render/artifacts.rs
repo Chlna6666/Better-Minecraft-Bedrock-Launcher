@@ -27,7 +27,7 @@ pub(super) fn embedded_shader(
         BackendKind::Dx12 => scene_view_dx12_shader(entry_point),
         #[cfg(target_os = "macos")]
         BackendKind::Metal => scene_view_metal_shader(entry_point),
-        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android"))]
         BackendKind::Vulkan => scene_view_vulkan_shader(entry_point),
         _ => None,
     };

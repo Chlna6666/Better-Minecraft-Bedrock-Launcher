@@ -13,7 +13,7 @@
 )]
 
 use std::{
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, c_char},
     fs,
     mem::ManuallyDrop,
     path::{Path, PathBuf},
@@ -3924,6 +3924,10 @@ impl VulkanDevice {
         }
         match present_result {
             Ok(false) => Ok(()),
+            // Android may report SUBOPTIMAL on every successful presentation
+            // when the compositor, rather than the app, rotates the buffer.
+            // Do not turn that success into an endless swapchain rebuild.
+            Ok(true) if self.swapchains.get(swapchain_id)?.android_compositor_rotation => Ok(()),
             Ok(true) | Err(vk::Result::SUBOPTIMAL_KHR)
                 if self.swapchains.get(swapchain_id)?.native_pixel_scaling =>
             {
@@ -4408,6 +4412,18 @@ impl VulkanDevice {
             support.capabilities.supported_composite_alpha,
             config.alpha_mode,
         )?;
+        // Android callers render in window coordinates, not the natural
+        // orientation of the physical display. Let the compositor rotate.
+        let transform = if cfg!(target_os = "android") {
+            if !support.capabilities.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
+                return Err(Error::Unavailable(
+                    "Android surface does not support identity pre-transform".into(),
+                ));
+            }
+            vk::SurfaceTransformFlagsKHR::IDENTITY
+        } else {
+            support.capabilities.current_transform
+        };
         let mut create_info = vk::SwapchainCreateInfoKHR::default()
             .surface(surface)
             .min_image_count(image_count)
@@ -4418,7 +4434,7 @@ impl VulkanDevice {
             .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
             .image_sharing_mode(sharing_mode)
             .queue_family_indices(queue_family_indices)
-            .pre_transform(support.capabilities.current_transform)
+            .pre_transform(transform)
             .composite_alpha(composite_alpha_to_vulkan(alpha_mode))
             .present_mode(present_mode)
             .clipped(true)
@@ -4479,6 +4495,8 @@ impl VulkanDevice {
         );
         Ok(VulkanSwapchain {
             native_pixel_scaling,
+            android_compositor_rotation: cfg!(target_os = "android")
+                && transform != support.capabilities.current_transform,
             scaled_image_extent_range,
             surface,
             swapchain,
@@ -6893,7 +6911,9 @@ impl VulkanTriangle {
             depth_attachment: None,
             present_region: None,
         };
-        self.device.render_and_present(&frame)?;
+        if self.device.render_and_present(&frame)?.is_none() {
+            return Ok(());
+        }
         self.metrics.submitted_frames = self.metrics.submitted_frames.saturating_add(1);
         if self.metrics.first_frame_time.is_none() {
             self.metrics.first_frame_time = Some(self.metrics_started_at.elapsed());
@@ -7513,6 +7533,7 @@ struct VulkanSwapchain {
     display_timing_enabled: bool,
     present_credit: Option<PresentCredit>,
     native_pixel_scaling: bool,
+    android_compositor_rotation: bool,
     scaled_image_extent_range: Option<(vk::Extent2D, vk::Extent2D)>,
     surface: vk::SurfaceKHR,
     swapchain: vk::SwapchainKHR,
@@ -7737,7 +7758,7 @@ fn supports_modern_device(
         && features13.dynamic_rendering == vk::TRUE
 }
 
-fn instance_extension_names() -> Vec<*const i8> {
+fn instance_extension_names() -> Vec<*const c_char> {
     let mut names = vec![khr::surface::NAME.as_ptr()];
     #[cfg(windows)]
     names.push(khr::win32_surface::NAME.as_ptr());
