@@ -1,0 +1,27 @@
+[package]
+name = "bmcbl-android-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+app-ui = ["dep:bmcbl", "dep:rustls-platform-verifier"]
+
+[lib]
+# Keep the shared-library name used by Java System.loadLibrary.
+name = "bmcbl_android_preview"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+bmcbl = { path = "../..", default-features = false, optional = true }
+gfx-core = { path = "../nova-gfx/gfx-core" }
+gfx-opengl = { path = "../nova-gfx/gfx-opengl" }
+gfx-shader = { path = "../nova-gfx/gfx-shader" }
+gfx-vulkan = { path = "../nova-gfx/gfx-vulkan" }
+raw-window-handle = "0.6"
+gpui = { path = "../gpui/gpui", default-features = false, features = ["nova-gfx-vulkan"] }
+anyhow = "1"
+jni = "0.21"
+rustls-platform-verifier = { version = "=0.6.2", optional = true }
+gpui_android = { path = "../gpui/gpui_android" }
+gpui_platform = { path = "../gpui/gpui_platform", default-features = false }

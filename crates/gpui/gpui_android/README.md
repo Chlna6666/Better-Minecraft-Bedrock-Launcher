@@ -31,3 +31,5 @@ An Android NDK and matching Rust targets are required. The host and APK
 packaging are outside this crate. Android multi-window integration, directory
 selection, credential storage and rich accessibility are not provided by this
 adapter.
+
+[BMCBL Android packaging](../../../packaging/android/README.md)

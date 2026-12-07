@@ -168,6 +168,7 @@ members = [
     "crates/bedrock-map-render",
     "crates/bedrock-scene",
     "crates/bedrock-voxel",
+    "crates/bmcbl-android-host",
     "crates/egpui",
     "crates/egpui-build",
     "crates/egpui-manifest",
@@ -257,3 +258,13 @@ debug = 0
 opt-level = 3
 debug = "line-tables-only"
 panic = "unwind"        # 开发模式保留回溯，便于定位崩溃
+
+[profile.android-ui]
+inherits = "dev"
+
+[profile.android-preview]
+inherits = "dev"
+opt-level = 1
+debug = 0
+strip = "debuginfo"
+incremental = false

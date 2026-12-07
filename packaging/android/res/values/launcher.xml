@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bmcbl_launcher_background">#EBF4EC</color>
+    <item name="ic_launcher" type="mipmap">@drawable/bmcbl_logo</item>
+</resources>

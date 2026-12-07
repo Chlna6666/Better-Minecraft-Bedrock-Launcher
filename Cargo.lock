@@ -1070,6 +1070,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "bmcbl-android-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bmcbl",
+ "gfx-core",
+ "gfx-opengl",
+ "gfx-shader",
+ "gfx-vulkan",
+ "gpui",
+ "gpui_android",
+ "gpui_platform",
+ "jni 0.21.1",
+ "raw-window-handle",
+ "rustls-platform-verifier",
+]
+
+[[package]]
 name = "bmcbl_plugin_api"
 version = "1.0.0"
 dependencies = [

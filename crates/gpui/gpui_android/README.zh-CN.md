@@ -24,3 +24,5 @@ cargo check --locked -p gpui_android --target x86_64-linux-android
 
 需要 Android NDK 和对应的 Rust 目标。宿主和 APK 打包不属于此 crate。
 此实现不包含 Android 多窗口、目录选择、系统凭据或完整无障碍。
+
+[BMCBL Android 打包](../../../packaging/android/README.zh-CN.md)
