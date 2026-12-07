@@ -504,6 +504,8 @@ impl MainWindowView {
         let (theme_k, theme_accent, theme_colors, theme_animating) =
             self.theme_colors_for_render(now, cx);
         let window_bounds = window.bounds();
+        #[cfg(target_os = "android")]
+        let window_bounds = Bounds::new(window_bounds.origin, crate::android::content_size(window_bounds.size));
         let window_width = window_bounds.size.width;
         let window_height = window_bounds.size.height;
         let agreement_render_state = self.agreement_render_state.clone();
@@ -613,14 +615,17 @@ impl MainWindowView {
         let mut root = div()
             .relative()
             .size_full()
-            .bg(gpui::transparent_black())
-            .child(
+            .bg(gpui::transparent_black());
+        #[cfg(not(target_os = "android"))]
+        {
+            root = root.child(
                 div()
                     .absolute()
                     .inset_0()
                     .child(self.background_view.clone())
                     .into_any_element(),
             );
+        }
 
         root = root.child(page);
         if let Some(chrome_view) = &self.chrome_view {
@@ -1491,7 +1496,10 @@ impl MainWindowView {
         };
 
         // Create search input and channel select once and keep subscriptions alive in MainWindowView.
+        #[cfg(not(target_os = "android"))]
         let search_placeholder = t!("DownloadPage.search_game");
+        #[cfg(target_os = "android")]
+        let search_placeholder = t!("DownloadPage.search_resource");
         let search_input = cx.update_global(
             |s: &mut crate::ui::views::download::state::DownloadPageState, cx| {
                 s.page_size = initial_page_size;
@@ -1882,6 +1890,30 @@ impl Render for MainWindowView {
         if model.theme_animating {
             crate::ui::animation::request_layout_frame(window);
         }
+
+        #[cfg(target_os = "android")]
+        let root = {
+            let safe = crate::android::content_insets();
+            div()
+                .relative()
+                .size_full()
+                .when(model.builtin_route != AppRoute::Home, |surface| {
+                    surface.bg(Hsla { a: 1., ..model.theme_colors.settings_panel_bg })
+                })
+                .when(model.builtin_route == AppRoute::Home, |surface| {
+                    surface.child(div().absolute().inset_0().child(self.background_view.clone()))
+                })
+                .when(self.chrome_view.is_some(), |surface| {
+                    let translucent = cx.global::<crate::ui::views::settings::state::SettingsPageState>()
+                        .glass_effect_enabled;
+                    surface.child(chrome::edge_surface(&model.theme_colors, safe.top, translucent))
+                })
+                .child(
+                    div().absolute()
+                        .top(safe.top).right(safe.right).bottom(safe.bottom).left(safe.left)
+                        .child(root),
+                )
+        };
 
         root
     }

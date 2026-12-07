@@ -8,6 +8,7 @@ use crate::ui::theme::ThemeColors;
 use crate::utils::diagnostics::{
     DiagnosticsDetail, DiagnosticsReport, share_payload, submit_report_to_sentry,
 };
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
 pub fn render_diagnostics_overlay(
@@ -29,8 +30,14 @@ pub fn render_diagnostics_overlay(
         .clone()
         .or_else(|| state.active_operation_report().cloned())?;
     let share_payload = share_payload(&report);
-    let card_width = (window_width - px(48.)).max(px(360.)).min(px(760.));
-    let card_height = (window_height - px(72.)).max(px(420.)).min(px(720.));
+    let compact = cfg!(target_os = "android") && (window_height < px(480.) || window_width < px(420.));
+    let (card_width, card_height) = if compact {
+        ((window_width - px(20.)).clamp(px(0.), px(760.)),
+         (window_height - px(20.)).clamp(px(0.), px(720.)))
+    } else {
+        ((window_width - px(48.)).clamp(px(360.), px(760.)),
+         (window_height - px(72.)).clamp(px(420.), px(720.)))
+    };
     let overlay_bg = hsla(0.0, 0.0, 0.0, 0.34);
 
     let title = if crash_report {
@@ -108,7 +115,7 @@ pub fn render_diagnostics_overlay(
                         div()
                             .text_size(px(12.))
                             .line_height(px(18.))
-                            .font_family("Consolas")
+                            .font_family(if cfg!(target_os = "android") { ".SystemUIFont" } else { "Consolas" })
                             .whitespace_normal()
                             .text_color(colors.text_primary)
                             .child(body),
@@ -121,6 +128,8 @@ pub fn render_diagnostics_overlay(
             .into_owned(),
     );
     let modal_body = div()
+        .id("diagnostics-modal-body")
+        .when(compact, |body| body.overflow_y_scroll())
         .w(card_width)
         .max_w(card_width)
         .max_h(card_height)
@@ -131,10 +140,10 @@ pub fn render_diagnostics_overlay(
             ..colors.border
         })
         .bg(colors.settings_panel_bg)
-        .p(px(22.))
+        .p(if compact { px(12.) } else { px(22.) })
         .flex()
         .flex_col()
-        .gap(px(16.))
+        .gap(if compact { px(8.) } else { px(16.) })
         .on_mouse_down(MouseButton::Left, |_event, _window, cx| cx.stop_propagation())
         .child(
             div()
@@ -182,7 +191,7 @@ pub fn render_diagnostics_overlay(
                 .child(
                     div()
                         .text_size(px(13.))
-                        .font_family("Consolas")
+                        .font_family(if cfg!(target_os = "android") { ".SystemUIFont" } else { "Consolas" })
                         .whitespace_normal()
                         .text_color(colors.text_primary)
                         .child(report.id.clone()),
@@ -214,7 +223,9 @@ pub fn render_diagnostics_overlay(
             div()
                 .flex_1()
                 .min_h(px(0.))
-                .overflow_y_scrollbar()
+                .id("diagnostics-detail-scroll")
+                .when(compact, |body| body.flex_none())
+                .when(!compact, |body| body.overflow_y_scrollbar())
                 .flex()
                 .flex_col()
                 .gap(px(14.))

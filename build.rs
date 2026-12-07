@@ -1067,7 +1067,9 @@ fn main() {
     println!("cargo:rustc-env=BMCBL_BUILD_CHANNEL={build_channel}");
 
     #[cfg(windows)]
-    compile_windows_resources();
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        compile_windows_resources();
+    }
 
     let (image_report, icon_report) = generate_asset_bundles_rs();
     entity_avatar::generate();

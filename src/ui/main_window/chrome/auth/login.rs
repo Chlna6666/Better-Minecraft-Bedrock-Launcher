@@ -70,7 +70,10 @@ fn device_code(state: &RenderState, colors: &ThemeColors) -> AnyElement {
                 .justify_between()
                 .child(
                     div()
-                        .font_family("monospace")
+                        // Android's native font resolver does not expose the
+                        // CSS monospace alias. Inherit the working UI face.
+                        .when(!cfg!(target_os = "android"), |code| code.font_family("monospace"))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(18.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(state.snapshot.user_code.clone().unwrap_or_default()),
@@ -185,7 +188,7 @@ fn error(state: &RenderState, colors: &ThemeColors) -> AnyElement {
             .bg(colors.accent.opacity(0.12))
             .child(t!("Auth.retry_login")),
         )
-        .when(!state.snapshot.accounts.is_empty(), |panel| {
+        .when(cfg!(target_os = "android") || !state.snapshot.accounts.is_empty(), |panel| {
             panel.child(add_account(state, colors))
         })
         .into_any_element()

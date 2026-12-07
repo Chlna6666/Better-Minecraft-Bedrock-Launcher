@@ -86,16 +86,14 @@ impl View {
         if self.map_image_operation_busy() {
             return;
         }
-        if let Some(path) = pick_file_path(
-            None,
-            t!("MapViewer.imagegen.bundle.filter_name").as_ref(),
-            &["nbt"],
-        ) {
-            self.map_image.pending_bundle = Some(PathBuf::from(path));
-            self.status = t!("MapViewer.imagegen.bundle.staged_status");
-            self.set_import_workspace_mode(super::super::state::ImportWorkspaceMode::Placement, cx);
+        with_file(t!("MapViewer.imagegen.bundle.filter_name").as_ref(), &["nbt"], cx, |this, path, cx| {
+            let Some(path) = path else { return };
+            if this.map_image_operation_busy() { return }
+            this.map_image.pending_bundle = Some(path);
+            this.status = t!("MapViewer.imagegen.bundle.staged_status");
+            this.set_import_workspace_mode(super::super::state::ImportWorkspaceMode::Placement, cx);
             cx.notify();
-        }
+        });
     }
 
     pub(super) fn confirm_pending_map_bundle(&mut self, cx: &mut Context<Self>) {
@@ -277,6 +275,7 @@ impl View {
             t!("MapViewer.imagegen.bundle.save_filter_name").as_ref(),
             &["nbt"],
             &default_name,
+            cx,
         ) else {
             return;
         };

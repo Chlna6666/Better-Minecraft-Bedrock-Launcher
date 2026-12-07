@@ -162,6 +162,11 @@ impl Locale {
         }
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn from_preferred_codes<'a>(codes: impl IntoIterator<Item = &'a str>) -> Self {
+        codes.into_iter().find_map(Self::from_code).unwrap_or(Self::EnUs)
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             Locale::ZhCn => "zh-CN",
@@ -431,5 +436,23 @@ mod tests {
             interpolate_positional_args(PARTS.iter().copied(), crate::i18n_positional_args!["雪"]),
             "雪 / 雪"
         );
+    }
+}
+
+#[cfg(test)]
+mod preferred_locale_tests {
+    use super::Locale;
+
+    #[test]
+    fn android_chinese_script_and_region_are_preserved() {
+        assert_eq!(Locale::from_preferred_codes(["zh-Hans-CN", "en-US"]), Locale::ZhCn);
+        assert_eq!(Locale::from_preferred_codes(["zh-Hant-HK", "en-US"]), Locale::ZhTw);
+    }
+
+    #[test]
+    fn uses_first_supported_locale_in_system_order() {
+        assert_eq!(Locale::from_preferred_codes(["fr-FR", "zh-Hant-TW", "en-US"]), Locale::ZhTw);
+        assert_eq!(Locale::from_preferred_codes(["en-GB", "zh-Hans-CN"]), Locale::EnUs);
+        assert_eq!(Locale::from_preferred_codes(["", "fr-FR"]), Locale::EnUs);
     }
 }

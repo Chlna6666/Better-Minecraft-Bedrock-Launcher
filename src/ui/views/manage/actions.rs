@@ -186,14 +186,23 @@ impl ManagePageView {
     }
 
     pub fn select_version_icon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(icon_source_path) = pick_file_path(Some(window), "PNG Image", &["png"]) else {
+        let Some(folder) = self.version_settings_modal.as_ref().map(|modal| modal.version.folder.clone()) else {
             return;
         };
-        let Some(modal_state) = self.version_settings_modal.as_mut() else {
-            return;
-        };
-        modal_state.icon_source_path = Some(SharedString::from(icon_source_path));
-        cx.notify();
+        let Some(selection) = file_picker::prompt_for_file(Some(window), "PNG Image", &["png"], cx) else { return };
+        cx.spawn(async move |view, cx| {
+            let result = selection.await;
+            let _ = view.update(cx, |this, cx| match result {
+                Ok(Some(path)) => {
+                    if let Some(modal) = this.version_settings_modal.as_mut().filter(|modal| modal.version.folder == folder) {
+                        modal.icon_source_path = Some(path.to_string_lossy().into_owned().into());
+                        cx.notify();
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => file_picker::report_failure(cx, error),
+            });
+        }).detach();
     }
 
     pub(super) fn select_version(&mut self, folder: SharedString, cx: &mut Context<Self>) {

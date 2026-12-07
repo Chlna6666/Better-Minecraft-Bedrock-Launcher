@@ -73,7 +73,7 @@ pub(super) use crate::ui::state::theme::ThemeState;
 pub(super) use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
 pub(super) use crate::ui::views::manage::state::{ManageAssetEntry, ManagedVersionEntry};
 pub(super) use crate::utils::file_ops;
-pub(super) use crate::utils::file_picker::{pick_file_path, pick_save_path};
+pub(super) use crate::utils::file_picker::{pick_save_path, with_file};
 
 pub(super) use ::bedrock_world::{
     biome::{Biome3d, HeightMap2d},

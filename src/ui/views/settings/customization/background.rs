@@ -4,7 +4,7 @@ use crate::ui::components::slider::Slider;
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
 use crate::ui::views::settings::state::SettingsPageState;
-use crate::utils::file_picker::pick_background_image_path;
+use crate::utils::file_picker;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use tracing::warn;
@@ -253,30 +253,17 @@ fn local_picker_row(
                 .child(
                     action_button(colors, button_label, true)
                         .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                            window.defer(cx, |_window, cx| {
+                            window.defer(cx, |window, cx| {
+                                if !cx.global::<SettingsPageState>().loaded {
+                                    return;
+                                }
+                                let Some(selection) = file_picker::prompt_for_file(Some(window), "Image", &["webp", "gif", "png", "apng", "jpg", "jpeg", "bmp"], cx) else { return };
                                 cx.spawn(async move |cx| {
-                                    let settings_loaded = cx
-                                        .read_global(|state: &SettingsPageState, _cx| {
-                                            state.loaded
-                                        })
-                                        .unwrap_or(false);
-                                    if !settings_loaded {
-                                        warn!(
-                                            "skip picking background image before settings page finishes loading"
-                                        );
-                                        return;
-                                    }
-
-                                    let selected =
-                                        crate::tasks::runtime::blocking::run_io(
-                                            pick_background_image_path,
-                                        )
-                                            .await;
-                                    let path = match selected {
-                                        Ok(Some(path)) => path,
+                                    let path = match selection.await {
+                                        Ok(Some(path)) => path.to_string_lossy().into_owned(),
                                         Ok(None) => return,
                                         Err(error) => {
-                                            warn!("pick background image join error: {error}");
+                                            let _ = cx.update(|cx| file_picker::report_failure(cx, error));
                                             return;
                                         }
                                     };

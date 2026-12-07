@@ -1,4 +1,5 @@
 use crate::ui::animation::{ease_in_cubic, ease_out_back, ease_out_cubic};
+#[cfg(not(target_os = "android"))]
 use crate::ui::components::page_shell::card_shadow;
 use crate::ui::theme::ThemeColors;
 use gpui::AnimationExt as _;
@@ -191,6 +192,7 @@ pub struct ToastId(u64);
 struct ToastItem {
     id: ToastId,
     target_window: Option<WindowId>,
+    replacement_key: Option<&'static str>,
     kind: ToastKind,
     message: SharedString,
     created_at: Instant,
@@ -248,6 +250,7 @@ impl ToastState {
         self.items.push_back(ToastItem {
             id,
             target_window,
+            replacement_key: None,
             kind,
             message,
             created_at: now,
@@ -317,6 +320,7 @@ impl ToastState {
             self.breadcrumb = Some(ToastItem {
                 id,
                 target_window,
+                replacement_key: None,
                 kind: ToastKind::Info,
                 message,
                 created_at: now,
@@ -328,6 +332,27 @@ impl ToastState {
             id
         };
 
+        id
+    }
+
+    fn push_pending_replacing(
+        &mut self,
+        target_window: Option<WindowId>,
+        key: &'static str,
+        message: SharedString,
+        now: Instant,
+    ) -> ToastId {
+        if message.as_ref().trim().is_empty() {
+            return ToastId(0);
+        }
+        // A replaced operation's status is no longer meaningful, even during fade-out.
+        self.items.retain(|item| {
+            item.target_window != target_window || item.replacement_key != Some(key)
+        });
+        let id = self.push(target_window, ToastKind::Info, message, Duration::from_secs(60), now);
+        if let Some(item) = self.items.back_mut().filter(|item| item.id == id) {
+            item.replacement_key = Some(key);
+        }
         id
     }
 
@@ -490,6 +515,15 @@ pub fn error(cx: &mut App, message: SharedString) -> ToastId {
 
 pub fn pending(cx: &mut App, message: SharedString) -> ToastId {
     push_kind_duration(cx, ToastKind::Info, message, Duration::from_secs(60))
+}
+
+pub(crate) fn pending_replacing(cx: &mut App, key: &'static str, message: SharedString) -> ToastId {
+    let now = Instant::now();
+    let target_window = target_window(cx);
+    cx.update_global(|state: &mut ToastState, _cx| {
+        state.prune_expired(now);
+        state.push_pending_replacing(target_window, key, message, now)
+    })
 }
 
 pub fn push_kind(cx: &mut App, kind: ToastKind, message: SharedString) -> ToastId {
@@ -1028,6 +1062,31 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn replacement_removes_old_locale_without_touching_other_toasts() {
+        let mut state = ToastState::default();
+        let now = Instant::now();
+        let main = Some(WindowId::from(1));
+        let other = Some(WindowId::from(2));
+        let key = "language";
+        let old = state.push_pending_replacing(main, key, "Saving language".into(), now);
+        state.resolve(old, ToastKind::Success, "Language saved".into(), now);
+        let unrelated = state.push(main, ToastKind::Info, "Download".into(), DEFAULT_DURATION, now);
+        let other_window = state.push_pending_replacing(other, key, "Other window".into(), now);
+
+        let current = state.push_pending_replacing(main, key, "正在保存语言".into(), now);
+        state.resolve(old, ToastKind::Success, "Late completion".into(), now);
+        state.resolve(current, ToastKind::Success, "语言已保存".into(), now);
+
+        assert_eq!(state.items.len(), 3);
+        assert!(state.items.iter().all(|item| item.id != old));
+        assert!(state.items.iter().any(|item| item.id == unrelated));
+        assert!(state.items.iter().any(|item| item.id == other_window));
+        assert!(state.items.iter().any(|item| {
+            item.id == current && item.message.as_ref() == "语言已保存"
+        }));
+    }
+
+    #[test]
     fn static_toast_wake_deadline_is_fade_start() {
         let mut state = ToastState::default();
         let now = Instant::now();
@@ -1188,20 +1247,24 @@ fn shell(colors: &ThemeColors, item: &ToastItem) -> impl IntoElement {
             });
         });
 
-    // 取消倒计时边框描边：不再渲染描边 canvas，因此这里不需要为边框预留 padding。
-    div()
+    // Android uses a solid surface and an outline instead of sampling a large shadow region.
+    // The desktop overlay retains its existing surface and shadow.
+    let android = cfg!(target_os = "android");
+    let card = div()
         .id(SharedString::from(format!("toast-{}", item.id.0)))
         .w_full()
         .bg(Hsla {
-            a: 0.94,
+            a: if android { 1.0 } else { 0.94 },
             ..colors.settings_panel_bg
         })
         .border_1()
         .border_color(Hsla {
-            a: 0.22,
+            a: if android { 0.52 } else { 0.22 },
             ..colors.border
-        })
-        .shadow(card_shadow())
+        });
+    #[cfg(not(target_os = "android"))]
+    let card = card.shadow(card_shadow());
+    card
         .rounded(px(TOAST_RADIUS_PX))
         .px(px(12.))
         .py(px(8.))
@@ -1212,7 +1275,7 @@ fn shell(colors: &ThemeColors, item: &ToastItem) -> impl IntoElement {
         }))
         .hover(|this| {
             this.bg(Hsla {
-                a: 0.98,
+                a: if android { 1.0 } else { 0.98 },
                 ..colors.settings_panel_bg
             })
         })

@@ -40,6 +40,15 @@ mod utils;
 
 pub use app::APP_ID;
 
+#[cfg(target_os = "android")]
+pub mod android;
+
+// A standalone Android executable has no Activity or Surface to attach GPUI to.
+#[cfg(target_os = "android")]
+pub fn run() -> anyhow::Result<()> {
+    anyhow::bail!("BMCBL on Android must be launched through its Android Activity")
+}
+
 /// Render process-level failures through the Unicode-aware console boundary.
 pub fn print_cli_error(message: &str) {
     let _ = utils::console_output::write_stderr(message);
@@ -61,6 +70,7 @@ fn exit_parse_error(error: clap::Error) -> ! {
 }
 
 
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub fn run() -> anyhow::Result<()> {
     let args = migrate_legacy_invocation(std::env::args_os().collect());
     let is_cli = cli::is_cli_invocation(&args);

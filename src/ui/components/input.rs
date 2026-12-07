@@ -1222,6 +1222,7 @@ pub struct Input {
     appearance: bool,
     bordered: bool,
     focus_bordered: bool,
+    shadowed: bool,
     cleanable: bool,
     size: InputSize,
 }
@@ -1235,6 +1236,7 @@ impl Input {
             appearance: true,
             bordered: true,
             focus_bordered: true,
+            shadowed: true,
             cleanable: false,
             size: InputSize::Medium,
         }
@@ -1252,6 +1254,11 @@ impl Input {
 
     pub fn focus_bordered(mut self, focus_bordered: bool) -> Self {
         self.focus_bordered = focus_bordered;
+        self
+    }
+
+    pub(crate) fn shadowed(mut self, shadowed: bool) -> Self {
+        self.shadowed = shadowed;
         self
     }
 
@@ -1381,8 +1388,10 @@ impl RenderOnce for Input {
                 .py(px(0.0))
                 .rounded(px(metrics.radius))
                 .bg(shell_background)
-                .hover(|style| style.bg(shell_hover_background))
-                .shadow(shadows);
+                .hover(|style| style.bg(shell_hover_background));
+            if self.shadowed {
+                input = input.shadow(shadows);
+            }
         } else if show_shell {
             input = input.rounded(px(metrics.radius));
         }

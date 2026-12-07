@@ -1,5 +1,5 @@
 use crate::ui::components::adaptive::{SizeClass, WindowMetrics};
-use crate::ui::components::page_shell::{PAGE_INSET_BOTTOM, PAGE_INSET_TOP, PAGE_INSET_X};
+use crate::ui::components::page_shell::page_insets;
 use gpui::{Pixels, px};
 
 #[derive(Clone, Copy, Debug)]
@@ -37,8 +37,9 @@ impl SettingsLayout {
 
         // 设置页仍可自适应内部间距，但页面级外框必须与其他路由共用同一组 inset。
         // 这样切换页面时背景面板不会上下跳动，也不会因设置页单独压缩高度而显得更大。
+        let insets = page_insets();
         let available_width =
-            (width_px - 2.0 * (PAGE_INSET_X / px(1.0)) - 2.0 * (page_padding / px(1.0))).max(320.0);
+            (width_px - (insets.left + insets.right + page_padding * 2.) / px(1.0)).max(320.0);
         let plugin_max_width = px(if width_px >= 1600.0 {
             available_width.min(1480.0)
         } else {
@@ -50,9 +51,9 @@ impl SettingsLayout {
         let plugin_compact = width_px < 1280.0 || height_px < 690.0;
 
         Self {
-            page_inset_x: PAGE_INSET_X,
-            page_inset_top: PAGE_INSET_TOP,
-            page_inset_bottom: PAGE_INSET_BOTTOM,
+            page_inset_x: insets.left,
+            page_inset_top: insets.top,
+            page_inset_bottom: insets.bottom,
             page_padding,
             content_gap,
             content_max_width,
@@ -66,6 +67,7 @@ impl SettingsLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::components::page_shell::{PAGE_INSET_BOTTOM, PAGE_INSET_TOP, PAGE_INSET_X};
 
     #[test]
     fn settings_page_reuses_route_page_insets() {

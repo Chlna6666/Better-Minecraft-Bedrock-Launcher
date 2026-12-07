@@ -17,6 +17,10 @@ pub enum DownloadTab {
 }
 
 impl DownloadTab {
+    pub(crate) const fn platform_default() -> Self {
+        if cfg!(target_os = "android") { Self::ResourcePack } else { Self::Game }
+    }
+
     pub const fn index(self) -> usize {
         match self {
             Self::Game => 0,
@@ -373,7 +377,7 @@ pub struct DownloadPageState {
 impl Default for DownloadPageState {
     fn default() -> Self {
         Self {
-            tab: DownloadTab::Game,
+            tab: DownloadTab::platform_default(),
             plugin_catalog: super::plugins::State::default(),
             loaded: false,
             loading: false,
@@ -520,7 +524,7 @@ impl Default for DownloadPageState {
             native_mod_install_busy: false,
             native_mod_install_error: None,
             tab_anim_seq: 0,
-            tab_anim_from: DownloadTab::Game,
+            tab_anim_from: DownloadTab::platform_default(),
         }
     }
 }

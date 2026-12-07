@@ -2253,7 +2253,7 @@ impl View {
             selection.bounds().max_chunk_x,
             selection.bounds().max_chunk_z
         );
-        let Some(path) = pick_save_path("Wavefront OBJ", &["obj"], &default_file_name) else {
+        let Some(path) = pick_save_path("Wavefront OBJ", &["obj"], &default_file_name, cx) else {
             self.status = t!("MapViewer.msg.obj_cancel");
             cx.notify();
             return;
@@ -2587,6 +2587,7 @@ impl View {
             "BMCBL Region",
             &[region_package::REGION_PACKAGE_EXTENSION, "bmcbl-region"],
             &default_file_name,
+            cx,
         ) else {
             self.status = t!("MapViewer.msg.region_cancel");
             cx.notify();
@@ -2799,29 +2800,31 @@ impl View {
 
     pub(super) fn open_import_structure_dialog(&mut self, cx: &mut Context<Self>) {
         let target = self.viewport_center_chunk_pos();
-        let Some(path) = pick_file_path(
-            None,
+        with_file(
             "Bedrock Region / Structure",
             &[
                 region_package::REGION_PACKAGE_EXTENSION,
                 "bmcbl-region",
                 mcstructure::MCSTRUCTURE_EXTENSION,
             ],
-        ) else {
-            self.status = t!("MapViewer.msg.import_cancel");
-            cx.notify();
-            return;
-        };
-        let path = PathBuf::from(path);
-        if region_package::is_path(&path) {
-            self.import_region_package_at(path, target, cx);
-        } else if mcstructure::is_mcstructure_path(&path) {
-            self.import_mcstructure_at(path, target, false, cx);
-        } else {
-            self.status = t!("MapViewer.msg.unsupported_import");
-            toast::error(cx, self.status.clone());
-            cx.notify();
-        }
+            cx,
+            move |this, path, cx| {
+                let Some(path) = path else {
+                    this.status = t!("MapViewer.msg.import_cancel");
+                    cx.notify();
+                    return;
+                };
+                if region_package::is_path(&path) {
+                    this.import_region_package_at(path, target, cx);
+                } else if mcstructure::is_mcstructure_path(&path) {
+                    this.import_mcstructure_at(path, target, false, cx);
+                } else {
+                    this.status = t!("MapViewer.msg.unsupported_import");
+                    toast::error(cx, this.status.clone());
+                    cx.notify();
+                }
+            },
+        );
     }
 
     fn import_region_package_at(
@@ -3157,6 +3160,7 @@ impl View {
             "Bedrock Structure",
             &[mcstructure::MCSTRUCTURE_EXTENSION],
             &default_file_name,
+            cx,
         ) else {
             self.status = t!("MapViewer.msg.mcstructure_cancel");
             cx.notify();
@@ -3346,7 +3350,7 @@ impl View {
             || export_file_name_for_chunks("chunk-image", &chunks),
             |export| export.file_name.clone(),
         );
-        let Some(path) = pick_save_path("PNG Image", &["png"], &default_file_name) else {
+        let Some(path) = pick_save_path("PNG Image", &["png"], &default_file_name, cx) else {
             self.status = t!("MapViewer.msg.image_cancel");
             cx.notify();
             return;

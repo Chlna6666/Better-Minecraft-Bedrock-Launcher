@@ -255,14 +255,17 @@ fn submit_language(request: LanguageRequest, cx: &mut App) {
         cx.update_global(|i18n: &mut I18n, _cx| {
             i18n.set_locale(requested_locale);
         });
+        #[cfg(target_os = "android")]
+        crate::ui::views::manage::android_packages::refresh_content_locale(cx);
     }
 
     let Some((request_id, request)) = request_to_start else {
         return;
     };
 
-    let toast_id = toast::pending(
+    let toast_id = toast::pending_replacing(
         cx,
+        "settings.launcher.language",
         cx.global::<I18n>()
             .t_key(crate::i18n_key!("LauncherSettings.language_saving")),
     );
@@ -311,6 +314,8 @@ fn submit_language(request: LanguageRequest, cx: &mut App) {
                 {
                     warn!("rollback language failed: {error:?}");
                 }
+                #[cfg(target_os = "android")]
+                let _ = cx.update(crate::ui::views::manage::android_packages::refresh_content_locale);
                 if let Err(error) = cx.update_global(|settings: &mut SettingsPageState, _cx| {
                     settings.language = SharedString::from(rollback.preference.code());
                 }) {

@@ -42,6 +42,8 @@ pub(super) struct ConfirmDialogState {
 #[derive(Clone)]
 pub(super) enum ValuePromptTarget {
     VersionReducePixels,
+    #[cfg(target_os = "android")]
+    RenameAndroidInstance(uuid::Uuid),
     RenameVersion {
         version: ManagedVersionEntry,
     },
@@ -264,6 +266,32 @@ impl ManagePageView {
         cx.notify();
     }
 
+    #[cfg(target_os = "android")]
+    pub(super) fn open_android_rename_dialog(
+        &mut self,
+        id: uuid::Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = android_packages::version(cx, android_packages::Selection::Instance(id)) else {
+            return;
+        };
+        let input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx);
+            input.set_value(row.name, window, cx);
+            input
+        });
+        self.value_prompt = Some(ValuePromptDialogState {
+            title: t!("ManagePage.rename_title"),
+            description: t!("Android.rename_instance_desc"),
+            confirm_label: t!("common.confirm"),
+            input,
+            target: ValuePromptTarget::RenameAndroidInstance(id),
+            pending: false,
+        });
+        cx.notify();
+    }
+
     pub(super) fn close_value_prompt(&mut self, cx: &mut Context<Self>) {
         self.value_prompt = None;
         cx.notify();
@@ -295,6 +323,38 @@ impl ManagePageView {
                     modal.config.reduce_pixels = parsed;
                 }
                 self.value_prompt = None;
+                cx.notify();
+            }
+            #[cfg(target_os = "android")]
+            ValuePromptTarget::RenameAndroidInstance(id) => {
+                let id = *id;
+                let name = value.trim();
+                if name.is_empty() || name.chars().count() > 64 || name.contains(char::is_control) {
+                    toast::error(cx, t!("Android.rename_instance_desc"));
+                    return;
+                }
+                let name = name.to_owned();
+                prompt.pending = true;
+                let job = cx.background_executor().spawn(async move {
+                    crate::android::instance_store()?.rename(id, &name)
+                });
+                cx.spawn(async move |view, cx| {
+                    let outcome = job.await;
+                    let _ = view.update(cx, |this, cx| match outcome {
+                        Ok(instance) => {
+                            android_packages::instance_renamed(instance, cx);
+                            this.close_value_prompt(cx);
+                            toast::success(cx, t!("ManagePage.rename_success"));
+                        }
+                        Err(error) => {
+                            if let Some(prompt) = this.value_prompt.as_mut() {
+                                prompt.pending = false;
+                            }
+                            toast::error(cx, t!("ManagePage.rename_failed", message = error.to_string()));
+                            cx.notify();
+                        }
+                    });
+                }).detach();
                 cx.notify();
             }
             ValuePromptTarget::RenameVersion { version } => {

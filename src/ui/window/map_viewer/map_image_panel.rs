@@ -619,13 +619,12 @@ impl View {
         if self.map_image_operation_busy() {
             return;
         }
-        if let Some(path) = pick_file_path(
-            None,
-            t!("MapViewer.imagegen.panel.choose_source_filter").as_ref(),
-            &["png", "jpg", "jpeg", "tga", "webp"],
-        ) {
-            self.set_map_image_source(PathBuf::from(path), cx);
-        }
+        with_file(t!("MapViewer.imagegen.panel.choose_source_filter").as_ref(),
+            &["png", "jpg", "jpeg", "tga", "webp"], cx, |this, path, cx| {
+            if let Some(path) = path {
+                this.set_map_image_source(path, cx);
+            }
+        });
     }
 
     /// Shared by the picker and external drop. Never writes to the world.

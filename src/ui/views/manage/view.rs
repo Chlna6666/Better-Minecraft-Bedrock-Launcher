@@ -53,6 +53,12 @@ impl ManagePageView {
         let parent = cx.entity().downgrade();
         let tab_body_view = cx.new(|cx| ManageTabBodyView::new(parent, cx));
         let subscriptions = vec![
+            #[cfg(target_os = "android")]
+            cx.observe_global::<android_packages::State>(|this, cx| {
+                if this.active {
+                    cx.notify();
+                }
+            }),
             cx.observe_global::<ManagePageState>(|this, cx| {
                 if !this.active {
                     return;
@@ -145,6 +151,8 @@ impl ManagePageView {
         self.tab_body_view
             .update(cx, |view, cx| view.set_active(active, cx));
         if active {
+            #[cfg(target_os = "android")]
+            android_packages::refresh(cx);
             // Inactive residents do not maintain expensive signatures. The first
             // activation render already reads the latest ManagePageState.
             self.last_global_render_signature =
@@ -177,8 +185,6 @@ impl Render for ManagePageView {
         if !cx.has_active_drag() {
             self.drop_hover = None;
         }
-        self.prepare_render(window, cx);
-
         let now = window.animation_time();
         let theme = cx.global::<ThemeState>();
         let colors = lerp_theme_colors(
@@ -187,6 +193,39 @@ impl Render for ManagePageView {
             theme.factor(now),
             theme.accent,
         );
+        #[cfg(target_os = "android")]
+        if !is_level_dat_editor_route(cx) {
+            self.ensure_asset_search_input(window, cx);
+            let state = cx.global::<ManagePageState>().clone();
+            use crate::ui::components::page_shell;
+            // Leave room for the shared sidebar and a usable detail pane, measured in GPUI points.
+            let insets = page_shell::page_insets();
+            let compact = crate::android::content_size(window.viewport_size()).width
+                < insets.left + insets.right
+                    + page_shell::SPLIT_PAGE_SIDEBAR_WIDTH
+                    + page_shell::SPLIT_PAGE_GAP
+                    + px(430.);
+            let scroll = self.version_scroll_handle.clone();
+            let page = if compact && !android_packages::detail_open(cx) {
+                android_packages::render_sidebar(&colors, scroll, true, cx)
+            } else {
+                let tabs = render_tab_bar(&colors, &state, cx);
+                let details = android_packages::render_details(
+                    &colors, &state, tabs, self.asset_search_input.as_ref(), compact, cx,
+                );
+                if compact {
+                    details
+                } else {
+                    page_shell::split_page(
+                        android_packages::render_sidebar(&colors, scroll, false, cx),
+                        details,
+                    )
+                }
+            };
+            return div().size_full().relative().child(page_shell(page, &colors));
+        }
+
+        self.prepare_render(window, cx);
         let state = cx.global::<ManagePageState>().clone();
         let page = self.render_page(&colors, &state, window, cx);
 
@@ -274,7 +313,7 @@ impl ManagePageView {
                 .as_ref()
                 .is_some_and(|folder| folder == &version.folder);
             let folder = version.folder.clone();
-            let version_badge = if version.is_gdk() { "GDK" } else { "UWP" };
+            let edition_label = if version.is_gdk() { "GDK" } else { "UWP" };
             let is_preview = version.is_preview();
             let channel_label =
                 crate::ui::hooks::local_versions::channel_label(
@@ -311,194 +350,22 @@ impl ManagePageView {
                 )
             };
 
-            div()
-                .h(px(MANAGE_VERSION_ROW_PITCH_PX))
-                .pb(px(MANAGE_VERSION_ROW_GAP_PX))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("manage-version-{}", folder)))
-                        .w_full()
-                        .h_full()
-                        .px(px(10.))
-                        .py(px(9.))
-                        .rounded(px(crate::ui::theme::tokens::radius::SM))
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(if selected {
-                            Hsla {
-                                a: 0.34,
-                                ..colors.accent
-                            }
-                        } else {
-                            Hsla {
-                                a: 0.0,
-                                ..colors.border
-                            }
-                        })
-                        .bg(if selected {
-                            Hsla {
-                                a: 0.05,
-                                ..colors.accent
-                            }
-                        } else {
-                            Hsla {
-                                a: 0.0,
-                                ..colors.surface
-                            }
-                        })
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .flex()
-                                .gap(px(10.))
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .w(px(46.))
-                                        .h(px(46.))
-                                        .rounded(px(crate::ui::theme::tokens::radius::SM))
-                                        .overflow_hidden()
-                                        .border_1()
-                                        .border_color(Hsla {
-                                            a: 0.22,
-                                            ..colors.border
-                                        })
-                                        .shadow(vec![BoxShadow {
-                                            color: Hsla {
-                                                h: 0.0,
-                                                s: 0.0,
-                                                l: 0.0,
-                                                a: 0.10,
-                                            },
-                                            blur_radius: px(8.0),
-                                            spread_radius: px(-4.0),
-                                            offset: point(px(0.), px(2.)),
-                                        }])
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            img(icon)
-                                                .size_full()
-                                                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                                                .object_fit(ObjectFit::Cover),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .min_w(px(0.))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w(px(0.))
-                                                        .text_size(px(14.))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(colors.text_primary)
-                                                        .overflow_hidden()
-                                                        .text_ellipsis()
-                                                        .child(version.folder.clone()),
-                                                )
-                                                .when(
-                                                    !version.mod_loaders.is_empty(),
-                                                    |this| {
-                                                        this.child(
-                                                            div()
-                                                                .flex_none()
-                                                                .max_w(px(118.))
-                                                                .overflow_hidden()
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap(px(4.))
-                                                                .children(
-                                                                    version.mod_loaders.iter().map(
-                                                                        |loader| {
-                                                                            render_mod_loader_badge(
-                                                                                colors, loader, true,
-                                                                            )
-                                                                        },
-                                                                    ),
-                                                                ),
-                                                        )
-                                                    },
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .min_w(px(0.))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w(px(0.))
-                                                        .text_size(px(11.))
-                                                        .text_color(
-                                                            colors.text_secondary,
-                                                        )
-                                                        .overflow_hidden()
-                                                        .text_ellipsis()
-                                                        .child(version.version.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_none()
-                                                        .px(px(5.))
-                                                        .py(px(1.))
-                                                        .rounded(px(crate::ui::theme::tokens::radius::XS))
-                                                        .bg(badge_bg)
-                                                        .text_size(px(9.))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(badge_fg)
-                                                        .child(version_badge),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_none()
-                                                        .px(px(5.))
-                                                        .py(px(1.))
-                                                        .rounded(px(crate::ui::theme::tokens::radius::XS))
-                                                        .bg(Hsla {
-                                                            a: 0.14,
-                                                            ..channel_color
-                                                        })
-                                                        .text_size(px(9.))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(channel_color)
-                                                        .child(channel_label),
-                                                ),
-                                        ),
-                                ),
-                        )
-                        .hover({
-                            let hover = colors.surface_hover;
-                            move |style| if selected { style } else { style.bg(hover) }
-                        })
-                        .on_mouse_down(MouseButton::Left, {
-                            let folder = folder.clone();
-                            cx.listener(move |this, _, _, cx| {
-                                this.select_version(folder.clone(), cx);
-                            })
-                        }),
-                )
-                }).collect()
+            let row = super::layout::version_row(colors, VersionRowContent {
+                id: ElementId::from(SharedString::from(format!("manage-version-{folder}"))),
+                name: version.folder.clone(),
+                version: version.version.clone(),
+                icon: icon.into(),
+                loaders: version.mod_loaders.iter().map(|loader| render_mod_loader_badge(colors, loader, true).into_any_element()).collect(),
+                badges: vec![
+                    version_badge(edition_label, badge_bg, badge_fg),
+                    version_badge(channel_label, Hsla { a: 0.14, ..channel_color }, channel_color),
+                ],
+                selected,
+            });
+            version_row_frame(row.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                this.select_version(folder.clone(), cx);
+            })))
+                 }).collect()
             }),
         )
         .with_sizing_behavior(ListSizingBehavior::Auto)
@@ -530,52 +397,20 @@ impl ManagePageView {
             .child(state.search_input.as_ref().map_or_else(
                 || div().h(px(32.)).w_full().into_any_element(),
                 |input| {
-                    div()
-                        .w_full()
-                        .min_w(px(0.))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(render_toolbar_search_input(input, colors)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .child(
-                                    sidebar_icon_button(
-                                        "manage-import-version",
-                                        lucide_gpui::icon!(plus),
-                                        colors,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.import_version_package(window, cx);
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    sidebar_icon_button(
-                                        "manage-refresh-version",
-                                        lucide_gpui::icon!(refresh_cw),
-                                        colors,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.refresh_versions(cx);
-                                        }),
-                                    ),
-                                ),
-                        )
-                        .into_any_element()
+                    version_toolbar(
+                        render_toolbar_search_input(input, colors),
+                        [
+                            sidebar_icon_button("manage-import-version", lucide_gpui::icon!(plus), colors)
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                                    this.import_version_package(window, cx);
+                                })).into_any_element(),
+                            sidebar_icon_button("manage-refresh-version", lucide_gpui::icon!(refresh_cw), colors)
+                                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                    this.refresh_versions(cx);
+                                })).into_any_element(),
+                        ],
+                    )
+                         .into_any_element()
                 },
             ))
             .child(
@@ -701,16 +536,8 @@ impl ManagePageView {
                 cx.stop_propagation();
             }))
             .child(
-                div()
-                    .px(px(18.))
-                    .pt(px(12.))
-                    .pb(px(0.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(14.))
-                    .child(render_version_header(colors, version, state, cx))
-                    .child(
+                version_heading_row(
+                    render_version_header(colors, version, state, cx),
                         div()
                             .flex()
                             .items_center()
@@ -797,14 +624,9 @@ impl ManagePageView {
                                     }),
                                 ),
                             ),
-                    ),
+                ),
             )
-            .child(
-                div()
-                    .px(px(18.))
-                    .pt(px(6.))
-                    .child(render_tab_bar(colors, state, cx)),
-            )
+            .child(super::layout::tab_bar_row(render_tab_bar(colors, state, cx)))
             .child(self.tab_body_view.clone().into_any_element());
 
         // Keep page-sized content at final geometry and move its text/images together as one
@@ -855,58 +677,25 @@ impl ManagePageView {
             active_count.to_string()
         };
 
-        let toolbar = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .when(state.tab != ManageTab::Statistics, |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .when(state.tab == ManageTab::ResourcePack, |this| {
-                            this.child(render_pack_subtype_switch(colors, state, cx))
-                        })
-                        .when(should_render_gdk_dropdown(state, version), |this| {
-                            this.child(render_gdk_dropdown(colors, state, cx))
-                        })
-                        .child(
-                            match state.tab {
-                                ManageTab::Statistics => None,
-                                ManageTab::Mod
-                                | ManageTab::ResourcePack
-                                | ManageTab::SkinPack
-                                | ManageTab::Cape
-                                | ManageTab::Map => self.asset_search_input.as_ref(),
-                                ManageTab::Screenshot => self.screenshot_search_input.as_ref(),
-                                ManageTab::Server => self.server_search_input.as_ref(),
-                            }
-                            .map_or_else(
-                                || div().w(px(144.)).h(px(32.)).into_any_element(),
-                                |input| {
-                                    div()
-                                        .w(px(144.))
-                                        .child(render_toolbar_search_input(input, colors))
-                                        .into_any_element()
-                                },
-                            ),
-                        )
-                        .child(subtle_badge(
-                            colors,
-                            t!("ManagePage.active_count", count = &active_count_string),
-                        )),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .children(render_active_toolbar_actions(colors, state, cx)),
-            );
-
+        let toolbar = if state.tab == ManageTab::Statistics {
+            div().flex().items_center().justify_end().gap(px(8.))
+                .children(render_active_toolbar_actions(colors, state, cx))
+        } else {
+            let mut scope = Vec::new();
+            if state.tab == ManageTab::ResourcePack {
+                scope.push(render_pack_subtype_switch(colors, state, cx));
+            }
+            if should_render_gdk_dropdown(state, version) {
+                scope.push(render_gdk_dropdown(colors, state, cx));
+            }
+            let input = match state.tab {
+                ManageTab::Statistics => None,
+                ManageTab::Mod | ManageTab::ResourcePack | ManageTab::SkinPack | ManageTab::Cape | ManageTab::Map => self.asset_search_input.as_ref(),
+                ManageTab::Screenshot => self.screenshot_search_input.as_ref(),
+                ManageTab::Server => self.server_search_input.as_ref(),
+            };
+            asset_toolbar(colors, scope, input, &active_count_string, render_active_toolbar_actions(colors, state, cx))
+        };
         let animating = state.tab_animation_active(now) && !crate::core::ui_prefs::reduced_motion();
         let direction = tab_transition_direction(state.tab_anim_from.index(), state.tab.index());
         let toolbar = toolbar

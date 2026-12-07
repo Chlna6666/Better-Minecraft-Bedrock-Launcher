@@ -27,7 +27,7 @@ use crate::ui::views::manage::state::{
     ManageTab, ManageVersionConfig, ManagedInstanceRevision, ManagedModLoader, ManagedVersionEntry,
     preferred_gdk_user,
 };
-use crate::utils::file_picker::{pick_file_path, pick_file_paths, pick_save_path};
+use crate::utils::file_picker::{self, pick_save_path};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -38,6 +38,8 @@ use tracing::warn;
 use url::form_urlencoded::byte_serialize;
 
 mod actions;
+#[cfg(target_os = "android")]
+pub(crate) mod android_packages;
 mod assets_tab;
 mod common;
 pub(crate) mod data;

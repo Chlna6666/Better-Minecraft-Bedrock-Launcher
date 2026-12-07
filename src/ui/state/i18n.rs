@@ -22,8 +22,14 @@ impl I18n {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn register_global(self) -> Result<(), Self> {
         GLOBAL_I18N.set(self)
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn reuse_for_activity() -> Self {
+        GLOBAL_I18N.get_or_init(Self::default).clone()
     }
 
     pub fn locale(&self) -> Locale {

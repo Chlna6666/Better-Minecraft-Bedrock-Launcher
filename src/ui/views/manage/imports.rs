@@ -82,12 +82,17 @@ impl ManagePageView {
 
     pub(super) fn import_version_package(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.defer(cx, move |window, cx| {
-            let Some(path) =
-                pick_file_path(Some(window), "Packages", LOCAL_GAME_PACKAGE_EXTENSIONS)
-            else {
-                return;
-            };
-            start_version_imports(vec![path], cx);
+            let Some(selection) = file_picker::prompt_for_file(
+                Some(window), "Packages", LOCAL_GAME_PACKAGE_EXTENSIONS, cx,
+            ) else { return };
+            window.spawn(cx, async move |cx| {
+                let result = selection.await;
+                let _ = cx.update(|_, cx| match result {
+                    Ok(Some(path)) => start_version_imports(vec![path.to_string_lossy().into_owned()], cx),
+                    Ok(None) => {}
+                    Err(error) => file_picker::report_failure(cx, error),
+                });
+            }).detach();
         });
     }
 
@@ -131,30 +136,34 @@ impl ManagePageView {
 
         let view_handle = cx.entity().downgrade();
         window.defer(cx, move |window, cx| {
-            if import_context.tab == ManageTab::Cape {
-                let paths = pick_file_paths(window, picker.filter_name, picker.extensions);
-                if !paths.is_empty() {
-                    let paths = paths.into_iter().map(PathBuf::from).collect();
-                    let _ = view_handle.update(cx, |this, cx| this.start_cape_import(paths, cx));
-                }
-            } else if import_context.tab == ManageTab::Mod {
-                let paths = pick_file_paths(window, picker.filter_name, picker.extensions);
-                if !paths.is_empty() {
-                    let paths = paths.into_iter().map(PathBuf::from).collect::<Vec<_>>();
-                    let version = import_context.version.clone();
-                    let _ = view_handle.update(cx, |this, cx| {
-                        this.begin_mod_import_confirmation(version, paths, window, cx);
-                    });
-                }
-            } else {
+            if !matches!(import_context.tab, ManageTab::Cape | ManageTab::Mod) {
                 crate::ui::window::import::pick_and_open_import_window(
-                    window,
-                    picker.filter_name,
-                    picker.extensions,
-                    import_context.import_target(),
-                    cx,
+                    window, picker.filter_name, picker.extensions, import_context.import_target(), cx,
                 );
+                return;
             }
+            let Some(selection) = file_picker::prompt_for_files(
+                Some(window), picker.filter_name, picker.extensions, true, cx,
+            ) else { return };
+            window.spawn(cx, async move |cx| {
+                let result = selection.await;
+                let _ = cx.update(|window, cx| match result {
+                    Ok(paths) if !paths.is_empty() => {
+                        let _ = view_handle.update(cx, |this, cx| {
+                            if import_context.tab == ManageTab::Cape {
+                                let state = cx.global::<ManagePageState>();
+                                if this.selected_version(state).is_some_and(|version| version.folder == import_context.version.folder) {
+                                    this.start_cape_import(paths, cx);
+                                }
+                            } else {
+                                this.begin_mod_import_confirmation(import_context.version, paths, window, cx);
+                            }
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(error) => file_picker::report_failure(cx, error),
+                });
+            }).detach();
         });
     }
 

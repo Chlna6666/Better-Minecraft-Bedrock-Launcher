@@ -28,16 +28,41 @@ const TAB_GAP: f32 = 4.0;
 const TAB_HEIGHT: f32 = CONTROL_HEIGHT - 2.0 * (TAB_INSET + 1.0);
 
 pub(super) fn render_toolbar(colors: &ThemeColors, state: &DownloadPageState, i18n: &I18n) -> Div {
+    #[cfg(target_os = "android")]
+    {
+        let width = crate::android::content_width();
+        let inline = width >= px(708.);
+        let control_strip = div()
+            .flex().items_center().gap(px(6.)).min_w(px(0.))
+            .when(inline, |row| row.flex_1())
+            .when(!inline, |row| row.w_full())
+            .child(div().flex_1().min_w(px(104.)).h(px(CONTROL_HEIGHT))
+                .child(render_toolbar_search(colors, state, i18n)))
+            .child(div().id("android-download-controls").flex_none()
+                .max_w(if inline { px(320.) } else { (width - px(122.)).max(px(112.)) })
+                .overflow_x_scroll().scrollbar_width(px(0.))
+                .child(render_toolbar_controls(colors, state, i18n)));
+        return div().relative().w_full().flex_none().px(px(8.)).py(px(3.))
+            .flex().items_center().gap(px(4.))
+            .when(!inline, |toolbar| toolbar.flex_col().items_start())
+            .child(render_tabs(colors, state, i18n))
+            .when(state.tab != DownloadTab::Game, |toolbar| toolbar.child(control_strip))
+            .child(crate::ui::onboarding::anchor::observe(
+                crate::ui::onboarding::state::OnboardingAnchor::DownloadToolbar,
+            ));
+    }
+    #[cfg(not(target_os = "android"))]
     let search = div()
         .relative()
         .w(px(SEARCH_WIDTH))
         .flex_none()
         .h(px(CONTROL_HEIGHT))
         .child(render_toolbar_search(colors, state, i18n));
-    #[cfg(test)]
+    #[cfg(all(test, not(target_os = "android")))]
     let search = search.child(tests::observe_geometry(true));
 
-    div()
+    #[cfg(not(target_os = "android"))]
+    return div()
         .relative()
         .w_full()
         .flex_none()
@@ -60,7 +85,7 @@ pub(super) fn render_toolbar(colors: &ThemeColors, state: &DownloadPageState, i1
         )
         .child(crate::ui::onboarding::anchor::observe(
             crate::ui::onboarding::state::OnboardingAnchor::DownloadToolbar,
-        ))
+        ));
 }
 
 fn render_toolbar_search(
@@ -93,6 +118,7 @@ fn render_toolbar_search(
             .items_center()
             .child(
                 Input::new(input_state)
+                    .shadowed(!cfg!(target_os = "android"))
                     .cleanable(true)
                     .prefix(themed_icon(
                         lucide_gpui::icon!(search),
@@ -244,12 +270,16 @@ fn render_tabs(colors: &ThemeColors, state: &DownloadPageState, i18n: &I18n) -> 
                 // Never start I/O or invalidate a large catalog inside the pointer dispatch that
                 // starts the transition. Let the first visual frame land, then kick the work.
                 window.on_next_frame(move |_window, cx| match tab {
-                    DownloadTab::Game => {
+                    DownloadTab::Game if !cfg!(target_os = "android") => {
                         cx.update_global(|s: &mut DownloadPageState, _cx| {
                             if !s.loaded && !s.loading {
                                 s.force_refresh_next = true;
                             }
                         });
+                    }
+                    DownloadTab::Game => {
+                        #[cfg(target_os = "android")]
+                        crate::ui::views::manage::android_packages::refresh(cx);
                     }
                     DownloadTab::ResourcePack => {
                         cx.update_global(|s: &mut DownloadPageState, _cx| {

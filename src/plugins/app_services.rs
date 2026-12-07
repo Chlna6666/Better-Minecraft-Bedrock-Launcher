@@ -138,10 +138,15 @@ impl ServiceJobs {
                         let _: () = postcard::from_bytes(&arguments)
                             .map_err(|error| PluginError::invalid_input(error.to_string()))?;
                     }
-                    let events = crate::core::minecraft::launcher::virtual_mods::take_events(
+                    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                    { Err(PluginError::denied("Native game-mod calls are unavailable on this platform")) }
+                    #[cfg(any(target_os = "windows", target_os = "linux"))]
+                    {
+                        let events = crate::core::minecraft::launcher::virtual_mods::take_events(
                         &plugin_id, generation,
                     ).map_err(PluginError::app)?;
                     encode(&events)
+                    }
                 } else if service == "game-mod.call" {
                     use super::manifest::PluginCapability;
                     let manifest = manifest.as_ref().expect("game-mod.call requires manifest");
@@ -159,10 +164,15 @@ impl ServiceJobs {
                     if body.len() > 32 * 1024 {
                         return Err(PluginError::invalid_input("native Mod RPC payload exceeds 32 KiB"));
                     }
-                    let response = crate::core::minecraft::launcher::virtual_mods::call_native(
+                    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                    { Err(PluginError::denied("Native game-mod calls are unavailable on this platform")) }
+                    #[cfg(any(target_os = "windows", target_os = "linux"))]
+                    {
+                        let response = crate::core::minecraft::launcher::virtual_mods::call_native(
                         &plugin_id, generation, &module_id, &method, body,
                     ).await.map_err(PluginError::app)?;
                     encode(&response)
+                    }
                 } else if service.starts_with("native.") || service == "download.read-text" {
                     native.invoke(service, &arguments).await
                 } else {

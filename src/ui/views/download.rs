@@ -10,6 +10,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use tracing::warn;
 
+#[cfg(target_os = "android")]
+mod android_game;
 mod common;
 pub(crate) mod curseforge;
 mod game;
@@ -548,12 +550,20 @@ impl DownloadPageView {
             subscriptions.push(sub);
         }
 
-        let game_panel_view = if last_observed_tab == DownloadTab::Game {
+        let game_panel_view = if !cfg!(target_os = "android") && last_observed_tab == DownloadTab::Game {
             Some(cx.new(game::DownloadGamePanelView::new))
         } else {
             None
         };
 
+        #[cfg(target_os = "android")]
+        subscriptions.push(cx.observe_global::<crate::ui::views::manage::android_packages::State>(
+            |_, cx| {
+                if cx.global::<DownloadPageState>().tab == DownloadTab::Game {
+                    cx.notify();
+                }
+            },
+        ));
         let mod_image_cache = BoundedImageCache::new(
             BoundedImageCacheConfig {
                 max_items: 96,
@@ -671,7 +681,7 @@ impl Render for DownloadPageView {
         let window_size = window.bounds().size;
         let active_tab = cx.read_global(|state: &DownloadPageState, _cx| state.tab);
 
-        if self.active && !self.secondary_prefetch_scheduled {
+        if !cfg!(target_os = "android") && self.active && !self.secondary_prefetch_scheduled {
             self.secondary_prefetch_scheduled = true;
             window.on_next_frame(|_window, cx| {
                 // Preload the common Mod data while the user is still looking at the current tab.
@@ -688,7 +698,7 @@ impl Render for DownloadPageView {
                 }
             });
         }
-        let game_panel_view = if active_tab == DownloadTab::Game {
+        let game_panel_view = if !cfg!(target_os = "android") && active_tab == DownloadTab::Game {
             Some(self.ensure_game_panel_view(cx))
         } else {
             self.game_panel_view.clone()
@@ -740,7 +750,7 @@ pub(super) fn render_download_page(
     window_width: Pixels,
     window_height: Pixels,
     curseforge_resource_panel: &Entity<curseforge::ResourcePanelView>,
-    game_panel_view: Option<&Entity<game::DownloadGamePanelView>>,
+    _game_panel_view: Option<&Entity<game::DownloadGamePanelView>>,
     mod_panel_cache: &mut mods::ModPanelRenderCache,
     native_mod_panel_cache: &mut native::NativeModPanelRenderCache,
     mod_image_cache: &Entity<BoundedImageCache>,
@@ -779,7 +789,10 @@ pub(super) fn render_download_page(
         loading::render_loading_placeholder(&colors, window_height).into_any_element()
     } else {
         match active_tab {
-            DownloadTab::Game => game_panel_view
+            #[cfg(target_os = "android")]
+            DownloadTab::Game => android_game::render(cx, &colors).into_any_element(),
+            #[cfg(not(target_os = "android"))]
+            DownloadTab::Game => _game_panel_view
                 .cloned()
                 .map(IntoElement::into_any_element)
                 .unwrap_or_else(|| div().size_full().into_any_element()),
@@ -813,7 +826,12 @@ pub(super) fn render_download_page(
         )
         .expect("animation declares presentation properties");
 
-    let unified_panel = crate::ui::components::page_shell::page_panel(&colors)
+    #[cfg(not(target_os = "android"))]
+    let surface = crate::ui::components::page_shell::page_panel(&colors);
+    #[cfg(target_os = "android")]
+    // The edge-to-edge root owns the opaque Android download background.
+    let surface = div();
+    let unified_panel = surface
         .size_full()
         .flex()
         .flex_col()
@@ -831,7 +849,12 @@ pub(super) fn render_download_page(
                 .child(body),
         );
 
+    #[cfg(not(target_os = "android"))]
     let page = common::page_shell(unified_panel, &colors);
+    #[cfg(target_os = "android")]
+    let page = div().absolute().left_0().right_0().bottom_0()
+        .top(crate::ui::components::page_shell::chrome_height())
+        .overflow_hidden().child(unified_panel);
     div().size_full().child(page)
 }
 

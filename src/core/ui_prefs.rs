@@ -1,7 +1,7 @@
-#![expect(
+#![cfg_attr(target_os = "windows", expect(
     unsafe_code,
     reason = "Windows animation preference reads a native system parameter"
-)]
+))]
 
 use crate::utils::file_ops;
 use serde::de::DeserializeOwned;
@@ -36,7 +36,11 @@ pub(crate) fn reduced_motion() -> bool {
         }
         !enabled.as_bool()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "android")]
+    {
+        !crate::android::system_animations_enabled()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "android")))]
     {
         true
     }

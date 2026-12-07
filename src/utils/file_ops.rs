@@ -21,9 +21,25 @@ pub fn bmcbl_dir() -> PathBuf {
     linux_xdg_app_dir("XDG_DATA_HOME", &[".local", "share"], Path::new(""))
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
 pub fn bmcbl_dir() -> PathBuf {
     exe_dir().join("BMCBL")
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn init_android_root(files: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(files.is_absolute(), "Android files root must be absolute");
+    let root = files.join("BMCBL");
+    anyhow::ensure!(ANDROID_ROOT.get_or_init(|| root.clone()) == &root, "Android files root changed");
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+pub fn bmcbl_dir() -> PathBuf {
+    ANDROID_ROOT.get().expect("Android files root not initialized").clone()
 }
 
 pub fn bmcbl_subdir<P: AsRef<Path>>(rel: P) -> PathBuf {

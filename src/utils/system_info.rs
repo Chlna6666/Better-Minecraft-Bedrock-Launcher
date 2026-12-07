@@ -41,7 +41,12 @@ pub fn system_language() -> String {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "android")]
+pub fn system_language() -> String {
+    crate::android::system_language().to_owned()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
 pub fn system_language() -> String {
     resolve_unix_language(
         ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"]
@@ -52,7 +57,7 @@ pub fn system_language() -> String {
     .unwrap_or_else(|| "en-US".to_string())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
 fn read_unix_locale_config() -> Option<String> {
     let user_config = std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
@@ -73,7 +78,7 @@ fn read_unix_locale_config() -> Option<String> {
         .find_map(|contents| parse_unix_locale_config(&contents))
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
 fn parse_unix_locale_config(contents: &str) -> Option<String> {
     ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"]
         .into_iter()
@@ -90,7 +95,7 @@ fn parse_unix_locale_config(contents: &str) -> Option<String> {
         .find_map(normalize_unix_locale)
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
 fn resolve_unix_language<I, S>(locales: I) -> Option<String>
 where
     I: IntoIterator<Item = S>,
@@ -101,7 +106,7 @@ where
         .find_map(|locale| normalize_unix_locale(locale.as_ref()))
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
 fn normalize_unix_locale(locale: &str) -> Option<String> {
     locale.split(':').find_map(|candidate| {
         let candidate = candidate.split(['.', '@']).next()?.trim();
@@ -140,7 +145,7 @@ pub fn cpu_architecture() -> String {
 mod tests {
     use super::*;
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "android")))]
     mod unix {
         use super::*;
 

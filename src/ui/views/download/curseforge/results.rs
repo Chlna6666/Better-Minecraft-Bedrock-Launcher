@@ -317,11 +317,11 @@ fn skeleton_row(colors: &ThemeColors, row: usize) -> Div {
         .child(
             div()
                 .w_full()
-                .h(px(super::RESULT_CARD_PITCH_PX - 6.))
+                .h(px(super::RESULT_CARD_PITCH_PX - if cfg!(target_os = "android") { 0. } else { 6. }))
                 .flex_none()
                 .rounded(px(radius::MD))
                 .px(px(12.))
-                .py(px(9.))
+                .py(px(if cfg!(target_os = "android") { 2. } else { 9. }))
                 .flex()
                 .items_center()
                 .gap(px(10.))

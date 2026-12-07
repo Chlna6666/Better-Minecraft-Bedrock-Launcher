@@ -149,9 +149,14 @@ impl View {
     }
 
     fn import_player_item_file(&mut self, selection: PlayerItemSelection, cx: &mut Context<Self>) {
-        let Some(path) = pick_file_path(None, t!("MapViewer.player.player_item_menu.dialog_item_config").as_str(), &["json"]) else {
-            return;
-        };
+        with_file(t!("MapViewer.player.player_item_menu.dialog_item_config").as_str(), &["json"], cx, move |this, path, cx| {
+            if let Some(path) = path {
+                this.load_player_item_file(selection, path, cx);
+            }
+        });
+    }
+
+    fn load_player_item_file(&mut self, selection: PlayerItemSelection, path: PathBuf, cx: &mut Context<Self>) {
         self.status = t!("MapViewer.player.player_item_menu.loading_config");
         self.player_workspace.item_editor_error = None;
         cx.notify();
@@ -207,6 +212,7 @@ impl View {
             t!("MapViewer.player.player_item_menu.dialog_item_config").as_str(),
             &["json"],
             &format!("{safe}_slot_{}.json", selection.slot),
+            cx,
         ) else {
             return;
         };
@@ -349,6 +355,7 @@ impl View {
             t!("MapViewer.player.player_item_menu.dialog_inventory_config").as_str(),
             &["json"],
             &format!("{safe}_inventory.json"),
+            cx,
         ) else {
             return;
         };

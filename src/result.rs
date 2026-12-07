@@ -173,6 +173,7 @@ pub fn show_error_dialog(title: &str, message: &str) {
     error!(title, message, "showing application error dialog");
     let _ = crate::utils::console_output::write_stderr(&format!("{title}: {message}\n"));
 
+    #[cfg(not(target_os = "android"))]
     let shown = rfd::MessageDialog::new()
         .set_title(title)
         .set_description(message)
@@ -180,6 +181,7 @@ pub fn show_error_dialog(title: &str, message: &str) {
         .set_buttons(rfd::MessageButtons::Ok)
         .show();
 
+    #[cfg(not(target_os = "android"))]
     if matches!(shown, rfd::MessageDialogResult::Custom(_)) {
         let _ = crate::utils::console_output::write_stderr(&format!("{title}: {message}\n"));
     }

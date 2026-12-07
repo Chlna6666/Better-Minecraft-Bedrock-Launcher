@@ -81,11 +81,11 @@ impl View {
         if self.generator_busy() {
             return;
         }
-        if let Some(path) =
-            pick_file_path(None,"3D Model (OBJ / glTF / GLB)", &["obj", "gltf", "glb"])
-        {
-            self.set_generator_obj_source(PathBuf::from(path), cx);
-        }
+        with_file("3D Model (OBJ / glTF / GLB)", &["obj", "gltf", "glb"], cx, |this, path, cx| {
+            if let Some(path) = path {
+                this.set_generator_obj_source(path, cx);
+            }
+        });
     }
 
     /// Shared by the file picker and the external file-drop workflow.
@@ -242,7 +242,7 @@ impl View {
                 .unwrap_or("model")
         );
         let Some(path) =
-            pick_save_path("Bedrock Structure", &["mcstructure"], &default_name)
+            pick_save_path("Bedrock Structure", &["mcstructure"], &default_name, cx)
         else {
             return;
         };
@@ -287,7 +287,7 @@ impl View {
                 .unwrap_or("model")
         );
         let Some(path) =
-            pick_save_path("OBJ / glTF / GLB model", &["obj", "gltf", "glb"], &name)
+            pick_save_path("OBJ / glTF / GLB model", &["obj", "gltf", "glb"], &name, cx)
         else {
             return;
         };

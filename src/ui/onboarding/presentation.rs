@@ -128,8 +128,8 @@ fn render_welcome(state: &OnboardingTourState, window: &mut Window, cx: &App) ->
                     &colors,
                     0,
                     lucide_gpui::icon!(download),
-                    t!("Onboarding.welcome.get_game"),
-                    t!("Onboarding.welcome.get_game_detail"),
+                    if cfg!(target_os = "android") { t!("Android.open_minecraft") } else { t!("Onboarding.welcome.get_game") },
+                    if cfg!(target_os = "android") { t!("Android.open_minecraft_hint") } else { t!("Onboarding.welcome.get_game_detail") },
                 ))
                 .child(animated_welcome_feature(
                     &colors,
@@ -142,8 +142,8 @@ fn render_welcome(state: &OnboardingTourState, window: &mut Window, cx: &App) ->
                     &colors,
                     2,
                     lucide_gpui::icon!(settings_2),
-                    t!("Onboarding.welcome.manage"),
-                    t!("Onboarding.welcome.manage_detail"),
+                    if cfg!(target_os = "android") { t!("Onboarding.common.resource_pack") } else { t!("Onboarding.welcome.manage") },
+                    if cfg!(target_os = "android") { t!("Android.browse_content") } else { t!("Onboarding.welcome.manage_detail") },
                 ))
                 .child(
                     div()

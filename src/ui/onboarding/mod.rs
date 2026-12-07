@@ -167,6 +167,9 @@ fn apply_scene_route(scene: OnboardingScene, cx: &mut App) {
             crate::ui::navigation::navigate_to(cx, crate::ui::navigation::AppRoute::Home);
         }
         OnboardingScene::DownloadNavigation | OnboardingScene::GameDownload => {
+            #[cfg(target_os = "android")]
+            prepare_download(DownloadTab::ResourcePack, cx);
+            #[cfg(not(target_os = "android"))]
             prepare_download(DownloadTab::Game, cx);
             crate::ui::navigation::navigate_to(cx, crate::ui::navigation::AppRoute::Download);
         }
@@ -179,8 +182,13 @@ fn apply_scene_route(scene: OnboardingScene, cx: &mut App) {
             crate::ui::navigation::navigate_to(cx, crate::ui::navigation::AppRoute::Download);
         }
         OnboardingScene::ImportPackage => {
-            prepare_download(DownloadTab::Game, cx);
-            crate::ui::navigation::navigate_to(cx, crate::ui::navigation::AppRoute::Download);
+            #[cfg(target_os = "android")]
+            crate::ui::navigation::navigate_to(cx, crate::ui::navigation::AppRoute::Manage);
+            #[cfg(not(target_os = "android"))]
+            {
+                prepare_download(DownloadTab::Game, cx);
+                crate::ui::navigation::navigate_to(cx, crate::ui::navigation::AppRoute::Download);
+            }
         }
         OnboardingScene::TasksOverview => {
             crate::ui::navigation::navigate_to(cx, crate::ui::navigation::AppRoute::Tasks);
@@ -219,7 +227,11 @@ fn apply_scene_route(scene: OnboardingScene, cx: &mut App) {
 
 fn prepare_route(route: crate::ui::navigation::AppRoute, cx: &mut App) {
     if route == crate::ui::navigation::AppRoute::Download {
-        prepare_download(crate::ui::views::download::state::DownloadTab::Game, cx);
+        use crate::ui::views::download::state::DownloadTab;
+        #[cfg(target_os = "android")]
+        prepare_download(DownloadTab::ResourcePack, cx);
+        #[cfg(not(target_os = "android"))]
+        prepare_download(DownloadTab::Game, cx);
     }
 }
 

@@ -1,4 +1,4 @@
-#![cfg(any(target_os = "windows", target_os = "linux"))]
+#![cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
 
 use gpui::*;
 
@@ -36,6 +36,8 @@ pub(super) fn render_onboarding_card(colors: &ThemeColors, _i18n: &I18n) -> Div 
     let description = t!("Settings.onboarding.description_windows");
     #[cfg(target_os = "linux")]
     let description = t!("Settings.onboarding.description_linux");
+    #[cfg(target_os = "android")]
+    let description = t!("Android.onboarding_description");
 
     crate::ui::components::page_shell::glass_card(colors)
         .shadow(Vec::new())

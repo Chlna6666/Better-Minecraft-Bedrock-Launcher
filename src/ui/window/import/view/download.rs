@@ -11,7 +11,8 @@ use crate::ui::views::download::{open_content_install, state::ImportAfterInstall
 
 impl ImportWindowView {
     pub(super) fn needs_download(&self, versions: &LocalVersionsSnapshot) -> bool {
-        !self.target.lock_version
+        !cfg!(target_os = "android")
+            && !self.target.lock_version
             && (!versions.loading || versions.loaded)
             && !self.has_invalid_or_failed_preview()
             && self.requirements.target_version().is_some()

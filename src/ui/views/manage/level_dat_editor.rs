@@ -23,7 +23,9 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
 pub struct LevelDatEditorModalState {
-    pub version: ManagedVersionEntry,
+    pub version: Option<ManagedVersionEntry>,
+    #[cfg(target_os = "android")]
+    pub android_target: Option<(uuid::Uuid, uuid::Uuid)>,
     pub asset: ManageAssetEntry,
     pub document: LevelDatDocument,
     pub json_editor: Entity<CodeEditorState>,
@@ -272,10 +274,9 @@ fn render_header(
                                     colors.stat_orange_text,
                                 ))
                             })
-                            .child(subtle_badge(
-                                colors,
-                                t!("LevelDat.instance", name = state.version.display_name()),
-                            ))
+                            .when_some(state.version.as_ref(), |child, version| {
+                                child.child(subtle_badge(colors, t!("LevelDat.instance", name = version.display_name())))
+                            })
                             .child(subtle_badge(
                                 colors,
                                 t!("LevelDat.lines", count = line_count),
@@ -315,10 +316,9 @@ fn render_header(
                                     colors.stat_orange_text,
                                 ))
                             })
-                            .child(subtle_badge(
-                                colors,
-                                t!("LevelDat.instance", name = state.version.display_name()),
-                            ))
+                            .when_some(state.version.as_ref(), |child, version| {
+                                child.child(subtle_badge(colors, t!("LevelDat.instance", name = version.display_name())))
+                            })
                             .when(dirty, |child| {
                                 child.child(toned_status_badge(
                                     colors,
@@ -358,7 +358,7 @@ fn render_header(
                         )
                     })
                 })
-                .child({
+                .when(state.version.is_some(), |this| this.child({
                     let view_handle = view_handle.clone();
                     if page_mode {
                         compact_secondary_button(
@@ -374,7 +374,7 @@ fn render_header(
                             this.launch_level_map_from_editor(cx);
                         });
                     })
-                })
+                }))
                 .when(compact_json_page, |this| {
                     this.child({
                         let view_handle = view_handle.clone();
@@ -393,7 +393,7 @@ fn render_header(
                         )
                     })
                 })
-                .child({
+                .when(state.version.is_some(), |this| this.child({
                     let view_handle = view_handle.clone();
                     if page_mode {
                         compact_secondary_button(
@@ -413,7 +413,7 @@ fn render_header(
                             this.open_code_window(cx);
                         });
                     })
-                })
+                }))
                 .child(tabs),
         )
         .when(page_mode, |this| {

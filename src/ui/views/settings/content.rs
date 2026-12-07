@@ -7,7 +7,7 @@ use gpui::StatefulInteractiveElement as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
 mod onboarding;
 
 #[cfg(target_os = "linux")]
@@ -83,7 +83,7 @@ pub(super) fn render_settings_content(
         SettingsTab::About => {
             let about_panel =
                 about::render_about_tab(colors, window_width, render_engine, i18n, state, update);
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
             {
                 div()
                     .w_full()
@@ -94,7 +94,7 @@ pub(super) fn render_settings_content(
                     .child(onboarding::render_onboarding_card(colors, i18n))
                     .into_any_element()
             }
-            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
             {
                 about_panel.into_any_element()
             }

@@ -4,15 +4,21 @@ use crate::plugins::events::{
 };
 use crate::ui::animation::{SpringValue, spring_bouncy, spring_snappy};
 use crate::ui::components::scroll::ScrollableElement as _;
+#[cfg(not(target_os = "android"))]
 use crate::ui::hooks::launcher;
 use crate::ui::hooks::launcher::LaunchVersionDescriptor;
 use crate::ui::hooks::local_versions::{
-    LocalVersionsSnapshot, VersionRefresh, channel_label, icon, snapshot, use_versions,
+    LocalVersionsSnapshot, VersionRefresh, channel_label, snapshot,
 };
+#[cfg(not(target_os = "android"))]
+use crate::ui::hooks::local_versions::{icon, use_versions};
+#[cfg(not(target_os = "android"))]
 use crate::ui::navigation::{AppRoute, set_route};
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::theme::ThemeState;
 use crate::ui::theme::{DarkColors, LightColors, lerp_theme_colors};
+#[cfg(target_os = "android")]
+use crate::ui::views::manage::android_packages as android_versions;
 use gpui::AnimationExt as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -53,6 +59,18 @@ fn kind_label(_i18n: &I18n, kind: &str) -> SharedString {
         "UWP" => t!("common.uwp"),
         other => SharedString::from(other.to_string()),
     }
+}
+
+struct VersionMenuRow {
+    id: SharedString,
+    label: SharedString,
+    version: SharedString,
+    name: SharedString,
+    icon: crate::ui::hooks::local_versions::LaunchVersionIcon,
+    kind: SharedString,
+    badge: SharedString,
+    #[cfg(target_os = "android")]
+    android_id: android_versions::Selection,
 }
 
 #[hook_element]
@@ -132,6 +150,18 @@ impl HomePageView {
             };
 
         let subscriptions = vec![
+            #[cfg(target_os = "android")]
+            cx.observe_global::<android_versions::State>(|this, cx| {
+                if this.active {
+                    if android_versions::version_count(cx) == 0 {
+                        this.dropdown_open = false;
+                        this.dropdown_spring.snap_to(0.0);
+                        this.dropdown_animating = false;
+                        this.dropdown_motion_from = 0.0;
+                    }
+                    cx.notify();
+                }
+            }),
             cx.observe_global::<ThemeState>(|this, cx| {
                 if this.active {
                     cx.notify();
@@ -194,7 +224,13 @@ impl HomePageView {
 
     fn ensure_versions_loaded(&mut self, refresh: VersionRefresh, cx: &mut Context<Self>) {
         self.versions_started = true;
+        #[cfg(not(target_os = "android"))]
         crate::ui::hooks::local_versions::ensure_loaded(refresh, cx);
+        #[cfg(target_os = "android")]
+        {
+            let _ = refresh;
+            android_versions::refresh(cx);
+        }
     }
 
     fn refresh_version_kind_labels(&mut self, i18n: &I18n) {
@@ -259,7 +295,10 @@ impl HomePageView {
         // and can produce a one-frame flash when rapidly reversing direction.
         // Keep the list at its final viewport while the spring changes only the
         // rounded card's height; its rows do not need a new viewport each frame.
+        #[cfg(not(target_os = "android"))]
         let version_count = self.versions.len();
+        #[cfg(target_os = "android")]
+        let version_count = android_versions::version_count(cx);
         let theme_colors = theme_colors.clone();
         let versions = uniform_list(
             "home-version-list-scroll",
@@ -267,11 +306,39 @@ impl HomePageView {
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 range
                     .filter_map(|index| {
-                        let version = this.versions.get(index)?.clone();
-                        let kind_label = this.version_kind_labels.get(index)?.clone();
+                        #[cfg(not(target_os = "android"))]
+                        let row = {
+                            let version = this.versions.get(index)?;
+                            VersionMenuRow {
+                                id: version.folder.clone().into(),
+                                label: version.folder.clone().into(),
+                                version: version.version.clone().into(),
+                                name: version.name.clone().into(),
+                                icon: icon(
+                                    version.custom_icon_path.as_deref(),
+                                    version.name.as_ref(),
+                                ),
+                                kind: version.kind.clone().into(),
+                                badge: this.version_kind_labels.get(index)?.clone(),
+                            }
+                        };
+                        #[cfg(target_os = "android")]
+                        let row = {
+                            let entry = android_versions::version_at(cx, index)?;
+                            let icon = entry.icon();
+                            VersionMenuRow {
+                                id: entry.id.key(),
+                                label: entry.name.clone(),
+                                name: entry.name,
+                                version: entry.version,
+                                icon,
+                                kind: "Android".into(),
+                                badge: entry.caption,
+                                android_id: entry.id,
+                            }
+                        };
                         Some(this.render_dropdown_item(
-                            &version,
-                            kind_label,
+                            row,
                             &theme_colors,
                             accent,
                             item_height_px,
@@ -296,10 +363,10 @@ impl HomePageView {
             .relative()
             .rounded(px(crate::ui::theme::tokens::radius::MD))
             .overflow_hidden()
-            .bg(list_bg)
+            .bg(if cfg!(target_os = "android") { Hsla { a: 1., ..list_bg } } else { list_bg })
             .border_1()
             .border_color(list_border)
-            .shadow(vec![BoxShadow {
+            .when(!cfg!(target_os = "android"), |menu| menu.shadow(vec![BoxShadow {
                 color: Hsla {
                     h: 0.0,
                     s: 0.0,
@@ -309,7 +376,7 @@ impl HomePageView {
                 blur_radius: px(40.0),
                 spread_radius: px(-5.0),
                 offset: point(px(0.0), px(20.0)),
-            }])
+            }]))
             .child(
                 div()
                     .absolute()
@@ -337,18 +404,16 @@ impl HomePageView {
 
     fn render_dropdown_item(
         &self,
-        version: &LaunchVersionEntry,
-        kind_label_text: SharedString,
+        row: VersionMenuRow,
         theme_colors: &crate::ui::theme::ThemeColors,
         accent: Hsla,
         item_height_px: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let selected = self
-            .selected_folder
-            .as_ref()
-            .is_some_and(|folder| folder.as_ref() == version.folder.as_ref());
-        let folder = version.folder.clone();
+        #[cfg(not(target_os = "android"))]
+        let selected = self.selected_folder.as_ref() == Some(&row.id);
+        #[cfg(target_os = "android")]
+        let selected = android_versions::selected(cx) == Some(row.android_id);
         let item_bg = if selected {
             Hsla { a: 0.10, ..accent }
         } else {
@@ -367,7 +432,7 @@ impl HomePageView {
         };
         let mut icon_bg: Hsla = rgb(0x808080).into();
         icon_bg.a = 0.10;
-        let (kind_bg, kind_fg): (Hsla, Hsla) = if version.kind.eq_ignore_ascii_case("UWP") {
+        let (kind_bg, kind_fg): (Hsla, Hsla) = if row.kind.eq_ignore_ascii_case("UWP") {
             (
                 Hsla {
                     a: 0.15,
@@ -375,7 +440,7 @@ impl HomePageView {
                 },
                 rgb(0x0891b2).into(),
             )
-        } else if version.kind.eq_ignore_ascii_case("GDK") {
+        } else if row.kind.eq_ignore_ascii_case("GDK") {
             (
                 Hsla {
                     a: 0.15,
@@ -392,9 +457,8 @@ impl HomePageView {
                 rgb(0x64748b).into(),
             )
         };
-        let version_icon = icon(version.custom_icon_path.as_deref(), version.name.as_ref());
-        let is_preview = version.name.contains("Preview") || version.name.contains("Beta");
-        let channel_label = channel_label(cx.global::<I18n>(), version.name.as_ref());
+        let is_preview = row.name.contains("Preview") || row.name.contains("Beta");
+        let channel_label = channel_label(cx.global::<I18n>(), row.name.as_ref());
         let channel_color = if is_preview {
             theme_colors.danger
         } else {
@@ -402,7 +466,7 @@ impl HomePageView {
         };
 
         div()
-            .id((ElementId::from("home-version-item"), folder.clone()))
+            .id((ElementId::from("home-version-item"), row.id.clone()))
             .relative()
             .w_full()
             .h(px(item_height_px))
@@ -427,7 +491,7 @@ impl HomePageView {
                     .items_center()
                     .justify_center()
                     .child(
-                        img(version_icon)
+                        img(row.icon)
                             .size_full()
                             .rounded(px(crate::ui::theme::tokens::radius::SM))
                             .object_fit(ObjectFit::Cover),
@@ -436,16 +500,19 @@ impl HomePageView {
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.))
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
                     .child(
-                        div().flex().items_center().child(
+                        div().flex().min_w(px(0.)).items_center().child(
                             div()
+                                .min_w(px(0.))
                                 .text_size(px(15.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme_colors.text_primary)
-                                .child(SharedString::from(version.folder.clone())),
+                                .truncate()
+                                .child(row.label),
                         ),
                     )
                     .child(
@@ -457,7 +524,7 @@ impl HomePageView {
                                 div()
                                     .text_size(px(13.0))
                                     .text_color(theme_colors.text_secondary)
-                                    .child(SharedString::from(version.version.clone())),
+                                    .child(row.version),
                             )
                             .child(
                                 div()
@@ -468,22 +535,24 @@ impl HomePageView {
                                     .text_size(px(10.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(kind_fg)
-                                    .child(kind_label_text),
+                                    .child(row.badge),
                             )
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(crate::ui::theme::tokens::radius::XS))
-                                    .bg(Hsla {
-                                        a: 0.14,
-                                        ..channel_color
-                                    })
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(channel_color)
-                                    .child(channel_label),
-                            ),
+                            .when(!cfg!(target_os = "android"), |row| {
+                                row.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(crate::ui::theme::tokens::radius::XS))
+                                        .bg(Hsla {
+                                            a: 0.14,
+                                            ..channel_color
+                                        })
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(channel_color)
+                                        .child(channel_label),
+                                )
+                            }),
                     ),
             )
             .when(selected, |style| {
@@ -497,7 +566,12 @@ impl HomePageView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _event, _window, cx| {
-                    this.selected_folder = Some(folder.clone().into());
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        this.selected_folder = Some(row.id.clone());
+                    }
+                    #[cfg(target_os = "android")]
+                    android_versions::select(row.android_id, cx);
                     this.begin_dropdown_transition(false);
                     cx.notify();
                 }),
@@ -511,48 +585,52 @@ impl HomePageView {
         launch_sub: SharedString,
         selected_version: Option<LaunchVersionDescriptor>,
         loading: bool,
+        action_icon: &'static str,
+        foreground: Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
             .id("launch-primary")
+            .min_w(px(0.))
             .flex_1()
             .h_full()
-            .px(px(24.0))
+            .px(px(if cfg!(target_os = "android") { 12. } else { 24. }))
             .relative()
             .flex()
             .items_center()
             .cursor_pointer()
             .child(
                 div()
+                    .min_w(px(0.))
+                    .flex_1()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(if cfg!(target_os = "android") { 0. } else { 2. }))
+                    .when(cfg!(target_os = "android"), |text| text.pr(px(24.)))
                     .child(
                         div().flex().items_center().child(
                             div()
-                                .text_size(px(18.0))
+                                .when(cfg!(target_os = "android"), |label| label.min_w(px(0.)).truncate())
+                                .text_size(px(if cfg!(target_os = "android") { 14. } else { 18. }))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(0xffffff))
+                                .text_color(foreground)
                                 .child(launch_label),
                         ),
                     )
                     .child(
                         div()
-                            .text_size(px(13.0))
-                            .text_color(Hsla {
-                                h: 0.0,
-                                s: 0.0,
-                                l: 1.0,
-                                a: 0.85,
-                            })
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(if cfg!(target_os = "android") { 11. } else { 13. }))
+                            .text_color(foreground.opacity(0.85))
                             .child(launch_sub),
                     ),
             )
             .child({
                 let icon: AnyElement = if loading {
                     icon_path(lucide_gpui::icon!(loader_circle))
-                        .size(px(40.0))
-                        .text_color(rgb(0xffffff))
+                        .size(px(if cfg!(target_os = "android") { 20. } else { 40. }))
+                        .text_color(foreground)
                         .with_visual_animation(
                             "home-launch-loading-spinner",
                             Animation::new(Duration::from_secs(1))
@@ -565,9 +643,9 @@ impl HomePageView {
                         .expect("loading rotation is a renderer visual property")
                         .into_any_element()
                 } else {
-                    icon_path(lucide_gpui::icon!(play))
-                        .size(px(48.0))
-                        .text_color(rgb(0xffffff))
+                    icon_path(action_icon)
+                        .size(px(if cfg!(target_os = "android") { 32. } else { 48. }))
+                        .text_color(foreground)
                         .into_any_element()
                 };
                 let opacity = if loading { 0.20 } else { 0.10 };
@@ -593,6 +671,12 @@ impl HomePageView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |_this, _event, _window, cx| {
+                    #[cfg(target_os = "android")]
+                    {
+                        let _ = &selected_version;
+                        android_versions::activate_selection(cx);
+                    }
+                    #[cfg(not(target_os = "android"))]
                     if let Some(version) = selected_version.clone() {
                         let _ = launcher::start(version, cx);
                     } else {
@@ -609,17 +693,18 @@ impl HomePageView {
         &self,
         is_empty: bool,
         dropdown_factor: f32,
+        foreground: Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let chevron: AnyElement = if is_empty {
             icon_path(lucide_gpui::icon!(download))
                 .size(px(20.0))
-                .text_color(rgb(0xffffff))
+                .text_color(foreground)
                 .into_any_element()
         } else {
             icon_path(lucide_gpui::icon!(chevron_down))
                 .size(px(16.0))
-                .text_color(rgb(0xffffff))
+                .text_color(foreground)
                 .with_stable_sampled_animation(
                     "home-version-chevron-motion",
                     AnimationProperty::rotation(radians(0.0), radians(std::f32::consts::PI)),
@@ -631,7 +716,8 @@ impl HomePageView {
 
         div()
             .id("launch-secondary")
-            .w(px(60.0))
+            .flex_none()
+            .w(px(if cfg!(target_os = "android") { 44. } else { 60. }))
             .h_full()
             .relative()
             .flex()
@@ -647,6 +733,13 @@ impl HomePageView {
                 })
             })
             .active(|style| style.opacity(0.9))
+            .when(is_empty && cfg!(target_os = "android"), |style| {
+                style.on_click(cx.listener(|_this, _event, _window, cx| {
+                    cx.open_url(
+                        "https://play.google.com/store/apps/details?id=com.mojang.minecraftpe",
+                    );
+                }))
+            })
             .when(!is_empty, |style| {
                 style.on_mouse_down(
                     MouseButton::Left,
@@ -759,13 +852,15 @@ impl HomePageView {
         let injections =
             crate::plugins::runtime::render_injections(cx, InjectionSlot::HomeSidebar, Some("/"));
         for injection in injections {
-            panel = panel.child(crate::ui::views::plugin::elements::render_validated_view_tree(
-                &injection.tree,
-                &injection.plugin_id,
-                Some("/"),
-                window,
-                cx,
-            ));
+            panel = panel.child(
+                crate::ui::views::plugin::elements::render_validated_view_tree(
+                    &injection.tree,
+                    &injection.plugin_id,
+                    Some("/"),
+                    window,
+                    cx,
+                ),
+            );
         }
 
         panel.into_any_element()
@@ -788,8 +883,11 @@ fn merged_home_sidebar_layout(registrations: &[PluginInjectionRegistration]) -> 
 #[hook_render]
 impl Render for HomePageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let local_versions = use_versions(self, cx);
-        self.apply_local_versions_snapshot(&local_versions);
+        #[cfg(not(target_os = "android"))]
+        {
+            let local_versions = use_versions(self, cx);
+            self.apply_local_versions_snapshot(&local_versions);
+        }
 
         if !self.active {
             return div().into_any_element();
@@ -807,15 +905,25 @@ impl Render for HomePageView {
         );
         let dropdown_factor = self.sync_dropdown_animation(now);
         let dropdown_visible = self.dropdown_open || self.dropdown_animating;
+        #[cfg(not(target_os = "android"))]
         let i18n = cx.global::<I18n>();
 
-        let initial_versions_loading = self.versions_loading && self.versions.is_empty();
-        let is_empty = self.versions.is_empty() && !initial_versions_loading;
+        #[cfg(not(target_os = "android"))]
+        let (version_count, loading) = (self.versions.len(), self.versions_loading);
+        #[cfg(target_os = "android")]
+        let (version_count, loading) = (
+            android_versions::version_count(cx),
+            android_versions::loading(cx),
+        );
+        let initial_versions_loading = loading && version_count == 0;
+        let is_empty = version_count == 0 && !initial_versions_loading;
+        #[cfg(not(target_os = "android"))]
         let selected_version = self.selected_folder.as_ref().and_then(|folder| {
             self.versions
                 .iter()
                 .find(|version| version.folder.as_ref() == folder.as_ref())
         });
+        #[cfg(not(target_os = "android"))]
         let selected_launch_version = selected_version.map(|version| LaunchVersionDescriptor {
             folder: version.folder.clone().into(),
             name: version.name.clone().into(),
@@ -824,6 +932,7 @@ impl Render for HomePageView {
             path: version.path.clone().into(),
             launch_args: None,
         });
+        #[cfg(not(target_os = "android"))]
         let launch_label = if initial_versions_loading {
             t!("common.loading")
         } else if is_empty {
@@ -831,6 +940,7 @@ impl Render for HomePageView {
         } else {
             t!("Sidebar.launch")
         };
+        #[cfg(not(target_os = "android"))]
         let launch_sub = if initial_versions_loading {
             t!("common.loading")
         } else if is_empty {
@@ -840,18 +950,54 @@ impl Render for HomePageView {
         } else {
             t!("common.all_versions")
         };
+        #[cfg(target_os = "android")]
+        let selected_launch_version = None;
+        #[cfg(target_os = "android")]
+        let selected =
+            android_versions::selected(cx).and_then(|id| android_versions::version(cx, id));
+        #[cfg(target_os = "android")]
+        let launch_label = if initial_versions_loading {
+            t!("common.loading")
+        } else if selected
+            .as_ref()
+            .is_some_and(|r| !r.can_launch)
+        {
+            t!("Sidebar.versions")
+        } else if is_empty {
+            t!("common.no_installed")
+        } else {
+            t!("Android.open_minecraft")
+        };
+        #[cfg(target_os = "android")]
+        let launch_sub = selected
+            .as_ref()
+            .map(|row| {
+                if matches!(row.id, android_versions::Selection::Installed) {
+                    if row.can_launch {
+                        row.version.clone()
+                    } else {
+                        t!("Android.launch_signer_mismatch")
+                    }
+                } else {
+                    row.name.clone()
+                }
+            })
+            .unwrap_or_else(|| t!("Android.get_minecraft"));
+        #[cfg(not(target_os = "android"))]
         if dropdown_visible {
             self.refresh_version_kind_labels(i18n);
         }
 
         let accent = theme_colors.accent;
         let launch_bg = Hsla { a: 1.0, ..accent };
-        let divider = Hsla {
-            h: 0.0,
-            s: 0.0,
-            l: 1.0,
-            a: 0.15,
-        };
+        // Match the desktop launch action's paired theme stops and white content.
+        let launch_foreground: Hsla = rgb(0xffffff).into();
+        let launch_gradient = linear_gradient(
+            135.0,
+            linear_color_stop(launch_bg, 0.0),
+            linear_color_stop(theme_colors.accent_hover, 1.0),
+        );
+        let divider = launch_foreground.opacity(0.15);
         let mut glass_bg_light: Hsla = rgb(0xffffff).into();
         glass_bg_light.a = 0.85;
         let mut glass_bg_dark: Hsla = rgb(0x0f172a).into();
@@ -859,13 +1005,26 @@ impl Render for HomePageView {
         let list_bg = lerp_color(glass_bg_light, glass_bg_dark, theme_k);
         let mut list_border: Hsla = rgb(0xffffff).into();
         list_border.a = 0.10;
-        let launch_bar_height_px = 72.0;
-        let launch_bar_gap_px = 10.0;
-        let launch_bar_bottom_margin_px = 40.0;
-        let launcher_width_px = 288.0;
-        let window_height_px = window.bounds().size.height / px(1.0);
-        let titlebar_reserved_height_px =
-            TITLEBAR_TOP_OFFSET_PX + TITLEBAR_HEIGHT_PX + TITLEBAR_CLEARANCE_PX;
+        let android = cfg!(target_os = "android");
+        #[cfg(target_os = "android")]
+        let extent = crate::android::content_size(window.viewport_size());
+        #[cfg(not(target_os = "android"))]
+        let extent = window.bounds().size;
+        let window_width_px = extent.width / px(1.);
+        let window_height_px = extent.height / px(1.);
+        let launch_bar_height_px = if android { (window_height_px * 0.14).clamp(44., 58.) } else { 72. };
+        let launch_bar_gap_px = if android { (window_height_px * 0.015).clamp(4., 8.) } else { 10. };
+        let launch_bar_bottom_margin_px = if android { (window_height_px * 0.012).clamp(3., 7.) } else { 40. };
+        let launch_bar_right_margin_px = if android { (window_width_px * 0.012).clamp(7., 14.) } else { 40. };
+        let launcher_width_px = if android {
+            (window_width_px * 0.34).clamp(200., 280.)
+                .min((window_width_px - launch_bar_right_margin_px * 2.).max(0.))
+        } else { 288. };
+        let titlebar_reserved_height_px = if android {
+            crate::ui::components::page_shell::chrome_height() / px(1.) + 10.
+        } else {
+            TITLEBAR_TOP_OFFSET_PX + TITLEBAR_HEIGHT_PX + TITLEBAR_CLEARANCE_PX
+        };
         let available_list_h_px = (window_height_px
             - titlebar_reserved_height_px
             - launch_bar_bottom_margin_px
@@ -874,18 +1033,18 @@ impl Render for HomePageView {
             .max(0.0);
         let item_height_px = 60.0;
         let list_padding_px = 12.0;
-        let desired_list_h_px = (self.versions.len() as f32 * item_height_px + list_padding_px)
-            .min(available_list_h_px);
+        let desired_list_h_px =
+            (version_count as f32 * item_height_px + list_padding_px).min(available_list_h_px);
 
         let mut launcher_root = div()
             .absolute()
-            .right(px(40.0))
-            .bottom(px(40.0))
+            .right(px(launch_bar_right_margin_px))
+            .bottom(px(launch_bar_bottom_margin_px))
             .w(px(launcher_width_px))
             .flex()
             .flex_col()
             .items_end()
-            .gap(px(10.0));
+            .gap(px(launch_bar_gap_px));
 
         if !self.versions_loading
             && !self.dropdown_open
@@ -921,16 +1080,22 @@ impl Render for HomePageView {
 
         let launch_bar = div()
             .w_full()
-            .h(px(72.0))
-            .rounded(px(crate::ui::theme::tokens::radius::XL))
+            .h(px(launch_bar_height_px))
+            .rounded(px(if android { crate::ui::theme::tokens::radius::SM } else { crate::ui::theme::tokens::radius::XL }))
             .overflow_hidden()
-            .bg(linear_gradient(
-                135.0,
-                linear_color_stop(launch_bg, 0.0),
-                linear_color_stop(theme_colors.accent_hover, 1.0),
-            ))
+            .when(android, |button| {
+                // Keep an opaque backing if the gradient quad is absent during a transition.
+                button.bg(launch_bg).child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(crate::ui::theme::tokens::radius::SM))
+                        .bg(launch_gradient.clone()),
+                )
+            })
+            .when(!android, |button| button.bg(launch_gradient))
             .child(div().absolute().inset_0())
-            .shadow(vec![
+            .when(!android, |button| button.shadow(vec![
                 BoxShadow {
                     color: Hsla {
                         a: 0.30,
@@ -949,7 +1114,7 @@ impl Render for HomePageView {
                     spread_radius: px(-2.0),
                     offset: point(px(0.0), px(2.0)),
                 },
-            ])
+            ]))
             .child(
                 div()
                     .size_full()
@@ -960,10 +1125,23 @@ impl Render for HomePageView {
                         launch_sub.clone(),
                         selected_launch_version,
                         initial_versions_loading,
+                        if is_empty {
+                            lucide_gpui::icon!(download)
+                        } else {
+                            #[cfg(target_os = "android")]
+                            if selected.as_ref().is_some_and(|entry| !entry.can_launch) {
+                                lucide_gpui::icon!(list)
+                            } else {
+                                lucide_gpui::icon!(play)
+                            }
+                            #[cfg(not(target_os = "android"))]
+                            lucide_gpui::icon!(play)
+                        },
+                        launch_foreground,
                         cx,
                     ))
                     .child(div().w(px(1.0)).h_full().bg(divider))
-                    .child(self.render_launch_secondary(is_empty, dropdown_factor, cx)),
+                    .child(self.render_launch_secondary(is_empty, dropdown_factor, launch_foreground, cx)),
             );
         let launch_bar: AnyElement = if initial_versions_loading {
             launch_bar

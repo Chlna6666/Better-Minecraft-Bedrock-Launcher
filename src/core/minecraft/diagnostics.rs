@@ -293,6 +293,8 @@ impl GameSessionReport {
                 { process_creation_filetime(pid) }
                 #[cfg(target_os = "linux")]
                 { process_creation_ticks(pid) }
+                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                { None }
             },
             compatibility_prefix,
             compatibility_logs,

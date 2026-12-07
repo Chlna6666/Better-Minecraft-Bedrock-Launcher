@@ -62,7 +62,7 @@ pub(crate) use results_state::{
 };
 pub(crate) use share_actions::handle_clipboard_share_paste;
 
-const RESULT_CARD_PITCH_PX: f32 = 84.0;
+const RESULT_CARD_PITCH_PX: f32 = if cfg!(target_os = "android") { 54.0 } else { 84.0 };
 const PAGE_COMMIT_DELAY_MS: u64 = 180;
 const RESULTS_TRANSITION_MS: u64 = 180;
 const RESULT_CARD_STAGGER_MS: u64 = 18;
@@ -141,10 +141,14 @@ impl ResourcePanelView {
         let cache = BoundedImageCache::new(detail_image_cache_config(), cx);
         cx.set_global(GlobalDetailImageCache(cache.clone()));
 
+        let sidebar = cx.new(SidebarView::new);
+        let content = cx.new(|cx| {
+            ContentView::new(cx, #[cfg(target_os = "android")] sidebar.clone())
+        });
         Self {
             focus_handle: cx.focus_handle().tab_stop(true),
-            sidebar: cx.new(SidebarView::new),
-            content: cx.new(ContentView::new),
+            sidebar,
+            content,
             active: false,
         }
     }
@@ -317,12 +321,17 @@ fn content_status(state: &DownloadPageState) -> (u64, bool, bool, bool) {
 pub(crate) struct ContentView {
     _subscriptions: Vec<Subscription>,
     results_list: Entity<ResultsListView>,
+    #[cfg(target_os = "android")]
+    sidebar: Entity<SidebarView>,
     last_status: (u64, bool, bool, bool),
     active: bool,
 }
 
 impl ContentView {
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        cx: &mut Context<Self>,
+        #[cfg(target_os = "android")] sidebar: Entity<SidebarView>,
+    ) -> Self {
         let last_status = content_status(cx.global::<DownloadPageState>());
 
         let subscriptions = vec![
@@ -350,6 +359,8 @@ impl ContentView {
         Self {
             _subscriptions: subscriptions,
             results_list: cx.new(ResultsListView::new),
+            #[cfg(target_os = "android")]
+            sidebar,
             last_status,
             active: false,
         }
@@ -380,7 +391,20 @@ impl Render for ContentView {
             theme.factor(now),
             theme.accent,
         );
-        render_content(window, cx, &colors, &self.results_list, now)
+        let results = render_content(window, cx, &colors, &self.results_list, now);
+        #[cfg(target_os = "android")]
+        let results = {
+            let width = crate::android::content_width();
+            let sidebar_width = (width * 0.22).clamp(px(92.), px(166.));
+            div().size_full().min_h(px(0.)).min_w(px(0.)).flex()
+                .child(
+                    div().w(sidebar_width).min_h(px(0.)).flex_none().flex().flex_col()
+                        .border_r_1().border_color(colors.border.opacity(0.55))
+                        .child(div().flex_1().min_h(px(0.)).child(self.sidebar.clone())),
+                )
+                .child(div().flex_1().min_h(px(0.)).min_w(px(0.)).child(results))
+        };
+        results
     }
 }
 
@@ -847,6 +871,14 @@ fn render_detail_description_panel(
 }
 
 fn render_resource_panel(sidebar: &Entity<SidebarView>, content: &Entity<ContentView>) -> Div {
+    #[cfg(target_os = "android")]
+    {
+        let _ = sidebar;
+        return div().size_full().min_h(px(0.)).min_w(px(0.))
+            .child(content.clone())
+            .on_action(|_: &Paste, _window, cx| handle_clipboard_share_paste(cx));
+    }
+    #[cfg(not(target_os = "android"))]
     let body = div()
         .size_full()
         .flex()
@@ -876,14 +908,15 @@ fn render_resource_panel(sidebar: &Entity<SidebarView>, content: &Entity<Content
                 .child(content.clone().into_any_element()),
         );
 
-    div()
+    #[cfg(not(target_os = "android"))]
+    return div()
         .size_full()
         .relative()
         .flex()
         .min_w(px(0.))
         .min_h(px(0.))
         .child(div().flex_1().min_w(px(0.)).min_h(px(0.)).child(body))
-        .on_action(|_: &Paste, _window, cx| handle_clipboard_share_paste(cx))
+        .on_action(|_: &Paste, _window, cx| handle_clipboard_share_paste(cx));
 }
 
 pub(super) fn render_install_overlay(
@@ -1055,9 +1088,8 @@ fn render_sidebar(
                 ..colors.accent
             };
             div()
-                .w_full()
-                .px(px(12.))
-                .py(px(9.))
+                .when(cfg!(target_os = "android"), |item| item.w_full().flex_none().h(px(34.)).px(px(8.)))
+                .when(!cfg!(target_os = "android"), |item| item.w_full().px(px(12.)).py(px(9.)))
                 .rounded(px(crate::ui::theme::tokens::radius::SM))
                 .bg(bg)
                 .hover(move |s| if active { s } else { s.bg(hover_bg) })
@@ -1089,6 +1121,7 @@ fn render_sidebar(
                 })
         };
 
+    let android = cfg!(target_os = "android");
     let mut content = div().flex().flex_col().gap(px(2.));
     content = content.child(sidebar_item(
         t!("common.all"),
@@ -1105,7 +1138,7 @@ fn render_sidebar(
         }),
     ));
 
-    if root_items.is_empty() && !state.curseforge_loaded && state.curseforge_error.is_none() {
+    if !android && root_items.is_empty() && !state.curseforge_loaded && state.curseforge_error.is_none() {
         use crate::ui::components::skeleton::{skeleton_text, static_block};
         let block = |width, height| {
             static_block(px(width), px(height), px(4.), colors.text_secondary, 0.12)
@@ -1214,6 +1247,21 @@ fn render_sidebar(
     } else {
         None
     };
+
+    if android {
+        return div().size_full().min_w(px(0.)).min_h(px(0.)).flex().flex_col().p(px(4.))
+            .when_some(status, |root, status| root.child(status))
+            .child(div().id("android-cf-category-sidebar").flex_1().min_h(px(0.))
+                .overflow_y_scroll().flex().flex_col().gap(px(2.))
+                .child(content)
+                .when(active_root.is_some(), |root| root
+                    .child(sub_header)
+                    .when(!state.curseforge_sub_collapsed, |root| root.child(sub_list))))
+            .child(div().id("android-cf-clipboard").h(px(34.)).flex_none()
+                .flex().items_center().justify_center().cursor_pointer()
+                .child(themed_icon(lucide_gpui::icon!(clipboard), 16., colors.text_secondary))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| handle_clipboard_share_paste(cx)));
+    }
 
     let share_card = div()
         .rounded(px(crate::ui::theme::tokens::radius::MD))
@@ -1528,24 +1576,22 @@ fn render_content(
             results_list.clone().into_any_element()
         });
 
-    let footer = div()
-        .flex_none()
-        .px(px(16.))
-        .py(px(4.))
-        .bg(Hsla {
-            a: 0.30,
-            ..colors.surface
-        })
-        .child(render_pager(cx, colors));
-
-    div().size_full().min_w(px(0.))
+    let results = div().size_full().min_w(px(0.))
         .flex()
         .flex_col()
         .overflow_hidden()
         .min_h(px(0.))
-        .child(topbar)
-        .child(list)
-        .child(footer)
+        .when(!cfg!(target_os = "android"), |body| body.child(topbar))
+        .child(list);
+    #[cfg(target_os = "android")]
+    let results = results.child(render_pager(cx, colors));
+    #[cfg(not(target_os = "android"))]
+    let results = results.child(
+        div().flex_none().px(px(16.)).py(px(4.))
+            .bg(Hsla { a: 0.30, ..colors.surface })
+            .child(render_pager(cx, colors)),
+    );
+    results
 }
 
 fn render_results_list(
@@ -1626,7 +1672,7 @@ fn render_results_list(
     let handle = UniformListScrollHandle::with_base_handle(results_scroll.clone());
     let scrollbar = Scrollbar::new("cf-results-scrollbar", &results_scroll, colors).transient();
     let list = uniform_list_each("curseforge-results-scroll", row_count, move |index, _, _| {
-        div().w_full().h(px(RESULT_CARD_PITCH_PX)).pb(px(6.)).flex_none().child(
+        div().w_full().h(px(RESULT_CARD_PITCH_PX)).pb(px(if cfg!(target_os = "android") { 0. } else { 6. })).flex_none().child(
             render_result_card(
                 &row_colors, &i18n, &props[index], &result_logo_cache,
                 default_install_target.clone(), true, results_transition_at, frame_now, index,
@@ -1652,7 +1698,7 @@ fn render_results_list(
             cx.stop_propagation();
         }
     });
-    let content = div().size_full().px(px(12.)).flex()
+    let content = div().size_full().px(px(if cfg!(target_os = "android") { 2. } else { 12. })).flex()
         .child(div().flex_1().min_w(px(0.)).h_full().child(list))
         .child(scrollbar);
 
@@ -1741,16 +1787,15 @@ fn render_result_card(
         .id(("curseforge-result-card", result_element_id))
         .w_full()
         .min_w(px(0.))
-        .h(px(78.))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .bg(card_bg)
-        .border_1()
-        .border_color(Hsla {
-            a: 0.10,
-            ..colors.border
+        .when(cfg!(target_os = "android"), |row| {
+            row.h(px(RESULT_CARD_PITCH_PX)).border_b_1().border_color(colors.border.opacity(0.35))
+        })
+        .when(!cfg!(target_os = "android"), |card| {
+            card.h(px(78.)).rounded(px(crate::ui::theme::tokens::radius::SM)).bg(card_bg)
+                .border_1().border_color(Hsla { a: 0.10, ..colors.border })
         })
         .hover(move |s| s.bg(card_hover_bg))
-        .active(|s| s.scale(0.97))
+        .when(!cfg!(target_os = "android"), |card| card.active(|s| s.scale(0.97)))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, {
             let mod_id = props.mod_id;
@@ -1759,7 +1804,7 @@ fn render_result_card(
             }
         })
         .px(px(12.))
-        .py(px(9.))
+        .py(px(if cfg!(target_os = "android") { 2. } else { 9. }))
         .flex()
         .items_center()
         .gap(px(10.))
@@ -1844,7 +1889,8 @@ fn render_result_card(
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .line_height(relative(1.35))
-                                .child(props.summary.clone()),
+                                .child(props.summary.clone())
+                                .when(cfg!(target_os = "android"), |row| row.text_ellipsis()),
                         )
                         .when(is_heavy_card, |this| {
                             this.child({
@@ -1914,10 +1960,10 @@ fn render_result_card(
         )
         .child(
             div()
-                .w(px(92.))
+                .w(px(if cfg!(target_os = "android") { 68. } else { 92. }))
                 .flex_none()
                 .flex_shrink_0()
-                .h(px(30.))
+                .h(px(if cfg!(target_os = "android") { 34. } else { 30. }))
                 .rounded(px(crate::ui::theme::tokens::radius::SM))
                 .bg(Hsla {
                     a: 0.18,
@@ -2131,6 +2177,22 @@ fn render_pager(cx: &mut App, colors: &ThemeColors) -> Div {
                 }
             })
     };
+
+    if cfg!(target_os = "android") {
+        return div()
+            .w_full()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .border_t_1()
+            .border_color(colors.border.opacity(0.55))
+            .bg(colors.bg)
+            .child(nav_btn(lucide_gpui::icon!(chevron_left), prev_target))
+            .child(div().flex_none().text_size(px(11.)).child(format!("{} / {}", page_index + 1, total_pages)))
+            .child(nav_btn(lucide_gpui::icon!(chevron_right), next_target));
+    }
 
     let page_btn = |label: SharedString, active: bool, page: usize| {
         div()

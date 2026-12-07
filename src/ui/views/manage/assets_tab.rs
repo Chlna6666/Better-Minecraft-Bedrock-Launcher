@@ -1035,17 +1035,7 @@ pub(super) fn render_asset_row(
     let select_only_key = asset.key.clone();
     let action_key = asset.key.clone();
     let asset_for_folder = asset.open_path.clone();
-    let row_background = if is_selected {
-        Hsla {
-            a: 0.12,
-            ..colors.accent
-        }
-    } else {
-        Hsla {
-            a: 0.55,
-            ..colors.surface
-        }
-    };
+    let row_background = super::layout::asset_row_background(colors, is_selected);
     let thumbnail_background = colors.surface.blend(row_background).alpha(1.0);
 
     let leading = if render_heavy {
@@ -1063,27 +1053,7 @@ pub(super) fn render_asset_row(
                 state::ManageAssetKind::Map => lucide_gpui::icon!(map),
             };
 
-            div()
-                .w(px(32.))
-                .h(px(32.))
-                .rounded(px(MANAGE_LIST_THUMBNAIL_RADIUS_PX))
-                .bg(Hsla {
-                    a: 0.10,
-                    ..colors.surface
-                })
-                .border_1()
-                .border_color(colors.border)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    svg()
-                        .path(icon)
-                        .w(px(16.))
-                        .h(px(16.))
-                        .text_color(colors.text_secondary),
-                )
-                .into_any_element()
+            super::layout::asset_row_icon(colors, icon)
         },
         |icon_path| {
             let icon = match asset.kind {
@@ -1251,30 +1221,9 @@ pub(super) fn render_asset_row(
         }
     };
 
-    div()
-        .id(SharedString::from(format!(
-            "manage-asset-row-{}",
-            asset.key
-        )))
-        .w_full()
-        .h(px(MANAGE_ASSET_ROW_HEIGHT_PX))
-        .flex_none()
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1()
-        .border_color(if is_selected {
-            Hsla {
-                a: 0.55,
-                ..colors.accent
-            }
-        } else {
-            Hsla {
-                a: 0.16,
-                ..colors.border
-            }
-        })
-        .bg(row_background)
-        .px(px(10.))
-        .py(px(8.))
+    super::layout::asset_row_frame(
+        colors, SharedString::from(format!("manage-asset-row-{}", asset.key)), is_selected, row_background,
+    )
         .child(
             div()
                 .flex()

@@ -88,13 +88,12 @@ impl View {
         if self.image_generator_busy() {
             return;
         }
-        if let Some(path) = pick_file_path(
-            None,
-            t!("MapViewer.generator.image_generator.image_filter_name").as_ref(),
-            &["png", "jpg", "jpeg", "tga", "webp"],
-        ) {
-            self.set_image_generator_source(PathBuf::from(path), cx);
-        }
+        with_file(t!("MapViewer.generator.image_generator.image_filter_name").as_ref(),
+            &["png", "jpg", "jpeg", "tga", "webp"], cx, |this, path, cx| {
+            if let Some(path) = path {
+                this.set_image_generator_source(path, cx);
+            }
+        });
     }
 
     /// Shared by the file picker and the external file-drop workflow.
@@ -306,7 +305,7 @@ impl View {
                 .unwrap_or("image")
         );
         let Some(path) =
-            pick_save_path("Bedrock Structure", &["mcstructure"], &default_name)
+            pick_save_path("Bedrock Structure", &["mcstructure"], &default_name, cx)
         else {
             return;
         };

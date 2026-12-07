@@ -7,7 +7,7 @@ use crate::ui::views::settings::common::{
     option_row_shell, value_box, snapshot_from_state, spawn_persist_settings,
 };
 use crate::ui::views::settings::state::SettingsPageState;
-use crate::utils::file_picker::pick_font_path;
+use crate::utils::file_picker;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::rc::Rc;
@@ -85,25 +85,17 @@ fn local_font_row(
                 action_button(colors, button_label, true).on_mouse_up(
                     MouseButton::Left,
                     move |_, window, cx| {
-                        window.defer(cx, |_window, cx| {
+                        window.defer(cx, |window, cx| {
+                            if !cx.global::<SettingsPageState>().loaded {
+                                return;
+                            }
+                            let Some(selection) = file_picker::prompt_for_file(Some(window), "Font", &["ttf", "otf", "ttc"], cx) else { return };
                             cx.spawn(async move |cx| {
-                                let settings_loaded = cx
-                                    .read_global(|state: &SettingsPageState, _cx| state.loaded)
-                                    .unwrap_or(false);
-                                if !settings_loaded {
-                                    warn!(
-                                        "skip picking font before settings page finishes loading"
-                                    );
-                                    return;
-                                }
-
-                                let selected =
-                                    crate::tasks::runtime::blocking::run_io(pick_font_path).await;
-                                let path = match selected {
-                                    Ok(Some(path)) => path,
+                                let path = match selection.await {
+                                    Ok(Some(path)) => path.to_string_lossy().into_owned(),
                                     Ok(None) => return,
                                     Err(error) => {
-                                        warn!("pick font join error: {error}");
+                                        let _ = cx.update(|cx| file_picker::report_failure(cx, error));
                                         return;
                                     }
                                 };

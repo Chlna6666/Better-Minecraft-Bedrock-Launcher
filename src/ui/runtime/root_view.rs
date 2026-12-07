@@ -15,7 +15,7 @@ pub struct RootView {
 impl RootView {
     pub fn new(view: impl Into<AnyView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let window_id = window.window_handle().window_id().as_u64();
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
         let subscriptions = {
             cx.default_global::<crate::ui::onboarding::state::OnboardingTourState>();
             let mut main_window_id = cx
@@ -168,7 +168,7 @@ impl RootView {
 
             subscriptions
         };
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
         let subscriptions = Vec::new();
 
         Self {
@@ -183,7 +183,7 @@ impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut root = div().size_full().child(self.view.clone());
 
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "android"))]
         {
             let current_window_id = window.window_handle().window_id().as_u64();
             let main_window_id = cx
@@ -209,6 +209,9 @@ impl Render for RootView {
                     && runtime.status
                         == crate::ui::state::linux_runtime::LinuxRuntimeStatus::Installing
             };
+
+            #[cfg(target_os = "android")]
+            let platform_blocker_visible = false;
 
             if !agreement_visible
                 && !platform_blocker_visible

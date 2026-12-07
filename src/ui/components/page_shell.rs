@@ -10,6 +10,7 @@
 
 use crate::ui::theme::ThemeColors;
 use crate::ui::theme::tokens::{font, radius};
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     BoxShadow, Div, Hsla, IntoElement, ParentElement, Pixels, SharedString, Styled, div,
     linear_color_stop, linear_gradient, point, px, rgb,
@@ -49,13 +50,33 @@ pub fn card_shadow() -> Vec<BoxShadow> {
     }]
 }
 
+pub(crate) fn compact_ui() -> bool {
+    #[cfg(target_os = "android")]
+    { crate::android::compact_height() }
+    #[cfg(not(target_os = "android"))]
+    { false }
+}
+
+pub(crate) fn chrome_height() -> Pixels {
+    if compact_ui() { px(48.) } else { px(60.) }
+}
+
+pub(crate) fn page_insets() -> gpui::Edges<Pixels> {
+    if cfg!(target_os = "android") {
+        gpui::Edges { top: chrome_height(), right: px(0.), bottom: px(0.), left: px(0.) }
+    } else {
+        gpui::Edges { top: PAGE_INSET_TOP, right: PAGE_INSET_X, bottom: PAGE_INSET_BOTTOM, left: PAGE_INSET_X }
+    }
+}
+
 pub fn page_frame(content: impl IntoElement) -> Div {
+    let insets = page_insets();
     div()
         .absolute()
-        .left(PAGE_INSET_X)
-        .right(PAGE_INSET_X)
-        .top(PAGE_INSET_TOP)
-        .bottom(PAGE_INSET_BOTTOM)
+        .left(insets.left)
+        .right(insets.right)
+        .top(insets.top)
+        .bottom(insets.bottom)
         .flex()
         .min_h(px(0.))
         .min_w(px(0.))
@@ -83,6 +104,9 @@ pub fn split_sidebar_panel(colors: &ThemeColors) -> Div {
 /// 页面级玻璃容器：所有路由页的最外层表面统一用它。
 /// 自带顶部主色渐变与高光细线，保证各页“开屏质感”一致。
 pub fn page_panel(colors: &ThemeColors) -> Div {
+    if cfg!(target_os = "android") {
+        return div().relative().overflow_hidden();
+    }
     div()
         .relative()
         .rounded(px(radius::LG))
@@ -96,30 +120,19 @@ pub fn page_panel(colors: &ThemeColors) -> Div {
             a: 0.90,
             ..colors.settings_panel_bg
         })
-        .shadow(panel_shadow())
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(px(radius::LG))
-                .bg(linear_gradient(
-                    180.0,
-                    linear_color_stop(
-                        Hsla {
-                            a: 0.12,
-                            ..colors.accent
-                        },
-                        0.0,
-                    ),
-                    linear_color_stop(
-                        Hsla {
-                            a: 0.02,
-                            ..colors.surface
-                        },
-                        1.0,
-                    ),
-                )),
-        )
+        .when(!cfg!(target_os = "android"), |panel| {
+            panel.shadow(panel_shadow()).child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(radius::LG))
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(Hsla { a: 0.12, ..colors.accent }, 0.0),
+                        linear_color_stop(Hsla { a: 0.02, ..colors.surface }, 1.0),
+                    )),
+            )
+        })
         .child(
             div()
                 .absolute()
@@ -164,7 +177,7 @@ pub fn glass_card(colors: &ThemeColors) -> Div {
             a: 0.72,
             ..colors.surface
         })
-        .shadow(card_shadow())
+        .when(!cfg!(target_os = "android"), |card| card.shadow(card_shadow()))
 }
 
 /// 卡片内井面：列表容器、日志区、输入组等低一层的表面。

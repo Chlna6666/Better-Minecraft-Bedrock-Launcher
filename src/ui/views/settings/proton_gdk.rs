@@ -533,7 +533,7 @@ fn start_latest_install(cx: &mut App) {
 }
 
 fn register_local_runner(window: &Window, cx: &mut App) {
-    let Some(folder) = crate::utils::file_picker::pick_directory_path(window) else {
+    let Some(folder) = crate::utils::file_picker::pick_directory_path(window, cx) else {
         return;
     };
     let root = std::path::PathBuf::from(folder);

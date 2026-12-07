@@ -60,6 +60,8 @@ pub fn render(
     );
     let card_w = (window_width - px(40.)).max(px(360.)).min(px(560.));
     let card_h = px(((window_height / px(1.)) * 0.82).clamp(420.0, 700.0));
+    #[cfg(target_os = "android")]
+    let (card_w, card_h) = (card_w.min((window_width - px(16.)).max(px(0.))), card_h.min((window_height - px(16.)).max(px(0.))));
     let content = render_document(markdown_document.as_ref(), &colors, theme_factor > 0.5);
     let overlay_bg = hsla(0., 0., 0.12, 0.30);
 

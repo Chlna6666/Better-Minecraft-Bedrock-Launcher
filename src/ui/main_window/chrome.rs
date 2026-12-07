@@ -3,7 +3,9 @@ pub(super) mod auth;
 use crate::ui::navigation::{self, AppRoute, RouteTarget};
 use crate::ui::state::theme::ThemeState;
 use crate::ui::state::update::UpdateState;
-use crate::ui::theme::{ThemeColors, glass_backdrop_blur_style};
+use crate::ui::theme::ThemeColors;
+#[cfg(not(target_os = "android"))]
+use crate::ui::theme::glass_backdrop_blur_style;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::time::Instant;
@@ -409,19 +411,22 @@ pub(super) fn render_shell(
         .top(px(0.))
         .left(px(0.))
         .right(px(0.))
-        .h(px(60.))
-        .bg(colors
-            .surface
-            .opacity(if glass_effect_enabled { 0.78 } else { 1.0 }))
+        .h(crate::ui::components::page_shell::chrome_height());
+    #[cfg(not(target_os = "android"))]
+    let topbar = topbar
+        .bg(colors.surface.opacity(if glass_effect_enabled { 0.78 } else { 1.0 }))
         .when(glass_effect_enabled, |element| {
             element.background_blur(glass_backdrop_blur_style())
         })
         .border_b_1()
-        .border_color(colors.border.opacity(0.55))
+        .border_color(colors.border.opacity(0.55));
+    #[cfg(target_os = "android")]
+    let _ = (colors, glass_effect_enabled);
+    let topbar = topbar
         .when(cfg!(target_os = "windows"), |element| {
             element.window_control_area(WindowControlArea::Drag)
         })
-        .when(!cfg!(target_os = "windows"), |element| {
+        .when(cfg!(target_os = "linux"), |element| {
             element
                 .on_mouse_down(MouseButton::Left, titlebar_mouse_down)
                 .on_mouse_move(titlebar_mouse_move)
@@ -457,6 +462,19 @@ pub(super) fn render_shell(
         .child(topbar)
         .child(auth)
         .into_any_element()
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn edge_surface(colors: &ThemeColors, safe_top: Pixels, translucent: bool) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .h(safe_top + crate::ui::components::page_shell::chrome_height())
+        .bg(colors.surface.opacity(if translucent { 0.94 } else { 1. }))
+        .border_b_1()
+        .border_color(colors.border.opacity(0.38))
 }
 
 #[cfg(test)]

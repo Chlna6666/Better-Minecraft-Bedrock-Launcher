@@ -190,7 +190,7 @@ fn start_export(window: &mut Window, cx: &mut App) {
         return;
     }
 
-    let Some(destination) = crate::utils::file_picker::pick_directory_path(window) else {
+    let Some(destination) = crate::utils::file_picker::pick_directory_path(window, cx) else {
         return;
     };
     let destination = PathBuf::from(destination);

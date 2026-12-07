@@ -24,11 +24,27 @@ pub enum OnboardingScene {
 impl OnboardingScene {
     #[cfg(target_os = "linux")]
     pub const COUNT: usize = 13;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(not(target_os = "linux"), not(target_os = "android")))]
     pub const COUNT: usize = 12;
+    #[cfg(target_os = "android")]
+    pub const COUNT: usize = 10;
 
     #[must_use]
     pub const fn index(self) -> usize {
+        if cfg!(target_os = "android") {
+            return match self {
+                Self::Welcome => 1,
+                Self::DownloadNavigation | Self::GameDownload => 2,
+                Self::ResourcePackDownload => 3,
+                Self::ModDownload | Self::ImportPackage => 4,
+                Self::TasksOverview => 5,
+                Self::ManageOverview => 6,
+                Self::ManageContent => 7,
+                Self::SettingsOverview => 8,
+                Self::ToolsOverview => 9,
+                Self::PlatformSetup | Self::Finish => 10,
+            };
+        }
         match self {
             Self::Welcome => 1,
             Self::DownloadNavigation => 2,
@@ -59,9 +75,11 @@ impl OnboardingScene {
     pub const fn next(self) -> Self {
         match self {
             Self::Welcome => Self::DownloadNavigation,
+            Self::DownloadNavigation if cfg!(target_os = "android") => Self::ResourcePackDownload,
             Self::DownloadNavigation => Self::GameDownload,
             Self::GameDownload => Self::ResourcePackDownload,
             Self::ResourcePackDownload => Self::ModDownload,
+            Self::ModDownload if cfg!(target_os = "android") => Self::TasksOverview,
             Self::ModDownload => Self::ImportPackage,
             Self::ImportPackage => Self::TasksOverview,
             Self::TasksOverview => Self::ManageOverview,
@@ -89,9 +107,11 @@ impl OnboardingScene {
             Self::Welcome => Self::Welcome,
             Self::DownloadNavigation => Self::Welcome,
             Self::GameDownload => Self::DownloadNavigation,
+            Self::ResourcePackDownload if cfg!(target_os = "android") => Self::DownloadNavigation,
             Self::ResourcePackDownload => Self::GameDownload,
             Self::ModDownload => Self::ResourcePackDownload,
             Self::ImportPackage => Self::ModDownload,
+            Self::TasksOverview if cfg!(target_os = "android") => Self::ModDownload,
             Self::TasksOverview => Self::ImportPackage,
             Self::ManageOverview => Self::TasksOverview,
             Self::ManageContent => Self::ManageOverview,

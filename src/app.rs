@@ -258,7 +258,24 @@ fn configure_platform_identity() {
 #[cfg(not(windows))]
 fn configure_platform_identity() {}
 
+#[cfg(not(target_os = "android"))]
 pub(crate) fn run(bootstrap: AppBootstrap) -> Result<()> {
+    let (app, launch) = application(bootstrap)?;
+    app.run(launch);
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn run_android(bootstrap: AppBootstrap) -> Result<Application> {
+    let (app, launch) = application(bootstrap)?;
+    app.run_on_android(move |cx| {
+        crate::android::bind_ui_context(cx.to_async());
+        launch(cx);
+    });
+    Ok(app)
+}
+
+fn application(bootstrap: AppBootstrap) -> Result<(Application, impl FnOnce(&mut App) + 'static)> {
     configure_platform_identity();
     let io_handle = crate::tasks::runtime::io_handle().map_err(anyhow::Error::msg)?;
 
@@ -360,13 +377,11 @@ pub(crate) fn run(bootstrap: AppBootstrap) -> Result<()> {
     };
 
     // Native events and GPUI run on the HWND-owning thread. RenderOwner is independent.
-    gpui_platform::application_with_renderer_options(renderer_options)
+    let app = gpui_platform::application_with_renderer_options(renderer_options)
         .with_image_pipeline_config(image_pipeline)
         .with_platform_default_font(default_font)
-        .with_assets(crate::assets::asset_source::AppAssets)
-        .run(launch);
-
-    Ok(())
+        .with_assets(crate::assets::asset_source::AppAssets);
+    Ok((app, launch))
 }
 
 fn start_domain_event_bridges(cx: &mut App) {
@@ -406,6 +421,8 @@ fn configure_runtime(cx: &mut App, launch_mode: &LaunchMode) {
     crate::ui::window::map_viewer::init(cx);
     if launch_mode.is_main() {
         crate::ui::views::download::init(cx);
+        #[cfg(target_os = "android")]
+        cx.set_global(crate::ui::views::manage::android_packages::State::default());
         install_http_client(cx);
     }
 }
@@ -426,10 +443,15 @@ fn build_state(cx: &mut App, bootstrap: &AppBootstrap) {
         );
     }
 
-    cx.default_global::<I18n>();
-    let global_i18n = cx.global::<I18n>().clone();
-    if global_i18n.register_global().is_err() {
-        panic!("application I18n must be registered once");
+    #[cfg(target_os = "android")]
+    cx.set_global(I18n::reuse_for_activity());
+    #[cfg(not(target_os = "android"))]
+    {
+        cx.default_global::<I18n>();
+        let global_i18n = cx.global::<I18n>().clone();
+        if global_i18n.register_global().is_err() {
+            panic!("application I18n must be registered once");
+        }
     }
     cx.default_global::<LanguageController>();
     cx.default_global::<crate::ui::state::navigation::NavState>();
@@ -450,7 +472,6 @@ fn build_state(cx: &mut App, bootstrap: &AppBootstrap) {
     cx.default_global::<crate::ui::onboarding::state::OnboardingTourState>();
     cx.default_global::<crate::ui::state::diagnostics::DiagnosticsState>();
     cx.default_global::<crate::ui::state::game_diagnostics::GameDiagnosticsState>();
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     cx.default_global::<crate::ui::state::bedrock_auth::BedrockAuthState>();
     cx.default_global::<crate::ui::main_window::AppChromeState>();
     cx.default_global::<crate::ui::components::toast::ToastState>();
@@ -941,6 +962,7 @@ fn register_lifecycle(cx: &mut App) {
                 warn!(?error, "failed to mark clean shutdown");
             }
             cx.quit();
+            #[cfg(not(target_os = "android"))]
             force_exit_after_delay(Duration::from_millis(1500));
         }
     });

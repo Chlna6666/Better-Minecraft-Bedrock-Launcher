@@ -1,17 +1,17 @@
 #[cfg(target_os = "windows")]
 mod windows;
-#[cfg(target_os = "linux")]
-mod linux;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod portable;
 
 #[cfg(target_os = "windows")]
 pub use windows::*;
-#[cfg(target_os = "linux")]
-pub use linux::*;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use portable::*;
 
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{resume_after_uwp_check, snapshot_changed};
-#[cfg(target_os = "linux")]
-pub(crate) use linux::snapshot_changed;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) use portable::snapshot_changed;
 
 impl From<&crate::core::version::launch_versions::LaunchVersionEntry> for LaunchVersionDescriptor {
     fn from(version: &crate::core::version::launch_versions::LaunchVersionEntry) -> Self {

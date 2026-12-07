@@ -326,9 +326,10 @@ fn observed_focus(state: &OnboardingTourState, width: f32, height: f32) -> Optio
 }
 
 fn fallback_focus(scene: OnboardingScene, width: f32, height: f32) -> Option<RectF> {
-    let page_x = crate::ui::components::page_shell::PAGE_INSET_X / px(1.0);
-    let page_y = crate::ui::components::page_shell::PAGE_INSET_TOP / px(1.0);
-    let page_bottom = crate::ui::components::page_shell::PAGE_INSET_BOTTOM / px(1.0);
+    let insets = crate::ui::components::page_shell::page_insets();
+    let page_x = insets.left / px(1.0);
+    let page_y = insets.top / px(1.0);
+    let page_bottom = insets.bottom / px(1.0);
     let sidebar_w = crate::ui::components::page_shell::SPLIT_PAGE_SIDEBAR_WIDTH / px(1.0);
     let page_w = (width - page_x * 2.0).max(240.0);
     let page_h = (height - page_y - page_bottom).max(220.0);
@@ -642,17 +643,17 @@ fn render_download_navigation(colors: &ThemeColors, _i18n: &I18n) -> AnyElement 
             colors,
             t!("Onboarding.download.highlight_types"),
         ))
-        .child(feature(
+        .when(!cfg!(target_os = "android"), |panel| panel.child(feature(
             colors,
             lucide_gpui::icon!(box),
             t!("Onboarding.common.game"),
             t!("Onboarding.download.game_detail"),
-        ))
+        )))
         .child(feature(
             colors,
             lucide_gpui::icon!(package),
             t!("Onboarding.common.resource_pack"),
-            t!("Onboarding.download.resource_detail"),
+            if cfg!(target_os = "android") { t!("Android.browse_content") } else { t!("Onboarding.download.resource_detail") },
         ))
         .child(feature(
             colors,
@@ -1165,6 +1166,10 @@ fn scene_header(
             t!("Onboarding.header.tools_detail"),
         ),
         OnboardingScene::PlatformSetup => {
+            #[cfg(target_os = "android")]
+            {
+                (lucide_gpui::icon!(circle_check), t!("Onboarding.header.finish"), t!("Onboarding.header.finish_detail"))
+            }
             #[cfg(target_os = "windows")]
             {
                 (
@@ -1196,9 +1201,10 @@ fn render_tasks_demo_layer(
     colors: &ThemeColors,
     _i18n: &I18n,
 ) -> AnyElement {
-    let page_x = crate::ui::components::page_shell::PAGE_INSET_X / px(1.0);
-    let page_y = crate::ui::components::page_shell::PAGE_INSET_TOP / px(1.0);
-    let page_bottom = crate::ui::components::page_shell::PAGE_INSET_BOTTOM / px(1.0);
+    let insets = crate::ui::components::page_shell::page_insets();
+    let page_x = insets.left / px(1.0);
+    let page_y = insets.top / px(1.0);
+    let page_bottom = insets.bottom / px(1.0);
     let page_w = (width - page_x * 2.0).max(420.0);
     let page_h = (height - page_y - page_bottom).max(320.0);
 
@@ -1356,9 +1362,10 @@ fn render_manage_demo_layer(
     colors: &ThemeColors,
     i18n: &I18n,
 ) -> AnyElement {
-    let page_x = crate::ui::components::page_shell::PAGE_INSET_X / px(1.0);
-    let page_y = crate::ui::components::page_shell::PAGE_INSET_TOP / px(1.0);
-    let page_bottom = crate::ui::components::page_shell::PAGE_INSET_BOTTOM / px(1.0);
+    let insets = crate::ui::components::page_shell::page_insets();
+    let page_x = insets.left / px(1.0);
+    let page_y = insets.top / px(1.0);
+    let page_bottom = insets.bottom / px(1.0);
     let sidebar_w = crate::ui::components::page_shell::SPLIT_PAGE_SIDEBAR_WIDTH / px(1.0);
     let full_h = (height - page_y - page_bottom).max(320.0);
     let content_x = page_x + sidebar_w + 12.0;

@@ -16,6 +16,10 @@ pub(super) enum Action {
     CopyCode,
     CopyLink,
     OpenLink,
+    #[cfg(target_os = "android")]
+    OpenPlayGames,
+    #[cfg(target_os = "android")]
+    PlayGamesHelp,
 }
 
 pub(super) fn button(
@@ -29,6 +33,9 @@ pub(super) fn button(
     let hover = colors.text_primary.opacity(0.06);
     let accent = colors.accent;
     let reduced_motion = state.reduced_motion;
+    // Android taps can leave the pointer hover state active after the panel opens.
+    // Keep the header avatar bare without changing account actions inside the panel.
+    let bare_avatar = cfg!(target_os = "android") && matches!(&action, Action::Toggle { .. });
     let panel_focus = state.panel_focus.clone();
     let button = div()
         .id(id)
@@ -45,8 +52,11 @@ pub(super) fn button(
     button
         .cursor_pointer()
         .tab_index(0)
-        .hover(move |style| style.bg(hover))
-        .focus(move |style| style.bg(accent.opacity(0.16)))
+        .when(!bare_avatar, |button| {
+            button
+                .hover(move |style| style.bg(hover))
+                .focus(move |style| style.bg(accent.opacity(0.16)))
+        })
         .active(move |style| {
             let style = style.opacity(0.8);
             if reduced_motion {
@@ -102,8 +112,34 @@ impl Action {
             }
             Self::CancelLogin => crate::core::bedrock_auth::cancel_login(),
             Self::CopyCode | Self::CopyLink | Self::OpenLink => self.link_action(cx),
+            #[cfg(target_os = "android")]
+            Self::OpenPlayGames => Self::open_play_games(cx),
+            #[cfg(target_os = "android")]
+            Self::PlayGamesHelp => cx.open_url("https://support.google.com/googleplay/answer/14641155?hl=zh-Hans"),
             _ => self.account_action(cx),
         }
+    }
+
+    #[cfg(target_os = "android")]
+    fn open_play_games(cx: &mut App) {
+        let job = cx.background_executor().spawn(async {
+            crate::android::packages::open_play_games()
+        });
+        cx.spawn(async move |cx| {
+            let result = job.await;
+            let _ = cx.update(|cx| {
+                cx.update_global(|state: &mut BedrockAuthState, _| {
+                    state.feedback = match result {
+                        Ok(true) => None,
+                        Ok(false) => Some(t!("Android.play_games_unavailable").to_string()),
+                        Err(error) => {
+                            tracing::warn!(%error, "Could not open Android Play Games");
+                            Some(t!("Android.play_games_unavailable").to_string())
+                        }
+                    };
+                });
+            });
+        }).detach();
     }
 
     fn link_action(&self, cx: &mut App) {
@@ -146,10 +182,14 @@ impl Action {
             Self::Login => crate::core::bedrock_auth::start_login(),
             Self::Switch(id) => crate::core::bedrock_auth::switch_account(id.clone()),
             Self::Delete(id) => crate::core::bedrock_auth::remove_account(id.clone()),
-            Self::Retry => state.snapshot.active_account_id.clone().map_or_else(
-                crate::core::bedrock_auth::start_login,
-                crate::core::bedrock_auth::switch_account,
-            ),
+            Self::Retry => state
+                .snapshot
+                .retry_account()
+                .map(str::to_owned)
+                .map_or_else(
+                    crate::core::bedrock_auth::start_login,
+                    crate::core::bedrock_auth::switch_account,
+                ),
             _ => return,
         };
         cx.update_global(|state: &mut BedrockAuthState, _| {

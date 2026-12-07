@@ -34,7 +34,7 @@ impl ManagePageView {
         window.defer(cx, move |_window, cx| {
             let default_file_name = format!("{}.mcworld", asset.display_name);
             let Some(target) =
-                pick_save_path("Minecraft World", &["mcworld"], &default_file_name)
+                pick_save_path("Minecraft World", &["mcworld"], &default_file_name, cx)
             else {
                 return;
             };

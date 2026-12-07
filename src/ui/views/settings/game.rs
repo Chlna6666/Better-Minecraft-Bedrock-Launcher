@@ -15,6 +15,26 @@ pub(super) fn render_game_tab(
 ) -> Div {
     let section = t!("Settings.tabs.game");
 
+    if cfg!(target_os = "android") {
+        return div().flex().flex_col().gap(px(10.))
+            .child(tab_title(colors, section))
+            .child(div().px(px(10.)).text_color(colors.text_secondary)
+                .child(t!("Android.launcher_account_scope")))
+            .child(div().px(px(10.)).text_color(colors.text_secondary)
+                .child(t!("Android.instance_runtime_unavailable")))
+            .child(
+                div().id("android-settings-game-accounts").p(px(10.))
+                    .rounded(px(8.)).bg(colors.accent.opacity(0.12))
+                    .text_color(colors.text_primary).cursor_pointer()
+                    .child(t!("Auth.add_microsoft_account"))
+                    .on_click(|_, _, cx| {
+                        cx.update_global(|auth: &mut crate::ui::state::bedrock_auth::BedrockAuthState, _| {
+                            if !auth.dialog_open { auth.toggle_dialog(); }
+                        });
+                    }),
+            );
+    }
+
     let display_mode_options = vec![
         DropdownOption::from(t!("GameSettings.visibility.minimize")),
         DropdownOption::from(t!("GameSettings.visibility.close")),

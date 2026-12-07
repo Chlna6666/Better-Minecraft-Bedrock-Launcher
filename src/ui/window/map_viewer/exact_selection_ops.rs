@@ -225,6 +225,7 @@ impl View {
             "3D Model (OBJ / glTF / GLB)",
             &["obj", "gltf", "glb"],
             &default_file_name,
+            cx,
         ) else {
             self.status = t!("MapViewer.core.exact_selection_ops.model_export_cancelled");
             cx.notify();

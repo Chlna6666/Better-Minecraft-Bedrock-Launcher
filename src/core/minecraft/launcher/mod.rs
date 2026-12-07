@@ -13,5 +13,7 @@ pub mod preflight;
 pub mod start;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod task;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) use task::start_launch_task_observed;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use task::{LaunchRequest, start_launch_task};

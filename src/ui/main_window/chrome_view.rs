@@ -103,20 +103,22 @@ impl Render for AppChromeView {
         if theme_animating {
             crate::ui::animation::request_layout_frame(window);
         }
+        let compact_android = cfg!(target_os = "android") && content_width(window) < px(640.);
         chrome::render_shell(
             &colors,
             self.glass_effect_enabled,
             div()
-                .w(px(300.))
-                .h(px(60.))
+                .w(if compact_android { px(0.) } else { px(300.) })
+                .overflow_hidden()
+                .h(crate::ui::components::page_shell::chrome_height())
                 .flex_none()
-                .child(self.brand.clone())
+                .when(!compact_android, |div| div.child(self.brand.clone()))
                 .into_any_element(),
             div()
                 .w(px(124.))
-                .h(px(60.))
+                .h(crate::ui::components::page_shell::chrome_height())
                 .flex_none()
-                .child(self.controls.clone())
+                .when(!cfg!(target_os = "android"), |div| div.child(self.controls.clone()))
                 .into_any_element(),
             div().size_full().child(self.nav.clone()).into_any_element(),
             div()
@@ -227,7 +229,7 @@ impl NavChromeView {
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
                 this.sync_minimized_pill(window, cx);
-                let width = window.bounds().size.width / px(1.0);
+                let width = content_width(window) / px(1.0);
                 let now = window.animation_time();
                 let resizing = window.is_live_resizing();
                 let nav = cx.global::<NavState>();
@@ -254,7 +256,7 @@ impl NavChromeView {
                 this.sync_minimized_pill(window, cx);
             }),
         ];
-        let show_labels = window.bounds().size.width >= px(NAV_LABEL_BREAKPOINT);
+        let show_labels = content_width(window) >= px(NAV_LABEL_BREAKPOINT);
         cx.update_global(|state: &mut NavState, _| {
             state.set_labels_target_immediate(show_labels);
         });
@@ -335,7 +337,7 @@ impl Render for NavChromeView {
             "chrome view render"
         );
         let state = chrome::NavRenderState {
-            window_width: window.bounds().size.width,
+            window_width: content_width(window),
             visual_active_index: nav.visual_active_index(),
             pill_from_index: self.pill_from_index(nav),
             pill_epoch: self.pill_epoch,
@@ -346,7 +348,12 @@ impl Render for NavChromeView {
             .size_full()
             .flex()
             .items_center()
-            .justify_center()
+            .when(cfg!(target_os = "android") && content_width(window) < px(640.), |div| {
+                div.justify_start().pl(px(8.))
+            })
+            .when(!cfg!(target_os = "android") || content_width(window) >= px(640.), |div| {
+                div.justify_center()
+            })
             .child(chrome::render_nav(state, &self.items, &colors))
             // Chrome-nav's cached boundary has a fixed full-size box. Label
             // expansion only rearranges descendants inside that box and never
@@ -458,16 +465,17 @@ impl Render for AuthChromeView {
         if theme_animating {
             crate::ui::animation::request_layout_frame(window);
         }
+        let trigger_height = if cfg!(target_os = "android") { px(44.) } else { px(38.) };
         div()
             .absolute()
             .inset_0()
             .child(
                 div()
                     .absolute()
-                    .top(px(11.))
-                    .right(px(147.))
-                    .w(px(180.))
-                    .h(px(38.))
+                    .top((crate::ui::components::page_shell::chrome_height() - trigger_height) / 2.)
+                    .right(if cfg!(target_os = "android") { px(10.) } else { px(147.) })
+                    .w(if cfg!(target_os = "android") { px(52.) } else { px(180.) })
+                    .h(trigger_height)
                     .flex()
                     .justify_end()
                     .child(chrome::auth::trigger(&state, &colors)),
@@ -642,4 +650,11 @@ mod nav_pill_tests {
         });
         assert_eq!(count(), initial);
     }
+}
+
+fn content_width(window: &Window) -> Pixels {
+    let size = window.bounds().size;
+    #[cfg(target_os = "android")]
+    let size = crate::android::content_size(size);
+    size.width
 }

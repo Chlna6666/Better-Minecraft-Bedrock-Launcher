@@ -1234,10 +1234,19 @@ fn plugin_permissions_panel(colors: &ThemeColors, status: &PluginStatus) -> AnyE
         .child(small_icon_button(colors, "Approve native library", lucide_gpui::icon!(shield))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 let Some(root) = plugin_root.clone() else { return; };
-                let Some(source) = crate::utils::file_picker::pick_file_path(Some(window), "Choose a native library you trust", &[std::env::consts::DLL_EXTENSION]) else { return; };
+                use crate::utils::file_picker;
+                let Some(selection) = file_picker::prompt_for_file(Some(window), "Choose a native library you trust", &[std::env::consts::DLL_EXTENSION], cx) else { return; };
                 cx.spawn(async move |cx| {
+                    let source = match selection.await {
+                        Ok(Some(path)) => path,
+                        Ok(None) => return Ok(()),
+                        Err(error) => {
+                            cx.update(|cx| file_picker::report_failure(cx, error))?;
+                            return Ok(());
+                        }
+                    };
                     let outcome = crate::tasks::runtime::blocking::run_io(move || {
-                        crate::plugins::native::approve_component(&root, &PathBuf::from(source))
+                        crate::plugins::native::approve_component(&root, &source)
                     }).await;
                     cx.update(|cx| match outcome {
                         Ok(Ok(sha)) => toast::success(cx, SharedString::from(format!("Approved native SHA-256 {sha}"))),
@@ -1806,15 +1815,19 @@ fn observe_plugin_task(
 }
 
 fn import_plugin_package_from_picker(window: &Window, cx: &mut App) {
+    use crate::utils::file_picker;
     let Some(selection) =
-        crate::utils::file_picker::prompt_for_file_path(window, "BMCBL Plugin", &["bmcblx"])
+        file_picker::prompt_for_file(Some(window), "BMCBL Plugin", &["bmcblx"], cx)
     else {
         return;
     };
     cx.spawn(async move |cx| {
-        if let Some(path) = selection.await {
-            cx.update(|cx| import_plugin_package(cx, path))?;
-        }
+        let result = selection.await;
+        cx.update(|cx| match result {
+            Ok(Some(path)) => import_plugin_package(cx, path),
+            Ok(None) => {}
+            Err(error) => file_picker::report_failure(cx, error),
+        })?;
         Ok::<(), anyhow::Error>(())
     })
     .detach();

@@ -12,7 +12,7 @@ use std::future::Future;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio_stream::wrappers::WatchStream;
 
 #[cfg(target_os = "linux")]
@@ -27,7 +27,10 @@ static ACCOUNT_LOCK: Lazy<std::sync::Mutex<()>> = Lazy::new(|| std::sync::Mutex:
 static PREAUTH_CACHE: Lazy<std::sync::Mutex<Option<(String, Vec<u8>, std::time::Instant)>>> =
     Lazy::new(|| std::sync::Mutex::new(None));
 static FLOW_GENERATION: AtomicU64 = AtomicU64::new(0);
+// Serialize flow transitions and snapshot publication, never network or storage I/O.
+static FLOW_TRANSITION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static FLOW_RUNNING: AtomicBool = AtomicBool::new(false);
+static FLOW_CANCELLED: Notify = Notify::const_new();
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct XboxProfile {
@@ -57,6 +60,8 @@ pub(crate) struct AuthSnapshot {
     pub(crate) profile: Option<XboxProfile>,
     pub(crate) accounts: Vec<XboxProfile>,
     pub(crate) active_account_id: Option<String>,
+    /// Requested switch target, distinct from the last committed account.
+    retry_account_id: Option<String>,
     pub(crate) user_code: Option<String>,
     pub(crate) verification_url: Option<String>,
     pub(crate) error: Option<String>,
@@ -69,6 +74,7 @@ impl AuthSnapshot {
             profile: None,
             accounts: Vec::new(),
             active_account_id: None,
+            retry_account_id: None,
             user_code: None,
             verification_url: None,
             error: None,
@@ -76,12 +82,27 @@ impl AuthSnapshot {
     }
 
     fn phase_from_current(phase: AuthPhase) -> Self {
-        let mut snapshot = current_snapshot();
-        snapshot.phase = phase;
-        snapshot.user_code = None;
-        snapshot.verification_url = None;
-        snapshot.error = None;
+        current_snapshot().with_phase(phase)
+    }
+
+    fn with_phase(mut self, phase: AuthPhase) -> Self {
+        self.phase = phase;
+        self.user_code = None;
+        self.verification_url = None;
+        self.error = None;
+        self
+    }
+
+    fn starting(self, phase: AuthPhase, retry_account_id: Option<String>) -> Self {
+        let mut snapshot = self.with_phase(phase);
+        snapshot.retry_account_id = retry_account_id;
         snapshot
+    }
+
+    pub(crate) fn retry_account(&self) -> Option<&str> {
+        self.retry_account_id
+            .as_deref()
+            .or(self.active_account_id.as_deref())
     }
 
     fn waiting_from_current(code: &msa::DeviceCode) -> Self {
@@ -101,6 +122,7 @@ impl AuthSnapshot {
             profile,
             accounts: catalog.profiles.clone(),
             active_account_id: catalog.active_account_id.clone(),
+            retry_account_id: None,
             user_code: None,
             verification_url: None,
             error: None,
@@ -109,6 +131,7 @@ impl AuthSnapshot {
 
     fn stable_from_current() -> Self {
         let mut snapshot = current_snapshot();
+        snapshot.retry_account_id = None;
         snapshot.phase = if snapshot.profile.is_some() {
             AuthPhase::SignedIn
         } else {
@@ -121,7 +144,11 @@ impl AuthSnapshot {
     }
 
     fn error_from_current(error: &AuthError) -> Self {
-        let mut snapshot = Self::phase_from_current(AuthPhase::Error);
+        current_snapshot().with_error(error)
+    }
+
+    fn with_error(self, error: &AuthError) -> Self {
+        let mut snapshot = self.with_phase(AuthPhase::Error);
         snapshot.error = Some(error.user_message());
         snapshot
     }
@@ -138,6 +165,10 @@ struct StoredLoginCandidate {
 pub(super) enum AuthError {
     #[error("Microsoft/Xbox 网络请求失败")]
     Http(#[source] reqwest::Error),
+    #[error("等待 Microsoft 浏览器授权确认时连接失败")]
+    DevicePollNetwork(#[source] reqwest::Error),
+    #[error("Microsoft 授权确认返回异常响应（HTTP {0}）")]
+    DevicePollResponse(u16),
     #[error("Microsoft 登录失败：{0}")]
     OAuth(String),
     #[error("{0}")]
@@ -163,6 +194,14 @@ pub(super) enum AuthError {
 impl AuthError {
     fn user_message(&self) -> String {
         match self {
+            Self::DevicePollNetwork(error) if error.is_timeout() =>
+                "等待 Microsoft 浏览器授权确认超时，请重试".to_string(),
+            Self::DevicePollNetwork(_) =>
+                "BMCBL 无法向 Microsoft 查询浏览器授权结果，请检查应用网络后重试".to_string(),
+            Self::DevicePollResponse(status) =>
+                format!("Microsoft 授权确认返回异常响应（HTTP {status}），请稍后重试"),
+            Self::Http(error) if error.is_decode() =>
+                "Microsoft/Xbox 服务返回了无法识别的响应，请稍后重试".to_string(),
             Self::Http(error) if error.is_timeout() => {
                 "连接 Microsoft/Xbox 服务超时，请检查网络后重试".to_string()
             }
@@ -194,13 +233,13 @@ pub(crate) fn event_stream() -> WatchStream<AuthSnapshot> {
 }
 
 pub(crate) fn initialize() {
-    if !begin_flow(AuthPhase::Restoring, restore_session) {
+    if !begin_flow(AuthPhase::Restoring, None, restore_session) {
         tracing::debug!("Xbox authentication restore is already running");
     }
 }
 
 pub(crate) fn start_login() -> Result<(), String> {
-    if begin_flow(AuthPhase::RequestingCode, interactive_login) {
+    if begin_flow(AuthPhase::RequestingCode, None, interactive_login) {
         Ok(())
     } else {
         Err("已有 Microsoft 登录流程正在进行".to_string())
@@ -208,8 +247,16 @@ pub(crate) fn start_login() -> Result<(), String> {
 }
 
 pub(crate) fn cancel_login() {
+    let _transition = FLOW_TRANSITION.lock().expect("auth flow transition");
+    if !matches!(
+        current_snapshot().phase,
+        AuthPhase::RequestingCode | AuthPhase::WaitingForUser
+    ) {
+        return;
+    }
     FLOW_GENERATION.fetch_add(1, Ordering::AcqRel);
-    publish(AuthSnapshot::stable_from_current());
+    FLOW_CANCELLED.notify_waiters();
+    // Do not show a new login button while the cancelled flow owns the slot.
 }
 
 pub(crate) fn switch_account(account_id: String) -> Result<(), String> {
@@ -220,9 +267,11 @@ pub(crate) fn switch_account(account_id: String) -> Result<(), String> {
     {
         return Err("要切换的 Xbox 账号不存在".to_string());
     }
-    if begin_flow(AuthPhase::SwitchingAccount, move |generation| {
-        switch_account_flow(account_id, generation)
-    }) {
+    if begin_flow(
+        AuthPhase::SwitchingAccount,
+        Some(account_id.clone()),
+        move |generation| switch_account_flow(account_id, generation),
+    ) {
         Ok(())
     } else {
         Err("已有 Microsoft 登录流程正在进行".to_string())
@@ -237,7 +286,7 @@ pub(crate) fn remove_account(account_id: String) -> Result<(), String> {
     {
         return Err("要删除的 Xbox 账号不存在".to_string());
     }
-    if begin_flow(AuthPhase::SigningOut, move |generation| {
+    if begin_flow(AuthPhase::SigningOut, None, move |generation| {
         remove_account_flow(account_id, generation)
     }) {
         Ok(())
@@ -430,11 +479,16 @@ pub(crate) async fn prepare_launch_windows() -> Result<Option<PreparedLaunchAuth
     Ok(Some(prepared.1))
 }
 
-fn begin_flow<F, Fut>(initial_phase: AuthPhase, operation: F) -> bool
+fn begin_flow<F, Fut>(
+    initial_phase: AuthPhase,
+    retry_account_id: Option<String>,
+    operation: F,
+) -> bool
 where
     F: FnOnce(u64) -> Fut + Send + 'static,
     Fut: Future<Output = Result<AuthSnapshot, AuthError>> + Send + 'static,
 {
+    let _transition = FLOW_TRANSITION.lock().expect("auth flow transition");
     if FLOW_RUNNING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -442,20 +496,24 @@ where
         return false;
     }
     let generation = FLOW_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-    publish(AuthSnapshot::phase_from_current(initial_phase));
+    publish(current_snapshot().starting(initial_phase, retry_account_id));
     let spawn_result = crate::tasks::runtime::spawn_io(async move {
         let result = operation(generation).await;
-        if current_generation(generation) {
+        let _transition = FLOW_TRANSITION.lock().expect("auth flow transition");
+        let next = if !current_generation(generation) {
+            AuthSnapshot::stable_from_current()
+        } else {
             match result {
-                Ok(snapshot) => publish(snapshot),
-                Err(AuthError::Cancelled) => publish(AuthSnapshot::stable_from_current()),
+                Ok(snapshot) => snapshot,
+                Err(AuthError::Cancelled) => AuthSnapshot::stable_from_current(),
                 Err(error) => {
                     tracing::warn!(%error, "Xbox authentication flow failed");
-                    publish(AuthSnapshot::error_from_current(&error));
+                    AuthSnapshot::error_from_current(&error)
                 }
             }
-        }
+        };
         FLOW_RUNNING.store(false, Ordering::Release);
+        publish(next);
     });
     if let Err(error) = spawn_result {
         FLOW_RUNNING.store(false, Ordering::Release);
@@ -464,13 +522,28 @@ where
     true
 }
 
+async fn wait_for_login_cancellation(generation: u64) {
+    // Create the listener before checking the generation, so notify_waiters
+    // cannot fall between the check and the first poll.
+    let cancelled = FLOW_CANCELLED.notified();
+    if current_generation(generation) {
+        cancelled.await;
+    }
+}
+
 async fn interactive_login(generation: u64) -> Result<AuthSnapshot, AuthError> {
     let client = msa::client()?;
-    let code = msa::request_device_code(&client).await?;
-    if !publish_for(generation, AuthSnapshot::waiting_from_current(&code)) {
-        return Err(AuthError::Cancelled);
-    }
-    let token = msa::poll_device_code(&client, &code, || !current_generation(generation)).await?;
+    let token = tokio::select! {
+        biased;
+        () = wait_for_login_cancellation(generation) => return Err(AuthError::Cancelled),
+        result = async {
+            let code = msa::request_device_code(&client).await?;
+            if !publish_for(generation, AuthSnapshot::waiting_from_current(&code)) {
+                return Err(AuthError::Cancelled);
+            }
+            msa::poll_device_code(&client, &code).await
+        } => result?,
+    };
     if !publish_for(
         generation,
         AuthSnapshot::phase_from_current(AuthPhase::AuthenticatingXbox),
@@ -629,7 +702,7 @@ async fn switch_account_flow(
     account_id: String,
     generation: u64,
 ) -> Result<AuthSnapshot, AuthError> {
-    let (mut catalog, profile, refresh_token) = crate::tasks::runtime::blocking::run_io(move || {
+    let (profile, refresh_token) = crate::tasks::runtime::blocking::run_io(move || {
         let _guard = ACCOUNT_LOCK
             .lock()
             .map_err(|_| "Microsoft 登录凭证锁已损坏".to_string())?;
@@ -640,16 +713,14 @@ async fn switch_account_flow(
             .ok_or_else(|| "要切换的 Xbox 账号不存在".to_string())?;
         let refresh_token = secret_store::load_account_refresh_token(&account_id)?
             .ok_or_else(|| format!("账号 {} 的加密登录凭证不存在", profile.gamertag))?;
-        Ok((catalog, profile, refresh_token))
+        Ok((profile, refresh_token))
     })
     .await
     .map_err(AuthError::Runtime)?
     .map_err(AuthError::Storage)?;
-    catalog.active_account_id = Some(profile.xuid.clone());
-    if !publish_for(
-        generation,
-        AuthSnapshot::from_catalog(AuthPhase::SwitchingAccount, &catalog, Some(profile.clone())),
-    ) {
+    // Keep the previous active account visible until the refreshed XUID has
+    // been verified and the new active account has been persisted.
+    if !current_generation(generation) {
         return Err(AuthError::Cancelled);
     }
     let client = msa::client()?;
@@ -744,6 +815,7 @@ fn current_snapshot() -> AuthSnapshot {
 }
 
 fn publish_for(generation: u64, snapshot: AuthSnapshot) -> bool {
+    let _transition = FLOW_TRANSITION.lock().expect("auth flow transition");
     if !current_generation(generation) {
         return false;
     }
@@ -757,4 +829,50 @@ fn current_generation(generation: u64) -> bool {
 
 fn publish(snapshot: AuthSnapshot) {
     AUTH_STATE.0.send_replace(snapshot);
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+
+    fn account(xuid: &str, name: &str) -> XboxProfile {
+        XboxProfile {
+            xuid: xuid.to_owned(),
+            gamertag: name.to_owned(),
+            display_name: name.to_owned(),
+            gamerscore: None,
+            avatar_url: None,
+        }
+    }
+
+    #[test]
+    fn failed_switch_keeps_committed_account_and_retries_requested_account() {
+        let prior = account("100", "Previous");
+        let target = account("200", "Target");
+        let mut catalog = secret_store::AccountCatalog::default();
+        catalog.active_account_id = Some(prior.xuid.clone());
+        catalog.profiles = vec![prior.clone(), target.clone()];
+        let signed_in = AuthSnapshot::from_catalog(AuthPhase::SignedIn, &catalog, Some(prior.clone()));
+
+        let pending = signed_in.starting(AuthPhase::SwitchingAccount, Some(target.xuid.clone()));
+        assert_eq!(pending.active_account_id.as_deref(), Some(prior.xuid.as_str()));
+        let error = pending.with_error(&AuthError::Protocol("test failure".to_owned()));
+        assert_eq!(error.phase, AuthPhase::Error);
+        assert_eq!(error.profile.as_ref(), Some(&prior));
+        assert_eq!(error.active_account_id.as_deref(), Some(prior.xuid.as_str()));
+        assert_eq!(error.retry_account(), Some(target.xuid.as_str()));
+        assert_eq!(error.accounts, vec![prior, target]);
+    }
+
+    #[test]
+    fn committed_switch_replaces_active_account_and_clears_retry_target() {
+        let target = account("200", "Target");
+        let mut persisted = secret_store::AccountCatalog::default();
+        persisted.active_account_id = Some(target.xuid.clone());
+        persisted.profiles = vec![account("100", "Previous"), target.clone()];
+        let switched = AuthSnapshot::from_catalog(AuthPhase::SignedIn, &persisted, Some(target));
+
+        assert_eq!(switched.active_account_id.as_deref(), Some("200"));
+        assert_eq!(switched.retry_account_id, None);
+    }
 }

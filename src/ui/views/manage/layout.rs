@@ -1,5 +1,158 @@
 use super::*;
 
+
+pub(super) struct VersionRowContent {
+    pub(super) id: ElementId,
+    pub(super) name: SharedString,
+    pub(super) version: SharedString,
+    pub(super) icon: ImageSource,
+    pub(super) loaders: Vec<AnyElement>,
+    pub(super) badges: Vec<AnyElement>,
+    pub(super) selected: bool,
+}
+
+pub(super) fn version_row_frame(row: Stateful<Div>) -> Div {
+    div()
+        .h(px(MANAGE_VERSION_ROW_PITCH_PX))
+        .pb(px(MANAGE_VERSION_ROW_GAP_PX))
+        .flex_none()
+        .child(row)
+}
+
+pub(super) fn version_row(colors: &ThemeColors, row: VersionRowContent) -> Stateful<Div> {
+    use crate::ui::theme::tokens::radius;
+    let selected = row.selected;
+    let hover = colors.surface_hover;
+    div()
+        .id(row.id)
+        .size_full()
+        .min_w(px(0.))
+        .px(px(10.))
+        .py(px(9.))
+        .rounded(px(radius::SM))
+        .cursor_pointer()
+        .border_1()
+        .border_color(if selected { Hsla { a: 0.34, ..colors.accent } } else { Hsla { a: 0., ..colors.border } })
+        .bg(if selected { Hsla { a: 0.05, ..colors.accent } } else { Hsla { a: 0., ..colors.surface } })
+        .child(
+            div().w_full().min_w(px(0.)).overflow_hidden().flex().gap(px(10.)).items_center()
+                .child(
+                    div().flex_none().size(px(46.)).rounded(px(radius::SM)).overflow_hidden()
+                        .border_1().border_color(Hsla { a: 0.22, ..colors.border })
+                        .when(!cfg!(target_os = "android"), |icon| icon.shadow(vec![BoxShadow {
+                            color: Hsla { a: 0.10, ..rgb(0).into() },
+                            blur_radius: px(8.), spread_radius: px(-4.), offset: point(px(0.), px(2.)),
+                        }]))
+                        .flex().items_center().justify_center()
+                        .child(img(row.icon).size_full().rounded(px(radius::SM)).object_fit(ObjectFit::Cover)),
+                )
+                .child(
+                    div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(2.))
+                        .child(
+                            version_row_line()
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(14.))
+                                    .font_weight(FontWeight::BOLD).text_color(colors.text_primary)
+                                    .truncate().child(row.name))
+                                .when(!row.loaders.is_empty(), |line| {
+                                    line.child(div().flex_none().max_w(px(118.)).overflow_hidden()
+                                        .flex().items_center().gap(px(4.)).children(row.loaders))
+                                }),
+                        )
+                        .child(
+                            version_row_line()
+                                .child(div().flex_1().min_w(px(0.)).text_size(px(11.))
+                                    .text_color(colors.text_secondary)
+                                    .truncate().child(row.version))
+                                .children(row.badges),
+                        ),
+                ),
+        )
+        .hover(move |style| if selected { style } else { style.bg(hover) })
+}
+
+fn version_row_line() -> Div {
+    div().w_full().min_w(px(0.)).flex().items_center().gap(px(6.)).overflow_hidden()
+}
+
+pub(super) fn version_badge(label: impl Into<SharedString>, background: Hsla, foreground: Hsla) -> AnyElement {
+    div().flex_none().px(px(5.)).py(px(1.))
+        .rounded(px(crate::ui::theme::tokens::radius::XS))
+        .bg(background).text_size(px(9.)).font_weight(FontWeight::BOLD)
+        .text_color(foreground).child(label.into()).into_any_element()
+}
+
+pub(super) fn version_toolbar(search: AnyElement, actions: impl IntoIterator<Item = AnyElement>) -> Div {
+    div().w_full().min_w(px(0.)).flex().items_center().gap(px(10.))
+        .child(div().flex_1().min_w(px(0.)).child(search))
+        .child(div().flex_none().flex().items_center().gap(px(10.)).children(actions))
+}
+
+pub(super) fn version_heading_row(heading: Div, actions: Div) -> Div {
+    div().px(px(18.)).pt(px(12.)).pb(px(0.)).flex().items_center()
+        .justify_between().gap(px(14.)).child(heading).child(actions)
+}
+
+pub(super) fn version_heading(
+    colors: &ThemeColors,
+    title: SharedString,
+    rename: Option<AnyElement>,
+    meta: Div,
+    badges: Option<Div>,
+) -> Div {
+    div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(4.))
+        .child(
+            div().flex().items_center().min_w(px(0.)).w_full().gap(px(8.))
+                .child(
+                    div().min_w(px(0.)).flex().items_center().gap(px(6.))
+                        .child(div().min_w(px(0.)).text_size(px(20.))
+                            .font_weight(FontWeight::BOLD).text_color(colors.text_primary)
+                            .truncate().child(title))
+                        .when_some(rename, |d, action| d.child(action)),
+                )
+                .child(meta)
+                .when_some(badges, |d, badges| d.child(badges)),
+        )
+}
+
+
+pub(super) fn asset_toolbar(
+    colors: &ThemeColors,
+    scope: impl IntoIterator<Item = AnyElement>,
+    input: Option<&Entity<InputState>>,
+    count: &str,
+    actions: impl IntoIterator<Item = AnyElement>,
+) -> Div {
+    div().flex().items_center().justify_between().gap(px(12.))
+        .child(
+            div().flex().items_center().gap(px(10.)).min_w(px(0.))
+                .children(scope)
+                .child(div().w(px(144.)).min_w(px(64.)).h(px(32.))
+                    .when_some(input, |d, input| d.child(render_toolbar_search_input(input, colors))))
+                .child(subtle_badge(colors, t!("ManagePage.active_count", count = count))),
+        )
+        .child(div().flex_none().flex().items_center().gap(px(8.)).children(actions))
+}
+
+pub(super) fn asset_row_background(colors: &ThemeColors, active: bool) -> Hsla {
+    if active { Hsla { a: 0.12, ..colors.accent } } else { Hsla { a: 0.55, ..colors.surface } }
+}
+
+pub(super) fn asset_row_frame(
+    colors: &ThemeColors, id: SharedString, active: bool, background: Hsla,
+) -> Stateful<Div> {
+    div().id(id).w_full().h(px(MANAGE_ASSET_ROW_HEIGHT_PX)).flex_none()
+        .rounded(px(crate::ui::theme::tokens::radius::SM)).border_1()
+        .border_color(if active { Hsla { a: 0.55, ..colors.accent } } else { Hsla { a: 0.16, ..colors.border } })
+        .bg(background).px(px(10.)).py(px(8.))
+}
+
+pub(super) fn asset_row_icon(colors: &ThemeColors, icon: &'static str) -> AnyElement {
+    div().size(px(32.)).flex_none().rounded(px(MANAGE_LIST_THUMBNAIL_RADIUS_PX))
+        .bg(Hsla { a: 0.10, ..colors.surface }).border_1().border_color(colors.border)
+        .flex().items_center().justify_center()
+        .child(svg().path(icon).size(px(16.)).text_color(colors.text_secondary)).into_any_element()
+}
+
 pub(super) fn render_version_header(
     colors: &ThemeColors,
     version: &ManagedVersionEntry,
@@ -68,51 +221,22 @@ pub(super) fn render_version_header(
         ));
     }
 
-    let mut header = div()
-        .flex_1()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .min_w(px(0.))
-                .w_full()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(20.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(colors.text_primary)
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(version_title),
-                        )
-                        .child(
-                            toolbar_glyph_button(
-                                "manage-rename-version-btn",
-                                lucide_gpui::icon!(file_pen_line),
-                                colors,
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_rename_version_dialog(window, cx);
-                                }),
-                            ),
-                        ),
-                )
-                .child(version_meta)
-                .when(has_status_badges, |this| this.child(status_badges)),
-        );
-
+    let rename = toolbar_glyph_button(
+        "manage-rename-version-btn",
+        lucide_gpui::icon!(file_pen_line),
+        colors,
+    )
+    .on_mouse_down(
+        MouseButton::Left,
+        cx.listener(|this, _, window, cx| this.open_rename_version_dialog(window, cx)),
+    );
+    let mut header = version_heading(
+        colors,
+        version_title,
+        Some(rename.into_any_element()),
+        version_meta,
+        has_status_badges.then_some(status_badges),
+    );
     if let Some(error) = state.version_config_error.clone() {
         header = header.child(
             div()
@@ -149,6 +273,10 @@ pub(super) fn render_mod_loader_badge(
             "{} {}",
             loader.name, loader.version
         )))
+}
+
+pub(super) fn tab_bar_row(tabs: AnyElement) -> Div {
+    div().min_w(px(0.)).flex_none().px(px(18.)).pt(px(6.)).child(tabs)
 }
 
 pub(super) fn render_tab_bar(
@@ -275,10 +403,10 @@ pub(super) fn render_tab_bar(
             .icon(lucide_gpui::icon!(wind)),
         );
     }
-    UnderlineTabs::new("manage-primary-tabs", colors, tabs)
-        .gap(px(4.))
-        .item_width(px(68.))
-        .into_any_element()
+    let tabs = UnderlineTabs::new("manage-primary-tabs", colors, tabs).gap(px(4.));
+    #[cfg(not(target_os = "android"))]
+    let tabs = tabs.item_width(px(68.));
+    tabs.into_any_element()
 }
 
 pub(super) fn render_pack_subtype_switch(

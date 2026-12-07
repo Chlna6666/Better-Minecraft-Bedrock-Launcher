@@ -320,7 +320,6 @@ fn action(
         .child(label)
 }
 
-/// File picker and compression both run off the GPUI main thread.
 /// Export is tracked by report identity and a monotonically increasing ticket.
 fn start_export(cx: &mut App, id: String, options: CrashExportOptions) {
     let ticket = cx.update_global(|state: &mut GameDiagnosticsState, _| {
@@ -337,45 +336,77 @@ fn start_export(cx: &mut App, id: String, options: CrashExportOptions) {
         Some(state.export_generation)
     });
     let Some(ticket) = ticket else { return };
-
     cx.spawn(async move |cx| {
-        let identity = id.clone();
-        let filename = format!("BMCBL-Game-Crash-{id}.zip");
-        let outcome = crate::tasks::runtime::blocking::run_io(move || {
-            let chosen = crate::utils::file_picker::pick_save_path(
-                &t!("GameCrash.ui.zipFilter"), &["zip"], &filename,
-            );
-            let Some(chosen) = chosen else {
-                return Ok::<Option<String>, String>(None);
-            };
-            let path = PathBuf::from(chosen);
-            diagnostics::export_zip(&identity, &path, options)?;
-            Ok(Some(path.to_string_lossy().into_owned()))
-        }).await;
-
+        let outcome = export_report(cx, id.clone(), options).await;
         let _ = cx.update_global(|state: &mut GameDiagnosticsState, _| {
             if state.export_generation != ticket {
                 return;
             }
             state.exporting = false;
-            let selected = state.pending.as_ref().is_some_and(|r| r.id == id);
-            if !selected {
+            if state.pending.as_ref().is_none_or(|r| r.id != id) {
                 return;
             }
             match outcome {
-                Ok(Ok(Some(path))) => {
+                Ok(Some(ExportDestination::Path(path))) => {
                     state.export_status = Some(t!("GameCrash.ui.exportDone").to_string());
                     state.export_location = Some(path);
                 }
-                Ok(Ok(None)) => {
+                Ok(Some(ExportDestination::Document(name))) => {
+                    state.export_status = Some(format!("{} {name}", t!("GameCrash.ui.exportDone")));
+                }
+                Ok(None) => {
                     state.export_status = Some(t!("GameCrash.ui.exportCancel").to_string());
                 }
-                Ok(Err(error)) | Err(error) => {
+                Err(error) => {
                     state.export_status = Some(t!("GameCrash.ui.exportFail", error = error).to_string());
                 }
             }
         });
     }).detach();
+}
+
+enum ExportDestination {
+    Path(String),
+    Document(String),
+}
+
+async fn export_report(
+    cx: &gpui::AsyncApp,
+    id: String,
+    options: CrashExportOptions,
+) -> Result<Option<ExportDestination>, String> {
+    use crate::tasks::runtime::blocking::run_io;
+    let filename = format!("BMCBL-Game-Crash-{id}.zip");
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = cx;
+        run_io(move || {
+            let chosen = crate::utils::file_picker::pick_desktop_save_path(
+                &t!("GameCrash.ui.zipFilter"), &["zip"], &filename,
+            );
+            let Some(path) = chosen else { return Ok(None) };
+            diagnostics::export_zip(&id, &PathBuf::from(&path), options)?;
+            Ok(Some(ExportDestination::Path(path)))
+        }).await?
+    }
+    #[cfg(target_os = "android")]
+    {
+        let root = cx.update(|cx| cx.app_path()).map_err(|err| err.to_string())?
+            .map_err(|err| err.to_string())?;
+        let (staging, source) = run_io(move || {
+            let staging = tempfile::Builder::new().prefix("diagnostics-export-")
+                .tempdir_in(root).map_err(|err| err.to_string())?;
+            let path = staging.path().join("report.zip");
+            diagnostics::export_zip(&id, &path, options)?;
+            Ok::<_, String>((staging, path))
+        }).await??;
+        let receiver = cx.update(|cx| cx.export_document(&source, &filename, "application/zip"))
+            .map_err(|err| err.to_string())?;
+        let outcome = receiver.await.map_err(|err| err.to_string())?
+            .map_err(|err| err.to_string());
+        drop(staging);
+        outcome.map(|name| name.map(ExportDestination::Document))
+    }
 }
 
 fn request_export(cx: &mut App, id: String) {
@@ -864,7 +895,7 @@ pub fn render(
                                         .text_size(px(11.))
                                         .line_height(px(18.))
                                         .whitespace_normal()
-                                        .font_family("Consolas")
+                                        .font_family(if cfg!(target_os = "android") { ".SystemUIFont" } else { "Consolas" })
                                         .text_color(colors.text_primary)
                                         .child(details(&report)),
                                 ),

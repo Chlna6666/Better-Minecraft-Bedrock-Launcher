@@ -50,14 +50,18 @@ pub fn pick_and_open_import_window(
     target: ImportWindowTarget,
     cx: &mut App,
 ) {
-    let file_paths = crate::utils::file_picker::pick_file_paths(window, filter_name, extensions)
-        .into_iter()
-        .map(PathBuf::from)
-        .collect::<Vec<_>>();
-    if file_paths.is_empty() {
+    use crate::utils::file_picker;
+    let Some(selection) = file_picker::prompt_for_files(Some(window), filter_name, extensions, true, cx) else {
         return;
-    }
-    open_import_overlay_batch(file_paths, target, window, cx);
+    };
+    window.spawn(cx, async move |cx| {
+        let result = selection.await;
+        let _ = cx.update(|window, cx| match result {
+            Ok(paths) if !paths.is_empty() => open_import_overlay_batch(paths, target, window, cx),
+            Ok(_) => {}
+            Err(error) => file_picker::report_failure(cx, error),
+        });
+    }).detach();
 }
 
 pub fn open_dropped_import(

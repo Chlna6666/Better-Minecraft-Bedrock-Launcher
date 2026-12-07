@@ -1,5 +1,7 @@
 use crate::tasks::TaskStage;
+#[cfg(target_os = "linux")]
 use crate::core::linux_runtime::check_linux_runtime;
+#[cfg(target_os = "linux")]
 use crate::core::minecraft::launcher::{LaunchRequest, start_launch_task};
 use crate::tasks::task_manager::{self, TaskSnapshot};
 use crate::ui::state::launcher::LauncherState;
@@ -87,6 +89,7 @@ where
     current
 }
 
+#[cfg(target_os = "linux")]
 pub fn start(version: LaunchVersionDescriptor, cx: &mut App) -> Option<Arc<str>> {
     if version.path.is_empty() {
         warn!(version_name = %version.name, "Linux launch request has no package path");
@@ -110,6 +113,12 @@ pub fn start(version: LaunchVersionDescriptor, cx: &mut App) -> Option<Arc<str>>
     }
 
     Some(begin_launch_task(version, cx))
+}
+
+#[cfg(target_os = "android")]
+pub fn start(_: LaunchVersionDescriptor, cx: &mut App) -> Option<Arc<str>> {
+    crate::ui::components::toast::error(cx, t!("Android.desktop_launch_unavailable"));
+    None
 }
 
 pub fn close(cx: &mut App) {
@@ -216,6 +225,7 @@ pub fn sync_state(now: std::time::Instant, cx: &mut App) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn begin_launch_task(version: LaunchVersionDescriptor, cx: &mut App) -> Arc<str> {
     let request = LaunchRequest {
         launch_args: version

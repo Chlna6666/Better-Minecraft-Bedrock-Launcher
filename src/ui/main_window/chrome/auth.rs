@@ -227,33 +227,41 @@ pub(in crate::ui::main_window) fn trigger(state: &RenderState, colors: &ThemeCol
     .when(state.available, |trigger| {
         trigger.track_focus(&state.trigger_focus)
     })
-    .h(px(38.))
-    .max_w(px(178.))
-    .px(px(7.))
-    .pr(px(11.))
-    .rounded(px(19.))
-    .border_1()
-    .border_color(colors.border.opacity(0.55))
-    .bg(colors
-        .text_primary
-        .opacity(if state.open { 0.07 } else { 0.035 }))
     .window_control_area(WindowControlArea::Client)
-    .child(avatar(
-        active_profile(&state.snapshot),
-        colors.text_primary,
-        28.,
-    ))
-    .child(
-        div()
-            .min_w(px(0.))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .text_size(px(12.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(status_label(&state.snapshot)),
-    )
-    .child(chevron)
+    .when(cfg!(target_os = "android"), |button| {
+        let profile = active_profile(&state.snapshot);
+        button.size(px(44.)).child(if profile.is_some_and(|profile| profile.avatar_url.is_some()) {
+            avatar(profile, colors.text_primary, 32.)
+        } else {
+            icon(
+                lucide_gpui::icon!(circle_user_round),
+                if state.open { colors.accent } else { colors.text_primary },
+                24.,
+            ).into_any_element()
+        })
+    })
+    .when(!cfg!(target_os = "android"), |button| {
+        button
+            .h(px(38.))
+            .max_w(px(178.))
+            .px(px(7.))
+            .pr(px(11.))
+            .rounded(px(19.))
+            .border_1()
+            .border_color(colors.border.opacity(0.55))
+            .bg(colors.text_primary.opacity(if state.open { 0.07 } else { 0.035 }))
+            .child(avatar(active_profile(&state.snapshot), colors.text_primary, 28.))
+            .child(
+            div()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(status_label(&state.snapshot)),
+        ).child(chevron)
+    })
     .child(
         canvas(
             move |bounds, _, _| trigger_bounds.set(Some(bounds)),
@@ -334,6 +342,9 @@ pub(in crate::ui::main_window) fn panel(
     viewport: Size<Pixels>,
     glass_effect_enabled: bool,
 ) -> AnyElement {
+    let android = cfg!(target_os = "android");
+    let top = if android { crate::ui::components::page_shell::chrome_height() + px(6.) } else { px(66.) };
+    let max_height = (viewport.height - top - px(16.)).max(px(0.));
     let close_focus = state.trigger_focus.clone();
     let trigger_bounds = state.trigger_bounds.clone();
     let width = px(340.).min((viewport.width - px(32.)).max(px(0.)));
@@ -354,13 +365,13 @@ pub(in crate::ui::main_window) fn panel(
         .rounded(px(16.))
         .bg(colors
             .surface
-            .opacity(if glass_effect_enabled { 0.92 } else { 1.0 }))
-        .when(glass_effect_enabled, |material| {
+            .opacity(if glass_effect_enabled && !android { 0.92 } else { 1.0 }))
+        .when(glass_effect_enabled && !android, |material| {
             material.background_blur(glass_backdrop_blur_style())
         })
         .border_1()
         .border_color(colors.border.opacity(0.65))
-        .shadow_lg()
+        .when(!android, |material| material.shadow_lg())
         .with_stable_sampled_animation(
             "xbox-auth-panel-material-opacity",
             AnimationProperty::opacity(0.0, 1.0),
@@ -371,16 +382,53 @@ pub(in crate::ui::main_window) fn panel(
     let content = div()
         .relative()
         .w_full()
-        .max_h((viewport.height - px(82.)).max(px(0.)))
+        .max_h(max_height)
         .p(px(16.))
         .rounded(px(16.))
         .overflow_y_scrollbar()
         .text_color(colors.text_primary)
         .child(header(state, colors))
+        .when(cfg!(target_os = "android"), |panel| {
+            panel.child(
+                div()
+                    .mt(px(10.))
+                    .text_size(px(12.))
+                    .text_color(colors.text_secondary)
+                    .child(t!("Android.launcher_account_scope")),
+            )
+        })
         .when(!state.rows.is_empty(), |panel| {
             panel.child(accounts::list(state, colors))
         })
         .child(login::body(state, colors))
+        .when(cfg!(target_os = "android"), |panel| {
+            #[cfg(target_os = "android")]
+            let panel = panel.child(
+                div()
+                    .mt(px(12.))
+                    .pt(px(9.))
+                    .border_t_1()
+                    .border_color(colors.border.opacity(0.55))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        button("play-games-open", Action::OpenPlayGames, state, colors, state.open, 0.55)
+                            .min_h(px(32.))
+                            .px(px(8.))
+                            .bg(colors.text_primary.opacity(0.05))
+                            .child(t!("Android.play_games_progress")),
+                    )
+                    .child(
+                        button("play-games-help", Action::PlayGamesHelp, state, colors, state.open, 0.55)
+                            .min_h(px(32.))
+                            .px(px(8.))
+                            .child(t!("Android.play_games_help")),
+                    ),
+            );
+            panel
+        })
         .when_some(state.feedback.as_ref(), |panel, message| {
             panel.child(
                 div()
@@ -405,10 +453,10 @@ pub(in crate::ui::main_window) fn panel(
 
     div()
         .absolute()
-        .top(px(66.))
+        .top(top)
         .right(px(16.))
         .w(width)
-        .max_h((viewport.height - px(82.)).max(px(0.)))
+        .max_h(max_height)
         .id("xbox-auth-panel")
         .rounded(px(16.))
         .occlude()

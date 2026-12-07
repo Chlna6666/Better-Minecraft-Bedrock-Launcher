@@ -324,12 +324,22 @@ impl ManagePageView {
             return;
         };
         editor.saving = true;
+        let editor_id = editor.json_editor.entity_id();
+        #[cfg(target_os = "android")]
+        let android_target = editor.android_target;
         let folder_path = editor.asset.file_path.to_string();
         let saved_world_path = std::path::PathBuf::from(&folder_path);
         cx.spawn(async move |handle, cx| {
             let result = crate::tasks::runtime::blocking::run(
                 crate::tasks::runtime::BlockingTaskOptions::hidden("保存 level.dat"),
                 move || {
+                    #[cfg(target_os = "android")]
+                    if let Some((instance, world)) = android_target {
+                        return (|| -> anyhow::Result<()> {
+                            let target = crate::android::instance_store()?.load(instance)?;
+                            crate::android::instances::content::save_world_metadata(&target, world, &document)
+                        })().map_err(|error| t!("LevelDat.write_failed", error = format!("{error:#}")).to_string());
+                    }
                     let world_path = std::path::PathBuf::from(&folder_path);
                     let history_capture =
                         crate::ui::window::map_viewer::map_history::capture_before(
@@ -380,17 +390,25 @@ impl ManagePageView {
                 .await;
 
             let _ = handle.update(cx, |this, cx| {
-                if let Some(editor) = this.level_dat_editor.as_mut() {
+                if let Some(editor) = this.level_dat_editor.as_mut()
+                    && editor.json_editor.entity_id() == editor_id
+                {
                     editor.saving = false;
                 }
                 match result {
                     Ok(()) => {
                         let _i18n = cx.global::<I18n>().clone();
-                        if let Some(editor) = this.level_dat_editor.as_mut() {
+                        if let Some(editor) = this.level_dat_editor.as_mut()
+                            && editor.json_editor.entity_id() == editor_id
+                        {
                             editor.saved_text = saved_text.clone();
                             editor.validation =
                                 level_dat_editor::validate_document_json(saved_text.as_ref());
                             editor.visual_dirty = false;
+                        }
+                        #[cfg(target_os = "android")]
+                        if android_target.is_some() {
+                            android_packages::refresh_content_locale(cx);
                         }
                         crate::core::minecraft::assets::notify_paths_changed(vec![saved_world_path]);
                         toast::success(cx, t!("LevelDat.save_success"));
@@ -463,7 +481,9 @@ impl ManagePageView {
         let Some(editor) = self.level_dat_editor.as_ref() else {
             return;
         };
-        launch_map_version(&editor.version, &editor.asset, cx);
+        if let Some(version) = &editor.version {
+            launch_map_version(version, &editor.asset, cx);
+        }
     }
 
     pub fn open_code_window(&mut self, cx: &mut Context<Self>) {
@@ -481,10 +501,13 @@ impl ManagePageView {
             return;
         };
 
+        let Some(version) = editor.version.clone() else {
+            return;
+        };
         let initial_text = editor.json_editor.read(cx).value();
         crate::ui::window::level_dat::open_code_window(
             crate::ui::window::level_dat::CodeWindowInit {
-                version: editor.version.clone(),
+                version,
                 asset: editor.asset.clone(),
                 document_version: editor.document.version(),
                 initial_text,
@@ -568,23 +591,108 @@ impl ManagePageView {
         let Some(version) = self.selected_version(state).cloned() else {
             return;
         };
+        self.load_level_dat_editor(
+            Some(version),
+            asset,
+            #[cfg(target_os = "android")]
+            None,
+            window,
+            cx,
+        );
+    }
+
+    #[cfg(target_os = "android")]
+    pub(super) fn open_android_level_dat_editor(
+        &mut self,
+        instance: uuid::Uuid,
+        world: uuid::Uuid,
+        name: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::state::ManageAssetKind;
+        self.load_level_dat_editor(
+            None,
+            ManageAssetEntry {
+                key: world.to_string().into(),
+                folder_name: world.to_string().into(),
+                display_name: name,
+                detail: None,
+                description: None,
+                file_path: SharedString::default(),
+                open_path: SharedString::default(),
+                icon_path: None,
+                modified_iso: None,
+                modified_label: None,
+                size_bytes: None,
+                size_label: None,
+                source: None,
+                edition: None,
+                gdk_user: None,
+                enabled: None,
+                mod_type: None,
+                inject_delay_ms: None,
+                resource_pack_count: None,
+                behavior_pack_count: None,
+                skin_count: None,
+                first_skin_full_texture_path: None,
+                first_skin_model_label: None,
+                skin_previews: None,
+                cape_previews: None,
+                kind: ManageAssetKind::Map,
+            },
+            Some((instance, world)),
+            window,
+            cx,
+        );
+    }
+
+    fn load_level_dat_editor(
+        &mut self,
+        version: Option<ManagedVersionEntry>,
+        mut asset: ManageAssetEntry,
+        #[cfg(target_os = "android")] android_target: Option<(uuid::Uuid, uuid::Uuid)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.level_dat_editor.as_ref().is_some_and(|editor| editor.saving) {
+            return;
+        }
         let folder_path = asset.file_path.to_string();
         cx.spawn_in(window, async move |handle, cx| {
             let result = crate::tasks::runtime::blocking::run(
                 crate::tasks::runtime::BlockingTaskOptions::hidden("读取 level.dat"),
                 move || {
+                    #[cfg(target_os = "android")]
+                    if let Some((instance, world)) = android_target {
+                        return (|| -> anyhow::Result<_> {
+                            let target = crate::android::instance_store()?.load(instance)?;
+                            let (document, path) =
+                                crate::android::instances::content::read_world_metadata(&target, world)?;
+                            let counts = bedrock_world::discover::pack_counts(&path);
+                            Ok((document, counts, path))
+                        })().map_err(|error| t!("LevelDat.read_failed", error = format!("{error:#}")).to_string());
+                    }
+                    let path = std::path::PathBuf::from(&folder_path);
                     let document = data::read_level_dat(&folder_path)?;
-                    let counts =
-                        bedrock_world::discover::pack_counts(std::path::Path::new(&folder_path));
-                    Ok((document, counts))
+                    let counts = bedrock_world::discover::pack_counts(&path);
+                    Ok((document, counts, path))
                 },
             )
             .await;
 
             let _ = handle.update_in(cx, |this, window, cx| {
+                #[cfg(target_os = "android")]
+                if let Some((instance, _)) = android_target
+                    && (android_packages::selected(cx) != Some(android_packages::Selection::Instance(instance))
+                        || gpui_router::use_location(cx).pathname != AppRoute::Manage.pathname())
+                {
+                    return;
+                }
                 match result {
-                    Ok((document, (resource_packs, behavior_packs))) => {
-                        let mut asset = asset;
+                    Ok((document, (resource_packs, behavior_packs), path)) => {
+                        asset.file_path = path.to_string_lossy().into_owned().into();
+                        asset.open_path = asset.file_path.clone();
                         asset.resource_pack_count = resource_packs;
                         asset.behavior_pack_count = behavior_packs;
                         let json_text = match level_dat_editor::document_to_json_text(&document) {
@@ -643,6 +751,8 @@ impl ManagePageView {
                         this._subscriptions.push(repaint_subscription);
                         this.level_dat_editor = Some(level_dat_editor::LevelDatEditorModalState {
                             version,
+                            #[cfg(target_os = "android")]
+                            android_target,
                             asset,
                             document,
                             json_editor,

@@ -60,117 +60,197 @@ fn try_open_native_file_dialog() -> Option<NativeFileDialogGuard> {
         .then_some(NativeFileDialogGuard)
 }
 
-/// Open a native directory picker and return the selected directory path.
-pub fn pick_directory_path(window: &Window) -> Option<String> {
-    let _dialog_guard = try_open_native_file_dialog()?;
-    window.activate_window();
-    rfd::FileDialog::new()
-        .set_parent(window)
-        .pick_folder()
-        .map(|path| path.to_string_lossy().into_owned())
-}
-
-/// Opens a native file picker, optionally parented to a window.
-pub fn pick_file_path(
+/// Requests local, readable files without blocking the platform event loop.
+pub fn prompt_for_files(
     window: Option<&Window>,
     filter_name: &str,
     extensions: &[&str],
-) -> Option<String> {
-    let _dialog_guard = if window.is_some() {
-        Some(try_open_native_file_dialog()?)
-    } else {
-        None
-    };
-
-    let mut dialog = rfd::FileDialog::new();
-    if let Some(window) = window {
-        window.activate_window();
-        dialog = dialog.set_parent(window);
-    }
-    if !extensions.is_empty() {
-        dialog = dialog.add_filter(filter_name, extensions);
-    }
-
-    dialog
-        .pick_file()
-        .map(|path| path.to_string_lossy().to_string())
-}
-
-/// Opens a parented file picker and returns its selection without blocking GPUI.
-pub fn prompt_for_file_path(
-    window: &Window,
-    filter_name: &str,
-    extensions: &[&str],
-) -> Option<impl Future<Output = Option<PathBuf>> + use<>> {
+    multiple: bool,
+    cx: &gpui::App,
+) -> Option<impl Future<Output = anyhow::Result<Vec<PathBuf>>> + use<>> {
     let guard = try_open_native_file_dialog()?;
-    window.activate_window();
-    let mut dialog = rfd::AsyncFileDialog::new().set_parent(window);
-    if !extensions.is_empty() {
-        dialog = dialog.add_filter(filter_name, extensions);
-    }
+    #[cfg(not(target_os = "android"))]
+    let selection = {
+        let _ = cx;
+        let mut dialog = rfd::AsyncFileDialog::new();
+        if let Some(window) = window {
+            window.activate_window();
+            dialog = dialog.set_parent(window);
+        }
+        if !extensions.is_empty() {
+            dialog = dialog.add_filter(filter_name, extensions);
+        }
+        async move {
+            Ok::<Vec<PathBuf>, anyhow::Error>(if multiple {
+                dialog
+                    .pick_files()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|file| file.path().to_owned())
+                    .collect()
+            } else {
+                dialog
+                    .pick_file()
+                    .await
+                    .into_iter()
+                    .map(|file| file.path().to_owned())
+                    .collect()
+            })
+        }
+    };
+    #[cfg(target_os = "android")]
+    let selection = {
+        let _ = window;
+        let documents = cx.prompt_for_files(
+            gpui::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple,
+                prompt: Some(filter_name.to_owned().into()),
+            },
+            extensions,
+        );
+        async move { Ok::<Vec<PathBuf>, anyhow::Error>(documents.await??.unwrap_or_default()) }
+    };
+    let extensions = extensions
+        .iter()
+        .map(|extension| extension.to_string())
+        .collect::<Vec<_>>();
     Some(async move {
         let _guard = guard;
-        dialog.pick_file().await.map(|file| file.path().to_owned())
+        validate_selection(selection.await?, &extensions)
     })
 }
 
-/// Open a native file picker and return a selected background image path.
-pub fn pick_background_image_path() -> Option<String> {
-    pick_file_path(
-        None,
-        "Image",
-        &["webp", "gif", "png", "apng", "jpg", "jpeg", "bmp"],
-    )
+fn validate_selection(files: Vec<PathBuf>, extensions: &[String]) -> anyhow::Result<Vec<PathBuf>> {
+    if !extensions.is_empty()
+        && files.iter().any(|path| {
+            !path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|actual| {
+                    extensions
+                        .iter()
+                        .any(|allowed| actual.eq_ignore_ascii_case(allowed))
+                })
+        })
+    {
+        anyhow::bail!(
+            "{}",
+            t!("FilePicker.unsupported", extensions = extensions.join(", "))
+        );
+    }
+    Ok(files)
 }
 
-/// Open a native file picker and return a selected font path.
-pub fn pick_font_path() -> Option<String> {
-    pick_file_path(None, "Font", &["ttf", "otf", "ttc"])
-}
-
-/// Opens a native multi-file picker parented to `window`.
-pub fn pick_file_paths(
-    window: &Window,
+pub fn prompt_for_file(
+    window: Option<&Window>,
     filter_name: &str,
     extensions: &[&str],
-) -> Vec<String> {
-    let Some(_dialog_guard) = try_open_native_file_dialog() else {
-        return Vec::new();
+    cx: &gpui::App,
+) -> Option<impl Future<Output = anyhow::Result<Option<PathBuf>>> + use<>> {
+    let selection = prompt_for_files(window, filter_name, extensions, false, cx)?;
+    Some(async move { Ok(selection.await?.into_iter().next()) })
+}
+
+pub fn report_failure(cx: &mut gpui::App, error: anyhow::Error) {
+    warn!(%error, "file picker failed");
+    crate::ui::components::toast::error(cx, t!("FilePicker.failed", error = error.to_string()));
+}
+
+pub fn with_file<T: 'static>(
+    filter_name: &str,
+    extensions: &[&str],
+    cx: &mut gpui::Context<T>,
+    apply: impl FnOnce(&mut T, Option<PathBuf>, &mut gpui::Context<T>) + 'static,
+) {
+    let Some(selection) = prompt_for_file(None, filter_name, extensions, cx) else {
+        return;
     };
-    window.activate_window();
+    cx.spawn(async move |view, cx| {
+        let result = selection.await;
+        let _ = view.update(cx, |view, cx| match result {
+            Ok(path) => apply(view, path, cx),
+            Err(error) => report_failure(cx, error),
+        });
+    })
+    .detach();
+}
 
-    let mut dialog = rfd::FileDialog::new().set_parent(window);
-    if !extensions.is_empty() {
-        dialog = dialog.add_filter(filter_name, extensions);
+pub fn pick_directory_path(window: &Window, cx: &mut gpui::App) -> Option<String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = cx;
+        let _dialog_guard = try_open_native_file_dialog()?;
+        window.activate_window();
+        rfd::FileDialog::new()
+            .set_parent(window)
+            .pick_folder()
+            .map(|path| path.to_string_lossy().into_owned())
     }
-
-    dialog
-        .pick_files()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect()
+    #[cfg(target_os = "android")]
+    {
+        let _ = window;
+        crate::ui::components::toast::error(cx, t!("FilePicker.android_directory_unavailable"));
+        None
+    }
 }
 
 pub fn pick_save_path(
     filter_name: &str,
     extensions: &[&str],
     default_file_name: &str,
+    cx: &mut gpui::App,
 ) -> Option<String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = cx;
+        pick_desktop_save_path(filter_name, extensions, default_file_name)
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (filter_name, extensions, default_file_name);
+        crate::ui::components::toast::error(cx, t!("FilePicker.android_export_unavailable"));
+        None
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn pick_desktop_save_path(
+    filter_name: &str,
+    extensions: &[&str],
+    default_file_name: &str,
+) -> Option<String> {
+    let _guard = try_open_native_file_dialog()?;
     let mut dialog = rfd::FileDialog::new().set_file_name(default_file_name);
     if !extensions.is_empty() {
         dialog = dialog.add_filter(filter_name, extensions);
     }
-
     dialog
         .save_file()
-        .map(|path| path.to_string_lossy().to_string())
+        .map(|path| path.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::NativeFileDialogGate;
+    use super::{NativeFileDialogGate, validate_selection};
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn extension_validation_rejects_a_mixed_batch_and_accepts_uppercase() {
+        let allowed = ["mcpack".to_owned(), "zip".to_owned()];
+        let valid = PathBuf::from("example.MCPACK");
+        assert_eq!(
+            validate_selection(vec![valid.clone()], &allowed).unwrap(),
+            vec![valid.clone()]
+        );
+        assert!(
+            validate_selection(vec![valid, PathBuf::from("example.mcpack.exe")], &allowed).is_err()
+        );
+        assert!(validate_selection(Vec::new(), &allowed).unwrap().is_empty());
+    }
 
     #[test]
     fn native_file_dialog_gate_rejects_duplicate_and_recent_requests() {

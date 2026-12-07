@@ -1,5 +1,11 @@
 use super::XboxProfile;
+#[cfg(not(target_os = "android"))]
 use keyring::{Entry, Error as KeyringError};
+#[cfg(target_os = "android")]
+use android::{Entry, KeyringError};
+
+#[cfg(target_os = "android")]
+mod android;
 use secrecy::{ExposeSecret as _, SecretSlice, SecretString};
 use serde::{Deserialize, Serialize};
 
