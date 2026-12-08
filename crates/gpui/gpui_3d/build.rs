@@ -82,7 +82,8 @@ fn main() {
     #[allow(unused_mut)] // The pure-engine build has no GPUI shader extension.
     let mut shaders = ShaderSet::new("scene_view")
         .dx12_artifact_policy(Dx12ArtifactPolicy::RequireBytecode)
-        .backend_selection(BackendSelection::Platform);
+        .backend_selection(BackendSelection::Platform)
+        .android_gles_artifacts();
     #[cfg(feature = "gpui-sidecar")]
     {
         println!("cargo:rerun-if-changed=src/sampled_table_capacity.rs");

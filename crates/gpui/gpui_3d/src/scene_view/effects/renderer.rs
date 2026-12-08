@@ -68,6 +68,8 @@ impl EffectsRenderer {
             // One unified capability query, plus the shader-side ability to read
             // multisampled depth. Both decide the geometry sample count; the kernel of
             // 4x MSAA is that every attachment of the pass shares it.
+            // The MSAA shader variants consume exactly four samples; any other
+            // sample count requires a corresponding shader variant.
             let compositor_resources = Compositor::new(device, &context)?;
             // A multisampled depth load cannot be unprojected at the pixel
             // center. All native backends must provide an actual fixed sample

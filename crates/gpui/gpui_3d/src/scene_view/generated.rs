@@ -77,6 +77,8 @@ pub(super) fn create_shader(
         BackendKind::Vulkan => artifacts::scene_view_vulkan_shader(entry),
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         BackendKind::OpenGl => artifacts::scene_view_opengl_shader(entry),
+        #[cfg(target_os = "android")]
+        BackendKind::OpenGl => artifacts::scene_view_opengl_es_shader(entry),
         _ => None,
     }
     .ok_or_else(|| anyhow!("GPU voxel meshing shader is unavailable"))?;

@@ -325,6 +325,8 @@ fn shader<D: Device>(device: &mut D, stage: ShaderStage, entry: &str) -> ShaderM
         BackendKind::Vulkan => artifacts::scene_view_vulkan_shader(entry),
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         BackendKind::OpenGl => artifacts::scene_view_opengl_shader(entry),
+        #[cfg(target_os = "android")]
+        BackendKind::OpenGl => artifacts::scene_view_opengl_es_shader(entry),
         _ => None,
     }
     .unwrap();

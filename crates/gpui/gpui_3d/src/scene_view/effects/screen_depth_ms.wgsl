@@ -6,7 +6,9 @@
 // Resolve multi-sample albedo in screen space, retaining coverage without a
 // second geometry pass or an extra native color-resolve attachment.
 fn load_material_albedo(at:vec2<i32>)->vec4<f32>{
-    let count=textureNumSamples(albedos);
+    // ScreenRenderer only selects 4x or the separate single-sample shader.
+    // Avoid textureNumSamples, which GLSL ES 3.10 cannot express.
+    let count=4u;
     var color=vec4<f32>(0.0);
     for(var sample=0u;sample<count;sample++){
         color+=textureLoad(albedos,at,i32(sample));

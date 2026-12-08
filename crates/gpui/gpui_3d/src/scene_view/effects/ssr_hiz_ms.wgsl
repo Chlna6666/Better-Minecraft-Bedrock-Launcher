@@ -10,7 +10,7 @@ struct HiZVertexMs { @builtin(position) clip_position:vec4<f32> };
         min(p.x+1,size.x-1),min(p.y+1,size.y-1)
     );
     var nearest=1.0;
-    for(var sample=0u;sample<textureNumSamples(source_depth_ms);sample++){
+    for(var sample=0u;sample<4u;sample++){
         nearest=min(nearest,textureLoad(source_depth_ms,taps.xy,i32(sample)).r);
         nearest=min(nearest,textureLoad(source_depth_ms,taps.zy,i32(sample)).r);
         nearest=min(nearest,textureLoad(source_depth_ms,taps.xw,i32(sample)).r);

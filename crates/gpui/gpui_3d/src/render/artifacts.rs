@@ -21,6 +21,8 @@ pub(super) fn embedded_shader(
     let artifact = match backend {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         BackendKind::OpenGl => scene_view_opengl_shader(entry_point),
+        #[cfg(target_os = "android")]
+        BackendKind::OpenGl => scene_view_opengl_es_shader(entry_point),
         #[cfg(target_os = "windows")]
         BackendKind::Dx11 => scene_view_dx11_shader(entry_point),
         #[cfg(target_os = "windows")]
