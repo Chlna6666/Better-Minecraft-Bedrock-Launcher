@@ -118,10 +118,36 @@ pub(super) fn write_animated_blur_pass(
     // CSS blur() measures the Gaussian standard deviation, not the kernel support.
     let sigma = radius;
     let support = 3.0 * sigma;
-    let adjacent_taps = support <= 8.0;
-    let tap_step = if adjacent_taps { 1.0 } else { support / 8.0 };
+    if support > 8.0 {
+        // The wide path needs continuous texel coverage on HiDPI surfaces. A
+        // sparse 17-tap comb samples an isolated glyph several times rather
+        // than integrating it. Precompute geometric weights once per pass.
+        // Keep the central lobe dense while bounding the two-axis filter
+        // cost. Retain unit spacing in the tail until it reaches its budget.
+        let dense_count = support.floor().min(40.0);
+        let tail_span = support.floor() - dense_count;
+        let tail_count = tail_span.min(12.0);
+        let tail_step = tail_span / tail_count.max(1.0);
+        let tail_start = dense_count + 0.5 + tail_step * 0.5;
+        let relative_tail_start = tail_start / sigma;
+        let relative_tail_step = tail_step / sigma;
+        let q = (-0.5 * sigma.recip().powi(2)).exp();
+        let tail_ratio_step = (-relative_tail_step.powi(2)).exp();
+        let tail_weight = tail_step * (-0.5 * relative_tail_start.powi(2)).exp();
+        let tail_ratio =
+            (-relative_tail_step * (relative_tail_start + 0.5 * relative_tail_step)).exp();
+        for lane in [
+            q, tail_ratio_step, dense_count, tail_count,
+            tail_step, tail_start, tail_weight, tail_ratio, 1.0, 0.0,
+        ] {
+            write_f32_vec(bytes, lane);
+        }
+        write_u32_vec(bytes, animation_slot_plus_one);
+        write_u32_vec(bytes, 0);
+        return;
+    }
     let gaussian = |distance: f32| {
-        if adjacent_taps && distance > support {
+        if distance > support {
             0.0
         } else {
             (-(distance * distance) / (2.0 * sigma * sigma).max(1e-8)).exp()
@@ -133,8 +159,8 @@ pub(super) fn write_animated_blur_pass(
     let mut pair_weights = [0.0_f32; 4];
     let mut weight_sum = center_weight;
     for pair in 0..4 {
-        let tap0 = (pair * 2 + 1) as f32 * tap_step;
-        let tap1 = (pair * 2 + 2) as f32 * tap_step;
+        let tap0 = (pair * 2 + 1) as f32;
+        let tap1 = (pair * 2 + 2) as f32;
         let weight0 = gaussian(tap0);
         let weight1 = gaussian(tap1);
         let pair_weight = weight0 + weight1;
@@ -155,7 +181,7 @@ pub(super) fn write_animated_blur_pass(
         write_f32_vec(bytes, weight * normalization);
     }
     write_f32_vec(bytes, center_weight * normalization);
-    write_f32_vec(bytes, if adjacent_taps { 1.0 } else { 0.0 });
+    write_f32_vec(bytes, 1.0);
     // center_and_pad.z is an ABI-stable padding lane for animation_slot + 1.
     write_u32_vec(bytes, animation_slot_plus_one);
     write_u32_vec(bytes, 0);

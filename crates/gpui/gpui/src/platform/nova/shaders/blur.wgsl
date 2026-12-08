@@ -1,13 +1,15 @@
 // Shared GPU Gaussian filter and filtered-layer compositor.
 //
 // Small kernels use adjacent texels: four bilinear pairs on each side plus the center (9 fetches).
-// Wider kernels expand each pair back into two logical taps (17 fetches). Hardware linear
-// filtering cannot correctly merge taps that are several source pixels apart.
+// Wider kernels pair consecutive central texels instead of forming a sparse comb. Only the
+// low-weight tails widen their tap bins when the kernel needs to fit its sample budget.
 
 struct BackdropBlurPass {
     offsets: vec4<f32>,
     weights: vec4<f32>,
-    // x = center weight, y = adjacent-tap flag, z = bitcast(animation_slot + 1), w = reserved.
+    // x = center weight, y = small-kernel flag, z = bitcast(animation_slot + 1), w = reserved.
+    // Wide kernels use offsets = (q, tail ratio step, dense count, tail count) and
+    // weights = (tail step, first tail offset, first tail weight, first tail ratio).
     center_and_pad: vec4<f32>,
 }
 
@@ -66,17 +68,10 @@ struct BackdropBlurVarying {
     @location(9) local_position: vec2<f32>,
 }
 
-const GAUSSIAN_PAIR0_CENTROID_IN_TAPS: f32 = 1.4474603;
-const GAUSSIAN_PAIR_RATIOS: array<f32, 4> = array<f32, 4>(
-    0.8098247,
-    0.6112877,
-    0.4614242,
-    0.3483013,
-);
 const MIN_BLUR_SIGMA: f32 = 1.0 / 4096.0;
 
-fn gaussian_weight(distance: f32, sigma: f32, support: f32, adjacent_taps: bool) -> f32 {
-    if (adjacent_taps && distance > support) {
+fn gaussian_weight(distance: f32, sigma: f32, support: f32) -> f32 {
+    if (distance > support) {
         return 0.0;
     }
     return exp(-(distance * distance) / max(2.0 * sigma * sigma, 1e-8));
@@ -85,18 +80,35 @@ fn gaussian_weight(distance: f32, sigma: f32, support: f32, adjacent_taps: bool)
 fn build_gaussian_kernel(radius: f32) -> GaussianKernel {
     let sigma = max(abs(radius), MIN_BLUR_SIGMA);
     let support = 3.0 * sigma;
-    let adjacent_taps = support <= 8.0;
-    let tap_step = select(support / 8.0, 1.0, adjacent_taps);
+    if (support > 8.0) {
+        let dense_count = min(floor(support), 40.0);
+        let tail_span = floor(support) - dense_count;
+        let tail_count = min(tail_span, 12.0);
+        let tail_step = tail_span / max(tail_count, 1.0);
+        let tail_start = dense_count + 0.5 + tail_step * 0.5;
+        let relative_tail_step = tail_step / sigma;
+        let relative_tail_start = tail_start / sigma;
+        let inverse_sigma = 1.0 / sigma;
+        let q = exp(-0.5 * inverse_sigma * inverse_sigma);
+        let tail_ratio_step = exp(-relative_tail_step * relative_tail_step);
+        let tail_weight = tail_step * exp(-0.5 * relative_tail_start * relative_tail_start);
+        let tail_ratio = exp(-relative_tail_step * (relative_tail_start + 0.5 * relative_tail_step));
+        return GaussianKernel(
+            vec4<f32>(q, tail_ratio_step, dense_count, tail_count),
+            vec4<f32>(tail_step, tail_start, tail_weight, tail_ratio),
+            1.0, 0.0,
+        );
+    }
 
     var offsets = vec4<f32>(0.0);
     var pair_weights = vec4<f32>(0.0);
     let center_weight = 1.0;
     var weight_sum = center_weight;
     for (var pair: u32 = 0u; pair < 4u; pair = pair + 1u) {
-        let tap0 = f32(pair * 2u + 1u) * tap_step;
-        let tap1 = f32(pair * 2u + 2u) * tap_step;
-        let weight0 = gaussian_weight(tap0, sigma, support, adjacent_taps);
-        let weight1 = gaussian_weight(tap1, sigma, support, adjacent_taps);
+        let tap0 = f32(pair * 2u + 1u);
+        let tap1 = f32(pair * 2u + 2u);
+        let weight0 = gaussian_weight(tap0, sigma, support);
+        let weight1 = gaussian_weight(tap1, sigma, support);
         let pair_weight = weight0 + weight1;
         offsets[pair] = select(
             tap0,
@@ -112,7 +124,7 @@ fn build_gaussian_kernel(radius: f32) -> GaussianKernel {
     kernel.offsets = offsets;
     kernel.weights = pair_weights * normalization;
     kernel.center_weight = center_weight * normalization;
-    kernel.adjacent_taps = select(0.0, 1.0, adjacent_taps);
+    kernel.adjacent_taps = 1.0;
     return kernel;
 }
 
@@ -173,7 +185,6 @@ fn gaussian_blur(input: BackdropBlurPassVarying) -> vec4<f32> {
     let horizontal = (input.instance_id & 1u) == 0u;
     let axis = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), horizontal);
     let texel_axis = axis / source_size;
-    let tap_step = input.offsets.x / GAUSSIAN_PAIR0_CENTROID_IN_TAPS;
 
     var color = sample_backdrop_blur_texture(input.texture_coords) * input.center_weight;
     if (input.adjacent_taps != 0.0) {
@@ -187,22 +198,45 @@ fn gaussian_blur(input: BackdropBlurPassVarying) -> vec4<f32> {
         }
         return color;
     }
-    for (var pair: u32 = 0u; pair < 4u; pair = pair + 1u) {
-        let first_tap = f32(pair * 2u + 1u);
-        let second_tap = first_tap + 1.0;
-        let ratio = GAUSSIAN_PAIR_RATIOS[pair];
-        let pair_weight = input.weights[pair];
-        let first_weight = pair_weight / (1.0 + ratio);
-        let second_weight = pair_weight - first_weight;
-        let first_delta = texel_axis * (tap_step * first_tap);
-        let second_delta = texel_axis * (tap_step * second_tap);
-
-        color += sample_backdrop_blur_texture(input.texture_coords + first_delta) * first_weight;
-        color += sample_backdrop_blur_texture(input.texture_coords - first_delta) * first_weight;
-        color += sample_backdrop_blur_texture(input.texture_coords + second_delta) * second_weight;
-        color += sample_backdrop_blur_texture(input.texture_coords - second_delta) * second_weight;
+    let q = input.offsets.x;
+    let q_squared = q * q;
+    let dense_count = u32(input.offsets.z);
+    var weight = q;
+    var ratio = q * q_squared;
+    var normalization = 1.0;
+    for (var tap = 1u; tap <= dense_count; tap += 2u) {
+        // exp(-n^2 * a) advances geometrically; avoid exp per pixel/tap.
+        var next_weight = 0.0;
+        if (tap < dense_count) {
+            next_weight = weight * ratio;
+        }
+        let pair_weight = weight + next_weight;
+        let delta = texel_axis * (f32(tap) + next_weight / max(pair_weight, 1e-8));
+        color += sample_backdrop_blur_texture(input.texture_coords + delta) * pair_weight;
+        color += sample_backdrop_blur_texture(input.texture_coords - delta) * pair_weight;
+        normalization += 2.0 * pair_weight;
+        ratio *= q_squared;
+        weight = next_weight * ratio;
+        ratio *= q_squared;
     }
-    return color;
+
+    // Forty adjacent central taps are only twenty bilinear fetches per
+    // side. Up to twelve unpaired tail samples per side keep the total
+    // bound at 65 fetches per axis without a dense-to-sparse cost cliff.
+    let tail_count = u32(input.offsets.w);
+    let tail_delta = texel_axis * input.weights.x;
+    var delta = texel_axis * input.weights.y;
+    weight = input.weights.z;
+    ratio = input.weights.w;
+    for (var tap = 0u; tap < tail_count; tap += 1u) {
+        color += sample_backdrop_blur_texture(input.texture_coords + delta) * weight;
+        color += sample_backdrop_blur_texture(input.texture_coords - delta) * weight;
+        normalization += 2.0 * weight;
+        weight *= ratio;
+        ratio *= input.offsets.y;
+        delta += tail_delta;
+    }
+    return color / normalization;
 }
 
 @fragment

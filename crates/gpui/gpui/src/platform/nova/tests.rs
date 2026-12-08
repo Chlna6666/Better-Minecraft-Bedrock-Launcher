@@ -1420,46 +1420,92 @@ fn inherited_transparent_surface_uses_premultiplied_output() {
 }
 
 #[test]
-fn backdrop_blur_kernel_uses_css_radius_as_sigma() {
-    const SIGMA: f32 = 12.0;
-    const FIRST_PAIR_CENTROID_IN_TAPS: f32 = 1.4474603;
-    const GAUSSIAN_PAIR_RATIOS: [f32; 4] = [0.8098247, 0.6112877, 0.4614242, 0.3483013];
-
+fn wide_backdrop_blur_covers_each_texel_and_preserves_css_sigma() {
+    const SIGMA: f32 = 12.0; // 4dp on a 3x display.
     let mut bytes = Vec::new();
     write_backdrop_blur_pass(&mut bytes, SIGMA);
 
     assert_eq!(bytes.len(), BACKDROP_BLUR_PASS_BYTES);
-    let offsets = [
-        read_f32_at(&bytes, 0),
-        read_f32_at(&bytes, 4),
-        read_f32_at(&bytes, 8),
-        read_f32_at(&bytes, 12),
-    ];
-    let pair_weights = [
-        read_f32_at(&bytes, 16),
-        read_f32_at(&bytes, 20),
-        read_f32_at(&bytes, 24),
-        read_f32_at(&bytes, 28),
-    ];
-    let center_weight = read_f32_at(&bytes, 32);
-    let total_weight = center_weight + 2.0 * pair_weights.into_iter().sum::<f32>();
-    assert!((total_weight - 1.0).abs() < 1e-5);
+    assert_eq!(read_f32_at(&bytes, 36), 0.0, "uses the wide path");
+    let q = read_f32_at(&bytes, 0);
+    let q_squared = q * q;
+    let count = read_f32_at(&bytes, 8) as usize;
+    assert_eq!(count, 36);
+    assert_eq!(read_f32_at(&bytes, 12), 0.0, "no sparse tail");
+    let mut kernel = [0.0_f32; 37];
+    kernel[0] = 1.0;
+    let mut weight = q;
+    let mut ratio = q * q_squared;
+    let mut normalization = 1.0;
+    for tap in (1..=count).step_by(2) {
+        let next_weight = if tap < count { weight * ratio } else { 0.0 };
+        kernel[tap] = weight;
+        if tap < count {
+            kernel[tap + 1] = next_weight;
+        }
+        normalization += 2.0 * (weight + next_weight);
+        ratio *= q_squared;
+        weight = next_weight * ratio;
+        ratio *= q_squared;
+    }
 
-    let tap_step = offsets[0] / FIRST_PAIR_CENTROID_IN_TAPS;
-    let second_moment = GAUSSIAN_PAIR_RATIOS
-        .into_iter()
-        .enumerate()
-        .map(|(pair, ratio)| {
-            let pair_weight = pair_weights[pair];
-            let first_weight = pair_weight / (1.0 + ratio);
-            let second_weight = pair_weight - first_weight;
-            let first_tap = (pair * 2 + 1) as f32 * tap_step;
-            let second_tap = (pair * 2 + 2) as f32 * tap_step;
-            2.0 * (first_weight * first_tap * first_tap + second_weight * second_tap * second_tap)
-        })
-        .sum::<f32>();
+    // A unit-width bright stroke must produce one smooth lobe. Previously
+    // the first two positive taps were at 4.5 and 9 pixels, so all texels
+    // between the center and 4px had zero weight despite σ being 12px.
+    assert!(kernel.windows(2).all(|weights| weights[0] > weights[1] && weights[1] > 0.0));
+    for (offset, weight) in kernel.into_iter().enumerate() {
+        let expected = (-0.5 * (offset as f32 / SIGMA).powi(2)).exp();
+        assert!((weight - expected).abs() < 4e-6, "offset {offset}");
+    }
+    let second_moment = 2.0 * kernel.into_iter().enumerate()
+        .map(|(offset, weight)| weight * (offset as f32).powi(2))
+        .sum::<f32>() / normalization;
+    assert!((second_moment / SIGMA.powi(2) - 1.0).abs() < 0.05);
+}
 
-    assert!((second_moment / (SIGMA * SIGMA) - 1.0).abs() <= 0.05);
+#[test]
+fn wide_backdrop_blur_bounds_extreme_radius_sampling() {
+    let mut previous_fetches = 0;
+    for sigma in [12.0, 13.0, 14.0, 16.0, 17.0, 18.0, 24.0, 96.0] {
+        let mut bytes = Vec::new();
+        write_backdrop_blur_pass(&mut bytes, sigma);
+        let dense_count = read_f32_at(&bytes, 8) as u32;
+        let tail_count = read_f32_at(&bytes, 12) as u32;
+        let fetches = 1 + 2 * (dense_count.div_ceil(2) + tail_count);
+        assert!(fetches >= previous_fetches && fetches <= 65);
+        previous_fetches = fetches;
+        let q = read_f32_at(&bytes, 0);
+        let mut normalization = 1.0;
+        let mut second_moment = 0.0;
+        for offset in 1..=dense_count {
+            let offset = offset as f32;
+            let weight = q.powf(offset * offset);
+            normalization += 2.0 * weight;
+            second_moment += 2.0 * weight * offset * offset;
+        }
+        if tail_count != 0 {
+            let step = read_f32_at(&bytes, 16);
+            let start = read_f32_at(&bytes, 20);
+            let mut weight = read_f32_at(&bytes, 24);
+            let mut ratio = read_f32_at(&bytes, 28);
+            let ratio_step = read_f32_at(&bytes, 4);
+            assert_eq!(start - step * 0.5, dense_count as f32 + 0.5);
+            let support = (sigma * 3.0).floor();
+            assert!(
+                (start + (tail_count as f32 - 0.5) * step - (support + 0.5)).abs() < 1e-4
+            );
+            assert!(weight > 0.0 && weight.is_finite());
+            for tap in 0..tail_count {
+                let offset = start + tap as f32 * step;
+                normalization += 2.0 * weight;
+                second_moment += 2.0 * weight * offset * offset;
+                weight *= ratio;
+                ratio *= ratio_step;
+            }
+        }
+        let effective_variance = second_moment / normalization;
+        assert!((effective_variance / sigma.powi(2) - 1.0).abs() < 0.05);
+    }
 }
 
 #[test]
