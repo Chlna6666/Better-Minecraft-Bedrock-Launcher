@@ -6,7 +6,7 @@ use std::{
     rc::Rc,
     sync::{Arc, Mutex},
     thread::{self, ThreadId},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -102,6 +102,7 @@ pub struct AndroidWindow {
     surface: RefCell<Option<Surface>>,
     atlas: NovaRendererAtlas,
     options: RendererOptions,
+    renderer_backend: Cell<Option<RendererBackend>>,
     geometry: Cell<(Size<DevicePixels>, f32)>,
     active: Cell<bool>,
     visible: Cell<bool>,
@@ -112,6 +113,7 @@ pub struct AndroidWindow {
     pointer: Cell<Point<Pixels>>,
     appearance: Cell<WindowAppearance>,
     redraw_logged: Cell<bool>,
+    last_draw_error_log: Cell<Option<Instant>>,
 }
 
 type PickResult = Result<Option<Vec<PathBuf>>>;
@@ -124,6 +126,7 @@ pub struct AndroidPlatform {
     window: RefCell<Option<Rc<AndroidWindow>>>,
     files: PathBuf,
     backend: RendererBackend,
+    initial_fallback: Cell<RendererFallback>,
     appearance: Cell<WindowAppearance>,
     pending_documents: RefCell<Option<oneshot::Sender<PickResult>>>,
     pending_export: RefCell<Option<oneshot::Sender<ExportResult>>>,
@@ -151,12 +154,19 @@ impl AndroidPlatform {
             window: RefCell::new(None),
             files,
             backend,
+            initial_fallback: Cell::new(RendererFallback::Available),
             appearance: Cell::new(WindowAppearance::Dark),
             pending_documents: RefCell::new(None),
             pending_export: RefCell::new(None),
             quit: RefCell::new(None),
             reopen: RefCell::new(None),
         })
+    }
+
+    /// Enables one fallback between Vulkan and OpenGL ES before the first
+    /// window is published. Disable before opening a window for backend tests.
+    pub fn set_initial_renderer_fallback(&self, policy: RendererFallback) {
+        self.initial_fallback.set(policy);
     }
 
     pub fn set_system_dark_mode(&self, dark: bool) {
@@ -173,9 +183,22 @@ impl AndroidPlatform {
 
     pub fn run_tasks(&self) {
         assert!(self.dispatcher.is_main_thread());
-        let pending = std::mem::take(&mut *self.dispatcher.tasks.lock().unwrap());
-        for runnable in pending {
+        let mut pending = std::mem::take(&mut *self.dispatcher.tasks.lock().unwrap());
+        let deadline = Instant::now() + Duration::from_millis(2);
+        while let Some(runnable) = pending.pop_front() {
             runnable.run();
+            if !pending.is_empty() && Instant::now() >= deadline {
+                // Return to the Android Looper before bulk completions can
+                // monopolize input and Choreographer. Older work keeps FIFO
+                // precedence over jobs that arrived during this batch.
+                {
+                    let mut queue = self.dispatcher.tasks.lock().unwrap();
+                    pending.append(&mut queue);
+                    *queue = pending;
+                }
+                self.dispatcher.looper.schedule_tasks();
+                break;
+            }
         }
     }
 
@@ -312,8 +335,10 @@ impl Platform for AndroidPlatform {
             atlas: NovaRendererAtlas::new(),
             options: RendererOptions {
                 backend: self.backend,
+                fallback: self.initial_fallback.get(),
                 ..Default::default()
             },
+            renderer_backend: Cell::new(None),
             geometry: Cell::new((extent, scale)),
             active: Cell::new(true),
             visible: Cell::new(true),
@@ -324,6 +349,7 @@ impl Platform for AndroidPlatform {
             pointer: Cell::new(point(px(0.), px(0.))),
             appearance: Cell::new(self.appearance.get()),
             redraw_logged: Cell::new(false),
+            last_draw_error_log: Cell::new(None),
         });
         window.attach(native, extent, scale)?;
         self.window.replace(Some(window.clone()));
@@ -455,6 +481,12 @@ fn geometry(extent: Size<DevicePixels>, scale: f32) -> Bounds<Pixels> {
 }
 
 impl AndroidWindow {
+    /// The backend that successfully created this window. This remains stable
+    /// across Android Surface destruction and recreation.
+    pub fn renderer_backend(&self) -> RendererBackend {
+        self.renderer_backend.get().unwrap_or(self.options.backend)
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         let (extent, scale) = self.geometry.get();
         geometry(extent, scale)
@@ -467,15 +499,48 @@ impl AndroidWindow {
         scale: f32,
     ) -> Result<()> {
         self.detach();
-        let renderer = NovaRenderer::with_atlas(
-            &window,
-            self.options.backend,
-            &self.options,
-            GpuSubmissionMode::Deferred,
-            extent,
-            false,
-            self.atlas.clone(),
-        )?;
+        let selected = self.renderer_backend.get();
+        let preferred = selected.unwrap_or(match self.options.backend {
+            RendererBackend::Auto => RendererBackend::platform_default(),
+            backend => backend,
+        });
+        let create = |backend| {
+            let options = RendererOptions { backend, ..self.options.clone() };
+            NovaRenderer::with_atlas(
+                &window,
+                backend,
+                &options,
+                GpuSubmissionMode::Deferred,
+                extent,
+                false,
+                self.atlas.clone(),
+            )
+        };
+        let (backend, renderer) = match create(preferred) {
+            Ok(renderer) => (preferred, renderer),
+            Err(primary) => {
+                // A recreated surface must keep the application's renderer
+                // identity. Never migrate live GPUI extension resources.
+                let alternate = selected.is_none().then(|| {
+                    self.options.candidates(preferred).get(1).copied()
+                }).flatten();
+                let Some(alternate) = alternate else {
+                    return Err(primary);
+                };
+                self.atlas.invalidate_residency();
+                self.looper.diagnostic(
+                    true,
+                    &format!("GPUI {preferred:?} initialization failed: {primary:#}; trying {alternate:?}"),
+                );
+                let renderer = create(alternate).map_err(|fallback| {
+                    anyhow!(
+                        "GPUI could not open either Android backend; {preferred:?}: {primary:#}; {alternate:?}: {fallback:#}"
+                    )
+                })?;
+                (alternate, renderer)
+            }
+        };
+        self.renderer_backend.set(Some(backend));
         self.surface.replace(Some(Surface {
             renderer,
             _window: window,
@@ -498,6 +563,7 @@ impl AndroidWindow {
             drop(surface);
             self.atlas.invalidate_residency();
             self.redraw_logged.set(false);
+            self.last_draw_error_log.set(None);
             let mut notify = self.callbacks.borrow_mut().resources_lost.take();
             if let Some(notify) = &mut notify {
                 notify();
@@ -754,7 +820,7 @@ impl PlatformWindow for WindowRef {
         match result {
             Some(Ok(true)) => {
                 if !self.redraw_logged.replace(true) {
-                    let message = match self.options.backend {
+                    let message = match self.renderer_backend() {
                         RendererBackend::NovaOpenGl => "GPUI OpenGL ES frame presented",
                         RendererBackend::NovaVulkan => "GPUI Vulkan frame presented",
                         _ => "GPUI frame presented",
@@ -771,8 +837,13 @@ impl PlatformWindow for WindowRef {
                 PlatformFrameResult::Deferred
             }
             Some(Err(error)) => {
-                self.looper
-                    .diagnostic(true, &format!("GPUI draw: {error:#}"));
+                let now = Instant::now();
+                if self.last_draw_error_log.get().is_none_or(|last| {
+                    now.duration_since(last) >= Duration::from_secs(1)
+                }) {
+                    self.last_draw_error_log.set(Some(now));
+                    self.looper.diagnostic(true, &format!("GPUI draw: {error:#}"));
+                }
                 PlatformFrameResult::Deferred
             }
             None => PlatformFrameResult::Deferred,

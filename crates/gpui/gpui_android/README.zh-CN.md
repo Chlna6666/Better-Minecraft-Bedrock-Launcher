@@ -9,6 +9,9 @@ APK 负责 JNI、Choreographer 回调与 Java InputConnection。gfx 不依赖 An
 `gpui_platform::application()`，并持有 Application 和平台直到 Activity 销毁。
 Surface 销毁回调返回前应停止呈现并释放 GPU Surface。布局和触控用逻辑像素，
 交换链用 Surface 的物理像素。
+首个窗口发布前，初始化失败会尝试另一个已编译后端一次。做严格后端测试时，
+宿主可在打开窗口前用 `set_initial_renderer_fallback` 设为 `RendererFallback::Disabled`。
+窗口创建后通过 `AndroidWindow::renderer_backend` 获取实际后端；重建 Surface 不会切换。
 
 选文件和另存使用 Android 系统的存储访问框架（SAF）。App::prompt_for_files
 支持单选、多选和扩展名提示，返回有大小限制的应用私有副本，不把 content: URI

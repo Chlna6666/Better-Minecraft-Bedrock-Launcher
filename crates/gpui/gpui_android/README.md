@@ -12,6 +12,11 @@ before calling `gpui_platform::application()`. Retain the Application and platfo
 through the Activity lifetime. Stop drawing and retire the GPU surface before
 returning from Android's surface destruction callback. Android logical sizes are in
 density-independent pixels; swapchain extents always use native physical pixels.
+Before the first window is published, an initialization failure tries the other
+compiled backend once. Hosts can select `RendererFallback::Disabled` with
+`set_initial_renderer_fallback` before opening the window for strict testing.
+Read `AndroidWindow::renderer_backend` after creation to see the backend in use;
+surface recreation never changes it.
 
 The host uses Android's Storage Access Framework for document selection and export.
 App::prompt_for_files supports single or multiple files and extension hints. The host

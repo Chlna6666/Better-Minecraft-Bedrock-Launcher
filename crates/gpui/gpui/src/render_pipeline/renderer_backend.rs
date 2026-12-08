@@ -13,7 +13,7 @@ pub enum RendererBackend {
     Auto,
     /// Prefer the nova-gfx Vulkan renderer.
     NovaVulkan,
-    /// Prefer the native OpenGL 4.5 renderer on Windows or Linux.
+    /// Prefer OpenGL 4.5 on desktop, or OpenGL ES on Android.
     NovaOpenGl,
     /// Prefer the native nova-gfx Direct3D 11 renderer.
     NovaDx11,
@@ -286,7 +286,7 @@ impl RendererBackend {
             ))]
             Self::NovaVulkan,
             #[cfg(all(
-                any(target_os = "windows", target_os = "linux"),
+                any(target_os = "windows", target_os = "linux", target_os = "android"),
                 feature = "nova-gfx-opengl"
             ))]
             Self::NovaOpenGl,
