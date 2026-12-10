@@ -306,6 +306,7 @@ fn shadow_volume_overlaps(draw: Aabb, caster: Aabb) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Vec3;
 
     #[test]
     fn shadow_volume_keeps_upstream_and_touching_casters() {

@@ -389,6 +389,7 @@ mod generated;
 mod instance_cache;
 mod light_pass;
 mod page_refs;
+#[cfg(test)]
 mod reorder;
 pub(in crate::scene_view) mod stable_slots;
 mod sampled_textures;
@@ -2505,7 +2506,6 @@ impl SceneResources {
                 &self.uploaded_tables[1],
                 &mut next_instance_keys,
                 &mut instance_bytes,
-                &mut dirty_instance_run,
             )?
         };
         self.dirty_instance_run = dirty_instance_run;

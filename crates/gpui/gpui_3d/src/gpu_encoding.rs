@@ -286,7 +286,9 @@ pub(crate) fn encode_instance_records(
                     .world
                     .inverse()
                     .ok_or_else(|| anyhow!("GPUI 3D draw has a singular world transform"))?;
-                inverses.insert(draw.node, (draw.world, inverse));
+                if draws.len() > 1 {
+                    inverses.insert(draw.node, (draw.world, inverse));
+                }
                 inverse
             }
         };

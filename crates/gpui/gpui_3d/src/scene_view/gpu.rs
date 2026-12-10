@@ -16,12 +16,14 @@ use gfx_core::{
 use gpui::Bounds;
 // The Sidecar reuses the standalone 3D data encoders without duplicating shader ABI.
 pub(crate) use crate::gpu_encoding::{
-    EncodedMesh, encode_instance_records, encode_lights_into, encode_mesh,
+    EncodedMesh, encode_lights_into, encode_mesh,
     write_matrix, write_vec4,
 };
 use crate::gpu_encoding::encode_draw_record_with_textures;
 #[cfg(test)]
-pub(crate) use crate::gpu_encoding::{encode_draw_record, encode_instances_into, transpose};
+pub(crate) use crate::gpu_encoding::{
+    encode_draw_record, encode_instance_records, encode_instances_into, transpose,
+};
 #[cfg(test)]
 use crate::{PreparedLight, PreparedScene};
 use gpui::ExtensionDevice;

@@ -766,7 +766,9 @@ impl SceneResources {
             // high-water mark; the new record must be encoded even if no
             // previous key/byte range exists for that physical slot.
             scratch.clear();
-            self.encode_draw_instances(std::slice::from_ref(draw), true, scratch)?;
+            instance_cache::encode_draw_instances(
+                std::slice::from_ref(draw), std::slice::from_ref(&key), scratch,
+            )?;
             let bytes: [u8; STRIDE] = scratch
                 .get(..STRIDE)
                 .ok_or_else(|| anyhow!("incomplete dirty Instance record"))?
@@ -830,7 +832,10 @@ impl SceneResources {
         for &(logical, physical) in &dirty {
             let start = physical * STRIDE;
             let draw = &self.prepared.draws[logical];
-            self.encode_draw_instances(std::slice::from_ref(draw), true, scratch)?;
+            scratch.clear();
+            instance_cache::encode_draw_instances(
+                std::slice::from_ref(draw), std::slice::from_ref(&next[physical]), scratch,
+            )?;
             output[start..start + STRIDE].copy_from_slice(scratch);
         }
         Ok(dirty.len())

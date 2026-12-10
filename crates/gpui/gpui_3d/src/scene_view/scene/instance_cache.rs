@@ -5,6 +5,7 @@
 //! positions retain their previous bytes. GPU buffer layouts are unchanged.
 
 use super::*;
+use crate::gpu_encoding::encode_instance_records;
 use crate::scene_view::uploads::encode_cached_records;
 use std::{
     collections::hash_map::DefaultHasher,
@@ -52,9 +53,6 @@ impl PartialEq for InstanceSlotKey {
 }
 impl Eq for InstanceSlotKey {}
 
-/// Copy matching encoded records; encode contiguous dirty rows as one run.
-/// This preserves the canonical encoder's cross-part inverse-matrix sharing.
-
 impl InstanceSlotKey {
     /// Hash all GPU-visible fields, including the relocated vertex address.
     /// Equality is checked after lookup, so collisions never affect output.
@@ -74,6 +72,35 @@ impl InstanceSlotKey {
         self.generated_template_base.hash(&mut hash);
         hash.finish()
     }
+
+    fn write_voxel_fields(&self, record: &mut [u8]) {
+        record[140..144].copy_from_slice(&self.vertex_word.to_ne_bytes());
+        if let Some(count) = self.index_count_override {
+            record[64..68].copy_from_slice(&count.to_le_bytes());
+        }
+        if let Some(base) = self.generated_template_base {
+            // The voxel shader reads the template address from the normal matrix.
+            // Put two exact f32 halves there so DX11/GL cannot flush a bitcast to zero.
+            record[68..72].copy_from_slice(&((base & 0xffff) as f32).to_ne_bytes());
+            record[72..76].copy_from_slice(&((base >> 16) as f32).to_ne_bytes());
+        }
+    }
+}
+
+pub(super) fn encode_draw_instances(
+    draws: &[PreparedDraw],
+    voxel_keys: &[InstanceSlotKey],
+    bytes: &mut Vec<u8>,
+) -> anyhow::Result<()> {
+    const STRIDE: usize = INSTANCE_STRIDE as usize;
+    debug_assert!(voxel_keys.is_empty() || draws.len() == voxel_keys.len());
+    let start = bytes.len();
+    bytes.reserve(draws.len().saturating_mul(STRIDE));
+    encode_instance_records(draws, bytes)?;
+    for (key, record) in voxel_keys.iter().zip(bytes[start..].chunks_exact_mut(STRIDE)) {
+        key.write_voxel_fields(record);
+    }
+    Ok(())
 }
 
 impl SceneResources {
@@ -131,7 +158,6 @@ impl SceneResources {
         previous_bytes: &[u8],
         next_keys: &mut Vec<InstanceSlotKey>,
         bytes: &mut Vec<u8>,
-        run_scratch: &mut Vec<u8>,
     ) -> gpui::Result<usize> {
         next_keys.clear();
         next_keys.reserve(draws.len());
@@ -146,9 +172,8 @@ impl SceneResources {
             bytes,
             InstanceSlotKey::fingerprint,
             |range, output| {
-                self.encode_draw_instances(&draws[range], voxel_shader, run_scratch)?;
-                output.extend_from_slice(run_scratch);
-                Ok(())
+                let voxel_keys = if voxel_shader { &next_keys[range.clone()] } else { &[] };
+                encode_draw_instances(&draws[range], voxel_keys, output)
             },
         )
     }

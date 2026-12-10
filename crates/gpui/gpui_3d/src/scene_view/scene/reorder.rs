@@ -1,68 +1,13 @@
-//! Encodes instance records for resident geometry.
-
 use super::*;
-use crate::scene_view::gpu::encode_instance_records;
 
 #[cfg(all(test, target_os = "windows"))]
 #[path = "reorder_native_tests.rs"]
 mod native_tests;
 
-impl SceneResources {
-    pub(super) fn encode_draw_instances(
-        &self,
-        draws: &[PreparedDraw],
-        voxel_shader: bool,
-        bytes: &mut Vec<u8>,
-    ) -> gpui::Result<()> {
-        bytes.clear();
-        bytes.reserve(draws.len().max(1).saturating_mul(INSTANCE_STRIDE as usize));
-        encode_instance_records(draws, bytes)?;
-        if !voxel_shader {
-            return Ok(());
-        }
-        for (index, draw) in draws.iter().enumerate() {
-            let mesh = self
-                .meshes
-                .get(&mesh_key(draw, true))
-                .ok_or_else(|| anyhow!("GPUI 3D mesh was not uploaded"))?;
-            if self.culling.is_some() && mesh.procedural_quads {
-                let offset = index * INSTANCE_STRIDE as usize + 64;
-                bytes[offset..offset + 4].copy_from_slice(&draw.part.index_count().to_le_bytes());
-            }
-            let vertex_base = if mesh.procedural_quads {
-                mesh.vertex_base
-                    .checked_add(
-                        draw.part.first_index() / 6 * if mesh.generated.is_some() { 1 } else { 4 },
-                    )
-                    .filter(|base| *base < 0x8000_0000)
-                    .ok_or_else(|| anyhow!("GPUI 3D voxel quad address exceeds shader range"))?
-                    | 0x8000_0000
-            } else {
-                mesh.vertex_base
-            };
-            let offset = index * INSTANCE_STRIDE as usize + 140;
-            bytes[offset..offset + 4].copy_from_slice(&vertex_base.to_ne_bytes());
-            if let Some(generated) = &mesh.generated {
-                // The voxel shader does not use normal_matrix for normals.
-                // Column 0.yz carry the 32-bit template record index as two
-                // numerically exact f32 16-bit halves. Never bitcast a u32
-                // into f32 here: DX11/GL may flush denormal values to zero.
-                // Column 0.x remains the indirect vertex count.
-                let offset = index * INSTANCE_STRIDE as usize + 68;
-                let lo = (generated.template_base & 0xffff) as f32;
-                let hi = (generated.template_base >> 16) as f32;
-                bytes[offset..offset + 4].copy_from_slice(&lo.to_ne_bytes());
-                bytes[offset + 4..offset + 8].copy_from_slice(&hi.to_ne_bytes());
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene_view::gpu::encode_draw_records;
+    use crate::scene_view::gpu::{encode_draw_records, encode_instance_records};
     use crate::{Material, Mesh, Node, Transform, Vec3};
 
     #[test]
