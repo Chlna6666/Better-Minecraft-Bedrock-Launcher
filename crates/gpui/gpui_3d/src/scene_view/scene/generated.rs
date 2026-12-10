@@ -351,11 +351,21 @@ fn splice_generated_page_entries(
             next.extend_from_slice(entry);
         }
     }
-    for record in added {
-        if let Some(index) = next.chunks_exact(4).position(|row| row[1] == record[1]) {
-            next[index * 4..index * 4 + 4].copy_from_slice(record);
-        } else {
-            next.extend_from_slice(record);
+    if !added.is_empty() {
+        // If both sides happen to name the same physical slot (or the same
+        // slot occurs twice in the patch), preserve first position/last value
+        // without rescanning this Page for every changed record.
+        let mut positions = HashMap::with_capacity(next.len() / 4 + added.len());
+        for (index, row) in next.chunks_exact(4).enumerate() {
+            positions.entry(row[1]).or_insert(index * 4);
+        }
+        for record in added {
+            let offset = *positions.entry(record[1]).or_insert(next.len());
+            if offset == next.len() {
+                next.extend_from_slice(record);
+            } else {
+                next[offset..offset + 4].copy_from_slice(record);
+            }
         }
     }
     Ok(next)
@@ -1082,6 +1092,16 @@ mod mapping_patch_tests {
         )
         .unwrap();
         assert_eq!(replaced, [10, 5, 0, 0, 11, 8, 0, 0, 71, 13, 0, 0]);
+    }
+
+    #[test]
+    fn page_splice_keeps_surviving_order_and_last_update_per_slot() {
+        let previous = [1, 8, 0, 0, 2, 4, 0, 0, 3, 19, 0, 0];
+        let removed = std::collections::HashSet::from([4]);
+        let next = super::splice_generated_page_entries(
+            &previous, &removed, &[[5, 8, 0, 0], [6, 11, 0, 0], [7, 11, 0, 0]],
+        ).unwrap();
+        assert_eq!(next, [5, 8, 0, 0, 3, 19, 0, 0, 7, 11, 0, 0]);
     }
 
     #[test]

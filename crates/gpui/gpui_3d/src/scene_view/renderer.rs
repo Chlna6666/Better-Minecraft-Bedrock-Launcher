@@ -297,17 +297,7 @@ impl CachedCommands {
         }
         // Filter the already grouped snapshot. Its surviving commands keep
         // their exact bind order, blended order and GPU argument addresses.
-        let filtered: Arc<[RenderCommand]> = commands
-            .iter()
-            .filter(|command| match command {
-                RenderCommand::DrawIndirect(draw) => {
-                    let logical = draw.offset / super::culling::ARGUMENT_STRIDE;
-                    mask.get(logical as usize).copied().unwrap_or(true)
-                }
-                _ => true,
-            })
-            .cloned()
-            .collect();
+        let filtered = filter_generated_commands(commands.clone(), mask);
         if trace_timings() && self.visible_offscreen.is_none() {
             eprintln!(
                 "gpui3d native_command_visibility candidates={} recorded={}",
@@ -702,6 +692,21 @@ pub(super) fn group_indirect_commands(
         "regrouped indirect commands must be a permutation of the input"
     );
     Some(grouped)
+}
+
+/// Preserve the exact native order and logical argument offsets. The
+/// caller must prove these commands use the main-camera singleton table.
+pub(super) fn filter_generated_commands(
+    commands: Arc<[RenderCommand]>,
+    mask: &[bool],
+) -> Arc<[RenderCommand]> {
+    commands.iter().filter(|command| match command {
+        RenderCommand::DrawIndirect(draw) => {
+            let logical = draw.offset / super::culling::ARGUMENT_STRIDE;
+            mask.get(logical as usize).copied().unwrap_or(true)
+        }
+        _ => true,
+    }).cloned().collect()
 }
 
 fn copy_native_survivors(

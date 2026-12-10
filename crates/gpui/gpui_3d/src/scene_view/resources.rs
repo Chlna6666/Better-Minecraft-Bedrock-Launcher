@@ -441,6 +441,10 @@ impl RendererResources {
         }
     }
 
+    pub(super) fn is_hdr_capture(&self) -> bool {
+        self.pass == PassKind::Hdr
+    }
+
     pub(super) fn draws_blends(&self, transparency: ScreenTransparency) -> bool {
         match self.pass {
             PassKind::Shadow => false,

@@ -112,6 +112,17 @@ fn stable_shadow_camera(
     )))
 }
 
+/// Existing texture IDs keep their RGBA/mip contents. Adding an unrelated
+/// streaming asset does not change any cached depth. Replacing a material's
+/// texture ID is covered by the scene-node delta; compare per-asset sampling
+/// for the exceptional case where a retained ID has a different policy.
+fn shadow_texture_sampling_changed(old: &SceneView, next: &SceneView) -> bool {
+    !Arc::ptr_eq(&old.textures, &next.textures)
+        && next.textures.iter().any(|(id, texture)| {
+            old.textures.get(id).is_some_and(|previous| previous.sampling() != texture.sampling())
+        })
+}
+
 /// Per-cascade shadow-cache invalidation using the existing Scene revision
 /// lineage. Unlike whole-scene invalidation, a changed Section outside this
 /// cascade's sun-extruded caster region cannot affect its depth attachment.
@@ -201,11 +212,44 @@ struct CaptureCommandKey {
 #[derive(Default)]
 struct CaptureCommands {
     cached: Option<(CaptureCommandKey, [Arc<[RenderCommand]>; 2])>,
+    visible: Option<((CaptureCommandKey, u64), [Arc<[RenderCommand]>; 2])>,
     run_pipelines: Option<([u64; 2], ScreenTransparency)>,
     runs: [super::super::command_runs::GeneratedRunCache; 2],
 }
 
 impl CaptureCommands {
+    fn filter_visible(
+        &mut self,
+        key: CaptureCommandKey,
+        commands: [Arc<[RenderCommand]>; 2],
+        visibility: Option<(u64, &[bool])>,
+    ) -> [Arc<[RenderCommand]>; 2] {
+        let Some((revision, mask)) = visibility else {
+            self.visible = None;
+            return commands;
+        };
+        let key = (key, revision);
+        if let Some((previous, commands)) = &self.visible
+            && *previous == key
+        {
+            return commands.clone();
+        }
+        let counts = [commands[0].len(), commands[1].len()];
+        let filtered = if mask.iter().all(|&visible| visible) {
+            commands
+        } else {
+            commands.map(|stream| super::super::renderer::filter_generated_commands(stream, mask))
+        };
+        if super::super::renderer::trace_timings() && self.visible.is_none() {
+            eprintln!(
+                "gpui3d effect_capture_visibility color={}->{} attributes={}->{}",
+                counts[0], filtered[0].len(), counts[1], filtered[1].len()
+            );
+        }
+        self.visible = Some((key, filtered.clone()));
+        filtered
+    }
+
     fn get_or_build(
         &mut self, key: CaptureCommandKey,
         build: impl FnOnce() -> gpui::Result<[Arc<[RenderCommand]>; 2]>,
@@ -366,6 +410,12 @@ impl EffectScene {
                 }
                 Ok([opaque.into(), attributes.into()])
             })?;
+            // This is the same conservative visibility proof used by the
+            // ordinary native producer. Shadow cascades have a different
+            // camera and never consume this mask.
+            let commands = self.capture_commands.filter_visible(
+                key, commands, self.scene.generated_command_visibility(),
+            );
             (commands, [None, None])
             };
             let [opaque, attributes] = commands;
@@ -807,7 +857,7 @@ impl EffectScene {
         let caster_state_dirty =
             self.shadow_transform != view.scene_transform
             || self.shadow_input.as_ref().is_none_or(|old| {
-                !Arc::ptr_eq(&old.textures, &view.textures)
+                shadow_texture_sampling_changed(old, view)
                     || old.sampling != view.sampling
                     || old.anisotropy_enabled != view.anisotropy_enabled
                     || old.blend_edge_feather != view.blend_edge_feather
@@ -1085,6 +1135,19 @@ mod stable_shadow_tests {
     }
 
     #[test]
+    fn unrelated_texture_arrival_does_not_invalidate_shadow_depth() {
+        let camera = Camera::perspective(Vec3::new(0., 1., 3.), Vec3::ZERO, Vec3::Y, 1., 0.1, 10.);
+        let view = SceneView::new(Arc::new(Scene::new()), camera);
+        let old = Arc::new(crate::TextureAsset::rgba8(1, 1, vec![255; 4]).unwrap());
+        let additional = Arc::new(crate::TextureAsset::rgba8(1, 1, vec![127; 4]).unwrap());
+        let baseline = view.with_textures([Arc::clone(&old)]).unwrap();
+        let streamed = baseline.with_textures([Arc::clone(&old), additional]).unwrap();
+        assert!(!shadow_texture_sampling_changed(&baseline, &streamed));
+        let reconfigured = baseline.with_textures([Arc::new((*old).clone().with_point_sampling())]).unwrap();
+        assert!(shadow_texture_sampling_changed(&baseline, &reconfigured));
+    }
+
+    #[test]
     fn removed_caster_invalidates_its_old_cascade() {
         let mut baseline = Scene::new();
         let id = baseline.insert(
@@ -1197,6 +1260,40 @@ mod stable_shadow_tests {
 #[cfg(test)]
 mod capture_command_tests {
     use super::*;
+
+    #[test]
+    fn both_capture_passes_use_current_visibility_in_native_order() {
+        let mut cache = CaptureCommands::default();
+        let key = CaptureCommandKey {
+            scene: 1,
+            pipelines: [2, 3],
+            transparency: ScreenTransparency::AlphaBlend,
+        };
+        let draw = |logical: u64| RenderCommand::DrawIndirect(DrawIndirectCommand {
+            pipeline: RenderPipelineId::from_parts(1, 1),
+            bind_groups: bind_group_list([BindGroupId::from_parts(1, 1)]),
+            arguments: BufferId::from_parts(1, 1),
+            offset: logical * super::super::super::culling::ARGUMENT_STRIDE,
+            scissor: None,
+        });
+        let commands = [Arc::from([draw(2), draw(0), draw(1)]), Arc::from([draw(0), draw(1)])];
+        let mask = [false, true, true];
+        let a = cache.filter_visible(key, commands.clone(), Some((10, &mask)));
+        let offsets = |stream: &[RenderCommand]| stream.iter().map(|command| {
+            let RenderCommand::DrawIndirect(draw) = command else { unreachable!() };
+            draw.offset
+        }).collect::<Vec<_>>();
+        let stride = super::super::super::culling::ARGUMENT_STRIDE;
+        assert_eq!(offsets(&a[0]), [2 * stride, stride]);
+        assert_eq!(offsets(&a[1]), [stride]);
+        let b = cache.filter_visible(key, commands.clone(), Some((10, &mask)));
+        assert!(Arc::ptr_eq(&a[0], &b[0]) && Arc::ptr_eq(&a[1], &b[1]));
+        let c = cache.filter_visible(key, commands.clone(), Some((11, &[true, false, false])));
+        assert_eq!(offsets(&c[0]), [0]);
+        assert_eq!(offsets(&c[1]), [0]);
+        let unfiltered = cache.filter_visible(key, commands.clone(), None);
+        assert!(Arc::ptr_eq(&unfiltered[0], &commands[0]));
+    }
 
     #[test]
     fn effects_capture_commands_reuse_arcs_until_geometry_or_pipeline_changes() {

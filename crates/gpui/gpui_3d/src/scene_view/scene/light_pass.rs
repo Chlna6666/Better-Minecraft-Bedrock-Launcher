@@ -15,6 +15,7 @@ pub(super) struct LightPass {
     culling: CullResources,
     groups: HashMap<(DrawResourceKey, BufferId, BufferId, BufferId, BufferId, BindGroupLayoutId), BindGroupId>,
     cached: Option<(ShadowCommandKey, Arc<[RenderCommand]>)>,
+    visible: Option<(Aabb, Arc<[RenderCommand]>)>,
 }
 impl LightPass {
     pub(super) fn destroy(self, device: &mut dyn ExtensionDevice) -> gpui::Result<()> {
@@ -85,6 +86,7 @@ impl SceneResources {
                 culling,
                 groups: HashMap::new(),
                 cached: None,
+                visible: None,
             });
         }
         let mut pass = self.light_pass[cascade]
@@ -100,6 +102,7 @@ impl SceneResources {
                 // Only refresh the per-cascade cull input and geometry
                 // bindings when their source revision actually changes.
                 pass.cached = None;
+                pass.visible = None;
                 pass.culling.update(
                     device,
                     &self.prepared.draws,
@@ -121,7 +124,7 @@ impl SceneResources {
                 self.generated_arguments,
             )?;
             if let Some((_, commands)) = &pass.cached {
-                return Ok(Arc::clone(commands));
+                return Ok(self.filter_shadow_commands(&mut pass.visible, caster_bounds, Arc::clone(commands)));
             }
             let groups = self.shadow_bindings(device, renderer, &mut pass)?;
             let mut commands = Vec::new();
@@ -142,11 +145,45 @@ impl SceneResources {
             }
             let commands: Arc<[RenderCommand]> = commands.into();
             pass.cached = Some((key, Arc::clone(&commands)));
-            Ok(commands)
+            Ok(self.filter_shadow_commands(&mut pass.visible, caster_bounds, commands))
         })();
         self.light_pass[cascade] = Some(pass);
         result
     }
+    /// DX11 pays for the native call even when an indirect draw's instance
+    /// count is zero. Mirror only the shadow shader's caster-volume check;
+    /// the GPU still owns the light frustum, and the main-camera mask is
+    /// deliberately not used. Shared batches keep their existing path.
+    fn filter_shadow_commands(
+        &self,
+        cache: &mut Option<(Aabb, Arc<[RenderCommand]>)>,
+        caster_bounds: Aabb,
+        commands: Arc<[RenderCommand]>,
+    ) -> Arc<[RenderCommand]> {
+        if self.backend != BackendKind::Dx11
+            || self.prepared.draws.len() < 4096
+            || self.generated_singleton_command_count().is_none()
+        {
+            *cache = None;
+            return commands;
+        }
+        if let Some((bounds, cached)) = cache
+            && *bounds == caster_bounds
+        {
+            return Arc::clone(cached);
+        }
+        let mask = self.prepared.draws.iter()
+            .map(|draw| shadow_volume_overlaps(draw.bounds, caster_bounds))
+            .collect::<Vec<_>>();
+        let count = commands.len();
+        let filtered = super::super::renderer::filter_generated_commands(commands, &mask);
+        if super::super::renderer::trace_timings() && cache.is_none() {
+            eprintln!("gpui3d shadow_command_visibility candidates={count} recorded={}", filtered.len());
+        }
+        *cache = Some((caster_bounds, Arc::clone(&filtered)));
+        filtered
+    }
+
     fn shadow_bindings(
         &self,
         device: &mut dyn ExtensionDevice,
@@ -174,16 +211,23 @@ impl SceneResources {
             let mut key = self.draw_resource_keys[index];
             key.visible_instances = Some(pass.culling.visible_instances);
             key.shadow = None;
-            key.albedo_id = if sampled { None } else { draw.material.albedo_texture };
-            key.normal_id = if sampled { None } else { draw.material.normal_texture };
-            key.occlusion_id = if sampled { None } else { draw.material.occlusion_texture };
-            key.metallic_roughness_id = if sampled { None } else { draw.material.metallic_roughness_texture };
+            // The shadow fragment only reads a texture for masked albedo.
+            // Share caster bindings across opaque materials on the same
+            // geometry page; color-pass PBR resources cannot affect depth.
+            key.albedo_id = if !sampled && draw.material.alpha_mode == AlphaMode::Mask {
+                draw.material.albedo_texture
+            } else {
+                None
+            };
+            key.normal_id = None;
+            key.occlusion_id = None;
+            key.metallic_roughness_id = None;
             let texture_ids = [key.albedo_id, key.normal_id, key.occlusion_id, key.metallic_roughness_id];
             let key = (
                 key,
                 self.draw_buffer,
                 self.instance_buffer,
-                self.draw_slot_buffer,
+                self.draw_slot_binding().0,
                 self.light_buffer,
                 layout,
             );
@@ -220,8 +264,8 @@ impl SceneResources {
                             pass.culling.visible_instances,
                             pass.culling.instance_capacity as u64 * 4,
                         )),
-                        draw_slots: self.draw_slot_buffer,
-                        draw_slot_capacity: self.draw_slot_capacity,
+                        draw_slots: self.draw_slot_binding().0,
+                        draw_slot_capacity: self.draw_slot_binding().1,
                     },
                 )?;
                 pass.groups.insert(key, group);
@@ -249,5 +293,28 @@ impl SceneResources {
             return Ok(Vec::new());
         };
         Ok(groups.into_iter().map(|group| group.unwrap_or(first_caster)).collect())
+    }
+}
+
+/// Keep touching and invalid bounds, exactly as the GPU's disjoint test.
+fn shadow_volume_overlaps(draw: Aabb, caster: Aabb) -> bool {
+    !(draw.max.x < caster.min.x || draw.min.x > caster.max.x
+        || draw.max.y < caster.min.y || draw.min.y > caster.max.y
+        || draw.max.z < caster.min.z || draw.min.z > caster.max.z)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shadow_volume_keeps_upstream_and_touching_casters() {
+        let region = Aabb::new(Vec3::ZERO, Vec3::new(12., 8., 8.)).unwrap();
+        let touching = Aabb::new(Vec3::new(12., 1., 1.), Vec3::new(15., 3., 3.)).unwrap();
+        let outside = Aabb::new(Vec3::new(12.01, 1., 1.), Vec3::new(15., 3., 3.)).unwrap();
+        let crossing = Aabb::new(Vec3::new(-8., 1., 1.), Vec3::new(1., 3., 3.)).unwrap();
+        assert!(shadow_volume_overlaps(touching, region));
+        assert!(shadow_volume_overlaps(crossing, region));
+        assert!(!shadow_volume_overlaps(outside, region));
     }
 }

@@ -102,6 +102,7 @@ pub(super) struct SceneResources {
     /// Dense logical-to-stable-physical draw slot map for voxel shaders.
     draw_slot_buffer: BufferId,
     draw_slot_capacity: usize,
+    shared_draw_slots: Option<(BufferId, usize)>,
     stable_slots: stable_slots::StableDrawSlots,
     uploaded_slot_map: Vec<u8>,
     scratch_slot_map: Vec<u8>,
@@ -826,6 +827,7 @@ impl SceneResources {
             draw_capacity,
             draw_slot_buffer,
             draw_slot_capacity,
+            shared_draw_slots: None,
             stable_slots: stable_slots::StableDrawSlots::with_resident_buffers(&[
                 (draw_buffer, DRAW_PARAMS_STRIDE as u64),
                 (instance_buffer, INSTANCE_STRIDE as u64),
@@ -1542,7 +1544,7 @@ impl SceneResources {
                 let hiz_started = trace_timings().then(Instant::now);
                 culling.hiz.update_prepared(
                     device,
-                    self.prepared.occluder_bounds_excluding(
+                    self.prepared.occluder_groups_excluding(
                         scene_view.culling_bounds,
                         &scene_view.hidden_nodes,
                     ),
@@ -1584,7 +1586,7 @@ impl SceneResources {
         // instance count still costs one native DrawIndirect call.
         let singleton_only = self.generated_singleton_count(scene_view.voxel_shader).is_some();
         if singleton_only
-            && self.tracked_native_queue
+            && (self.tracked_native_queue || renderer.is_hdr_capture())
             && self.backend == BackendKind::Dx11
             && self.batches.len() >= 4096
             && native_command_pruning_enabled()
@@ -1917,6 +1919,7 @@ impl SceneResources {
         let (high_water, mapping) = culler.committed_slot_layout();
         let capacity = high_water.max(1);
         if high_water == 0
+            || self.shared_draw_slots != self.culling_draw_slot_binding(true)
             || mapping.len() != self.prepared.draws.len()
             || self.draw_slot_keys.len() != high_water
             || self.instance_slot_keys.len() != high_water
@@ -2107,7 +2110,8 @@ impl SceneResources {
             || self.uploaded_slot_map.len() != previous_count * 4
             || self.draw_capacity < high_water
             || self.instance_capacity < high_water
-            || self.draw_slot_capacity < count
+            || self.shared_draw_slots != self.culling_draw_slot_binding(true)
+            || self.draw_slot_binding().1 < count
             || self.draw_addresses.len() != previous_count
             || self.batches.len() != count
             || offset > count
@@ -2174,15 +2178,18 @@ impl SceneResources {
         // The culler already committed exact structural physical slots.
         // Publish the same narrow changed logical ranges to Draw Slot shaders
         // instead of re-encoding the full suffix after every Section edit.
-        let slot_patches = structural_draw_slot_patches(
-            &self.uploaded_slot_map, mapping, delta,
-        ).unwrap_or_else(|| {
-            let mut suffix = Vec::with_capacity((count - offset) * 4);
-            for &slot in &mapping[offset..] {
-                suffix.extend_from_slice(&slot.to_le_bytes());
-            }
-            if suffix.is_empty() { Vec::new() } else { vec![(offset * 4, suffix)] }
-        });
+        let slot_patches = if self.shared_draw_slots.is_some() {
+            Vec::new()
+        } else {
+            structural_draw_slot_patches(&self.uploaded_slot_map, mapping, delta)
+                .unwrap_or_else(|| {
+                    let mut suffix = Vec::with_capacity((count - offset) * 4);
+                    for &slot in &mapping[offset..] {
+                        suffix.extend_from_slice(&slot.to_le_bytes());
+                    }
+                    if suffix.is_empty() { Vec::new() } else { vec![(offset * 4, suffix)] }
+                })
+        };
         let mut writes = Vec::with_capacity(
             draw_patches.len() + instance_patches.len() + slot_patches.len(),
         );
@@ -2309,9 +2316,17 @@ impl SceneResources {
             self.uploaded_tables[1][start..start + INSTANCE_STRIDE as usize]
                 .copy_from_slice(&bytes);
         }
-        self.uploaded_slot_map.resize(count * 4, 0);
-        for (offset, bytes) in &slot_patches {
-            self.uploaded_slot_map[*offset..*offset + bytes.len()].copy_from_slice(bytes);
+        if self.shared_draw_slots.is_some() {
+            // Generated-page deltas above consumed the previous CPU order.
+            // Advance that snapshot only now; no second native store is made.
+            let (_, mapping) = self.culling.as_ref().expect("shared slot owner").committed_slot_layout();
+            self.uploaded_slot_map.clear();
+            self.uploaded_slot_map.extend(mapping.iter().flat_map(|slot| slot.to_le_bytes()));
+        } else {
+            self.uploaded_slot_map.resize(count * 4, 0);
+            for (offset, bytes) in &slot_patches {
+                self.uploaded_slot_map[*offset..*offset + bytes.len()].copy_from_slice(bytes);
+            }
         }
         // Commit the new light snapshot only after all native writes,
         // bindings and generated mappings succeeded.
@@ -2347,6 +2362,21 @@ impl SceneResources {
             );
         }
         Ok(true)
+    }
+
+    pub(super) fn draw_slot_binding(&self) -> (BufferId, usize) {
+        self.shared_draw_slots.unwrap_or((self.draw_slot_buffer, self.draw_slot_capacity))
+    }
+
+    fn culling_draw_slot_binding(&self, voxel_shader: bool) -> Option<(BufferId, usize)> {
+        // DX11 reads this raw storage buffer identically in graphics and
+        // compute. Keep independently verified paths on other backends.
+        if !voxel_shader || self.backend != BackendKind::Dx11 || self.prepared.draws.is_empty() {
+            return None;
+        }
+        self.culling.as_ref()
+            .filter(|cull| cull.counts().1 == self.prepared.draws.len())
+            .map(CullResources::slot_binding)
     }
 
     fn sync_buffers(
@@ -2393,7 +2423,16 @@ impl SceneResources {
             .max(1);
         let draw_count = physical_count;
         let light_count = self.prepared.lights.len().max(1);
-        let draw_headroom = dx11_streaming_headroom(self.backend, draw_count);
+        // A culling resize can run ahead of the live draw count when
+        // in-flight physical slots are quarantined. On DX11 the visible
+        // instance SRV already invalidates draw bindings in this frame:
+        // grow the resident draw tables with it, not on the next publish.
+        let culling_headroom = if self.backend == BackendKind::Dx11 {
+            self.culling.as_ref().map_or(0, |culling| culling.instance_capacity)
+        } else {
+            0
+        };
+        let draw_headroom = dx11_streaming_headroom(self.backend, draw_count).max(culling_headroom);
         let next_draw_capacity = grow_capacity(self.draw_capacity, draw_headroom)?;
         let next_instance_capacity = grow_capacity(self.instance_capacity, draw_headroom)?;
         let light_headroom = streaming_light_headroom(
@@ -2404,10 +2443,12 @@ impl SceneResources {
         // Retired physical slots can grow the record tables before logical
         // draws cross the same boundary. Grow their shared binding's mapping
         // now too, avoiding a second full rebind on the next streaming update.
-        let next_slot_capacity = grow_capacity(
-            self.draw_slot_capacity,
-            draw_headroom.max(self.prepared.draws.len().max(1)),
-        )?;
+        let shared_slots = self.culling_draw_slot_binding(voxel_shader);
+        let next_slot_capacity = if shared_slots.is_some() {
+            self.draw_slot_capacity
+        } else {
+            grow_capacity(self.draw_slot_capacity, draw_headroom.max(self.prepared.draws.len().max(1)))?
+        };
         let replace_draw = next_draw_capacity != self.draw_capacity;
         let replace_instances = next_instance_capacity != self.instance_capacity;
         let replace_lights = next_light_capacity != self.light_capacity;
@@ -2692,16 +2733,12 @@ impl SceneResources {
         let mut writes = writes;
         // Only four bytes per logical draw move when a Section is inserted
         // before another. The 80+144-byte physical records remain resident.
-        for range in uploads::changed_ranges(
-            if replace_slot_map {
-                &[]
-            } else {
-                &self.uploaded_slot_map
-            },
+        for range in draw_slot_upload_ranges(
+            &self.uploaded_slot_map,
             &slot_bytes,
-            4,
+            replace_slot_map || self.shared_draw_slots.is_some(),
+            shared_slots.is_some(),
             upload_range_budget,
-            4,
         ) {
             writes.push(BufferWrite {
                 descriptor: BufferWriteDescriptor {
@@ -2773,6 +2810,7 @@ impl SceneResources {
         let old_draw_capacity = self.draw_capacity;
         let old_slot_map = self.draw_slot_buffer;
         let old_slot_capacity = self.draw_slot_capacity;
+        let old_shared_slots = self.shared_draw_slots;
         let old_instances = self.instance_buffer;
         let old_instance_capacity = self.instance_capacity;
         let old_lights = self.light_buffer;
@@ -2781,6 +2819,7 @@ impl SceneResources {
         self.draw_capacity = next_draw_capacity;
         self.draw_slot_buffer = slot_map_buffer;
         self.draw_slot_capacity = next_slot_capacity;
+        self.shared_draw_slots = shared_slots;
         self.instance_buffer = instance_buffer;
         self.instance_capacity = next_instance_capacity;
         self.light_buffer = light_buffer;
@@ -2795,7 +2834,8 @@ impl SceneResources {
                 || replace_draw
                 || replace_instances
                 || replace_lights
-                || replace_slot_map,
+                || replace_slot_map
+                || old_shared_slots != shared_slots,
             voxel_shader,
             defer_binding_cleanup,
             // Equal draw/batch counts are not proof of equal source bindings.
@@ -2808,6 +2848,7 @@ impl SceneResources {
             self.draw_capacity = old_draw_capacity;
             self.draw_slot_buffer = old_slot_map;
             self.draw_slot_capacity = old_slot_capacity;
+            self.shared_draw_slots = old_shared_slots;
             self.instance_buffer = old_instances;
             self.instance_capacity = old_instance_capacity;
             self.light_buffer = old_lights;
@@ -3362,8 +3403,8 @@ impl SceneResources {
                 mesh,
                 draw_buffer: self.draw_buffer,
                 draw_capacity: self.draw_capacity,
-                draw_slots: self.draw_slot_buffer,
-                draw_slot_capacity: self.draw_slot_capacity,
+                draw_slots: self.draw_slot_binding().0,
+                draw_slot_capacity: self.draw_slot_binding().1,
                 instance_buffer: self.instance_buffer,
                 instance_count: self.instance_capacity,
                 light_buffer: self.light_buffer,
@@ -3799,8 +3840,8 @@ impl SceneResources {
                     mesh,
                     draw_buffer: self.draw_buffer,
                     draw_capacity: self.draw_capacity,
-                    draw_slots: self.draw_slot_buffer,
-                    draw_slot_capacity: self.draw_slot_capacity,
+                    draw_slots: self.draw_slot_binding().0,
+                    draw_slot_capacity: self.draw_slot_binding().1,
                     instance_buffer: self.instance_buffer,
                     instance_count,
                     light_buffer: self.light_buffer,
@@ -5370,6 +5411,45 @@ mod sparse_upload_budget_tests {
         assert_eq!(sparse_upload_range_budget(BackendKind::Vulkan, 10_000, None), 16);
         assert_eq!(sparse_upload_range_budget(BackendKind::Dx11, 103_305, None), 16);
         assert_eq!(sparse_upload_range_budget(BackendKind::OpenGl, 103_305, None), 16);
+    }
+}
+
+/// The owned graphics table is stale after using the culler's table, even
+/// if the CPU publication mirror has matching bytes. Restore the full live
+/// prefix before switching graphics back to owned storage.
+fn draw_slot_upload_ranges(
+    previous: &[u8],
+    next: &[u8],
+    owned_requires_initialization: bool,
+    use_shared: bool,
+    range_budget: usize,
+) -> Vec<std::ops::Range<usize>> {
+    if use_shared {
+        return Vec::new();
+    }
+    uploads::changed_ranges(
+        if owned_requires_initialization { &[] } else { previous },
+        next,
+        4,
+        range_budget,
+        4,
+    )
+}
+
+#[cfg(test)]
+mod draw_slot_upload_tests {
+    use super::draw_slot_upload_ranges;
+
+    #[test]
+    fn shared_storage_needs_no_second_upload() {
+        assert!(draw_slot_upload_ranges(&[0; 8], &[1; 16], true, true, 12).is_empty());
+    }
+
+    #[test]
+    fn falling_back_reinitializes_owned_storage_even_for_equal_mirror() {
+        let words = [1; 16];
+        assert_eq!(draw_slot_upload_ranges(&words, &words, true, false, 12), vec![0..16]);
+        assert!(draw_slot_upload_ranges(&words, &words, false, false, 12).is_empty());
     }
 }
 

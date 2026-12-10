@@ -506,6 +506,12 @@ impl CullResources {
         (self.resident_slots.high_water(), &self.uploaded_slot_map)
     }
 
+    /// Read-only graphics binding for the logical-to-physical table already
+    /// published to compute. The culler alone writes and retires its buffer.
+    pub(super) fn slot_binding(&self) -> (BufferId, usize) {
+        (self.slot_map, self.instance_capacity)
+    }
+
     pub(super) fn counts(&self) -> (usize, usize) {
         (self.count, self.instances)
     }
