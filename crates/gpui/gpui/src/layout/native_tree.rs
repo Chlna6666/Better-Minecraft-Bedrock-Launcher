@@ -415,7 +415,7 @@ where M: FnMut(LayoutInput, NodeId, &Style) -> LayoutOutput,
 
 impl<M> CacheTree for NativeLayoutPass<'_, M> {
     #[inline]
-    fn cache_get(&mut self, id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
+    fn cache_get(&self, id: NodeId, input: &LayoutInput) -> Option<LayoutOutput> {
         let dense = self.tree.dense(id);
         self.tree.caches[dense].get(input)
     }

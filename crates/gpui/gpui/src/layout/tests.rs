@@ -17,7 +17,7 @@ fn layout_identity(name: &'static str) -> Option<u64> {
 }
 
 #[gpui::test]
-fn taffy_014_leaf_layout_applies_fixed_size_without_measure_context(cx: &mut TestAppContext) {
+fn leaf_layout_applies_fixed_size_without_measure_context(cx: &mut TestAppContext) {
     let window = cx.update(|cx| {
         cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| crate::Empty))
             .unwrap()
@@ -40,7 +40,7 @@ fn taffy_014_leaf_layout_applies_fixed_size_without_measure_context(cx: &mut Tes
 }
 
 #[gpui::test]
-fn taffy_014_measured_leaf_keeps_style_constraints(cx: &mut TestAppContext) {
+fn measured_leaf_keeps_style_constraints(cx: &mut TestAppContext) {
     let window = cx.update(|cx| {
         cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| crate::Empty))
             .unwrap()
