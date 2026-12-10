@@ -14,6 +14,9 @@ const MESH_FINGERPRINT_MEMO_CAPACITY: usize = 32_768;
 /// Bound simultaneous off-UI fusion jobs. Geometry remains independently
 /// renderable until its matching fused result has been published.
 const FUSION_JOB_LIMIT: usize = 64;
+/// Optional fused geometry must not replace every finished tile in one scene
+/// publication. Existing Section draws remain valid until their turn.
+const FUSION_PUBLICATION_LIMIT: usize = 4;
 
 struct FusedCacheEntry {
     fingerprint: u64,
@@ -49,6 +52,8 @@ pub(in super::super) struct ChunkScene {
     fusion_cancellations: HashMap<(ChunkPos, i32), Arc<AtomicBool>>,
     fusion_results: Arc<std::sync::Mutex<VecDeque<FusionJobResult>>>,
     fusion_completed: BTreeSet<(ChunkPos, i32)>,
+    // Saturated tiles retry against current Sections when slots free up.
+    fusion_waiting: BTreeSet<(ChunkPos, i32)>,
     /// Negative cache for tiles which cannot reduce draw parts, so a failed
     /// merge is never rescheduled each camera update.
     fusion_rejected: HashMap<(ChunkPos, i32), u64>,
@@ -81,6 +86,69 @@ mod tests {
         assert!(Arc::ptr_eq(scene.fusion_cancellations.get(&group).unwrap(), &token));
     }
 
+    #[test]
+    fn fusion_publication_keeps_overflow_for_later_scene_updates() {
+        use super::{FUSION_PUBLICATION_LIMIT, FusionJobResult};
+        use std::sync::atomic::AtomicBool;
+
+        let mut registry = ChunkScene::default();
+        for index in 0..=FUSION_PUBLICATION_LIMIT {
+            let key = (ChunkPos {
+                x: index as i32 * 2, z: 0, dimension: Dimension::Overworld,
+            }, 0);
+            let cancellation = Arc::new(AtomicBool::new(true));
+            registry.fusion_jobs.insert(key, 1);
+            registry.fusion_cancellations.insert(key, cancellation.clone());
+            registry.fusion_results.lock().unwrap().push_back(FusionJobResult {
+                key, fingerprint: 1, mesh: None, cancellation,
+            });
+        }
+        assert!(registry.harvest_finished_fusions());
+        assert_eq!(registry.fusion_completed.len(), FUSION_PUBLICATION_LIMIT);
+        assert!(!registry.harvest_finished_fusions());
+        assert_eq!(registry.fusion_results.lock().unwrap().len(), 1);
+        registry.fusion_completed.clear();
+        assert!(registry.harvest_finished_fusions());
+        assert_eq!(registry.fusion_completed.len(), 1);
+        assert!(registry.fusion_results.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn waiting_tile_retries_only_when_a_worker_slot_is_available() {
+        use super::FUSION_JOB_LIMIT;
+
+        let mut registry = ChunkScene::default();
+        let key = (ChunkPos { x: -2, z: 0, dimension: Dimension::Overworld }, 0);
+        registry.fusion_waiting.insert(key);
+        for index in 0..FUSION_JOB_LIMIT {
+            registry.fusion_jobs.insert((ChunkPos {
+                x: index as i32 * 2, z: 0, dimension: Dimension::Overworld,
+            }, 0), 1);
+        }
+        assert!(!registry.harvest_finished_fusions());
+        let first = *registry.fusion_jobs.keys().next().unwrap();
+        registry.fusion_jobs.remove(&first);
+        assert!(registry.harvest_finished_fusions());
+        assert_eq!(registry.fusion_completed, BTreeSet::from([key]));
+        assert!(registry.fusion_waiting.is_empty());
+    }
+
+    #[test]
+    fn sparse_visibility_hides_fusion_only_when_all_contributors_are_hidden() {
+        let material = Arc::new(gpui_3d::Material::new());
+        let meshes = (0..8).map(|x| {
+            let mesh = generated_chunk(x, material.clone());
+            ((mesh.pos, mesh.section_y), mesh)
+        }).collect::<BTreeMap<_, _>>();
+        let mut registry = ChunkScene::default();
+        registry.update(None, &meshes, None, [0; 3]).unwrap();
+        assert_eq!(registry.fused.len(), 4);
+        let [left, right] = meshes.keys().take(2).copied().collect::<Vec<_>>()
+            .try_into().unwrap();
+        let group = registry.fused[&super::fusion_key(left)].0;
+        assert!(!registry.hidden_draw_nodes(&BTreeSet::from([right])).contains(&group));
+        assert!(registry.hidden_draw_nodes(&BTreeSet::from([left, right])).contains(&group));
+    }
     fn generated_chunk(x: i32, material: Arc<gpui_3d::Material>) -> Arc<World3dChunkMesh> {
         let cube = Mesh::cube();
         let templates = cube
@@ -1056,6 +1124,8 @@ impl ChunkScene {
             }
             self.fusion_cancellations.clear();
             self.fusion_jobs.clear();
+            self.fusion_completed.clear();
+            self.fusion_waiting.clear();
             self.nodes.clear();
             self.lights.clear();
             self.fused.clear();
@@ -1111,7 +1181,9 @@ impl ChunkScene {
         let completed = {
             let mut queue = self.fusion_results.lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            queue.drain(..).collect::<Vec<_>>()
+            let available = FUSION_PUBLICATION_LIMIT.saturating_sub(self.fusion_completed.len());
+            let limit = queue.len().min(available);
+            queue.drain(..limit).collect::<Vec<_>>()
         };
         let mut changed = false;
         for result in completed {
@@ -1146,6 +1218,18 @@ impl ChunkScene {
             self.fusion_completed.insert(result.key);
             changed = true;
         }
+        // Reserve slots for current completions first: a cancelled job can
+        // request its replacement on the next scene update.
+        let retry_slots = FUSION_JOB_LIMIT
+            .saturating_sub(self.fusion_jobs.len())
+            .saturating_sub(self.fusion_completed.len())
+            .min(FUSION_PUBLICATION_LIMIT.saturating_sub(self.fusion_completed.len()));
+        for _ in 0..retry_slots {
+            if let Some(key) = self.fusion_waiting.pop_first() {
+                self.fusion_completed.insert(key);
+                changed = true;
+            }
+        }
         changed
     }
 
@@ -1159,19 +1243,22 @@ impl ChunkScene {
         sources: &[Arc<World3dChunkMesh>],
     ) -> Option<Arc<World3dChunkMesh>> {
         #[cfg(test)]
-        {
+        if std::env::var_os("BMCBL_WORLD3D_TEST_ASYNC_FUSION").is_none() {
             // Existing synchronous scene-registry fixtures exercise exact
             // geometry/identity invariants without waiting for a scheduler.
             return fused_section_cluster(sources).map(Arc::new);
         }
-        #[cfg(not(test))]
         {
             if self.fusion_rejected.get(&key) == Some(&fingerprint)
                 || self.fusion_jobs.contains_key(&key)
-                || self.fusion_jobs.len() >= FUSION_JOB_LIMIT
             {
                 return None;
             }
+            if self.fusion_jobs.len() >= FUSION_JOB_LIMIT {
+                self.fusion_waiting.insert(key);
+                return None;
+            }
+            self.fusion_waiting.remove(&key);
             self.fusion_jobs.insert(key, fingerprint);
             let cancellation = Arc::new(AtomicBool::new(false));
             self.fusion_cancellations.insert(key, Arc::clone(&cancellation));
@@ -1300,8 +1387,8 @@ impl ChunkScene {
                         .all(|material| material.alpha_mode != gpui_3d::AlphaMode::Blend)
             })
             .collect::<Vec<_>>();
-        let compatible = sources.len() >= 2;
-        if compatible {
+        self.fusion_waiting.remove(&key);
+        if sources.len() >= 2 {
             if self.fused.get(&key).is_some_and(|(_, prior)| {
                 sources.len() == prior.len()
                     && sources.iter().zip(prior).all(|(a, b)| Arc::ptr_eq(a, b))
@@ -1435,12 +1522,28 @@ impl ChunkScene {
                 nodes.insert(*id);
             }
         }
-        for (id, members) in self.fused.values() {
-            if members
+        let all_hidden = |members: &[Arc<World3dChunkMesh>]| {
+            members
                 .iter()
                 .all(|member| hidden.contains(&(member.pos, member.section_y)))
-            {
-                nodes.insert(*id);
+        };
+        if hidden.len() < self.fused.len() {
+            // With a sparse portal mask only groups containing a hidden
+            // Section can be fully hidden. The first contributor is the
+            // unique representative; no additional visited set is needed.
+            for &key in hidden {
+                if let Some((id, members)) = self.fused.get(&fusion_key(key))
+                    && members.first().is_some_and(|first| (first.pos, first.section_y) == key)
+                    && all_hidden(members)
+                {
+                    nodes.insert(*id);
+                }
+            }
+        } else {
+            for (id, members) in self.fused.values() {
+                if all_hidden(members) {
+                    nodes.insert(*id);
+                }
             }
         }
         nodes

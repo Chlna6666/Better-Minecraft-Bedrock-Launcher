@@ -1356,16 +1356,7 @@ impl World3dEditorView {
                 resident.contains(pos) || *generation >= recent
             });
         }
-        // Consume completed CPU-only fusion jobs on the UI owner. Until the
-        // matching source fingerprint is ready, independent Section meshes
-        // remain visible and no synchronous geometry merge blocks the frame.
-        // The completed tile keys join the next immutable Scene delta even if
-        // no new chunk arrived in this poll.
-        if self.scene_nodes.harvest_finished_fusions() {
-            self.scene_dirty = true;
-            self.stream_scene_pending = true;
-            ui_changed = true;
-        }
+
         self.texture_prune_pending |= textures_may_be_unused;
         self.texture_table_dirty |= self.textures.len() != previous_texture_count;
         self.target_pick_dirty |= probes_changed;
@@ -1644,12 +1635,16 @@ impl World3dEditorView {
         }
         // Camera/radius changes update SceneView::culling_bounds and trigger
         // GPU visibility, not a full CPU Scene fork and Section-visible walk.
-        if self.stream_scene_pending
-            && self
-                .last_scene_build_at
-                .is_none_or(|last| last.elapsed() >= STREAM_SCENE_INTERVAL)
+        if self
+            .last_scene_build_at
+            .is_none_or(|last| last.elapsed() >= STREAM_SCENE_INTERVAL)
         {
-            self.scene_dirty = true;
+            // Drain optional fusion only when the next streaming publication
+            // is due. Worker completions cannot independently trigger a new
+            // upload on every poll tick. Local edits still use scene_dirty.
+            let fused = self.import_preview.is_none()
+                && self.scene_nodes.harvest_finished_fusions();
+            self.scene_dirty |= self.stream_scene_pending || fused;
         }
         if self.scene_dirty {
             if self.ensure_scene(cx) {
