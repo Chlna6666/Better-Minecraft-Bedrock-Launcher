@@ -53,15 +53,16 @@ fn texture_write_round_trips_offset_and_row_padding() {
         assert!(budget.local.is_some() || budget.non_local.is_some());
         eprintln!("NOVA_GFX_MEMORY_BUDGET={budget:?}");
     }
-    let source = [
-        0xee, 0xee, 0xee, 0xee, 1, 2, 3, 4, 5, 6, 7, 8, 0xaa, 0xaa, 0xaa, 0xaa, 9, 10, 11, 12, 13,
-        14, 15, 16,
-    ];
+    const SOURCE_PITCH: u32 = 32768;
+    let second_row = 4 + SOURCE_PITCH as usize;
+    let mut source = vec![0xee; second_row + 8];
+    source[4..12].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    source[second_row..].copy_from_slice(&[9, 10, 11, 12, 13, 14, 15, 16]);
     let base_write = TextureWrite {
         descriptor: TextureWriteDescriptor {
             texture,
             mip_level: 0,
-            layout: TextureDataLayout::new(4, 12, 2).expect("fixture layout should be valid"),
+            layout: TextureDataLayout::new(4, SOURCE_PITCH, 2).expect("fixture layout should be valid"),
             origin: Origin2d::ZERO,
             size,
         },

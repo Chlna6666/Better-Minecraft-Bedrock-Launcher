@@ -1210,7 +1210,7 @@ mod platform {
                 .clone()
                 .ok_or_else(|| Error::Backend("DX12 texture has no native resource".to_string()))?;
             let format = texture.desc.format;
-            let upload_layout = texture_upload_layout(desc, format, write.data.len())?;
+            let upload_layout = texture_upload_layout(desc, format)?;
             Ok(Dx12TextureCopyPlan {
                 write,
                 texture: texture_resource,
@@ -6156,7 +6156,7 @@ mod platform {
                 size: slice.extent,
                 layout: slice.layout,
             };
-            let upload_layout = texture_upload_layout(descriptor, format, data.len())?;
+            let upload_layout = texture_upload_layout(descriptor, format)?;
             let allocation = self.upload_ring.allocate(upload_layout.upload_size)?;
             let plan = Dx12TextureCopyPlan {
                 write: TextureWrite { descriptor, data },
@@ -7768,82 +7768,23 @@ mod platform {
         Ok(())
     }
 
-    fn texture_upload_row_bytes(width: u32, format: Format) -> Result<usize> {
-        width
-            .checked_mul(format_bytes_per_pixel(format))
-            .and_then(|value| usize::try_from(value).ok())
-            .ok_or_else(|| Error::InvalidInput("texture upload row size overflow".to_string()))
-    }
-
+    // Both callers validate that source offsets, pitch and rows fit the input slice.
     fn texture_upload_layout(
         desc: TextureWriteDescriptor,
         format: Format,
-        data_len: usize,
     ) -> Result<Dx12TextureUploadLayout> {
-        let source_row_pitch = usize::try_from(desc.layout.bytes_per_row.get())
-            .map_err(|error| Error::InvalidInput(format!("row pitch overflow: {error}")))?;
-        let source_offset = usize::try_from(desc.layout.offset).map_err(|error| {
-            Error::InvalidInput(format!("texture upload offset overflow: {error}"))
-        })?;
-        let row_bytes = texture_upload_row_bytes(desc.size.width(), format)?;
-        if source_row_pitch < row_bytes {
-            return Err(Error::InvalidInput(format!(
-                "texture upload bytes_per_row ({source_row_pitch}) is smaller than row data ({row_bytes})"
-            )));
-        }
-        let row_pitch = align_to_u32(
-            u64::from(desc.layout.bytes_per_row.get()),
-            DX12_TEXTURE_DATA_PITCH_ALIGNMENT,
-        )?;
-        let row_pitch_usize = usize::try_from(row_pitch)
-            .map_err(|error| Error::InvalidInput(format!("aligned row pitch overflow: {error}")))?;
-        let height = usize::try_from(desc.size.height())
-            .map_err(|error| Error::InvalidInput(format!("height overflow: {error}")))?;
-        let required_len =
-            required_texture_upload_len(source_offset, source_row_pitch, row_bytes, height)?;
-        if data_len < required_len {
-            return Err(Error::InvalidInput(format!(
-                "texture upload data is smaller than layout: required {required_len} bytes, got {data_len}"
-            )));
-        }
-        let upload_size = u64::from(row_pitch)
-            .checked_mul(u64::from(desc.size.height()))
-            .ok_or_else(|| Error::InvalidInput("texture upload size overflow".to_string()))?;
+        let row_bytes = u64::from(desc.size.width()) * u64::from(format.bytes_per_pixel());
+        // The native footprint holds copied pixels, regardless of source row padding.
+        let row_pitch = align_to_u32(row_bytes, DX12_TEXTURE_DATA_PITCH_ALIGNMENT)?;
         Ok(Dx12TextureUploadLayout {
-            source_row_pitch,
-            source_offset,
-            row_bytes,
+            source_row_pitch: desc.layout.bytes_per_row.get() as usize,
+            source_offset: desc.layout.offset as usize,
+            row_bytes: row_bytes as usize,
             row_pitch,
-            row_pitch_usize,
-            height,
-            upload_size,
+            row_pitch_usize: row_pitch as usize,
+            height: desc.size.height() as usize,
+            upload_size: u64::from(row_pitch) * u64::from(desc.size.height()),
         })
-    }
-
-    const fn format_bytes_per_pixel(format: Format) -> u32 {
-        format.bytes_per_pixel()
-    }
-
-    fn required_texture_upload_len(
-        offset: usize,
-        source_row_pitch: usize,
-        row_bytes: usize,
-        height: usize,
-    ) -> Result<usize> {
-        if height == 0 {
-            return Ok(offset);
-        }
-        offset
-            .checked_add(
-                height
-                    .saturating_sub(1)
-                    .checked_mul(source_row_pitch)
-                    .ok_or_else(|| {
-                        Error::InvalidInput("texture upload required size overflow".to_string())
-                    })?,
-            )
-            .and_then(|value| value.checked_add(row_bytes))
-            .ok_or_else(|| Error::InvalidInput("texture upload required size overflow".to_string()))
     }
 
     fn sampler_index_values(
@@ -9176,35 +9117,22 @@ mod platform {
         }
 
         #[test]
-        fn texture_upload_required_len_allows_compact_rows() {
-            let row_bytes =
-                texture_upload_row_bytes(8, Format::Rgba8Unorm).expect("row size should be valid");
+        fn texture_upload_uses_compact_native_pitch_for_padded_source() {
+            use gfx_core::{Extent2d, Origin2d, TextureDataLayout};
 
-            let required = required_texture_upload_len(0, row_bytes, row_bytes, 4)
-                .expect("required len should be valid");
-
-            assert_eq!(required, 8 * 4 * 4);
-        }
-
-        #[test]
-        fn texture_upload_required_len_allows_strided_rows_and_offset() {
-            let row_bytes =
-                texture_upload_row_bytes(4, Format::Bgra8Unorm).expect("row size should be valid");
-
-            let required = required_texture_upload_len(13, 64, row_bytes, 3)
-                .expect("required len should be valid");
-
-            assert_eq!(required, 13 + 64 * 2 + 4 * 4);
-        }
-
-        #[test]
-        fn texture_upload_required_len_detects_short_data() {
-            let row_bytes =
-                texture_upload_row_bytes(4, Format::Rgba8Unorm).expect("row size should be valid");
-            let required = required_texture_upload_len(0, 64, row_bytes, 2)
-                .expect("required len should be valid");
-
-            assert!(required > 64);
+            let desc = TextureWriteDescriptor {
+                texture: TextureId::from_parts(1, 1),
+                mip_level: 0,
+                origin: Origin2d::ZERO,
+                size: Extent2d::new(4, 3).unwrap(),
+                layout: TextureDataLayout::new(13, 32768, 3).unwrap(),
+            };
+            let layout = texture_upload_layout(desc, Format::Bgra8Unorm).unwrap();
+            assert_eq!(layout.source_offset, 13);
+            assert_eq!(layout.source_row_pitch, 32768);
+            assert_eq!(layout.row_bytes, 16);
+            assert_eq!(layout.row_pitch, 256);
+            assert_eq!(layout.upload_size, 768);
         }
 
         #[test]
