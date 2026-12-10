@@ -621,7 +621,7 @@ impl Window {
 
         self.invalidator.debug_assert_paint();
 
-        if style.radius <= Pixels::ZERO && style.tint.is_none() {
+        if style.radius <= Pixels::ZERO && style.tint.is_none() && style.lens.displacement <= 0.0 {
             return;
         }
 
@@ -648,6 +648,12 @@ impl Window {
             saturation: style.saturation.max(0.0),
             opacity,
             tint: style.tint,
+            lens: [
+                style.lens.displacement.max(0.0).min(64.0) * scale_factor * visual_scale,
+                style.lens.pointer[0].max(0.0).min(1.0),
+                style.lens.pointer[1].max(0.0).min(1.0),
+                style.lens.response.max(0.0).min(1.0),
+            ],
             recompute_overlap: matches!(
                 style.overlap_mode,
                 crate::BackdropBlurOverlapMode::Recompute

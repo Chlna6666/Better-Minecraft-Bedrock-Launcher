@@ -44,6 +44,7 @@ mod tests {
             opacity: 1.0,
             tint: None,
             recompute_overlap: false,
+            lens: [0.0; 4],
         }
     }
 

@@ -546,6 +546,8 @@ pub(super) fn scaled_pixels_ceil_u32(value: crate::ScaledPixels) -> u32 {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct BackdropBlurRenderPass {
+    pub(super) config: BackdropBlurConfig,
+    pub(super) horizontal: bool,
     pub(super) target_texture_view: TextureViewId,
     pub(super) step: RenderCommand,
 }
@@ -612,6 +614,28 @@ pub(super) fn encode_blur_source_passes(
         else {
             continue;
         };
+        let Ok(pass_base) = u32::try_from(variant_index.saturating_mul(2)) else {
+            continue;
+        };
+        // A sampled backdrop (unlike an isolated element) cannot draw straight into
+        // its final target. Preserve the scene snapshot once, with a center tap only.
+        if let [identity] = variant.levels.as_slice() {
+            passes.push(BackdropBlurRenderPass {
+                config: *config,
+                horizontal: false,
+                target_texture_view: identity.texture_view,
+                step: RenderCommand::Draw(DrawCommand {
+                    pipeline: pipelines.backdrop_blur_downsample,
+                    bind_groups: bind_group_list([source_bind_group]),
+                    vertex_count: 4,
+                    first_vertex: 0,
+                    instance_count: 1,
+                    first_instance: pass_base,
+                    scissor: None,
+                }),
+            });
+            continue;
+        }
         let [horizontal, vertical] = variant.levels.as_slice() else {
             continue;
         };
@@ -622,11 +646,9 @@ pub(super) fn encode_blur_source_passes(
         else {
             continue;
         };
-        let Ok(pass_base) = u32::try_from(variant_index.saturating_mul(2)) else {
-            continue;
-        };
-
         passes.push(BackdropBlurRenderPass {
+            config: *config,
+            horizontal: true,
             target_texture_view: horizontal.texture_view,
             step: RenderCommand::Draw(DrawCommand {
                 pipeline: pipelines.backdrop_blur_downsample,
@@ -639,6 +661,8 @@ pub(super) fn encode_blur_source_passes(
             }),
         });
         passes.push(BackdropBlurRenderPass {
+            config: *config,
+            horizontal: false,
             target_texture_view: vertical.texture_view,
             step: RenderCommand::Draw(DrawCommand {
                 pipeline: pipelines.backdrop_blur_upsample,

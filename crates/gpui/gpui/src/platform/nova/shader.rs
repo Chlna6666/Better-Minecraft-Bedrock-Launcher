@@ -107,6 +107,7 @@ pub(super) const NOVA_BACKDROP_BLUR_SHADER_SOURCE: &str = concat!(
     include_str!("shaders/shape.wgsl"),
     include_str!("shaders/animation.wgsl"),
     include_str!("shaders/blur.wgsl"),
+    include_str!("shaders/backdrop_lens.wgsl"),
 );
 
 #[derive(Clone)]

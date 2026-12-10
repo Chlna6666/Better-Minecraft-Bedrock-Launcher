@@ -12,6 +12,7 @@ const BLUR_BOUNDS_WIDTH_OFFSET: usize = 24;
 const BLUR_BOUNDS_HEIGHT_OFFSET: usize = 28;
 const BLUR_RADIUS_OFFSET: usize = 112;
 const BLUR_COMPOSITE_KIND_OFFSET: usize = 132;
+const BLUR_LENS_AMPLITUDE_OFFSET: usize = 136;
 /// Draw-order sentinel used only by renderer-side damage lookup. The packed GPU primitive keeps its
 /// real order; Nova's backdrop shader does not consume this config order. This lets a retained
 /// composite-only animation ignore Scene's conservative self-animation `mark_full` without hiding
@@ -432,12 +433,15 @@ impl FrameUpload {
                 blur.downsample,
                 blur.levels,
                 blur.radius.0,
-                [
-                    blur.bounds.origin.x.0,
-                    blur.bounds.origin.y.0,
-                    blur.bounds.size.width.0,
-                    blur.bounds.size.height.0,
-                ],
+                dilated_bounds(
+                    [
+                        blur.bounds.origin.x.0,
+                        blur.bounds.origin.y.0,
+                        blur.bounds.size.width.0,
+                        blur.bounds.size.height.0,
+                    ],
+                    blur.lens_footprint(),
+                ),
                 blur.recompute_overlap,
             ));
         }
@@ -469,7 +473,13 @@ impl FrameUpload {
                     .ok()?
                     .clamp(1, MAX_BACKDROP_BLUR_LEVELS),
                 radius,
-                bounds,
+                dilated_bounds(
+                    bounds,
+                    crate::backdrop_lens_footprint(f32::from_bits(read_u32(
+                        record,
+                        BLUR_LENS_AMPLITUDE_OFFSET,
+                    )?)),
+                ),
                 recompute_overlap,
             )
             .with_animation_slot(animation_slot_plus_one),

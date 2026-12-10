@@ -207,6 +207,20 @@ pub struct BackdropBlurStyle {
     pub tint: Option<Hsla>,
     /// Controls whether compatible overlap is reused or recomputed independently.
     pub overlap_mode: BackdropBlurOverlapMode,
+    /// Optional optical displacement and pointer response, independent of Gaussian sigma.
+    #[serde(default)]
+    pub lens: BackdropLens,
+}
+
+/// Rounded backdrop lens parameters in logical pixels and normalized local coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BackdropLens {
+    /// Maximum displacement in logical pixels.
+    pub displacement: f32,
+    /// Normalized position within the surface, [0, 1] per axis.
+    pub pointer: [f32; 2],
+    /// Pointer-driven strength envelope, [0, 1].
+    pub response: f32,
 }
 
 impl BackdropBlurStyle {
@@ -219,6 +233,7 @@ impl BackdropBlurStyle {
             saturation: 1.0,
             tint: None,
             overlap_mode: BackdropBlurOverlapMode::Reuse,
+            lens: BackdropLens::default(),
         }
     }
 
@@ -308,9 +323,15 @@ pub(crate) struct PaintBackdropBlur {
     pub opacity: f32,
     pub tint: Option<Hsla>,
     pub recompute_overlap: bool,
+    /// Device-pixel displacement, local pointer x/y and pointer response.
+    pub lens: [f32; 4],
 }
 
 impl PaintBackdropBlur {
+    pub(crate) fn lens_footprint(&self) -> f32 {
+        backdrop_lens_footprint(self.lens[0])
+    }
+
     pub(crate) fn visually_eq(&self, other: &Self) -> bool {
         self.order == other.order
             && self.animation_id == other.animation_id
@@ -323,7 +344,16 @@ impl PaintBackdropBlur {
             && self.saturation == other.saturation
             && self.opacity == other.opacity
             && self.tint == other.tint
+            && self.lens == other.lens
             && self.recompute_overlap == other.recompute_overlap
+    }
+}
+
+pub(crate) fn backdrop_lens_footprint(displacement: f32) -> f32 {
+    if displacement > 0.0 {
+        displacement * 1.35 + 1.0
+    } else {
+        0.0
     }
 }
 
@@ -331,6 +361,7 @@ impl PartialEq for PaintBackdropBlur {
     fn eq(&self, other: &Self) -> bool {
         self.bounds == other.bounds
             && self.content_mask.bounds == other.content_mask.bounds
+            && self.lens[0] == other.lens[0]
             && self.radius == other.radius
             && self.downsample == other.downsample
             && self.levels == other.levels

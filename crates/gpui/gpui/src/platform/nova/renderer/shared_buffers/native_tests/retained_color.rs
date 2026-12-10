@@ -116,6 +116,7 @@ fn page_with_source(
             downsample: 2,
             levels: 1,
             recompute_overlap: false,
+            lens: [0.0; 4],
             saturation: 1.,
             opacity: 1.,
             tint: None,

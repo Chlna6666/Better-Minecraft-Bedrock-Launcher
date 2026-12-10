@@ -439,13 +439,13 @@ pub(crate) fn backdrop_blur_source_region(blur: &PaintBackdropBlur) -> Bounds<Sc
 pub(crate) fn backdrop_blur_influence_radius(blur: &PaintBackdropBlur) -> ScaledPixels {
     let radius = blur.radius.0.abs();
     if !radius.is_finite() || radius <= 0.0 {
-        return ScaledPixels(0.0);
+        return ScaledPixels(blur.lens_footprint());
     }
 
     // CSS blur radius is the Gaussian standard deviation. Three sigma contains the practical
     // filter support; add half of the source texel footprint for linear filtering and downsampling.
     let linear_footprint = 0.5 * f32::from(blur.downsample.max(1));
-    ScaledPixels(radius * 3.0 + linear_footprint)
+    ScaledPixels(radius * 3.0 + linear_footprint + blur.lens_footprint())
 }
 
 #[cfg(test)]

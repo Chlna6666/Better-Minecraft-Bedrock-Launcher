@@ -491,6 +491,7 @@ fn backdrop_transform_keeps_gaussian_radius_constant() {
         opacity: 1.0,
         tint: None,
         recompute_overlap: false,
+        lens: [0.0; 4],
     });
     apply_value(
         &mut primitive,

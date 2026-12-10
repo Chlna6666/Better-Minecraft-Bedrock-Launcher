@@ -1522,6 +1522,34 @@ fn tiny_backdrop_blur_kernel_is_identity() {
 }
 
 #[test]
+fn backdrop_blur_packing_keeps_lens_values_out_of_element_filters() {
+    let target_size = DrawableSize {
+        width: 640,
+        height: 480,
+    };
+    let mut blur = test_backdrop_blur(None, 1.0);
+    blur.lens = [12.0, 0.25, 0.75, 0.5];
+    let mut bytes = Vec::new();
+    write_backdrop_blur(&mut bytes, &blur, target_size);
+    super::upload_packing::write_paint_blur_fields(
+        &mut bytes,
+        blur.order,
+        blur.bounds,
+        blur.content_mask,
+        blur.radius,
+        blur.opacity,
+        target_size,
+    );
+
+    assert_eq!(bytes.len(), 2 * PACKED_BACKDROP_BLUR_BYTES);
+    let lens_offset = PACKED_BACKDROP_BLUR_BYTES - 16;
+    for (index, expected) in blur.lens.into_iter().enumerate() {
+        assert_eq!(read_f32_at(&bytes, lens_offset + 4 * index), expected);
+    }
+    assert_eq!(&bytes[PACKED_BACKDROP_BLUR_BYTES + lens_offset..], &[0; 16]);
+}
+
+#[test]
 fn backdrop_blur_encodes_real_batch_without_tint_fallback() {
     let scene = backdrop_blur_scene(
         Some(crate::Hsla {
@@ -2687,6 +2715,42 @@ fn backdrop_blur_render_passes_blur_each_axis() {
 }
 
 #[test]
+fn zero_sigma_backdrop_copies_scene_pixels_once() {
+    let pipelines = test_pipelines();
+    let config = crate::platform::nova::frame_upload::test_zero_radius_blur_config(0);
+    let targets = BackdropBlurTargets {
+        active_variant_count: 1,
+        source: Some(RenderTarget {
+            byte_size: 0,
+            texture: test_texture_id(1),
+            texture_view: test_texture_view_id(1),
+        }),
+        source_pass_bind_groups: vec![test_bind_group_id(11)],
+        isolated_sources: Vec::new(),
+        active_isolated_source_count: 0,
+        variants: vec![BackdropBlurVariantTargets {
+            config,
+            levels: vec![BackdropBlurLevelTarget {
+                byte_size: 0,
+                texture: test_texture_id(2),
+                texture_view: test_texture_view_id(2),
+                pass_bind_groups: vec![test_bind_group_id(12)],
+            }],
+            target_bind_groups: vec![test_bind_group_id(15)],
+        }],
+    };
+
+    let mut passes = Vec::new();
+    encode_blur_target_passes(&pipelines, &targets, 0, &mut passes);
+    let [identity] = passes.as_slice() else {
+        panic!("expected one scene snapshot")
+    };
+    assert!(!identity.horizontal);
+    assert_eq!(identity.target_texture_view, test_texture_view_id(2));
+    assert_eq!(identity.step.bind_groups(), &[test_bind_group_id(11)]);
+}
+
+#[test]
 fn backdrop_blur_render_passes_are_empty_without_levels() {
     let pipelines = test_pipelines();
     let targets = BackdropBlurTargets {
@@ -3011,7 +3075,8 @@ fn nova_fragment_shaders_skip_work_before_sampling_transparent_pixels() {
             "if (any(input.clip_distances < vec4<f32>(0.0)) || clip_coverage <= 0.0)",
             "let alpha = saturate(SDF_ANTIALIAS_THRESHOLD - distance)",
             "if (alpha <= 0.0)",
-            "var color = sample_backdrop_blur_texture(input.texture_coords)",
+            "let lens = evaluate_backdrop_lens(input, distance)",
+            "var color = sample_backdrop_blur_texture(input.texture_coords + lens.uv_offset)",
             "if (color.a <= 0.0 && input.tint.a <= 0.0)",
             "if (input.saturation != 1.0)",
             "color = vec4<f32>(saturate_color(color.rgb, input.saturation), color.a)",
@@ -3229,6 +3294,8 @@ fn nova_shader_divisions_are_guarded_or_constant() {
         "/ max(pair_weight, 1e-8)",
         "1.0 / max(weight_sum, 1e-8)",
         "/ max(blur.blurred_size, vec2<f32>(1.0))",
+        "/ max(bevel, 1.0)",
+        "/ max(response_extent, vec2<f32>(1.0))",
         "/ 2.0",
         "1.0 / input.blur_radius",
         "/ sqrt(2.0 * M_PI_F)",
@@ -3719,9 +3786,10 @@ fn nova_runtime_source() -> String {
     .join("\n")
 }
 
-fn nova_shader_sources() -> [(&'static str, &'static str); 18] {
+fn nova_shader_sources() -> [(&'static str, &'static str); 19] {
     [
         ("animation.wgsl", include_str!("shaders/animation.wgsl")),
+        ("backdrop_lens.wgsl", include_str!("shaders/backdrop_lens.wgsl")),
         ("blur.wgsl", include_str!("shaders/blur.wgsl")),
         ("core.wgsl", include_str!("shaders/core.wgsl")),
         ("mono_sprite.wgsl", include_str!("shaders/mono_sprite.wgsl")),
@@ -3993,6 +4061,7 @@ fn test_backdrop_blur(tint: Option<crate::Hsla>, opacity: f32) -> crate::PaintBa
         downsample: 2,
         levels: 3,
         recompute_overlap: false,
+        lens: [0.0; 4],
         saturation: 1.0,
         opacity,
         tint,

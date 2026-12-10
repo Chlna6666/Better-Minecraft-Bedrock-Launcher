@@ -47,6 +47,7 @@ fn packet(renderer: &NovaRenderer, blur: bool) -> crate::PresentationPacket {
             corner_radii: Default::default(),
             tint: None,
             recompute_overlap: false,
+            lens: [0.0; 4],
         });
         scene.finish();
     }

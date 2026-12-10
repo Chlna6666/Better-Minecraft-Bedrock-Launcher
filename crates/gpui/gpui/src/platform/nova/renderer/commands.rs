@@ -318,7 +318,6 @@ impl NovaRenderer {
                     &mut filter_passes,
                 );
                 apply_filter_refresh_scissors(
-                    configs,
                     self.active_size,
                     damage,
                     group_force_full,
@@ -624,7 +623,6 @@ impl NovaRenderer {
                         &mut filter_passes,
                     );
                     apply_filter_refresh_scissors(
-                        std::slice::from_ref(&config),
                         self.active_size,
                         damage,
                         layer_force_full,
@@ -730,7 +728,6 @@ impl NovaRenderer {
                 &mut filter_passes,
             );
             apply_filter_refresh_scissors(
-                configs,
                 self.active_size,
                 dirty_region,
                 force_full,
@@ -1024,71 +1021,39 @@ fn blur_source_scissor_for_refresh(
 }
 
 fn apply_filter_refresh_scissors(
-    configs: &[BackdropBlurConfig],
     drawable_size: DrawableSize,
     dirty_region: &DirtyRegion,
     force_full: bool,
     passes: &mut [BackdropBlurRenderPass],
 ) {
-    if force_full {
-        apply_filter_pass_scissors(configs, drawable_size, passes);
-    } else {
-        apply_filter_pass_damage_scissors(configs, drawable_size, dirty_region, passes);
+    for pass in passes {
+        let config = pass.config;
+        let rect = if force_full {
+            blur_full_source_scissor(config, drawable_size)
+        } else {
+            scissors(config, drawable_size, dirty_region).map(|damage| {
+                if pass.horizontal {
+                    damage.horizontal_output
+                } else {
+                    damage.final_output
+                }
+            })
+        };
+        let Some(rect) = rect else { continue };
+        let downsample = if config.radius() == 0.0 {
+            1
+        } else {
+            config.downsample()
+        };
+        let rect = if pass.horizontal {
+            downsample_x_scissor(rect, downsample, drawable_size)
+        } else {
+            downsample_scissor(rect, downsample, drawable_size)
+        };
+        pass.step
+            .set_scissor(Some(clip_scissor(pass.step.scissor(), rect)));
     }
 }
-
-fn apply_filter_pass_scissors(
-    configs: &[BackdropBlurConfig],
-    drawable_size: DrawableSize,
-    passes: &mut [BackdropBlurRenderPass],
-) {
-    for (config, pass_pair) in configs.iter().zip(passes.chunks_mut(2)) {
-        let [horizontal, vertical] = pass_pair else {
-            continue;
-        };
-        let Some(source_scissor) = blur_full_source_scissor(*config, drawable_size) else {
-            continue;
-        };
-        let horizontal_scissor =
-            downsample_x_scissor(source_scissor, config.downsample(), drawable_size);
-        let final_scissor = downsample_scissor(source_scissor, config.downsample(), drawable_size);
-        horizontal.step.set_scissor(Some(clip_scissor(
-            horizontal.step.scissor(),
-            horizontal_scissor,
-        )));
-        vertical
-            .step
-            .set_scissor(Some(clip_scissor(vertical.step.scissor(), final_scissor)));
-    }
-}
-
-fn apply_filter_pass_damage_scissors(
-    configs: &[BackdropBlurConfig],
-    drawable_size: DrawableSize,
-    dirty_region: &DirtyRegion,
-    passes: &mut [BackdropBlurRenderPass],
-) {
-    for (config, pass_pair) in configs.iter().zip(passes.chunks_mut(2)) {
-        let [horizontal, vertical] = pass_pair else {
-            continue;
-        };
-        let Some(damage) = scissors(*config, drawable_size, dirty_region) else {
-            continue;
-        };
-        let horizontal_scissor =
-            downsample_x_scissor(damage.horizontal_output, config.downsample(), drawable_size);
-        let final_scissor =
-            downsample_scissor(damage.final_output, config.downsample(), drawable_size);
-        horizontal.step.set_scissor(Some(clip_scissor(
-            horizontal.step.scissor(),
-            horizontal_scissor,
-        )));
-        vertical
-            .step
-            .set_scissor(Some(clip_scissor(vertical.step.scissor(), final_scissor)));
-    }
-}
-
 fn direct_backdrop_barriers(upload: &FrameUpload, start: usize, end: usize) -> Vec<usize> {
     let mut barriers = Vec::new();
     let mut depth = 0usize;

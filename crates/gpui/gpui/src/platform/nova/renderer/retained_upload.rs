@@ -1493,6 +1493,7 @@ mod tests {
             opacity: 1.0,
             tint: None,
             recompute_overlap: false,
+            lens: [0.0; 4],
         });
         summary.quad_count = 47;
         summary.mono_sprite_count = 0;

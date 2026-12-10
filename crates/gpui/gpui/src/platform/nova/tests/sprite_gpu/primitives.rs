@@ -150,7 +150,7 @@ pub(super) fn verify_quad_clipping<D>(
     }
 }
 
-fn draw<D: PresentationDevice>(
+pub(super) fn draw<D: PresentationDevice>(
     device: &mut D,
     resources: &RendererResources,
     view: TextureViewId,

@@ -1249,6 +1249,7 @@ mod tests {
             downsample: 2,
             levels: 3,
             recompute_overlap: false,
+            lens: [0.0; 4],
             saturation: 1.0,
             opacity: 1.0,
             tint: None,

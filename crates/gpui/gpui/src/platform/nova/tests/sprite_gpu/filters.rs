@@ -110,4 +110,66 @@ where
         "distant pixels retain the background"
     );
     println!("production horizontal and vertical Gaussian blur: native pixels verified");
+    verify_lens_pixels(device, resources, source_view, extent);
+}
+
+fn verify_lens_pixels<D>(
+    device: &mut D,
+    resources: &RendererResources,
+    source: TextureViewId,
+    extent: Extent2d,
+) where
+    D: ResourceDevice + PresentationDevice + TextureTransferDevice,
+{
+    let (target, view) = color_target(device, extent);
+    let buffers = resources.frame_resources[0].buffers;
+    let set = device
+        .create_bind_group(&BindGroupDescriptor {
+            label: Some("backdrop lens pixel test".into()),
+            layout: resources.backdrop_blur_bind_group_layout,
+            entries: backdrop_blur_resource_bindings(&buffers, source, resources.atlas_sampler),
+        })
+        .expect("lens composite bindings");
+    let mut blur = test_backdrop_blur(None, 1.0);
+    blur.bounds = bounds(point(px(4.0), px(4.0)), size(px(8.0), px(8.0))).scale(1.0);
+    blur.content_mask = crate::ContentMask::new(blur.bounds);
+    blur.corner_radii = crate::Corners::all(crate::ScaledPixels(1.0));
+    blur.radius = crate::ScaledPixels(0.0);
+    let target_size = DrawableSize {
+        width: 16,
+        height: 16,
+    };
+    let mut render = |lens| {
+        blur.lens = lens;
+        let mut bytes = Vec::new();
+        write_backdrop_blur(&mut bytes, &blur, target_size);
+        device
+            .write_buffer(buffers.backdrop_blur_buffer, 0, &bytes)
+            .expect("lens record upload");
+        primitives::draw(
+            device,
+            resources,
+            view,
+            resources.pipelines.opaque.backdrop_blurs,
+            set,
+        );
+        device.read_texture(target).expect("lens readback")
+    };
+    let plain = render([0.0; 4]);
+    let lens = render([4.0, 0.5, 0.0, 0.0]);
+    let hovered = render([4.0, 0.5, 0.0, 1.0]);
+    let pixel = primitives::pixel;
+    assert_eq!(pixel(&plain, 4, 8)[2], 0);
+    assert!(
+        pixel(&lens, 4, 8)[2] > 100,
+        "the left edge refracts the red patch"
+    );
+    assert!(
+        pixel(&lens, 4, 8)[0] <= 1,
+        "the side is not a specular highlight"
+    );
+    assert!(pixel(&hovered, 8, 4)[0] > pixel(&lens, 8, 4)[0] + 15);
+    assert_eq!(pixel(&hovered, 8, 8), pixel(&plain, 8, 8));
+    assert_eq!(pixel(&hovered, 0, 0), pixel(&plain, 0, 0));
+    println!("production backdrop lens: refraction, pointer highlight and clipping verified");
 }

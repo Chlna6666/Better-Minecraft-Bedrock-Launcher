@@ -25,13 +25,18 @@ struct BackdropBlur {
     content_mask: ContentMask,
     corner_radii: Corners,
     // Shared 16-byte auxiliary slot. Root backdrop records store HSLA tint here; element/composite
-    // records store animated display bounds as (x, y, width, height) without changing the 136-byte ABI.
+    // records store animated display bounds as (x, y, width, height) in the shared blur record.
     tint: Hsla,
     radius: f32,
     saturation: f32,
     blurred_size: vec2<f32>,
     opacity: f32,
     composite_kind: u32,
+    // Scalar lanes preserve the storage record's eight-byte alignment.
+    lens_displacement: f32,
+    lens_pointer_x: f32,
+    lens_pointer_y: f32,
+    lens_response: f32,
 }
 
 @group(0) @binding(15) var<storage, read> b_backdrop_blur_passes: array<BackdropBlurPass>;
@@ -66,6 +71,8 @@ struct BackdropBlurVarying {
     @location(7) @interpolate(flat) content_mask_radii: vec4<f32>,
     @location(8) @interpolate(flat) opacity: f32,
     @location(9) local_position: vec2<f32>,
+    @location(10) @interpolate(flat) lens: vec4<f32>,
+    @location(11) @interpolate(flat) inv_source_size: vec2<f32>,
 }
 
 const MIN_BLUR_SIGMA: f32 = 1.0 / 4096.0;
@@ -318,6 +325,8 @@ fn vs_backdrop_blur(
     out.saturation = blur.saturation;
     out.opacity = blur.opacity * animation_opacity;
     out.tint = select(hsla_to_rgba(blur.tint), vec4<f32>(0.0), is_element_composite);
+    out.lens = vec4<f32>(blur.lens_displacement, blur.lens_pointer_x, blur.lens_pointer_y, blur.lens_response);
+    out.inv_source_size = 1.0 / max(blur.blurred_size, vec2<f32>(1.0));
     return out;
 }
 
@@ -345,7 +354,8 @@ fn fs_backdrop_blur(input: BackdropBlurVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    var color = sample_backdrop_blur_texture(input.texture_coords);
+    let lens = evaluate_backdrop_lens(input, distance);
+    var color = sample_backdrop_blur_texture(input.texture_coords + lens.uv_offset);
     if (color.a <= 0.0 && input.tint.a <= 0.0) {
         return vec4<f32>(0.0);
     }
@@ -358,6 +368,9 @@ fn fs_backdrop_blur(input: BackdropBlurVarying) -> @location(0) vec4<f32> {
     }
     if (input.tint.a > 0.0) {
         color = over(color, input.tint);
+    }
+    if (lens.reflection > 0.0) {
+        color = vec4<f32>(mix(color.rgb, vec3<f32>(1.0), lens.reflection), color.a);
     }
     return blend_color(color, alpha * clip_coverage * input.opacity);
 }

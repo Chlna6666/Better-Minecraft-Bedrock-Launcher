@@ -158,6 +158,7 @@ fn check_nova_wgsl_shaders() {
                 SHAPE,
                 ANIMATION,
                 "./src/platform/nova/shaders/blur.wgsl",
+                "./src/platform/nova/shaders/backdrop_lens.wgsl",
             ][..],
         ),
     ];
@@ -633,6 +634,7 @@ fn generate_nova_shader_bytes() {
                 .wgsl_file(NOVA_SHAPE_WGSL)
                 .wgsl_file(NOVA_ANIMATION_WGSL)
                 .wgsl_file("./src/platform/nova/shaders/blur.wgsl")
+                .wgsl_file("./src/platform/nova/shaders/backdrop_lens.wgsl")
                 .entry("vs_backdrop_blur_pass", ShaderStage::Vertex)
                 .entry("fs_backdrop_blur_downsample", ShaderStage::Fragment)
                 .entry("fs_backdrop_blur_upsample", ShaderStage::Fragment)

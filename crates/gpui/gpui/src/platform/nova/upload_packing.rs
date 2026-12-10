@@ -210,14 +210,17 @@ pub(super) fn write_backdrop_blur(
     write_f32_vec(bytes, blur.opacity);
     // Shared compositor kind: 0 keeps the auxiliary 16-byte slot interpreted as HSLA tint.
     write_u32_vec(bytes, 0);
+    for value in blur.lens {
+        write_f32_vec(bytes, value);
+    }
 }
 
 /// Packs an element blur into the shared blur primitive layout.
 ///
 /// Element blur uses the same Gaussian and composite pipelines as backdrop blur, but its source
 /// is the isolated content range rendered between the matching upload markers. The 16-byte tint
-/// slot is unused for element blur, so retain the 136-byte ABI and store the source sampling bounds
-/// there. The final u32 tags the record so the shader can distinguish source bounds from HSLA tint.
+/// slot is unused for element blur, so reuse the shared record and store the source sampling bounds
+/// there. The compositor kind distinguishes these layouts; element records disable the lens.
 pub(super) fn write_paint_blur(
     bytes: &mut Vec<u8>,
     blur: &crate::PaintBlur,
@@ -261,6 +264,7 @@ pub(super) fn write_paint_blur_fields(
     write_f32_vec(bytes, target_size.height as f32);
     write_f32_vec(bytes, opacity);
     write_u32_vec(bytes, 1);
+    bytes.extend_from_slice(&[0; 16]);
 }
 
 #[inline]

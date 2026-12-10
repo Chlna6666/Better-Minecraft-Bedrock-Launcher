@@ -6,7 +6,7 @@ pub(in crate::platform::nova) enum AnimatedPrimitiveKind {
     MonochromeSprite = 2,
     PolychromeSprite = 3,
     /// Shared filtered-composite buffer kind. Root backdrop and retained element blur composites
-    /// both use the same 136-byte GPU record; their Primitive variant determines filter semantics.
+    /// both use the same GPU record; their Primitive variant determines filter semantics.
     BackdropBlur = 4,
 }
 

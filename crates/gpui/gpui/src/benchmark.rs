@@ -299,6 +299,7 @@ impl FrameUploadBenchmark {
                 downsample: 1,
                 levels: 1,
                 recompute_overlap: false,
+                lens: [0.0; 4],
                 saturation: 1.0,
                 opacity: 1.0,
                 tint: None,
