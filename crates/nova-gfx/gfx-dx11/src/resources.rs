@@ -15,7 +15,7 @@ pub(crate) struct Buffer {
     pub(crate) native: ID3D11Buffer,
     pub(crate) desc: BufferDescriptor,
     pub(crate) native_size: u32,
-    uniform_bytes: Option<Vec<u8>>,
+    uniform_bytes: Vec<u8>,
     // Several shader slots can reference different byte ranges of one buffer.
     // Raw views are immutable and shared by graphics and compute bindings.
     srv: RefCell<BufferSrvCache<ID3D11ShaderResourceView>>,
@@ -58,9 +58,7 @@ impl<T: Clone> BufferSrvCache<T> {
 
 impl Buffer {
     pub(crate) fn cpu_shadow_bytes(&self) -> u64 {
-        self.uniform_bytes
-            .as_ref()
-            .map_or(0, |bytes| bytes.capacity() as u64)
+        self.uniform_bytes.capacity() as u64
     }
 }
 pub(crate) struct Texture {
@@ -380,58 +378,13 @@ impl ResourceDevice for Dx11Device {
             native: required(native)?,
             desc: desc.clone(),
             native_size,
-            uniform_bytes: uniform.then(|| vec![0; native_size as usize]),
+            uniform_bytes: Vec::new(),
             srv: RefCell::new(BufferSrvCache::default()),
             compute_uav: RefCell::new(None),
         }))
     }
     fn write_buffer(&mut self, id: BufferId, offset: u64, data: &[u8]) -> Result<()> {
-        let buffer = self.buffers.get_mut(id)?;
-        if offset
-            .checked_add(data.len() as u64)
-            .is_none_or(|end| end > buffer.desc.size)
-        {
-            return Err(Error::InvalidInput(
-                "D3D11 buffer write out of range".into(),
-            ));
-        }
-        if data.is_empty() {
-            return Ok(());
-        }
-        // SAFETY: source bytes cover the validated destination range. D3D11 copies the
-        // data before returning and orders this update before subsequent immediate draws.
-        unsafe {
-            if let Some(bytes) = &mut buffer.uniform_bytes {
-                let offset = offset as usize;
-                bytes[offset..offset + data.len()].copy_from_slice(data);
-                self.context.UpdateSubresource(
-                    &buffer.native,
-                    0,
-                    None,
-                    bytes.as_ptr().cast(),
-                    0,
-                    0,
-                );
-            } else {
-                let region = D3D11_BOX {
-                    left: offset as u32,
-                    right: (offset + data.len() as u64) as u32,
-                    top: 0,
-                    bottom: 1,
-                    front: 0,
-                    back: 1,
-                };
-                self.context.UpdateSubresource(
-                    &buffer.native,
-                    0,
-                    Some(&region),
-                    data.as_ptr().cast(),
-                    0,
-                    0,
-                );
-            }
-        }
-        Ok(())
+        self.upload_buffer(id, offset, data)
     }
     fn write_buffer_batch<'a>(
         &mut self,

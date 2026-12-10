@@ -2,7 +2,67 @@
 
 use super::*;
 
+impl Buffer {
+    fn write_range(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        if offset
+            .checked_add(data.len() as u64)
+            .is_none_or(|end| end > self.desc.size)
+        {
+            return Err(Error::InvalidInput(
+                "D3D11 buffer write out of range".into(),
+            ));
+        }
+        if !data.is_empty() && self.desc.usage.contains(BufferUsage::UNIFORM) {
+            // The first partial write has the same zero-filled gaps and padding as eager allocation.
+            self.uniform_bytes.resize(self.native_size as usize, 0);
+            let offset = offset as usize;
+            self.uniform_bytes[offset..offset + data.len()].copy_from_slice(data);
+        }
+        Ok(())
+    }
+
+    fn upload(&self, context: &ID3D11DeviceContext1, offset: u64, data: &[u8]) -> u64 {
+        let (region, bytes) = if self.uniform_bytes.is_empty() {
+            (
+                Some(D3D11_BOX {
+                    left: offset as u32,
+                    right: (offset + data.len() as u64) as u32,
+                    top: 0,
+                    bottom: 1,
+                    front: 0,
+                    back: 1,
+                }),
+                data,
+            )
+        } else {
+            (None, self.uniform_bytes.as_slice())
+        };
+        // SAFETY: A validated range or the entire padded shadow covers the destination.
+        // The immediate context copies the source before returning.
+        unsafe {
+            context.UpdateSubresource(
+                &self.native,
+                0,
+                region.as_ref().map(std::ptr::from_ref),
+                bytes.as_ptr().cast(),
+                0,
+                0,
+            );
+        }
+        bytes.len() as u64
+    }
+}
+
 impl Dx11Device {
+    pub(super) fn upload_buffer(&mut self, id: BufferId, offset: u64, data: &[u8]) -> Result<()> {
+        let buffer = self.buffers.get_mut(id)?;
+        buffer.write_range(offset, data)?;
+        if !data.is_empty() {
+            buffer.upload(&self.context, offset, data);
+        }
+        Ok(())
+    }
+
     pub(super) fn upload_buffer_batch<'a>(
         &mut self,
         writes: impl IntoIterator<Item = BufferWrite<'a>>,
@@ -20,22 +80,16 @@ impl Dx11Device {
                 }
                 let buffer = self.buffers.get_mut(id)?;
                 let offset = write.descriptor.offset;
-                if offset
-                    .checked_add(write.data.len() as u64)
-                    .is_none_or(|end| end > buffer.desc.size)
-                {
-                    return Err(Error::InvalidInput(
-                        "D3D11 buffer write out of range".into(),
-                    ));
-                }
-                if let Some(bytes) = &mut buffer.uniform_bytes {
-                    let offset = offset as usize;
-                    bytes[offset..offset + write.data.len()].copy_from_slice(write.data);
+                buffer.write_range(offset, write.data)?;
+                if !buffer.uniform_bytes.is_empty() {
                     pending = Some(id);
                 } else {
-                    ResourceDevice::write_buffer(self, id, offset, write.data)?;
                     stats.calls = stats.calls.saturating_add(1);
-                    stats.bytes = stats.bytes.saturating_add(write.data.len() as u64);
+                    stats.bytes = stats.bytes.saturating_add(buffer.upload(
+                        &self.context,
+                        offset,
+                        write.data,
+                    ));
                 }
             }
             Ok(())
@@ -53,22 +107,11 @@ impl Dx11Device {
     ) -> Result<()> {
         if let Some(id) = id {
             let buffer = self.buffers.get(id)?;
-            if let Some(bytes) = &buffer.uniform_bytes {
-                // SAFETY: The shadow covers the complete native constant buffer; the immediate
-                // context consumes these bytes before returning, including its alignment padding.
-                unsafe {
-                    self.context.UpdateSubresource(
-                        &buffer.native,
-                        0,
-                        None,
-                        bytes.as_ptr().cast(),
-                        0,
-                        0,
-                    );
-                }
-                stats.calls = stats.calls.saturating_add(1);
-                stats.bytes = stats.bytes.saturating_add(u64::from(buffer.native_size));
-            }
+            debug_assert!(!buffer.uniform_bytes.is_empty());
+            stats.calls = stats.calls.saturating_add(1);
+            stats.bytes = stats
+                .bytes
+                .saturating_add(buffer.upload(&self.context, 0, &[]));
         }
         Ok(())
     }

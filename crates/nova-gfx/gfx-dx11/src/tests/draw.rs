@@ -159,7 +159,7 @@ fn indexed_offsets_uniform_ranges_depth_and_alpha_reach_native_pixels() {
     assert_eq!(populated.buffers, baseline.buffers + 3);
     assert_eq!(populated.textures, baseline.textures + 2);
     assert!(populated.allocated_bytes > baseline.allocated_bytes);
-    assert!(populated.cpu_shadow_bytes >= baseline.cpu_shadow_bytes + 512);
+    assert_eq!(populated.cpu_shadow_bytes, baseline.cpu_shadow_bytes);
     if let Some(budget) = device.memory_budget().expect("driver budget query") {
         assert!(budget.local.is_some() || budget.non_local.is_some());
         println!("DX11 memory budget: {budget:?}");
@@ -205,13 +205,11 @@ fn indexed_offsets_uniform_ranges_depth_and_alpha_reach_native_pixels() {
         first_instance: 2,
         scissor: None,
     })];
-    device
-        .write_buffer(
-            constants,
-            256,
-            &floats(&[0.0, 1.0, 0.0, 1.0, 0.2, 0.0, 0.0, 0.0]),
-        )
-        .expect("near green");
+    device.write_buffer(constants, 256, &floats(&[0.0, 1.0, 0.0, 1.0]))
+        .expect("first partial uniform write");
+    assert_eq!(device.resource_stats().cpu_shadow_bytes, baseline.cpu_shadow_bytes + 512);
+    device.write_buffer(constants, 272, &floats(&[0.2, 0.0, 0.0, 0.0]))
+        .expect("second partial write preserves color");
     device
         .render_to_textures(&[RenderPassCommands {
             color_attachments: std::slice::from_ref(&view),
