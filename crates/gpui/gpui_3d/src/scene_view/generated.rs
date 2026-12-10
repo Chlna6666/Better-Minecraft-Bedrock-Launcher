@@ -183,7 +183,8 @@ fn row_template_order(source: &VoxelMeshSource) -> Option<Vec<usize>> {
                 return None;
             }
         }
-        order.extend(slots.into_iter().collect::<Option<Vec<_>>>()?);
+        // Six distinct directions exactly fill the six slots.
+        order.extend(slots.into_iter().flatten());
     }
     order.extend(source.model_faces..source.templates.len());
     Some(order)
@@ -246,10 +247,8 @@ fn encode(source: &VoxelMeshSource) -> (Vec<u8>, Vec<u32>, bool, bool) {
     let row_order = row_template_order(source);
     // No normalization for sources with repeated, missing or noncanonical
     // directions: they continue to use the existing per-voxel kernel.
-    let encoded_indices = row_order
-        .clone()
-        .unwrap_or_else(|| (0..source.templates.len()).collect());
-    for (index, source_index) in encoded_indices.into_iter().enumerate() {
+    for index in 0..source.templates.len() {
+        let source_index = row_order.as_ref().map_or(index, |order| order[index]);
         let face = &source.templates[source_index];
         let part = material_parts
             .get(&face.material_slot)
@@ -265,7 +264,8 @@ fn encode(source: &VoxelMeshSource) -> (Vec<u8>, Vec<u32>, bool, bool) {
             static_counts[part] += 1;
             slot
         };
-        let greedy_face = index < source.model_faces && canonical_greedy_face(face);
+        let greedy_face = index < source.model_faces
+            && (row_order.is_some() || canonical_greedy_face(face));
         has_greedy_faces |= greedy_face;
         let output_offset = source.parts[part].first_index() / 6;
         debug_assert_eq!(output_offset & GREEDY_FACE_BIT, 0);
