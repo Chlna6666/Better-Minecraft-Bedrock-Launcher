@@ -16,9 +16,9 @@ pub(crate) struct Buffer {
     pub(crate) desc: BufferDescriptor,
     pub(crate) native_size: u32,
     uniform_bytes: Option<Vec<u8>>,
-    // Keep one range per view type. Graphics and compute share raw SRVs; changing
-    // ranges replace the cached view without invalidating views retained by bind groups.
-    srv: RefCell<Option<BufferView<ID3D11ShaderResourceView>>>,
+    // Several shader slots can reference different byte ranges of one buffer.
+    // Raw views are immutable and shared by graphics and compute bindings.
+    srv: RefCell<BufferSrvCache<ID3D11ShaderResourceView>>,
     compute_uav: RefCell<Option<BufferView<ID3D11UnorderedAccessView>>>,
 }
 
@@ -27,6 +27,35 @@ struct BufferView<T> {
     size: u64,
     native: T,
 }
+/// Small MRU cache, owned by the native buffer. Eviction drops only the
+/// cache reference; recorded bind groups retain their own COM references.
+struct BufferSrvCache<T> {
+    views: [Option<BufferView<T>>; 4],
+}
+
+impl<T> Default for BufferSrvCache<T> {
+    fn default() -> Self {
+        Self {
+            views: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+impl<T: Clone> BufferSrvCache<T> {
+    fn get(&mut self, offset: u64, size: u64) -> Option<T> {
+        let index = self.views.iter().position(|entry| {
+            entry.as_ref().is_some_and(|entry| entry.offset == offset && entry.size == size)
+        })?;
+        self.views[..=index].rotate_right(1);
+        self.views[0].as_ref().map(|entry| entry.native.clone())
+    }
+
+    fn insert(&mut self, offset: u64, size: u64, native: T) {
+        self.views.rotate_right(1);
+        self.views[0] = Some(BufferView { offset, size, native });
+    }
+}
+
 impl Buffer {
     pub(crate) fn cpu_shadow_bytes(&self) -> u64 {
         self.uniform_bytes
@@ -352,7 +381,7 @@ impl ResourceDevice for Dx11Device {
             desc: desc.clone(),
             native_size,
             uniform_bytes: uniform.then(|| vec![0; native_size as usize]),
-            srv: RefCell::new(None),
+            srv: RefCell::new(BufferSrvCache::default()),
             compute_uav: RefCell::new(None),
         }))
     }
@@ -964,12 +993,8 @@ impl Dx11Device {
                             "D3D11 raw SRV requires STORAGE and 4-byte aligned range".into(),
                         ));
                     }
-                    if let Some(cached) =
-                        buffer.srv.borrow().as_ref().filter(|view| {
-                            view.offset == binding.offset && view.size == binding.size
-                        })
-                    {
-                        return Ok(Bound::Srv(cached.native.clone()));
+                    if let Some(view) = buffer.srv.borrow_mut().get(binding.offset, binding.size) {
+                        return Ok(Bound::Srv(view));
                     }
                     let mut srv = None;
                     // SAFETY: native buffer allows raw views; range validated above.
@@ -992,11 +1017,7 @@ impl Dx11Device {
                     }
                     .map_err(backend)?;
                     let view = required(srv)?;
-                    *buffer.srv.borrow_mut() = Some(BufferView {
-                        offset: binding.offset,
-                        size: binding.size,
-                        native: view.clone(),
-                    });
+                    buffer.srv.borrow_mut().insert(binding.offset, binding.size, view.clone());
                     Ok(Bound::Srv(view))
                 }
             }
@@ -1266,4 +1287,41 @@ fn create_staging_buffer(
             .map_err(backend)?
     };
     required(staging)
+}
+
+#[cfg(test)]
+mod buffer_srv_cache_tests {
+    use super::BufferSrvCache;
+
+    #[test]
+    fn reuses_alternating_ranges_and_keeps_offset_and_size_distinct() {
+        let mut cache = BufferSrvCache::default();
+        cache.insert(0, 16, 1);
+        cache.insert(0, 4096, 2);
+        cache.insert(16, 16, 3);
+        for _ in 0..32 {
+            assert_eq!(cache.get(0, 16), Some(1));
+            assert_eq!(cache.get(0, 4096), Some(2));
+            assert_eq!(cache.get(16, 16), Some(3));
+        }
+        assert_eq!(cache.get(16, 4096), None);
+    }
+
+    #[test]
+    fn evicts_oldest_range_without_dropping_existing_owner() {
+        use std::rc::Rc;
+
+        let mut cache = BufferSrvCache::default();
+        for size in [4, 8, 16, 32] {
+            cache.insert(0, size, Rc::new(size));
+        }
+        let first = cache.get(0, 4).unwrap();
+        let second = cache.get(0, 8).unwrap();
+        cache.get(0, 16).unwrap();
+        cache.get(0, 32).unwrap();
+        cache.insert(0, 64, Rc::new(64));
+        assert_eq!(cache.get(0, 4), None);
+        assert_eq!((*first, *second), (4, 8));
+        assert!(Rc::ptr_eq(&cache.get(0, 8).unwrap(), &second));
+    }
 }
