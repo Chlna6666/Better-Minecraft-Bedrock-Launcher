@@ -30,6 +30,25 @@ fn latest_owner_job() -> Option<(u64, u64)> {
     Some((id, last))
 }
 
+fn slowest_percent_fps(sorted_gaps_ms: &[f64]) -> Option<f64> {
+    if sorted_gaps_ms.is_empty() {
+        return None;
+    }
+    let count = sorted_gaps_ms.len().div_ceil(100);
+    let total_ms: f64 = sorted_gaps_ms[sorted_gaps_ms.len() - count..].iter().sum();
+    (total_ms > 0.0).then(|| 1000.0 * count as f64 / total_ms)
+}
+
+#[test]
+fn slowest_percent_uses_mean_of_slowest_frame_gaps() {
+    let mut gaps = vec![10.0; 99];
+    gaps.extend([30.0, 50.0]);
+    assert_eq!(slowest_percent_fps(&gaps), Some(25.0));
+    assert_eq!(slowest_percent_fps(&[10.0, 50.0]), Some(20.0));
+    assert_eq!(slowest_percent_fps(&[]), None);
+    assert_eq!(slowest_percent_fps(&[0.0]), None);
+}
+
 fn report_phase(label: &str, owner: Option<(u64, u64)>, frames: usize, elapsed: Duration) {
     let Some((id, job)) = owner else { return };
     let samples = samples_since(id, job);
@@ -120,6 +139,10 @@ fn streaming_editor_presents_while_moving() {
         .map(PathBuf::from)
         .into_iter()
         .collect();
+    let view_radius = std::env::var("BMCBL_WORLD3D_TEST_RADIUS").map_or(32, |value| {
+        value.parse::<i32>().expect("valid benchmark view radius")
+    });
+    assert!((1..=super::WORLD3D_MAX_VIEW_RADIUS).contains(&view_radius));
     let init = World3dEditorInit {
         world_key: World3dWorldKey::from_path(&world_path),
         world_path,
@@ -131,7 +154,7 @@ fn streaming_editor_presents_while_moving() {
         owner: None,
         initial_target: None,
         initial_selection: None,
-        view_radius: 32,
+        view_radius,
     };
     let measured = Arc::new(AtomicBool::new(false));
     let observed = Arc::clone(&measured);
@@ -240,11 +263,12 @@ fn streaming_editor_presents_while_moving() {
             }
             gaps.sort_unstable_by(f64::total_cmp);
             let p99 = gaps.get(gaps.len().saturating_mul(99) / 100).copied();
+            let low_fps = slowest_percent_fps(&gaps);
             let distance = end_position[0] - initial_position[0];
             let horizontal = end_position[1..] == initial_position[1..];
             let published = initial_scene != latest_scene;
             eprintln!(
-                "world3d editor streaming fps={fps:.2} submitted_gap_p99_ms={p99:?} sections={sections}->{end_sections} moved_x={distance:.1} height={:.1}->{:.1} published={published}",
+                "world3d editor streaming radius={view_radius} fps={fps:.2} submitted_gap_1pct_low_fps={low_fps:?} submitted_gap_p99_ms={p99:?} sections={sections}->{end_sections} moved_x={distance:.1} height={:.1}->{:.1} published={published}",
                 initial_position[1], end_position[1],
             );
             // Compare the same pose as more work completes, so rear sections and
