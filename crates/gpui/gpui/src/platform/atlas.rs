@@ -103,13 +103,14 @@ pub trait PlatformAtlas: Send + Sync {
 
     /// Ensures glyphs in input order. Backends may publish several allocations
     /// together, but must preserve their normal invalidation and fallback rules.
+    /// The builder receives the index in `params` and may be called out of order.
     fn ensure_glyphs_with(
         &self,
         params: &[RenderGlyphParams],
-        build: &mut dyn FnMut(&RenderGlyphParams) -> Result<GlyphRasterization>,
+        build: &mut dyn FnMut(usize, &RenderGlyphParams) -> Result<GlyphRasterization>,
     ) -> Result<Vec<Option<AtlasTile>>> {
-        params.iter().map(|params| {
-            self.ensure_glyph_with(params, &mut || build(params))
+        params.iter().enumerate().map(|(index, params)| {
+            self.ensure_glyph_with(params, &mut || build(index, params))
         }).collect()
     }
 

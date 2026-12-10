@@ -182,7 +182,7 @@ fn prepare_glyph(
     if !placements.into_iter().any(|placement| glyph_visible(placement, bounds, context)) {
         return Ok(None);
     }
-    let tile = atlas.ensure_glyph_with(params, &mut || text.rasterize_glyph(params))?;
+    let tile = atlas.ensure_glyph_with(params, &mut || text.rasterize_glyph(params, bounds))?;
     if tile.is_none() {
         log::warn!("glyph atlas allocation failed: {params:?}");
     }
@@ -207,7 +207,9 @@ fn prepare_misses(
             results.push((miss.indices, None));
         }
     }
-    let tiles = atlas.ensure_glyphs_with(&params, &mut |params| text.rasterize_glyph(params))?;
+    let tiles = atlas.ensure_glyphs_with(&params, &mut |index, params| {
+        text.rasterize_glyph(params, visible[index].1)
+    })?;
     for ((indices, bounds), tile) in visible.into_iter().zip(tiles) {
         results.push((indices, tile.map(|tile| (bounds, tile))));
     }

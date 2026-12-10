@@ -735,10 +735,12 @@ impl TextSystem {
         font_size: Pixels,
         line_height: Pixels,
     ) -> Pixels {
-        let ascent = self.ascent(font_id, font_size);
-        let descent = self.descent(font_id, font_size);
-        let padding_top = (line_height - ascent - descent) / 2.;
-        padding_top + ascent
+        self.read_metrics(font_id, |metrics| {
+            let ascent = metrics.ascent(font_size);
+            let descent = metrics.descent(font_size);
+            let padding_top = (line_height - ascent - descent) / 2.;
+            padding_top + ascent
+        })
     }
 
     fn read_metrics<T>(&self, font_id: FontId, read: impl FnOnce(&FontMetrics) -> T) -> T {
@@ -812,8 +814,11 @@ impl TextSystem {
         Ok(raster_bounds.insert_if_absent(params.clone(), computed))
     }
 
-    pub(crate) fn rasterize_glyph(&self, params: &RenderGlyphParams) -> Result<GlyphRasterization> {
-        let raster_bounds = self.raster_bounds(params)?;
+    pub(crate) fn rasterize_glyph(
+        &self,
+        params: &RenderGlyphParams,
+        raster_bounds: Bounds<DevicePixels>,
+    ) -> Result<GlyphRasterization> {
         self.platform_text_system
             .rasterize_glyph(params, raster_bounds)
     }

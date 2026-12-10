@@ -656,14 +656,15 @@ impl PlatformAtlas for NovaAtlas {
     fn ensure_glyphs_with(
         &self,
         params: &[RenderGlyphParams],
-        build: &mut dyn FnMut(&RenderGlyphParams) -> Result<GlyphRasterization>,
+        build: &mut dyn FnMut(usize, &RenderGlyphParams) -> Result<GlyphRasterization>,
     ) -> Result<Vec<Option<AtlasTile>>> {
         // Bound the number of simultaneously owned glyph bitmaps and key
         // gates. Contended keys fall back only AFTER releasing other gates.
         const ALLOCATION_BATCH: usize = 4;
         const BATCH_BITMAP_BYTES: usize = 2 * 1024 * 1024;
         let mut output = Vec::with_capacity(params.len());
-        for group in params.chunks(ALLOCATION_BATCH) {
+        for (batch_index, group) in params.chunks(ALLOCATION_BATCH).enumerate() {
+            let batch_start = batch_index * ALLOCATION_BATCH;
             let keys: Vec<_> = group.iter().cloned().map(AtlasKey::Glyph).collect();
             let mut ready: Vec<_> = {
                 let state = self.state.lock().expect("nova atlas lock poisoned");
@@ -688,7 +689,7 @@ impl PlatformAtlas for NovaAtlas {
                     continue;
                 }
                 let generation = entry.generation.load(AtomicOrdering::Acquire);
-                let (size, bytes) = glyph_bitmap(build(&group[index])?);
+                let (size, bytes) = glyph_bitmap(build(batch_start + index, &group[index])?);
                 let range = encode_glyph_upload(&mut pixels, keys[index].texture_kind(), size, &bytes);
                 pending.push(PreparedGlyphUpload { index, generation, size, range });
                 if pixels.capacity() >= BATCH_BITMAP_BYTES {
@@ -698,7 +699,9 @@ impl PlatformAtlas for NovaAtlas {
             self.publish_glyph_batch(&keys, &entries, &mut pending, &mut pixels, &mut ready);
             drop(guards);
             for index in deferred {
-                ready[index] = self.ensure_glyph_with(&group[index], &mut || build(&group[index]))?;
+                ready[index] = self.ensure_glyph_with(&group[index], &mut || {
+                    build(batch_start + index, &group[index])
+                })?;
             }
             output.extend(ready);
         }
@@ -1215,7 +1218,7 @@ mod tests {
     fn glyph_batch_publishes_distinct_tiles_and_reuses_resident_keys() {
         let atlas = NovaAtlas::new();
         atlas.clear_pending_uploads_for_test();
-        let params: Vec<_> = (0..4).map(|glyph| RenderGlyphParams {
+        let params: Vec<_> = (0..5).map(|glyph| RenderGlyphParams {
             font_id: crate::FontId(0),
             glyph_id: crate::GlyphId(glyph),
             font_size: crate::px(12.0),
@@ -1225,27 +1228,28 @@ mod tests {
             is_emoji: false,
             is_cjk: false,
         }).collect();
-        let mut builds = 0;
-        let tiles = atlas.ensure_glyphs_with(&params, &mut |_| {
-            builds += 1;
+        let mut builds = [0; 5];
+        let tiles = atlas.ensure_glyphs_with(&params, &mut |index, glyph| {
+            assert_eq!(*glyph, params[index]);
+            builds[index] += 1;
             Ok(GlyphRasterization::Bitmap {
                 size: size(DevicePixels(2), DevicePixels(2)),
                 bytes: vec![255; 4],
             })
         }).expect("glyph batch");
-        assert_eq!(builds, 4);
+        assert_eq!(builds, [1; 5]);
         assert!(tiles.iter().all(Option::is_some));
         // The first monochrome batch also uploads its format's fallback tile.
-        assert_eq!(atlas.pending_upload_count_for_test(), 5);
-        let repeated = atlas.ensure_glyphs_with(&params, &mut |_| {
+        assert_eq!(atlas.pending_upload_count_for_test(), 6);
+        let repeated = atlas.ensure_glyphs_with(&params, &mut |_, _| {
             anyhow::bail!("resident glyph must not rebuild")
         }).expect("resident batch");
         assert_eq!(tiles, repeated);
-        let keys = [Some(&params[3]), None, Some(&params[0]), Some(&params[3])];
+        let keys = [Some(&params[4]), None, Some(&params[0]), Some(&params[4])];
         let mut looked_up = [None; 4];
         atlas.lookup_glyphs(&keys, &mut looked_up);
-        assert_eq!(looked_up, [tiles[3], None, tiles[0], tiles[3]]);
-        assert_eq!(atlas.pending_upload_count_for_test(), 5);
+        assert_eq!(looked_up, [tiles[4], None, tiles[0], tiles[4]]);
+        assert_eq!(atlas.pending_upload_count_for_test(), 6);
     }
 
     #[test]
@@ -1262,7 +1266,7 @@ mod tests {
             is_emoji: false,
             is_cjk: false,
         };
-        let result = atlas.ensure_glyphs_with(std::slice::from_ref(&params), &mut |params| {
+        let result = atlas.ensure_glyphs_with(std::slice::from_ref(&params), &mut |_, params| {
             atlas.remove(&AtlasKey::Glyph(params.clone()));
             Ok(GlyphRasterization::Bitmap {
                 size: size(DevicePixels(2), DevicePixels(2)),
