@@ -16,7 +16,6 @@ impl sum_tree::Item for ListItem {
             ListItem::Unmeasured { focus_handle } => ListItemSummary {
                 count: 1,
                 rendered_count: 0,
-                unrendered_count: 1,
                 height: px(0.),
                 has_focus_handles: focus_handle.is_some(),
             },
@@ -25,7 +24,6 @@ impl sum_tree::Item for ListItem {
             } => ListItemSummary {
                 count: 1,
                 rendered_count: 1,
-                unrendered_count: 0,
                 height: size.height,
                 has_focus_handles: focus_handle.is_some(),
             },
@@ -41,7 +39,6 @@ impl sum_tree::ContextLessSummary for ListItemSummary {
     fn add_summary(&mut self, summary: &Self) {
         self.count += summary.count;
         self.rendered_count += summary.rendered_count;
-        self.unrendered_count += summary.unrendered_count;
         self.height += summary.height;
         self.has_focus_handles |= summary.has_focus_handles;
     }

@@ -44,15 +44,16 @@ impl StateInner {
             }
         }
 
-        if self.items.summary().unrendered_count == 0 {
+        let summary = self.items.summary();
+        let unmeasured_count = summary.count - summary.rendered_count;
+        if unmeasured_count == 0 {
             return;
         }
         let available_item_space = size(
             AvailableSpace::Definite(available_width),
             AvailableSpace::MinContent,
         );
-        let summary = self.items.summary();
-        if summary.unrendered_count >= summary.count.div_ceil(2) {
+        if unmeasured_count >= summary.count.div_ceil(2) {
             // Initial eager measurement is usually dense. Feed the native
             // tree builder directly instead of retaining one scratch record
             // for every row of a potentially very large list.
@@ -77,7 +78,9 @@ impl StateInner {
         let mut measured_items = std::mem::take(&mut self.measured_items_scratch);
         measured_items.clear();
         {
-            let mut cursor = self.items.filter::<_, Count>((), |summary| summary.unrendered_count != 0);
+            let mut cursor = self.items.filter::<_, Count>((), |summary| {
+                summary.rendered_count < summary.count
+            });
             cursor.next();
             while let Some(item) = cursor.item() {
                 let ix = cursor.start().0;

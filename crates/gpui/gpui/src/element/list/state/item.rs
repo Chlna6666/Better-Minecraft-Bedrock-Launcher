@@ -43,7 +43,6 @@ impl ListItem {
 pub(in crate::element::list) struct ListItemSummary {
     pub(in crate::element::list) count: usize,
     pub(in crate::element::list) rendered_count: usize,
-    pub(in crate::element::list) unrendered_count: usize,
     pub(in crate::element::list) height: Pixels,
     pub(in crate::element::list) has_focus_handles: bool,
 }
