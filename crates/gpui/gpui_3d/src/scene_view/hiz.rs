@@ -152,25 +152,38 @@ impl HiZ {
         forward: Vec3,
         changed: bool,
     ) -> gpui::Result<()> {
-        self.update_prepared(
-            device,
-            bounds.filter(|b| {
-                b.faces & 63 != 0 && Aabb::new(b.bounds.min, b.bounds.max).is_some()
-            }),
-            eye,
-            forward,
-            changed,
-        )
+        self.upload_selection(device, eye, forward, changed, |limit| {
+            select_occluders(
+                bounds.filter(|b| {
+                    b.faces & 63 != 0 && Aabb::new(b.bounds.min, b.bounds.max).is_some()
+                }),
+                eye,
+                limit,
+            )
+        })
     }
 
     /// World-space proxies were already validated while preparing the scene.
     pub(super) fn update_prepared<'a>(
         &mut self,
         device: &mut dyn ExtensionDevice,
-        bounds: impl Iterator<Item = &'a Occluder>,
+        groups: impl Iterator<Item = (&'a [Occluder], Aabb, f32)>,
         eye: Vec3,
         forward: Vec3,
         changed: bool,
+    ) -> gpui::Result<()> {
+        self.upload_selection(device, eye, forward, changed, |limit| {
+            select_hiz_occluders(groups, eye, limit)
+        })
+    }
+
+    fn upload_selection<'a>(
+        &mut self,
+        device: &mut dyn ExtensionDevice,
+        eye: Vec3,
+        forward: Vec3,
+        changed: bool,
+        select: impl FnOnce(usize) -> Vec<ScoredOccluder<'a>>,
     ) -> gpui::Result<()> {
         if !changed
             && self
@@ -184,11 +197,7 @@ impl HiZ {
             }
             return Ok(());
         }
-        let selected = if self.shadow {
-            select_occluders(bounds, eye, self.max_boxes)
-        } else {
-            select_hiz_occluders(bounds, eye, self.max_boxes)
-        };
+        let selected = select(self.max_boxes);
         let count = selected.len();
         // Estimate tile cost from occluder footprint, not just box count. Shadow
         // uses a 96-unit orthographic view; perspective Hi-Z uses distance to the
@@ -372,41 +381,73 @@ fn keep_ranked<T: Copy>(
 /// only a bounded scratch table. Scores and the two quotas match the full
 /// selector. Input order breaks ties.
 fn select_hiz_occluders<'a>(
-    bounds: impl Iterator<Item = &'a Occluder>,
+    mut groups: impl Iterator<Item = (&'a [Occluder], Aabb, f32)>,
     eye: Vec3,
     limit: usize,
 ) -> Vec<ScoredOccluder<'a>> {
-    let mut bounds = bounds.peekable();
-    let prefix = bounds
-        .by_ref()
-        .take(limit)
-        .map(|occluder| ScoredOccluder { occluder, distance_sq: 0.0, coverage: 0.0 })
-        .collect::<Vec<_>>();
-    if bounds.peek().is_none() {
-        return prefix;
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut prefix: Vec<(&'a [Occluder], Aabb, f32)> = Vec::new();
+    let mut prefix_count = 0;
+    while prefix_count <= limit {
+        let Some(group) = groups.next() else {
+            return prefix
+                .into_iter()
+                .flat_map(|(proxies, _, _)| proxies)
+                .map(|occluder| ScoredOccluder {
+                    occluder,
+                    distance_sq: 0.0,
+                    coverage: 0.0,
+                })
+                .collect();
+        };
+        prefix_count += group.0.len();
+        prefix.push(group);
     }
     let nearest_count = (limit / 4).max(1);
     let mut nearest = Vec::with_capacity(nearest_count * 2);
     let mut covered = Vec::with_capacity(limit * 2);
-    let (mut near_cutoff, mut coverage_cutoff) = (None, None);
+    let mut near_cutoff: Option<RankedOccluder<'a>> = None;
+    let mut coverage_cutoff: Option<RankedOccluder<'a>> = None;
     let by_distance = |a: &RankedOccluder<'_>, b: &RankedOccluder<'_>| {
         a.score.distance_sq.total_cmp(&b.score.distance_sq).then(a.ordinal.cmp(&b.ordinal))
     };
     let by_coverage = |a: &RankedOccluder<'_>, b: &RankedOccluder<'_>| {
         b.score.coverage.total_cmp(&a.score.coverage).then(a.ordinal.cmp(&b.ordinal))
     };
-    for (ordinal, occluder) in prefix.into_iter().map(|entry| entry.occluder).chain(bounds).enumerate() {
-        let distance_sq = distance_squared(occluder.bounds, eye);
-        let entry = RankedOccluder {
-            score: ScoredOccluder {
-                occluder,
-                distance_sq,
-                coverage: occluder_priority(occluder, distance_sq),
-            },
-            ordinal,
-        };
-        keep_ranked(&mut nearest, &mut near_cutoff, entry, nearest_count, by_distance);
-        keep_ranked(&mut covered, &mut coverage_cutoff, entry, limit, by_coverage);
+    let mut ordinal = 0;
+    for (proxies, envelope, max_face_area) in prefix.into_iter().chain(groups) {
+        if proxies.len() > 1
+            && let (Some(near), Some(coverage)) = (&near_cutoff, &coverage_cutoff)
+        {
+            // Every proxy is inside the envelope. Reject the entire group
+            // only when neither quota can use any of its proxies. Strict
+            // comparisons keep the original ordinal tie break.
+            let min_distance = distance_squared(envelope, eye);
+            let max_coverage = max_face_area / (min_distance + 16.0);
+            if min_distance > near.score.distance_sq
+                && max_coverage.is_finite()
+                && max_coverage < coverage.score.coverage
+            {
+                ordinal += proxies.len();
+                continue;
+            }
+        }
+        for occluder in proxies {
+            let distance_sq = distance_squared(occluder.bounds, eye);
+            let entry = RankedOccluder {
+                score: ScoredOccluder {
+                    occluder,
+                    distance_sq,
+                    coverage: occluder_priority(occluder, distance_sq),
+                },
+                ordinal,
+            };
+            ordinal += 1;
+            keep_ranked(&mut nearest, &mut near_cutoff, entry, nearest_count, by_distance);
+            keep_ranked(&mut covered, &mut coverage_cutoff, entry, limit, by_coverage);
+        }
     }
     if nearest.len() > nearest_count {
         nearest.select_nth_unstable_by(nearest_count, by_distance);
@@ -480,18 +521,7 @@ fn select_occluders<'a>(
 /// from crowding out all large roofs and cliff faces. This is a selection hint,
 /// never a visibility test.
 fn occluder_priority(occluder: &Occluder, distance_sq: f32) -> f32 {
-    let extent = occluder.bounds.max - occluder.bounds.min;
-    let mut area = 0.0_f32;
-    if occluder.faces & 0b000011 != 0 {
-        area = area.max(extent.y * extent.z);
-    }
-    if occluder.faces & 0b001100 != 0 {
-        area = area.max(extent.x * extent.z);
-    }
-    if occluder.faces & 0b110000 != 0 {
-        area = area.max(extent.x * extent.y);
-    }
-    area / (distance_sq + 16.0)
+    occluder.face_area() / (distance_sq + 16.0)
 }
 
 fn encode_header(count: usize, forward: Vec3) -> [u8; 16] {
@@ -588,6 +618,44 @@ mod occluder_selection_tests {
         assert!(selected.iter().any(|entry| entry.occluder.bounds.min.x == 1.0));
     }
 
+    fn summarize_group(proxies: &[Occluder]) -> (&[Occluder], Aabb, f32) {
+        let mut envelope = proxies[0].bounds;
+        let mut area = 0.0_f32;
+        for proxy in proxies {
+            envelope.min = envelope.min.min(proxy.bounds.min);
+            envelope.max = envelope.max.max(proxy.bounds.max);
+            area = area.max(proxy.face_area());
+        }
+        (proxies, envelope, area)
+    }
+
+    #[test]
+    fn grouped_selection_preserves_rank_and_ties_across_camera_positions() {
+        let proxies = (0..3072)
+            .map(|i| {
+                let group = i / 24;
+                let x = (group * 37 % 128) as f32 * 16.0;
+                let z = (group % 16) as f32 * 16.0;
+                let size = (i % 7 + 1) as f32;
+                proxy([x, 0., z], [x + size, 0., z + size], 1 << 3)
+            })
+            .collect::<Vec<_>>();
+        for eye in [Vec3::ZERO, Vec3::new(64., 7., 40.), Vec3::new(1520., -8., 224.)] {
+            for limit in [0, 1, 64, 512, 4096] {
+                let grouped = select_hiz_occluders(
+                    proxies.chunks(24).map(summarize_group), eye, limit,
+                );
+                let flat = select_hiz_occluders(
+                    proxies.iter().map(|p| (std::slice::from_ref(p), p.bounds, 0.0)), eye, limit,
+                );
+                assert_eq!(grouped.len(), flat.len());
+                assert!(grouped.iter().zip(&flat).all(|(a, b)| {
+                    std::ptr::eq(a.occluder, b.occluder)
+                }));
+            }
+        }
+    }
+
     #[test]
     fn bounded_hiz_selection_keeps_both_ranked_quotas() {
         let eye = Vec3::ZERO;
@@ -610,7 +678,10 @@ mod occluder_selection_tests {
         expected.truncate(limit - nearby);
         expected.extend(0..nearby);
         expected.sort_unstable();
-        let mut actual = select_hiz_occluders(proxies.iter(), eye, limit)
+        let selected = select_hiz_occluders(
+            proxies.chunks(24).map(summarize_group), eye, limit,
+        );
+        let mut actual = selected
             .iter()
             .map(|entry| entry.occluder.bounds.min.x as usize - 1)
             .collect::<Vec<_>>();

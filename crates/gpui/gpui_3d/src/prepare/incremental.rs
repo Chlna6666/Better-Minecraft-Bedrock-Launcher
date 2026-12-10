@@ -12,6 +12,7 @@ impl PreparedScene {
         let camera = self.camera?;
         if nodes.is_empty() {
             self.changed_asset_draws.clear();
+            self.structural_delta = None;
             self.resident_delta_draws = self.opaque_resident_order.then(Vec::new);
             return Some(0);
         }
@@ -134,7 +135,9 @@ impl PreparedScene {
                 }
                 self.candidates[range].clone_from_slice(&replacement);
             }
-            self.occluders.retain(|id, _| !changed.contains(id));
+            for id in &changed {
+                self.occluders.remove(id);
+            }
             self.occluders.extend(partial.occluders);
             if stable_gpu_layout {
                 // apply_camera() sees an already-valid GPU opaque candidate
@@ -305,7 +308,9 @@ impl PreparedScene {
                     .insert(self.candidates[group.start].node, index);
             }
         }
-        self.occluders.retain(|id, _| !changed.contains(id));
+        for id in &changed {
+            self.occluders.remove(id);
+        }
         self.occluders.extend(partial.occluders);
         self.candidate_groups = next_groups;
         self.visible_candidates.clear();

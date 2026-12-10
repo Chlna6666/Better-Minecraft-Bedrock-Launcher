@@ -140,7 +140,7 @@ fn same_instance_draw(left: &PreparedDraw, right: &PreparedDraw) -> bool {
 /// Camera-culled immutable scene snapshot ready for a renderer.
 #[derive(Clone, Debug, Default)]
 pub struct PreparedScene {
-    occluders: std::collections::HashMap<NodeId, (Option<Vec3>, Arc<[crate::Occluder]>)>,
+    occluders: std::collections::HashMap<NodeId, occluders::OccluderGroup>,
     /// Opaque and masked draws followed by back-to-front blended draws.
     pub draws: Vec<PreparedDraw>,
     /// Lights in world space.

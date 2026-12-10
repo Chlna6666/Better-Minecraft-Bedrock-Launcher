@@ -1,5 +1,35 @@
 use super::*;
 
+impl crate::Occluder {
+    pub(crate) fn face_area(&self) -> f32 {
+        let size = self.bounds.max - self.bounds.min;
+        let mut area = 0.0_f32;
+        if self.faces & 0b000011 != 0 { area = area.max(size.y * size.z); }
+        if self.faces & 0b001100 != 0 { area = area.max(size.x * size.z); }
+        if self.faces & 0b110000 != 0 { area = area.max(size.x * size.y); }
+        area
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct OccluderGroup {
+    origin: Option<Vec3>,
+    bounds: Aabb,
+    max_face_area: f32,
+    proxies: Arc<[crate::Occluder]>,
+}
+
+fn origin_in_range(origin: Option<Vec3>, range: Option<Aabb>) -> bool {
+    match (origin, range) {
+        (Some(origin), Some(range)) => {
+            origin.x >= range.min.x && origin.x < range.max.x
+                && origin.y >= range.min.y && origin.y < range.max.y
+                && origin.z >= range.min.z && origin.z < range.max.z
+        }
+        _ => true,
+    }
+}
+
 impl PreparedScene {
     #[cfg(test)]
     pub(crate) fn occluder_bounds(
@@ -8,18 +38,8 @@ impl PreparedScene {
     ) -> impl Iterator<Item = crate::Occluder> + '_ {
         self.occluders
             .values()
-            .filter(move |(origin, _)| match (range, origin) {
-                (Some(range), Some(origin)) => {
-                    origin.x >= range.min.x
-                        && origin.x < range.max.x
-                        && origin.y >= range.min.y
-                        && origin.y < range.max.y
-                        && origin.z >= range.min.z
-                        && origin.z < range.max.z
-                }
-                _ => true,
-            })
-            .flat_map(|(_, bounds)| bounds.iter().copied())
+            .filter(move |group| origin_in_range(group.origin, range))
+            .flat_map(|group| group.proxies.iter().copied())
     }
 
     /// The Portal Visibility overlay is independent of authored Scene nodes.
@@ -31,23 +51,21 @@ impl PreparedScene {
         range: Option<Aabb>,
         hidden: &'a std::collections::HashSet<NodeId>,
     ) -> impl Iterator<Item = &'a crate::Occluder> + 'a {
+        self.occluder_groups_excluding(range, hidden)
+            .flat_map(|(proxies, _, _)| proxies.iter())
+    }
+
+    pub(crate) fn occluder_groups_excluding<'a>(
+        &'a self,
+        range: Option<Aabb>,
+        hidden: &'a std::collections::HashSet<NodeId>,
+    ) -> impl Iterator<Item = (&'a [crate::Occluder], Aabb, f32)> + 'a {
         self.occluders
             .iter()
-            .filter(move |(id, (origin, _))| {
-                !hidden.contains(*id)
-                    && match (range, origin) {
-                        (Some(range), Some(origin)) => {
-                            origin.x >= range.min.x
-                                && origin.x < range.max.x
-                                && origin.y >= range.min.y
-                                && origin.y < range.max.y
-                                && origin.z >= range.min.z
-                                && origin.z < range.max.z
-                        }
-                        _ => true,
-                    }
+            .filter(move |(id, group)| {
+                !hidden.contains(*id) && origin_in_range(group.origin, range)
             })
-            .flat_map(|(_, (_, bounds))| bounds.iter())
+            .map(|(_, group)| (group.proxies.as_ref(), group.bounds, group.max_face_area))
     }
 
     pub(super) fn record_occluders(&mut self, id: NodeId, node: &Node, world: Mat4) {
@@ -115,14 +133,20 @@ impl PreparedScene {
                     .map(|bounds| crate::Occluder { bounds, faces })
             })
             .collect::<Vec<_>>();
-        self.occluders.insert(
-            id,
-            (
-                node.cull_by_origin
-                    .then(|| world.transform_point(Vec3::ZERO)),
-                bounds.into(),
-            ),
-        );
+        let Some(first) = bounds.first() else { return };
+        let mut envelope = first.bounds;
+        let mut max_face_area = 0.0_f32;
+        for proxy in &bounds {
+            envelope.min = envelope.min.min(proxy.bounds.min);
+            envelope.max = envelope.max.max(proxy.bounds.max);
+            max_face_area = max_face_area.max(proxy.face_area());
+        }
+        self.occluders.insert(id, OccluderGroup {
+            origin: node.cull_by_origin.then(|| world.transform_point(Vec3::ZERO)),
+            bounds: envelope,
+            max_face_area,
+            proxies: bounds.into(),
+        });
     }
 }
 
