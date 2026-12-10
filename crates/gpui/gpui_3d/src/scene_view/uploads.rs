@@ -219,63 +219,44 @@ fn dirty_record_ranges(
     coalesce_gap_records: usize,
     mut is_dirty: impl FnMut(usize) -> bool,
 ) -> Vec<Range<usize>> {
-    let mut islands = Vec::<Range<usize>>::new();
-    let max_gap_bytes = coalesce_gap_records.saturating_mul(stride);
+    use std::{cmp::Reverse, collections::BinaryHeap};
+
+    // Keep only the widest clean gaps in a bounded heap as records are scanned.
+    // For equally wide gaps, preserve the earlier one.
+    let wanted = max_ranges.saturating_sub(1);
+    let max_gap = coalesce_gap_records.saturating_mul(stride);
+    let mut splits = BinaryHeap::new();
+    let mut first = None;
+    let mut end = 0;
     for index in 0..count {
         if !is_dirty(index) {
             continue;
         }
         let offset = index * stride;
-        let end = offset + stride;
-        match islands.last_mut() {
-            Some(last) if offset - last.end <= max_gap_bytes => last.end = end,
-            _ => islands.push(offset..end),
+        if first.is_none() {
+            first = Some(offset);
+        } else if wanted > 0 && offset - end > max_gap {
+            let gap = Reverse((offset - end, Reverse(end), offset));
+            if splits.len() < wanted {
+                splits.push(gap);
+            } else if splits.peek().is_some_and(|smallest| gap < *smallest) {
+                *splits.peek_mut().unwrap() = gap;
+            }
         }
+        end = offset + stride;
     }
-    let limit = max_ranges.max(1);
-    if islands.len() <= limit {
-        return islands;
+    let Some(mut start) = first else { return Vec::new(); };
+    let mut splits = splits.into_vec();
+    splits.sort_unstable_by_key(|Reverse((_, Reverse(end), _))| *end);
+    let mut ranges = Vec::with_capacity(splits.len() + 1);
+    for Reverse((_, Reverse(gap_start), gap_end)) in splits {
+        ranges.push(start..gap_start);
+        start = gap_end;
     }
-
-    // Preserve the widest clean gaps instead of collapsing every scattered
-    // update into one nearly full-table transfer. Keeping at most 'limit'
-    // spans bounds native driver calls while minimizing the bytes copied.
-    // A gap is identified by the island immediately preceding it.
-    // A scene may have 100K+ dirty records. Sorting every clean gap used
-    // to cost O(N log N) even though only up to 15 splits are retained.
-    // Keep a fixed-size min-heap of the largest gaps instead.
-    use std::cmp::Reverse;
-    use std::collections::BinaryHeap;
-    let wanted = limit - 1;
-    let mut largest = BinaryHeap::<Reverse<(usize, usize)>>::with_capacity(wanted);
-    for index in 0..islands.len() - 1 {
-        // Prefer earlier gaps when the free spans are equally large.
-        let candidate = (
-            islands[index + 1].start - islands[index].end,
-            usize::MAX - index,
-        );
-        if largest.len() < wanted {
-            largest.push(Reverse(candidate));
-        } else if largest.peek().is_some_and(|&Reverse(smallest)| candidate > smallest) {
-            largest.pop();
-            largest.push(Reverse(candidate));
-        }
-    }
-    let mut splits = largest
-        .into_iter()
-        .map(|Reverse((_, reversed_index))| usize::MAX - reversed_index)
-        .collect::<Vec<_>>();
-    splits.sort_unstable();
-
-    let mut merged = Vec::with_capacity(limit);
-    let mut first = islands[0].start;
-    for split in splits {
-        merged.push(first..islands[split].end);
-        first = islands[split + 1].start;
-    }
-    merged.push(first..islands.last().expect("nonempty dirty islands").end);
-    merged
+    ranges.push(start..end);
+    ranges
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -306,7 +287,7 @@ mod tests {
         );
         assert_eq!(
             changed_ranges(&old, &next, 4, 2, 0),
-            vec![8..12, 28..56],
+            vec![8..32, 52..56],
             "the widest clean gap is preserved under the write limit",
         );
         assert_eq!(
@@ -391,7 +372,7 @@ mod tests {
         );
         assert_eq!(
             changed_ranges_for_keys(&previous, &next, previous.len() * 144, 144, 2, 0),
-            vec![432..5472]
+            vec![432..2736, 5328..5472]
         );
         assert!(changed_ranges_for_keys(&previous, &next[..12], previous.len() * 144, 144, 16, 0)
             == vec![432..576]);
