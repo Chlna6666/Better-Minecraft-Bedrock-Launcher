@@ -2081,20 +2081,7 @@ impl World3dEditorView {
         if target.dimension != self.dimension {
             self.saved_cameras.insert(self.dimension, self.camera);
             self.dimension = target.dimension;
-            self.chunk_meshes.clear();
-            self.dirty_sections.clear();
-            self.chunk_lights.clear();
-            self.dirty_light_chunks.clear();
-            self.probes.clear();
-            self.textures.clear();
-            self.texture_bytes = 0;
-            self.texture_prune_pending = false;
-            self.texture_table_dirty = true;
-            self.scene_view = None;
-            self.scene_retry_at = None;
-            self.target_scene_view = None;
-            self.target = None;
-            self.scene_dirty = true;
+            self.clear_streamed_scene();
             let restored = self
                 .saved_cameras
                 .get(&target.dimension)
@@ -2167,11 +2154,7 @@ impl World3dEditorView {
         self.selection_drag = None;
         self.saved_cameras.insert(self.dimension, self.camera);
         self.dimension = dimension;
-        self.chunk_meshes.clear();
-        self.dirty_sections.clear();
-        self.chunk_lights.clear();
-        self.dirty_light_chunks.clear();
-        self.probes.clear();
+        self.clear_streamed_scene();
         self.last_view_forward = None;
         self.last_view_camera = None;
         self.visibility_revision = self.visibility_revision.wrapping_add(1);
@@ -2185,14 +2168,6 @@ impl World3dEditorView {
         self.hidden_sections = Arc::new(BTreeSet::new());
         self.hidden_draw_nodes = Arc::new(HashSet::new());
         self.invalidated_visibility.clear();
-        self.textures.clear();
-        self.texture_bytes = 0;
-        self.texture_prune_pending = false;
-        self.texture_table_dirty = true;
-        self.scene_view = None;
-        self.scene_retry_at = None;
-        self.target_scene_view = None;
-        self.scene_dirty = true;
         self.camera = self
             .saved_cameras
             .get(&dimension)
@@ -2209,13 +2184,28 @@ impl World3dEditorView {
             });
         self.navigation.set_camera(self.camera);
         self.selection = None;
-        self.target = None;
-        self.scene_dirty = true;
         self.request_view_update(true, cx);
         self.publish_camera_snapshot(cx);
         self.status = SharedString::from(format!("切换到{}", dimension_label(dimension)));
         self.status_kind = StatusKind::Info;
         cx.notify();
+    }
+
+    fn clear_streamed_scene(&mut self) {
+        self.chunk_meshes.clear();
+        self.dirty_sections.clear();
+        self.chunk_lights.clear();
+        self.dirty_light_chunks.clear();
+        self.probes.clear();
+        self.textures.clear();
+        self.texture_bytes = 0;
+        self.texture_prune_pending = false;
+        self.texture_table_dirty = true;
+        self.scene_view = None;
+        self.scene_retry_at = None;
+        self.target_scene_view = None;
+        self.target = None;
+        self.scene_dirty = true;
     }
 
     fn locate_in_2d(&mut self, cx: &mut Context<Self>) {
