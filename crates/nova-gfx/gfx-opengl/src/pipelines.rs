@@ -1,7 +1,7 @@
 use crate::device::{OpenGlDevice, native};
 use gfx_core::*;
 use glow::HasContext as _;
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
 pub(crate) struct Shader {
     pub(crate) native: glow::NativeShader,
@@ -26,8 +26,12 @@ pub(crate) struct ImageSlot {
     pub(crate) read_only: bool,
 }
 pub(crate) struct Pipeline {
-    pub(crate) native: glow::NativeProgram,
     pub(crate) desc: RenderPipelineDescriptor,
+    pub(crate) program: Rc<GraphicsProgram>,
+}
+
+pub(crate) struct GraphicsProgram {
+    pub(crate) native: glow::NativeProgram,
     pub(crate) buffers: Vec<BufferSlot>,
     pub(crate) textures: Vec<TextureSlot>,
     pub(crate) images: Vec<ImageSlot>,
@@ -135,6 +139,13 @@ impl PipelineDevice for OpenGlDevice {
         {
             return Err(Error::Shader("OpenGL shader stage/entry mismatch".into()));
         }
+        let key = (desc.vertex_shader, desc.fragment_shader);
+        if let Some(program) = self.programs.get(&key) {
+            return Ok(self.pipelines.insert(Pipeline {
+                desc: desc.clone(),
+                program: Rc::clone(program),
+            }));
+        }
         self.park()?;
         // SAFETY: shaders and linked program belong to the same current context.
         let program = unsafe {
@@ -151,10 +162,13 @@ impl PipelineDevice for OpenGlDevice {
             }
             program
         };
-        let result =
-            self.reflect_program(program, desc, &[&vertex.reflection, &fragment.reflection]);
+        let result = self.reflect_program(program, &[&vertex.reflection, &fragment.reflection]);
         match result {
-            Ok(pipeline) => Ok(self.pipelines.insert(pipeline)),
+            Ok(program) => {
+                let program = Rc::new(program);
+                self.programs.insert(key, Rc::clone(&program));
+                Ok(self.pipelines.insert(Pipeline { desc: desc.clone(), program }))
+            }
             Err(error) => {
                 unsafe {
                     self.gl.delete_program(program);
@@ -183,8 +197,12 @@ impl PipelineDevice for OpenGlDevice {
     fn destroy_render_pipeline(&mut self, id: RenderPipelineId) -> Result<()> {
         self.park()?;
         let pipeline = self.pipelines.take(id)?;
-        unsafe {
-            self.gl.delete_program(pipeline.native);
+        // The cache and this last pipeline hold the only two references.
+        if Rc::strong_count(&pipeline.program) == 2 {
+            self.programs.remove(&(pipeline.desc.vertex_shader, pipeline.desc.fragment_shader));
+            unsafe {
+                self.gl.delete_program(pipeline.program.native);
+            }
         }
         self.check()
     }
@@ -270,89 +288,23 @@ impl OpenGlDevice {
     fn reflect_program(
         &self,
         program: glow::NativeProgram,
-        desc: &RenderPipelineDescriptor,
         shaders: &[&GlslShader],
-    ) -> Result<Pipeline> {
+    ) -> Result<GraphicsProgram> {
         let buffers = self.reflect_buffers(program, shaders)?;
-        let mut textures = Vec::new();
-        let mut texture_names = HashMap::new();
-        // SAFETY: reflection queries and assignments address this live linked native program.
-        unsafe {
+        // SAFETY: the owner context is current and has just linked this program.
+        let first_instance = unsafe {
             self.gl.use_program(Some(program));
-            for shader in shaders {
-                for binding in &shader.textures {
-                    let Some(location) = self.gl.get_uniform_location(program, &binding.name)
-                    else {
-                        continue;
-                    };
-                    let next = textures.len() as u32;
-                    let unit = *texture_names.entry(binding.name.clone()).or_insert(next);
-                    if unit
-                        >= self
-                            .gl
-                            .get_parameter_i32(glow::MAX_COMBINED_TEXTURE_IMAGE_UNITS)
-                            as u32
-                    {
-                        return Err(Error::Unavailable(
-                            "OpenGL program exceeds texture units".into(),
-                        ));
-                    }
-                    self.gl.uniform_1_i32(Some(&location), unit as i32);
-                    if unit == next {
-                        textures.push(TextureSlot {
-                            logical: binding.texture,
-                            sampler: binding.sampler,
-                            unit,
-                        });
-                    }
-                }
-            }
-            // Storage images live in their own unit namespace and need an immutable
-            // format plus an access qualifier, both taken from the WGSL declaration.
-            let mut images = Vec::new();
-            for shader in shaders {
-                for binding in &shader.images {
-                    let Some(location) = self.gl.get_uniform_location(program, &binding.name)
-                    else {
-                        continue;
-                    };
-                    let unit = images.len() as u32;
-                    if unit >= self.gl.get_parameter_i32(glow::MAX_IMAGE_UNITS) as u32 {
-                        return Err(Error::Unavailable(
-                            "OpenGL program exceeds native image units".into(),
-                        ));
-                    }
-                    self.gl.uniform_1_i32(Some(&location), unit as i32);
-                    if !images
-                        .iter()
-                        .any(|image: &ImageSlot| image.logical == binding.binding)
-                    {
-                        images.push(ImageSlot {
-                            logical: binding.binding,
-                            unit,
-                            format: binding.format,
-                            read_only: binding.read_only,
-                        });
-                    }
-                }
-            }
-            let first_instance = self
-                .gl
-                .get_uniform_location(program, "naga_vs_first_instance");
-            self.check()?;
-            Ok(Pipeline {
-                native: program,
-                desc: desc.clone(),
-                buffers,
-                textures,
-                images,
-                first_instance,
-            })
-        }
+            self.gl.get_uniform_location(program, "naga_vs_first_instance")
+        };
+        Ok(GraphicsProgram {
+            native: program,
+            buffers,
+            textures: self.reflect_textures(program, shaders)?,
+            images: self.reflect_images(program, shaders)?,
+            first_instance,
+        })
     }
-}
 
-impl OpenGlDevice {
     /// Reflects sampler/texture units for a linked program.
     pub(crate) fn reflect_textures(
         &self,

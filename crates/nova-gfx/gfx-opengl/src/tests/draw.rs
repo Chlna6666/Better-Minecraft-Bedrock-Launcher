@@ -194,6 +194,14 @@ fn indexed_offsets_uniform_ranges_depth_and_alpha_reach_native_pixels() {
         gfx_core::BlendMode::Alpha,
         true,
     );
+    let mut variant = device.pipelines.get(pipeline).unwrap().desc.clone();
+    variant.color_targets[0].blend = gfx_core::BlendMode::Replace;
+    let variant = device
+        .create_render_pipeline(&variant, Extent2d::new(16, 16).unwrap())
+        .expect("blend variant");
+    assert_eq!(device.programs.len(), 1);
+    device.destroy_render_pipeline(variant).expect("drop only the variant");
+    assert_eq!(device.programs.len(), 1);
     let vertices = buffer(&mut device, 64, BufferUsage::STORAGE);
     // Non-zero byte range plus shader-pulled vertex/instance offsets exercise the native ABI.
     device
@@ -368,4 +376,6 @@ fn indexed_offsets_uniform_ranges_depth_and_alpha_reach_native_pixels() {
         "alpha output: {:?}",
         &result.bytes[..16]
     );
+    device.destroy_render_pipeline(pipeline).expect("drop the last pipeline");
+    assert!(device.programs.is_empty());
 }

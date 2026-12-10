@@ -538,7 +538,7 @@ impl OpenGlDevice {
                 self.gl.enable(glow::SCISSOR_TEST);
             }
             if state.pipeline != Some(pipeline_key) {
-                self.gl.use_program(Some(pipeline.native));
+                self.gl.use_program(Some(pipeline.program.native));
                 // Desktop clip control adjusts winding; ES flips Y in the vertex shader.
                 self.gl.front_face(match (pipeline.desc.raster.front_face, cfg!(target_os = "android")) {
                     (FrontFace::Ccw, false) | (FrontFace::Cw, true) => glow::CCW,
@@ -745,7 +745,7 @@ impl OpenGlDevice {
                         let scratch = self.index_rebase.borrow_mut().encode(&self.gl, arguments.native, plan)?;
                         // Compute uses SSBO slots zero and one. Restore the
                         // graphics program and invalidate the native bind cache.
-                        self.gl.use_program(Some(pipeline.native));
+                        self.gl.use_program(Some(pipeline.program.native));
                         bindings.reset();
                         self.bind_resources(pipeline, set, bindings)?;
                         (scratch, 0)
@@ -771,7 +771,7 @@ impl OpenGlDevice {
                 }
                 RenderCommand::Draw(draw) => {
                     self.gl
-                        .uniform_1_u32(pipeline.first_instance.as_ref(), draw.first_instance);
+                        .uniform_1_u32(pipeline.program.first_instance.as_ref(), draw.first_instance);
                     if self.compute.capabilities.indirect_draw {
                         self.gl.draw_arrays_instanced_base_instance(
                             topology,
@@ -814,7 +814,7 @@ impl OpenGlDevice {
                         ));
                     }
                     self.gl
-                        .uniform_1_u32(pipeline.first_instance.as_ref(), draw.first_instance);
+                        .uniform_1_u32(pipeline.program.first_instance.as_ref(), draw.first_instance);
                     if state.element_buffer != Some(buffer.native) {
                         self.gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffer.native));
                         state.element_buffer = Some(buffer.native);

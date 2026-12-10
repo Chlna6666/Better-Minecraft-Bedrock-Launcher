@@ -112,7 +112,7 @@ impl OpenGlDevice {
         cache: &mut Cache,
     ) -> Result<()> {
         let Some(set) = set else {
-            return if pipeline.buffers.is_empty() && pipeline.textures.is_empty() {
+            return if pipeline.program.buffers.is_empty() && pipeline.program.textures.is_empty() {
                 Ok(())
             } else {
                 Err(Error::InvalidInput(
@@ -120,13 +120,13 @@ impl OpenGlDevice {
                 ))
             };
         };
-        for binding in &pipeline.buffers {
+        for binding in &pipeline.program.buffers {
             self.bind_buffer_range(set, binding, cache)?;
         }
-        for binding in &pipeline.textures {
+        for binding in &pipeline.program.textures {
             self.bind_sampled_texture(set, binding, cache)?;
         }
-        for binding in &pipeline.images {
+        for binding in &pipeline.program.images {
             self.bind_storage_image(set, binding)?;
         }
         Ok(())

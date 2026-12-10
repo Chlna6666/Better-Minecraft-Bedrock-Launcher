@@ -1,5 +1,5 @@
 use crate::{
-    pipelines::{Pipeline, Shader},
+    pipelines::{GraphicsProgram, Pipeline, Shader},
     registry::Registry,
     resources::{BindGroup, Buffer, Texture, TextureAlias, View},
     surface::Swapchain,
@@ -86,6 +86,7 @@ pub struct OpenGlDevice {
     pub(crate) shaders: Registry<Shader>,
     pub(crate) passes: Registry<RenderPassDescriptor>,
     pub(crate) pipelines: Registry<Pipeline>,
+    pub(crate) programs: HashMap<(ShaderModuleId, ShaderModuleId), std::rc::Rc<GraphicsProgram>>,
     pub(crate) encoders: Registry<Vec<DrawDescriptor>>,
     pub(crate) surfaces: Registry<RawWindowHandle>,
     pub(crate) swapchains: Registry<Swapchain>,
@@ -467,6 +468,7 @@ impl OpenGlDevice {
             shaders: Registry::default(),
             passes: Registry::default(),
             pipelines: Registry::default(),
+            programs: HashMap::new(),
             encoders: Registry::default(),
             surfaces: Registry::default(),
             swapchains: Registry::default(),
@@ -759,6 +761,7 @@ impl OpenGlDevice {
         self.shaders.trim();
         self.passes.trim();
         self.pipelines.trim();
+        self.programs.shrink_to_fit();
         self.encoders.trim();
         self.surfaces.trim();
         self.swapchains.trim();
@@ -980,8 +983,8 @@ impl Drop for OpenGlDevice {
                 self.gl.delete_query(*start);
                 self.gl.delete_query(*end);
             }
-            for pipeline in self.pipelines.values() {
-                self.gl.delete_program(pipeline.native);
+            for program in self.programs.values() {
+                self.gl.delete_program(program.native);
             }
             for shader in self.shaders.values() {
                 self.gl.delete_shader(shader.native);
