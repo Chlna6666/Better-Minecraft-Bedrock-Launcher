@@ -1925,6 +1925,139 @@ fn render_local_actions_dialog(colors: &ThemeColors, i18n: &I18n, dialog: GameDi
         )
 }
 
+fn render_levilamina_option(
+    colors: &ThemeColors,
+    versions: Vec<String>,
+    install: bool,
+    selected_version: &str,
+) -> Div {
+    let count = versions.len();
+    div()
+        .w_full()
+        .flex_none()
+        .rounded(px(crate::ui::theme::tokens::radius::SM))
+        .border_1()
+        .border_color(Hsla {
+            a: 0.22,
+            ..colors.border
+        })
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id("game-dialog-toggle-levilamina")
+                .rounded(px(crate::ui::theme::tokens::radius::SM))
+                .px(px(14.))
+                .py(px(12.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .cursor_pointer()
+                .hover(|style| style.bg(colors.surface_hover))
+                .on_click(|_, _, cx| {
+                    cx.update_global(|state: &mut DownloadPageState, _cx| {
+                        state.game_dialog_install_levilamina = !state.game_dialog_install_levilamina;
+                    });
+                })
+                .child(
+                    div()
+                        .size(px(18.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(if install {
+                            colors.accent
+                        } else {
+                            colors.text_secondary
+                        })
+                        .bg(if install { colors.accent } else { colors.surface })
+                        .when(install, |checkbox| {
+                            checkbox.child(themed_icon(
+                                lucide_gpui::icon!(check),
+                                12.0,
+                                colors.btn_primary_text,
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.text_primary)
+                                .child(t!("DownloadPage.install_levilamina")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(colors.text_secondary)
+                                .child(t!("DownloadPage.levilamina_version_count", count = count)),
+                        ),
+                ),
+        )
+        .when(install, |panel| {
+            let index = versions
+                .iter()
+                .position(|version| version == selected_version)
+                .unwrap_or(0);
+            let versions: Vec<_> = versions.into_iter().map(SharedString::from).collect();
+            let label = versions
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| t!("DownloadPage.no_levilamina_versions"));
+            let version_select = Dropdown::new(
+                "game-dialog-levilamina-version",
+                colors,
+                px(180.),
+                label,
+                versions.iter().cloned().map(DropdownOption::from).collect(),
+                index,
+                true,
+                move |index, _window, cx| {
+                    if let Some(version) = versions.get(index) {
+                        cx.update_global(|state: &mut DownloadPageState, _cx| {
+                            state.game_dialog_selected_levilamina_version = version.clone();
+                        });
+                    }
+                },
+            )
+            .with_height(px(34.))
+            .rounded(px(crate::ui::theme::tokens::radius::SM));
+
+            panel.child(
+                div()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .border_t_1()
+                    .border_color(Hsla {
+                        a: 0.22,
+                        ..colors.border
+                    })
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(colors.text_secondary)
+                            .child(t!("DownloadPage.levilamina_version")),
+                    )
+                    .child(version_select),
+            )
+        })
+}
+
 pub(super) fn render_game_dialog(
     colors: &ThemeColors,
     i18n: &I18n,
@@ -2019,151 +2152,12 @@ pub(super) fn render_game_dialog(
     let levilamina_panel = (matches!(dialog.kind, GameDialogKind::ConfirmDownload)
         && !loader_versions.is_empty())
     .then(|| {
-        let loader_version_count = loader_versions.len().to_string();
-        let version_options = loader_versions
-            .iter()
-            .cloned()
-            .map(SharedString::from)
-            .map(DropdownOption::from)
-            .collect::<Vec<_>>();
-        let selected_index = loader_versions
-            .iter()
-            .position(|version| version == selected_levilamina_version.as_ref())
-            .unwrap_or(0);
-        let selected_label = loader_versions
-            .get(selected_index)
-            .cloned()
-            .map(SharedString::from)
-            .unwrap_or_else(|| t!("DownloadPage.no_levilamina_versions"));
-        let selectable_versions = loader_versions.clone();
-        let version_select = Dropdown::new(
-            "game-dialog-levilamina-version",
+        render_levilamina_option(
             colors,
-            px(180.),
-            selected_label,
-            version_options,
-            selected_index,
+            loader_versions,
             install_levilamina,
-            move |index, _window, cx| {
-                let Some(version) = selectable_versions.get(index) else {
-                    return;
-                };
-                cx.update_global(|state: &mut DownloadPageState, _cx| {
-                    state.game_dialog_selected_levilamina_version =
-                        SharedString::from(version.clone());
-                });
-            },
+            &selected_levilamina_version,
         )
-        .with_height(px(34.))
-        .rounded(px(crate::ui::theme::tokens::radius::SM));
-
-        div()
-            .id("game-dialog-install-levilamina")
-            .w_full()
-            .p(px(14.))
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .border_1()
-            .border_color(if install_levilamina {
-                Hsla {
-                    a: 0.42,
-                    ..colors.accent
-                }
-            } else {
-                Hsla {
-                    a: 0.14,
-                    ..colors.border
-                }
-            })
-            .bg(Hsla {
-                a: if install_levilamina { 0.10 } else { 0.03 },
-                ..colors.accent
-            })
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(14.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors.text_primary)
-                                    .child(t!("DownloadPage.install_levilamina")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(colors.text_secondary)
-                                    .child(t!(
-                                        "DownloadPage.levilamina_version_count",
-                                        count = &loader_version_count
-                                    )),
-                            ),
-                    )
-                    .when(install_levilamina, |this| {
-                        this.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.text_secondary)
-                                        .child(t!("DownloadPage.levilamina_version")),
-                                )
-                                .child(version_select),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .id("game-dialog-toggle-levilamina")
-                    .px(px(10.))
-                    .py(px(5.))
-                    .rounded(px(crate::ui::theme::tokens::radius::FULL))
-                    .bg(if install_levilamina {
-                        colors.accent
-                    } else {
-                        Hsla {
-                            a: 0.10,
-                            ..colors.text_secondary
-                        }
-                    })
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if install_levilamina {
-                        colors.btn_primary_text
-                    } else {
-                        colors.text_secondary
-                    })
-                    .cursor_pointer()
-                    .hover(|style| style.opacity(0.86))
-                    .active(|style| style.scale(0.96))
-                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                        cx.update_global(|state: &mut DownloadPageState, _cx| {
-                            state.game_dialog_install_levilamina =
-                                !state.game_dialog_install_levilamina;
-                        });
-                    })
-                    .child(if install_levilamina {
-                        t!("DownloadPage.selected")
-                    } else {
-                        t!("DownloadPage.do_not_install")
-                    }),
-            )
     });
 
     let cdn_panel = (dialog.is_gdk
