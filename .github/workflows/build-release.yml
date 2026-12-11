@@ -43,7 +43,7 @@ env:
 
 jobs:
   windows:
-    name: Windows x86_64
+    name: Windows x86_64 (DX11)
     runs-on: windows-latest
     timeout-minutes: 120
 
@@ -83,7 +83,7 @@ jobs:
           BMCBL_BUILD_CHANNEL: ${{ inputs.channel }}
           GDK_RELEASE_KEY: ${{ secrets.GDK_RELEASE_KEY }}
           GDK_PREVIEW_KEY: ${{ secrets.GDK_PREVIEW_KEY }}
-        run: cargo build --release --bin BMCBL --locked
+        run: cargo build --release --bin BMCBL --locked --no-default-features
 
       - name: Mark complete Windows release dependency cache eligible
         shell: pwsh

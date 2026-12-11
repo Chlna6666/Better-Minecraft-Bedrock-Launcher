@@ -53,20 +53,21 @@ Target-specific gpui dependencies provide the platform baseline: `nova-gfx-dx11`
 `nova-gfx-vulkan` (plus Wayland/X11) on Linux, and `nova-gfx-metal` on macOS (application support is in the planning and
 technical specification phase and is not yet available).
 
-| Platform | Included by default | Default backend | Optional |
+| Platform | Included in default local builds | Default backend | Optional |
 | --- | --- | --- | --- |
 | Windows | DX11 + DX12 + Vulkan + OpenGL | DX11 | switch to any compiled backend in settings |
 | Linux | Vulkan + OpenGL 4.5 | Vulkan | `gpui-opengl` is enabled by default |
 | macOS | Metal | — | application support planned; technical specification phase |
 
 `--no-default-features` keeps only the target-specific backend (Windows: DX11; Linux: Vulkan);
-re-enable features as needed:
+the Windows stable and nightly release workflow uses it to ship only DX11. Linux release builds are unchanged.
+Enable other backends explicitly as needed:
 
 ```powershell
 cargo run --bin BMCBL --no-default-features
 cargo run --bin BMCBL --no-default-features --features gpui-opengl
-cargo run --bin BMCBL --features gpui-windows-dx12
-cargo run --bin BMCBL --features gpui-windows-vulkan
+cargo run --bin BMCBL --no-default-features --features gpui-windows-dx12
+cargo run --bin BMCBL --no-default-features --features gpui-windows-vulkan
 ```
 
 Backend compile boundary:

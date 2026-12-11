@@ -51,20 +51,21 @@ default = ["gpui-windows-dx12", "gpui-windows-vulkan", "gpui-opengl"]
 target 专属 gpui 依赖负责各平台的基础后端：Windows 为 `nova-gfx-dx11`，Linux 为
 `nova-gfx-vulkan`（同时启用 Wayland/X11），macOS 为 `nova-gfx-metal`（macOS 应用支持处于规划与技术规范设计阶段，尚未提供）。
 
-| 平台 | 默认包含 | 默认首选后端 | 可选 |
+| 平台 | 本地默认构建包含 | 默认首选后端 | 可选 |
 | --- | --- | --- | --- |
 | Windows | DX11 + DX12 + Vulkan + OpenGL | DX11 | 设置中切换任意已编译后端 |
 | Linux | Vulkan + OpenGL 4.5 | Vulkan | `gpui-opengl` 已默认启用 |
 | macOS | Metal | — | 应用支持处于规划与技术规范设计阶段，尚未提供 |
 
 `--no-default-features` 只保留 target 专属后端（Windows：DX11；Linux：Vulkan），
-可按需重新打开：
+Windows 正式版与 Nightly 的发布流程使用此参数，只打包 DX11；Linux 发布流程不变。
+以下命令可按需启用其他后端：
 
 ```powershell
 cargo run --bin BMCBL --no-default-features
 cargo run --bin BMCBL --no-default-features --features gpui-opengl
-cargo run --bin BMCBL --features gpui-windows-dx12
-cargo run --bin BMCBL --features gpui-windows-vulkan
+cargo run --bin BMCBL --no-default-features --features gpui-windows-dx12
+cargo run --bin BMCBL --no-default-features --features gpui-windows-vulkan
 ```
 
 后端编译边界：
