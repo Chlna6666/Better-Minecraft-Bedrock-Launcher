@@ -1475,6 +1475,7 @@ impl ApplicationHandler<WindowsUserEvent> for WindowsApplication {
                 }
                 if active {
                     self.focused_window_id = Some(window_id);
+                    window.rearm_presentation_on_focus();
                     window.request_frame(PlatformFrameRequest::ui_commit());
                 } else if self.focused_window_id == Some(window_id) {
                     self.focused_window_id = None;

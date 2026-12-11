@@ -11,6 +11,44 @@ use std::time::Duration;
 #[test]
 #[cfg(feature = "nova-gfx-dx11")]
 #[ignore = "requires Windows hardware D3D11 and a desktop session"]
+fn dx11_visibility_restore_releases_stale_readiness() {
+    let window = native_window::Window::renderer_fixture();
+    let renderer = NovaRenderer::with_atlas(
+        &window,
+        RendererBackend::NovaDx11,
+        &RendererOptions::default(),
+        GpuSubmissionMode::Deferred,
+        size(DevicePixels(512), DevicePixels(512)),
+        false,
+        NovaRendererAtlas::new(),
+    )
+    .expect("native renderer");
+    let (send, receive) = std::sync::mpsc::channel();
+    let status = Arc::new(Status::default());
+    let mut entry = Entry::new(
+        renderer,
+        Arc::new(Queue::default()),
+        status.clone(),
+        Box::new(()),
+        Arc::new(move |report| {
+            let _ = send.send(report);
+        }),
+    );
+    entry.execute(Command::PresentationVisibility(false));
+    // Reproduce readiness reported by owner work queued after the hide command.
+    entry.ready_registration.store(1, Ordering::Release);
+    status.waiting_for_frame_ready.store(true, Ordering::Release);
+    entry.execute(Command::PresentationVisibility(true));
+
+    assert_eq!(entry.ready_registration.load(Ordering::Acquire), 0);
+    assert!(!status.waiting_for_frame_ready.load(Ordering::Acquire));
+    let report = receive.try_recv().expect("restore must wake the UI");
+    assert!(!report.waiting_for_frame_ready);
+}
+
+#[test]
+#[cfg(feature = "nova-gfx-dx11")]
+#[ignore = "requires Windows hardware D3D11 and a desktop session"]
 fn dx11_resize_draw_progresses_with_newer_frame_queued() {
     verify_progress(RendererBackend::NovaDx11);
 }

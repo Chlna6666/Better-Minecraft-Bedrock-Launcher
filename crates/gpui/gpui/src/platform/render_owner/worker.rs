@@ -508,12 +508,18 @@ impl Entry {
                 self.ready_poll_required = false;
                 self.schedule.set_native_visible(visible);
                 self.renderer.reset_pacing_evidence();
-                if !visible {
-                    #[cfg(target_os = "windows")]
-                    {
-                        self.producer_credit_only = false;
-                        self.status.waiting_for_frame_ready.store(false, Ordering::Release);
+                #[cfg(target_os = "windows")]
+                {
+                    self.producer_credit_only = false;
+                    let was_waiting = self.status.waiting_for_frame_ready
+                        .swap(false, Ordering::AcqRel);
+                    if visible && was_waiting {
+                        // The invalidated registration can no longer wake the UI. Publish
+                        // the new readiness state so it can resume latched producer work.
+                        self.report(&Ok(false), smallvec::SmallVec::new());
                     }
+                }
+                if !visible {
                     self.schedule.retry_work(
                         Instant::now(), false, self.renderer.has_pollable_offscreen_retirements(), None,
                     );

@@ -994,6 +994,17 @@ impl WindowsWindow {
         }
     }
 
+    pub(crate) fn rearm_presentation_on_focus(&self) {
+        if self.current_visibility() == WindowVisibility::Visible
+            && let Ok(renderer) = self.0.renderer.try_borrow()
+            && let WindowsRendererState::Ready(owner) = &*renderer
+            && owner.ui_frame_backpressured()
+        {
+            // An occluded window can regain focus without a visibility callback.
+            owner.set_presentation_visibility(true);
+        }
+    }
+
     fn schedule_visibility_report(&self) {
         // WM_WINDOWPOSCHANGED/WM_SIZE can run hundreds of times during a drag.
         // Visibility normally stays constant; avoid queueing hundreds of tasks
