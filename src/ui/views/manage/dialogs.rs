@@ -800,13 +800,17 @@ pub fn render_manage_overlay(
         value_prompt,
         mod_type_dialog,
         server_editor_dialog,
-    ) = view.read_with(cx, |this, _| {
+        mod_updates_dialog,
+    ) = view.read_with(cx, |this, cx| {
         (
             this.version_settings_modal.clone(),
             this.confirm_dialog.clone(),
             this.value_prompt.clone(),
             this.mod_type_dialog.clone(),
             this.server_editor_dialog.clone(),
+            this.mod_updates_dialog.as_ref()
+                .and_then(|path| cx.global::<mod_updates::UpdateChecks>().get(path))
+                .cloned(),
         )
     });
 
@@ -815,6 +819,7 @@ pub fn render_manage_overlay(
         && value_prompt.is_none()
         && mod_type_dialog.is_none()
         && server_editor_dialog.is_none()
+        && mod_updates_dialog.is_none()
     {
         return None;
     }
@@ -859,8 +864,11 @@ pub fn render_manage_overlay(
             dialog,
             colors,
             i18n,
-            view_handle,
+            view_handle.clone(),
         ));
+    }
+    if let Some(dialog) = mod_updates_dialog.as_ref() {
+        root = root.child(mod_updates::render(dialog, colors, view_handle));
     }
 
     Some(root.into_any_element())

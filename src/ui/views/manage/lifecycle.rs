@@ -393,6 +393,7 @@ impl ManagePageView {
         self.confirm_dialog = None;
         self.value_prompt = None;
         self.mod_type_dialog = None;
+        self.hide_mod_updates();
         self.drop_hover = None;
         self.pending_mod_import_dialogs.clear();
         self.pending_mod_import_items.clear();

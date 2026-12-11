@@ -11,6 +11,7 @@ mod install;
 mod installation_state;
 mod lip;
 mod planner;
+pub(crate) mod updates;
 pub(crate) mod support;
 
 pub use install::{
@@ -18,7 +19,7 @@ pub use install::{
     LeviLaminaInstallation, inspect_installation, start_install,
     start_install_under_parent_when_game_ready, start_uninstall,
 };
-pub(crate) use install::start_install_under_parent;
+pub(crate) use install::{LeviLaminaInstallSnapshot, start_install_under_parent, start_mod_update};
 pub use installation_state::{PackageRegistration, registrations};
 pub(crate) use installation_state::{ModRegistrationIndex, ModRemoval, mod_registration_index, remove_registered_mods, set_registered_mod_enabled};
 

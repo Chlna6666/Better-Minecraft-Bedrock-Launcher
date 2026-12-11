@@ -560,6 +560,8 @@ pub(super) fn render_sort_controls(
 pub(super) fn render_active_toolbar_actions(
     colors: &ThemeColors,
     state: &ManagePageState,
+    instance_path: &SharedString,
+    mod_update_busy: bool,
     cx: &mut Context<ManagePageView>,
 ) -> Vec<AnyElement> {
     match state.tab {
@@ -569,7 +571,7 @@ pub(super) fn render_active_toolbar_actions(
         | ManageTab::SkinPack
         | ManageTab::Cape
         | ManageTab::Map => {
-            vec![
+            let mut actions = vec![
                 render_sort_controls(colors, state, cx),
                 if state.selected_asset_keys.is_empty() {
                     toolbar_glyph_button(
@@ -598,7 +600,11 @@ pub(super) fn render_active_toolbar_actions(
                     )
                     .into_any_element()
                 },
-            ]
+            ];
+            if state.tab == ManageTab::Mod {
+                actions.insert(0, mod_updates::toolbar_button(colors, instance_path, mod_update_busy, cx));
+            }
+            actions
         }
         ManageTab::Screenshot => vec![
             toolbar_glyph_button(

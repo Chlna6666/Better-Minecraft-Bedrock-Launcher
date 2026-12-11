@@ -20,6 +20,7 @@ use super::planner::{
     PackageDisposition, PendingPackage, ResolvedPackage, github_repository, installation_order,
     resolve_packages,
 };
+use super::updates::ModUpdate;
 
 pub(super) const LEVILAMINA_PACKAGE: &str = "github.com/LiteLDev/LeviLamina";
 pub(super) const PRELOADER_PACKAGE: &str = "github.com/LiteLDev/PreLoader";
@@ -85,6 +86,34 @@ pub struct LeviLaminaInstallation {
 
 pub fn start_install(request: LeviLaminaInstallRequest) -> Result<LeviLaminaInstallHandle, String> {
     start_install_with_parent(request, None, None)
+}
+
+pub(crate) fn start_mod_update(
+    directory: PathBuf,
+    game_version: String,
+    loader_version: String,
+    selected: Vec<ModUpdate>,
+) -> Result<LeviLaminaInstallHandle, String> {
+    if selected.is_empty() || selected.len() > MAX_RESOLVED_PACKAGES {
+        return Err(t!("LeviLaminaUpdates.selection_limit", count = MAX_RESOLVED_PACKAGES).to_string());
+    }
+    let roots = selected.iter().map(|update| PendingPackage {
+        id: PackageId { path: update.installed.package_id.clone(), variant: update.variant.clone() },
+        requirement: update.version.clone(),
+        explicit_version: Some(update.version.clone()),
+        explicit: true,
+        legacy_edge: false,
+    }).collect();
+    let plan = InstallPlan {
+        directory, game_version, roots,
+        mode: InstallMode::Update { loader_version, selected },
+    };
+    start_operation(t!("LeviLaminaUpdates.title").to_string(), None, None, move |updates| async move {
+        run_plan(plan, Some(&updates), None).await?;
+        Ok(LeviLaminaInstallStage::Completed {
+            message: Arc::from(t!("LeviLaminaUpdates.completed").as_ref()),
+        })
+    })
 }
 
 pub(crate) fn start_install_under_parent(
@@ -268,25 +297,66 @@ async fn run_install(
     updates: Option<&watch::Sender<LeviLaminaInstallSnapshot>>,
     game_ready: Option<watch::Receiver<bool>>,
 ) -> Result<(), String> {
-    let installing_levilamina = matches!(request, LeviLaminaInstallRequest::Loader { .. });
-    let (game_directory, game_version, root) = root_package(&request)?;
-    info!(
-        directory = %game_directory.display(),
-        version = %game_version,
-        "开始解析 LeviLamina Lip 安装依赖"
-    );
-    let installed = snapshot(&game_directory).await?;
-    let constraints = installed.constraints()?;
-    let legacy = installed.legacy(&root.id);
-    // Installing a mod must not silently upgrade or downgrade its target loader.
-    let pinned_loader = if installing_levilamina {
+    let mode = if matches!(request, LeviLaminaInstallRequest::Loader { .. }) {
+        InstallMode::Loader
+    } else {
+        InstallMode::Mod
+    };
+    let (directory, game_version, root) = root_package(&request)?;
+    run_plan(InstallPlan { directory, game_version, roots: vec![root], mode }, updates, game_ready).await
+}
+
+enum InstallMode {
+    Loader,
+    Mod,
+    Update { loader_version: String, selected: Vec<ModUpdate> },
+}
+
+struct InstallPlan {
+    directory: PathBuf,
+    game_version: String,
+    roots: Vec<PendingPackage>,
+    mode: InstallMode,
+}
+
+async fn resolve_plan(
+    request: &InstallPlan,
+    installed: &super::installation_state::InstallSnapshot,
+) -> Result<(Vec<ResolvedPackage>, Vec<super::installation_state::LegacyMetadata>), String> {
+    let pinned_loader = if matches!(request.mode, InstallMode::Loader) {
         None
     } else {
-        Some(inspect_installation(game_directory.clone()).await?.loader_version
+        Some(inspect_installation(request.directory.clone()).await?.loader_version
             .ok_or_else(|| "目标实例未安装 LeviLamina".to_string())?)
     };
-    let (plan, metadata) = resolve_packages(root, &game_version, &installed.packages, &constraints, &legacy, pinned_loader.as_deref()).await?;
-    let required_preloader = if installing_levilamina {
+    if let InstallMode::Update { loader_version, selected } = &request.mode {
+        if pinned_loader.as_ref() != Some(loader_version) || !installed.matches_updates(selected) {
+            return Err(t!("LeviLaminaUpdates.stale").to_string());
+        }
+    }
+    let constraints = installed.constraints()?;
+    let legacy = installed.legacy(&request.roots);
+    let plan = resolve_packages(request.roots.clone(), &request.game_version, &installed.packages, &constraints, &legacy, pinned_loader.as_deref()).await?;
+    if let InstallMode::Update { selected, .. } = &request.mode {
+        installed.validate_update_plan(&plan.0, selected)?;
+    }
+    Ok(plan)
+}
+
+async fn run_plan(
+    request: InstallPlan,
+    updates: Option<&watch::Sender<LeviLaminaInstallSnapshot>>,
+    game_ready: Option<watch::Receiver<bool>>,
+) -> Result<(), String> {
+    info!(
+        directory = %request.directory.display(),
+        version = %request.game_version,
+        "开始解析 LeviLamina Lip 安装依赖"
+    );
+    let game_directory = request.directory.clone();
+    let installed = snapshot(&game_directory).await?;
+    let (plan, metadata) = resolve_plan(&request, &installed).await?;
+    let required_preloader = if matches!(request.mode, InstallMode::Loader) {
         Some(
             plan.iter()
                 .find(|package| package.id.path.eq_ignore_ascii_case(PRELOADER_PACKAGE))

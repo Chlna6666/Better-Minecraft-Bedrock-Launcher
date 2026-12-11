@@ -234,3 +234,38 @@ async fn legacy_dependency_binds_to_modern_default_variant() -> Result<(), Strin
     assert!(!edge_matches(&PackageId::parse("github.com/Test/Shared#client")?, false, &PackageId::parse(dependency)?, 4));
     Ok(())
 }
+
+#[tokio::test]
+async fn selected_updates_bind_to_each_other_before_reusing_dependencies() -> Result<(), String> {
+    let dependent = "github.com/Test/Dependent";
+    let dependency = "github.com/Test/Shared";
+    let mut legacy = manifest(dependent, "2.0.0", &[("github.com/Test/Shared#client", ">=1.0.0")]);
+    legacy.format_version = 3;
+    let installed = [InstalledPackage { id: PackageId::parse(dependency)?, version: "1.0.0".into() }];
+    let retained = [InstalledConstraints { owner: installed[0].id.clone(), manifest_format: Some(4), requirements: Vec::new() }];
+    let support = support_database();
+    let mut solver = Solver {
+        game_version: "1.26.20.4",
+        installed: &installed,
+        retained: &retained,
+        pinned_loader: None,
+        support: &support,
+        manifests: [legacy, manifest(dependency, "2.0.0", &[])].into_iter()
+            .map(|m| ((m.tooth.to_ascii_lowercase(), m.version.clone()), Some(m))).collect(),
+        tags: HashMap::new(),
+        proxy_versions: HashMap::new(),
+        attempts: 0,
+        conflict: String::new(),
+    };
+    let roots = [dependency, dependent].into_iter().map(|id| PendingPackage {
+        explicit: true,
+        explicit_version: Some("2.0.0".into()),
+        ..request(id, "2.0.0")
+    }).collect();
+    let plan = solver.search(roots, Vec::new()).await?.ok_or("missing solution")?;
+    let ordered = installation_order(&plan)?;
+    assert_eq!(ordered.len(), 2);
+    assert_eq!(ordered[0].id.path, dependency);
+    assert!(ordered.iter().all(|package| package.disposition == PackageDisposition::Install && package.manifest.version == "2.0.0"));
+    Ok(())
+}

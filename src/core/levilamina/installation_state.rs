@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::fs::{self, File, OpenOptions};
 
 mod transaction;
+mod updates;
 pub(super) use transaction::install_packages;
 pub(crate) use transaction::{ModRemoval, remove_registered_mods, set_registered_mod_enabled};
 
@@ -35,6 +36,7 @@ use super::install::{
     PRELOADER_PACKAGE, RUNTIME_DATA_PACKAGE,
 };
 use super::lip::{PackageId, legacy_role};
+use super::planner::PendingPackage;
 
 /// A registered package identity, not a guess based on its Mod directory.
 /// Querying these records does not scan or modify game files.
@@ -46,6 +48,8 @@ pub struct PackageRegistration {
     pub explicit: bool,
     pub loader_component: bool,
     pub enabled: bool,
+    pub(super) manifest_format: Option<u32>,
+    pub(super) manifest_label: Option<String>,
 }
 
 pub async fn registrations(game_directory: PathBuf) -> Result<Vec<PackageRegistration>, String> {
@@ -64,6 +68,8 @@ pub async fn registrations(game_directory: PathBuf) -> Result<Vec<PackageRegistr
             variant: package.variant,
             version: package.version,
             explicit: package.explicit,
+            manifest_format: package.manifest_format,
+            manifest_label: package.manifest_label,
         }).collect())
     }).await?
 }
@@ -94,6 +100,8 @@ pub(crate) fn mod_registration_index(root: &Path) -> Result<ModRegistrationIndex
             variant: package.variant,
             version: package.version,
             explicit: package.explicit,
+            manifest_format: package.manifest_format,
+            manifest_label: package.manifest_label,
             enabled: package.disabled_manifests.is_empty(),
         };
         for relative in package.files {
@@ -288,7 +296,7 @@ impl LegacyMetadata {
 }
 
 impl InstallSnapshot {
-    pub(super) fn legacy(&self, requested: &PackageId) -> Vec<InstalledPackage> {
+    pub(super) fn legacy(&self, roots: &[PendingPackage]) -> Vec<InstalledPackage> {
         self.packages.iter().filter(|installed| {
             self.lock.packages.iter().any(|package| {
                 package.package_id.eq_ignore_ascii_case(&installed.id.path)
@@ -296,10 +304,13 @@ impl InstallSnapshot {
                     && package.version == installed.version
                     && (package.dependencies.is_none()
                         || (package.manifest_format.is_none()
-                            && installed.id.path.eq_ignore_ascii_case(&requested.path)
-                            && installed.id != *requested
-                            && (legacy_role(&installed.id.variant) == Some(requested.variant.as_str())
-                                || legacy_role(&requested.variant) == Some(installed.id.variant.as_str()))))
+                            && roots.iter().any(|root| {
+                                let requested = &root.id;
+                                installed.id.path.eq_ignore_ascii_case(&requested.path)
+                                    && installed.id != *requested
+                                    && (legacy_role(&installed.id.variant) == Some(requested.variant.as_str())
+                                        || legacy_role(&requested.variant) == Some(installed.id.variant.as_str()))
+                            })))
             })
         }).cloned().collect()
     }

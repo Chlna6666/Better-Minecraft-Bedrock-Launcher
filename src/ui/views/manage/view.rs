@@ -26,6 +26,9 @@ pub struct ManagePageView {
     pub(super) confirm_dialog: Option<ConfirmDialogState>,
     pub(super) value_prompt: Option<ValuePromptDialogState>,
     pub(super) mod_type_dialog: Option<ModTypeDialogState>,
+    pub(super) mod_updates_dialog: Option<SharedString>,
+    mod_check_phase: Option<mod_updates::CheckPhase>,
+    pub(super) mod_update_instances: HashSet<SharedString>,
     pub(super) drop_hover: Option<ManageDropHoverState>,
     pub(super) pending_mod_import_dialogs: VecDeque<ModTypeDialogState>,
     pub(super) pending_mod_import_items: Vec<crate::core::native_mods::NativeModImportItem>,
@@ -45,6 +48,7 @@ pub struct ManagePageView {
 
 impl ManagePageView {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.default_global::<mod_updates::UpdateChecks>();
         cx.update_global(|state: &mut ManagePageState, _cx| {
             state.reset_transient_requests();
         });
@@ -53,6 +57,19 @@ impl ManagePageView {
         let parent = cx.entity().downgrade();
         let tab_body_view = cx.new(|cx| ManageTabBodyView::new(parent, cx));
         let subscriptions = vec![
+            cx.observe_global::<mod_updates::UpdateChecks>(|this, cx| {
+                let state = cx.global::<ManagePageState>();
+                if !this.active || state.tab != ManageTab::Mod {
+                    return;
+                }
+                let phase = this.selected_version(state).and_then(|version| {
+                    cx.global::<mod_updates::UpdateChecks>().phase(&version.path)
+                });
+                if this.mod_updates_dialog.is_some() || this.mod_check_phase != phase {
+                    this.mod_check_phase = phase;
+                    cx.notify();
+                }
+            }),
             cx.observe_global::<ManagePageState>(|this, cx| {
                 if !this.active {
                     return;
@@ -109,6 +126,9 @@ impl ManagePageView {
             confirm_dialog: None,
             value_prompt: None,
             mod_type_dialog: None,
+            mod_updates_dialog: None,
+            mod_check_phase: None,
+            mod_update_instances: HashSet::new(),
             drop_hover: None,
             pending_mod_import_dialogs: VecDeque::new(),
             pending_mod_import_items: Vec::new(),
@@ -133,6 +153,7 @@ impl ManagePageView {
         }
         self.active = active;
         if !active {
+            self.hide_mod_updates();
             self.snapshot_interests.clear();
             self.pending_asset_preview = None;
             cx.update_global(|state: &mut ManagePageState, _| {
@@ -904,7 +925,9 @@ impl ManagePageView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .children(render_active_toolbar_actions(colors, state, cx)),
+                    .children(render_active_toolbar_actions(
+                        colors, state, &version.path, self.mod_update_instances.contains(&version.path), cx,
+                    )),
             );
 
         let animating = state.tab_animation_active(now) && !crate::core::ui_prefs::reduced_motion();

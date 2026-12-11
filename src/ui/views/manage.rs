@@ -50,6 +50,7 @@ mod level_dat_schema;
 mod lifecycle;
 mod maps_tab;
 mod mod_tab;
+mod mod_updates;
 mod screenshots_tab;
 mod servers_tab;
 mod shared;

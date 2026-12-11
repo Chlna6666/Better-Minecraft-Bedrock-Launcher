@@ -57,6 +57,14 @@ struct Detail {
     readmes: Vec<Readme>,
 }
 
+#[derive(Deserialize)]
+struct UpdateDetail {
+    id: String,
+    #[serde(default)]
+    name: String,
+    versions: Vec<Release>,
+}
+
 #[derive(Clone, Deserialize)]
 struct Readme {
     #[serde(flatten)]
@@ -68,6 +76,8 @@ struct Readme {
 #[derive(Clone, Deserialize)]
 struct Release {
     version: String,
+    #[serde(default, rename = "releaseUrl")]
+    release_url: String,
     #[serde(default)]
     format: Option<u32>,
     #[serde(default, rename = "manifestUrl")]
@@ -114,11 +124,18 @@ fn summary_entry(summary: Summary) -> Option<LeviLaminaModEntry> {
     })
 }
 
+async fn request(url: &str) -> Result<reqwest::Response, String> {
+    client().map_err(|e| e.to_string())?.get(url).send().await
+        .map_err(|e| format!("LeviMC v4 request failed: {e}"))
+}
+
+async fn decode_json<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T, String> {
+    response.error_for_status().map_err(|e| format!("LeviMC v4 HTTP error: {e}"))?
+        .json().await.map_err(|e| format!("LeviMC v4 JSON error: {e}"))
+}
+
 async fn get_json<T: serde::de::DeserializeOwned>(url: &str) -> Result<T, String> {
-    let response = client().map_err(|e| e.to_string())?.get(url).send().await
-        .map_err(|e| format!("LeviMC v4 request failed: {e}"))?
-        .error_for_status().map_err(|e| format!("LeviMC v4 HTTP error: {e}"))?;
-    response.json().await.map_err(|e| format!("LeviMC v4 JSON error: {e}"))
+    decode_json(request(url).await?).await
 }
 
 pub(super) async fn fetch_index() -> Result<LeviLaminaIndexResult, String> {
@@ -142,11 +159,16 @@ fn apply_detail(mut entry: LeviLaminaModEntry, detail: Detail) -> Result<LeviLam
         .unwrap_or_else(|| entry.package_id.split('/').nth(1).unwrap_or_default().to_owned());
     entry.license = detail.license.unwrap_or_default();
     entry.readmes = detail.readmes.into_iter().map(|readme| readme.descriptor).collect();
+    apply_releases(&mut entry, detail.versions);
+    Ok(entry)
+}
+
+fn apply_releases(entry: &mut LeviLaminaModEntry, releases: Vec<Release>) {
     entry.client_versions.clear();
     entry.all_versions.clear();
     entry.client_variants.clear();
     entry.release_formats.clear();
-    for release in detail.versions {
+    for release in releases {
         let format = release.format.unwrap_or_else(|| {
             if release.manifest_url.ends_with("/lip.toml") { 4 } else { 3 }
         });
@@ -185,7 +207,6 @@ fn apply_detail(mut entry: LeviLaminaModEntry, detail: Detail) -> Result<LeviLam
     entry.client_versions.dedup();
     entry.all_versions.sort_by(|a, b| compare_version_desc(a, b));
     entry.all_versions.dedup();
-    Ok(entry)
 }
 
 fn valid_id(id: &str) -> bool {
@@ -208,6 +229,33 @@ fn clone_metadata(detail: &Detail) -> Detail {
             descriptor: readme.descriptor.clone(), text: String::new(),
         }).collect(),
     }
+}
+
+/// An explicit update check reads the current release data without clearing the browsing cache.
+pub(super) async fn update_detail(package_id: &str) -> Result<Option<(LeviLaminaModEntry, HashMap<String, String>)>, String> {
+    if !valid_id(package_id) {
+        return Ok(None);
+    }
+    let response = request(&format!("{API}/{package_id}/index.json")).await?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let mut detail: UpdateDetail = decode_json(response).await?;
+    if !detail.id.eq_ignore_ascii_case(package_id) {
+        return Err("LeviMC v4 detail ID mismatch".to_string());
+    }
+    let notes = detail.versions.iter_mut().filter_map(|release| {
+        let expected = format!("https://{package_id}/releases/tag/v{}", release.version);
+        release.release_url.eq_ignore_ascii_case(&expected)
+            .then(|| (release.version.clone(), std::mem::take(&mut release.release_url)))
+    }).collect();
+    let mut entry = LeviLaminaModEntry {
+        package_id: package_id.to_owned(),
+        name: detail.name,
+        ..Default::default()
+    };
+    apply_releases(&mut entry, detail.versions);
+    Ok(Some((entry, notes)))
 }
 
 async fn detail(package_id: &str) -> Result<Arc<Detail>, String> {

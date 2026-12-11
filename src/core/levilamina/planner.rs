@@ -40,7 +40,7 @@ const MAX_RESOLUTION_ATTEMPTS: usize = 512;
 const MAX_PENDING_REQUIREMENTS: usize = 4096;
 
 pub(super) async fn resolve_packages(
-    root: PendingPackage,
+    roots: Vec<PendingPackage>,
     game_version: &str,
     installed_packages: &[InstalledPackage],
     retained: &[InstalledConstraints],
@@ -51,12 +51,12 @@ pub(super) async fn resolve_packages(
     let mut manifests: HashMap<(String, String), Option<PackageManifest>> = HashMap::new();
     let mut constraints = retained.to_vec();
     let mut metadata = Vec::new();
-    let mut root_id = root.id.clone();
-    normalize_loader_id(&mut root_id);
+    let mut root_ids = roots.iter().map(|root| root.id.clone()).collect::<Vec<_>>();
+    root_ids.iter_mut().for_each(normalize_loader_id);
     for installed in legacy {
         let mut id = installed.id.clone();
         normalize_loader_id(&mut id);
-        if id == root_id {
+        if root_ids.contains(&id) {
             // The explicitly replaced root is resolved from its new release.
             continue;
         }
@@ -106,7 +106,7 @@ pub(super) async fn resolve_packages(
         attempts: 0,
         conflict: String::new(),
     };
-    let packages = solver.search(vec![root], Vec::new()).await?
+    let packages = solver.search(roots, Vec::new()).await?
         .ok_or_else(|| format!("Lip 依赖无法求解: {}", solver.conflict))?;
     Ok((packages, metadata))
 }
@@ -136,7 +136,12 @@ impl Solver<'_> {
             // Consume already assigned requirements iteratively, avoiding a
             // recursive frame for every edge in a diamond dependency graph.
             let package = loop {
-                let Some(mut package) = pending.pop() else {
+                // Resolve selected versions before the dependency edges they introduce.
+                let package = match pending.iter().rposition(|package| package.explicit) {
+                    Some(index) => Some(pending.remove(index)),
+                    None => pending.pop(),
+                };
+                let Some(mut package) = package else {
                     if let Err(conflict) = bind_dependencies(&mut resolved) {
                         self.conflict = conflict;
                         return Ok(None);
@@ -158,9 +163,7 @@ impl Solver<'_> {
                     }
                     existing.explicit |= package.explicit;
                     if package.explicit && existing.disposition == PackageDisposition::Reuse {
-                        // The public solver has a single explicit root, which
-                        // is resolved first. Never promote a metadata-only
-                        // candidate to an asset installation.
+                        // Never promote a metadata-only candidate to an asset installation.
                         return Err("Lip 复用依赖不能直接转换为显式安装".to_string());
                     }
                     continue;
@@ -436,7 +439,7 @@ pub(super) fn edge_matches(request: &PackageId, legacy: bool, candidate: &Packag
     request == candidate
 }
 
-fn role_clash(a: &PackageId, a_format: u32, b: &PackageId, b_format: u32) -> bool {
+pub(super) fn role_clash(a: &PackageId, a_format: u32, b: &PackageId, b_format: u32) -> bool {
     a.path.eq_ignore_ascii_case(&b.path) && match (a_format, b_format) {
         (3, 4) => legacy_role(&a.variant) == Some(b.variant.as_str()),
         (4, 3) => legacy_role(&b.variant) == Some(a.variant.as_str()),
