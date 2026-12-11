@@ -116,15 +116,20 @@ impl AppBootstrap {
     }
 }
 
-fn renderer_backend_from_config(renderer_backend: &str) -> gpui::RendererBackend {
+pub(crate) fn renderer_backend_from_config(renderer_backend: &str) -> gpui::RendererBackend {
     let normalized = crate::config::settings::normalize_renderer_backend(renderer_backend);
     let configured = normalized
         .parse::<gpui::RendererBackend>()
         .unwrap_or_default();
 
+    // An older full build can leave a preference for a backend that a DX11-only
+    // distribution does not ship. Keep the preference on disk for optional builds.
+    #[cfg(target_os = "windows")]
+    if !gpui::RendererBackend::available_backends().contains(&configured) {
+        return gpui::RendererBackend::NovaDx11;
+    }
+
     match configured {
-        #[cfg(target_os = "windows")]
-        gpui::RendererBackend::Auto => gpui::RendererBackend::NovaDx11,
         #[cfg(not(target_os = "windows"))]
         gpui::RendererBackend::Auto => gpui::RendererBackend::platform_default(),
         backend => backend,

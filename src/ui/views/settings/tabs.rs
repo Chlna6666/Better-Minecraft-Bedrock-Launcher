@@ -22,6 +22,9 @@ pub(super) fn refresh_gpu_adapters_for_backend(renderer_backend: String, cx: &mu
     cx.spawn(async move |cx| {
         let requested_renderer_backend = renderer_backend.clone();
         let adapters = crate::tasks::runtime::blocking::run_io(move || {
+            #[cfg(target_os = "windows")]
+            let backend = crate::app::renderer_backend_from_config(&renderer_backend);
+            #[cfg(not(target_os = "windows"))]
             let backend = renderer_backend
                 .parse::<gpui::RendererBackend>()
                 .unwrap_or_default();
