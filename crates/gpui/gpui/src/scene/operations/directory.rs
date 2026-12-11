@@ -401,6 +401,13 @@ impl SegmentTable {
     /// Lazy traversal skips irrelevant or disjoint subtrees and does not
     /// seek the tree again for each marker.
     pub(super) fn scope_events(&self, range: Range<usize>, mask: u8) -> impl Iterator<Item = (usize, ScopeChange)> + '_ {
+        self.scoped_ranges(range, mask).flat_map(move |(start, owner, local)| {
+            let local_start = local.start;
+            owner.scope_events(local, mask).map(move |(index, change)| (start + index - local_start, change))
+        })
+    }
+
+    pub(super) fn scoped_ranges(&self, range: Range<usize>, mask: u8) -> impl Iterator<Item = (usize, &OperationPage, Range<usize>)> + '_ {
         let mut stack: SmallVec<[(&Node, usize); 12]> = SmallVec::new();
         if let Some(root) = self.0.as_deref() { stack.push((root, 0)); }
         let mut leaf: std::slice::Iter<'_, Segment> = [].iter();
@@ -425,11 +432,10 @@ impl SegmentTable {
                     }
                 }
             }
-        }).flat_map(move |(start, item)| {
-            let local = item.range.start + from.saturating_sub(start);
+        }).map(move |(start, item)| {
+            let first = item.range.start + from.saturating_sub(start);
             let end = item.range.start + (to - start).min(item.range.len());
-            item.owner.scope_events(local..end, mask)
-                .map(move |(index, change)| (start + index - item.range.start, change))
+            (start.max(from), item.owner.as_ref(), first..end)
         })
     }
 

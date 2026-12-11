@@ -72,14 +72,7 @@ pub(crate) fn filter_source_matches(
         {
             return false;
         }
-        let animation_id = match current {
-            PaintOperationRef::Primitive(primitive) => primitive.animation_id(),
-            PaintOperationRef::StartBlur(blur) => blur.animation_id,
-            PaintOperationRef::StartLayer(_) | PaintOperationRef::EndLayer | PaintOperationRef::EndBlur | PaintOperationRef::DeferredScroll(_) => {
-                None
-            }
-        };
-        let Some(animation_id) = animation_id else {
+        let Some(animation_id) = current.animation_id() else {
             continue;
         };
         let mut current_values = animation_values

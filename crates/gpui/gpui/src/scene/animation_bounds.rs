@@ -1,4 +1,4 @@
-use super::{PaintOperationRef, Scene, SceneAnimationId};
+use super::{Scene, SceneAnimationId};
 use crate::{Bounds, ScaledPixels};
 
 impl Scene {
@@ -9,26 +9,15 @@ impl Scene {
         &self,
         animation_id: SceneAnimationId,
     ) -> Option<Bounds<ScaledPixels>> {
+        let mut bounds: Option<Bounds<ScaledPixels>> = None;
         self.paint_operations
-            .views()
-            .filter_map(|operation| match operation {
-                PaintOperationRef::Primitive(primitive)
-                    if primitive.animation_id() == Some(animation_id) =>
+            .visit_animation_candidates(|operation| {
+                if operation.animation_id() == Some(animation_id)
+                    && let Some(visual) = operation.visual_bounds()
                 {
-                    operation.visual_bounds()
+                    bounds = Some(bounds.map_or(visual, |previous| previous.union(&visual)));
                 }
-                PaintOperationRef::StartBlur(capture)
-                    if capture.animation_id == Some(animation_id) =>
-                {
-                    operation.visual_bounds()
-                }
-                PaintOperationRef::Primitive(_)
-                | PaintOperationRef::StartLayer(_)
-                | PaintOperationRef::EndLayer
-                | PaintOperationRef::StartBlur(_)
-                | PaintOperationRef::EndBlur
-                | PaintOperationRef::DeferredScroll(_) => None,
-            })
-            .reduce(|left, right| left.union(&right))
+            });
+        bounds
     }
 }

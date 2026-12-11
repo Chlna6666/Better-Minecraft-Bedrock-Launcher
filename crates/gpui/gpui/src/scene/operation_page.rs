@@ -202,17 +202,33 @@ impl OperationPage {
         let dense = if self.is_scroll_only() && mask & ScopeChange::DeferredScroll.mask() != 0 {
             range.clone()
         } else { 0..0 };
-        let (first, end) = if self.scope.flags & mask == 0 {
-            (0, 0)
-        } else {
-            (self.scope_offsets.partition_point(|index| *index < range.start),
-                self.scope_offsets.partition_point(|index| *index < range.end))
-        };
         dense.map(|index| (index, ScopeChange::DeferredScroll))
-            .chain(self.scope_offsets[first..end].iter().filter_map(move |&index| {
+            .chain(self.scope_offsets(&range, mask).iter().filter_map(move |&index| {
                 let change = self.scope_change(index);
                 (change.mask() & mask != 0).then_some((index, change))
             }))
+    }
+
+    fn scope_offsets(&self, range: &Range<usize>, mask: u8) -> &[usize] {
+        if self.scope.flags & mask == 0 { return &[]; }
+        let first = self.scope_offsets.partition_point(|index| *index < range.start);
+        let end = self.scope_offsets.partition_point(|index| *index < range.end);
+        &self.scope_offsets[first..end]
+    }
+
+    pub(super) fn visit_animation_candidates(
+        &self,
+        range: Range<usize>,
+        mut visit: impl FnMut(PaintOperationRef<'_>),
+    ) {
+        let offsets = self.scope_offsets(&range, super::operations::ANIMATION_SCOPE_MASK);
+        let visit = |index| visit(self.view(index));
+        // A contiguous pass avoids an indirect index load on animation-heavy pages.
+        if offsets.len() > range.len() / 2 {
+            range.for_each(visit);
+        } else {
+            offsets.iter().copied().for_each(visit);
+        }
     }
 
     pub(super) fn scope_summary(&self, range: Range<usize>) -> ScopeSummary {

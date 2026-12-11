@@ -359,24 +359,11 @@ impl Scene {
 
     pub(crate) fn collect_animation_ids_into(&self, ids: &mut FxHashSet<SceneAnimationId>) {
         for (_, operation) in self.paint_operations.animation_operations(0..self.paint_operations.len()) {
-            match operation {
-                PaintOperationRef::Primitive(primitive) => {
-                    if let Some(animation_id) = primitive.animation_id() {
-                        ids.insert(animation_id);
-                    }
-                    if let PrimitiveRef::Blur(blur) = primitive {
-                        blur.content.collect_animation_ids_into(ids);
-                    }
-                }
-                PaintOperationRef::StartBlur(blur) => {
-                    if let Some(animation_id) = blur.animation_id {
-                        ids.insert(animation_id);
-                    }
-                }
-                PaintOperationRef::StartLayer(_)
-                | PaintOperationRef::EndLayer
-                | PaintOperationRef::EndBlur
-                | PaintOperationRef::DeferredScroll(_) => {}
+            if let Some(animation_id) = operation.animation_id() {
+                ids.insert(animation_id);
+            }
+            if let PaintOperationRef::Primitive(PrimitiveRef::Blur(blur)) = operation {
+                blur.content.collect_animation_ids_into(ids);
             }
         }
     }

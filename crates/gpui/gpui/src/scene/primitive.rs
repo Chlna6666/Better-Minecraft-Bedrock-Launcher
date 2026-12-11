@@ -312,6 +312,14 @@ impl<'a> PaintOperationRef<'a> {
         }
     }
 
+    pub(crate) fn animation_id(self) -> Option<SceneAnimationId> {
+        match self {
+            Self::Primitive(primitive) => primitive.animation_id(),
+            Self::StartBlur(capture) => capture.animation_id,
+            _ => None,
+        }
+    }
+
     pub(crate) fn visual_bounds(self) -> Option<Bounds<ScaledPixels>> {
         match self {
             Self::Primitive(primitive) => Some(primitive.visual_bounds()),

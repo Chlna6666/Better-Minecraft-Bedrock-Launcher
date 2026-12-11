@@ -187,6 +187,8 @@ impl ScopeChange {
     }
 }
 
+pub(super) const ANIMATION_SCOPE_MASK: u8 = ScopeChange::AnimatedDraw.mask() | ScopeChange::StartBlur.mask();
+
 /// Concatenation monoid: depth delta and minimum prefix for each scope
 /// kind. Negative prefixes detect unmatched closes even if later opens
 /// restore the total depth. Flags compose by OR.
@@ -282,8 +284,15 @@ impl Operations {
     pub(crate) fn animation_operations(
         &self, range: Range<usize>,
     ) -> impl Iterator<Item = (usize, PaintOperationRef<'_>)> + '_ {
-        self.scope_events(range, ScopeChange::AnimatedDraw.mask() | ScopeChange::StartBlur.mask())
+        self.scope_events(range, ANIMATION_SCOPE_MASK)
             .map(move |(index, _)| (index, self.view(index).expect("native animation operation")))
+    }
+
+    pub(super) fn visit_animation_candidates(&self, mut visit: impl FnMut(PaintOperationRef<'_>)) {
+        for (_, page, range) in self.segments.scoped_ranges(0..self.len, ANIMATION_SCOPE_MASK) {
+            page.visit_animation_candidates(range, &mut visit);
+        }
+        self.pending.visit_animation_candidates(0..self.pending.len(), visit);
     }
 
     pub(crate) fn deferred_scroll_indices(&self) -> impl Iterator<Item = usize> + '_ {

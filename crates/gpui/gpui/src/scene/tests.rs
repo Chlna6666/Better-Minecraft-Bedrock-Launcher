@@ -18,15 +18,20 @@ fn retained_scene_bounds_ignore_fullscreen_paint_layer_metadata() {
         size(ScaledPixels(120.0), ScaledPixels(64.0)),
     );
     let mut scene = crate::scene::Painter::default();
+    let animation = scene.allocate_animation_id();
     scene.push_layer(viewport);
     scene.insert_primitive(Quad {
         bounds: popup,
         content_mask: ContentMask::new(viewport),
+        animation_id: Some(animation),
         ..Default::default()
     });
     scene.pop_layer();
 
     assert_eq!(scene.bounds_for_range(0..scene.len()), Some(popup));
+    assert_eq!(scene.animation_visual_bounds(animation), Some(popup));
+    scene.finish();
+    assert_eq!(scene.animation_visual_bounds(animation), Some(popup));
 }
 
 #[test]
@@ -44,14 +49,16 @@ fn isolated_blur_capture_ignores_fullscreen_nested_paint_layer() {
         size(ScaledPixels(40.0), ScaledPixels(20.0)),
     );
     let mut scene = crate::scene::Painter::default();
+    let animation = scene.allocate_animation_id();
     scene.begin_blur(BlurCapture {
-        animation_id: None,
+        animation_id: Some(animation),
         layer_id: None,
         bounds: capture,
         content_mask: ContentMask::new(viewport),
         radius: ScaledPixels(0.0),
         opacity: 1.0,
     });
+    assert_eq!(scene.animation_visual_bounds(animation), Some(capture));
     scene.push_layer(viewport);
     scene.insert_primitive(Quad {
         bounds: child,
@@ -62,8 +69,9 @@ fn isolated_blur_capture_ignores_fullscreen_nested_paint_layer() {
     scene.end_blur();
 
     assert_eq!(scene.blurs.len(), 1);
-    assert_eq!(scene.blurs[0].bounds, capture);
-    assert_eq!(scene.bounds_for_range(0..scene.len()), Some(capture));
+    assert_eq!(scene.blurs[0].bounds, child);
+    assert_eq!(scene.bounds_for_range(0..scene.len()), Some(child));
+    assert_eq!(scene.animation_visual_bounds(animation), Some(child));
 }
 
 #[test]

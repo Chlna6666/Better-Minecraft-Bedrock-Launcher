@@ -25,30 +25,14 @@ pub(crate) fn gpu_sample_damage(
     let mut damage = SmallVec::new();
     let mut changed_operations = SmallVec::<[usize; 8]>::new();
     for (index, operation) in scene.paint_operations.animation_operations(0..scene.len()) {
-        let animation_id = match operation {
-            PaintOperationRef::Primitive(primitive) => primitive.animation_id(),
-            PaintOperationRef::StartBlur(capture) => capture.animation_id,
-            PaintOperationRef::StartLayer(_) | PaintOperationRef::EndLayer | PaintOperationRef::EndBlur | PaintOperationRef::DeferredScroll(_) => {
-                None
-            }
-        };
-        if let Some(animation_id) = animation_id {
-            let last = previous.iter().find(|v| v.animation_id == animation_id);
-            let now = current.iter().find(|v| v.animation_id == animation_id);
-            if previous
-                .iter()
-                .filter(|value| value.animation_id == animation_id)
-                .ne(current
-                    .iter()
-                    .filter(|value| value.animation_id == animation_id))
-                && !(previous
-                    .iter()
-                    .filter(|value| value.animation_id == animation_id)
-                    .all(crate::paint::animation_sample_is_identity)
-                    && current
-                        .iter()
-                        .filter(|value| value.animation_id == animation_id)
-                        .all(crate::paint::animation_sample_is_identity))
+        if let Some(animation_id) = operation.animation_id() {
+            let mut before = previous.iter().filter(|value| value.animation_id == animation_id);
+            let mut after = current.iter().filter(|value| value.animation_id == animation_id);
+            let last = before.clone().next();
+            let now = after.clone().next();
+            if before.clone().ne(after.clone())
+                && !(before.all(crate::paint::animation_sample_is_identity)
+                    && after.all(crate::paint::animation_sample_is_identity))
             {
                 // Rectangular ClipReveal changes only the moving-edge strip.
                 // Rounded clips also change coverage near the fixed corners
