@@ -440,7 +440,9 @@ impl SidecarSurface {
                     BindGroupLayoutEntry {
                         binding: 2,
                         binding_type: BindingType::UniformBuffer,
-                        stages: ShaderStages::VERTEX,
+                        // Vertex positions use rect_ndc, and fragment coverage reads
+                        // mask_bounds/mask_radii from the same placement uniform.
+                        stages: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
                     },
                 ],
             })?;
