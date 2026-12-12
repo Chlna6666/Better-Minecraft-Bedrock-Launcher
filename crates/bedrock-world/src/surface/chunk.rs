@@ -476,7 +476,13 @@ pub(crate) fn build_terrain_column_samples(
 ) -> Result<TerrainColumnSamples> {
     let mut columns = TerrainColumnSamples::new();
     let projection = SurfaceProjection::new(subchunks);
-    let (min_y, max_y) = if legacy_terrain.is_some() && subchunks.is_empty() {
+    let (min_y, max_y) = if legacy_terrain.is_none() {
+        let Some((&top, _)) = subchunks.last_key_value() else {
+            return Ok(columns);
+        };
+        let (min_y, max_y) = pos.y_range(version);
+        (min_y, max_y.min(i32::from(top) * 16 + 15))
+    } else if subchunks.is_empty() {
         (0, 127)
     } else {
         pos.y_range(version)
