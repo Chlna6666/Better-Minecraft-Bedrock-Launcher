@@ -2,7 +2,6 @@ use crate::tasks::task_manager::{self, TaskSnapshot};
 use crate::ui::components::dropdown::{Dropdown, DropdownOption};
 use crate::ui::components::icon::themed_icon;
 use crate::ui::components::input::{Input, InputState};
-use crate::ui::components::scroll::ScrollableElement;
 use crate::ui::components::toast;
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
@@ -1150,6 +1149,7 @@ fn open_game_dialog(window: &mut Window, cx: &mut App, dialog: GameDialogState) 
         state.game_dialog = Some(dialog.clone());
         state.game_dialog_input = None;
         state.game_dialog_folder_input = None;
+        state.game_dialog_scroll = ScrollHandle::new();
         state.game_dialog_cdn_loading = false;
         state.game_dialog_cdn_request_id = state.game_dialog_cdn_request_id.wrapping_add(1);
         state.game_dialog_cdn_error = None;
@@ -2074,6 +2074,8 @@ pub(super) fn render_game_dialog(
     i18n: &I18n,
     dialog: GameDialogState,
     folder_name_input: Option<&Entity<InputState>>,
+    scroll_handle: &ScrollHandle,
+    window_height: Pixels,
     cdn_loading: bool,
     cdn_error: Option<SharedString>,
     cdn_results: Vec<GameDialogCdnResult>,
@@ -2248,6 +2250,9 @@ pub(super) fn render_game_dialog(
                     }
                 })
                 .p(px(12.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, {
                     let base = result.base.clone();
@@ -2260,33 +2265,21 @@ pub(super) fn render_game_dialog(
                 .child(
                     div()
                         .flex()
-                        .items_start()
+                        .items_center()
                         .justify_between()
                         .gap(px(12.))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.text_primary)
-                                        .child(result.base.clone()),
-                                )
-                                .children(result.error.clone().map(|error| {
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(colors.text_secondary)
-                                        .child(error)
-                                        .into_any_element()
-                                })),
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.text_primary)
+                                .child(result.base.clone()),
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .px(px(8.))
                                 .py(px(4.))
                                 .rounded(px(crate::ui::theme::tokens::radius::FULL))
@@ -2299,7 +2292,13 @@ pub(super) fn render_game_dialog(
                                 .text_color(badge_color)
                                 .child(badge_text),
                         ),
-                );
+                )
+                .children(result.error.clone().map(|error| {
+                    div()
+                        .text_size(px(12.))
+                        .text_color(colors.text_secondary)
+                        .child(error)
+                }));
 
             if full_width {
                 card.w_full()
@@ -2399,6 +2398,9 @@ pub(super) fn render_game_dialog(
             )
     });
 
+    // Keep a separate, bounded viewport so expanding CDN results can never paint
+    // beneath the footer. A short form still takes only its intrinsic height.
+    let scroll_limit = (window_height - px(208.)).clamp(px(64.), px(306.));
     let body = div()
         .w(px(if dialog.is_gdk { 640. } else { 560. }))
         .max_w(relative(0.92))
@@ -2527,11 +2529,10 @@ pub(super) fn render_game_dialog(
         .child(
             div()
                 .id("game-dialog-main-scroll-area")
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_y_scrollbar()
-                .scrollbar_width(px(6.))
-                .px(px(22.))
+                .flex_none()
+                .max_h(scroll_limit)
+                .relative()
+                .overflow_hidden()
                 .rounded(px(crate::ui::theme::tokens::radius::MD))
                 .border_1()
                 .border_color(Hsla {
@@ -2542,22 +2543,54 @@ pub(super) fn render_game_dialog(
                     a: 0.35,
                     ..colors.surface_hover
                 })
-                .p(px(16.))
-                .flex()
-                .flex_col()
-                .gap(px(14.))
-                .children(folder_name_editor.map(IntoElement::into_any_element))
-                .children(delete_notice)
-                .children(levilamina_panel.map(IntoElement::into_any_element))
-                .children(cdn_panel.map(IntoElement::into_any_element))
-                .children(dialog.local_path.clone().map(|path| {
-                    let local_path_string = path.to_string();
+                .child(
                     div()
-                        .text_size(px(13.))
-                        .text_color(colors.text_secondary)
-                        .child(t!("DownloadPage.local_file", path = &local_path_string))
-                        .into_any_element()
-                })),
+                        .id("game-dialog-scroll-content")
+                        .w_full()
+                        .max_h(scroll_limit)
+                        .overflow_y_scroll()
+                        .scrollbar_width(px(0.))
+                        .track_scroll(scroll_handle)
+                        .px(px(18.))
+                        .pr(px(24.))
+                        .py(px(16.))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .flex_col()
+                                .gap(px(14.))
+                                .children(folder_name_editor.map(IntoElement::into_any_element))
+                                .children(delete_notice)
+                                .children(levilamina_panel.map(IntoElement::into_any_element))
+                                .children(cdn_panel.map(IntoElement::into_any_element))
+                                .children(dialog.local_path.clone().map(|path| {
+                                    let local_path_string = path.to_string();
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(colors.text_secondary)
+                                        .child(t!("DownloadPage.local_file", path = &local_path_string))
+                                        .into_any_element()
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(8.))
+                        .bottom(px(8.))
+                        .right(px(4.))
+                        .child(
+                            crate::ui::components::scroll::Scrollbar::new(
+                                "game-install-dialog-scrollbar",
+                                scroll_handle,
+                                colors,
+                            )
+                            .compact(),
+                        ),
+                ),
         );
 
     let footer = match dialog.kind {

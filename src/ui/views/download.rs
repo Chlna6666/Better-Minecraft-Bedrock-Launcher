@@ -907,6 +907,8 @@ pub fn render_download_overlay(
                         cx.global::<crate::ui::state::i18n::I18n>(),
                         dialog,
                         dialog_folder_input.as_ref(),
+                        &cx.global::<DownloadPageState>().game_dialog_scroll,
+                        window.viewport_size().height,
                         cdn_loading,
                         cdn_error,
                         cdn_results,

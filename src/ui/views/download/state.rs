@@ -246,6 +246,7 @@ pub struct DownloadPageState {
     pub game_dialog: Option<GameDialogState>,
     pub game_dialog_input: Option<Entity<InputState>>,
     pub game_dialog_folder_input: Option<Entity<InputState>>,
+    pub(crate) game_dialog_scroll: ScrollHandle,
     pub game_dialog_cdn_loading: bool,
     pub game_dialog_cdn_request_id: u64,
     pub game_dialog_cdn_error: Option<SharedString>,
@@ -398,6 +399,7 @@ impl Default for DownloadPageState {
             game_dialog: None,
             game_dialog_input: None,
             game_dialog_folder_input: None,
+            game_dialog_scroll: ScrollHandle::new(),
             game_dialog_cdn_loading: false,
             game_dialog_cdn_request_id: 0,
             game_dialog_cdn_error: None,
@@ -628,6 +630,7 @@ impl DownloadPageState {
         self.game_dialog = None;
         self.game_dialog_input = None;
         self.game_dialog_folder_input = None;
+        self.game_dialog_scroll = ScrollHandle::new();
         self.game_dialog_cdn_loading = false;
         self.game_dialog_cdn_request_id = self.game_dialog_cdn_request_id.wrapping_add(1);
         self.game_dialog_cdn_error = None;
