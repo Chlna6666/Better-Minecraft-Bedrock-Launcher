@@ -15,6 +15,9 @@ path = "src/lib.rs"
 # scene renderer using --no-default-features without GPUI or a windowing layer.
 default = ["gpui-sidecar"]
 gpui-sidecar = ["dep:gpui"]
+# Applications use the same nova-gfx-* features for GPUI and their embedded 3D shaders.
+# Standalone consumers keep the platform-wide shader set unless they opt in.
+gpui-shader-backends = ["gpui-sidecar"]
 # Backend selection for the optional GPUI sidecar. Standalone backends are
 # selected by the consumer's native gfx-* crate, not this 3D library.
 nova-gfx-opengl = ["gpui-sidecar", "gpui/nova-gfx-opengl"]

@@ -53,11 +53,14 @@ pub enum BackendSelection {
     /// This is the default. Use it when the crate also gates its runtime code on those
     /// same features, so the generated table and the runtime agree.
     Features,
+    /// As in Features, but also emit empty lookup functions for excluded
+    /// platform backends so shared consumer code can handle their absence.
+    FeaturesWithStubs,
     /// Every backend the target platform supports, regardless of Cargo features.
     ///
     /// Use this when the shaders must work with whichever backend the host application
-    /// selected and the crate's own features do not decide that. Embedding the extra
-    /// artifacts costs a few kilobytes.
+    /// selected and the crate's own features do not decide that. This embeds
+    /// artifacts for every backend on the target.
     Platform,
 }
 
@@ -307,6 +310,20 @@ impl ShaderSet {
 
         for backend in &backends {
             self.emit_backend(&out_dir, *backend, &prepared, &mut generated)?;
+        }
+
+        if self.backend_selection == BackendSelection::FeaturesWithStubs {
+            let mut platform_backends = enabled_backends(&target_os, BackendSelection::Platform);
+            if target_os == "android" {
+                platform_backends.push(Backend::OpenGlEs);
+            }
+            for backend in platform_backends.into_iter().filter(|backend| !backends.contains(backend)) {
+                let name = &self.name;
+                let slug = backend.slug();
+                generated.push_str(&format!(
+                    "/// This build does not embed {slug} shaders.\npub fn {name}_{slug}_shader(_: &str) -> Option<::gfx_core::EmbeddedShader> {{ None }}\n\n",
+                ));
+            }
         }
 
         let table_path = out_dir.join("shaders_bytes.rs");

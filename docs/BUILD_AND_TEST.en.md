@@ -49,7 +49,7 @@ Root package default features:
 default = ["gpui-windows-dx12", "gpui-windows-vulkan", "gpui-opengl"]
 ```
 
-Target-specific gpui dependencies provide the platform baseline: `nova-gfx-dx11` on Windows,
+Target-specific gpui_3d dependencies select the platform baseline and forward it to gpui: `nova-gfx-dx11` on Windows,
 `nova-gfx-vulkan` (plus Wayland/X11) on Linux, and `nova-gfx-metal` on macOS (application support is in the planning and
 technical specification phase and is not yet available).
 
@@ -60,7 +60,7 @@ technical specification phase and is not yet available).
 | macOS | Metal | — | application support planned; technical specification phase |
 
 `--no-default-features` keeps only the target-specific backend (Windows: DX11; Linux: Vulkan);
-the Windows stable and nightly release workflow uses it to ship only DX11. Linux release builds are unchanged.
+the Windows stable and nightly release workflow ships only the DX11 renderer and its 3D shaders. Linux release builds are unchanged.
 Enable other backends explicitly as needed:
 
 ```powershell

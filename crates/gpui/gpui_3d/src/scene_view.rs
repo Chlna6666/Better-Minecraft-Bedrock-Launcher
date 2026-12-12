@@ -917,7 +917,7 @@ mod tests {
     use gfx_core::{BackendKind, ShaderStage};
     use gpui::Bounds;
 
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", any(not(feature = "gpui-shader-backends"), feature = "nova-gfx-dx11")))]
     #[test]
     fn scene_view_dx11_artifacts_are_precompiled_sm5_bytecode() {
         for entry_point in ["vs_main", "fs_main"] {
@@ -930,7 +930,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", any(not(feature = "gpui-shader-backends"), feature = "nova-gfx-dx12")))]
     #[test]
     fn scene_view_dx12_artifacts_are_precompiled_dxbc() {
         assert_eq!(
@@ -949,6 +949,22 @@ mod tests {
                     panic!("{entry_point} must be embedded as DX bytecode, got {other:?}")
                 }
                 None => panic!("missing scene-view DX12 shader {entry_point}"),
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "windows", feature = "gpui-shader-backends"))]
+    #[test]
+    fn scene_view_shader_backends_match_features() {
+        for entry in ["vs_main", "fs_main", "vs_voxel"] {
+            let artifacts = [
+                (super::artifacts::scene_view_dx11_shader(entry), cfg!(feature = "nova-gfx-dx11")),
+                (super::artifacts::scene_view_dx12_shader(entry), cfg!(feature = "nova-gfx-dx12")),
+                (super::artifacts::scene_view_vulkan_shader(entry), cfg!(feature = "nova-gfx-vulkan")),
+                (super::artifacts::scene_view_opengl_shader(entry), cfg!(feature = "nova-gfx-opengl")),
+            ];
+            for (embedded, enabled) in artifacts {
+                assert_eq!(embedded.is_some(), enabled, "{entry}");
             }
         }
     }

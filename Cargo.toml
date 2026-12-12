@@ -52,7 +52,7 @@ libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["e
 gpui = { path = "crates/gpui/gpui", default-features = false, features = ["mimalloc-collect", "nova-gfx"] }
 # BMCBL always requires native 3D editor sidecar integration even if the
 # reusable gpui_3d crate changes its standalone defaults in the future.
-gpui_3d = { path = "crates/gpui/gpui_3d", default-features = false, features = ["gpui-sidecar"] }
+gpui_3d = { path = "crates/gpui/gpui_3d", default-features = false, features = ["gpui-sidecar", "gpui-shader-backends"] }
 gpui_tokio = { path = "crates/gpui/gpui_tokio" }
 gpui-router = { version = "0.5.0", default-features = false, features = ["gpui"] }
 gpui_hooks = { path = "crates/gpui/gpui_hooks" }
@@ -133,22 +133,23 @@ p256 = { version = "0.13.2", features = ["ecdsa"] }
 secrecy = "0.10.3"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
-gpui = { path = "crates/gpui/gpui", default-features = false, features = ["nova-gfx-vulkan", "wayland", "x11"] }
+gpui = { path = "crates/gpui/gpui", default-features = false, features = ["wayland", "x11"] }
+gpui_3d = { path = "crates/gpui/gpui_3d", default-features = false, features = ["nova-gfx-vulkan"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-gpui = { path = "crates/gpui/gpui", default-features = false, features = ["nova-gfx-dx11"] }
+gpui_3d = { path = "crates/gpui/gpui_3d", default-features = false, features = ["nova-gfx-dx11"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui = { path = "crates/gpui/gpui", default-features = false, features = ["nova-gfx-metal"] }
+gpui_3d = { path = "crates/gpui/gpui_3d", default-features = false, features = ["nova-gfx-metal"] }
 
 [features]
 default = ["gpui-windows-dx12", "gpui-windows-vulkan", "gpui-opengl"]
 # 暴露 `bench_support` 入口并启用 criterion；正常构建与发布不启用。
 bench-support = ["dep:criterion"]
-gpui-opengl = ["gpui/nova-gfx-opengl"]
+gpui-opengl = ["gpui_3d/nova-gfx-opengl"]
 hot-reload = ["gpui/hot-reload"]
-gpui-windows-dx12 = ["gpui/nova-gfx-dx12"]
-gpui-windows-vulkan = ["gpui/nova-gfx-vulkan"]
+gpui-windows-dx12 = ["gpui_3d/nova-gfx-dx12"]
+gpui-windows-vulkan = ["gpui_3d/nova-gfx-vulkan"]
 
 [workspace]
 resolver = "3"

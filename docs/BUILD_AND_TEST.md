@@ -48,7 +48,7 @@ pwsh -File scripts/size-report.ps1 -NoBuild
 default = ["gpui-windows-dx12", "gpui-windows-vulkan", "gpui-opengl"]
 ```
 
-target 专属 gpui 依赖负责各平台的基础后端：Windows 为 `nova-gfx-dx11`，Linux 为
+target 专属 gpui_3d 依赖负责各平台的基础后端，并将同一选择转发给 gpui：Windows 为 `nova-gfx-dx11`，Linux 为
 `nova-gfx-vulkan`（同时启用 Wayland/X11），macOS 为 `nova-gfx-metal`（macOS 应用支持处于规划与技术规范设计阶段，尚未提供）。
 
 | 平台 | 本地默认构建包含 | 默认首选后端 | 可选 |
@@ -58,7 +58,7 @@ target 专属 gpui 依赖负责各平台的基础后端：Windows 为 `nova-gfx-
 | macOS | Metal | — | 应用支持处于规划与技术规范设计阶段，尚未提供 |
 
 `--no-default-features` 只保留 target 专属后端（Windows：DX11；Linux：Vulkan），
-Windows 正式版与 Nightly 的发布流程使用此参数，只打包 DX11；Linux 发布流程不变。
+Windows 正式版与 Nightly 的发布流程使用此参数，只打包 DX11 后端及其 3D 着色器；Linux 发布流程不变。
 以下命令可按需启用其他后端：
 
 ```powershell

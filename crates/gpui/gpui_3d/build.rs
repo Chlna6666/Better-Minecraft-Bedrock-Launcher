@@ -79,11 +79,17 @@ fn main() {
         + "\n" + include_str!("src/scene_view/effects/froxel_composite.wgsl");
     #[cfg(feature = "gpui-sidecar")]
     assert!(screen_froxel.contains(FROXEL_FOG) && screen_froxel_ms.contains(FROXEL_FOG));
-    #[allow(unused_mut)] // The pure-engine build has no GPUI shader extension.
+    let backends = if cfg!(feature = "gpui-shader-backends") {
+        BackendSelection::FeaturesWithStubs
+    } else {
+        BackendSelection::Platform
+    };
     let mut shaders = ShaderSet::new("scene_view")
         .dx12_artifact_policy(Dx12ArtifactPolicy::RequireBytecode)
-        .backend_selection(BackendSelection::Platform)
-        .android_gles_artifacts();
+        .backend_selection(backends);
+    if !cfg!(feature = "gpui-shader-backends") || cfg!(feature = "nova-gfx-opengl") {
+        shaders = shaders.android_gles_artifacts();
+    }
     #[cfg(feature = "gpui-sidecar")]
     {
         println!("cargo:rerun-if-changed=src/sampled_table_capacity.rs");
