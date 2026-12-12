@@ -1441,452 +1441,171 @@ impl NovaRenderer {
         #[cfg(target_os = "windows")]
         let backend_submit_started_at = Instant::now(); // Includes encoding/offscreen/Present.
         let backend_scope = phases::enter(Phase::BackendSubmit);
+        // Only the concrete device type varies across these backends.
+        #[cfg(any(
+            all(target_os = "windows", any(feature = "nova-gfx-dx11", feature = "nova-gfx-dx12")),
+            all(feature = "nova-gfx-opengl", any(target_os = "windows", target_os = "linux", target_os = "android")),
+            all(feature = "nova-gfx-vulkan", any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")),
+        ))]
+        macro_rules! submit_frame {
+            ($device:expr) => {{
+                if let Some(timing) = presentation_timing.as_mut() {
+                    timing.command_prepare =
+                        backend_work_started.saturating_duration_since(frame_started);
+                }
+                let upload_started = Instant::now();
+                upload_frame_buffers(
+                    $device,
+                    FrameBufferUpload {
+                        buffers: frame_buffers,
+                        source: &self.frame_upload,
+                        has_compositor_descriptors,
+                        static_uploads,
+                        quad_upload_plan: &quad_upload_plan,
+                        mono_sprite_upload_plan: &mono_sprite_upload_plan,
+                    },
+                )?;
+                let buffer_upload_elapsed = upload_started.elapsed();
+                if let Some(timing) = presentation_timing.as_mut() {
+                    timing.buffer_upload = buffer_upload_elapsed;
+                }
+                let buffer_upload_elapsed_ms = buffer_upload_elapsed.as_millis();
+                let atlas_started = Instant::now();
+                let atlas_stats = upload_pending_atlas(
+                    atlas_upload,
+                    $device,
+                    &mut self.gpu_atlas_textures,
+                    &mut self.scroll_composite_slots,
+                    backend_label,
+                    &atlas_resource_descriptor,
+                )?;
+                let atlas_upload_elapsed = atlas_started.elapsed();
+                if let Some(timing) = presentation_timing.as_mut() {
+                    timing.atlas_upload = atlas_upload_elapsed;
+                }
+                let atlas_upload_elapsed_ms = atlas_upload_elapsed.as_millis();
+                atlas_texture_region_count = atlas_stats.upload_count;
+                atlas_texture_upload_bytes = atlas_stats.uploaded_bytes;
+                record_nova_upload_metrics(mapped_upload_bytes, atlas_stats);
+                let offscreen_started = Instant::now();
+                let extension_submission = execute_frame_graph_offscreen(
+                    $device,
+                    &graph,
+                    self.render_pass,
+                    self.pipelines.filter_render_pass,
+                    depth_attachment,
+                    self.path_texture_view,
+                    self.command_scratch.path_commands(),
+                    &mut path_mask_cpu_elapsed,
+                    &element_blur_layers,
+                    &root_color_layers,
+                    backdrop_blur_source_texture_view,
+                    &backdrop_blur_groups,
+                    render_viewport,
+                    ExtensionSubmission {
+                        registry: &mut self.renderer_registry,
+                        pending: &mut self.pending_submissions,
+                        frame_resource_index: self.current_frame_resource_index,
+                    },
+                )?;
+                backdrop_blur_refreshed = graph.requires(GraphPass::BackdropBlur);
+                element_blur_refreshed = graph.requires(GraphPass::ElementLayers);
+                let offscreen_elapsed = offscreen_started.elapsed();
+                if let Some(timing) = presentation_timing.as_mut() {
+                    timing.offscreen_render = offscreen_elapsed;
+                }
+                let offscreen_elapsed_ms = offscreen_elapsed.as_millis();
+                let present_started = Instant::now();
+                if let Some(timing) = presentation_timing.as_mut() {
+                    timing.frame_prepare_upload =
+                        present_started.saturating_duration_since(frame_started);
+                }
+                let presentation_frame = main_frame(
+                    $device,
+                    MainPresentDescriptor {
+                        extension_submission,
+                        submission_mode,
+                        async_capabilities,
+                        pending_submissions: &mut self.pending_submissions,
+                        frame_resource_index: self.current_frame_resource_index,
+                        swapchain: self.swapchain,
+                        render_pass: self.render_pass,
+                        depth_attachment,
+                        damage: present_damage,
+                    },
+                    self.command_scratch.commands(),
+                )?;
+                if let Some(submission) = presentation_frame
+                    .frame()
+                    .and_then(|frame| frame.submission)
+                {
+                    // The UI consumer is the last user of any old sidecar
+                    // color/depth/placement resources retired this frame.
+                    // Bind their retirement to this real native fence.
+                    self.renderer_registry.gpu_submission_accepted(submission);
+                    if submission_mode == GpuSubmissionMode::Synchronous
+                        || !async_capabilities.async_presentation
+                    {
+                        // submit_present_frame already waited for this
+                        // submission in the synchronous presentation path.
+                        self.renderer_registry.gpu_submission_completed(submission);
+                    }
+                }
+                let did_present = presentation_frame.was_presented();
+                let backend_presentation_timings =
+                    presentation_frame.frame().and_then(|frame| frame.timings);
+                if let Some(timing) = presentation_timing.as_mut() {
+                    timing.backend_present = present_started.elapsed();
+                }
+                let present_elapsed_ms = present_started.elapsed().as_millis();
+                let total_elapsed_ms = frame_started.elapsed().as_millis();
+                if self.diagnostics.should_warn_slow_frame(total_elapsed_ms) {
+                    phases::timed_log!(
+                        warn,
+                        concat!(
+                            "nova-gfx frame stages: backend={} total_ms={} ",
+                            "buffer_upload_ms={} atlas_upload_ms={} offscreen_ms={} extension_prepare_us={} ",
+                            "present_ms={} native_record_us={} native_present_us={} native_signal_us={} native_cleanup_us={} submission_mode={:?} atlas_uploads={} ",
+                            "atlas_bytes={} blur_groups={} element_blur_layers={}"
+                        ),
+                        backend_label,
+                        total_elapsed_ms,
+                        buffer_upload_elapsed_ms,
+                        atlas_upload_elapsed_ms,
+                        offscreen_elapsed_ms,
+                        presentation_timing
+                            .as_ref()
+                            .map_or(0, |timing| timing.renderer_extension_prepare.as_micros()),
+                        present_elapsed_ms,
+                        backend_presentation_timings
+                            .map_or(0, |timing| timing.command_record.as_micros()),
+                        backend_presentation_timings
+                            .map_or(0, |timing| timing.queue_present.as_micros()),
+                        backend_presentation_timings
+                            .map_or(0, |timing| timing.queue_submit.as_micros()),
+                        backend_presentation_timings
+                            .map_or(0, |timing| timing.post_present_cleanup.as_micros()),
+                        submission_mode,
+                        atlas_stats.upload_count,
+                        atlas_stats.uploaded_bytes,
+                        backdrop_blur_groups.len(),
+                        element_blur_layers.len(),
+                    );
+                }
+                Ok((did_present, backend_presentation_timings))
+            }};
+        }
         let render_result: Result<(bool, Option<gfx_core::PresentTimings>)> =
             match &mut *lock_backend(&self.backend) {
                 #[cfg(all(
                     feature = "nova-gfx-opengl",
                     any(target_os = "windows", target_os = "linux", target_os = "android")
                 ))]
-                NovaBackend::OpenGl(device) => {
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.command_prepare =
-                            backend_work_started.saturating_duration_since(frame_started);
-                    }
-                    let upload_started = Instant::now();
-                    upload_frame_buffers(
-                        device,
-                        FrameBufferUpload {
-                            buffers: frame_buffers,
-                            source: &self.frame_upload,
-                            has_compositor_descriptors,
-                            static_uploads,
-                            quad_upload_plan: &quad_upload_plan,
-                            mono_sprite_upload_plan: &mono_sprite_upload_plan,
-                        },
-                    )?;
-                    let buffer_upload_elapsed = upload_started.elapsed();
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.buffer_upload = buffer_upload_elapsed;
-                    }
-                    let buffer_upload_elapsed_ms = buffer_upload_elapsed.as_millis();
-                    let atlas_started = Instant::now();
-                    let atlas_stats = upload_pending_atlas(
-                        atlas_upload,
-                        device,
-                        &mut self.gpu_atlas_textures,
-                        &mut self.scroll_composite_slots,
-                        backend_label,
-                        &atlas_resource_descriptor,
-                    )?;
-                    let atlas_upload_elapsed = atlas_started.elapsed();
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.atlas_upload = atlas_upload_elapsed;
-                    }
-                    let atlas_upload_elapsed_ms = atlas_upload_elapsed.as_millis();
-                    atlas_texture_region_count = atlas_stats.upload_count;
-                    atlas_texture_upload_bytes = atlas_stats.uploaded_bytes;
-                    record_nova_upload_metrics(mapped_upload_bytes, atlas_stats);
-                    let offscreen_started = Instant::now();
-                    let extension_submission = execute_frame_graph_offscreen(
-                        device,
-                        &graph,
-                        self.render_pass,
-                        self.pipelines.filter_render_pass,
-                        depth_attachment,
-                        self.path_texture_view,
-                        self.command_scratch.path_commands(),
-                        &mut path_mask_cpu_elapsed,
-                        &element_blur_layers,
-                        &root_color_layers,
-                        backdrop_blur_source_texture_view,
-                        &backdrop_blur_groups,
-                        render_viewport,
-                        ExtensionSubmission {
-                            registry: &mut self.renderer_registry,
-                            pending: &mut self.pending_submissions,
-                            frame_resource_index: self.current_frame_resource_index,
-                        },
-                    )?;
-                    backdrop_blur_refreshed = graph.requires(GraphPass::BackdropBlur);
-                    element_blur_refreshed = graph.requires(GraphPass::ElementLayers);
-                    let offscreen_elapsed = offscreen_started.elapsed();
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.offscreen_render = offscreen_elapsed;
-                    }
-                    let offscreen_elapsed_ms = offscreen_elapsed.as_millis();
-                    let present_started = Instant::now();
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.frame_prepare_upload =
-                            present_started.saturating_duration_since(frame_started);
-                    }
-                    let presentation_frame = main_frame(
-                        device,
-                        MainPresentDescriptor {
-                            extension_submission,
-                            submission_mode,
-                            async_capabilities,
-                            pending_submissions: &mut self.pending_submissions,
-                            frame_resource_index: self.current_frame_resource_index,
-                            swapchain: self.swapchain,
-                            render_pass: self.render_pass,
-                            depth_attachment,
-                            damage: present_damage,
-                        },
-                        self.command_scratch.commands(),
-                    )?;
-                    if let Some(submission) = presentation_frame
-                        .frame()
-                        .and_then(|frame| frame.submission)
-                    {
-                        // The UI consumer is the last user of any old sidecar
-                        // color/depth/placement resources retired this frame.
-                        // Bind their retirement to this real native fence.
-                        self.renderer_registry.gpu_submission_accepted(submission);
-                        if submission_mode == GpuSubmissionMode::Synchronous
-                            || !async_capabilities.async_presentation
-                        {
-                            // submit_present_frame already waited for this
-                            // submission in the synchronous presentation path.
-                            self.renderer_registry.gpu_submission_completed(submission);
-                        }
-                    }
-                    let did_present = presentation_frame.was_presented();
-                    let backend_presentation_timings =
-                        presentation_frame.frame().and_then(|frame| frame.timings);
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.backend_present = present_started.elapsed();
-                    }
-                    let present_elapsed_ms = present_started.elapsed().as_millis();
-                    let total_elapsed_ms = frame_started.elapsed().as_millis();
-                    if self.diagnostics.should_warn_slow_frame(total_elapsed_ms) {
-                        phases::timed_log!(
-                            warn,
-                            concat!(
-                                "nova-gfx frame stages: backend={} total_ms={} ",
-                                "buffer_upload_ms={} atlas_upload_ms={} offscreen_ms={} extension_prepare_us={} ",
-                                "present_ms={} native_record_us={} native_present_us={} native_signal_us={} native_cleanup_us={} submission_mode={:?} atlas_uploads={} ",
-                                "atlas_bytes={} blur_groups={} element_blur_layers={}"
-                            ),
-                            backend_label,
-                            total_elapsed_ms,
-                            buffer_upload_elapsed_ms,
-                            atlas_upload_elapsed_ms,
-                            offscreen_elapsed_ms,
-                            presentation_timing
-                                .as_ref()
-                                .map_or(0, |timing| timing.renderer_extension_prepare.as_micros()),
-                            present_elapsed_ms,
-                            backend_presentation_timings
-                                .map_or(0, |timing| timing.command_record.as_micros()),
-                            backend_presentation_timings
-                                .map_or(0, |timing| timing.queue_present.as_micros()),
-                            backend_presentation_timings
-                                .map_or(0, |timing| timing.queue_submit.as_micros()),
-                            backend_presentation_timings
-                                .map_or(0, |timing| timing.post_present_cleanup.as_micros()),
-                            submission_mode,
-                            atlas_stats.upload_count,
-                            atlas_stats.uploaded_bytes,
-                            backdrop_blur_groups.len(),
-                            element_blur_layers.len(),
-                        );
-                    }
-                    Ok((did_present, backend_presentation_timings))
-                }
+                NovaBackend::OpenGl(device) => submit_frame!(device),
                 #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
-                NovaBackend::Dx11(device) => {
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.command_prepare =
-                            backend_work_started.saturating_duration_since(frame_started);
-                    }
-                    let upload_started = Instant::now();
-                    upload_frame_buffers(
-                        device,
-                        FrameBufferUpload {
-                            buffers: frame_buffers,
-                            source: &self.frame_upload,
-                            has_compositor_descriptors,
-                            static_uploads,
-                            quad_upload_plan: &quad_upload_plan,
-                            mono_sprite_upload_plan: &mono_sprite_upload_plan,
-                        },
-                    )?;
-                    let buffer_upload_elapsed = upload_started.elapsed();
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.buffer_upload = buffer_upload_elapsed;
-                    }
-                    let buffer_upload_elapsed_ms = buffer_upload_elapsed.as_millis();
-                    let atlas_started = Instant::now();
-                    let atlas_stats = upload_pending_atlas(
-                        atlas_upload,
-                        device,
-                        &mut self.gpu_atlas_textures,
-                        &mut self.scroll_composite_slots,
-                        backend_label,
-                        &atlas_resource_descriptor,
-                    )?;
-                    let atlas_upload_elapsed = atlas_started.elapsed();
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.atlas_upload = atlas_upload_elapsed;
-                    }
-                    let atlas_upload_elapsed_ms = atlas_upload_elapsed.as_millis();
-                    atlas_texture_region_count = atlas_stats.upload_count;
-                    atlas_texture_upload_bytes = atlas_stats.uploaded_bytes;
-                    record_nova_upload_metrics(mapped_upload_bytes, atlas_stats);
-                    let offscreen_started = Instant::now();
-                    let extension_submission = execute_frame_graph_offscreen(
-                        device,
-                        &graph,
-                        self.render_pass,
-                        self.pipelines.filter_render_pass,
-                        depth_attachment,
-                        self.path_texture_view,
-                        self.command_scratch.path_commands(),
-                        &mut path_mask_cpu_elapsed,
-                        &element_blur_layers,
-                        &root_color_layers,
-                        backdrop_blur_source_texture_view,
-                        &backdrop_blur_groups,
-                        render_viewport,
-                        ExtensionSubmission {
-                            registry: &mut self.renderer_registry,
-                            pending: &mut self.pending_submissions,
-                            frame_resource_index: self.current_frame_resource_index,
-                        },
-                    )?;
-                    backdrop_blur_refreshed = graph.requires(GraphPass::BackdropBlur);
-                    element_blur_refreshed = graph.requires(GraphPass::ElementLayers);
-                    let offscreen_elapsed = offscreen_started.elapsed();
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.offscreen_render = offscreen_elapsed;
-                    }
-                    let offscreen_elapsed_ms = offscreen_elapsed.as_millis();
-                    let present_started = Instant::now();
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.frame_prepare_upload =
-                            present_started.saturating_duration_since(frame_started);
-                    }
-                    let presentation_frame = main_frame(
-                        device,
-                        MainPresentDescriptor {
-                            extension_submission,
-                            submission_mode,
-                            async_capabilities,
-                            pending_submissions: &mut self.pending_submissions,
-                            frame_resource_index: self.current_frame_resource_index,
-                            swapchain: self.swapchain,
-                            render_pass: self.render_pass,
-                            depth_attachment,
-                            damage: present_damage,
-                        },
-                        self.command_scratch.commands(),
-                    )?;
-                    if let Some(submission) = presentation_frame
-                        .frame()
-                        .and_then(|frame| frame.submission)
-                    {
-                        // The UI consumer is the last user of any old sidecar
-                        // color/depth/placement resources retired this frame.
-                        // Bind their retirement to this real native fence.
-                        self.renderer_registry.gpu_submission_accepted(submission);
-                        if submission_mode == GpuSubmissionMode::Synchronous
-                            || !async_capabilities.async_presentation
-                        {
-                            // submit_present_frame already waited for this
-                            // submission in the synchronous presentation path.
-                            self.renderer_registry.gpu_submission_completed(submission);
-                        }
-                    }
-                    let did_present = presentation_frame.was_presented();
-                    let backend_presentation_timings =
-                        presentation_frame.frame().and_then(|frame| frame.timings);
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.backend_present = present_started.elapsed();
-                    }
-                    let present_elapsed_ms = present_started.elapsed().as_millis();
-                    let total_elapsed_ms = frame_started.elapsed().as_millis();
-                    if self.diagnostics.should_warn_slow_frame(total_elapsed_ms) {
-                        phases::timed_log!(
-                            warn,
-                            concat!(
-                                "nova-gfx frame stages: backend={} total_ms={} ",
-                                "buffer_upload_ms={} atlas_upload_ms={} offscreen_ms={} extension_prepare_us={} ",
-                                "present_ms={} native_record_us={} native_present_us={} native_signal_us={} native_cleanup_us={} submission_mode={:?} atlas_uploads={} ",
-                                "atlas_bytes={} blur_groups={} element_blur_layers={}"
-                            ),
-                            backend_label,
-                            total_elapsed_ms,
-                            buffer_upload_elapsed_ms,
-                            atlas_upload_elapsed_ms,
-                            offscreen_elapsed_ms,
-                            presentation_timing
-                                .as_ref()
-                                .map_or(0, |timing| timing.renderer_extension_prepare.as_micros()),
-                            present_elapsed_ms,
-                            backend_presentation_timings
-                                .map_or(0, |timing| timing.command_record.as_micros()),
-                            backend_presentation_timings
-                                .map_or(0, |timing| timing.queue_present.as_micros()),
-                            backend_presentation_timings
-                                .map_or(0, |timing| timing.queue_submit.as_micros()),
-                            backend_presentation_timings
-                                .map_or(0, |timing| timing.post_present_cleanup.as_micros()),
-                            submission_mode,
-                            atlas_stats.upload_count,
-                            atlas_stats.uploaded_bytes,
-                            backdrop_blur_groups.len(),
-                            element_blur_layers.len(),
-                        );
-                    }
-                    Ok((did_present, backend_presentation_timings))
-                }
+                NovaBackend::Dx11(device) => submit_frame!(device),
                 #[cfg(all(feature = "nova-gfx-dx12", target_os = "windows"))]
-                NovaBackend::Dx12(device) => {
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.command_prepare =
-                            backend_work_started.saturating_duration_since(frame_started);
-                    }
-                    let upload_started = Instant::now();
-                    upload_frame_buffers(
-                        device,
-                        FrameBufferUpload {
-                            buffers: frame_buffers,
-                            source: &self.frame_upload,
-                            has_compositor_descriptors,
-                            static_uploads,
-                            quad_upload_plan: &quad_upload_plan,
-                            mono_sprite_upload_plan: &mono_sprite_upload_plan,
-                        },
-                    )?;
-                    let buffer_upload_elapsed = upload_started.elapsed();
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.buffer_upload = buffer_upload_elapsed;
-                    }
-                    let buffer_upload_elapsed_ms = buffer_upload_elapsed.as_millis();
-                    let atlas_started = Instant::now();
-                    let atlas_stats = upload_pending_atlas(
-                        atlas_upload,
-                        device,
-                        &mut self.gpu_atlas_textures,
-                        &mut self.scroll_composite_slots,
-                        backend_label,
-                        &atlas_resource_descriptor,
-                    )?;
-                    let atlas_upload_elapsed = atlas_started.elapsed();
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.atlas_upload = atlas_upload_elapsed;
-                    }
-                    let atlas_upload_elapsed_ms = atlas_upload_elapsed.as_millis();
-                    atlas_texture_region_count = atlas_stats.upload_count;
-                    atlas_texture_upload_bytes = atlas_stats.uploaded_bytes;
-                    record_nova_upload_metrics(mapped_upload_bytes, atlas_stats);
-                    let offscreen_started = Instant::now();
-                    let extension_submission = execute_frame_graph_offscreen(
-                        device,
-                        &graph,
-                        self.render_pass,
-                        self.pipelines.filter_render_pass,
-                        depth_attachment,
-                        self.path_texture_view,
-                        self.command_scratch.path_commands(),
-                        &mut path_mask_cpu_elapsed,
-                        &element_blur_layers,
-                        &root_color_layers,
-                        backdrop_blur_source_texture_view,
-                        &backdrop_blur_groups,
-                        render_viewport,
-                        ExtensionSubmission {
-                            registry: &mut self.renderer_registry,
-                            pending: &mut self.pending_submissions,
-                            frame_resource_index: self.current_frame_resource_index,
-                        },
-                    )?;
-                    backdrop_blur_refreshed = graph.requires(GraphPass::BackdropBlur);
-                    element_blur_refreshed = graph.requires(GraphPass::ElementLayers);
-                    let offscreen_elapsed = offscreen_started.elapsed();
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.offscreen_render = offscreen_elapsed;
-                    }
-                    let offscreen_elapsed_ms = offscreen_elapsed.as_millis();
-                    let present_started = Instant::now();
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.frame_prepare_upload =
-                            present_started.saturating_duration_since(frame_started);
-                    }
-                    let presentation_frame = main_frame(
-                        device,
-                        MainPresentDescriptor {
-                            extension_submission,
-                            submission_mode,
-                            async_capabilities,
-                            pending_submissions: &mut self.pending_submissions,
-                            frame_resource_index: self.current_frame_resource_index,
-                            swapchain: self.swapchain,
-                            render_pass: self.render_pass,
-                            depth_attachment,
-                            damage: present_damage,
-                        },
-                        self.command_scratch.commands(),
-                    )?;
-                    if let Some(submission) = presentation_frame
-                        .frame()
-                        .and_then(|frame| frame.submission)
-                    {
-                        // The UI consumer is the last user of any old sidecar
-                        // color/depth/placement resources retired this frame.
-                        // Bind their retirement to this real native fence.
-                        self.renderer_registry.gpu_submission_accepted(submission);
-                        if submission_mode == GpuSubmissionMode::Synchronous
-                            || !async_capabilities.async_presentation
-                        {
-                            // submit_present_frame already waited for this
-                            // submission in the synchronous presentation path.
-                            self.renderer_registry.gpu_submission_completed(submission);
-                        }
-                    }
-                    let did_present = presentation_frame.was_presented();
-                    let backend_presentation_timings =
-                        presentation_frame.frame().and_then(|frame| frame.timings);
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.backend_present = present_started.elapsed();
-                    }
-                    let present_elapsed_ms = present_started.elapsed().as_millis();
-                    let total_elapsed_ms = frame_started.elapsed().as_millis();
-                    if self.diagnostics.should_warn_slow_frame(total_elapsed_ms) {
-                        phases::timed_log!(
-                            warn,
-                            concat!(
-                                "nova-gfx frame stages: backend={} total_ms={} ",
-                                "buffer_upload_ms={} atlas_upload_ms={} offscreen_ms={} extension_prepare_us={} ",
-                                "present_ms={} native_record_us={} native_present_us={} native_signal_us={} native_cleanup_us={} submission_mode={:?} atlas_uploads={} ",
-                                "atlas_bytes={} blur_groups={} element_blur_layers={}"
-                            ),
-                            backend_label,
-                            total_elapsed_ms,
-                            buffer_upload_elapsed_ms,
-                            atlas_upload_elapsed_ms,
-                            offscreen_elapsed_ms,
-                            presentation_timing
-                                .as_ref()
-                                .map_or(0, |timing| timing.renderer_extension_prepare.as_micros()),
-                            present_elapsed_ms,
-                            backend_presentation_timings
-                                .map_or(0, |timing| timing.command_record.as_micros()),
-                            backend_presentation_timings
-                                .map_or(0, |timing| timing.queue_present.as_micros()),
-                            backend_presentation_timings
-                                .map_or(0, |timing| timing.queue_submit.as_micros()),
-                            backend_presentation_timings
-                                .map_or(0, |timing| timing.post_present_cleanup.as_micros()),
-                            submission_mode,
-                            atlas_stats.upload_count,
-                            atlas_stats.uploaded_bytes,
-                            backdrop_blur_groups.len(),
-                            element_blur_layers.len(),
-                        );
-                    }
-                    Ok((did_present, backend_presentation_timings))
-                }
+                NovaBackend::Dx12(device) => submit_frame!(device),
                 #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]
                 NovaBackend::Metal(device) => {
                     if let Some(timing) = presentation_timing.as_mut() {
@@ -1985,152 +1704,7 @@ impl NovaRenderer {
                     feature = "nova-gfx-vulkan",
                     any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
                 ))]
-                NovaBackend::Vulkan(device) => {
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.command_prepare =
-                            backend_work_started.saturating_duration_since(frame_started);
-                    }
-                    let upload_started = Instant::now();
-                    upload_frame_buffers(
-                        device,
-                        FrameBufferUpload {
-                            buffers: frame_buffers,
-                            source: &self.frame_upload,
-                            has_compositor_descriptors,
-                            static_uploads,
-                            quad_upload_plan: &quad_upload_plan,
-                            mono_sprite_upload_plan: &mono_sprite_upload_plan,
-                        },
-                    )?;
-                    let buffer_upload_elapsed = upload_started.elapsed();
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.buffer_upload = buffer_upload_elapsed;
-                    }
-                    let buffer_upload_elapsed_ms = buffer_upload_elapsed.as_millis();
-                    let atlas_started = Instant::now();
-                    let atlas_stats = upload_pending_atlas(
-                        atlas_upload,
-                        device,
-                        &mut self.gpu_atlas_textures,
-                        &mut self.scroll_composite_slots,
-                        backend_label,
-                        &atlas_resource_descriptor,
-                    )?;
-                    let atlas_upload_elapsed = atlas_started.elapsed();
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.atlas_upload = atlas_upload_elapsed;
-                    }
-                    let atlas_upload_elapsed_ms = atlas_upload_elapsed.as_millis();
-                    atlas_texture_region_count = atlas_stats.upload_count;
-                    atlas_texture_upload_bytes = atlas_stats.uploaded_bytes;
-                    record_nova_upload_metrics(mapped_upload_bytes, atlas_stats);
-                    let offscreen_started = Instant::now();
-                    let extension_submission = execute_frame_graph_offscreen(
-                        device,
-                        &graph,
-                        self.render_pass,
-                        self.pipelines.filter_render_pass,
-                        depth_attachment,
-                        self.path_texture_view,
-                        self.command_scratch.path_commands(),
-                        &mut path_mask_cpu_elapsed,
-                        &element_blur_layers,
-                        &root_color_layers,
-                        backdrop_blur_source_texture_view,
-                        &backdrop_blur_groups,
-                        render_viewport,
-                        ExtensionSubmission {
-                            registry: &mut self.renderer_registry,
-                            pending: &mut self.pending_submissions,
-                            frame_resource_index: self.current_frame_resource_index,
-                        },
-                    )?;
-                    backdrop_blur_refreshed = graph.requires(GraphPass::BackdropBlur);
-                    element_blur_refreshed = graph.requires(GraphPass::ElementLayers);
-                    let offscreen_elapsed = offscreen_started.elapsed();
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.offscreen_render = offscreen_elapsed;
-                    }
-                    let offscreen_elapsed_ms = offscreen_elapsed.as_millis();
-                    let present_started = Instant::now();
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.frame_prepare_upload =
-                            present_started.saturating_duration_since(frame_started);
-                    }
-                    let presentation_frame = main_frame(
-                        device,
-                        MainPresentDescriptor {
-                            extension_submission,
-                            submission_mode,
-                            async_capabilities,
-                            pending_submissions: &mut self.pending_submissions,
-                            frame_resource_index: self.current_frame_resource_index,
-                            swapchain: self.swapchain,
-                            render_pass: self.render_pass,
-                            depth_attachment,
-                            damage: present_damage,
-                        },
-                        self.command_scratch.commands(),
-                    )?;
-                    if let Some(submission) = presentation_frame
-                        .frame()
-                        .and_then(|frame| frame.submission)
-                    {
-                        // The UI consumer is the last user of any old sidecar
-                        // color/depth/placement resources retired this frame.
-                        // Bind their retirement to this real native fence.
-                        self.renderer_registry.gpu_submission_accepted(submission);
-                        if submission_mode == GpuSubmissionMode::Synchronous
-                            || !async_capabilities.async_presentation
-                        {
-                            // submit_present_frame already waited for this
-                            // submission in the synchronous presentation path.
-                            self.renderer_registry.gpu_submission_completed(submission);
-                        }
-                    }
-                    let did_present = presentation_frame.was_presented();
-                    let backend_presentation_timings =
-                        presentation_frame.frame().and_then(|frame| frame.timings);
-                    if let Some(timing) = presentation_timing.as_mut() {
-                        timing.backend_present = present_started.elapsed();
-                    }
-                    let present_elapsed_ms = present_started.elapsed().as_millis();
-                    let total_elapsed_ms = frame_started.elapsed().as_millis();
-                    if self.diagnostics.should_warn_slow_frame(total_elapsed_ms) {
-                        phases::timed_log!(
-                            warn,
-                            concat!(
-                                "nova-gfx frame stages: backend={} total_ms={} ",
-                                "buffer_upload_ms={} atlas_upload_ms={} offscreen_ms={} extension_prepare_us={} ",
-                                "present_ms={} native_record_us={} native_present_us={} native_signal_us={} native_cleanup_us={} submission_mode={:?} atlas_uploads={} ",
-                                "atlas_bytes={} blur_groups={} element_blur_layers={}"
-                            ),
-                            backend_label,
-                            total_elapsed_ms,
-                            buffer_upload_elapsed_ms,
-                            atlas_upload_elapsed_ms,
-                            offscreen_elapsed_ms,
-                            presentation_timing
-                                .as_ref()
-                                .map_or(0, |timing| timing.renderer_extension_prepare.as_micros()),
-                            present_elapsed_ms,
-                            backend_presentation_timings
-                                .map_or(0, |timing| timing.command_record.as_micros()),
-                            backend_presentation_timings
-                                .map_or(0, |timing| timing.queue_present.as_micros()),
-                            backend_presentation_timings
-                                .map_or(0, |timing| timing.queue_submit.as_micros()),
-                            backend_presentation_timings
-                                .map_or(0, |timing| timing.post_present_cleanup.as_micros()),
-                            submission_mode,
-                            atlas_stats.upload_count,
-                            atlas_stats.uploaded_bytes,
-                            backdrop_blur_groups.len(),
-                            element_blur_layers.len(),
-                        );
-                    }
-                    Ok((did_present, backend_presentation_timings))
-                }
+                NovaBackend::Vulkan(device) => submit_frame!(device),
                 #[cfg(not(any(
                     all(
                         feature = "nova-gfx-opengl",
