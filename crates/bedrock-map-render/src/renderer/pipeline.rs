@@ -39,7 +39,7 @@ use crate::cache::{
 };
 use super::gpu::{GpuProcessResult, GpuRenderContext};
 use super::shading::{
-    TerrainGradientAlgorithm, TerrainShadingMode, directional_drop_shadow_multiplier, illumination,
+    TerrainGradientAlgorithm, TerrainLight, TerrainShadingMode, directional_drop_shadow_multiplier,
     terrain_gradient,
 };
 use crate::error::{BedrockRenderError, Result};
@@ -2692,21 +2692,6 @@ pub struct RenderGpuDiagnostics {
     pub buffer_reuses: usize,
 }
 
-struct PreparedTileCompose {
-    colors: Vec<u32>,
-    heights: Vec<i32>,
-    water_depths: Vec<u32>,
-    atlas_enabled: bool,
-    block_heights: Vec<i32>,
-    block_aux: Vec<u32>,
-    block_height_grid_width: u32,
-    block_height_grid_height: u32,
-    block_height_grid_padding: u32,
-    block_volume_enabled: bool,
-    diagnostics: RenderDiagnostics,
-    shading_enabled: bool,
-}
-
 impl TileComposeStats {
     fn cpu() -> Self {
         Self {
@@ -3137,14 +3122,10 @@ impl DepthPlane {
 }
 
 impl RegionBake {
+    #[cfg(test)]
     fn color_at_chunk_local(&self, chunk: ChunkPos, local_x: u8, local_z: u8) -> Option<RgbaColor> {
         let (pixel_x, pixel_z) = self.region_pixel(chunk, local_x, local_z)?;
         self.color_at_region_pixel(pixel_x, pixel_z)
-    }
-
-    fn height_at_chunk_local(&self, chunk: ChunkPos, local_x: u8, local_z: u8) -> Option<i16> {
-        let (pixel_x, pixel_z) = self.region_pixel(chunk, local_x, local_z)?;
-        self.height_at_region_pixel(pixel_x, pixel_z)
     }
 
     fn region_pixel(&self, chunk: ChunkPos, local_x: u8, local_z: u8) -> Option<(u32, u32)> {
@@ -7095,14 +7076,14 @@ where
     ) -> Result<(TileImage, TileComposeStats)> {
         validate_job(&job)?;
         check_cancelled(options)?;
-        let pixel_count = usize::try_from(job.tile_size)
-            .ok()
-            .and_then(|size| size.checked_mul(size))
-            .ok_or_else(|| {
-                BedrockRenderError::Validation("tile pixel count overflow".to_string())
-            })?;
-        let (mut rgba, diagnostics) =
-            compose_region_tile_cpu(self, &job, options, regions, pixel_count)?;
+        let mut diagnostics = RenderDiagnostics::default();
+        let mut rgba = compose_tile(
+            &self.palette,
+            &job,
+            options,
+            TileSource::Regions(regions, options.region_layout),
+            &mut diagnostics,
+        )?;
         let mut stats = TileComposeStats::cpu();
         stats.tile_missing_region_samples = diagnostics.missing_chunks;
         if let Some(sink) = &options.diagnostics {
@@ -7117,7 +7098,7 @@ where
             if processed.diagnostics.tiles == 0 {
                 stats.gpu.add(processed.diagnostics);
             } else {
-                rgba = processed.rgba;
+                rgba = processed.rgba.into();
                 stats = TileComposeStats::gpu(processed.diagnostics);
             }
         }
@@ -7134,7 +7115,7 @@ where
                 coord: job.coord,
                 width: job.tile_size,
                 height: job.tile_size,
-                rgba: Arc::<[u8]>::from(rgba),
+                rgba,
                 pixel_format: options.pixel_format,
                 encoded,
             },
@@ -7258,19 +7239,12 @@ where
     ) -> Result<TileImage> {
         validate_job(&job)?;
         check_cancelled(options)?;
-        let pixel_count = usize::try_from(job.tile_size)
-            .ok()
-            .and_then(|size| size.checked_mul(size))
-            .ok_or_else(|| {
-                BedrockRenderError::Validation("tile pixel count overflow".to_string())
-            })?;
-        let rgba = compose_tile_from_chunk_bakes_cpu(
-            self,
+        let rgba = compose_tile(
+            &self.palette,
             &job,
             options,
-            bakes,
+            TileSource::Chunks(bakes),
             &mut diagnostics,
-            pixel_count,
         )?;
         if let Some(sink) = &options.diagnostics {
             sink.emit(diagnostics);
@@ -7286,7 +7260,7 @@ where
             coord: job.coord,
             width: job.tile_size,
             height: job.tile_size,
-            rgba: Arc::<[u8]>::from(rgba),
+            rgba,
             pixel_format: options.pixel_format,
             encoded,
         })
@@ -7896,489 +7870,365 @@ impl ChunkBakeContext<'_> {
     }
 }
 
-fn compose_region_tile_cpu<S>(
-    renderer: &MapRenderer<S>,
-    job: &RenderJob,
-    options: &RenderOptions,
-    regions: &RegionBakeMap,
-    pixel_count: usize,
-) -> Result<(Vec<u8>, RenderDiagnostics)>
-where
-    S: StorageBackend,
-{
-    if options.simd == RenderSimdPolicy::Auto
-        && !surface_shading_enabled_for(job.mode, options.surface)
-        && !atlas_enabled_for(job.mode, options.surface, job)
-        && !block_volume_enabled_for(job.mode, options.surface, job)
-    {
-        let mut diagnostics = RenderDiagnostics::default();
-        let mut colors = Vec::with_capacity(pixel_count);
-        let mut pixel_index = 0usize;
-        for pixel_z in 0..job.tile_size {
-            for pixel_x in 0..job.tile_size {
-                if (pixel_count > 4096) && pixel_index.is_multiple_of(4096) {
-                    check_cancelled(options)?;
-                }
-                let color = region_tile_pixel_color(
-                    &renderer.palette,
-                    job,
-                    options,
-                    regions,
-                    pixel_x,
-                    pixel_z,
-                    &mut diagnostics,
-                )?;
-                colors.push(pack_rgba_color(color));
-                pixel_index += 1;
-            }
-        }
-        return Ok((
-            pack_color_words(&colors, options.pixel_format, options.simd),
-            diagnostics,
-        ));
-    }
-    if block_volume_enabled_for(job.mode, options.surface, job)
-        || atlas_enabled_for(job.mode, options.surface, job)
-    {
-        let prepared = prepare_region_tile_compose(
-            renderer.palette.missing_chunk_color(),
-            job,
-            options,
-            regions,
-        )?;
-        return Ok((
-            compose_region_tile_from_prepared(
-                &renderer.palette,
-                &prepared,
-                job,
-                options.surface,
-                options.pixel_format,
-                options.simd,
-            ),
-            prepared.diagnostics,
-        ));
-    }
-    let mut diagnostics = RenderDiagnostics::default();
-    let mut colors =
-        (options.simd == RenderSimdPolicy::Auto).then(|| Vec::with_capacity(pixel_count));
-    let mut pixels =
-        (options.simd == RenderSimdPolicy::Scalar).then(|| vec![0; pixel_count.saturating_mul(4)]);
-    let mut pixel_index = 0usize;
-    for pixel_z in 0..job.tile_size {
-        for pixel_x in 0..job.tile_size {
-            if (pixel_count > 4096) && pixel_index.is_multiple_of(4096) {
-                check_cancelled(options)?;
-            }
-            let color = region_tile_pixel_color(
-                &renderer.palette,
-                job,
-                options,
-                regions,
-                pixel_x,
-                pixel_z,
-                &mut diagnostics,
-            )?;
-            if let Some(colors) = colors.as_mut() {
-                colors.push(pack_rgba_color(color));
-            } else if let Some(pixels) = pixels.as_mut() {
-                write_pixel(pixels, pixel_index, color, options.pixel_format);
-            }
-            pixel_index += 1;
-        }
-    }
-    let pixels = match (colors, pixels) {
-        (Some(colors), None) => pack_color_words(&colors, options.pixel_format, options.simd),
-        (None, Some(pixels)) => pixels,
-        _ => {
-            return Err(BedrockRenderError::Validation(
-                "render SIMD output buffers must be mutually exclusive".to_string(),
-            ));
-        }
-    };
-    Ok((pixels, diagnostics))
+enum TileSource<'a> {
+    Regions(&'a RegionBakeMap, RegionLayout),
+    Chunks(&'a BTreeMap<ChunkPos, ChunkBake>),
 }
 
-fn compose_tile_from_chunk_bakes_cpu<S>(
-    renderer: &MapRenderer<S>,
-    job: &RenderJob,
-    options: &RenderOptions,
-    bakes: &BTreeMap<ChunkPos, ChunkBake>,
+#[derive(Clone, Copy, Default)]
+struct BlockSample {
+    color: Option<RgbaColor>,
+    height: Option<i16>,
+    aux: u32,
+}
+
+impl BlockSample {
+    #[inline]
+    fn region(region: &RegionBake, x: u32, z: u32, atlas: bool) -> Self {
+        Self {
+            color: region.color_at_region_pixel(x, z),
+            height: region.height_at_region_pixel(x, z),
+            aux: if atlas {
+                region.atlas_aux_at_region_pixel(x, z)
+            } else {
+                u32::from(region.water_depth_at_region_pixel(x, z))
+            },
+        }
+    }
+}
+
+impl TileSource<'_> {
+    fn sample(&self, job: &RenderJob, x: i32, z: i32, atlas: bool) -> Option<BlockSample> {
+        let block = BlockPos { x, y: 0, z };
+        let pos = block.to_chunk_pos(job.coord.dimension);
+        let (x, _, z) = block.in_chunk_offset();
+        match self {
+            Self::Regions(regions, layout) => {
+                let region = regions.get(&region_key_for_chunk(pos, *layout, job.mode))?;
+                let (x, z) = region.region_pixel(pos, x, z)?;
+                Some(BlockSample::region(region, x, z, atlas))
+            }
+            Self::Chunks(chunks) => {
+                let bake = chunks.get(&pos).filter(|b| b.mode == job.mode)?;
+                let (x, z) = (u32::from(x), u32::from(z));
+                Some(BlockSample {
+                    color: chunk_bake_color(bake, x, z),
+                    height: chunk_bake_relief_height(bake, x, z),
+                    aux: if atlas {
+                        chunk_bake_atlas_aux(bake, x, z)
+                    } else {
+                        u32::from(chunk_bake_water_depth(bake, x, z))
+                    },
+                })
+            }
+        }
+    }
+
+    fn contiguous_region(
+        &self,
+        job: &RenderJob,
+        start: (i32, i32),
+        end: (i32, i32),
+        width: u32,
+    ) -> Option<(&RegionBake, u32, u32)> {
+        let Self::Regions(regions, layout) = self else {
+            return None;
+        };
+        let block = BlockPos {
+            x: start.0,
+            y: 0,
+            z: start.1,
+        };
+        let first = block.to_chunk_pos(job.coord.dimension);
+        let last = BlockPos {
+            x: end.0,
+            y: 0,
+            z: end.1,
+        }
+        .to_chunk_pos(job.coord.dimension);
+        let key = region_key_for_chunk(first, *layout, job.mode);
+        if key != region_key_for_chunk(last, *layout, job.mode) {
+            return None;
+        }
+        let region = regions.get(&key)?;
+        let (x, _, z) = block.in_chunk_offset();
+        let (x, z) = region.region_pixel(first, x, z)?;
+        region_payload_contains_square(region, x, z, width).then_some((region, x, z))
+    }
+}
+
+fn neighborhood(
+    center: i16,
+    mut height: impl FnMut(i32, i32) -> Option<i16>,
+) -> TerrainHeightNeighborhood {
+    let mut at = |x, z| height(x, z).unwrap_or(center);
+    TerrainHeightNeighborhood {
+        center,
+        north_west: at(-1, -1),
+        north: at(0, -1),
+        north_east: at(1, -1),
+        west: at(-1, 0),
+        east: at(1, 0),
+        south_west: at(-1, 1),
+        south: at(0, 1),
+        south_east: at(1, 1),
+    }
+}
+
+fn missing_color(
+    palette: &RenderPalette,
     diagnostics: &mut RenderDiagnostics,
-    pixel_count: usize,
-) -> Result<Vec<u8>>
-where
-    S: StorageBackend,
-{
-    if options.simd == RenderSimdPolicy::Auto
-        && !surface_shading_enabled_for(job.mode, options.surface)
-        && !atlas_enabled_for(job.mode, options.surface, job)
-        && !block_volume_enabled_for(job.mode, options.surface, job)
-    {
-        let mut colors = Vec::with_capacity(pixel_count);
-        let mut pixel_index = 0usize;
-        for pixel_z in 0..job.tile_size {
-            for pixel_x in 0..job.tile_size {
-                if (pixel_count > 4096) && pixel_index.is_multiple_of(4096) {
-                    check_cancelled(options)?;
-                }
-                let color = baked_tile_pixel_color(
-                    &renderer.palette,
-                    job,
-                    options,
-                    bakes,
-                    pixel_x,
-                    pixel_z,
-                    diagnostics,
-                )?;
-                colors.push(pack_rgba_color(color));
-                pixel_index += 1;
-            }
-        }
-        return Ok(pack_color_words(
-            &colors,
-            options.pixel_format,
-            options.simd,
-        ));
-    }
-    if block_volume_enabled_for(job.mode, options.surface, job)
-        || atlas_enabled_for(job.mode, options.surface, job)
-    {
-        let prepared = prepare_chunk_tile_compose(
-            renderer.palette.missing_chunk_color(),
-            job,
-            options,
-            bakes,
-        )?;
-        diagnostics.add(prepared.diagnostics.clone());
-        return Ok(compose_region_tile_from_prepared(
-            &renderer.palette,
-            &prepared,
-            job,
-            options.surface,
-            options.pixel_format,
-            options.simd,
-        ));
-    }
-    let mut colors =
-        (options.simd == RenderSimdPolicy::Auto).then(|| Vec::with_capacity(pixel_count));
-    let mut pixels =
-        (options.simd == RenderSimdPolicy::Scalar).then(|| vec![0; pixel_count.saturating_mul(4)]);
-    let mut pixel_index = 0usize;
-    for pixel_z in 0..job.tile_size {
-        for pixel_x in 0..job.tile_size {
-            if (pixel_count > 4096) && pixel_index.is_multiple_of(4096) {
-                check_cancelled(options)?;
-            }
-            let color = baked_tile_pixel_color(
-                &renderer.palette,
-                job,
-                options,
-                bakes,
-                pixel_x,
-                pixel_z,
-                diagnostics,
-            )?;
-            if let Some(colors) = colors.as_mut() {
-                colors.push(pack_rgba_color(color));
-            } else if let Some(pixels) = pixels.as_mut() {
-                write_pixel(pixels, pixel_index, color, options.pixel_format);
-            }
-            pixel_index += 1;
-        }
-    }
-    match (colors, pixels) {
-        (Some(colors), None) => Ok(pack_color_words(
-            &colors,
-            options.pixel_format,
-            options.simd,
-        )),
-        (None, Some(pixels)) => Ok(pixels),
-        _ => Err(BedrockRenderError::Validation(
-            "render SIMD output buffers must be mutually exclusive".to_string(),
-        )),
-    }
+    count: usize,
+) -> RgbaColor {
+    diagnostics.missing_chunks = diagnostics.missing_chunks.saturating_add(count);
+    diagnostics.fallback_pixels = diagnostics.fallback_pixels.saturating_add(count);
+    diagnostics.transparent_pixels = diagnostics.transparent_pixels.saturating_add(count);
+    palette.missing_chunk_color()
 }
 
-fn region_tile_pixel_color(
+fn compose_tile(
     palette: &RenderPalette,
     job: &RenderJob,
     options: &RenderOptions,
-    regions: &RegionBakeMap,
-    pixel_x: u32,
-    pixel_z: u32,
+    source: TileSource<'_>,
     diagnostics: &mut RenderDiagnostics,
-) -> Result<RgbaColor> {
-    let bounds = tile_pixel_block_bounds(job, pixel_x, pixel_z)?;
-    if bounds.covers_single_block() {
-        return Ok(region_shaded_color_at_block(
-            palette,
-            regions,
-            options.region_layout,
-            job.coord.dimension,
-            job.mode,
-            bounds.min_x,
-            bounds.min_z,
-            options.surface,
-            Some(BlockBoundaryContext::new(job, pixel_x, pixel_z)),
-        )
-        .unwrap_or_else(|| {
-            diagnostics.missing_chunks = diagnostics.missing_chunks.saturating_add(1);
-            diagnostics.record_transparent_pixel();
-            palette.missing_chunk_color()
-        }));
-    }
-
-    let mut average = RgbaAccumulator::default();
-    for block_z in bounds.min_z..=bounds.max_z {
-        for block_x in bounds.min_x..=bounds.max_x {
-            if let Some(color) = region_shaded_color_at_block(
-                palette,
-                regions,
-                options.region_layout,
-                job.coord.dimension,
-                job.mode,
-                block_x,
-                block_z,
-                options.surface,
-                None,
-            ) {
-                average.add(color);
-            } else {
-                diagnostics.missing_chunks = diagnostics.missing_chunks.saturating_add(1);
-                diagnostics.record_transparent_pixel();
-                average.add(palette.missing_chunk_color());
-            }
-        }
-    }
-    Ok(average
-        .average()
-        .unwrap_or_else(|| palette.missing_chunk_color()))
-}
-
-fn prepare_region_tile_compose(
-    missing_color: RgbaColor,
-    job: &RenderJob,
-    options: &RenderOptions,
-    regions: &RegionBakeMap,
-) -> Result<PreparedTileCompose> {
-    if let Some(prepared) =
-        try_prepare_region_tile_compose_fast(missing_color, job, options, regions)?
-    {
-        return Ok(prepared);
-    }
-    let pixel_count = usize::try_from(job.tile_size)
-        .ok()
-        .and_then(|size| size.checked_mul(size))
-        .ok_or_else(|| BedrockRenderError::Validation("tile pixel count overflow".to_string()))?;
-    let shading_enabled = surface_shading_enabled_for(job.mode, options.surface);
-    let atlas_enabled = atlas_enabled_for(job.mode, options.surface, job);
-    let gbuffer_enabled = atlas_enabled;
-    let block_volume_enabled = block_volume_enabled_for(job.mode, options.surface, job);
-    let (
-        block_heights,
-        block_aux,
-        block_height_grid_width,
-        block_height_grid_height,
-        block_height_grid_padding,
-    ) = if block_volume_enabled || gbuffer_enabled {
-        prepare_region_block_height_grid(job, options, regions, atlas_enabled)?
-    } else {
-        (Vec::new(), Vec::new(), 0, 0, 0)
-    };
-    let mut diagnostics = RenderDiagnostics::default();
-    let mut colors = Vec::with_capacity(pixel_count);
-    let mut water_depths = Vec::with_capacity(pixel_count);
-    let mut heights = Vec::with_capacity(pixel_count.saturating_mul(9));
-
-    for pixel_z in 0..job.tile_size {
-        for pixel_x in 0..job.tile_size {
-            let pixel_index = colors.len();
-            if (pixel_count > 4096) && pixel_index.is_multiple_of(4096) {
-                check_cancelled(options)?;
-            }
-            let (block_x, block_z) = tile_pixel_to_block(job, pixel_x, pixel_z)?;
-            if let Some(color) = region_color_at_block(
-                regions,
-                options.region_layout,
-                job.coord.dimension,
-                job.mode,
-                block_x,
-                block_z,
-            ) {
-                colors.push(pack_rgba_color(color));
-                let aux = region_atlas_aux_at_block(
-                    regions,
-                    options.region_layout,
-                    job.coord.dimension,
-                    job.mode,
-                    block_x,
-                    block_z,
-                    gbuffer_enabled,
-                );
-                water_depths.push(aux);
-                push_region_height_neighborhood(
-                    &mut heights,
-                    regions,
-                    options.region_layout,
-                    job.coord.dimension,
-                    job.mode,
-                    block_x,
-                    block_z,
-                    shading_enabled,
-                );
-            } else {
-                diagnostics.missing_chunks = diagnostics.missing_chunks.saturating_add(1);
-                diagnostics.record_transparent_pixel();
-                colors.push(pack_rgba_color(missing_color));
-                water_depths.push(0);
-                push_missing_height_neighborhood(&mut heights);
-            }
-        }
-    }
-
-    Ok(PreparedTileCompose {
-        colors,
-        heights,
-        water_depths,
-        atlas_enabled,
-        block_heights,
-        block_aux,
-        block_height_grid_width,
-        block_height_grid_height,
-        block_height_grid_padding,
-        block_volume_enabled,
-        diagnostics,
-        shading_enabled,
-    })
-}
-
-fn try_prepare_region_tile_compose_fast(
-    missing_color: RgbaColor,
-    job: &RenderJob,
-    options: &RenderOptions,
-    regions: &RegionBakeMap,
-) -> Result<Option<PreparedTileCompose>> {
-    if job.scale != 1 || job.pixels_per_block == 0 || job.tile_size % job.pixels_per_block != 0 {
-        return Ok(None);
-    }
-    let source_blocks = job.tile_size / job.pixels_per_block;
-    if source_blocks == 0 {
-        return Ok(None);
-    }
-    let (start_block_x, start_block_z) = tile_pixel_to_block(job, 0, 0)?;
-    let (end_block_x, end_block_z) =
-        tile_pixel_to_block(job, job.tile_size - 1, job.tile_size - 1)?;
-    let start_chunk = BlockPos {
-        x: start_block_x,
-        y: 0,
-        z: start_block_z,
-    }
-    .to_chunk_pos(job.coord.dimension);
-    let end_chunk = BlockPos {
-        x: end_block_x,
-        y: 0,
-        z: end_block_z,
-    }
-    .to_chunk_pos(job.coord.dimension);
-    let region_key = region_key_for_chunk(start_chunk, options.region_layout, job.mode);
-    if region_key != region_key_for_chunk(end_chunk, options.region_layout, job.mode) {
-        return Ok(None);
-    }
-    let Some(region) = regions.get(&region_key) else {
-        return Ok(None);
-    };
-    let (local_x, _, local_z) = BlockPos {
-        x: start_block_x,
-        y: 0,
-        z: start_block_z,
-    }
-    .in_chunk_offset();
-    let Some((region_start_x, region_start_z)) = region.region_pixel(start_chunk, local_x, local_z)
-    else {
-        return Ok(None);
-    };
-    if !region_payload_contains_square(region, region_start_x, region_start_z, source_blocks) {
-        return Ok(None);
-    }
-
-    let pixel_count = usize::try_from(job.tile_size)
-        .ok()
-        .and_then(|size| size.checked_mul(size))
-        .ok_or_else(|| BedrockRenderError::Validation("tile pixel count overflow".to_string()))?;
-    let shading_enabled = surface_shading_enabled_for(job.mode, options.surface);
-    let atlas_enabled = atlas_enabled_for(job.mode, options.surface, job);
-    let gbuffer_enabled = atlas_enabled;
-    let block_volume_enabled = block_volume_enabled_for(job.mode, options.surface, job);
-    let (
-        block_heights,
-        block_aux,
-        block_height_grid_width,
-        block_height_grid_height,
-        block_height_grid_padding,
-    ) = if block_volume_enabled || gbuffer_enabled {
-        prepare_region_block_height_grid(job, options, regions, atlas_enabled)?
-    } else {
-        (Vec::new(), Vec::new(), 0, 0, 0)
-    };
-    let mut diagnostics = RenderDiagnostics::default();
-    let mut colors = Vec::with_capacity(pixel_count);
-    let mut water_depths = Vec::with_capacity(pixel_count);
-    let mut heights = Vec::with_capacity(pixel_count.saturating_mul(9));
-    let packed_missing = pack_rgba_color(missing_color);
-
-    for source_z in 0..source_blocks {
-        if source_z.is_multiple_of(64) {
+) -> Result<Arc<[u8]>> {
+    let size = job.tile_size as usize;
+    let mut output: Arc<[u8]> = std::iter::repeat_n(0, size * size * 4).collect();
+    let pixels = Arc::get_mut(&mut output).expect("new tile has a single owner");
+    let surface = options.surface;
+    let shading = surface_shading_enabled_for(job.mode, surface);
+    let light = TerrainLight::new(surface.lighting);
+    let mut row = Vec::with_capacity(size);
+    if job.scale != 1 {
+        // Fractional coverage and zoomed-out pixels retain alpha-weighted sampling.
+        for pz in 0..job.tile_size {
             check_cancelled(options)?;
-        }
-        let region_z = region_start_z + source_z;
-        for _repeat_z in 0..job.pixels_per_block {
-            for source_x in 0..source_blocks {
-                let region_x = region_start_x + source_x;
-                let color = region
-                    .color_at_region_pixel(region_x, region_z)
-                    .map(pack_rgba_color)
-                    .unwrap_or_else(|| {
-                        diagnostics.missing_chunks = diagnostics.missing_chunks.saturating_add(1);
-                        diagnostics.record_transparent_pixel();
-                        packed_missing
-                    });
-                let water_depth = if gbuffer_enabled {
-                    region.atlas_aux_at_region_pixel(region_x, region_z)
-                } else {
-                    u32::from(region.water_depth_at_region_pixel(region_x, region_z))
+            row.clear();
+            for px in 0..job.tile_size {
+                let bounds = tile_pixel_block_bounds(job, px, pz)?;
+                let mut sample = |x: i32, z: i32| {
+                    let block = source.sample(job, x, z, false).unwrap_or_default();
+                    let Some(color) = block.color else {
+                        return missing_color(palette, diagnostics, 1);
+                    };
+                    if shading && let Some(center) = block.height {
+                        let heights = neighborhood(center, |dx, dz| {
+                            source
+                                .sample(job, x.checked_add(dx)?, z.checked_add(dz)?, false)?
+                                .height
+                        });
+                        return block_lighting(
+                            palette,
+                            color,
+                            heights,
+                            atlas_aux_water_depth(block.aux),
+                            surface,
+                            &light,
+                        );
+                    }
+                    color
                 };
-                let mut height_neighborhood = [i32::from(MISSING_HEIGHT); 9];
-                if shading_enabled {
-                    push_fast_region_height_neighborhood(
-                        &mut height_neighborhood,
-                        region,
-                        region_x,
-                        region_z,
-                    );
-                }
-                for _repeat_x in 0..job.pixels_per_block {
-                    colors.push(color);
-                    water_depths.push(water_depth);
-                    heights.extend_from_slice(&height_neighborhood);
-                }
+                let color = if bounds.covers_single_block() {
+                    sample(bounds.min_x, bounds.min_z)
+                } else {
+                    let mut average = RgbaAccumulator::default();
+                    for z in bounds.min_z..=bounds.max_z {
+                        for x in bounds.min_x..=bounds.max_x {
+                            average.add(sample(x, z));
+                        }
+                    }
+                    average
+                        .average()
+                        .unwrap_or_else(|| palette.missing_chunk_color())
+                };
+                row.push(pack_rgba_color(color));
             }
+            let offset = pz as usize * size * 4;
+            super::pixels::pack_colors(
+                &row,
+                &mut pixels[offset..offset + size * 4],
+                options.pixel_format,
+                options.simd,
+            );
         }
+        return Ok(output);
     }
 
-    Ok(Some(PreparedTileCompose {
-        colors,
-        heights,
-        water_depths,
-        atlas_enabled,
-        block_heights,
-        block_aux,
-        block_height_grid_width,
-        block_height_grid_height,
-        block_height_grid_padding,
-        block_volume_enabled,
-        diagnostics,
-        shading_enabled,
-    }))
+    let start = tile_pixel_to_block(job, 0, 0)?;
+    let end = tile_pixel_to_block(job, job.tile_size - 1, job.tile_size - 1)?;
+    let repeat = job.pixels_per_block as usize;
+    let width = size / repeat;
+    let region = source.contiguous_region(job, start, end, width as u32);
+    let atlas = atlas_enabled_for(job.mode, surface, job);
+    let detailed = atlas || block_volume_enabled_for(job.mode, surface, job);
+    let per_pixel = detailed || (shading && surface.block_boundaries.enabled);
+    let grid = if detailed {
+        Some(prepare_block_height_grid(
+            job,
+            options,
+            &source,
+            atlas,
+            start,
+            width as u32,
+        )?)
+    } else {
+        None
+    };
+
+    // Keep only three source rows. The halo supplies neighboring heights across tile seams.
+    let mut rows: [_; 3] = std::array::from_fn(|_| vec![BlockSample::default(); width + 2]);
+    let read_row = |row: &mut [BlockSample], z: i32| {
+        let sample_at = |x, z| {
+            start
+                .0
+                .checked_add(x)
+                .zip(start.1.checked_add(z))
+                .and_then(|(x, z)| source.sample(job, x, z, atlas))
+                .unwrap_or_default()
+        };
+        if !detailed
+            && let Some((plane, ox, oz)) = region
+            && let RegionBakePayload::Surface(surface) = &plane.payload
+            && let Some(rz) = oz.checked_add_signed(z)
+            && rz < surface.colors.height
+        {
+            let offset = rz as usize * surface.colors.width as usize + ox as usize;
+            let range = offset..offset + width;
+            let colors = &surface.colors.pixels[range.clone()];
+            let heights = &surface.relief_heights.heights[range.clone()];
+            let depths = &surface.water_depths.depths[range];
+            for i in 0..width {
+                row[i + 1] = BlockSample {
+                    color: Some(colors[i]),
+                    height: (heights[i] != MISSING_HEIGHT).then_some(heights[i]),
+                    aux: u32::from(depths[i]),
+                };
+            }
+            for index in [0, width + 1] {
+                let x = index as i32 - 1;
+                row[index] = sample_at(x, z);
+            }
+            return;
+        }
+        for (index, block) in row.iter_mut().enumerate() {
+            let x = index as i32 - 1;
+            // Detailed single-region tiles clamp relief at the plane edge. The
+            // padded shadow grid still samples adjacent regions.
+            if let Some((plane, ox, oz)) = region {
+                let rx = ox.checked_add_signed(x);
+                let rz = oz.checked_add_signed(z);
+                if let (Some(rx), Some(rz)) = (rx, rz) {
+                    *block = BlockSample::region(plane, rx, rz, atlas);
+                    if block.color.is_some() || detailed {
+                        continue;
+                    }
+                } else if detailed {
+                    *block = BlockSample::default();
+                    continue;
+                }
+            }
+            *block = sample_at(x, z);
+        }
+    };
+    let mut details = Vec::with_capacity(if per_pixel { width } else { 0 });
+    read_row(&mut rows[0], -1);
+    read_row(&mut rows[1], 0);
+    for z in 0..width {
+        check_cancelled(options)?;
+        read_row(&mut rows[2], z as i32 + 1);
+        let offset = z * repeat * size * 4;
+        row.clear();
+        for x in 0..width {
+            let block = rows[1][x + 1];
+            let color = block
+                .color
+                .unwrap_or_else(|| missing_color(palette, diagnostics, repeat * repeat));
+            let heights = block
+                .height
+                .filter(|_| shading && block.color.is_some())
+                .map(|center| {
+                    neighborhood(center, |dx, dz| {
+                        rows[(dz + 1) as usize][(x as i32 + 1 + dx) as usize].height
+                    })
+                });
+            let depth = atlas_aux_water_depth(block.aux);
+            let lit = match heights {
+                Some(h) if !atlas => block_lighting(palette, color, h, depth, surface, &light),
+                _ => color,
+            };
+            if per_pixel {
+                details.push((lit, heights, block.aux));
+            } else {
+                row.push(pack_rgba_color(lit));
+            }
+        }
+        if per_pixel {
+            for pz in z * repeat..(z + 1) * repeat {
+                check_cancelled(options)?;
+                row.clear();
+                for (x, &(lit, heights, aux)) in details.iter().enumerate() {
+                    for px in x * repeat..(x + 1) * repeat {
+                        let shaded = if let Some(h) = heights {
+                            let depth = atlas_aux_water_depth(aux);
+                            let volume = grid.as_ref().map(|(heights, aux, w, h, pad)| {
+                                BlockVolumeContext::new(
+                                    job, px as u32, pz as u32, heights, aux, *w, *h, *pad,
+                                )
+                            });
+                            if atlas {
+                                apply_atlas_shading(lit, h, depth, surface, aux, volume)
+                            } else {
+                                surface_detail(
+                                    lit,
+                                    h,
+                                    depth,
+                                    surface,
+                                    volume,
+                                    Some(BlockBoundaryContext::new(job, px as u32, pz as u32)),
+                                )
+                            }
+                        } else {
+                            lit
+                        };
+                        row.push(pack_rgba_color(shaded));
+                    }
+                }
+                super::pixels::pack_colors(
+                    &row,
+                    &mut pixels[pz * size * 4..(pz + 1) * size * 4],
+                    options.pixel_format,
+                    options.simd,
+                );
+            }
+            details.clear();
+        } else {
+            let stride = size * 4;
+            let line = &mut pixels[offset..offset + stride];
+            super::pixels::pack_colors(
+                &row,
+                &mut line[..width * 4],
+                options.pixel_format,
+                options.simd,
+            );
+            if repeat > 1 {
+                // Expand backwards so the packed source pixels remain readable.
+                for x in (1..width).rev() {
+                    line.copy_within(4 * x..4 * x + 4, 4 * x * repeat);
+                }
+                for block in line.chunks_exact_mut(4 * repeat) {
+                    for i in 1..repeat {
+                        block.copy_within(0..4, 4 * i);
+                    }
+                }
+            }
+            for i in 1..repeat {
+                pixels.copy_within(offset..offset + stride, offset + i * stride);
+            }
+        }
+        rows.rotate_left(1);
+    }
+    Ok(output)
 }
 
 fn region_payload_contains_square(
@@ -8407,131 +8257,6 @@ fn region_payload_contains_square(
     }
 }
 
-fn push_fast_region_height_neighborhood(
-    target: &mut [i32; 9],
-    region: &RegionBake,
-    region_x: u32,
-    region_z: u32,
-) {
-    let Some(center) = region.height_at_region_pixel(region_x, region_z) else {
-        return;
-    };
-    let height_at = |dx: i32, dz: i32| -> i32 {
-        let x = i64::from(region_x) + i64::from(dx);
-        let z = i64::from(region_z) + i64::from(dz);
-        if x < 0 || z < 0 || x > i64::from(u32::MAX) || z > i64::from(u32::MAX) {
-            return i32::from(center);
-        }
-        i32::from(
-            region
-                .height_at_region_pixel(
-                    u32::try_from(x).unwrap_or(0),
-                    u32::try_from(z).unwrap_or(0),
-                )
-                .unwrap_or(center),
-        )
-    };
-    *target = [
-        i32::from(center),
-        height_at(-1, -1),
-        height_at(0, -1),
-        height_at(1, -1),
-        height_at(-1, 0),
-        height_at(1, 0),
-        height_at(-1, 1),
-        height_at(0, 1),
-        height_at(1, 1),
-    ];
-}
-
-fn prepare_chunk_tile_compose(
-    missing_color: RgbaColor,
-    job: &RenderJob,
-    options: &RenderOptions,
-    bakes: &BTreeMap<ChunkPos, ChunkBake>,
-) -> Result<PreparedTileCompose> {
-    let pixel_count = usize::try_from(job.tile_size)
-        .ok()
-        .and_then(|size| size.checked_mul(size))
-        .ok_or_else(|| BedrockRenderError::Validation("tile pixel count overflow".to_string()))?;
-    let shading_enabled = surface_shading_enabled_for(job.mode, options.surface);
-    let atlas_enabled = atlas_enabled_for(job.mode, options.surface, job);
-    let gbuffer_enabled = atlas_enabled;
-    let block_volume_enabled = block_volume_enabled_for(job.mode, options.surface, job);
-    let (
-        block_heights,
-        block_aux,
-        block_height_grid_width,
-        block_height_grid_height,
-        block_height_grid_padding,
-    ) = if block_volume_enabled || gbuffer_enabled {
-        prepare_chunk_block_height_grid(job, options, bakes, atlas_enabled)?
-    } else {
-        (Vec::new(), Vec::new(), 0, 0, 0)
-    };
-    let mut diagnostics = RenderDiagnostics::default();
-    let mut colors = Vec::with_capacity(pixel_count);
-    let mut water_depths = Vec::with_capacity(pixel_count);
-    let mut heights = Vec::with_capacity(pixel_count.saturating_mul(9));
-
-    for pixel_z in 0..job.tile_size {
-        for pixel_x in 0..job.tile_size {
-            let pixel_index = colors.len();
-            if (pixel_count > 4096) && pixel_index.is_multiple_of(4096) {
-                check_cancelled(options)?;
-            }
-            let (block_x, block_z) = tile_pixel_to_block(job, pixel_x, pixel_z)?;
-            if let Some((chunk_pos, local_x, local_z, color)) =
-                chunk_color_at_block(bakes, job.coord.dimension, job.mode, block_x, block_z)
-            {
-                colors.push(pack_rgba_color(color));
-                let aux = bakes.get(&chunk_pos).map_or(0, |bake| {
-                    if gbuffer_enabled {
-                        chunk_bake_atlas_aux(bake, u32::from(local_x), u32::from(local_z))
-                    } else {
-                        u32::from(chunk_bake_water_depth(
-                            bake,
-                            u32::from(local_x),
-                            u32::from(local_z),
-                        ))
-                    }
-                });
-                water_depths.push(aux);
-                push_chunk_height_neighborhood(
-                    &mut heights,
-                    bakes,
-                    job.coord.dimension,
-                    job.mode,
-                    block_x,
-                    block_z,
-                    shading_enabled,
-                );
-            } else {
-                diagnostics.missing_chunks = diagnostics.missing_chunks.saturating_add(1);
-                diagnostics.record_transparent_pixel();
-                colors.push(pack_rgba_color(missing_color));
-                water_depths.push(0);
-                push_missing_height_neighborhood(&mut heights);
-            }
-        }
-    }
-
-    Ok(PreparedTileCompose {
-        colors,
-        heights,
-        water_depths,
-        atlas_enabled,
-        block_heights,
-        block_aux,
-        block_height_grid_width,
-        block_height_grid_height,
-        block_height_grid_padding,
-        block_volume_enabled,
-        diagnostics,
-        shading_enabled,
-    })
-}
-
 type BlockHeightGridData = (Vec<i32>, Vec<u32>, u32, u32, u32);
 
 fn block_volume_grid_padding(surface: SurfaceRenderOptions) -> u32 {
@@ -8542,40 +8267,20 @@ fn block_volume_grid_padding(surface: SurfaceRenderOptions) -> u32 {
     padding
 }
 
-fn tile_source_block_span(job: &RenderJob) -> Result<(i32, i32, u32)> {
-    if job.scale != 1 || job.pixels_per_block == 0 || job.tile_size % job.pixels_per_block != 0 {
-        return Err(BedrockRenderError::Validation(
-            "block-volume compose requires one-block pixels and integer pixels_per_block"
-                .to_string(),
-        ));
-    }
-    let (start_block_x, start_block_z) = tile_pixel_to_block(job, 0, 0)?;
-    Ok((
-        start_block_x,
-        start_block_z,
-        job.tile_size / job.pixels_per_block,
-    ))
-}
-
-fn prepare_region_block_height_grid(
+fn prepare_block_height_grid(
     job: &RenderJob,
     options: &RenderOptions,
-    regions: &RegionBakeMap,
+    source: &TileSource<'_>,
     include_aux: bool,
+    (start_block_x, start_block_z): (i32, i32),
+    source_blocks: u32,
 ) -> Result<BlockHeightGridData> {
-    let (start_block_x, start_block_z, source_blocks) = tile_source_block_span(job)?;
     let padding = block_volume_grid_padding(options.surface);
     let grid_width = source_blocks
         .checked_add(padding.saturating_mul(2))
         .ok_or_else(|| BedrockRenderError::Validation("block-volume grid overflow".to_string()))?;
-    let grid_height = grid_width;
-    let capacity = usize::try_from(grid_width)
-        .ok()
-        .and_then(|width| {
-            usize::try_from(grid_height)
-                .ok()
-                .and_then(|height| width.checked_mul(height))
-        })
+    let capacity = (grid_width as usize)
+        .checked_mul(grid_width as usize)
         .ok_or_else(|| BedrockRenderError::Validation("block-volume grid overflow".to_string()))?;
     let mut heights = Vec::with_capacity(capacity);
     let mut aux_values = include_aux
@@ -8587,236 +8292,20 @@ fn prepare_region_block_height_grid(
         BedrockRenderError::Validation("block-volume source span overflow".to_string())
     })?;
     for dz in -padding_i32..source_blocks_i32 + padding_i32 {
+        check_cancelled(options)?;
         for dx in -padding_i32..source_blocks_i32 + padding_i32 {
             let block_x = start_block_x.saturating_add(dx);
             let block_z = start_block_z.saturating_add(dz);
-            heights.push(
-                region_height_at_block(
-                    regions,
-                    options.region_layout,
-                    job.coord.dimension,
-                    job.mode,
-                    block_x,
-                    block_z,
-                )
-                .map(i32::from)
-                .unwrap_or(i32::from(MISSING_HEIGHT)),
-            );
+            let block = source
+                .sample(job, block_x, block_z, include_aux)
+                .unwrap_or_default();
+            heights.push(i32::from(block.height.unwrap_or(MISSING_HEIGHT)));
             if include_aux {
-                aux_values.push(region_atlas_aux_at_block(
-                    regions,
-                    options.region_layout,
-                    job.coord.dimension,
-                    job.mode,
-                    block_x,
-                    block_z,
-                    true,
-                ));
+                aux_values.push(block.aux);
             }
         }
     }
-    Ok((heights, aux_values, grid_width, grid_height, padding))
-}
-
-fn prepare_chunk_block_height_grid(
-    job: &RenderJob,
-    options: &RenderOptions,
-    bakes: &BTreeMap<ChunkPos, ChunkBake>,
-    include_aux: bool,
-) -> Result<BlockHeightGridData> {
-    let (start_block_x, start_block_z, source_blocks) = tile_source_block_span(job)?;
-    let padding = block_volume_grid_padding(options.surface);
-    let grid_width = source_blocks
-        .checked_add(padding.saturating_mul(2))
-        .ok_or_else(|| BedrockRenderError::Validation("block-volume grid overflow".to_string()))?;
-    let grid_height = grid_width;
-    let capacity = usize::try_from(grid_width)
-        .ok()
-        .and_then(|width| {
-            usize::try_from(grid_height)
-                .ok()
-                .and_then(|height| width.checked_mul(height))
-        })
-        .ok_or_else(|| BedrockRenderError::Validation("block-volume grid overflow".to_string()))?;
-    let mut heights = Vec::with_capacity(capacity);
-    let mut aux_values = include_aux
-        .then(|| Vec::with_capacity(capacity))
-        .unwrap_or_default();
-    let padding_i32 = i32::try_from(padding)
-        .map_err(|_| BedrockRenderError::Validation("block-volume padding overflow".to_string()))?;
-    let source_blocks_i32 = i32::try_from(source_blocks).map_err(|_| {
-        BedrockRenderError::Validation("block-volume source span overflow".to_string())
-    })?;
-    for dz in -padding_i32..source_blocks_i32 + padding_i32 {
-        for dx in -padding_i32..source_blocks_i32 + padding_i32 {
-            let block_x = start_block_x.saturating_add(dx);
-            let block_z = start_block_z.saturating_add(dz);
-            heights.push(
-                chunk_bake_height_at_block(bakes, job.coord.dimension, job.mode, block_x, block_z)
-                    .map(i32::from)
-                    .unwrap_or(i32::from(MISSING_HEIGHT)),
-            );
-            if include_aux {
-                aux_values.push(chunk_bake_atlas_aux_at_block(
-                    bakes,
-                    job.coord.dimension,
-                    job.mode,
-                    block_x,
-                    block_z,
-                ));
-            }
-        }
-    }
-    Ok((heights, aux_values, grid_width, grid_height, padding))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_region_height_neighborhood(
-    heights: &mut Vec<i32>,
-    regions: &RegionBakeMap,
-    region_layout: RegionLayout,
-    dimension: Dimension,
-    mode: RenderMode,
-    block_x: i32,
-    block_z: i32,
-    shading_enabled: bool,
-) {
-    if !shading_enabled {
-        push_missing_height_neighborhood(heights);
-        return;
-    }
-    let Some(center) =
-        region_height_at_block(regions, region_layout, dimension, mode, block_x, block_z)
-    else {
-        push_missing_height_neighborhood(heights);
-        return;
-    };
-    let height_at = |x, z| {
-        i32::from(
-            region_height_at_block(regions, region_layout, dimension, mode, x, z).unwrap_or(center),
-        )
-    };
-    heights.extend_from_slice(&[
-        i32::from(center),
-        height_at(block_x - 1, block_z - 1),
-        height_at(block_x, block_z - 1),
-        height_at(block_x + 1, block_z - 1),
-        height_at(block_x - 1, block_z),
-        height_at(block_x + 1, block_z),
-        height_at(block_x - 1, block_z + 1),
-        height_at(block_x, block_z + 1),
-        height_at(block_x + 1, block_z + 1),
-    ]);
-}
-
-fn push_missing_height_neighborhood(heights: &mut Vec<i32>) {
-    heights.extend_from_slice(&[i32::from(MISSING_HEIGHT); 9]);
-}
-
-fn push_chunk_height_neighborhood(
-    heights: &mut Vec<i32>,
-    bakes: &BTreeMap<ChunkPos, ChunkBake>,
-    dimension: Dimension,
-    mode: RenderMode,
-    block_x: i32,
-    block_z: i32,
-    shading_enabled: bool,
-) {
-    if !shading_enabled {
-        push_missing_height_neighborhood(heights);
-        return;
-    }
-    let Some(center) = chunk_bake_height_at_block(bakes, dimension, mode, block_x, block_z) else {
-        push_missing_height_neighborhood(heights);
-        return;
-    };
-    let height_at = |x, z| {
-        i32::from(chunk_bake_height_at_block(bakes, dimension, mode, x, z).unwrap_or(center))
-    };
-    heights.extend_from_slice(&[
-        i32::from(center),
-        height_at(block_x - 1, block_z - 1),
-        height_at(block_x, block_z - 1),
-        height_at(block_x + 1, block_z - 1),
-        height_at(block_x - 1, block_z),
-        height_at(block_x + 1, block_z),
-        height_at(block_x - 1, block_z + 1),
-        height_at(block_x, block_z + 1),
-        height_at(block_x + 1, block_z + 1),
-    ]);
-}
-
-fn compose_region_tile_from_prepared(
-    palette: &RenderPalette,
-    prepared: &PreparedTileCompose,
-    job: &RenderJob,
-    surface: SurfaceRenderOptions,
-    pixel_format: TilePixelFormat,
-    simd: RenderSimdPolicy,
-) -> Vec<u8> {
-    let pixel_count = usize::try_from(job.tile_size)
-        .ok()
-        .and_then(|size| size.checked_mul(size))
-        .unwrap_or(0);
-    let mut colors = Vec::with_capacity(pixel_count);
-    for (pixel_index, packed_color) in prepared.colors.iter().copied().enumerate() {
-        let mut color = unpack_rgba_color(packed_color);
-        if prepared.shading_enabled {
-            let offset = pixel_index.saturating_mul(9);
-            if let Some(heights) = prepared.heights.get(offset..offset.saturating_add(9))
-                && heights.first().copied() != Some(i32::from(MISSING_HEIGHT))
-            {
-                let neighborhood = TerrainHeightNeighborhood {
-                    center: i16_from_i32(heights[0]),
-                    north_west: i16_from_i32(heights[1]),
-                    north: i16_from_i32(heights[2]),
-                    north_east: i16_from_i32(heights[3]),
-                    west: i16_from_i32(heights[4]),
-                    east: i16_from_i32(heights[5]),
-                    south_west: i16_from_i32(heights[6]),
-                    south: i16_from_i32(heights[7]),
-                    south_east: i16_from_i32(heights[8]),
-                };
-                let aux = prepared.water_depths.get(pixel_index).copied().unwrap_or(0);
-                let water_depth = atlas_aux_water_depth(aux);
-                let pixel_x = u32::try_from(pixel_index)
-                    .ok()
-                    .map_or(0, |index| index % job.tile_size);
-                let pixel_z = u32::try_from(pixel_index)
-                    .ok()
-                    .map_or(0, |index| index / job.tile_size);
-                let volume = || {
-                    (prepared.block_volume_enabled || prepared.atlas_enabled).then(|| {
-                        BlockVolumeContext::new(
-                            job,
-                            pixel_x,
-                            pixel_z,
-                            &prepared.block_heights,
-                            &prepared.block_aux,
-                            prepared.block_height_grid_width,
-                            prepared.block_height_grid_height,
-                            prepared.block_height_grid_padding,
-                        )
-                    })
-                };
-                color = if prepared.atlas_enabled {
-                    apply_atlas_shading(color, neighborhood, water_depth, surface, aux, volume())
-                } else {
-                    surface_lit_color(
-                        palette,
-                        color,
-                        neighborhood,
-                        water_depth,
-                        surface,
-                        volume(),
-                        Some(BlockBoundaryContext::new(job, pixel_x, pixel_z)),
-                    )
-                };
-            }
-        }
-        colors.push(pack_rgba_color(color));
-    }
-    pack_color_words(&colors, pixel_format, simd)
+    Ok((heights, aux_values, grid_width, grid_width, padding))
 }
 
 fn pack_rgba_color(color: RgbaColor) -> u32 {
@@ -8824,53 +8313,6 @@ fn pack_rgba_color(color: RgbaColor) -> u32 {
         | (u32::from(color.green) << 8)
         | (u32::from(color.blue) << 16)
         | (u32::from(color.alpha) << 24)
-}
-
-fn unpack_rgba_color(color: u32) -> RgbaColor {
-    RgbaColor::new(
-        u8_from_u32(color & 0xff),
-        u8_from_u32((color >> 8) & 0xff),
-        u8_from_u32((color >> 16) & 0xff),
-        u8_from_u32((color >> 24) & 0xff),
-    )
-}
-
-fn pack_color_words(
-    colors: &[u32],
-    pixel_format: TilePixelFormat,
-    simd: RenderSimdPolicy,
-) -> Vec<u8> {
-    let mut pixels = vec![0; colors.len().saturating_mul(4)];
-    super::pixels::pack_colors(colors, &mut pixels, pixel_format, simd);
-    pixels
-}
-
-fn write_pixel(
-    pixels: &mut [u8],
-    pixel_index: usize,
-    color: RgbaColor,
-    pixel_format: TilePixelFormat,
-) {
-    let Some(offset) = pixel_index.checked_mul(4) else {
-        return;
-    };
-    let Some(pixel) = pixels.get_mut(offset..offset.saturating_add(4)) else {
-        return;
-    };
-    match pixel_format {
-        TilePixelFormat::Rgba8 => {
-            pixel[0] = color.red;
-            pixel[1] = color.green;
-            pixel[2] = color.blue;
-            pixel[3] = color.alpha;
-        }
-        TilePixelFormat::Bgra8 => {
-            pixel[0] = color.blue;
-            pixel[1] = color.green;
-            pixel[2] = color.red;
-            pixel[3] = color.alpha;
-        }
-    }
 }
 
 fn validate_job(job: &RenderJob) -> Result<()> {
@@ -9309,416 +8751,7 @@ fn block_entity_index(data: &ChunkData) -> BTreeMap<(u8, i32, u8), usize> {
     index
 }
 
-fn baked_tile_pixel_color(
-    palette: &RenderPalette,
-    job: &RenderJob,
-    options: &RenderOptions,
-    bakes: &BTreeMap<ChunkPos, ChunkBake>,
-    pixel_x: u32,
-    pixel_z: u32,
-    diagnostics: &mut RenderDiagnostics,
-) -> Result<RgbaColor> {
-    let bounds = tile_pixel_block_bounds(job, pixel_x, pixel_z)?;
-    if bounds.covers_single_block() {
-        return Ok(chunk_shaded_color_at_block(
-            palette,
-            bakes,
-            job.coord.dimension,
-            job.mode,
-            bounds.min_x,
-            bounds.min_z,
-            options.surface,
-            Some(BlockBoundaryContext::new(job, pixel_x, pixel_z)),
-        )
-        .unwrap_or_else(|| {
-            diagnostics.missing_chunks = diagnostics.missing_chunks.saturating_add(1);
-            diagnostics.record_transparent_pixel();
-            palette.missing_chunk_color()
-        }));
-    }
-
-    let mut average = RgbaAccumulator::default();
-    for block_z in bounds.min_z..=bounds.max_z {
-        for block_x in bounds.min_x..=bounds.max_x {
-            if let Some(color) = chunk_shaded_color_at_block(
-                palette,
-                bakes,
-                job.coord.dimension,
-                job.mode,
-                block_x,
-                block_z,
-                options.surface,
-                None,
-            ) {
-                average.add(color);
-            } else {
-                diagnostics.missing_chunks = diagnostics.missing_chunks.saturating_add(1);
-                diagnostics.record_transparent_pixel();
-                average.add(palette.missing_chunk_color());
-            }
-        }
-    }
-    Ok(average
-        .average()
-        .unwrap_or_else(|| palette.missing_chunk_color()))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn region_shaded_color_at_block(
-    palette: &RenderPalette,
-    regions: &RegionBakeMap,
-    region_layout: RegionLayout,
-    dimension: Dimension,
-    mode: RenderMode,
-    block_x: i32,
-    block_z: i32,
-    surface: SurfaceRenderOptions,
-    boundary: Option<BlockBoundaryContext>,
-) -> Option<RgbaColor> {
-    let color = region_color_at_block(regions, region_layout, dimension, mode, block_x, block_z)?;
-    Some(shade_region_color(
-        palette,
-        color,
-        regions,
-        region_layout,
-        dimension,
-        mode,
-        block_x,
-        block_z,
-        surface,
-        boundary,
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn chunk_shaded_color_at_block(
-    palette: &RenderPalette,
-    bakes: &BTreeMap<ChunkPos, ChunkBake>,
-    dimension: Dimension,
-    mode: RenderMode,
-    block_x: i32,
-    block_z: i32,
-    surface: SurfaceRenderOptions,
-    boundary: Option<BlockBoundaryContext>,
-) -> Option<RgbaColor> {
-    let block_pos = BlockPos {
-        x: block_x,
-        y: 0,
-        z: block_z,
-    };
-    let chunk_pos = block_pos.to_chunk_pos(dimension);
-    let (local_x, _, local_z) = block_pos.in_chunk_offset();
-    let bake = bakes.get(&chunk_pos)?;
-    if bake.mode != mode {
-        return None;
-    }
-    let color = chunk_bake_color(bake, u32::from(local_x), u32::from(local_z))?;
-    Some(shade_chunk_bake_color(
-        palette, color, bakes, chunk_pos, local_x, local_z, surface, boundary,
-    ))
-}
-
-fn chunk_color_at_block(
-    bakes: &BTreeMap<ChunkPos, ChunkBake>,
-    dimension: Dimension,
-    mode: RenderMode,
-    block_x: i32,
-    block_z: i32,
-) -> Option<(ChunkPos, u8, u8, RgbaColor)> {
-    let block_pos = BlockPos {
-        x: block_x,
-        y: 0,
-        z: block_z,
-    };
-    let chunk_pos = block_pos.to_chunk_pos(dimension);
-    let (local_x, _, local_z) = block_pos.in_chunk_offset();
-    let bake = bakes.get(&chunk_pos)?;
-    if bake.mode != mode {
-        return None;
-    }
-    let color = chunk_bake_color(bake, u32::from(local_x), u32::from(local_z))?;
-    Some((chunk_pos, local_x, local_z, color))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn shade_region_color(
-    palette: &RenderPalette,
-    color: RgbaColor,
-    regions: &RegionBakeMap,
-    region_layout: RegionLayout,
-    dimension: Dimension,
-    mode: RenderMode,
-    block_x: i32,
-    block_z: i32,
-    surface: SurfaceRenderOptions,
-    boundary: Option<BlockBoundaryContext>,
-) -> RgbaColor {
-    if !surface_shading_enabled_for(mode, surface) {
-        return color;
-    }
-    let Some(height) =
-        region_height_at_block(regions, region_layout, dimension, mode, block_x, block_z)
-    else {
-        return color;
-    };
-    let heights = region_height_neighborhood_at_block(
-        regions,
-        region_layout,
-        dimension,
-        mode,
-        block_x,
-        block_z,
-        height,
-    );
-    let water_depth =
-        region_water_depth_at_block(regions, region_layout, dimension, mode, block_x, block_z);
-    surface_lit_color(
-        palette,
-        color,
-        heights,
-        water_depth,
-        surface,
-        None,
-        boundary,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn shade_chunk_bake_color(
-    palette: &RenderPalette,
-    color: RgbaColor,
-    bakes: &BTreeMap<ChunkPos, ChunkBake>,
-    chunk_pos: ChunkPos,
-    local_x: u8,
-    local_z: u8,
-    surface: SurfaceRenderOptions,
-    boundary: Option<BlockBoundaryContext>,
-) -> RgbaColor {
-    let Some(bake) = bakes.get(&chunk_pos) else {
-        return color;
-    };
-    if !surface_shading_enabled_for(bake.mode, surface) {
-        return color;
-    }
-    let Some(height) = chunk_bake_relief_height(bake, u32::from(local_x), u32::from(local_z))
-    else {
-        return color;
-    };
-    let block_x = chunk_pos.x.saturating_mul(16) + i32::from(local_x);
-    let block_z = chunk_pos.z.saturating_mul(16) + i32::from(local_z);
-    let heights = chunk_bake_height_neighborhood_at_block(
-        bakes,
-        chunk_pos.dimension,
-        bake.mode,
-        block_x,
-        block_z,
-        height,
-    );
-    let water_depth = chunk_bake_water_depth(bake, u32::from(local_x), u32::from(local_z));
-    surface_lit_color(
-        palette,
-        color,
-        heights,
-        water_depth,
-        surface,
-        None,
-        boundary,
-    )
-}
-
-fn region_color_at_block(
-    regions: &RegionBakeMap,
-    region_layout: RegionLayout,
-    dimension: Dimension,
-    mode: RenderMode,
-    block_x: i32,
-    block_z: i32,
-) -> Option<RgbaColor> {
-    let block_pos = BlockPos {
-        x: block_x,
-        y: 0,
-        z: block_z,
-    };
-    let chunk_pos = block_pos.to_chunk_pos(dimension);
-    let (local_x, _, local_z) = block_pos.in_chunk_offset();
-    let region_key = region_key_for_chunk(chunk_pos, region_layout, mode);
-    regions
-        .get(&region_key)
-        .and_then(|region| region.color_at_chunk_local(chunk_pos, local_x, local_z))
-}
-
-fn region_height_at_block(
-    regions: &RegionBakeMap,
-    region_layout: RegionLayout,
-    dimension: Dimension,
-    mode: RenderMode,
-    block_x: i32,
-    block_z: i32,
-) -> Option<i16> {
-    let block_pos = BlockPos {
-        x: block_x,
-        y: 0,
-        z: block_z,
-    };
-    let chunk_pos = block_pos.to_chunk_pos(dimension);
-    let (local_x, _, local_z) = block_pos.in_chunk_offset();
-    let region_key = region_key_for_chunk(chunk_pos, region_layout, mode);
-    regions
-        .get(&region_key)
-        .and_then(|region| region.height_at_chunk_local(chunk_pos, local_x, local_z))
-}
-
-fn region_height_neighborhood_at_block(
-    regions: &RegionBakeMap,
-    region_layout: RegionLayout,
-    dimension: Dimension,
-    mode: RenderMode,
-    block_x: i32,
-    block_z: i32,
-    fallback: i16,
-) -> TerrainHeightNeighborhood {
-    let height_at = |x, z| {
-        region_height_at_block(regions, region_layout, dimension, mode, x, z).unwrap_or(fallback)
-    };
-    TerrainHeightNeighborhood {
-        center: fallback,
-        north_west: height_at(block_x - 1, block_z - 1),
-        north: height_at(block_x, block_z - 1),
-        north_east: height_at(block_x + 1, block_z - 1),
-        west: height_at(block_x - 1, block_z),
-        east: height_at(block_x + 1, block_z),
-        south_west: height_at(block_x - 1, block_z + 1),
-        south: height_at(block_x, block_z + 1),
-        south_east: height_at(block_x + 1, block_z + 1),
-    }
-}
-
-fn region_water_depth_at_block(
-    regions: &RegionBakeMap,
-    region_layout: RegionLayout,
-    dimension: Dimension,
-    mode: RenderMode,
-    block_x: i32,
-    block_z: i32,
-) -> u8 {
-    let block_pos = BlockPos {
-        x: block_x,
-        y: 0,
-        z: block_z,
-    };
-    let chunk_pos = block_pos.to_chunk_pos(dimension);
-    let (local_x, _, local_z) = block_pos.in_chunk_offset();
-    let region_key = region_key_for_chunk(chunk_pos, region_layout, mode);
-    regions
-        .get(&region_key)
-        .and_then(|region| {
-            let (pixel_x, pixel_z) = region.region_pixel(chunk_pos, local_x, local_z)?;
-            Some(region.water_depth_at_region_pixel(pixel_x, pixel_z))
-        })
-        .unwrap_or(0)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn region_atlas_aux_at_block(
-    regions: &RegionBakeMap,
-    region_layout: RegionLayout,
-    dimension: Dimension,
-    mode: RenderMode,
-    block_x: i32,
-    block_z: i32,
-    gbuffer_enabled: bool,
-) -> u32 {
-    let block_pos = BlockPos {
-        x: block_x,
-        y: 0,
-        z: block_z,
-    };
-    let chunk_pos = block_pos.to_chunk_pos(dimension);
-    let (local_x, _, local_z) = block_pos.in_chunk_offset();
-    let region_key = region_key_for_chunk(chunk_pos, region_layout, mode);
-    regions
-        .get(&region_key)
-        .and_then(|region| {
-            let (pixel_x, pixel_z) = region.region_pixel(chunk_pos, local_x, local_z)?;
-            if gbuffer_enabled {
-                Some(region.atlas_aux_at_region_pixel(pixel_x, pixel_z))
-            } else {
-                Some(u32::from(
-                    region.water_depth_at_region_pixel(pixel_x, pixel_z),
-                ))
-            }
-        })
-        .unwrap_or(0)
-}
-
-fn chunk_bake_height_at_block(
-    bakes: &BTreeMap<ChunkPos, ChunkBake>,
-    dimension: Dimension,
-    mode: RenderMode,
-    block_x: i32,
-    block_z: i32,
-) -> Option<i16> {
-    let block_pos = BlockPos {
-        x: block_x,
-        y: 0,
-        z: block_z,
-    };
-    let chunk_pos = block_pos.to_chunk_pos(dimension);
-    let (local_x, _, local_z) = block_pos.in_chunk_offset();
-    bakes.get(&chunk_pos).and_then(|bake| {
-        (bake.mode == mode)
-            .then(|| chunk_bake_relief_height(bake, u32::from(local_x), u32::from(local_z)))
-            .flatten()
-    })
-}
-
-fn chunk_bake_atlas_aux_at_block(
-    bakes: &BTreeMap<ChunkPos, ChunkBake>,
-    dimension: Dimension,
-    mode: RenderMode,
-    block_x: i32,
-    block_z: i32,
-) -> u32 {
-    let block_pos = BlockPos {
-        x: block_x,
-        y: 0,
-        z: block_z,
-    };
-    let chunk_pos = block_pos.to_chunk_pos(dimension);
-    let (local_x, _, local_z) = block_pos.in_chunk_offset();
-    bakes.get(&chunk_pos).map_or(0, |bake| {
-        if bake.mode == mode {
-            chunk_bake_atlas_aux(bake, u32::from(local_x), u32::from(local_z))
-        } else {
-            0
-        }
-    })
-}
-
-fn chunk_bake_height_neighborhood_at_block(
-    bakes: &BTreeMap<ChunkPos, ChunkBake>,
-    dimension: Dimension,
-    mode: RenderMode,
-    block_x: i32,
-    block_z: i32,
-    fallback: i16,
-) -> TerrainHeightNeighborhood {
-    let height_at =
-        |x, z| chunk_bake_height_at_block(bakes, dimension, mode, x, z).unwrap_or(fallback);
-    TerrainHeightNeighborhood {
-        center: fallback,
-        north_west: height_at(block_x - 1, block_z - 1),
-        north: height_at(block_x, block_z - 1),
-        north_east: height_at(block_x + 1, block_z - 1),
-        west: height_at(block_x - 1, block_z),
-        east: height_at(block_x + 1, block_z),
-        south_west: height_at(block_x - 1, block_z + 1),
-        south: height_at(block_x, block_z + 1),
-        south_east: height_at(block_x + 1, block_z + 1),
-    }
-}
-
-#[allow(clippy::cast_possible_truncation)]
+#[cfg(test)]
 fn surface_lit_color(
     palette: &RenderPalette,
     color: RgbaColor,
@@ -9728,22 +8761,48 @@ fn surface_lit_color(
     volume: Option<BlockVolumeContext<'_>>,
     boundary: Option<BlockBoundaryContext>,
 ) -> RgbaColor {
+    let lit = block_lighting(
+        palette,
+        color,
+        heights,
+        water_depth,
+        surface,
+        &TerrainLight::new(surface.lighting),
+    );
+    surface_detail(lit, heights, water_depth, surface, volume, boundary)
+}
+
+fn surface_detail(
+    lit: RgbaColor,
+    heights: TerrainHeightNeighborhood,
+    water_depth: u8,
+    surface: SurfaceRenderOptions,
+    volume: Option<BlockVolumeContext<'_>>,
+    boundary: Option<BlockBoundaryContext>,
+) -> RgbaColor {
     if shallow_water_skips_lighting(water_depth) {
-        return color;
+        return lit;
     }
-    let lit = terrain_lit_color(color, heights, water_depth, surface.lighting);
-    let moderated = moderate_surface_lighting(palette, color, lit, water_depth, surface);
-    let volumetric = apply_block_volume_shading(moderated, heights, water_depth, surface, volume);
+    let volumetric = apply_block_volume_shading(lit, heights, water_depth, surface, volume);
     apply_block_boundary_shading(volumetric, heights, water_depth, surface, boundary)
 }
 
-fn moderate_surface_lighting(
+#[inline]
+fn block_lighting(
     palette: &RenderPalette,
     base: RgbaColor,
-    lit: RgbaColor,
+    heights: TerrainHeightNeighborhood,
     water_depth: u8,
     surface: SurfaceRenderOptions,
+    light: &TerrainLight,
 ) -> RgbaColor {
+    if shallow_water_skips_lighting(water_depth) {
+        return base;
+    }
+    let lit = shade_terrain(base, heights, water_depth, surface.lighting, light);
+    if base.alpha == 255 && base == lit {
+        return base;
+    }
     if water_depth > 0 {
         return alpha_blend_surface(base, lit, 72);
     }
@@ -10772,6 +9831,21 @@ fn terrain_lit_color(
     water_depth: u8,
     lighting: TerrainLightingOptions,
 ) -> RgbaColor {
+    shade_terrain(
+        color,
+        heights,
+        water_depth,
+        lighting,
+        &TerrainLight::new(lighting),
+    )
+}
+fn shade_terrain(
+    color: RgbaColor,
+    heights: TerrainHeightNeighborhood,
+    water_depth: u8,
+    lighting: TerrainLightingOptions,
+    light: &TerrainLight,
+) -> RgbaColor {
     if color.alpha == 0 || !lighting.enabled {
         return color;
     }
@@ -10820,11 +9894,11 @@ fn terrain_lit_color(
     let normal_x = -dx / normal_length;
     let normal_y = 2.0 / normal_length;
     let normal_z = -dz / normal_length;
-    let mut illumination_options = lighting;
-    illumination_options.shadow_strength = shadow_strength;
-    illumination_options.highlight_strength = highlight_strength;
-    let (relative_light, mut factor) =
-        illumination([normal_x, normal_y, normal_z], illumination_options);
+    let (relative_light, mut factor) = light.illumination(
+        [normal_x, normal_y, normal_z],
+        shadow_strength,
+        highlight_strength,
+    );
     let relief = (dx.abs() + dz.abs()).min(24.0) / 24.0;
     factor -= relief * ambient_occlusion * 100.0;
     if edge_relief_strength > 0.0 {
@@ -10874,6 +9948,7 @@ fn u8_from_u64(value: u64) -> u8 {
     u8::try_from(value.min(u64::from(u8::MAX))).unwrap_or(u8::MAX)
 }
 
+#[cfg(test)]
 fn i16_from_i32(value: i32) -> i16 {
     i16::try_from(value).unwrap_or_else(|_| {
         if value.is_negative() {
@@ -13136,7 +12211,12 @@ mod tests {
             (TilePixelFormat::Bgra8, [3, 2, 1, 255]),
         ] {
             let mut pixels = [0; 4];
-            write_pixel(&mut pixels, 0, RgbaColor::new(1, 2, 3, 255), pixel_format);
+            super::super::pixels::pack_colors(
+                &[pack_rgba_color(RgbaColor::new(1, 2, 3, 255))],
+                &mut pixels,
+                pixel_format,
+                RenderSimdPolicy::Scalar,
+            );
             assert_eq!(pixels, expected);
         }
     }
@@ -13864,21 +12944,125 @@ mod tests {
             region_layout: layout,
             ..RenderOptions::default()
         };
-        let prepared = try_prepare_region_tile_compose_fast(
-            RgbaColor::new(0, 0, 0, 0),
+        let source = TileSource::Regions(&regions, options.region_layout);
+        let (plane, x, z) = source
+            .contiguous_region(&job, (0, 0), (31, 31), 32)
+            .expect("contiguous region");
+        let sample = BlockSample::region(plane, x, z, true);
+        assert_eq!(sample.color, Some(RgbaColor::new(10, 20, 30, 255)));
+        assert_eq!(atlas_aux_water_depth(sample.aux), 4);
+        assert_eq!(sample.height, Some(70));
+        let pixels = compose_tile(
+            &RenderPalette::default(),
             &job,
             &options,
-            &regions,
+            source,
+            &mut RenderDiagnostics::default(),
         )
-        .expect("fast prepare")
-        .expect("fast path");
-        assert_eq!(prepared.colors.len(), 64 * 64);
-        assert_eq!(
-            prepared.colors[0],
-            pack_rgba_color(RgbaColor::new(10, 20, 30, 255))
+        .unwrap();
+        assert_eq!(pixels.len(), 64 * 64 * 4);
+    }
+
+    #[test]
+    fn scaled_surface_matches_single_block_lighting_across_region_edges() {
+        let mode = RenderMode::SurfaceBlocks;
+        let layout = RegionLayout {
+            chunks_per_region: 1,
+        };
+        let mut options = RenderOptions {
+            region_layout: layout,
+            ..RenderOptions::default()
+        };
+        options.surface.atlas = AtlasRenderOptions::off();
+        options.surface.block_volume = BlockVolumeRenderOptions::off();
+        options.surface.block_boundaries = BlockBoundaryRenderOptions::off();
+        let palette = RenderPalette::default();
+        let mut regions = RegionBakeMap::new();
+        for x in [-1, 0] {
+            let coord = RegionCoord {
+                x,
+                z: 0,
+                dimension: Dimension::Overworld,
+            };
+            let chunk_region = coord.chunk_region(layout);
+            let mut payload = empty_region_payload(
+                mode,
+                options.surface,
+                16,
+                16,
+                RgbaColor::new(120, 140, 160, 255),
+            )
+            .unwrap();
+            let RegionBakePayload::Surface(surface) = &mut payload else {
+                panic!("expected surface")
+            };
+            surface
+                .relief_heights
+                .heights
+                .fill(if x == 0 { 80 } else { 64 });
+            regions.insert(
+                RegionBakeKey { coord, mode },
+                Arc::new(RegionBake {
+                    coord,
+                    layout,
+                    mode,
+                    covered_chunk_region: chunk_region,
+                    chunk_region,
+                    payload,
+                    diagnostics: RenderDiagnostics::default(),
+                    load_stats: None,
+                    copy_ms: 0,
+                    chunks_copied: 0,
+                    chunks_out_of_bounds: 0,
+                }),
+            );
+        }
+        let render = |x, repeat| {
+            let job = RenderJob {
+                coord: TileCoord {
+                    x,
+                    z: 0,
+                    dimension: Dimension::Overworld,
+                },
+                mode,
+                tile_size: 16 * repeat,
+                scale: 1,
+                pixels_per_block: repeat,
+            };
+            let mut diagnostics = RenderDiagnostics::default();
+            let pixels = compose_tile(
+                &palette,
+                &job,
+                &options,
+                TileSource::Regions(&regions, layout),
+                &mut diagnostics,
+            )
+            .unwrap();
+            (pixels, diagnostics)
+        };
+        let (single, _) = render(-1, 1);
+        let edge = neighborhood(64, |dx, _| (dx == 1).then_some(80));
+        let expected = surface_lit_color(
+            &palette,
+            RgbaColor::new(120, 140, 160, 255),
+            edge,
+            0,
+            options.surface,
+            None,
+            None,
         );
-        assert_eq!(prepared.water_depths[0], 4);
-        assert_eq!(prepared.heights[0], 70);
+        assert_ne!(&single[64..68], &single[124..128]);
+        assert_eq!(&single[124..128], &pack_rgba_color(expected).to_le_bytes());
+        let (scaled, stats) = render(-1, 4);
+        assert_eq!(stats.missing_chunks, 0);
+        for (i, pixel) in scaled.chunks_exact(4).enumerate() {
+            let offset = ((i / 64 / 4) * 16 + i % 64 / 4) * 4;
+            assert_eq!(pixel, &single[offset..offset + 4]);
+        }
+        let (_, missing) = render(1, 4);
+        assert_eq!(missing.missing_chunks, 64 * 64);
+        assert_eq!(missing.transparent_pixels, 64 * 64);
+        assert_eq!(missing.fallback_pixels, 64 * 64);
     }
 
     #[test]

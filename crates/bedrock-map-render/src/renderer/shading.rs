@@ -70,40 +70,53 @@ pub(super) fn terrain_gradient(
     }
 }
 
-/// Returns light-facing relief and its signed color adjustment.
-pub(super) fn illumination(normal: [f32; 3], lighting: TerrainLightingOptions) -> (f32, f32) {
-    let relative_light = match lighting.shading_mode {
-        TerrainShadingMode::Directional => directional_relief(
-            normal,
-            lighting.light_azimuth_degrees,
-            lighting.light_elevation_degrees,
-        ),
-        TerrainShadingMode::MultiDirectional => {
-            let mut total = 0.0;
-            for azimuth in [225.0_f32, 270.0, 315.0, 360.0] {
-                total += directional_relief(normal, azimuth, lighting.light_elevation_degrees);
+/// Light directions are constant across a tile, including the four-azimuth preset.
+pub(super) enum TerrainLight {
+    Directional([f32; 3]),
+    MultiDirectional([[f32; 3]; 4]),
+    SlopeWeighted([f32; 3]),
+    DropShadow,
+}
+
+impl TerrainLight {
+    pub(super) fn new(lighting: TerrainLightingOptions) -> Self {
+        let direction = |azimuth| light_direction(azimuth, lighting.light_elevation_degrees);
+        match lighting.shading_mode {
+            TerrainShadingMode::Directional => {
+                Self::Directional(direction(lighting.light_azimuth_degrees))
             }
-            total * 0.25
+            TerrainShadingMode::SlopeWeighted => {
+                Self::SlopeWeighted(direction(lighting.light_azimuth_degrees))
+            }
+            TerrainShadingMode::MultiDirectional => {
+                Self::MultiDirectional([225., 270., 315., 360.].map(direction))
+            }
+            TerrainShadingMode::DirectionalDropShadow => Self::DropShadow,
         }
-        TerrainShadingMode::SlopeWeighted => {
-            let directional = directional_relief(
-                normal,
-                lighting.light_azimuth_degrees,
-                lighting.light_elevation_degrees,
-            );
-            let slope = normal[0].hypot(normal[2]) / normal[1].max(f32::EPSILON);
-            let slope_weight = slope / (1.0 + slope);
-            directional * (0.7 + 0.3 * slope_weight) - slope_weight * 0.16
-        }
-        // `terrain_lit_color` handles this mode from the raw height samples.
-        TerrainShadingMode::DirectionalDropShadow => 0.0,
-    };
-    let factor = if relative_light >= 0.0 {
-        relative_light * lighting.highlight_strength * 100.0
-    } else {
-        relative_light * lighting.shadow_strength * 100.0
-    };
-    (relative_light, factor)
+    }
+
+    pub(super) fn illumination(&self, normal: [f32; 3], shadow: f32, highlight: f32) -> (f32, f32) {
+        let relief =
+            |[x, y, z]: [f32; 3]| normal[0].mul_add(x, normal[1].mul_add(y, normal[2] * z)) - y;
+        let relative_light = match *self {
+            Self::Directional(light) => relief(light),
+            Self::MultiDirectional(lights) => {
+                lights.into_iter().map(relief).fold(0., |a, b| a + b) * 0.25
+            }
+            Self::SlopeWeighted(light) => {
+                let slope = normal[0].hypot(normal[2]) / normal[1].max(f32::EPSILON);
+                let slope_weight = slope / (1.0 + slope);
+                relief(light) * (0.7 + 0.3 * slope_weight) - slope_weight * 0.16
+            }
+            Self::DropShadow => 0.,
+        };
+        let factor = if relative_light >= 0.0 {
+            relative_light * highlight * 100.0
+        } else {
+            relative_light * shadow * 100.0
+        };
+        (relative_light, factor)
+    }
 }
 
 /// Returns the reference drop-shadow multiplier for a 3×3 height neighborhood.
@@ -128,19 +141,27 @@ pub(super) fn directional_drop_shadow_multiplier(heights: [i16; 9]) -> f32 {
     shadow * height_factor
 }
 
-fn directional_relief(normal: [f32; 3], azimuth_degrees: f32, elevation_degrees: f32) -> f32 {
+fn light_direction(azimuth_degrees: f32, elevation_degrees: f32) -> [f32; 3] {
     let azimuth = azimuth_degrees.to_radians();
     let elevation = elevation_degrees.to_radians().clamp(0.01, 1.55);
     let light_horizontal = elevation.cos();
     let light_x = azimuth.sin() * light_horizontal;
     let light_y = elevation.sin();
     let light_z = -azimuth.cos() * light_horizontal;
-    normal[0].mul_add(light_x, normal[1].mul_add(light_y, normal[2] * light_z)) - light_y
+    [light_x, light_y, light_z]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn illumination(normal: [f32; 3], lighting: TerrainLightingOptions) -> (f32, f32) {
+        TerrainLight::new(lighting).illumination(
+            normal,
+            lighting.shadow_strength,
+            lighting.highlight_strength,
+        )
+    }
 
     fn ridge() -> [i16; 9] {
         [70, 62, 64, 68, 66, 78, 61, 72, 84]
