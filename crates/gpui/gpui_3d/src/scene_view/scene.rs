@@ -282,7 +282,7 @@ impl DrawSyncAudit {
         draws: usize,
         batch_id: u64,
     ) {
-        if !cfg!(debug_assertions) && !trace_timings() {
+        if !trace_timings() {
             return;
         }
         match path {
@@ -313,7 +313,7 @@ impl DrawSyncAudit {
         let total = self.resident + self.structural + self.full;
         if total > 0 {
             let upload = crate::gpu_upload_cost_estimate();
-            eprintln!(
+            log::debug!(
                 "gpui3d draw_sync_audit batch_id={} draws={} samples={} resident={} structural={} full={} resident_pct={:.1} structural_pct={:.1} full_pct={:.1} full_no_gpu_cull={} full_no_delta={} full_no_slots={} full_ineligible={} gpu_owner_upload_samples={} gpu_owner_ns_per_mib={} gpu_owner_ns_per_write={}",
                 batch_id, draws, total, self.resident, self.structural, self.full,
                 self.resident as f64 * 100.0 / total as f64,
@@ -3950,7 +3950,7 @@ impl SceneResources {
                 let (arena_pages, arena_capacity, arena_live, arena_dead) = self.arena.stats();
                 let (generated_pages, generated_capacity, generated_live, generated_dead) =
                     self.generated_arena.borrow().stats();
-                eprintln!(
+                log::debug!(
                     "gpui3d bindings batches={} reused={} positional_reused={} created={} cached={} deferred_prune={} elapsed_ms={:.2} arena_pages={} arena_capacity_bytes={} arena_live_bytes={} arena_dead_bytes={} generated_pages={} generated_capacity_bytes={} generated_live_bytes={} generated_dead_bytes={}",
                     self.batches.len(),
                     reused,

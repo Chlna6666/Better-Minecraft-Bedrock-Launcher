@@ -766,7 +766,7 @@ impl RendererTimingTrace {
         {
             return;
         }
-        log::info!(
+        log::debug!(
             "gpui3d render samples={} prepare_avg_ms={:.2} prepare_max_ms={:.2} commands_avg_ms={:.2} commands_max_ms={:.2} draw_calls_max={} gpu_cull_batches_max={} gpu_resident_draws_max={}",
             self.samples,
             self.prepare_total_us as f64 / self.samples as f64 / 1000.0,
@@ -786,15 +786,7 @@ impl RendererTimingTrace {
 }
 
 pub(super) fn trace_timings() -> bool {
-    #[cfg(debug_assertions)]
-    {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| std::env::var_os("GPUI_3D_TRACE_TIMINGS").is_some())
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        false
-    }
+    crate::gpu_submission_trace::enabled()
 }
 
 fn should_trim_scene(level: MemoryTrimLevel, last_used_at: Instant, now: Instant) -> bool {

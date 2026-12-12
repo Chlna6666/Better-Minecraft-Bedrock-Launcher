@@ -164,9 +164,30 @@ const fn phase_name(index: usize) -> &'static str {
     }
 }
 
-/// Enabled in debug builds; release builds omit this diagnostic path.
+/// Keep host timers and atomic counters off until explicitly requested.
 pub(crate) fn enabled() -> bool {
-    cfg!(debug_assertions)
+    #[cfg(debug_assertions)]
+    {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            let value = std::env::var("GPUI_3D_TRACE_TIMINGS").ok();
+            diagnostic_flag(value.as_deref())
+        })
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+fn diagnostic_flag(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        let value = value.trim();
+        ["1", "true", "yes", "on"]
+            .into_iter()
+            .any(|flag| value.eq_ignore_ascii_case(flag))
+    })
 }
 
 /// Measures a successful API call or host command-build operation only.
@@ -209,6 +230,16 @@ pub(crate) fn report(backend: BackendKind) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timing_diagnostics_require_an_explicit_enabled_value() {
+        for value in [None, Some(""), Some("0"), Some("off"), Some("false")] {
+            assert!(!diagnostic_flag(value));
+        }
+        for value in ["1", "TRUE", " yes ", "on"] {
+            assert!(diagnostic_flag(Some(value)));
+        }
+    }
 
     #[test]
     fn hardware_percentiles_use_nearest_rank() {
