@@ -2731,7 +2731,15 @@ fn render_install_location(colors: &ThemeColors, parent: Option<std::path::PathB
     use crate::core::version::locations;
 
     let config = crate::config::settings::read().map(|config| config.game).unwrap_or_default();
-    let directory = parent.clone().unwrap_or_else(locations::install_root);
+    let selected = parent.as_deref().or_else(|| {
+        config
+            .install_directory
+            .as_deref()
+            .filter(|path| path.is_absolute())
+    });
+    let directory = selected
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(locations::default_root);
     let path_text = div().text_size(px(12.)).text_color(colors.text_secondary)
         .min_w(px(0.)).child(directory.display().to_string());
     let frame = div().flex().flex_col().gap(px(6.))
@@ -2741,7 +2749,7 @@ fn render_install_location(colors: &ThemeColors, parent: Option<std::path::PathB
     if !config.install_directories.is_empty() {
         return frame.child(crate::ui::components::game_directory_picker::dropdown(
             colors, "game-install-directory", px(360.), &config.install_directories,
-            Some(&locations::default_root()), Some(&directory), select_install_parent,
+            selected, select_install_parent,
         )).child(path_text);
     }
 

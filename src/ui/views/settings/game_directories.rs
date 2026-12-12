@@ -62,9 +62,6 @@ fn section(colors: &ThemeColors, config: &GameConfig, kind: DirectoryKind) -> Di
                     ),
                 ),
         );
-    if kind == DirectoryKind::Install {
-        section = section.child(built_in_row(colors, config.install_directory.is_none()));
-    }
     let entries = kind.entries(config);
     for (index, entry) in entries.iter().enumerate() {
         let is_default = kind == DirectoryKind::Install
@@ -74,35 +71,18 @@ fn section(colors: &ThemeColors, config: &GameConfig, kind: DirectoryKind) -> Di
                 .is_some_and(|path| same_path(path, &entry.path));
         section = section.child(directory_row(colors, kind, index, entry, is_default));
     }
-    if kind == DirectoryKind::Data && entries.is_empty() {
+    if entries.is_empty() {
         section = section.child(
             div()
                 .text_size(px(13.))
                 .text_color(colors.text_secondary)
-                .child(t!("GameDirectories.data_empty")),
+                .child(match kind {
+                    DirectoryKind::Install => t!("GameDirectories.install_empty"),
+                    DirectoryKind::Data => t!("GameDirectories.data_empty"),
+                }),
         );
     }
     section
-}
-
-fn built_in_row(colors: &ThemeColors, is_default: bool) -> Div {
-    row(colors)
-        .child(directory_text(
-            colors,
-            t!("GameDirectories.built_in"),
-            &crate::core::version::locations::default_root(),
-        ))
-        .when(is_default, |view| view.child(default_label(colors)))
-        .when(!is_default, |view| {
-            view.child(
-                ghost_button(
-                    colors,
-                    "restore-default-install-root",
-                    t!("GameDirectories.set_default"),
-                )
-                .on_click(|_, _, cx| set_default(None, cx)),
-            )
-        })
 }
 
 fn directory_row(
@@ -133,7 +113,7 @@ fn directory_row(
                 .when(kind == DirectoryKind::Install && !is_default, |view| {
                     view.child(
                         ghost_button(colors, id("default"), t!("GameDirectories.set_default"))
-                            .on_click(move |_, _, cx| set_default(Some(default_path.clone()), cx)),
+                            .on_click(move |_, _, cx| set_default(default_path.clone(), cx)),
                     )
                 })
                 .child(
@@ -347,8 +327,8 @@ fn save_name(kind: DirectoryKind, path: &Path, name: String, cx: &mut App) {
     }
 }
 
-fn set_default(path: Option<PathBuf>, cx: &mut App) {
-    change(move |config| config.install_directory = path, cx);
+fn set_default(path: PathBuf, cx: &mut App) {
+    change(move |config| config.install_directory = Some(path), cx);
 }
 
 fn remove(kind: DirectoryKind, path: &Path, cx: &mut App) {

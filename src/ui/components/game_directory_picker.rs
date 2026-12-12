@@ -12,16 +12,11 @@ pub(crate) fn dropdown(
     id: &'static str,
     width: Pixels,
     entries: &[NamedGameDirectory],
-    built_in: Option<&Path>,
     selected: Option<&Path>,
     on_select: impl Fn(PathBuf, &mut App) + 'static,
 ) -> Dropdown {
-    let mut paths = Vec::new();
+    let mut paths = Vec::<PathBuf>::new();
     let mut options = Vec::new();
-    if let Some(path) = built_in {
-        paths.push(path.to_path_buf());
-        options.push(directory_option(t!("GameDirectories.built_in"), path));
-    }
     for entry in entries {
         if !paths.iter().any(|path| same_path(path, &entry.path)) {
             paths.push(entry.path.clone());
@@ -44,7 +39,7 @@ pub(crate) fn dropdown(
     let label = options
         .get(selected_index)
         .map(|option| option.label.clone())
-        .unwrap_or_else(|| t!("GameDirectories.choose_data"));
+        .unwrap_or_else(|| t!("DownloadPage.choose_install_location"));
     options.push(DropdownOption::from(t!("GameDirectories.browse")));
     Dropdown::new(
         id,
