@@ -12,6 +12,7 @@ use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
 use anyhow::{Context, Result, anyhow, bail};
 use bmcbl_plugin_runtime as abi;
 use gpui::{App, BorrowAppContext, ClipboardItem, Global, Hsla, SharedString};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Read;
@@ -766,9 +767,11 @@ pub struct PluginRegistry {
     package_cache_dir: PathBuf,
     engine: Arc<std::sync::OnceLock<Result<abi::PluginEngine, String>>>,
     activating: BTreeSet<(String, u64)>,
-    event_queue: VecDeque<(PluginEvent, Arc<Mutex<EventCascade>>)>,
-    event_pending: bool,
-    early_job_events: Vec<(String, u64, String)>,
+    // Delivery bookkeeping is not rendered UI state. Mutating it must not
+    // notify PluginRegistry observers or invalidate its retained readers.
+    event_queue: RefCell<VecDeque<(PluginEvent, Arc<Mutex<EventCascade>>)>>,
+    event_pending: Cell<bool>,
+    early_job_events: Vec<(String, u64, String, bool)>,
     background_activation: bool,
     plugins: BTreeMap<String, PluginInstance>,
     pages: BTreeMap<(String, String), PluginPage>,
@@ -867,8 +870,8 @@ impl PluginRegistry {
             package_cache_dir,
             engine: Arc::default(),
             activating: BTreeSet::new(),
-            event_queue: VecDeque::new(),
-            event_pending: false,
+            event_queue: RefCell::default(),
+            event_pending: Cell::new(false),
             early_job_events: Vec::new(),
             background_activation: false,
             plugins: BTreeMap::new(),
@@ -3543,7 +3546,7 @@ fn plugin_event_to_abi(event: &PluginEvent) -> abi::PluginEvent {
         plugin_id: event.plugin_id.clone(),
         page_id: event.page_id.clone(),
         kind: match &event.kind {
-            PluginEventKind::JobReady { job_id } => abi::PluginEventKind::JobReady(abi::JobReadyEvent {
+            PluginEventKind::JobReady { job_id, .. } => abi::PluginEventKind::JobReady(abi::JobReadyEvent {
             job_id: job_id.clone(),
         }),
         PluginEventKind::RouteChanged { path } => {
@@ -4009,8 +4012,8 @@ fn start_pending_activations(cx: &mut App) {
                 start_pending_activations(cx);
             }
             let early = cx.update_global(|registry: &mut PluginRegistry, _| std::mem::take(&mut registry.early_job_events));
-            for (id, generation, job_id) in early {
-                dispatch_job_ready(cx, id, generation, job_id);
+            for (id, generation, job_id, empty_native_read) in early {
+                dispatch_job_ready(cx, id, generation, job_id, empty_native_read);
             }
             cx.refresh_windows();
         });
@@ -4720,12 +4723,17 @@ pub fn start_import_plugin_task(cx: &mut App, source_path: PathBuf) -> Result<St
     Ok(task_id)
 }
 
-pub(super) fn notify_job_ready(plugin_id: &str, generation: u64, job_id: String) {
+pub(super) fn notify_job_ready(
+    plugin_id: &str,
+    generation: u64,
+    job_id: String,
+    empty_native_read: bool,
+) {
     if let Some(sender) = ASYNC_APP_REFRESH_NOTIFICATION.get().and_then(|sender| {
         sender.lock().unwrap_or_else(|error| error.into_inner()).clone()
     }) {
         let _ = sender.unbounded_send(crate::plugins::watcher::Message::JobReady {
-            plugin_id: plugin_id.to_string(), generation, job_id,
+            plugin_id: plugin_id.to_string(), generation, job_id, empty_native_read,
         });
     }
 }
@@ -4789,7 +4797,13 @@ pub(super) fn prompt_native_download(
     }).detach();
 }
 
-pub(super) fn dispatch_job_ready(cx: &mut App, plugin_id: String, generation: u64, job_id: String) {
+pub(super) fn dispatch_job_ready(
+    cx: &mut App,
+    plugin_id: String,
+    generation: u64,
+    job_id: String,
+    empty_native_read: bool,
+) {
     let registry = cx.global::<PluginRegistry>();
     if !registry.plugins.get(&plugin_id).is_some_and(|instance| instance.enabled && instance.generation == generation) {
         return;
@@ -4797,13 +4811,13 @@ pub(super) fn dispatch_job_ready(cx: &mut App, plugin_id: String, generation: u6
     if registry.activating.contains(&(plugin_id.clone(), generation)) {
         cx.update_global(|registry: &mut PluginRegistry, _| {
             if registry.early_job_events.len() < 32 {
-                registry.early_job_events.push((plugin_id, generation, job_id));
+                registry.early_job_events.push((plugin_id, generation, job_id, empty_native_read));
             }
         });
         return;
     }
     dispatch_app_event(cx, PluginEvent {
-        plugin_id: Some(plugin_id), page_id: None, kind: PluginEventKind::JobReady { job_id },
+        plugin_id: Some(plugin_id), page_id: None, kind: PluginEventKind::JobReady { job_id, empty_native_read },
     });
 }
 
@@ -4872,24 +4886,37 @@ fn dispatch_app_event(cx: &mut App, event: PluginEvent) {
 }
 
 fn enqueue_app_event(cx: &mut App, event: PluginEvent, cascade: Arc<Mutex<EventCascade>>) {
-    cx.update_global(|registry: &mut PluginRegistry, _| {
-        if registry.event_queue.len() < 128 {
-            registry.event_queue.push_back((event, cascade));
+    {
+        let mut queue = cx.global::<PluginRegistry>().event_queue.borrow_mut();
+        if queue.len() < 128 {
+            queue.push_back((event, cascade));
         }
-    });
+    }
     run_app_events(cx);
 }
 
+fn take_next_app_event(cx: &App) -> Option<(PluginEvent, Arc<Mutex<EventCascade>>)> {
+    let registry = cx.global::<PluginRegistry>();
+    if registry.event_pending.get() {
+        return None;
+    }
+    let entry = registry.event_queue.borrow_mut().pop_front()?;
+    registry.event_pending.set(true);
+    Some(entry)
+}
+
+fn app_event_needs_refresh(
+    kind: &PluginEventKind,
+    succeeded: bool,
+    has_effects: bool,
+    poisoned: bool,
+) -> bool {
+    !matches!(kind, PluginEventKind::JobReady { empty_native_read: true, .. })
+        || !succeeded || has_effects || poisoned
+}
+
 fn run_app_events(cx: &mut App) {
-    let event = cx.update_global(|registry: &mut PluginRegistry, _| {
-        if registry.event_pending {
-            return None;
-        }
-        let entry = registry.event_queue.pop_front()?;
-        registry.event_pending = true;
-        Some(entry)
-    });
-    let Some((event, cascade)) = event else { return };
+    let Some((event, cascade)) = take_next_app_event(cx) else { return };
     let theme = current_theme_snapshot(cx);
     let clipboard = clipboard_text_snapshot_for_event(cx, &event);
     let work = {
@@ -4918,35 +4945,49 @@ fn run_app_events(cx: &mut App) {
             }).collect::<Vec<_>>()
         }).await;
         let _ = cx.update(|cx| {
-            let effects = cx.update_global(|registry: &mut PluginRegistry, _| {
-                let mut effects = Vec::new();
-                let mut targets = Vec::new();
-                for (id, generation, result, pending, poisoned) in result.unwrap_or_default() {
-                    if !registry.plugins.get(&id).is_some_and(|instance| {
-                        instance.enabled && instance.generation == generation
-                    }) {
-                        continue;
-                    }
-                    if let Err(error) = result {
-                        let text = format!("plugin event failed: {}", error.message);
-                        warn!(plugin_id = %id, error = %text, "plugin event failed");
-                        registry.push_log(id.clone(), abi::LogLevel::Error, text.clone());
-                        if poisoned {
-                            registry.mark_unhealthy(&id, text);
-                        }
-                    }
-                    targets.push(id);
-                    effects.extend(pending);
+            let mut updates = result.unwrap_or_default();
+            let registry = cx.global::<PluginRegistry>();
+            updates.retain(|(id, generation, result, pending, poisoned)| {
+                if !registry.plugins.get(id).is_some_and(|instance| {
+                    instance.enabled && instance.generation == *generation
+                }) {
+                    return false;
                 }
-                if !targets.is_empty() {
-                    registry.invalidate_render_cache_for_event(&event, &targets);
+                let needs_refresh = app_event_needs_refresh(
+                    &event.kind,
+                    result.is_ok(),
+                    !pending.is_empty(),
+                    *poisoned,
+                );
+                if !needs_refresh {
+                    tracing::trace!(plugin_id = %id, "empty native event read completed without a UI change");
                 }
-                effects
+                needs_refresh
             });
-            apply_plugin_effects(cx, effects, &cascade);
-            cx.update_global(|registry: &mut PluginRegistry, _| registry.event_pending = false);
+            if !updates.is_empty() {
+                let effects = cx.update_global(|registry: &mut PluginRegistry, _| {
+                    let mut effects = Vec::new();
+                    let mut targets = Vec::new();
+                    for (id, _, result, pending, poisoned) in updates {
+                        if let Err(error) = result {
+                            let text = format!("plugin event failed: {}", error.message);
+                            warn!(plugin_id = %id, error = %text, "plugin event failed");
+                            registry.push_log(id.clone(), abi::LogLevel::Error, text.clone());
+                            if poisoned {
+                                registry.mark_unhealthy(&id, text);
+                            }
+                        }
+                        targets.push(id);
+                        effects.extend(pending);
+                    }
+                    registry.invalidate_render_cache_for_event(&event, &targets);
+                    effects
+                });
+                apply_plugin_effects(cx, effects, &cascade);
+                cx.refresh_windows();
+            }
+            cx.global::<PluginRegistry>().event_pending.set(false);
             run_app_events(cx);
-            cx.refresh_windows();
         });
     }).detach();
 }
@@ -5231,6 +5272,19 @@ fn route_target_from_abi(target: abi::RouteTarget) -> crate::ui::navigation::Rou
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_native_completion_refreshes_only_on_error_or_guest_effect() {
+        let event = |empty_native_read| PluginEventKind::JobReady {
+            job_id: "test".into(),
+            empty_native_read,
+        };
+        assert!(!app_event_needs_refresh(&event(true), true, false, false));
+        assert!(app_event_needs_refresh(&event(false), true, false, false));
+        assert!(app_event_needs_refresh(&event(true), false, false, false));
+        assert!(app_event_needs_refresh(&event(true), true, true, false));
+        assert!(app_event_needs_refresh(&event(true), true, false, true));
+    }
 
     #[test]
     fn shared_view_cache_evicts_cold_views_but_not_live_page_leases() {

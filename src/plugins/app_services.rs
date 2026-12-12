@@ -171,9 +171,10 @@ impl ServiceJobs {
             })
             .await
             .unwrap_or_else(|_| Err(PluginError::timeout("BMCBL service deadline exceeded")));
+            let empty_native_read = is_empty_native_read(service, &result);
             if let Some(job) = lock(&jobs).jobs.get_mut(&job_id) {
                 job.result = Some(result);
-                super::runtime::notify_job_ready(&plugin_id, generation, job_id);
+                super::runtime::notify_job_ready(&plugin_id, generation, job_id, empty_native_read);
             }
         })
         .map_err(PluginError::app)?;
@@ -248,4 +249,27 @@ pub(super) fn encode(value: &impl Serialize) -> ServiceResult {
         return Err(PluginError::invalid_input("service result exceeds 4 MiB"));
     }
     postcard::to_allocvec(value).map_err(|error| PluginError::app(error.to_string()))
+}
+
+// A native event read returns postcard's Vec<u8>. Its canonical empty
+// encoding is a single zero length byte. The plugin still receives JobReady.
+fn is_empty_native_read(service: &str, result: &ServiceResult) -> bool {
+    service == "native.read-events" && result.as_ref().is_ok_and(|bytes| bytes == &[0])
+}
+
+#[cfg(test)]
+mod event_read_tests {
+    use super::*;
+
+    #[test]
+    fn only_empty_native_event_batches_are_quiet() {
+        let empty = encode(&Vec::<u8>::new());
+        assert!(is_empty_native_read("native.read-events", &empty));
+        assert!(!is_empty_native_read("native.call", &empty));
+        assert!(!is_empty_native_read("native.read-events", &encode(&vec![42u8])));
+        assert!(!is_empty_native_read(
+            "native.read-events",
+            &Err(PluginError::timeout("deadline exceeded"))
+        ));
+    }
 }
