@@ -259,7 +259,7 @@ fn map_viewer_preview_3d_transparent_blocks_are_classified() {
 fn map_viewer_preview_3d_collects_common_detail_blocks_as_geometry() {
     let palette = RenderPalette::default();
     let block = BlockKey { x: 0, y: 64, z: 0 };
-    let mut builder = StructureChunkBuilder::default();
+    let mut builder = ChunkBlocks::default();
 
     for (offset, state) in [
         (
@@ -293,14 +293,14 @@ fn map_viewer_preview_3d_collects_common_detail_blocks_as_geometry() {
         .unwrap_or_else(|error| panic!("{error}"));
     }
 
-    assert_eq!(builder.blocks.detail_blocks.len(), 4);
-    assert!(builder.blocks.occupied.is_empty());
+    assert_eq!(builder.detail_blocks.len(), 4);
+    assert!(builder.occupied.is_empty());
 }
 
 #[test]
 fn map_viewer_preview_3d_collects_variant_detail_blocks_as_non_full_geometry() {
     let palette = RenderPalette::default();
-    let mut builder = StructureChunkBuilder::default();
+    let mut builder = ChunkBlocks::default();
 
     for (offset, state) in [
         (0, test_block_state("minecraft:iron_bars")),
@@ -327,8 +327,8 @@ fn map_viewer_preview_3d_collects_variant_detail_blocks_as_non_full_geometry() {
         .unwrap_or_else(|error| panic!("{error}"));
     }
 
-    assert_eq!(builder.blocks.detail_blocks.len(), 9);
-    assert!(builder.blocks.occupied.is_empty());
+    assert_eq!(builder.detail_blocks.len(), 9);
+    assert!(builder.occupied.is_empty());
 }
 
 #[test]

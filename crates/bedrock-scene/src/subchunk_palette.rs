@@ -1,93 +1,52 @@
 use super::*;
 
-/// Cache the palette classification for one 16^3 subchunk. PackedIndices
-/// provides a direct O(1) palette index lookup, so there is no reason to
-/// normalize block names or check whether a water storage exists 4,096 times.
-/// A palette with no renderable states is guaranteed not to emit any geometry.
-pub(super) struct SubchunkPalette {
-    pub(super) primary: Vec<BlockClass>,
+type Entry<'a> = (&'a BlockState, BlockClass);
+
+pub(super) struct SubchunkPalette<'a> {
+    layers: Vec<(&'a bedrock_world::BlockPalette, Vec<BlockClass>)>,
     pub(super) renderable: bool,
-    pub(super) has_fluid: bool,
-    /// Only storages with water/lava entries, ordered top layer first.
-    /// Dense palette indices are retained without per-block state-name checks.
-    pub(super) fluid_layers: Vec<(usize, Vec<Option<BlockClass>>)>,
 }
 
-impl SubchunkPalette {
-    pub(super) fn classify(subchunk: &bedrock_world::SubChunk) -> Self {
-        let bedrock_world::SubChunkFormat::Paletted { storages, .. } = &subchunk.format else {
-            // Unknown/legacy subchunk formats keep the old conservative path.
-            return Self {
-                primary: Vec::new(),
-                renderable: true,
-                has_fluid: true,
-                fluid_layers: Vec::new(),
-            };
-        };
-        let mut primary = Vec::new();
+impl<'a> SubchunkPalette<'a> {
+    pub(super) fn classify(section: &'a bedrock_world::SubChunk) -> Self {
+        let mut layers = Vec::new();
         let mut renderable = false;
-        let mut fluid_layers = Vec::new();
-        for (index, storage) in storages.iter().enumerate() {
-            let mut classes = Vec::with_capacity(storage.states.len());
-            let mut contains_fluid = false;
-            for state in &storage.states {
-                let class = block_class(&state.name);
-                if index == 0 {
-                    primary.push(class);
+        // Only paletted sections expose block states through SubChunk.
+        if let bedrock_world::SubChunkFormat::Paletted { storages, .. } = &section.format {
+            for storage in storages {
+                let classes = storage
+                    .states
+                    .iter()
+                    .map(|state| block_class(&state.name))
+                    .collect::<Vec<_>>();
+                if classes.iter().copied().any(block_class_is_renderable) {
+                    renderable = true;
+                } else if !layers.is_empty() {
+                    continue;
                 }
-                renderable |= block_class_is_renderable(class);
-                let fluid = matches!(class, BlockClass::Water | BlockClass::Lava).then_some(class);
-                contains_fluid |= fluid.is_some();
-                classes.push(fluid);
-            }
-            if contains_fluid {
-                fluid_layers.push((index, classes));
+                layers.push((storage, classes));
             }
         }
-        // Bedrock's visible_block_states_at scans storages in reverse; match
-        // that order when several distinct fluid layers overlap.
-        fluid_layers.reverse();
-        Self {
-            primary,
-            renderable,
-            has_fluid: !fluid_layers.is_empty(),
-            fluid_layers,
-        }
+        Self { layers, renderable }
     }
 
-    pub(super) fn fluid_at<'a>(
-        &self,
-        subchunk: &'a bedrock_world::SubChunk,
-        x: u8,
-        y: u8,
-        z: u8,
-    ) -> Option<(&'a BlockState, BlockClass)> {
-        if !self.has_fluid {
-            return None;
-        }
-        if let bedrock_world::SubChunkFormat::Paletted { storages, .. } = &subchunk.format {
-            for (layer_index, classes) in &self.fluid_layers {
-                let Some(storage) = storages.get(*layer_index) else {
-                    continue;
-                };
-                let Some(palette_index) = storage.index_at(x, y, z) else {
-                    continue;
-                };
-                let palette_index = usize::from(palette_index);
-                let Some(Some(class)) = classes.get(palette_index) else {
-                    continue;
-                };
-                let Some(state) = storage.states.get(palette_index) else {
-                    continue;
-                };
-                return Some((state, *class));
+    pub(super) fn layers_at(&self, x: u8, y: u8, z: u8) -> (Option<Entry<'a>>, Option<Entry<'a>>) {
+        let mut entries = self.layers.iter().map(|(storage, classes)| {
+            let index = usize::from(storage.index_at(x, y, z)?);
+            let class = *classes.get(index)?;
+            block_class_is_renderable(class).then(|| (&storage.states[index], class))
+        });
+        let primary = entries.next().flatten();
+        // Topmost fluid wins even beneath a non-fluid overlay. A solid
+        // overlay only fills an empty primary layer.
+        let mut fallback = None;
+        for entry in entries.rev().flatten() {
+            if matches!(entry.1, BlockClass::Water | BlockClass::Lava) {
+                return (primary, Some(entry));
             }
-            return None;
+            fallback.get_or_insert(entry);
         }
-        subchunk.visible_block_states_at(x, y, z).find_map(|state| {
-            let class = block_class(&state.name);
-            matches!(class, BlockClass::Water | BlockClass::Lava).then_some((state, class))
-        })
+        (primary, fallback)
     }
 }
 
@@ -124,46 +83,38 @@ mod palette_collect_tests {
     #[test]
     fn multiple_fluid_storages_use_top_layer_priority() {
         let data = section(&[&["minecraft:water"], &["minecraft:lava"]]);
-        let classified = SubchunkPalette::classify(&data);
-        assert_eq!(
-            classified
-                .fluid_layers
-                .iter()
-                .map(|(i, _)| *i)
-                .collect::<Vec<_>>(),
-            [1, 0]
-        );
-        assert_eq!(
-            classified.fluid_at(&data, 2, 3, 4).map(|(_, class)| class),
-            Some(BlockClass::Lava)
-        );
+        let palette = SubchunkPalette::classify(&data);
+        let (primary, secondary) = palette.layers_at(2, 3, 4);
+        assert_eq!(primary.unwrap().1, BlockClass::Water);
+        assert_eq!(secondary.unwrap().1, BlockClass::Lava);
     }
 
     #[test]
     fn skips_all_air_subchunks_without_losing_waterlogged_overlay() {
-        let air = SubchunkPalette::classify(&section(&[&["minecraft:air", "minecraft:cave_air"]]));
-        assert!(!air.renderable);
-        assert!(!air.has_fluid);
+        let air = section(&[&["minecraft:air", "minecraft:cave_air"]]);
+        assert!(!SubchunkPalette::classify(&air).renderable);
+        let data = section(&[&["minecraft:oak_stairs"], &["minecraft:water"]]);
+        let palette = SubchunkPalette::classify(&data);
+        assert!(palette.renderable);
+        let (primary, secondary) = palette.layers_at(3, 4, 5);
+        assert_eq!(primary.unwrap().1, BlockClass::DetailOpaque);
+        assert_eq!(secondary.unwrap().1, BlockClass::Water);
+        let stone = section(&[&["minecraft:stone", "minecraft:deepslate"]]);
+        let (primary, secondary) = SubchunkPalette::classify(&stone).layers_at(0, 0, 0);
+        assert_eq!(primary.unwrap().1, BlockClass::Opaque);
+        assert!(secondary.is_none());
+    }
 
-        let waterlogged =
-            SubchunkPalette::classify(&section(&[&["minecraft:oak_stairs"], &["minecraft:water"]]));
-        assert!(waterlogged.renderable);
-        assert!(waterlogged.has_fluid);
-        assert_eq!(waterlogged.primary, [BlockClass::DetailOpaque]);
-        assert_eq!(waterlogged.fluid_layers.len(), 1);
-        assert_eq!(waterlogged.fluid_layers[0].0, 1);
-        let waterlogged_data = section(&[&["minecraft:oak_stairs"], &["minecraft:water"]]);
-        assert_eq!(
-            waterlogged
-                .fluid_at(&waterlogged_data, 3, 4, 5)
-                .map(|(_, class)| class),
-            Some(BlockClass::Water)
-        );
-
-        let stone =
-            SubchunkPalette::classify(&section(&[&["minecraft:stone", "minecraft:deepslate"]]));
-        assert_eq!(stone.primary, [BlockClass::Opaque; 2]);
-        assert!(!stone.has_fluid);
-        assert!(stone.fluid_layers.is_empty());
+    #[test]
+    fn air_primary_preserves_top_solid_unless_a_fluid_is_present() {
+        let air = &["minecraft:air"][..];
+        let stone = &["minecraft:stone"][..];
+        let data = section(&[air, air, stone]);
+        let (primary, secondary) = SubchunkPalette::classify(&data).layers_at(0, 0, 0);
+        assert!(primary.is_none());
+        assert_eq!(secondary.unwrap().1, BlockClass::Opaque);
+        let data = section(&[air, &["minecraft:water"], stone]);
+        let (_, secondary) = SubchunkPalette::classify(&data).layers_at(0, 0, 0);
+        assert_eq!(secondary.unwrap().1, BlockClass::Water);
     }
 }

@@ -153,11 +153,28 @@ fn map_viewer_preview_3d_uses_the_full_single_frame_gpu_face_budget() {
 
 #[test]
 fn map_viewer_preview_3d_block_records_do_not_reject_large_chunks() {
-    let mut budget = BlockBudget::unbounded();
-
-    for _ in 0..(16 * 1024 + 1) {
-        assert!(budget.try_take());
-    }
+    let subchunks = (0..5)
+        .map(|y| {
+            let storage = bedrock_world::BlockPalette::with_unpacked_indices(
+                vec![test_block_state("minecraft:stone")],
+                vec![0; 4096],
+                None,
+            );
+            (
+                y,
+                bedrock_world::SubChunk {
+                    y,
+                    format: bedrock_world::SubChunkFormat::Paletted {
+                        version: 9,
+                        storages: vec![storage],
+                    },
+                },
+            )
+        })
+        .collect();
+    let chunk = test_render_chunk_with_subchunks(subchunks);
+    let blocks = collect::collect(&chunk, None, None, |_| true).unwrap();
+    assert_eq!(blocks.occupied.len(), 5 * 4096);
 }
 
 #[test]
@@ -487,7 +504,7 @@ fn map_viewer_preview_3d_detail_blocks_generate_non_full_cube_faces() {
         },
         0,
     );
-    let mut chunk_builder = StructureChunkBuilder::default();
+    let mut chunk_builder = ChunkBlocks::default();
     let state = test_block_state_with_tag("minecraft:stone_slab", "top_slot_bit", NbtTag::Byte(0));
     push_structure_block(block, Some(&state), None, &palette, &mut chunk_builder)
         .unwrap_or_else(|error| panic!("{error}"));
@@ -495,7 +512,7 @@ fn map_viewer_preview_3d_detail_blocks_generate_non_full_cube_faces() {
         chunk_key: ChunkKey { x: 0, z: 0 },
         subchunk_count: 1,
         internally_culled_blocks: 0,
-        blocks: Some(chunk_builder.blocks),
+        blocks: Some(chunk_builder),
     });
 
     builder
@@ -531,16 +548,16 @@ fn map_viewer_preview_3d_glass_panes_use_detail_glass_layer() {
         },
         0,
     );
-    let mut chunk_builder = StructureChunkBuilder::default();
+    let mut chunk_builder = ChunkBlocks::default();
     let state = test_block_state("minecraft:glass_pane");
     push_structure_block(block, Some(&state), None, &palette, &mut chunk_builder)
         .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(chunk_builder.blocks.glass_detail_blocks.len(), 1);
+    assert_eq!(chunk_builder.glass_detail_blocks.len(), 1);
     builder.insert_prepared(PreparedChunk {
         chunk_key: ChunkKey { x: 0, z: 0 },
         subchunk_count: 1,
         internally_culled_blocks: 0,
-        blocks: Some(chunk_builder.blocks),
+        blocks: Some(chunk_builder),
     });
 
     builder

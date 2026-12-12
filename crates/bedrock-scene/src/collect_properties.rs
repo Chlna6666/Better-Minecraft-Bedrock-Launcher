@@ -124,6 +124,7 @@ pub(super) struct BlockProperties {
     pub(super) connection_kind: Option<ConnectionKind>,
     pub(super) neighbor_model: NeighborModel,
     pub(super) fluid_height: f32,
+    pub(super) foliage: bool,
     shape: Option<Arc<DetailShape>>,
     resolved_shape: bool,
 }
@@ -144,9 +145,12 @@ impl BlockProperties {
                     .flatten()
             })
             .map(Arc::new);
+        let normalized_name = normalized_block_name(&state.name);
         let properties = Self {
             material: material_name(material_source.as_ref(), class),
-            normalized_name: Arc::from(normalized_block_name(&state.name)),
+            foliage: class == BlockClass::Opaque
+                && super::is_foliage_block(normalized_name.trim_start_matches("minecraft:")),
+            normalized_name: Arc::from(normalized_name),
             stair_state: stair_state(state),
             connection_kind: connection_kind(state),
             // Piston bases keep the resolved palette shape (the retracted platform cube)

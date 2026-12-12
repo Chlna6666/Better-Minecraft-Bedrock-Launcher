@@ -1,168 +1,129 @@
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn push_collected_block(
-    key: BlockKey,
-    state: &BlockState,
-    block_class: BlockClass,
-    biome: Option<BiomeSample>,
-    block_entity_state: Option<BlockEntityModelState>,
-    properties: &BlockProperties,
-    colors: &mut BlockColorCache,
-    block_budget: &mut BlockBudget,
-    connection_kinds: &mut FxHashMap<BlockKey, ConnectionKind>,
-    occupied: &mut FxHashSet<BlockKey>,
-    foliage: &mut FxHashSet<BlockKey>,
-    glass: &mut FxHashSet<BlockKey>,
-    water: &mut FxHashSet<BlockKey>,
-    lava: &mut FxHashSet<BlockKey>,
-    opaque_blocks: &mut Vec<BlockRecord>,
-    glass_blocks: &mut Vec<BlockRecord>,
-    detail_blocks: &mut Vec<DetailBlock>,
-    glass_detail_blocks: &mut Vec<DetailBlock>,
-    water_blocks: &mut Vec<FluidBlock>,
-    lava_blocks: &mut Vec<FluidBlock>,
-    min_x: &mut i32,
-    max_x: &mut i32,
-    min_y: &mut i16,
-    max_y: &mut i16,
-    min_z: &mut i32,
-    max_z: &mut i32,
-) -> Result<(), String> {
-    if !block_budget.try_take() {
-        return Err("3D 预览单区块方块记录超出预算".to_string());
-    }
-    include_block_bounds(key, min_x, max_x, min_y, max_y, min_z, max_z);
-    // A banner's dye and pattern layers live on the block entity, so its faces name a
-    // per-variant material that the texture stage composites from `banner_base` + `banner.tga`.
-    // The composited sheet already carries the dye, so the vertex colour stays white.
-    let banner_art = block_entity_state
-        .as_ref()
-        .and_then(|state| state.banner.clone())
-        .filter(|_| is_banner_block(&state.name));
-    let material = banner_art.as_ref().map_or_else(
-        || properties.material.clone(),
-        |art| MaterialName::from(art.material_name()),
-    );
-    let normalized_name = properties.normalized_name.clone();
-    let stair_state = properties.stair_state;
-    if let Some(kind) = properties.connection_kind {
-        connection_kinds.insert(key, kind);
-    }
-    let shape = properties.shape(state, block_entity_state.as_ref());
-    let neighbor_model = properties.neighbor_model;
-    // Colors depend only on the immutable palette entry and the biome sample;
-    // one resolution per (entry, biome) replaces the per-block palette probes.
-    let entry_colors = colors.resolve(state, biome);
-    match block_class {
-        BlockClass::Opaque => {
-            if let Some(shape) = shape {
-                if !shape.is_empty() {
-                    detail_blocks.push(DetailBlock {
-                        key,
-                        normalized_name: normalized_name.clone(),
-                        neighbor_model,
-                        stair_state,
-                        shape,
-                        color: if banner_art.is_some() {
-                            [1.0, 1.0, 1.0, 1.0]
-                        } else {
-                            entry_colors.flat
-                        },
-                        material,
-                    });
-                    return Ok(());
+impl ChunkBlocks {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_layers(
+        &mut self,
+        key: BlockKey,
+        primary: Option<(&BlockState, BlockClass)>,
+        secondary: Option<(&BlockState, BlockClass)>,
+        biome: Option<BiomeSample>,
+        entity: Option<&BlockEntityModelState>,
+        properties: &mut BlockPropertiesCache<'_>,
+        colors: &mut BlockColorCache<'_>,
+    ) {
+        // A distinct liquid shares the cell even when the primary block is solid.
+        // Other secondary states only fill an empty primary layer.
+        let secondary = secondary.filter(|&(_, class)| {
+            if primary.is_some_and(|(_, p)| p == class) {
+                return false;
+            }
+            match class {
+                BlockClass::Water => {
+                    self.waterlogged_water.insert(key);
                 }
-            }
-            occupied.insert(key);
-            // Cutout foliage (leaves) is a full cube for opaque-face culling but must not
-            // hide transparent or fluid faces behind its texture gaps.
-            if is_foliage_block(properties.normalized_name.trim_start_matches("minecraft:")) {
-                foliage.insert(key);
-            }
-            opaque_blocks.push(BlockRecord::new(key, entry_colors.face, material));
-        }
-        BlockClass::TransparentGlass => {
-            if let Some(shape) = shape {
-                if !shape.is_empty() {
-                    glass_detail_blocks.push(DetailBlock {
-                        key,
-                        normalized_name: normalized_name.clone(),
-                        neighbor_model,
-                        stair_state,
-                        shape,
-                        color: entry_colors.transparent,
-                        material,
-                    });
-                    return Ok(());
+                BlockClass::Lava => {
+                    self.waterlogged_lava.insert(key);
                 }
+                _ => return primary.is_none() && block_class_is_renderable(class),
             }
-            glass.insert(key);
-            glass_blocks.push(BlockRecord::uniform(
+            true
+        });
+        for (state, class) in primary.into_iter().chain(secondary) {
+            self.push_block(
                 key,
-                entry_colors.transparent,
-                material,
-            ));
+                state,
+                class,
+                biome,
+                entity,
+                properties.resolve(state, class),
+                colors,
+            );
         }
-        BlockClass::Water => {
-            water.insert(key);
-            water_blocks.push(FluidBlock {
-                key,
-                color: entry_colors.water,
-                material,
-                height: properties.fluid_height,
-            });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_block(
+        &mut self,
+        key: BlockKey,
+        state: &BlockState,
+        block_class: BlockClass,
+        biome: Option<BiomeSample>,
+        block_entity_state: Option<&BlockEntityModelState>,
+        properties: &BlockProperties,
+        colors: &mut BlockColorCache<'_>,
+    ) {
+        include_block_bounds(
+            key,
+            &mut self.min_x,
+            &mut self.max_x,
+            &mut self.min_y,
+            &mut self.max_y,
+            &mut self.min_z,
+            &mut self.max_z,
+        );
+        // A banner's dye and pattern layers live on the block entity, so its faces name a
+        // per-variant material that the texture stage composites from `banner_base` + `banner.tga`.
+        // The composited sheet already carries the dye, so the vertex colour stays white.
+        let banner_art = block_entity_state
+            .and_then(|state| state.banner.as_deref())
+            .filter(|_| is_banner_block(&state.name));
+        let material = banner_art.map_or_else(
+            || properties.material.clone(),
+            |art| MaterialName::from(art.material_name()),
+        );
+
+        if let Some(kind) = properties.connection_kind {
+            self.connection_kinds.insert(key, kind);
         }
-        BlockClass::Lava => {
-            lava.insert(key);
-            lava_blocks.push(FluidBlock {
-                key,
-                color: entry_colors.lava,
-                material,
-                height: properties.fluid_height,
-            });
-        }
-        BlockClass::DetailOpaque | BlockClass::DetailGlass => {
-            let Some(shape) = shape else {
-                return Ok(());
-            };
-            if shape.is_empty() {
-                return Ok(());
-            }
-            let color = if block_class == BlockClass::DetailGlass {
-                entry_colors.transparent
+        let colors = colors.resolve(state, biome);
+        if let BlockClass::Water | BlockClass::Lava = block_class {
+            let (cells, records, color) = if block_class == BlockClass::Water {
+                (&mut self.water, &mut self.water_blocks, colors.water)
             } else {
-                entry_colors.flat
+                (&mut self.lava, &mut self.lava_blocks, colors.lava)
             };
-            let block = DetailBlock {
+            cells.insert(key);
+            records.push(FluidBlock {
                 key,
-                normalized_name,
-                neighbor_model,
-                stair_state,
+                color,
+                material,
+                height: properties.fluid_height,
+            });
+        } else if let Some(shape) = properties
+            .shape(state, block_entity_state)
+            .filter(|shape| !shape.is_empty())
+        {
+            let (records, color) = match block_class {
+                BlockClass::TransparentGlass | BlockClass::DetailGlass => {
+                    (&mut self.glass_detail_blocks, colors.transparent)
+                }
+                BlockClass::Opaque if banner_art.is_some() => (&mut self.detail_blocks, [1.0; 4]),
+                _ => (&mut self.detail_blocks, colors.flat),
+            };
+            records.push(DetailBlock {
+                key,
+                normalized_name: properties.normalized_name.clone(),
+                neighbor_model: properties.neighbor_model,
+                stair_state: properties.stair_state,
                 shape,
                 color,
                 material,
-            };
-            if block_class == BlockClass::DetailGlass {
-                glass_detail_blocks.push(block);
-            } else {
-                detail_blocks.push(block);
+            });
+        } else if block_class == BlockClass::Opaque {
+            self.occupied.insert(key);
+            // Cutout leaves occlude opaque faces but not fluids or glass.
+            if properties.foliage {
+                self.foliage.insert(key);
             }
+            self.opaque_blocks
+                .push(BlockRecord::new(key, colors.face, material));
+        } else if block_class == BlockClass::TransparentGlass {
+            self.glass.insert(key);
+            self.glass_blocks
+                .push(BlockRecord::uniform(key, colors.transparent, material));
         }
-        BlockClass::Air | BlockClass::SkipTransparent => {}
     }
-    Ok(())
-}
-
-pub(super) fn visible_renderable_block_state_at(
-    subchunk: &bedrock_world::SubChunk,
-    local_x: u8,
-    local_y: u8,
-    local_z: u8,
-) -> Option<&BlockState> {
-    subchunk
-        .visible_block_states_at(local_x, local_y, local_z)
-        .find(|state| block_class_is_renderable(block_class(&state.name)))
 }
 
 pub(super) fn filter_internal_block_records(blocks: &mut ChunkBlocks) -> usize {
@@ -285,34 +246,4 @@ pub(super) fn include_block_bounds(
     }
     *min_z = (*min_z).min(block.z);
     *max_z = (*max_z).max(block.z);
-}
-
-pub(super) struct BlockBudget {
-    max_records: usize,
-    used_records: usize,
-}
-
-impl BlockBudget {
-    const fn new(max_records: usize) -> Self {
-        Self {
-            max_records,
-            used_records: 0,
-        }
-    }
-
-    pub(super) const fn unbounded() -> Self {
-        Self::new(usize::MAX)
-    }
-
-    const fn is_full(&self) -> bool {
-        self.used_records >= self.max_records
-    }
-
-    pub(super) fn try_take(&mut self) -> bool {
-        if self.is_full() {
-            return false;
-        }
-        self.used_records = self.used_records.saturating_add(1);
-        true
-    }
 }

@@ -504,7 +504,7 @@ fn map_viewer_preview_3d_panes_infer_missing_connections_from_neighbors() {
         min_chunk_z: 0,
         max_chunk_z: 0,
     };
-    let mut chunk_builder = StructureChunkBuilder::default();
+    let mut chunk_builder = ChunkBlocks::default();
     push_structure_block(
         BlockKey { x: 0, y: 64, z: 0 },
         Some(&test_block_state("minecraft:iron_bars")),
@@ -527,7 +527,7 @@ fn map_viewer_preview_3d_panes_infer_missing_connections_from_neighbors() {
         chunk_key: ChunkKey { x: 0, z: 0 },
         subchunk_count: 1,
         internally_culled_blocks: 0,
-        blocks: Some(chunk_builder.blocks),
+        blocks: Some(chunk_builder),
     });
     builder
         .rebuild_combined_mesh()

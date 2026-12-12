@@ -82,5 +82,5 @@ use shape::*;
 use state::*;
 use stream::*;
 #[cfg(test)]
-use structure::{StructureChunkBuilder, push_structure_block};
+use structure::push_structure_block;
 use subchunk_palette::*;
