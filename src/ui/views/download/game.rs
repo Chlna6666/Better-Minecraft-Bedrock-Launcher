@@ -239,13 +239,12 @@ fn build_game_panel_render_signature(state: &DownloadPageState) -> GamePanelRend
     )
 }
 
-fn rebuild_game_panel_render_cache(
+fn version_filter(
     state: &DownloadPageState,
-    signature: GamePanelRenderSignature,
-) -> GamePanelRenderCache {
+) -> impl Fn(&super::state::DownloadRemoteVersion) -> bool + '_ {
     let query = state.search_query.to_lowercase();
     let trimmed_query = query.trim().to_owned();
-    let matches_filter = |version: &crate::ui::views::download::state::DownloadRemoteVersion| {
+    move |version: &crate::ui::views::download::state::DownloadRemoteVersion| {
         let channel_matches = match state.channel_filter {
             DownloadChannelFilter::All => true,
             DownloadChannelFilter::Release => version.version_type == 0,
@@ -266,7 +265,19 @@ fn rebuild_game_panel_render_cache(
             return true;
         }
         version.version.to_lowercase().contains(&trimmed_query)
-    };
+    }
+}
+
+pub(super) fn matching_version_count(state: &DownloadPageState) -> usize {
+    let matches_filter = version_filter(state);
+    state.versions.iter().filter(|version| matches_filter(version)).count()
+}
+
+fn rebuild_game_panel_render_cache(
+    state: &DownloadPageState,
+    signature: GamePanelRenderSignature,
+) -> GamePanelRenderCache {
+    let matches_filter = version_filter(state);
 
     let filtered_total = state
         .versions
@@ -706,7 +717,7 @@ fn render_pager(
             .child(
                 Input::new(&input_entity)
                     .w(px(56.))
-                    .px(px(4.))
+                    .h(px(28.))
                     .with_size(crate::ui::components::input::InputSize::Small),
             )
             .child(

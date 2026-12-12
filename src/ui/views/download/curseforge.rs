@@ -2234,7 +2234,7 @@ fn render_pager(cx: &mut App, colors: &ThemeColors) -> Div {
             .child(
                 Input::new(&input_entity)
                     .w(px(56.))
-                    .px(px(4.))
+                    .h(px(28.))
                     .with_size(crate::ui::components::input::InputSize::Small),
             )
             .child(

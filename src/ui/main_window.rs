@@ -1492,7 +1492,7 @@ impl MainWindowView {
 
         // Create search input and channel select once and keep subscriptions alive in MainWindowView.
         let search_placeholder = t!("DownloadPage.search_game");
-        let search_input = cx.update_global(
+        let (search_input, page_jump_input) = cx.update_global(
             |s: &mut crate::ui::views::download::state::DownloadPageState, cx| {
                 s.page_size = initial_page_size;
                 s.channel_filter = initial_filter;
@@ -1518,9 +1518,14 @@ impl MainWindowView {
                     s.page_jump_input = Some(input);
                 }
 
-                s.search_input.clone()
+                (s.search_input.clone(), s.page_jump_input.clone())
             },
         );
+        if let Some(input) = page_jump_input {
+            self.download_controls_subscriptions.push(
+                crate::ui::views::download::subscribe_page_jump(&input, cx),
+            );
+        }
         let (initial_invalidate_seq, initial_invalidate_pending) = cx.read_global(
             |s: &crate::ui::views::download::state::DownloadPageState, _cx| {
                 (

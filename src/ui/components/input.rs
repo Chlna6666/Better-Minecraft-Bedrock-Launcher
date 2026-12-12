@@ -1345,6 +1345,12 @@ impl RenderOnce for Input {
         }
 
         if self.appearance {
+            // The full-height text slot needs a definite default height.
+            input
+                .style()
+                .size
+                .height
+                .get_or_insert(px(metrics.height).into());
             let right_padding = if self.cleanable && has_value {
                 metrics.clear_slot
             } else {

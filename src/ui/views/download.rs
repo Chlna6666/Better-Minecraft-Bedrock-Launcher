@@ -32,6 +32,68 @@ pub(crate) fn is_entity_released_error(error: &anyhow::Error) -> bool {
 
 actions!(download_page, [PasteShare, CloseOverlay]);
 
+pub(crate) fn subscribe_page_jump<V: 'static>(
+    input: &Entity<crate::ui::components::input::InputState>,
+    cx: &mut Context<V>,
+) -> Subscription {
+    cx.subscribe(
+        input,
+        |_this, input, ev: &crate::ui::components::input::InputEvent, cx| {
+            if matches!(
+                ev,
+                crate::ui::components::input::InputEvent::PressEnter { .. }
+            ) {
+                let raw = input.read(cx).value().to_string();
+                let requested_page = cx.update_global(|s: &mut DownloadPageState, cx| {
+                    match s.tab {
+                    DownloadTab::Game => {
+                        let total_pages =
+                            game::matching_version_count(s).div_ceil(s.page_size.max(1));
+                        if total_pages > 0 {
+                            let parsed = raw.trim().parse::<usize>().ok();
+                            if let Some(n) = parsed {
+                                let target = n.clamp(1, total_pages);
+                                s.page_index = target.saturating_sub(1);
+                                s.game_rows_scroll.set_offset(point(px(0.), px(0.)));
+                            }
+                        }
+                    }
+                    DownloadTab::ResourcePack => {
+                        if s.curseforge_results_loading || s.curseforge_pending_page_index.is_some() {
+                            return None;
+                        }
+                        let page_size = s.curseforge_page_size.max(1) as usize;
+                        let total_count = s.curseforge_total_count.unwrap_or(0) as usize;
+                        let total_pages = (total_count + page_size - 1) / page_size;
+                        if total_pages > 0 {
+                            let parsed = raw.trim().parse::<usize>().ok();
+                            if let Some(n) = parsed {
+                                let target = n.clamp(1, total_pages);
+                                let target_page = target.saturating_sub(1);
+                                if target_page != s.curseforge_page_index {
+                                    s.curseforge_page_commit_task.take();
+                                    s.curseforge_pending_page_index = Some(target_page);
+                                    curseforge::begin_page_transition(s, cx);
+                                    return Some(target_page);
+                                }
+                            }
+                        }
+                    }
+                    DownloadTab::Mod | DownloadTab::Plugin => {}
+                    }
+                    None
+                });
+                if let Some(page) = requested_page {
+                    curseforge::load_page_results(page, cx);
+                }
+                let _ = input.update(cx, |st, cx| {
+                    st.set_text(SharedString::from(""), cx);
+                });
+            }
+        },
+    )
+}
+
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-v", PasteShare, Some("Download")),
@@ -485,68 +547,6 @@ impl DownloadPageView {
                 cx.notify();
             }
         }));
-
-        let page_jump_input =
-            cx.read_global(|state: &DownloadPageState, _cx| state.page_jump_input.clone());
-        if let Some(input) = page_jump_input {
-            let sub = cx.subscribe(
-                &input,
-                |_this, input, ev: &crate::ui::components::input::InputEvent, cx| {
-                    if matches!(
-                        ev,
-                        crate::ui::components::input::InputEvent::PressEnter { .. }
-                    ) {
-                        let raw = input.read(cx).value().to_string();
-                        let requested_page = cx.update_global(|s: &mut DownloadPageState, cx| {
-                            match s.tab {
-                            DownloadTab::Game => {
-                                let total_pages =
-                                    (s.versions.len() + s.page_size - 1) / s.page_size;
-                                if total_pages > 0 {
-                                    let parsed = raw.trim().parse::<usize>().ok();
-                                    if let Some(n) = parsed {
-                                        let target = n.clamp(1, total_pages);
-                                        s.page_index = target.saturating_sub(1);
-                                        s.game_rows_scroll.set_offset(point(px(0.), px(0.)));
-                                    }
-                                }
-                            }
-                            DownloadTab::ResourcePack => {
-                                if s.curseforge_results_loading || s.curseforge_pending_page_index.is_some() {
-                                    return None;
-                                }
-                                let page_size = s.curseforge_page_size.max(1) as usize;
-                                let total_count = s.curseforge_total_count.unwrap_or(0) as usize;
-                                let total_pages = (total_count + page_size - 1) / page_size;
-                                if total_pages > 0 {
-                                    let parsed = raw.trim().parse::<usize>().ok();
-                                    if let Some(n) = parsed {
-                                        let target = n.clamp(1, total_pages);
-                                        let target_page = target.saturating_sub(1);
-                                        if target_page != s.curseforge_page_index {
-                                            s.curseforge_page_commit_task.take();
-                                            s.curseforge_pending_page_index = Some(target_page);
-                                            curseforge::begin_page_transition(s, cx);
-                                            return Some(target_page);
-                                        }
-                                    }
-                                }
-                            }
-                            DownloadTab::Mod | DownloadTab::Plugin => {}
-                            }
-                            None
-                        });
-                        if let Some(page) = requested_page {
-                            curseforge::load_page_results(page, cx);
-                        }
-                        let _ = input.update(cx, |st, cx| {
-                            st.set_text(SharedString::from(""), cx);
-                        });
-                    }
-                },
-            );
-            subscriptions.push(sub);
-        }
 
         let game_panel_view = if last_observed_tab == DownloadTab::Game {
             Some(cx.new(game::DownloadGamePanelView::new))
