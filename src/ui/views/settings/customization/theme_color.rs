@@ -1,5 +1,5 @@
 use crate::ui::components::color_picker::{
-    DEFAULT_THEME_COLOR_PRESETS, control, normalize_hex_color,
+    DEFAULT_THEME_COLOR_PRESETS, control, normalize_hex_color, popup,
 };
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::theme::ThemeState;
@@ -11,6 +11,7 @@ use crate::ui::views::settings::common::{
     card, card_header, snapshot_from_state, spawn_persist_settings,
 };
 
+const COLOR_PICKER_ID: &str = "settings-theme-color-picker";
 const THEME_COLOR_PERSIST_DEBOUNCE_MS: u64 = 260;
 
 pub(super) fn render_theme_color_card(
@@ -25,34 +26,49 @@ pub(super) fn render_theme_color_card(
             t!("CustomizationSettings.theme_color_desc"),
         )
         .child(control(
-            "settings-theme-color-picker",
+            COLOR_PICKER_ID,
             colors,
             state.theme_color.as_ref(),
             state.theme_color_input.as_ref(),
             DEFAULT_THEME_COLOR_PRESETS,
-            state.theme_color_picker_popup_open,
-            state.theme_color_picker_drag_target.as_ref(),
-            state.theme_color_picker_drag_origin_x,
-            state.theme_color_picker_drag_origin_y,
-            state.theme_color_picker_drag_origin_hue,
-            state.theme_color_picker_drag_origin_saturation,
-            state.theme_color_picker_drag_origin_value,
-            state.theme_color_picker_drag_origin_alpha,
-            state.theme_color_picker_popup_anchor_x,
-            state.theme_color_picker_popup_anchor_y,
-            move |picked, _window, cx| {
-                let normalized =
-                    normalize_hex_color(picked).unwrap_or_else(|| "#a0d9b6".to_string());
-                cx.update_global(|state: &mut SettingsPageState, _cx| {
-                    state.theme_color = SharedString::from(normalized.clone());
-                });
-
-                ThemeState::set_accent_hex(&normalized, cx);
-
-                schedule_theme_color_persist(cx);
-            },
+            apply_theme_color,
         )),
     )
+}
+
+pub(in crate::ui::views::settings) fn render_theme_color_popup(
+    colors: &ThemeColors,
+    state: &SettingsPageState,
+    viewport_height: Pixels,
+) -> AnyElement {
+    popup(
+        COLOR_PICKER_ID,
+        colors,
+        state.theme_color.as_ref(),
+        point(
+            px(state.theme_color_picker_popup_anchor_x),
+            px(state.theme_color_picker_popup_anchor_y),
+        ),
+        viewport_height,
+        apply_theme_color,
+    )
+}
+
+fn apply_theme_color(picked: &str, _window: &mut Window, cx: &mut App) {
+    let normalized = normalize_hex_color(picked).unwrap_or_else(|| "#a0d9b6".to_string());
+    let input = cx.update_global(|state: &mut SettingsPageState, _| {
+        state.theme_color = SharedString::from(normalized.clone());
+        state.theme_color_input.clone()
+    });
+    if let Some(input) = input {
+        input.update(cx, |input, cx| {
+            if input.value().as_ref() != normalized {
+                input.set_text(normalized.as_str(), cx);
+            }
+        });
+    }
+    ThemeState::set_accent_hex(&normalized, cx);
+    schedule_theme_color_persist(cx);
 }
 
 fn schedule_theme_color_persist(cx: &mut App) {

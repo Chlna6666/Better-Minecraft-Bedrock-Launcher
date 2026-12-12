@@ -381,6 +381,10 @@ pub fn render_settings_overlay(
         return Some(render_font_restart_modal(colors, i18n));
     }
 
+    if state.tab == SettingsTab::Customization && state.theme_color_picker_popup_open {
+        return Some(customization::render_theme_color_popup(colors, state, window_height));
+    }
+
     if state.tab == crate::ui::views::settings::state::SettingsTab::Launcher {
         if let Some(modal) =
             launcher::render_connectivity_modal(colors, window_width, window_height, i18n, state)

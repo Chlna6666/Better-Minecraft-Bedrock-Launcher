@@ -2,6 +2,7 @@ use crate::ui::components::input::{Input, InputState};
 use crate::ui::theme::{ThemeColors, parse_hex_color};
 use crate::ui::views::settings::state::SettingsPageState;
 use gpui::*;
+use std::{cell::Cell, rc::Rc};
 
 const SATURATION_VALUE_WIDTH: f32 = 240.0;
 const SATURATION_VALUE_HEIGHT: f32 = 160.0;
@@ -11,6 +12,9 @@ const COLOR_BAR_HEIGHT: f32 = 14.0;
 const HUE_SEGMENTS: usize = 12;
 const ALPHA_CHECKER_SEGMENTS: usize = 24;
 const PRESET_CHIP_SIZE: f32 = 22.0;
+const POPUP_GAP: f32 = 8.0;
+const POPUP_EXPECTED_HEIGHT: f32 = 284.0;
+const TRIGGER_HEIGHT: f32 = 32.0;
 const BAR_HANDLE_WIDTH: f32 = 12.0;
 const BAR_HANDLE_HEIGHT: f32 = 18.0;
 
@@ -307,26 +311,11 @@ pub fn control(
     current_hex: &str,
     input_state: Option<&Entity<InputState>>,
     presets: &'static [&'static str],
-    popup_open: bool,
-    _drag_target: &str,
-    _drag_origin_x: f32,
-    _drag_origin_y: f32,
-    _drag_origin_hue: f32,
-    _drag_origin_saturation: f32,
-    _drag_origin_value: f32,
-    _drag_origin_alpha: f32,
-    popup_anchor_x: f32,
-    popup_anchor_y: f32,
     on_pick: impl Fn(&str, &mut Window, &mut App) + Clone + 'static,
 ) -> Stateful<Div> {
     let normalized = normalize_hex_color(current_hex).unwrap_or_else(|| "#a0d9b6".to_string());
     let preview = parse_hex_color(&normalized).unwrap_or(colors.accent);
     let preview_swatch = Hsla { a: 1.0, ..preview };
-    let (red, green, blue, alpha_byte) =
-        parse_normalized_hex_to_rgba(&normalized).unwrap_or((160, 217, 182, 255));
-    let (current_hue, current_saturation, current_value) = rgb_to_hsv(red, green, blue);
-    let current_alpha = alpha_byte as f32 / 255.0;
-
     let input_control: AnyElement = if let Some(state) = input_state {
         Input::new(state)
             .appearance(false)
@@ -416,6 +405,122 @@ pub fn control(
         presets_row = presets_row.child(chip);
     }
 
+    let trigger_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+    let popup_toggle = div()
+        .relative()
+        .h(px(TRIGGER_HEIGHT))
+        .px(px(6.0))
+        .rounded(px(crate::ui::theme::tokens::radius::MD))
+        .bg(colors.settings_field_bg)
+        .border_1()
+        .border_color(Hsla {
+            a: 0.40,
+            ..colors.border
+        })
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, {
+            let trigger_bounds = trigger_bounds.clone();
+            move |event, _window, cx| {
+                let anchor = trigger_bounds.get().map_or(event.position, |bounds| {
+                    point(bounds.left(), bounds.bottom())
+                });
+                cx.stop_propagation();
+                cx.update_global(|state: &mut SettingsPageState, _cx| {
+                    state.theme_color_picker_popup_open = !state.theme_color_picker_popup_open;
+                    state.theme_color_picker_popup_anchor_x = pixels_to_number(anchor.x);
+                    state.theme_color_picker_popup_anchor_y = pixels_to_number(anchor.y);
+                    if !state.theme_color_picker_popup_open {
+                        state.theme_color_picker_drag_target = SharedString::from("");
+                    }
+                });
+            }
+        })
+        .child(
+            canvas(
+                move |bounds, window, cx| {
+                    trigger_bounds.set(Some(bounds));
+                    let state = cx.global::<SettingsPageState>();
+                    if !state.theme_color_picker_popup_open {
+                        return;
+                    }
+                    let clip = window.content_mask().bounds;
+                    let visible = bounds.bottom() > clip.top()
+                        && bounds.top() < clip.bottom()
+                        && bounds.right() > clip.left()
+                        && bounds.left() < clip.right();
+                    let x = pixels_to_number(bounds.left());
+                    let y = pixels_to_number(bounds.bottom());
+                    if !visible
+                        || state.theme_color_picker_popup_anchor_x != x
+                        || state.theme_color_picker_popup_anchor_y != y
+                    {
+                        cx.update_global(|s: &mut SettingsPageState, _| {
+                            if visible {
+                                s.theme_color_picker_popup_anchor_x = x;
+                                s.theme_color_picker_popup_anchor_y = y;
+                            } else {
+                                s.theme_color_picker_popup_open = false;
+                                s.theme_color_picker_drag_target = "".into();
+                            }
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .child(
+            div()
+                .w(px(PRESET_CHIP_SIZE))
+                .h(px(PRESET_CHIP_SIZE))
+                .rounded(px(crate::ui::theme::tokens::radius::SM))
+                .bg(preview_swatch)
+                .border_1()
+                .border_color(Hsla {
+                    a: 0.36,
+                    ..colors.border
+                }),
+        );
+
+    div()
+        .id(id)
+        .w(px(360.0))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .w_full()
+                .h(px(40.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(popup_toggle)
+                .child(input)
+                .justify_end(),
+        )
+        .child(presets_row)
+}
+/// Render from the window overlay, not from the clipping settings row.
+pub(crate) fn popup(
+    id: &'static str,
+    colors: &ThemeColors,
+    current_hex: &str,
+    anchor: Point<Pixels>,
+    viewport_height: Pixels,
+    on_pick: impl Fn(&str, &mut Window, &mut App) + Clone + 'static,
+) -> AnyElement {
+    let normalized = normalize_hex_color(current_hex).unwrap_or_else(|| "#a0d9b6".to_string());
+    let preview = parse_hex_color(&normalized).unwrap_or(colors.accent);
+    let preview_swatch = Hsla { a: 1.0, ..preview };
+    let (red, green, blue, alpha_byte) =
+        parse_normalized_hex_to_rgba(&normalized).unwrap_or((160, 217, 182, 255));
+    let (current_hue, current_saturation, current_value) = rgb_to_hsv(red, green, blue);
+    let current_alpha = alpha_byte as f32 / 255.0;
+
     let saturation_value_cursor_x =
         (current_saturation * SATURATION_VALUE_WIDTH).clamp(0.0, SATURATION_VALUE_WIDTH);
     let saturation_value_cursor_y =
@@ -459,8 +564,8 @@ pub fn control(
     for segment in 0..HUE_SEGMENTS {
         let start_hue = 360.0 * segment as f32 / HUE_SEGMENTS as f32;
         let end_hue = 360.0 * (segment + 1) as f32 / HUE_SEGMENTS as f32;
-        let start_color = parse_hex_color(&hsva_to_hex(start_hue, 1.0, 1.0, 1.0))
-            .unwrap_or(colors.accent);
+        let start_color =
+            parse_hex_color(&hsva_to_hex(start_hue, 1.0, 1.0, 1.0)).unwrap_or(colors.accent);
         let end_color =
             parse_hex_color(&hsva_to_hex(end_hue, 1.0, 1.0, 1.0)).unwrap_or(colors.accent);
         hue_bar_fill = hue_bar_fill.child(div().flex_1().h_full().bg(linear_gradient(
@@ -827,70 +932,20 @@ pub fn control(
                 ),
         );
 
-    let popup_toggle = div()
-        .h(px(32.0))
-        .px(px(6.0))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .bg(colors.settings_field_bg)
-        .border_1()
-        .border_color(Hsla {
-            a: 0.40,
-            ..colors.border
-        })
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, |event, _window, cx| {
-            cx.stop_propagation();
-            cx.update_global(|state: &mut SettingsPageState, _cx| {
-                state.theme_color_picker_popup_open = !state.theme_color_picker_popup_open;
-                state.theme_color_picker_popup_anchor_x = pixels_to_number(event.position.x);
-                state.theme_color_picker_popup_anchor_y = pixels_to_number(event.position.y);
-                if !state.theme_color_picker_popup_open {
-                    state.theme_color_picker_drag_target = SharedString::from("");
-                }
-            });
-        })
-        .child(
-            div()
-                .w(px(PRESET_CHIP_SIZE))
-                .h(px(PRESET_CHIP_SIZE))
-                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                .bg(preview_swatch)
-                .border_1()
-                .border_color(Hsla {
-                    a: 0.36,
-                    ..colors.border
-                }),
-        );
-
-    let mut root = div()
-        .id(id)
-        .w(px(360.0))
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(
-            div()
-                .w_full()
-                .h(px(40.0))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(popup_toggle)
-                .child(input)
-                .justify_end(),
-        );
-
-    if popup_open {
-        root = root.child(deferred(
-            anchored()
-                .snap_to_window_with_margin(px(8.0))
-                .anchor(Corner::TopLeft)
-                .position(point(px(popup_anchor_x), px(popup_anchor_y + 12.0)))
-                .child(popup),
-        ));
-    }
-
-    root.child(presets_row)
+    let gap = px(POPUP_GAP);
+    let above = anchor.y - px(TRIGGER_HEIGHT) - gap;
+    let below = viewport_height - anchor.y - gap;
+    let (corner, y) = if below < px(POPUP_EXPECTED_HEIGHT) && above > below {
+        (Corner::BottomLeft, above)
+    } else {
+        (Corner::TopLeft, anchor.y + gap)
+    };
+    deferred(
+        anchored()
+            .snap_to_window_with_margin(px(8.0))
+            .anchor(corner)
+            .position(point(anchor.x, y))
+            .child(popup),
+    )
+    .into_any_element()
 }

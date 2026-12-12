@@ -9,6 +9,8 @@ mod background;
 mod font;
 mod theme_color;
 
+pub(super) use theme_color::render_theme_color_popup;
+
 pub(super) fn render_customization_tab(
     colors: &ThemeColors,
     i18n: &I18n,

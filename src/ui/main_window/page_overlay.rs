@@ -6,6 +6,7 @@ use std::hash::{Hash, Hasher};
 
 pub(super) fn settings_visible(state: &SettingsPageState) -> bool {
     state.font_restart_confirm_open
+        || (state.tab == SettingsTab::Customization && state.theme_color_picker_popup_open)
         || (state.tab == SettingsTab::Launcher && state.launcher_connectivity_open)
         || (state.tab == SettingsTab::About
             && (state.about_sponsors_open
@@ -131,6 +132,14 @@ impl PageOverlayView {
 fn settings_projection(state: &SettingsPageState, agreement: &AgreementState) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (state.tab as u8).hash(&mut hasher);
+    if state.tab == SettingsTab::Customization {
+        state.theme_color_picker_popup_open.hash(&mut hasher);
+        if state.theme_color_picker_popup_open {
+            state.theme_color_picker_popup_anchor_x.to_bits().hash(&mut hasher);
+            state.theme_color_picker_popup_anchor_y.to_bits().hash(&mut hasher);
+            state.theme_color.hash(&mut hasher);
+        }
+    }
     state.font_restart_confirm_open.hash(&mut hasher);
     state.launcher_connectivity_open.hash(&mut hasher);
     if state.launcher_connectivity_open && state.tab == SettingsTab::Launcher {
