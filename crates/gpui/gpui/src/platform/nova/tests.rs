@@ -2820,21 +2820,27 @@ fn nova_dx12_build_artifacts_are_precompiled_dxbc() {
 }
 
 #[test]
-fn nova_production_shader_entries_compile_for_enabled_backends() {
+fn nova_production_shader_entries_resolve_for_enabled_backends() {
+    #[cfg(all(feature = "nova-gfx-dx11", target_os = "windows"))]
+    cached_dx11_shader_binaries().expect("DX11 production shader artifacts");
+
+    #[cfg(all(feature = "nova-gfx-dx12", target_os = "windows"))]
+    cached_dx12_shader_binaries().expect("DX12 production shader artifacts");
+
     #[cfg(all(
         feature = "nova-gfx-vulkan",
         any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android")
     ))]
-    compile_nova_shader_binaries(compile_wgsl_to_spirv)
-        .expect("nova production shaders should compile to SPIR-V");
+    cached_vulkan_shader_binaries().expect("Vulkan production shader artifacts");
 
-    #[cfg(all(feature = "nova-gfx-dx12", target_os = "windows"))]
-    compile_nova_shader_binaries(compile_wgsl_to_hlsl)
-        .expect("nova production shaders should compile to HLSL");
+    #[cfg(all(
+        feature = "nova-gfx-opengl",
+        any(target_os = "windows", target_os = "linux", target_os = "android")
+    ))]
+    cached_opengl_shader_binaries().expect("OpenGL production shader artifacts");
 
     #[cfg(all(feature = "nova-gfx-metal", target_os = "macos"))]
-    compile_nova_shader_binaries(compile_wgsl_to_msl)
-        .expect("nova production shaders should compile to MSL");
+    cached_metal_shader_binaries().expect("Metal production shader artifacts");
 }
 
 #[test]
