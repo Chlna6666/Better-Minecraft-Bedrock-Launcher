@@ -9,7 +9,6 @@ use crate::tasks::task_manager::{
     ProgressUpdate, TaskFinishStatus, TaskOptions, TaskType, create_task, finish_task,
     update_progress,
 };
-use crate::utils::file_ops;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tracing::{debug, error, info};
@@ -43,16 +42,8 @@ fn remove_file_if_exists(path: &Path, context: &str) -> bool {
     }
 }
 
-pub async fn import_appx(source_path: String, file_name: Option<String>) -> Result<String, String> {
-    debug!(
-        "import_appx: source_path='{}', file_name='{:?}'",
-        source_path, file_name
-    );
-
-    let task_label = file_name
-        .as_deref()
-        .map(|name| task_target_name(name, "导入安装包"))
-        .unwrap_or_else(|| task_target_name(&source_path, "导入安装包"));
+pub async fn import_appx(source_path: String, extract_to: PathBuf) -> Result<String, String> {
+    let task_label = task_target_name(&source_path, "导入安装包");
     let task_id = create_task(
         TaskOptions::new(
             t!("TaskTitle.import_package").to_string(),
@@ -68,7 +59,7 @@ pub async fn import_appx(source_path: String, file_name: Option<String>) -> Resu
     if let Err(error) = spawn_archive_task(task_id.clone(), {
         let task_id = task_id.clone();
         async move {
-            run_import_appx_task(task_id, source_path, file_name).await;
+            run_import_appx_task(task_id, source_path, extract_to).await;
         }
     }) {
         finish_error(&task_id, error);
@@ -77,7 +68,7 @@ pub async fn import_appx(source_path: String, file_name: Option<String>) -> Resu
     Ok(task_id)
 }
 
-async fn run_import_appx_task(task_id: String, source_path: String, file_name: Option<String>) {
+async fn run_import_appx_task(task_id: String, source_path: String, extract_to: PathBuf) {
     update_progress(
         &task_id,
         ProgressUpdate::advance(0).stage(TaskStage::STARTING),
@@ -89,38 +80,6 @@ async fn run_import_appx_task(task_id: String, source_path: String, file_name: O
         return;
     }
 
-    let destination_file_name = file_name.unwrap_or_else(|| {
-        source
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| "import_unknown.appx".to_string())
-    });
-    let destination_file_name = if destination_file_name.to_lowercase().ends_with(".appx") {
-        destination_file_name
-    } else {
-        format!("{destination_file_name}.appx")
-    };
-
-    let versions_root = file_ops::bmcbl_subdir("versions");
-    if let Err(error) = fs::create_dir_all(&versions_root) {
-        finish_error(
-            &task_id,
-            format!(
-                "创建 versions 目录失败：{} ({})",
-                error,
-                versions_root.display()
-            ),
-        );
-        return;
-    }
-
-    let stem = Path::new(&destination_file_name)
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| "import_unknown".to_string());
-    let extract_to = versions_root.join(stem);
 
     let extract_to_str = match extract_to.to_str() {
         Some(value) => value.to_string(),
@@ -189,6 +148,7 @@ pub struct AppxExtractOptions {
 pub async fn extract_zip_appx(
     file_name: String,
     destination: String,
+    extract_to: PathBuf,
     options: AppxExtractOptions,
 ) -> Result<String, String> {
     debug!(
@@ -209,7 +169,7 @@ pub async fn extract_zip_appx(
     if let Err(error) = spawn_archive_task(task_id.clone(), {
         let task_id = task_id.clone();
         async move {
-            run_extract_zip_appx_task(task_id, file_name, destination, options).await;
+            run_extract_zip_appx_task(task_id, destination, extract_to, options).await;
         }
     }) {
         finish_error(&task_id, error);
@@ -220,8 +180,8 @@ pub async fn extract_zip_appx(
 
 async fn run_extract_zip_appx_task(
     task_id: String,
-    file_name: String,
     destination: String,
+    extract_to: PathBuf,
     options: AppxExtractOptions,
 ) {
     update_progress(
@@ -229,36 +189,6 @@ async fn run_extract_zip_appx_task(
         ProgressUpdate::advance(0).stage(TaskStage::STARTING),
     );
 
-    let versions_root = file_ops::bmcbl_subdir("versions");
-    if let Err(error) = fs::create_dir_all(&versions_root) {
-        finish_error(
-            &task_id,
-            format!(
-                "创建 versions 目录失败：{} ({})",
-                error,
-                versions_root.display()
-            ),
-        );
-        return;
-    }
-
-    let preferred_stem = Path::new(&file_name)
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .map(ToOwned::to_owned)
-        .unwrap_or_default();
-
-    let stem = if preferred_stem.trim().is_empty() {
-        Path::new(&destination)
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| "unknown".to_string())
-    } else {
-        preferred_stem
-    };
-
-    let extract_to: PathBuf = versions_root.join(stem);
     if extract_to.exists() && options.conflict_policy == ZipConflictPolicy::PreserveExisting {
         finish_error(
             &task_id,
@@ -403,7 +333,6 @@ async fn finish_appx_install(task_id: &str, extract_to: &Path, remove_signature:
 mod tests {
     use super::{AppxExtractOptions, ZipConflictPolicy, extract_zip_appx};
     use crate::tasks::task_manager::{TaskSnapshot, remove_task, snapshot_arc};
-    use crate::utils::file_ops;
     use std::path::Path;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -461,7 +390,8 @@ mod tests {
             CURL_DOWNLOADED_APPX_PATH
         );
 
-        let extracted_dir = file_ops::bmcbl_subdir("versions").join("curl-1.21.100");
+        let extracted_dir = tempfile::tempdir().unwrap();
+        let extracted_dir = extracted_dir.path().join("curl-1.21.100");
         if extracted_dir.exists() {
             std::fs::remove_dir_all(&extracted_dir)
                 .expect("failed to remove previous extracted version dir");
@@ -470,6 +400,7 @@ mod tests {
         let task_id = extract_zip_appx(
             CURL_DOWNLOADED_APPX_NAME.to_string(),
             CURL_DOWNLOADED_APPX_PATH.to_string(),
+            extracted_dir.clone(),
             AppxExtractOptions {
                 conflict_policy: ZipConflictPolicy::Replace,
                 remove_signature: true,

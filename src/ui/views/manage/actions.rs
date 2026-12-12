@@ -18,9 +18,6 @@ impl ManagePageView {
             version_settings::VersionSettingsToggle::DebugConsole => {
                 state.config.enable_debug_console = !state.config.enable_debug_console;
             }
-            version_settings::VersionSettingsToggle::Redirection => {
-                state.config.enable_redirection = !state.config.enable_redirection;
-            }
             version_settings::VersionSettingsToggle::EditorMode => {
                 state.config.editor_mode = !state.config.editor_mode;
             }
@@ -38,6 +35,20 @@ impl ManagePageView {
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn set_game_data_location(
+        &mut self,
+        location: crate::core::minecraft::paths::GameDataLocation,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.version_settings_modal.as_mut() {
+            (
+                state.config.enable_redirection,
+                state.config.game_data_directory,
+            ) = location.into_redirection();
+            cx.notify();
+        }
     }
 
     pub fn set_version_hotkey(&mut self, hotkey: SharedString, cx: &mut Context<Self>) {
@@ -81,12 +92,10 @@ impl ManagePageView {
         let version = modal_state.version.clone();
         let config = modal_state.config.clone();
         let icon_source_path = modal_state.icon_source_path.clone();
+        let previous = &cx.global::<ManagePageState>().version_config;
         let update_runtime = icon_source_path.is_some()
-            || cx
-                .global::<ManagePageState>()
-                .version_config
-                .enable_redirection
-                != config.enable_redirection;
+            || previous.enable_redirection != config.enable_redirection
+            || previous.game_data_directory != config.game_data_directory;
         let _i18n = cx.global::<I18n>().clone();
         cx.spawn(async move |handle, cx| {
             let version_for_save = version.clone();
@@ -124,6 +133,7 @@ impl ManagePageView {
                             version.path.as_ref(),
                             crate::ui::state::local_versions::SavedInstanceSettings {
                                 enable_isolation: config.enable_redirection,
+                                game_data_directory: config.game_data_directory.clone(),
                                 icon: icon_result.as_ref().ok().and_then(Clone::clone),
                             },
                             cx,

@@ -111,11 +111,12 @@ pub async fn save_manage_version_config(
     version: &ManagedVersionEntry,
     config: &ManageVersionConfig,
 ) -> Result<(), String> {
-    let mut core_config = read_version_config(version.folder.to_string())
-        .await
-        .unwrap_or_default();
+    let mut core_config = read_version_config(version.folder.to_string()).await?;
     core_config.enable_debug_console = config.enable_debug_console;
     core_config.enable_redirection = config.enable_redirection;
+    core_config
+        .game_data_directory
+        .clone_from(&config.game_data_directory);
     core_config.editor_mode = config.editor_mode;
     core_config.disable_mod_loading = config.disable_mod_loading;
     core_config.enable_cosmetics = config.enable_cosmetics;
@@ -518,6 +519,7 @@ fn version_config_from_core(config: VersionConfig) -> ManageVersionConfig {
         virtual_mods: Default::default(),
         enable_debug_console: config.enable_debug_console,
         enable_redirection: config.enable_redirection,
+        game_data_directory: config.game_data_directory,
         editor_mode: config.editor_mode,
         disable_mod_loading: config.disable_mod_loading,
         enable_cosmetics: config.enable_cosmetics,
@@ -947,9 +949,7 @@ fn external_server_options(
 }
 
 fn version_mods_dir(version_folder: &str) -> PathBuf {
-    crate::utils::file_ops::bmcbl_subdir("versions")
-        .join(version_folder)
-        .join("mods")
+    crate::core::version::locations::directory(version_folder).join("mods")
 }
 
 fn manifest_version_label(header: Option<&Header>) -> Option<SharedString> {

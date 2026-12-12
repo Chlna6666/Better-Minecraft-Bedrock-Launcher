@@ -1150,6 +1150,8 @@ fn open_game_dialog(window: &mut Window, cx: &mut App, dialog: GameDialogState) 
         state.game_dialog_input = None;
         state.game_dialog_folder_input = None;
         state.game_dialog_scroll = ScrollHandle::new();
+        state.game_dialog_install_parent = None;
+        state.game_dialog_data_location = Default::default();
         state.game_dialog_cdn_loading = false;
         state.game_dialog_cdn_request_id = state.game_dialog_cdn_request_id.wrapping_add(1);
         state.game_dialog_cdn_error = None;
@@ -1193,6 +1195,8 @@ fn close_game_dialog(cx: &mut App) {
         state.game_dialog = None;
         state.game_dialog_input = None;
         state.game_dialog_folder_input = None;
+        state.game_dialog_install_parent = None;
+        state.game_dialog_data_location = Default::default();
         state.game_dialog_cdn_loading = false;
         state.game_dialog_cdn_request_id = state.game_dialog_cdn_request_id.wrapping_add(1);
         state.game_dialog_cdn_error = None;
@@ -1395,7 +1399,7 @@ fn start_game_operation(
             .unwrap_or(""),
         file_name.as_ref(),
     );
-    let request = match build_game_install_request(
+    let mut request = match build_game_install_request(
         &dialog,
         file_name.as_ref(),
         install_folder.as_ref(),
@@ -1413,6 +1417,14 @@ fn start_game_operation(
             return;
         }
     };
+    request.install_parent = cx
+        .global::<DownloadPageState>()
+        .game_dialog_install_parent
+        .clone();
+    request.data_location = cx
+        .global::<DownloadPageState>()
+        .game_dialog_data_location
+        .clone();
 
     close_game_dialog(cx);
 
@@ -1483,6 +1495,8 @@ fn build_game_install_request(
         package_key: dialog.package_id.to_string(),
         version_label: dialog.version.to_string(),
         install_folder: install_folder.to_string(),
+        install_parent: None,
+        data_location: Default::default(),
         package: Package {
             source,
             file_name: file_name.to_owned(),
@@ -2076,6 +2090,8 @@ pub(super) fn render_game_dialog(
     folder_name_input: Option<&Entity<InputState>>,
     scroll_handle: &ScrollHandle,
     window_height: Pixels,
+    install_parent: Option<std::path::PathBuf>,
+    data_location: &crate::core::minecraft::paths::GameDataLocation,
     cdn_loading: bool,
     cdn_error: Option<SharedString>,
     cdn_results: Vec<GameDialogCdnResult>,
@@ -2129,6 +2145,22 @@ pub(super) fn render_game_dialog(
             })
         })
         .flatten();
+    let install_location = matches!(dialog.kind, GameDialogKind::ConfirmDownload)
+        .then(|| render_install_location(colors, install_parent));
+    let data_location =
+        (cfg!(windows) && dialog.is_gdk && matches!(dialog.kind, GameDialogKind::ConfirmDownload))
+            .then(|| {
+                crate::ui::components::game_data_location::render(
+                    colors,
+                    data_location,
+                    None,
+                    |location, cx| {
+                        cx.update_global(|state: &mut DownloadPageState, _| {
+                            state.game_dialog_data_location = location;
+                        });
+                    },
+                )
+            });
 
     let delete_notice = matches!(dialog.kind, GameDialogKind::ConfirmDelete).then(|| {
         div()
@@ -2563,6 +2595,8 @@ pub(super) fn render_game_dialog(
                                 .flex_col()
                                 .gap(px(14.))
                                 .children(folder_name_editor.map(IntoElement::into_any_element))
+                                .children(install_location)
+                                .children(data_location)
                                 .children(delete_notice)
                                 .children(levilamina_panel.map(IntoElement::into_any_element))
                                 .children(cdn_panel.map(IntoElement::into_any_element))
@@ -2691,6 +2725,42 @@ pub(super) fn render_game_dialog(
             .pt(px(16.))
             .child(footer),
     )
+}
+
+fn render_install_location(colors: &ThemeColors, parent: Option<std::path::PathBuf>) -> Div {
+    use crate::core::version::locations;
+
+    let config = crate::config::settings::read().map(|config| config.game).unwrap_or_default();
+    let directory = parent.clone().unwrap_or_else(locations::install_root);
+    let path_text = div().text_size(px(12.)).text_color(colors.text_secondary)
+        .min_w(px(0.)).child(directory.display().to_string());
+    let frame = div().flex().flex_col().gap(px(6.))
+        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD)
+            .child(t!("GameDirectories.install")));
+
+    if !config.install_directories.is_empty() {
+        return frame.child(crate::ui::components::game_directory_picker::dropdown(
+            colors, "game-install-directory", px(360.), &config.install_directories,
+            Some(&locations::default_root()), Some(&directory), select_install_parent,
+        )).child(path_text);
+    }
+
+    frame.child(path_text).child(div().flex().items_center().gap(px(8.))
+        .child(render_dialog_button(colors, t!("DownloadPage.choose_install_location"), false,
+            |window, cx| {
+                if let Some(path) = crate::utils::file_picker::pick_directory_path(window) {
+                    select_install_parent(path.into(), cx);
+                }
+            }))
+        .children(parent.map(|_| render_dialog_button(
+            colors, t!("DownloadPage.default_install_location"), false, |_window, cx| {
+                cx.update_global(|state: &mut DownloadPageState, _| state.game_dialog_install_parent = None);
+            },
+        ))))
+}
+
+fn select_install_parent(path: std::path::PathBuf, cx: &mut App) {
+    cx.update_global(|state: &mut DownloadPageState, _| state.game_dialog_install_parent = Some(path));
 }
 
 fn render_dialog_button<F>(

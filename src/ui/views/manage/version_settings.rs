@@ -35,7 +35,6 @@ pub struct VersionSettingsModalState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VersionSettingsToggle {
     DebugConsole,
-    Redirection,
     EditorMode,
     DisableModLoading,
     EnableCosmetics,

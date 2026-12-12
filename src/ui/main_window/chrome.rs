@@ -286,7 +286,11 @@ pub(super) fn render_controls(theme_target_dark: bool, colors: &ThemeColors) -> 
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
-                .on_click(|_, window, _| {
+                .on_click(|_, window, _cx| {
+                    #[cfg(windows)]
+                    if crate::ui::overlays::storage_migration::working(_cx) {
+                        return;
+                    }
                     window.remove_window();
                 }),
         );

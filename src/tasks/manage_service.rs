@@ -270,7 +270,7 @@ fn mod_directory(version_folder: &str, mod_id: &str) -> Result<PathBuf, String> 
     {
         return Err("无效的 Mod 标识".to_string());
     }
-    let game_dir = crate::utils::file_ops::bmcbl_subdir("versions").join(version_folder);
+    let game_dir = crate::core::version::locations::directory(version_folder);
     let directory = match owner {
         "bloader" => game_dir.join("BLoader").join("mods").join(folder),
         "bloader-shared" | "levilamina" => game_dir.join("mods").join(folder),
@@ -543,7 +543,7 @@ pub fn start_set_mod_enabled(
         TaskStage::UPDATING_MOD_STATE,
         move |task_id| {
             let (enabled_path, disabled_path) = manifest_paths(&version_folder, &mod_id)?;
-            let game_dir = crate::utils::file_ops::bmcbl_subdir("versions").join(&version_folder);
+            let game_dir = crate::core::version::locations::directory(&version_folder);
             let _instance_guard = match crate::core::levilamina::set_registered_mod_enabled(
                 &game_dir, &enabled_path, &disabled_path, enabled, task_id,
             )? {
@@ -694,7 +694,7 @@ pub fn start_delete_mods_task(
                 }
             }
 
-            let game_dir = crate::utils::file_ops::bmcbl_subdir("versions").join(&version_folder);
+            let game_dir = crate::core::version::locations::directory(&version_folder);
             let _instance_guard = match crate::core::levilamina::remove_registered_mods(
                 &game_dir, &targets, task_id,
             )? {

@@ -1,4 +1,5 @@
 use crate::core::minecraft::gdk::stream::MsiXVDStream;
+use crate::core::minecraft::paths::GameDataLocation;
 use crate::tasks::TaskStage;
 use crate::tasks::runtime::blocking;
 use crate::tasks::runtime::spawn_archive_task;
@@ -6,26 +7,31 @@ use crate::tasks::task_manager::{
     ProgressUpdate, TaskFinishStatus, TaskOptions, TaskType, create_task, finish_task,
     is_cancelled, update_progress,
 };
-use crate::utils::file_ops;
 use std::path::PathBuf;
 use tracing::{error, info};
 
-pub fn start_unpack_gdk_task(
+pub(crate) fn start_unpack_gdk_task(
     input_path: impl Into<PathBuf>,
-    folder_name: &str,
+    version_dir: PathBuf,
+    data_location: GameDataLocation,
 ) -> Result<String, String> {
     let task_id = create_task(
         TaskOptions::new(
             t!("TaskTitle.install_gdk_game").to_string(),
             TaskStage::INITIALIZING,
         )
-        .detail(folder_name.to_string())
+        .detail(
+            version_dir
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        )
         .kind(TaskType::Stage)
         .in_current_scope(),
     )?;
 
     let input_path_buf = input_path.into();
-    let version_dir = file_ops::bmcbl_subdir("versions").join(folder_name);
     info!(
         target: "bmcbl::operation",
         task_id = %task_id,
@@ -38,7 +44,7 @@ pub fn start_unpack_gdk_task(
         async move {
             let task_id_for_error = task_id.clone();
             if let Err(error) = blocking::run_archive(move || {
-                run_unpack_gdk_task(task_id, input_path_buf, version_dir);
+                run_unpack_gdk_task(task_id, input_path_buf, version_dir, data_location);
             })
             .await
             {
@@ -54,7 +60,14 @@ pub fn start_unpack_gdk_task(
     Ok(task_id)
 }
 
-fn run_unpack_gdk_task(task_id: String, input_path: PathBuf, version_dir: PathBuf) {
+fn run_unpack_gdk_task(
+    task_id: String,
+    input_path: PathBuf,
+    version_dir: PathBuf,
+    data_location: GameDataLocation,
+) {
+    #[cfg(not(windows))]
+    let _ = data_location;
     update_progress(
         &task_id,
         ProgressUpdate::advance(0).stage(TaskStage::INITIALIZING),
@@ -86,6 +99,14 @@ fn run_unpack_gdk_task(task_id: String, input_path: PathBuf, version_dir: PathBu
 
     match stream.extract_to(&version_dir, task_id.clone()) {
         Ok(()) => {
+            #[cfg(windows)]
+            if let Err(error) = crate::core::version::settings::initialize_gdk_data_location(
+                &version_dir,
+                data_location,
+            ) {
+                finish_task(&task_id, TaskFinishStatus::Error, Some(error));
+                return;
+            }
             info!(
                 target: "bmcbl::operation",
                 task_id = %task_id,

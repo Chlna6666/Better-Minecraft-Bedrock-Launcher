@@ -10,6 +10,7 @@ use crate::core::version::launch_versions::LaunchVersionEntry;
 #[derive(Clone)]
 pub(crate) struct SavedInstanceSettings {
     pub enable_isolation: bool,
+    pub game_data_directory: Option<PathBuf>,
     pub icon: Option<Arc<str>>,
 }
 

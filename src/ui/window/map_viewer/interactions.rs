@@ -4317,11 +4317,8 @@ mod resource_package_tests {
 
 /// Finds the newest complete BMCBL-managed resource installation.
 fn newest_bmcbl_resource_package() -> Option<PathBuf> {
-    let versions_dir = crate::utils::file_ops::bmcbl_subdir("versions");
-    let entries = std::fs::read_dir(&versions_dir).ok()?;
     let mut newest: Option<(Vec<u32>, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in crate::core::version::locations::instance_directories() {
         if !path.is_dir() {
             continue;
         }

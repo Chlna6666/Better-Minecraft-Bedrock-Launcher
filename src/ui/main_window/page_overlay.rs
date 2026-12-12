@@ -7,6 +7,7 @@ use std::hash::{Hash, Hasher};
 pub(super) fn settings_visible(state: &SettingsPageState) -> bool {
     state.font_restart_confirm_open
         || (state.tab == SettingsTab::Customization && state.theme_color_picker_popup_open)
+        || (state.tab == SettingsTab::Game && state.directory_editor.is_some())
         || (state.tab == SettingsTab::Launcher && state.launcher_connectivity_open)
         || (state.tab == SettingsTab::About
             && (state.about_sponsors_open
@@ -141,6 +142,7 @@ fn settings_projection(state: &SettingsPageState, agreement: &AgreementState) ->
         }
     }
     state.font_restart_confirm_open.hash(&mut hasher);
+    state.directory_editor.is_some().hash(&mut hasher);
     state.launcher_connectivity_open.hash(&mut hasher);
     if state.launcher_connectivity_open && state.tab == SettingsTab::Launcher {
         state.launcher_connectivity_running.hash(&mut hasher);
@@ -205,6 +207,8 @@ fn download_projection(
         dialog.is_gdk.hash(&mut hasher);
         dialog.file_name.hash(&mut hasher);
         dialog.local_path.hash(&mut hasher);
+        state.game_dialog_install_parent.hash(&mut hasher);
+        state.game_dialog_data_location.hash(&mut hasher);
         state.game_dialog_cdn_loading.hash(&mut hasher);
         state.game_dialog_cdn_request_id.hash(&mut hasher);
         state.game_dialog_cdn_error.hash(&mut hasher);

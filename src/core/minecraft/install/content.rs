@@ -8,7 +8,6 @@ use crate::core::minecraft::paths::{
 };
 use crate::core::version::{api, launch_versions::LaunchVersionEntry};
 use crate::tasks::runtime::blocking;
-use crate::utils::file_ops::bmcbl_subdir;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ContentImport {
@@ -22,7 +21,7 @@ impl ContentImport {
         &self,
         folder: &str,
     ) -> Result<LaunchVersionEntry, String> {
-        let path = bmcbl_subdir("versions").join(folder);
+        let path = crate::core::version::locations::directory(folder);
         let entries = api::list_changed(&BTreeSet::from([path]))
             .await
             .map_err(|error| error.to_string())?;

@@ -32,6 +32,7 @@ pub(super) fn render_game_tab(
         .flex_col()
         .gap(px(10.))
         .child(tab_title(colors, section.clone()))
+        .child(super::game_directories::render(colors))
         .child(setting_dropdown_row(
             colors,
             section.clone(),

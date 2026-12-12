@@ -1796,9 +1796,17 @@ impl Render for MainWindowView {
             model.route_transition_active,
         );
         let (root, mut auth_blocked) = self.compose_root(&model, page, window, cx);
+        #[cfg(windows)]
+        {
+            auth_blocked |= crate::ui::overlays::storage_migration::visible(cx);
+        }
         let root = self
             .compose_easter_egg(root, &model, window, cx)
             .on_drop(cx.listener(|_, paths: &ExternalPaths, window, cx| {
+                #[cfg(windows)]
+                if crate::ui::overlays::storage_migration::visible(cx) {
+                    return;
+                }
                 crate::ui::window::import::open_dropped_import_any(paths.paths(), window, cx);
             }));
         auth_blocked |= self.easter_egg.is_active();

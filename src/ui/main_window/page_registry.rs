@@ -318,6 +318,10 @@ impl MainWindowView {
                     }
                 }
             }));
+        #[cfg(windows)]
+        self._reactor_subscriptions.push(cx.observe_global::<
+            crate::ui::overlays::storage_migration::StorageMigrationState,
+        >(|_, cx| cx.notify()));
         self._reactor_subscriptions
             .push(cx.observe_global::<I18n>(|this, cx| {
                 let locale_code = cx.global::<I18n>().locale().code().to_string();

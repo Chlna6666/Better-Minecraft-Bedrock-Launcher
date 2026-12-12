@@ -661,6 +661,7 @@ pub struct Dropdown {
     trigger_builder: DropdownTriggerBuilder,
     on_select: Rc<dyn Fn(usize, &mut Window, &mut App)>,
     rounded: Option<Pixels>,
+    menu_width_limit: Option<Pixels>,
 }
 
 impl Dropdown {
@@ -686,6 +687,7 @@ impl Dropdown {
             trigger_builder: Rc::new(default_dropdown_trigger),
             on_select: Rc::new(on_select),
             rounded: None,
+            menu_width_limit: None,
         }
     }
 
@@ -725,6 +727,7 @@ impl Dropdown {
             trigger_builder: Rc::new(trigger_builder),
             on_select: Rc::new(on_select),
             rounded: None,
+            menu_width_limit: None,
         }
     }
 
@@ -735,6 +738,11 @@ impl Dropdown {
 
     pub fn with_height(mut self, trigger_height: Pixels) -> Self {
         self.trigger_height = trigger_height;
+        self
+    }
+
+    pub(crate) fn with_menu_width_limit(mut self, limit: Pixels) -> Self {
+        self.menu_width_limit = Some(limit);
         self
     }
 }
@@ -753,6 +761,7 @@ impl RenderOnce for Dropdown {
             trigger_builder,
             on_select,
             rounded,
+            menu_width_limit,
         } = self;
 
         tracing::trace!(
@@ -947,6 +956,7 @@ impl RenderOnce for Dropdown {
             snapshot
         });
         let menu_width = desired_dropdown_menu_width(widest_label, width, window_size.width);
+        let menu_width = menu_width_limit.map_or(menu_width, |limit| menu_width.min(limit.max(width)));
         let has_details = options.iter().any(|option| option.detail.is_some());
         let (row_height, max_h) = if has_details {
             (px(MENU_DETAIL_ROW_HEIGHT), px(MENU_DETAIL_MAX_HEIGHT))

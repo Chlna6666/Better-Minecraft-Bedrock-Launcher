@@ -303,8 +303,7 @@ async fn install(
 }
 
 async fn import_local_mods(request: NativeModImportRequest, task_id: &str) -> Result<(), String> {
-    let mods_dir = crate::utils::file_ops::bmcbl_subdir("versions")
-        .join(&request.version_folder)
+    let mods_dir = crate::core::version::locations::directory(&request.version_folder)
         .join("BLoader")
         .join("mods");
     let total = request.items.len();

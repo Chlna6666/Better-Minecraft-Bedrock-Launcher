@@ -3,6 +3,9 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+pub(crate) mod windows;
+
 pub fn exe_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -13,7 +16,7 @@ pub fn exe_dir() -> PathBuf {
 
 #[cfg(target_os = "windows")]
 pub fn bmcbl_dir() -> PathBuf {
-    exe_dir().join("BMCBL")
+    windows::data_dir()
 }
 
 #[cfg(target_os = "linux")]

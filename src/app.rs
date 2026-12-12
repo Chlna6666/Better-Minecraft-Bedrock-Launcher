@@ -47,6 +47,8 @@ pub(crate) struct AppBootstrap {
     startup_check_updates: bool,
     agreement_accepted: bool,
     onboarding_completed: bool,
+    #[cfg(windows)]
+    storage_migration: Option<crate::utils::file_ops::windows::StorageMigration>,
     launch_mode: LaunchMode,
     font_source: String,
     local_font_path: String,
@@ -59,6 +61,7 @@ impl AppBootstrap {
     pub(crate) async fn from_config(
         config: crate::config::settings::Config,
         launch_mode: LaunchMode,
+        #[cfg(windows)] storage_migration: Option<crate::utils::file_ops::windows::StorageMigration>,
     ) -> Self {
         let lang = config.launcher.language.trim();
         let locale_code = if lang.eq_ignore_ascii_case("auto") || lang.is_empty() {
@@ -106,6 +109,8 @@ impl AppBootstrap {
             startup_check_updates: config.launcher.auto_check_updates,
             agreement_accepted,
             onboarding_completed,
+            #[cfg(windows)]
+            storage_migration,
             launch_mode,
             font_source: config.custom_style.font_source.clone(),
             local_font_path: config.custom_style.local_font_path.clone(),
@@ -452,6 +457,10 @@ fn build_state(cx: &mut App, bootstrap: &AppBootstrap) {
     cx.default_global::<crate::ui::state::theme::ThemeState>();
     cx.default_global::<crate::ui::state::update::UpdateState>();
     cx.default_global::<crate::ui::state::agreement::AgreementState>();
+    #[cfg(windows)]
+    cx.set_global(crate::ui::overlays::storage_migration::StorageMigrationState::new(
+        bootstrap.storage_migration.clone(),
+    ));
     cx.default_global::<crate::ui::onboarding::state::OnboardingTourState>();
     cx.default_global::<crate::ui::state::diagnostics::DiagnosticsState>();
     cx.default_global::<crate::ui::state::game_diagnostics::GameDiagnosticsState>();
@@ -553,6 +562,10 @@ fn open_main_window(
     let window_options = main_window_options(&window_title, cx);
     let main_window = cx.open_window(window_options, move |window, cx| {
         window.set_title(&window_title);
+        #[cfg(windows)]
+        window.on_window_should_close(cx, |_, cx| {
+            !crate::ui::overlays::storage_migration::working(cx)
+        });
         let preloaded_images = crate::ui::main_window::preload_background_image(
             &startup_background_option,
             &startup_local_image_path,
@@ -675,7 +688,11 @@ fn start_direct_launch(
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn direct_launch(_bootstrap: &AppBootstrap, _cx: &mut App) {}
 
-fn start_services_when_visible(cx: &mut App) {
+pub(crate) fn start_services_when_visible(cx: &mut App) {
+    #[cfg(windows)]
+    if crate::ui::overlays::storage_migration::visible(cx) {
+        return;
+    }
     cx.spawn(async move |cx| {
         let deadline = Instant::now() + DEBUG_WINDOW_VISIBLE_WAIT_TIMEOUT;
         while !cx.update(main_window_is_visible).unwrap_or(false) {

@@ -6,4 +6,6 @@ pub mod launcher;
 #[cfg(target_os = "linux")]
 pub mod linux_runtime;
 pub mod update;
+#[cfg(windows)]
+pub(crate) mod storage_migration;
 pub mod user_agreement;

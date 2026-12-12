@@ -11,24 +11,46 @@ use tracing::debug;
 
 use crate::core::version::installed::scan;
 use crate::core::version::launch_versions::{self, LaunchVersionEntry};
-use crate::utils::file_ops;
+use super::locations;
 
 pub async fn list() -> Result<Vec<LaunchVersionEntry>> {
-    let path = file_ops::bmcbl_subdir("versions");
-    anyhow::ensure!(path.as_os_str().len() > 0, "invalid versions folder path");
-    let versions = crate::tasks::runtime::run_cpu(move || scan(&path))
+    let versions = crate::tasks::runtime::run_cpu(|| {
+        let default = locations::default_root();
+        let mut versions = scan(&default)?;
+        if let Some(root) = locations::legacy_root()
+            && root != default
+            && root.is_dir()
+        {
+            versions.extend(scan(&root)?);
+        }
+        versions.extend(super::installed::scan_locations(&locations::registered()?));
+        let mut seen = BTreeSet::new();
+        versions.retain(|version| {
+            locations::directory(&version.folder) == Path::new(version.path.as_ref())
+                && seen.insert(version.path.clone())
+        });
+        Ok::<_, anyhow::Error>(versions)
+    })
         .await
         .map_err(anyhow::Error::msg)??;
     load_statistics(versions).await
 }
 
 pub(crate) async fn list_changed(paths: &BTreeSet<PathBuf>) -> Result<Vec<LaunchVersionEntry>> {
-    let root = file_ops::bmcbl_subdir("versions");
     let paths = paths.iter().cloned().collect::<Vec<_>>();
-    let versions =
-        crate::tasks::runtime::run_cpu(move || super::installed::scan_paths(&root, &paths))
-            .await
-            .map_err(anyhow::Error::msg)?;
+    let versions = crate::tasks::runtime::run_cpu(move || {
+        let paths = paths
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|folder| locations::directory(folder) == *path)
+            })
+            .collect::<Vec<_>>();
+        super::installed::scan_locations(&paths)
+    })
+    .await
+    .map_err(anyhow::Error::msg)?;
     load_statistics(versions).await
 }
 
@@ -54,7 +76,7 @@ enum VersionMutationOutcome {
     Completed(String),
 }
 
-fn validate_version_folder_component(value: &str) -> Result<String, String> {
+pub(super) fn validate_version_folder_component(value: &str) -> Result<String, String> {
     let value = value.trim();
     if value.is_empty()
         || value == "."
@@ -221,14 +243,13 @@ pub fn start_delete_version_task(folder_name: String) -> Result<String, String> 
         detail,
         TaskStage::DELETING_VERSION,
         move |task_id| {
-            let versions_root = file_ops::bmcbl_subdir("versions");
-            let version_dir = versions_root.join(&folder_name);
+            let version_dir = locations::directory(&folder_name);
             if !version_dir.is_dir() {
                 return Err(format!("版本目录不存在: {}", version_dir.display()));
             }
 
             ensure_version_task_active(task_id)?;
-            let tombstone = versions_root.join(format!(
+            let tombstone = version_dir.with_file_name(format!(
                 ".{}.bmcb-delete-{}",
                 folder_name,
                 version_task_token(task_id)
@@ -245,6 +266,12 @@ pub fn start_delete_version_task(folder_name: String) -> Result<String, String> 
                     tombstone.display()
                 )
             })?;
+            if let Err(error) = locations::relocate(&folder_name, None) {
+                fs::rename(&tombstone, &version_dir).map_err(|rollback| {
+                    format!("无法保存实例登记：{error}，恢复目录失败：{rollback}")
+                })?;
+                return Err(error.to_string());
+            }
 
             super::installed::metadata::relocate(&version_dir, None);
             super::catalog_events::notify_local_versions_changed([version_dir]);
@@ -277,13 +304,13 @@ pub fn start_rename_version_task(old_name: String, new_name: String) -> Result<S
         detail,
         TaskStage::RENAMING_VERSION,
         move |task_id| {
-            let versions_root = file_ops::bmcbl_subdir("versions");
-            let old_dir = versions_root.join(&old_name);
-            let new_dir = versions_root.join(&new_name);
+            let old_dir = locations::directory(&old_name);
+            let new_dir = old_dir.with_file_name(&new_name);
             if !old_dir.is_dir() {
                 return Err(format!("原版本目录不存在: {}", old_dir.display()));
             }
-            if new_dir.exists() {
+            if locations::exists(&new_name).map_err(|error| error.to_string())? || new_dir.exists()
+            {
                 return Err(format!("已存在同名的游戏实例: {new_name}"));
             }
 
@@ -295,6 +322,12 @@ pub fn start_rename_version_task(old_name: String, new_name: String) -> Result<S
                     new_dir.display()
                 )
             })?;
+            if let Err(error) = locations::relocate(&old_name, Some((&new_name, &new_dir))) {
+                fs::rename(&new_dir, &old_dir).map_err(|rollback| {
+                    format!("无法保存实例登记：{error}，恢复目录失败：{rollback}")
+                })?;
+                return Err(error.to_string());
+            }
 
             super::installed::metadata::relocate(&old_dir, Some(&new_dir));
             super::catalog_events::notify_local_versions_changed([old_dir, new_dir]);

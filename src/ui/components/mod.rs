@@ -6,6 +6,8 @@ pub mod color_picker;
 pub mod context_menu;
 pub mod dialog;
 pub mod dropdown;
+pub(crate) mod game_data_location;
+pub(crate) mod game_directory_picker;
 pub mod html_renderer;
 pub mod icon;
 pub(crate) mod plugin_icon;

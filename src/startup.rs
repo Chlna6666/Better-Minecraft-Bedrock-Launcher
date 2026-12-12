@@ -167,6 +167,23 @@ pub(crate) enum Invocation {
 }
 
 pub(crate) fn run(invocation: Invocation) -> Result<()> {
+    #[cfg(windows)]
+    let opens_main_window = matches!(&invocation, Invocation::Startup(StartupAction::Gui));
+    #[cfg(windows)]
+    let _main_instance_guard = opens_main_window
+        .then(|| single_instance_guard(&LaunchMode::Main))
+        .flatten();
+
+    #[cfg(windows)]
+    let storage_migration = if !matches!(
+        &invocation,
+        Invocation::Startup(StartupAction::TerminalHost(_))
+    ) {
+        crate::utils::file_ops::windows::initialize()?.filter(|_| opens_main_window)
+    } else {
+        None
+    };
+
     let invocation = match invocation {
         Invocation::Startup(StartupAction::TerminalHost(command)) => {
             return run_terminal_host(command);
@@ -204,7 +221,9 @@ pub(crate) fn run(invocation: Invocation) -> Result<()> {
     }
 
     #[cfg(windows)]
-    let _single_instance_guard = single_instance_guard(&launch_mode);
+    let _single_instance_guard = (!opens_main_window)
+        .then(|| single_instance_guard(&launch_mode))
+        .flatten();
 
     if let LaunchMode::Updater(context) = &launch_mode {
         crate::utils::file_ops::create_initial_directories();
@@ -254,30 +273,30 @@ pub(crate) fn run(invocation: Invocation) -> Result<()> {
         "configuration loaded and debug logging state applied"
     );
 
-    if launch_mode.is_main() {
-        crate::core::bedrock_auth::initialize();
-        debug!("system-local Xbox probe and BMCBL managed-account restore scheduled independently");
-    }
-
     if let Some(context) = launch_mode.direct_launch()
         && context.silent
     {
         return run_headless_launch(runtime, context);
     }
 
-    if launch_mode.is_main() && config.launcher.stats_upload {
-        if let Err(error) = crate::utils::telemetry::spawn_startup(&config) {
-            warn!(%error, "failed to schedule startup telemetry");
-        }
-    }
-
+    #[cfg(windows)]
+    let defer_main_services = storage_migration.is_some();
+    #[cfg(not(windows))]
+    let defer_main_services = false;
     if launch_mode.is_main() {
-        spawn_noncritical_startup_work();
+        if !defer_main_services {
+            start_main_services(&config);
+        }
     } else {
         info!("Import-mode preinit done");
     }
 
-    let bootstrap = runtime.block_on(crate::app::AppBootstrap::from_config(config, launch_mode));
+    let bootstrap = runtime.block_on(crate::app::AppBootstrap::from_config(
+        config,
+        launch_mode,
+        #[cfg(windows)]
+        storage_migration,
+    ));
     info!(
         elapsed_ms = startup_started.elapsed().as_millis(),
         "startup critical path complete; entering GPUI"
@@ -626,6 +645,17 @@ mod runtime_boundary_tests {
             assert!(error.to_string().contains("must not run inside"));
         });
     }
+}
+
+pub(crate) fn start_main_services(config: &crate::config::settings::Config) {
+    crate::core::bedrock_auth::initialize();
+    debug!("system-local Xbox probe and BMCBL managed-account restore scheduled independently");
+    if config.launcher.stats_upload
+        && let Err(error) = crate::utils::telemetry::spawn_startup(config)
+    {
+        warn!(%error, "failed to schedule startup telemetry");
+    }
+    spawn_noncritical_startup_work();
 }
 
 fn spawn_noncritical_startup_work() {

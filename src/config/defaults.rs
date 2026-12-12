@@ -150,6 +150,10 @@ pub fn default_config() -> Config {
             proton_gdk_runner: String::new(),
         },
         game: GameConfig {
+            install_directory: None,
+            install_directories: Vec::new(),
+            data_directories: Vec::new(),
+            legacy_library_registered: false,
             launcher_visibility: "keep".to_string(),
             keep_downloaded_game_package: false,
             modify_appx_manifest: true,

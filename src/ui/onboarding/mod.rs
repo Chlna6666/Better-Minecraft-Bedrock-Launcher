@@ -290,15 +290,7 @@ fn start_platform_scan(cx: &mut App) {
 #[cfg(target_os = "linux")]
 fn build_platform_summary() -> OnboardingPlatformSummary {
     let check = crate::core::linux_runtime::check_linux_runtime();
-    let versions = crate::utils::file_ops::bmcbl_subdir("versions");
-    let local_versions = std::fs::read_dir(versions)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| entry.path().is_dir())
-                .count()
-        })
-        .unwrap_or(0);
+    let local_versions = crate::core::version::locations::instance_directories().count();
     let runner = check.runner.as_ref().map(|runner| {
         format!(
             "{} · {}",

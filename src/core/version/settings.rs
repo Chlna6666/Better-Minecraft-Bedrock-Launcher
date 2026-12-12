@@ -23,6 +23,8 @@ pub struct VersionConfig {
     #[serde(default)]
     pub enable_redirection: bool,
     #[serde(default)]
+    pub game_data_directory: Option<PathBuf>,
+    #[serde(default)]
     pub editor_mode: bool,
 
     // Disable mod loading/injection (managed by BLoader.dll). Default: false (load mods).
@@ -100,6 +102,7 @@ impl Default for VersionConfig {
         Self {
             enable_debug_console: false,
             enable_redirection: false,
+            game_data_directory: None,
             editor_mode: false,
             disable_mod_loading: false,
             enable_cosmetics: true,
@@ -218,7 +221,7 @@ fn parse_version_config(content: &str) -> VersionConfig {
 }
 
 fn instance_directory(folder_name: &str) -> PathBuf {
-    crate::utils::file_ops::bmcbl_subdir("versions").join(folder_name)
+    super::locations::directory(folder_name)
 }
 
 fn bmcbl_config_path(instance_directory: &Path) -> PathBuf {
@@ -282,9 +285,10 @@ fn load_version_config_from_directory(instance_directory: &Path) -> Result<Versi
                 .map_err(|error| format!("无法解析 BMCBL 实例配置：{error}"))?;
         write_json_atomically(&bmcbl_path, &parsed)?;
     }
-    let removed = BMCBL_CONFIG_KEYS
-        .iter()
-        .any(|key| root.remove(*key).is_some());
+    let mut removed = false;
+    for key in BMCBL_CONFIG_KEYS {
+        removed |= root.remove(key).is_some();
+    }
     if removed {
         write_json_atomically(&root_path, &serde_json::Value::Object(root.clone()))?;
     }
@@ -336,6 +340,22 @@ fn save_version_config_to_directory(
     write_json_atomically(&root_path, &serde_json::Value::Object(root))
 }
 
+#[cfg(windows)]
+pub(crate) fn initialize_gdk_data_location(
+    directory: &Path,
+    location: crate::core::minecraft::paths::GameDataLocation,
+) -> Result<(), String> {
+    let root = directory.join("config.json");
+    let mut config = read_json_object(&root)?;
+    let (enabled, custom) = location.into_redirection();
+    config.insert(
+        "enable_redirection".into(),
+        serde_json::Value::Bool(enabled),
+    );
+    config.insert("game_data_directory".into(), serde_json::json!(custom));
+    write_json_atomically(&root, &config)
+}
+
 pub mod blocking {
     use super::{VersionConfig, instance_directory, load_version_config_from_directory};
 
@@ -369,6 +389,34 @@ pub async fn save_version_config(folder_name: String, config: VersionConfig) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn changing_gdk_data_location_keeps_existing_worlds_and_round_trips() {
+        use crate::core::minecraft::paths::{GameDataLocation, read_data_redirection};
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let instance = sandbox.path().join("instance");
+        let previous = instance.join("Minecraft Bedrock/Users/Shared/games/com.mojang/minecraftWorlds/World");
+        std::fs::create_dir_all(&previous).unwrap();
+        let level = previous.join("level.dat");
+        std::fs::write(&level, b"world").unwrap();
+        initialize_gdk_data_location(&instance, GameDataLocation::Instance).unwrap();
+        let mut config = load_version_config_from_directory(&instance).unwrap();
+        let custom = sandbox.path().join("Shared data");
+        for location in [
+            GameDataLocation::Custom(custom),
+            GameDataLocation::System,
+            GameDataLocation::Instance,
+        ] {
+            (config.enable_redirection, config.game_data_directory) =
+                location.clone().into_redirection();
+            save_version_config_to_directory(&instance, &config).unwrap();
+            let (enabled, path) = read_data_redirection(&instance).unwrap();
+            assert_eq!(GameDataLocation::from_redirection(enabled, path), location);
+            assert_eq!(std::fs::read(&level).unwrap(), b"world");
+        }
+    }
 
     #[test]
     fn parse_version_config_migrates_legacy_inject_setting() {

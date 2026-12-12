@@ -16,6 +16,7 @@ pub(crate) use common::persist_download_api_key;
 mod content;
 mod customization;
 mod game;
+mod game_directories;
 mod launcher;
 mod layout;
 mod navigation;
@@ -109,6 +110,7 @@ enum SettingsContentProjection {
         fix_uwp_minimize: bool,
         keep_downloaded_packages: bool,
         modify_appx_manifest: bool,
+        directory_revision: u64,
     },
     About,
     Conservative(SettingsTab),
@@ -122,6 +124,7 @@ impl SettingsContentProjection {
                 fix_uwp_minimize: state.fix_uwp_minimize,
                 keep_downloaded_packages: state.keep_downloaded_packages,
                 modify_appx_manifest: state.modify_appx_manifest,
+                directory_revision: state.directory_revision,
             },
             // The About main content depends on UpdateState, ThemeState and I18n.
             // Sponsors/dependencies/agreement dialogs have a separate overlay View.
@@ -383,6 +386,12 @@ pub fn render_settings_overlay(
 
     if state.tab == SettingsTab::Customization && state.theme_color_picker_popup_open {
         return Some(customization::render_theme_color_popup(colors, state, window_height));
+    }
+
+    if state.tab == SettingsTab::Game
+        && let Some(editor) = &state.directory_editor
+    {
+        return Some(game_directories::render_editor(colors, i18n, editor));
     }
 
     if state.tab == crate::ui::views::settings::state::SettingsTab::Launcher {

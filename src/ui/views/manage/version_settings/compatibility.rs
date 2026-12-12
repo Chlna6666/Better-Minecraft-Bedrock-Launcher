@@ -14,7 +14,7 @@ pub(super) fn render_cards(
         return vec![render_uwp_notice(colors).into_any_element()];
     }
 
-    vec![
+    let mut cards = vec![
         levilamina::render_card(state, colors, i18n, view_handle.clone()),
         render_toggle_card(
             "settings-debug-console",
@@ -26,17 +26,72 @@ pub(super) fn render_cards(
             view_handle.clone(),
         )
         .into_any_element(),
-        render_toggle_card(
-            "settings-redirection",
+    ];
+    if cfg!(windows) {
+        cards.push(render_data_location(state, colors, view_handle).into_any_element());
+    }
+    cards
+}
+
+fn render_data_location(
+    state: &VersionSettingsModalState,
+    colors: &ThemeColors,
+    view_handle: WeakEntity<ManagePageView>,
+) -> Div {
+    use crate::core::minecraft::paths::{GameDataLocation, GamePathOptions, game_root_at};
+    use std::path::Path;
+
+    let config = &state.config;
+    let location = GameDataLocation::from_redirection(
+        config.enable_redirection,
+        config.game_data_directory.clone(),
+    );
+    let options = GamePathOptions {
+        build_type: state.version.build_type(),
+        edition: state.version.edition(),
+        version_name: state.version.folder.to_string(),
+        enable_isolation: config.enable_redirection,
+        user_id: None,
+        allow_shared_fallback: false,
+    };
+    let directory = game_root_at(
+        &options,
+        Path::new(state.version.path.as_ref()),
+        config.game_data_directory.as_deref(),
+    );
+    let open_handle = view_handle.clone();
+    super::panel_shell(colors)
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .p(px(12.))
+        .child(crate::ui::components::game_data_location::render(
             colors,
-            t!("VersionSettingsModal.redirection_label"),
-            t!("VersionSettingsModal.redirection_desc"),
-            state.config.enable_redirection,
-            VersionSettingsToggle::Redirection,
-            view_handle,
+            &location,
+            directory.as_deref(),
+            move |location, cx| {
+                let _ =
+                    view_handle.update(cx, |this, cx| this.set_game_data_location(location, cx));
+            },
+        ))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(colors.text_secondary)
+                .child(t!("VersionSettingsModal.data_location_desc")),
         )
-        .into_any_element(),
-    ]
+        .children(directory.map(|path| {
+            let path = SharedString::from(path.to_string_lossy().into_owned());
+            crate::ui::components::button::secondary_button(
+                colors,
+                "open-game-data-directory",
+                t!("VersionSettingsModal.open_data_location"),
+            )
+            .on_click(move |_, _, cx| {
+                let _ =
+                    open_handle.update(cx, |this, cx| this.open_path_background(path.clone(), cx));
+            })
+        }))
 }
 
 fn render_uwp_notice(colors: &ThemeColors) -> Div {

@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tracing::{debug, info, warn};
 
-use crate::core::minecraft::paths::{BuildType, Edition, GamePathOptions, game_root};
+use crate::core::minecraft::paths::{
+    BuildType, Edition, GamePathOptions, game_root_at, read_data_redirection,
+};
 use crate::core::version::launch_versions::{self, LaunchVersionEntry};
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::local_versions::{LocalVersionsState, SavedInstanceSettings};
@@ -568,21 +570,6 @@ fn runtime_for_path(path: &str) -> Option<VersionRuntime> {
     cache.entries.get(path).cloned()
 }
 
-fn read_enable_isolation_from_config(config_path: &std::path::Path) -> bool {
-    let content = match std::fs::read_to_string(config_path) {
-        Ok(content) => content,
-        Err(_) => return false,
-    };
-    let value = match serde_json::from_str::<serde_json::Value>(&content) {
-        Ok(value) => value,
-        Err(_) => return false,
-    };
-    value
-        .get("enable_redirection")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-}
-
 fn version_options(version: &LaunchVersionEntry, enable_isolation: bool) -> GamePathOptions {
     GamePathOptions {
         build_type: build_type(version),
@@ -595,13 +582,18 @@ fn version_options(version: &LaunchVersionEntry, enable_isolation: bool) -> Game
 }
 
 fn build_version_runtime(version: &LaunchVersionEntry) -> VersionRuntime {
-    let config_path = std::path::Path::new(version.path.as_ref()).join("config.json");
-    runtime_with_isolation(version, read_enable_isolation_from_config(&config_path))
+    let (isolated, custom) =
+        read_data_redirection(Path::new(version.path.as_ref())).unwrap_or_default();
+    runtime_with_isolation(version, isolated, custom.as_deref())
 }
 
-fn runtime_with_isolation(version: &LaunchVersionEntry, enable_isolation: bool) -> VersionRuntime {
+fn runtime_with_isolation(
+    version: &LaunchVersionEntry,
+    enable_isolation: bool,
+    custom_directory: Option<&Path>,
+) -> VersionRuntime {
     let options = version_options(version, enable_isolation);
-    let path = game_root(&options);
+    let path = game_root_at(&options, Path::new(version.path.as_ref()), custom_directory);
     VersionRuntime {
         enable_isolation,
         game_root: path
@@ -677,7 +669,7 @@ pub(crate) fn update_instance_settings(path: &str, settings: SavedInstanceSettin
         if settings.icon.is_some() {
             apply_settings(&mut Arc::make_mut(&mut state.versions)[index], &settings);
         } else {
-            update_runtime(&state.versions[index], settings.enable_isolation);
+            update_runtime(&state.versions[index], &settings);
         }
         state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
         true
@@ -691,11 +683,15 @@ fn apply_settings(version: &mut LaunchVersionEntry, settings: &SavedInstanceSett
     if settings.icon.is_some() {
         version.custom_icon_path.clone_from(&settings.icon);
     }
-    update_runtime(version, settings.enable_isolation);
+    update_runtime(version, settings);
 }
 
-fn update_runtime(version: &LaunchVersionEntry, enable_isolation: bool) {
-    let value = runtime_with_isolation(version, enable_isolation);
+fn update_runtime(version: &LaunchVersionEntry, settings: &SavedInstanceSettings) {
+    let value = runtime_with_isolation(
+        version,
+        settings.enable_isolation,
+        settings.game_data_directory.as_deref(),
+    );
     VERSION_RUNTIME_CACHE
         .get_or_init(|| Mutex::new(VersionRuntimeCache::default()))
         .lock()

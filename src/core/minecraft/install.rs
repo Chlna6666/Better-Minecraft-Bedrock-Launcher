@@ -1,8 +1,9 @@
 use super::game_package::{self, Acquisition, CachePolicy, GamePackageSource, Package};
+use super::paths::GameDataLocation;
 use crate::core::version::launch_versions::LaunchVersionEntry;
 use crate::core::levilamina::{self, LeviLaminaInstallRequest};
 use crate::tasks::TaskStage;
-use std::{fs, io::ErrorKind};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -22,6 +23,8 @@ pub(crate) struct GameInstallRequest {
     pub(crate) package_key: String,
     pub(crate) version_label: String,
     pub(crate) install_folder: String,
+    pub(crate) install_parent: Option<PathBuf>,
+    pub(crate) data_location: GameDataLocation,
     pub(crate) package: Package,
     pub(crate) cache_policy: CachePolicy,
     pub(crate) levilamina_version: Option<String>,
@@ -74,13 +77,16 @@ pub(crate) fn start(
     let workflow = match scope.spawn_io(async move {
         let mut reserved_folder = None;
         let outcome = async {
-            if request.content_import.is_some() || request.levilamina_mod.is_some() {
-                request.install_folder =
-                    reserve_folder(request.install_folder.clone()).await?;
-                reserved_folder = Some(
-                    crate::utils::file_ops::bmcbl_subdir("versions").join(&request.install_folder),
-                );
-            }
+            let preferred = request.install_folder.clone();
+            let parent = request.install_parent.take();
+            request.install_folder = crate::tasks::runtime::blocking::run_io(move || {
+                crate::core::version::locations::reserve(&preferred, parent.as_deref())
+            })
+            .await?
+            .map_err(|error| error.to_string())?;
+            reserved_folder = Some(crate::core::version::locations::directory(
+                &request.install_folder,
+            ));
             run(&request, &worker_operation_id, &worker_child_task).await
         }
         .await;
@@ -97,19 +103,26 @@ pub(crate) fn start(
                     operation_id = %worker_operation_id,
                     "game install completed; invalidating local version catalog"
                 );
-                if request.levilamina_version.is_some() {
-                    crate::core::version::catalog_events::notify_local_versions_changed([
-                        crate::utils::file_ops::bmcbl_subdir("versions")
-                            .join(&request.install_folder),
-                    ]);
-                }
+                crate::core::version::catalog_events::notify_local_versions_changed(
+                    reserved_folder,
+                );
                 if let Some((launch_ready, version)) = launch_ready.zip(imported_version) {
                     let _ = launch_ready.send(version);
                 }
             }
             Err(message) => {
                 if let Some(folder) = reserved_folder {
-                    let _ = tokio::fs::remove_dir(folder).await;
+                    let removed = match tokio::fs::remove_dir(folder).await {
+                        Ok(()) => true,
+                        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                    };
+                    if removed {
+                        let name = request.install_folder.clone();
+                        let _ = crate::tasks::runtime::blocking::run_io(move || {
+                            crate::core::version::locations::relocate(&name, None)
+                        })
+                        .await;
+                    }
                 }
                 warn!(
                     operation_id = %worker_operation_id,
@@ -157,28 +170,6 @@ pub(crate) fn start(
     Ok(operation_id)
 }
 
-async fn reserve_folder(preferred_name: String) -> Result<String, String> {
-    crate::tasks::runtime::blocking::run_io(move || {
-        let root = crate::utils::file_ops::bmcbl_subdir("versions");
-        fs::create_dir_all(&root)?;
-        for suffix in 1_u64.. {
-            let folder = if suffix == 1 {
-                preferred_name.clone()
-            } else {
-                format!("{preferred_name} ({suffix})")
-            };
-            match fs::create_dir(root.join(&folder)) {
-                Ok(()) => return Ok(folder),
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        unreachable!("instance folder suffix exhausted")
-    })
-    .await?
-    .map_err(|error| error.to_string())
-}
-
 async fn run(
     request: &GameInstallRequest,
     operation_id: &str,
@@ -211,7 +202,7 @@ async fn run(
     let levilamina_handle = match &request.levilamina_version {
         Some(loader_version) => {
             let game_directory =
-                crate::utils::file_ops::bmcbl_subdir("versions").join(&request.install_folder);
+                crate::core::version::locations::directory(&request.install_folder);
             Some(
                 levilamina::start_install_under_parent_when_game_ready(
                     LeviLaminaInstallRequest::Loader {
@@ -317,12 +308,15 @@ async fn install_levilamina_mod(
 ) -> Result<(), String> {
     check_cancelled(operation_id)?;
     wait_workflow_active(operation_id).await?;
-    let handle = levilamina::start_install_under_parent(LeviLaminaInstallRequest::Mod {
-        game_directory: crate::utils::file_ops::bmcbl_subdir("versions").join(&request.install_folder),
-        game_version: request.version_label.clone(),
-        package_id: mod_install.package_id.clone(),
-        version: mod_install.version.clone(),
-    }, operation_id)?;
+    let handle = levilamina::start_install_under_parent(
+        LeviLaminaInstallRequest::Mod {
+            game_directory: crate::core::version::locations::directory(&request.install_folder),
+            game_version: request.version_label.clone(),
+            package_id: mod_install.package_id.clone(),
+            version: mod_install.version.clone(),
+        },
+        operation_id,
+    )?;
     set_active_child_task(active_child_task, Some(handle.task_id.to_string()));
     set_game_install_stage(
         operation_id,
@@ -392,17 +386,20 @@ async fn download_package(
 }
 
 async fn start_extract(request: &GameInstallRequest, package_path: &str) -> Result<String, String> {
+    let directory = crate::core::version::locations::directory(&request.install_folder);
     match &request.package.source {
         GamePackageSource::Gdk { .. } => {
             crate::core::minecraft::gdk::unpack::start_unpack_gdk_task(
                 package_path,
-                &request.install_folder,
+                directory,
+                request.data_location.clone(),
             )
         }
         GamePackageSource::Appx { .. } => {
             crate::archive::api::extract_zip_appx(
                 format!("{}.appx", request.install_folder),
                 package_path.to_string(),
+                directory,
                 crate::archive::api::AppxExtractOptions {
                     conflict_policy: crate::archive::zip::ZipConflictPolicy::Replace,
                     remove_signature: true,

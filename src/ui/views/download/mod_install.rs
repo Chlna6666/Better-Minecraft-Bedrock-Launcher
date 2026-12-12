@@ -232,6 +232,8 @@ fn select_download(
                     package_key: game.package_id.clone(),
                     version_label: game_version,
                     install_folder,
+                    install_parent: None,
+                    data_location: Default::default(),
                     package: Package { source, file_name: file_name.to_string(), md5: game.md5.clone() },
                     cache_policy: CachePolicy::Reuse,
                     levilamina_version: Some(loader_version),

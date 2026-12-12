@@ -125,10 +125,9 @@ pub fn has_vanilla_resource_pack(package_path: &Path) -> bool {
 
 pub fn discover_local_package_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    push_child_package_roots(
-        crate::utils::file_ops::bmcbl_subdir("versions").as_path(),
-        &mut roots,
-    );
+    for path in crate::core::version::locations::instance_directories() {
+        push_package_root(&mut roots, path);
+    }
 
     if let Ok(appdata) = env::var("APPDATA") {
         let appdata = PathBuf::from(appdata);
@@ -228,18 +227,58 @@ pub fn resolve_game_target_parent(
     resolve_target_parent(options, target.name(), is_shared_preferred)
 }
 
-fn read_version_redirection_enabled(instance_directory: &Path) -> Option<bool> {
-    let _ui_io = crate::utils::ui_thread::blocking_scope("paths::read_version_redirection_enabled");
+pub(crate) const INSTANCE_DATA_DIRECTORY: &str = "Minecraft Bedrock";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum GameDataLocation {
+    System,
+    #[default]
+    Instance,
+    Custom(PathBuf),
+}
+
+impl GameDataLocation {
+    pub(crate) fn from_redirection(enabled: bool, directory: Option<PathBuf>) -> Self {
+        if enabled {
+            directory.map_or(Self::Instance, Self::Custom)
+        } else {
+            Self::System
+        }
+    }
+
+    pub(crate) fn into_redirection(self) -> (bool, Option<PathBuf>) {
+        match self {
+            Self::System => (false, None),
+            Self::Instance => (true, None),
+            Self::Custom(path) => (true, Some(path)),
+        }
+    }
+}
+
+pub(crate) fn redirected_data_directory(instance: &Path, custom: Option<&Path>) -> Option<PathBuf> {
+    match custom {
+        Some(path) if path.is_absolute() => Some(path.to_path_buf()),
+        Some(_) => None,
+        None => Some(instance.join(INSTANCE_DATA_DIRECTORY)),
+    }
+}
+
+pub(crate) fn read_data_redirection(instance_directory: &Path) -> Option<(bool, Option<PathBuf>)> {
+    let _ui_io = crate::utils::ui_thread::blocking_scope("paths::read_data_redirection");
     let content = fs::read_to_string(instance_directory.join("config.json")).ok()?;
     let value = serde_json::from_str::<Value>(&content).ok()?;
-    value.get("enable_redirection").and_then(Value::as_bool)
+    let enabled = value.get("enable_redirection")?.as_bool()?;
+    let custom = value
+        .get("game_data_directory")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    Some((enabled, custom))
 }
 
 pub fn normalize_game_path_options(options: &GamePathOptions) -> GamePathOptions {
     let mut normalized = options.clone();
-    let instance_directory =
-        crate::utils::file_ops::bmcbl_subdir("versions").join(&options.version_name);
-    if let Some(enable_redirection) = read_version_redirection_enabled(&instance_directory) {
+    let instance_directory = crate::core::version::locations::directory(&options.version_name);
+    if let Some((enable_redirection, _)) = read_data_redirection(&instance_directory) {
         normalized.enable_isolation = enable_redirection;
     }
     normalized
@@ -255,17 +294,28 @@ pub fn normalize_game_path_options(options: &GamePathOptions) -> GamePathOptions
 /// Linux GDK: .../prefixes/<ver>/pfx/drive_c/users/steamuser/AppData/Roaming/...
 /// Isolation: .../versions/<ver>/Minecraft Bedrock/...
 pub fn resolve_game_root(options: &GamePathOptions) -> Option<PathBuf> {
-    let options = normalize_game_path_options(options);
-    game_root(&options)
+    let instance = crate::core::version::locations::directory(&options.version_name);
+    let mut normalized = options.clone();
+    let custom = read_data_redirection(&instance).and_then(|(enabled, custom)| {
+        normalized.enable_isolation = enabled;
+        custom
+    });
+    game_root_at(&normalized, &instance, custom.as_deref())
 }
 
 /// 按 `options` 中已给出的字段直接推导游戏根目录，不读取实例配置。
 pub fn game_root(options: &GamePathOptions) -> Option<PathBuf> {
+    let instance = crate::core::version::locations::directory(&options.version_name);
+    game_root_at(options, &instance, None)
+}
+
+pub(crate) fn game_root_at(
+    options: &GamePathOptions,
+    instance_directory: &Path,
+    custom_directory: Option<&Path>,
+) -> Option<PathBuf> {
     if options.enable_isolation {
-        let root = crate::utils::file_ops::bmcbl_subdir("versions")
-            .join(&options.version_name)
-            .join("Minecraft Bedrock");
-        return Some(root);
+        return redirected_data_directory(instance_directory, custom_directory);
     }
 
     // === 系统模式 ===
@@ -314,8 +364,7 @@ pub fn game_root(options: &GamePathOptions) -> Option<PathBuf> {
 /// resource_sub_path 例如: "games/com.mojang/minecraftWorlds" (注意不要带 games/com.mojang 前缀，函数内部处理结构差异)
 /// 实际上我们传入 "minecraftWorlds", "resource_packs" 这种顶层名称
 pub fn scan_game_dirs(options: &GamePathOptions, target_dir_name: &str) -> Vec<PathBuf> {
-    let options = normalize_game_path_options(options);
-    let root = match game_root(&options) {
+    let root = match resolve_game_root(options) {
         Some(p) => p,
         None => return vec![],
     };
@@ -401,8 +450,7 @@ pub fn resolve_target_parent(
     target_dir_name: &str,
     is_shared_preferred: bool,
 ) -> Option<PathBuf> {
-    let options = normalize_game_path_options(options);
-    let root = game_root(&options)?;
+    let root = resolve_game_root(options)?;
 
     match options.build_type {
         BuildType::Uwp => Some(com_mojang_dir(&root).join(target_dir_name)),
@@ -486,13 +534,13 @@ mod tests {
         };
 
         write_config(r#"{"enable_redirection": true}"#);
-        assert_eq!(read_version_redirection_enabled(&directory), Some(true));
+        assert_eq!(read_data_redirection(&directory), Some((true, None)));
 
         write_config(r#"{"enable_redirection": false}"#);
-        assert_eq!(read_version_redirection_enabled(&directory), Some(false));
+        assert_eq!(read_data_redirection(&directory), Some((false, None)));
 
         write_config(r#"{"enable_redirection": "false"}"#);
-        assert_eq!(read_version_redirection_enabled(&directory), None);
+        assert_eq!(read_data_redirection(&directory), None);
 
         if let Err(error) = std::fs::remove_dir_all(&directory) {
             eprintln!("cleanup test instance {}: {error}", directory.display());

@@ -41,11 +41,8 @@ use tracing::{debug, error, info, warn};
 use windows::Management::Deployment::PackageManager;
 use windows::core::HSTRING;
 
-use crate::utils::file_ops;
-
 const LAUNCH_TOTAL_STEPS: u64 = 5;
 const GAME_INFO_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const BLOADER_DEFAULT_REDIRECTION_ROOT: &str = "Minecraft Bedrock";
 
 #[cfg(test)]
 mod tests;
@@ -370,10 +367,8 @@ fn ensure_file_in_dir(dir: &Path, filename: &str, content: &[u8]) -> Result<Path
 
 fn write_bloader_config(
     dir: &Path,
-    disable_mod_loading: bool,
-    enable_cosmetics: bool,
-    enable_debug_console: bool,
-    enable_redirection: bool,
+    settings: &crate::core::version::settings::VersionConfig,
+    redirection_root: Option<&Path>,
     file_redirections: Value,
     mods: Value,
 ) -> Result<PathBuf, String> {
@@ -386,17 +381,27 @@ fn write_bloader_config(
 
     config.insert(
         "disable_mod_loading".to_string(),
-        json!(disable_mod_loading),
+        json!(settings.disable_mod_loading),
     );
-    config.insert("enable_cosmetics".to_string(), json!(enable_cosmetics));
+    config.insert(
+        "enable_cosmetics".to_string(),
+        json!(settings.enable_cosmetics),
+    );
     config.insert(
         "enable_debug_console".to_string(),
-        json!(enable_debug_console),
+        json!(settings.enable_debug_console),
     );
-    config.insert("enable_redirection".to_string(), json!(enable_redirection));
+    config.insert(
+        "enable_redirection".to_string(),
+        json!(redirection_root.is_some()),
+    );
     config.insert(
         "redirection_root".to_string(),
-        json!(BLOADER_DEFAULT_REDIRECTION_ROOT),
+        json!(
+            redirection_root
+                .map(|path| path.to_string_lossy())
+                .unwrap_or_default()
+        ),
     );
     config.insert("file_redirections".to_string(), file_redirections);
     config.insert("mods".to_string(), mods);
@@ -581,9 +586,7 @@ async fn launch_game(
     let game_cfg = &config.game;
     let mods_dir = Path::new(package_folder).join("mods");
     let folder_name = request.folder_name.to_string();
-    let version_config = read_version_config(folder_name.clone())
-        .await
-        .unwrap_or_default();
+    let version_config = read_version_config(folder_name.clone()).await?;
 
     let _ = set_task_labels(
         task_id,
@@ -735,12 +738,21 @@ async fn launch_game(
             );
         } else {
             let exe_dir = exe_path.parent().ok_or("无效的游戏目录".to_string())?;
-            let local_data_root = exe_dir.join(BLOADER_DEFAULT_REDIRECTION_ROOT);
-            if !local_data_root.exists() {
-                fs::create_dir_all(&local_data_root)
-                    .map_err(|error| format!("创建重定向目录失败: {error}"))?;
-            }
-            let _ = grant_all_application_packages_access(&local_data_root);
+            let local_data_root = if version_config.enable_redirection {
+                let path = crate::core::minecraft::paths::redirected_data_directory(
+                    Path::new(package_folder),
+                    version_config.game_data_directory.as_deref(),
+                )
+                .ok_or_else(|| "游戏数据重定向目录必须为绝对路径".to_string())?;
+                fs::create_dir_all(&path)
+                    .map_err(|error| format!("无法创建游戏数据目录 {}：{error}", path.display()))?;
+                if !is_win32 {
+                    let _ = grant_all_application_packages_access(&path);
+                }
+                Some(path)
+            } else {
+                None
+            };
 
             let injector_name = "BLoader.dll";
             let injector_target_path = exe_dir.join(injector_name);
@@ -769,10 +781,8 @@ async fn launch_game(
 
             let _ = write_bloader_config(
                 exe_dir,
-                version_config.disable_mod_loading,
-                version_config.enable_cosmetics,
-                version_config.enable_debug_console,
-                version_config.enable_redirection,
+                &version_config,
+                local_data_root.as_deref(),
                 json!(file_redirections),
                 json!(startup_mods_relative_paths),
             )?;
@@ -1094,5 +1104,5 @@ fn handle_delayed_injection(
     });
 }
 pub fn build_package_folder(folder_name: &str) -> PathBuf {
-    file_ops::bmcbl_subdir("versions").join(folder_name)
+    crate::core::version::locations::directory(folder_name)
 }

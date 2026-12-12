@@ -64,6 +64,13 @@ impl RootView {
 
             #[cfg(target_os = "windows")]
             {
+                subscriptions.push(cx.observe_global::<
+                    crate::ui::overlays::storage_migration::StorageMigrationState,
+                >(|this, cx| {
+                    if cx.global::<crate::ui::window::debug::DebugState>().main_window_id == Some(this.window_id) {
+                        cx.notify();
+                    }
+                }));
                 cx.default_global::<crate::ui::onboarding::uwp_safety::UwpSafetyGuideState>();
                 subscriptions.push(
                     cx.observe_global::<crate::ui::onboarding::uwp_safety::UwpSafetyGuideState>(
@@ -192,6 +199,12 @@ impl Render for RootView {
             let agreement_visible = cx
                 .global::<crate::ui::state::agreement::AgreementState>()
                 .is_visible();
+            #[cfg(windows)]
+            if !agreement_visible && main_window_id == Some(current_window_id)
+                && let Some(overlay) = crate::ui::overlays::storage_migration::render(window, cx)
+            {
+                return root.child(overlay);
+            }
             let (tour_visible, tour_scene) = {
                 let tour = cx.global::<crate::ui::onboarding::state::OnboardingTourState>();
                 (tour.visible, tour.scene)

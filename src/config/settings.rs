@@ -207,6 +207,14 @@ pub struct CustomStyle {
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct GameConfig {
     pub launcher_visibility: String, // "minimize", "close", "keep"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_directory: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) install_directories: Vec<super::game_directories::NamedGameDirectory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) data_directories: Vec<super::game_directories::NamedGameDirectory>,
+    #[serde(default)]
+    pub(crate) legacy_library_registered: bool,
     #[serde(default, alias = "keep_appx_after_install")]
     pub keep_downloaded_game_package: bool, // 安装完成保留下载的游戏包（默认关闭）
     pub modify_appx_manifest: bool,  // 是否修改 AppxManifest.xml

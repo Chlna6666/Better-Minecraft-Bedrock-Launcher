@@ -909,6 +909,10 @@ pub fn render_download_overlay(
                         dialog_folder_input.as_ref(),
                         &cx.global::<DownloadPageState>().game_dialog_scroll,
                         window.viewport_size().height,
+                        cx.global::<DownloadPageState>()
+                            .game_dialog_install_parent
+                            .clone(),
+                        &cx.global::<DownloadPageState>().game_dialog_data_location,
                         cdn_loading,
                         cdn_error,
                         cdn_results,

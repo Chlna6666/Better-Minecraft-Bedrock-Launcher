@@ -190,15 +190,7 @@ pub fn summarize_family(family_name: &str) -> MinecraftDataSummary {
 }
 
 pub fn scan_onboarding_environment() -> OnboardingEnvironmentSummary {
-    let versions = crate::utils::file_ops::bmcbl_subdir("versions");
-    let bmcbl_versions = fs::read_dir(versions)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| entry.path().is_dir())
-                .count() as u64
-        })
-        .unwrap_or(0);
+    let bmcbl_versions = crate::core::version::locations::instance_directories().count() as u64;
     OnboardingEnvironmentSummary {
         release: summarize_family(RELEASE_FAMILY),
         preview: summarize_family(PREVIEW_FAMILY),
@@ -207,10 +199,13 @@ pub fn scan_onboarding_environment() -> OnboardingEnvironmentSummary {
 }
 
 pub fn is_bmcbl_managed_registration(path: &Path) -> bool {
-    let versions = crate::utils::file_ops::bmcbl_subdir("versions");
-    let versions = fs::canonicalize(&versions).unwrap_or(versions);
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    path.starts_with(versions)
+    crate::core::version::locations::roots()
+        .chain(crate::core::version::locations::registered().unwrap_or_default())
+        .any(|root| {
+            let root = fs::canonicalize(&root).unwrap_or(root);
+            path.starts_with(root)
+        })
 }
 
 fn package_family_for_identity(identity_name: &str) -> Option<&'static str> {

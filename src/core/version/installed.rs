@@ -11,6 +11,17 @@ use super::platform::is_win32_version;
 
 pub(super) mod metadata;
 
+#[cfg(windows)]
+pub(crate) fn contains_instance(root: &Path) -> bool {
+    std::fs::read_dir(root).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && find_any_game_executable(&entry.path()).is_some()
+                && metadata::identity(&entry.path()).is_ok()
+        })
+    })
+}
+
 fn determine_kind_from_version(version: &str) -> &'static str {
     if is_win32_version(version) {
         "GDK"
@@ -151,14 +162,11 @@ pub(crate) fn scan(folder: &Path) -> Result<Vec<LaunchVersionEntry>> {
     Ok(versions)
 }
 
-pub(super) fn scan_paths(root: &Path, paths: &[std::path::PathBuf]) -> Vec<LaunchVersionEntry> {
+pub(super) fn scan_locations(paths: &[std::path::PathBuf]) -> Vec<LaunchVersionEntry> {
     paths
         .par_iter()
-        .filter(|path| {
-            path.parent() == Some(root)
-                && std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
-        })
-        .filter_map(|path| read_appx_version_entry(path, root))
+        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()))
+        .filter_map(|path| read_appx_version_entry(path, path.parent()?))
         .collect()
 }
 
@@ -185,7 +193,7 @@ mod tests {
             directory.path().join("selected"),
             directory.path().join("removed"),
         ];
-        let entries = super::scan_paths(directory.path(), &paths);
+        let entries = super::scan_locations(&paths);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].folder.as_ref(), "selected");
         assert_eq!(entries[0].version.as_ref(), "1.2.3.4");

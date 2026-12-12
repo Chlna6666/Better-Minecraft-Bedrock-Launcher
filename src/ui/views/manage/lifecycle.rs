@@ -1,6 +1,6 @@
 use super::snapshots::{Key, Kind, Lookup, Snapshot};
 use super::*;
-use crate::core::minecraft::paths::{BuildType, GameDataRoot, GamePathOptions, game_root};
+use crate::core::minecraft::paths::{BuildType, GameDataRoot, GamePathOptions, game_root_at};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ManagePageRenderSignature {
@@ -707,12 +707,6 @@ impl ManagePageView {
         if let Ok(Snapshot::Config(config)) = &result {
             let state = cx.global::<ManagePageState>();
             let root = self.selected_version(state).and_then(|version| {
-                if let Some((isolated, root)) =
-                    crate::ui::hooks::local_versions::manage_runtime(version)
-                    && isolated == config.enable_redirection
-                {
-                    return Some(root);
-                }
                 let options = GamePathOptions {
                     build_type: version.build_type(),
                     edition: version.edition(),
@@ -721,7 +715,12 @@ impl ManagePageView {
                     user_id: None,
                     allow_shared_fallback: false,
                 };
-                game_root(&options).map(|path| GameDataRoot {
+                game_root_at(
+                    &options,
+                    std::path::Path::new(version.path.as_ref()),
+                    config.game_data_directory.as_deref(),
+                )
+                .map(|path| GameDataRoot {
                     path: Arc::from(path),
                     build_type: options.build_type,
                     edition: options.edition,

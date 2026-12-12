@@ -268,7 +268,19 @@ fn load_from_disk() -> io::Result<Config> {
     };
 
     let mut config = config;
-    let mut migrated = false;
+    let mut migrated = super::game_directories::register_previous_default(&mut config.game);
+    #[cfg(windows)]
+    if !config.game.legacy_library_registered
+        && let Some(root) = file_ops::windows::legacy_versions()
+        && crate::core::version::installed::contains_instance(&root)
+    {
+        let language = config.launcher.language.as_str();
+        let chinese = language.starts_with("zh")
+            || (language.eq_ignore_ascii_case("auto")
+                && crate::utils::system_info::system_language().starts_with("zh"));
+        let name = if chinese { "旧版版本库" } else { "Legacy library" };
+        migrated |= super::game_directories::register_legacy_library(&mut config.game, root, name);
+    }
 
     // Ensure the version field exists on disk even for older configs that deserialize via defaults.
     if !has_config_version {

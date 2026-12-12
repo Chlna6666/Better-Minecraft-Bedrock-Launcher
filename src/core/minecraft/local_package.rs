@@ -15,17 +15,29 @@ pub async fn start_import(path: impl Into<PathBuf>) -> Result<String, String> {
         .to_str()
         .ok_or_else(|| format!("安装包路径不是有效文本: {}", path.display()))?;
 
-    if extension.eq_ignore_ascii_case("msixvc") {
-        let folder_name = package_folder_name(&path);
-        return start_unpack_gdk_task(path_text, folder_name);
+    let is_gdk = extension.eq_ignore_ascii_case("msixvc");
+    if !is_gdk && !extension.eq_ignore_ascii_case("appx") && !extension.eq_ignore_ascii_case("zip")
+    {
+        return Err(format!(
+            "不支持的游戏版本安装包格式: .{extension}（支持 APPX、MSIXVC 和 ZIP）"
+        ));
     }
-    if extension.eq_ignore_ascii_case("appx") || extension.eq_ignore_ascii_case("zip") {
-        return import_appx(path_text.to_string(), None).await;
+    if !path.is_file() {
+        return Err(format!("找不到游戏安装包：{}", path.display()));
     }
+    let preferred = package_folder_name(&path).to_owned();
+    let folder = crate::tasks::runtime::blocking::run_io(move || {
+        crate::core::version::locations::reserve(&preferred, None)
+    })
+    .await?
+    .map_err(|error| error.to_string())?;
+    let directory = crate::core::version::locations::directory(&folder);
 
-    Err(format!(
-        "不支持的游戏版本安装包格式: .{extension}（支持 APPX、MSIXVC 和 ZIP）"
-    ))
+    if is_gdk {
+        start_unpack_gdk_task(path_text, directory, Default::default())
+    } else {
+        import_appx(path_text.to_string(), directory).await
+    }
 }
 
 fn package_folder_name(path: &Path) -> &str {
