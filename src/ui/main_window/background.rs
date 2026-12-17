@@ -1,7 +1,9 @@
 use super::*;
 use tracing::{info, instrument};
 
-pub(crate) const CUSTOM_BACKGROUND_PIPELINE_ENABLED: bool = true;
+use crate::core::version::covers::{InstanceCover, PRESETS};
+use crate::ui::views::manage::state::ManagePageState;
+
 // This is only a safety ceiling for malformed/zero-delay animated media. Foreground pacing is
 // owned by GPUI's platform presentation loop, so the background follows the actual display cadence
 // instead of running a second application-level 12 FPS clock.
@@ -13,11 +15,25 @@ const BACKGROUND_GPU_BLUR_MIN_PX: f32 = 0.75;
 // blur, a 2x filter target preserves the soft background look while reducing Gaussian pixel work.
 // Small blur stays native-resolution so subtle edge softness does not become blocky.
 const BACKGROUND_GPU_BLUR_DOWNSAMPLE_THRESHOLD_PX: f32 = 4.0;
-// Background blur is a full-background effect. Nova now isolates backdrop sources by draw order,
-// so the application no longer needs to carve a 60px hole around the titlebar to avoid sharing
-// filter results with the titlebar glass.
-const BACKGROUND_BLUR_OVERLAY_REFERENCE_PX: f32 = 24.0;
-const BACKGROUND_BLUR_OVERLAY_MAX_ALPHA: f32 = 0.22;
+// Keep the contrast wash continuous across the viewport. Stronger photo
+// settings still reveal more of the image, without exposing hard panel edges.
+fn photo_contrast_alpha(opacity: f32) -> f32 {
+    if opacity <= 0.22 {
+        return 0.;
+    }
+    let protected_opacity = 0.22 + (opacity - 0.22) * 0.42;
+    1. - protected_opacity / opacity
+}
+
+fn home_cover(cx: &App) -> Option<InstanceCover> {
+    cx.global::<ManagePageState>()
+        .selected()
+        .and_then(|entry| entry.game_info.home_cover())
+        .filter(|cover| match cover {
+            InstanceCover::Preset(i) => usize::from(*i) < PRESETS.len(),
+            InstanceCover::Local(_) => true,
+        })
+}
 
 pub(crate) fn startup_trace_origin() -> Instant {
     static STARTUP_TRACE_ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -32,7 +48,6 @@ pub(super) struct AppBackgroundView {
     bootstrap_background_option: SharedString,
     bootstrap_local_image_path: SharedString,
     bootstrap_network_image_url: SharedString,
-    last_background_error_signature: Option<String>,
     _subscriptions: Vec<Subscription>,
     last_background_settings: Option<BackgroundSettingsSnapshot>,
     cached_display_background: Option<BackgroundSource>,
@@ -51,6 +66,27 @@ impl AppBackgroundView {
     ) -> Self {
         let _ = startup_trace_origin();
         let _subscriptions = vec![
+            cx.observe_global::<gpui_router::RouterState>(|this: &mut Self, cx| {
+                let home = crate::ui::navigation::current_route_target(cx)
+                    == RouteTarget::Builtin(AppRoute::Home);
+                if this.last_background_settings.as_ref().is_none_or(|s| s.home != home) {
+                    cx.notify();
+                }
+            }),
+            cx.observe_global::<ManagePageState>(|this, cx| {
+                if this.last_background_settings.as_ref()
+                    .is_some_and(|s| s.home && s.instance_cover != home_cover(cx))
+                {
+                    cx.notify();
+                }
+            }),
+            cx.observe_global::<ThemeState>(|this, cx| {
+                if this.last_background_settings.as_ref()
+                    .is_some_and(|s| s.instance_cover.is_none() && photo_contrast_alpha(s.background_opacity) > 0.)
+                {
+                    cx.notify();
+                }
+            }),
             cx.observe_global::<crate::ui::views::settings::state::SettingsPageState>(
                 |this, cx| {
                     let settings = this.read_background_settings_snapshot(cx);
@@ -64,7 +100,6 @@ impl AppBackgroundView {
             bootstrap_background_option,
             bootstrap_local_image_path,
             bootstrap_network_image_url,
-            last_background_error_signature: None,
             _subscriptions,
             last_background_settings: None,
             cached_display_background: None,
@@ -85,15 +120,18 @@ impl AppBackgroundView {
         changed
     }
 
-    pub(super) fn reset_to_default_background(&mut self) {
-        self.last_background_error_signature = None;
-    }
-
     fn read_background_settings_snapshot(&self, cx: &App) -> BackgroundSettingsSnapshot {
         let settings: &crate::ui::views::settings::state::SettingsPageState =
             cx.global::<crate::ui::views::settings::state::SettingsPageState>();
 
+        let home = crate::ui::navigation::current_route_target(cx)
+            == RouteTarget::Builtin(AppRoute::Home);
         BackgroundSettingsSnapshot {
+            home,
+            instance_cover: if home { home_cover(cx) } else { None },
+            background_opacity: crate::config::settings::clamp_background_opacity(
+                settings.background_opacity_preview,
+            ),
             loaded: settings.loaded,
             background_option: settings.background_option.to_string(),
             local_image_path: settings.local_image_path.to_string(),
@@ -121,7 +159,7 @@ impl AppBackgroundView {
                 .id("main-window-background-image")
                 .size_full()
                 .object_fit(ObjectFit::Cover)
-                .object_position(point(0.5, 1.0))
+                .object_position(point(0.5, 0.53))
                 .into_any_element(),
             BackgroundSource::Embedded(_)
             | BackgroundSource::LocalPath(_)
@@ -138,7 +176,7 @@ impl AppBackgroundView {
                     .id("main-window-background-image")
                     .size_full()
                     .object_fit(ObjectFit::Cover)
-                    .object_position(point(0.5, 1.0))
+                    .object_position(point(0.5, 0.53))
                     .into_any_element()
             }
         }
@@ -146,27 +184,20 @@ impl AppBackgroundView {
 
     fn render_background_container(
         &self,
-        source: Option<&BackgroundSource>,
+        source: &BackgroundSource,
         blur: f32,
+        opacity: f32,
         animation_policy: ImageAnimationPolicy,
     ) -> Div {
-        let container = div().absolute().inset_0().bg(gpui::transparent_black());
-        let blur = crate::config::settings::clamp_background_blur(blur);
-        let container = match source {
-            Some(source) => container.child(self.render_background_layer(source, animation_policy)),
-            None => container,
-        };
-
-        if blur <= 0.0 {
-            return container;
-        }
-
-        let overlay = div().absolute().inset_0().bg(blur_overlay_color(blur));
-
+        // The root theme is already opaque. Blend only the image into it, then
+        // sample that composite before painting any text, controls or overlays.
+        let photo = div().absolute().inset_0().opacity(opacity)
+            .child(self.render_background_layer(source, animation_policy));
+        let container = div().absolute().inset_0().overflow_hidden().child(photo);
         if uses_gpu_blur(blur) {
-            container.child(overlay.background_blur(backdrop_blur_style(blur)))
+            container.child(div().absolute().inset_0().background_blur(backdrop_blur_style(blur)))
         } else {
-            container.child(overlay)
+            container
         }
     }
 
@@ -179,7 +210,13 @@ impl AppBackgroundView {
             return;
         }
 
-        let source = if settings.loaded {
+        let source = if let Some(cover) = &settings.instance_cover {
+            match cover {
+                InstanceCover::Preset(index) =>
+                    BackgroundSource::Embedded(PRESETS[usize::from(*index)].into()),
+                InstanceCover::Local(path) => BackgroundSource::LocalPath(path.clone()),
+            }
+        } else if settings.loaded {
             resolve_background_source(
                 &settings.background_option,
                 &settings.local_image_path,
@@ -194,9 +231,6 @@ impl AppBackgroundView {
                 0,
             )
         };
-        if matches!(source, BackgroundSource::None) {
-            self.reset_to_default_background();
-        }
         self.cached_display_background = Some(source);
     }
 
@@ -242,18 +276,9 @@ fn backdrop_blur_style(blur: f32) -> BackdropBlurStyle {
     } else {
         1
     };
-    BackdropBlurStyle::new(px(blur / 3.0))
+    BackdropBlurStyle::new(px(blur))
         .auto_quality()
         .downsample(downsample)
-}
-
-fn blur_overlay_color(blur: f32) -> gpui::Hsla {
-    let alpha = (blur / BACKGROUND_BLUR_OVERLAY_REFERENCE_PX).clamp(0.0, 1.0)
-        * BACKGROUND_BLUR_OVERLAY_MAX_ALPHA;
-    gpui::Hsla {
-        a: alpha,
-        ..gpui::transparent_black()
-    }
 }
 
 fn animation_policy(animation_suppressed: bool, window_minimized: bool) -> ImageAnimationPolicy {
@@ -276,15 +301,6 @@ impl Render for AppBackgroundView {
     #[instrument(name = "AppBackgroundView::render", skip_all)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let animation_policy = self.animation_policy(window);
-        if !CUSTOM_BACKGROUND_PIPELINE_ENABLED {
-            let default_background = default_background_source();
-            return self.render_background_container(
-                Some(&default_background),
-                crate::config::settings::default_background_blur(),
-                animation_policy,
-            );
-        }
-
         let settings = self.read_background_settings_snapshot(cx);
         self.update_cached_background_source(&settings);
         if !self.startup_first_paint_logged {
@@ -295,15 +311,30 @@ impl Render for AppBackgroundView {
             );
         }
 
-        let display_background = self.cached_display_background.clone();
-        self.sync_preloaded_background_resource(display_background.as_ref(), cx);
-        self.last_background_settings = Some(settings.clone());
+        // A per-instance cover is an explicit override, not a second translucent
+        // photo. Preserve its former treatment until returning to the global image.
+        let (opacity, blur) = if settings.instance_cover.is_some() {
+            (0.10, 4.)
+        } else {
+            (settings.background_opacity, settings.background_blur)
+        };
+        self.last_background_settings = Some(settings);
+        let source = self.cached_display_background.clone()
+            .filter(|source| opacity > 0. && !matches!(source, BackgroundSource::None));
+        self.sync_preloaded_background_resource(source.as_ref(), cx);
+        let Some(source) = source else {
+            return div().absolute().inset_0();
+        };
+        let photo = self.render_background_container(&source, blur, opacity, animation_policy);
+        let alpha = photo_contrast_alpha(opacity);
+        if alpha <= 0. {
+            return photo;
+        }
 
-        self.render_background_container(
-            display_background.as_ref(),
-            settings.background_blur,
-            animation_policy,
-        )
+        // Paint one edge-to-edge, non-interactive layer above the photo and
+        // its blur, but below all controls and text.
+        let c = cx.global::<ThemeState>().colors(window.animation_time());
+        photo.child(div().absolute().inset_0().bg(c.bg.alpha(alpha)))
     }
 }
 
@@ -311,9 +342,9 @@ impl Render for AppBackgroundView {
 mod tests {
     use super::{
         BACKGROUND_ANIMATION_INACTIVE_MAX_FPS, BACKGROUND_ANIMATION_PRESENTATION_CEILING_FPS,
-        BACKGROUND_BLUR_OVERLAY_MAX_ALPHA, BACKGROUND_GPU_BACKDROP_BLUR_ENABLED,
+        BACKGROUND_GPU_BACKDROP_BLUR_ENABLED,
         BACKGROUND_GPU_BLUR_DOWNSAMPLE_THRESHOLD_PX, animation_policy,
-        animation_suppression_changed, backdrop_blur_style, blur_overlay_color, uses_gpu_blur,
+        animation_suppression_changed, backdrop_blur_style, photo_contrast_alpha, uses_gpu_blur,
     };
 
     #[test]
@@ -355,11 +386,24 @@ mod tests {
         assert!(!uses_gpu_blur(0.1));
         assert!(!uses_gpu_blur(0.5));
         assert!(uses_gpu_blur(1.0));
-        assert_eq!(blur_overlay_color(0.0).a, 0.0);
-        assert_eq!(
-            blur_overlay_color(f32::MAX).a,
-            BACKGROUND_BLUR_OVERLAY_MAX_ALPHA
-        );
+        for radius in [1., 5., 10.] {
+            let style = backdrop_blur_style(radius);
+            assert_eq!(style.radius, gpui::px(radius));
+            assert!(style.tint.is_none());
+        }
+    }
+
+    #[test]
+    fn contrast_wash_preserves_monotone_photo_visibility() {
+        assert_eq!(photo_contrast_alpha(0.), 0.);
+        assert_eq!(photo_contrast_alpha(0.22), 0.);
+        let mut previous = 0.;
+        for step in 1..=100 {
+            let opacity = step as f32 / 100.;
+            let protected = opacity * (1. - photo_contrast_alpha(opacity));
+            assert!(protected > previous && protected <= 0.55);
+            previous = protected;
+        }
     }
 
     #[test]

@@ -10,7 +10,7 @@ impl MainWindowView {
         cx: &mut Context<Self>,
     ) {
         match route {
-            AppRoute::Home | AppRoute::Tasks => {}
+            AppRoute::Home | AppRoute::Tasks | AppRoute::Account => {}
             AppRoute::Download => {
                 self.ensure_download_controls(window, cx);
                 self.ensure_curseforge_controls(window, cx);
@@ -143,7 +143,6 @@ impl MainWindowView {
         background_option: String,
         local_image_path: String,
         network_image_url: String,
-        background_blur: f32,
         show_launch_animation: bool,
         font_source: String,
         local_font_path: String,
@@ -152,7 +151,6 @@ impl MainWindowView {
         cx: &mut Context<Self>,
     ) {
         let normalized_theme_color = normalize_hex_color(&theme_color).unwrap_or(theme_color);
-        let background_blur = crate::config::settings::clamp_background_blur(background_blur);
         let font_source = crate::config::settings::normalize_font_source(&font_source);
         cx.spawn(async move |_this, _cx| {
             let res = crate::tasks::runtime::blocking::run_io(move || {
@@ -161,7 +159,6 @@ impl MainWindowView {
                     cfg.custom_style.background_option = background_option;
                     cfg.custom_style.local_image_path = local_image_path;
                     cfg.custom_style.network_image_url = network_image_url;
-                    cfg.custom_style.background_blur = background_blur;
                     cfg.custom_style.show_launch_animation = show_launch_animation;
                     cfg.custom_style.font_source = font_source;
                     cfg.custom_style.local_font_path = local_font_path;
@@ -511,7 +508,6 @@ impl MainWindowView {
                             option,
                             local,
                             network,
-                            blur,
                             anim,
                             font_source,
                             local_font_path,
@@ -524,7 +520,6 @@ impl MainWindowView {
                                     s.background_option.to_string(),
                                     s.local_image_path.to_string(),
                                     s.network_image_url.to_string(),
-                                    s.background_blur,
                                     s.show_launch_animation,
                                     s.font_source.to_string(),
                                     s.local_font_path.to_string(),
@@ -538,7 +533,6 @@ impl MainWindowView {
                             option,
                             local,
                             network,
-                            blur,
                             anim,
                             font_source,
                             local_font_path,
@@ -572,7 +566,6 @@ impl MainWindowView {
                             option,
                             local,
                             network,
-                            blur,
                             anim,
                             font_source,
                             local_font_path,
@@ -585,7 +578,6 @@ impl MainWindowView {
                                     s.background_option.to_string(),
                                     s.local_image_path.to_string(),
                                     s.network_image_url.to_string(),
-                                    s.background_blur,
                                     s.show_launch_animation,
                                     s.font_source.to_string(),
                                     s.local_font_path.to_string(),
@@ -599,7 +591,6 @@ impl MainWindowView {
                             option,
                             local,
                             network,
-                            blur,
                             anim,
                             font_source,
                             local_font_path,
@@ -638,7 +629,6 @@ impl MainWindowView {
                             option,
                             local,
                             network,
-                            blur,
                             anim,
                             font_source,
                             local_font_path,
@@ -651,7 +641,6 @@ impl MainWindowView {
                                     s.background_option.to_string(),
                                     s.local_image_path.to_string(),
                                     s.network_image_url.to_string(),
-                                    s.background_blur,
                                     s.show_launch_animation,
                                     s.font_source.to_string(),
                                     s.local_font_path.to_string(),
@@ -665,7 +654,6 @@ impl MainWindowView {
                             option,
                             local,
                             network,
-                            blur,
                             anim,
                             font_source,
                             local_font_path,

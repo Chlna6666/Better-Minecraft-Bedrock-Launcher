@@ -26,15 +26,17 @@ static EVENT_BRIDGE_STARTED: AtomicBool = AtomicBool::new(false);
 static LOCAL_PROBE_STARTED: AtomicBool = AtomicBool::new(false);
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static SELECTION: AtomicU8 = AtomicU8::new(SELECTION_AUTO);
+static PENDING_MANAGED_SWITCH: Mutex<Option<String>> = Mutex::new(None);
 static AUTH_STATE: Lazy<(watch::Sender<AuthSnapshot>, watch::Receiver<AuthSnapshot>)> =
     Lazy::new(|| watch::channel(managed::AuthSnapshot::signed_out()));
-static LATEST_MANAGED: Lazy<Mutex<AuthSnapshot>> =
-    Lazy::new(|| Mutex::new(managed::AuthSnapshot::signed_out()));
 
 #[derive(Clone, Debug)]
 struct LocalAccountState {
     profile: XboxProfile,
+    xbox_id: Option<u64>,
     signed_in: bool,
+    verifying: bool,
+    cached_identity: bool,
     detail: String,
 }
 
@@ -48,7 +50,10 @@ impl LocalAccountState {
                 gamerscore: None,
                 avatar_url: None,
             },
+            xbox_id: None,
             signed_in: false,
+            verifying: true,
+            cached_identity: false,
             detail: "正在读取 Windows 系统 Xbox 用户".to_string(),
         }
     }
@@ -62,13 +67,16 @@ impl LocalAccountState {
                 gamerscore: None,
                 avatar_url: None,
             },
+            xbox_id: None,
             signed_in: false,
+            verifying: false,
+            cached_identity: false,
             detail: detail.into(),
         }
     }
 
     #[cfg(target_os = "windows")]
-    fn signed_in(gamertag: String, avatar_path: Option<PathBuf>) -> Self {
+    fn signed_in(xuid: u64, gamertag: String, avatar_path: Option<PathBuf>) -> Self {
         Self {
             profile: XboxProfile {
                 xuid: SYSTEM_LOCAL_ACCOUNT_ID.to_string(),
@@ -77,7 +85,10 @@ impl LocalAccountState {
                 gamerscore: None,
                 avatar_url: avatar_path.map(|path| path.to_string_lossy().into_owned()),
             },
+            xbox_id: (xuid != 0).then_some(xuid),
             signed_in: true,
+            verifying: false,
+            cached_identity: false,
             detail: "Windows 系统 Xbox 用户已登录".to_string(),
         }
     }
@@ -120,23 +131,38 @@ pub(crate) fn start_login() -> Result<(), String> {
 }
 
 pub(crate) fn cancel_login() {
+    let mut pending = PENDING_MANAGED_SWITCH.lock().unwrap_or_else(|error| error.into_inner());
+    *pending = None;
     managed::cancel_login();
 }
 
 pub(crate) fn switch_account(account_id: String) -> Result<(), String> {
     initialize();
+    let mut pending = PENDING_MANAGED_SWITCH
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if is_system_local_account(&account_id) {
+        *pending = None;
         SELECTION.store(SELECTION_SYSTEM, Ordering::Release);
         persist_selection_mode(true);
-        publish_latest_managed();
-        tracing::info!(
-            "已选择 Windows 系统本地 Xbox 账号；启动游戏时不会创建 BLoader XUser 安全管道"
-        );
-        return Ok(());
+    } else {
+        match managed::account_readiness(&account_id) {
+            managed::AccountReadiness::Ready => {
+                *pending = None;
+                select_managed_account();
+            }
+            managed::AccountReadiness::Verifying => *pending = Some(account_id),
+            managed::AccountReadiness::Cold => {
+                // The bridge commits the provider only when this XUID has
+                // been validated. Keep displaying the current account meanwhile.
+                managed::switch_account(account_id.clone())?;
+                *pending = Some(account_id);
+            }
+        }
     }
-
-    select_managed_account();
-    managed::switch_account(account_id)
+    drop(pending);
+    publish_managed_event(managed::current_snapshot());
+    Ok(())
 }
 
 pub(crate) fn remove_account(account_id: String) -> Result<(), String> {
@@ -157,7 +183,7 @@ pub(crate) async fn prepare_launch(
 #[cfg(target_os = "windows")]
 pub(crate) async fn prepare_launch_windows() -> Result<Option<PreparedLaunchAuth>, String> {
     initialize();
-    let latest = latest_managed_snapshot();
+    let latest = managed::current_snapshot();
     if system_account_is_selected(&latest) {
         let local = local_account_snapshot();
         tracing::info!(
@@ -181,16 +207,39 @@ fn start_managed_event_bridge() {
     let mut events = managed::event_stream();
     let result = crate::tasks::runtime::spawn_io(async move {
         while let Some(snapshot) = events.next().await {
-            if let Ok(mut latest) = LATEST_MANAGED.lock() {
-                *latest = snapshot.clone();
-            }
-            publish_with_local_account(snapshot);
+            publish_managed_event(snapshot);
         }
     });
     if let Err(error) = result {
         EVENT_BRIDGE_STARTED.store(false, Ordering::Release);
         tracing::warn!(%error, "无法启动 Xbox 托管账号状态桥接");
     }
+}
+
+fn publish_managed_event(snapshot: AuthSnapshot) {
+    let mut pending = PENDING_MANAGED_SWITCH
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    // The event receiver and direct click-path publication can interleave.
+    // Do not let an older queued state overwrite the current result.
+    if snapshot != managed::current_snapshot() {
+        return;
+    }
+    let switch_requested = pending.is_some();
+    if let Some(requested) = pending.as_deref() {
+        if snapshot.phase == AuthPhase::SignedIn
+            && snapshot.active_account_id.as_deref() == Some(requested)
+            && snapshot.profile.as_ref().is_some_and(|profile| profile.xuid == requested)
+        {
+            *pending = None;
+            if SELECTION.load(Ordering::Acquire) != SELECTION_MANAGED {
+                select_managed_account();
+            }
+        } else if matches!(snapshot.phase, AuthPhase::Error | AuthPhase::SignedOut) {
+            *pending = None;
+        }
+    }
+    publish_snapshot(snapshot, switch_requested);
 }
 
 #[cfg(target_os = "windows")]
@@ -200,6 +249,14 @@ fn start_local_user_probe() {
     }
     let result = crate::tasks::runtime::spawn_io(async move {
         let started = Instant::now();
+        if let Ok(Some(cached)) =
+            crate::tasks::runtime::blocking::run_io(load_system_display_cache).await
+        {
+            if let Ok(mut current) = LOCAL_ACCOUNT.lock() {
+                *current = cached;
+            }
+            publish_latest_managed();
+        }
         let probe = crate::tasks::runtime::blocking::run_io(|| {
             let probe = crate::core::system_xbox_user::probe_default_user();
             match probe {
@@ -209,9 +266,11 @@ fn start_local_user_probe() {
                         .as_deref()
                         .and_then(|bytes| cache_system_gamer_picture(user.xuid, bytes).ok())
                         .or_else(|| cached_system_gamer_picture(user.xuid));
-                    LocalAccountState::signed_in(user.gamertag, avatar_path)
+                    save_system_display_cache(user.xuid, &user.gamertag);
+                    LocalAccountState::signed_in(user.xuid, user.gamertag, avatar_path)
                 }
                 crate::core::system_xbox_user::SystemXboxUserProbe::SignedOut { hresult } => {
+                    let _ = std::fs::remove_file(system_display_cache_path());
                     let detail = hresult.map_or_else(
                         || "Windows 当前没有已登录的默认 Xbox 用户".to_string(),
                         |status| {
@@ -252,15 +311,19 @@ fn start_local_user_probe() {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn publish_latest_managed() {
-    publish_with_local_account(latest_managed_snapshot());
+    let pending = PENDING_MANAGED_SWITCH
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    publish_snapshot(managed::current_snapshot(), pending.is_some());
 }
 
-fn latest_managed_snapshot() -> AuthSnapshot {
-    LATEST_MANAGED
-        .lock()
-        .map(|snapshot| snapshot.clone())
-        .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+/// Profile matching must use the real Xbox ID, not the synthetic ID that
+/// selects the Windows-managed login provider in account management.
+pub(crate) fn system_player_identity() -> Option<(u64, String)> {
+    let local = LOCAL_ACCOUNT.lock().ok()?;
+    Some((local.xbox_id?, local.profile.gamertag.clone()))
 }
 
 fn local_account_snapshot() -> LocalAccountState {
@@ -270,12 +333,28 @@ fn local_account_snapshot() -> LocalAccountState {
         .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
 }
 
-fn publish_with_local_account(mut snapshot: AuthSnapshot) {
+fn publish_snapshot(mut snapshot: AuthSnapshot, #[allow(unused_variables)] switching: bool) {
     #[cfg(target_os = "windows")]
     {
-        let select_system = system_account_is_selected(&snapshot);
         let local = local_account_snapshot();
+        // A cached system identity can fill the UI during startup only. Launch
+        // decisions still require the live probe or explicit provider choice.
+        let select_system = system_account_is_selected_for_mode(
+            &snapshot,
+            SELECTION.load(Ordering::Acquire),
+            local.signed_in || local.cached_identity,
+        );
+        let phase = snapshot.phase;
+        let error = snapshot.error.clone();
         snapshot = merge_local_account_snapshot(snapshot, select_system, &local);
+        if select_system && switching {
+            if phase == AuthPhase::Error {
+                snapshot.phase = phase;
+                snapshot.error = error;
+            } else if matches!(phase, AuthPhase::Restoring | AuthPhase::AuthenticatingXbox | AuthPhase::SwitchingAccount) {
+                snapshot.phase = AuthPhase::SwitchingAccount;
+            }
+        }
     }
     AUTH_STATE.0.send_replace(snapshot);
 }
@@ -297,7 +376,9 @@ fn merge_local_account_snapshot(
     if selected {
         snapshot.profile = Some(local.profile.clone());
         snapshot.active_account_id = Some(SYSTEM_LOCAL_ACCOUNT_ID.to_string());
-        snapshot.phase = if local.signed_in {
+        snapshot.phase = if local.verifying && local.cached_identity {
+            AuthPhase::Restoring
+        } else if local.signed_in {
             AuthPhase::SignedIn
         } else {
             AuthPhase::SignedOut
@@ -403,9 +484,6 @@ fn persist_selection_mode(system: bool) {
         config.login.provider = provider;
     }) {
         tracing::warn!(%error, "无法保存登录来源配置");
-    } else {
-        crate::config::settings::flush_now();
-        remove_legacy_account_mode();
     }
 }
 
@@ -414,6 +492,62 @@ fn remove_legacy_account_mode() {
         && error.kind() != std::io::ErrorKind::NotFound
     {
         tracing::debug!(%error, "无法清理旧 Xbox 账号选择配置");
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SystemDisplayCache {
+    xuid: u64,
+    gamertag: String,
+}
+
+#[cfg(target_os = "windows")]
+fn system_display_cache_path() -> PathBuf {
+    crate::utils::file_ops::cache_subdir("xbox").join("system-display.json")
+}
+
+#[cfg(target_os = "windows")]
+fn load_system_display_cache() -> Option<LocalAccountState> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(system_display_cache_path()).ok()?;
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let saved: SystemDisplayCache = serde_json::from_slice(&bytes).ok()?;
+    if saved.xuid == 0 || saved.gamertag.trim().is_empty() || saved.gamertag.len() > 64 {
+        return None;
+    }
+    let mut local =
+        LocalAccountState::signed_in(saved.xuid, saved.gamertag, cached_system_gamer_picture(saved.xuid));
+    local.signed_in = false;
+    local.verifying = true;
+    local.cached_identity = true;
+    local.detail = "正在验证 Windows 系统 Xbox 用户".into();
+    Some(local)
+}
+
+#[cfg(target_os = "windows")]
+fn save_system_display_cache(xuid: u64, gamertag: &str) {
+    let data = SystemDisplayCache {
+        xuid,
+        gamertag: gamertag.to_owned(),
+    };
+    let result = (|| -> anyhow::Result<()> {
+        let destination = system_display_cache_path();
+        let parent = destination
+            .parent()
+            .expect("system account cache directory");
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(file.as_file_mut(), &data)?;
+        file.persist(destination)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        tracing::debug!(%error, "could not persist the local Xbox display cache");
     }
 }
 
@@ -520,7 +654,10 @@ mod tests {
         ));
         let local = LocalAccountState::checking();
         let merged = merge_local_account_snapshot(snapshot, true, &local);
-        assert_eq!(merged.active_account_id.as_deref(), Some(SYSTEM_LOCAL_ACCOUNT_ID));
+        assert_eq!(
+            merged.active_account_id.as_deref(),
+            Some(SYSTEM_LOCAL_ACCOUNT_ID)
+        );
         assert_eq!(
             merged.profile.as_ref().map(|profile| profile.xuid.as_str()),
             Some(SYSTEM_LOCAL_ACCOUNT_ID)
@@ -554,14 +691,34 @@ mod tests {
     fn automatic_selection_waits_for_managed_auth_to_finish() {
         let mut snapshot = managed::AuthSnapshot::signed_out();
         snapshot.phase = AuthPhase::Restoring;
-        assert!(!system_account_is_selected_for_mode(&snapshot, SELECTION_AUTO, true));
+        assert!(!system_account_is_selected_for_mode(
+            &snapshot,
+            SELECTION_AUTO,
+            true
+        ));
         snapshot.phase = AuthPhase::AuthenticatingXbox;
-        assert!(!system_account_is_selected_for_mode(&snapshot, SELECTION_AUTO, true));
+        assert!(!system_account_is_selected_for_mode(
+            &snapshot,
+            SELECTION_AUTO,
+            true
+        ));
         snapshot.phase = AuthPhase::SignedOut;
-        assert!(system_account_is_selected_for_mode(&snapshot, SELECTION_AUTO, true));
+        assert!(system_account_is_selected_for_mode(
+            &snapshot,
+            SELECTION_AUTO,
+            true
+        ));
         snapshot.active_account_id = Some("123456".to_owned());
-        assert!(!system_account_is_selected_for_mode(&snapshot, SELECTION_AUTO, true));
+        assert!(!system_account_is_selected_for_mode(
+            &snapshot,
+            SELECTION_AUTO,
+            true
+        ));
         snapshot.active_account_id = None;
-        assert!(!system_account_is_selected_for_mode(&snapshot, SELECTION_AUTO, false));
+        assert!(!system_account_is_selected_for_mode(
+            &snapshot,
+            SELECTION_AUTO,
+            false
+        ));
     }
 }

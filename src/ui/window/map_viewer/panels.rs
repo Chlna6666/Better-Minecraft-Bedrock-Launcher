@@ -8,29 +8,19 @@ use super::selection::SelectionBound;
 use crate::ui::components::icon::themed_icon;
 
 impl View {
-    pub(super) fn top_bar_snapshot(&self, i18n: &I18n) -> MapTopBarSnapshot {
+    pub(super) fn top_bar_snapshot(&self) -> MapTopBarSnapshot {
         MapTopBarSnapshot {
-            window_width: self.window_width,
-            asset_name: self.asset.display_name.clone(),
-            version_name: SharedString::from(self.version.display_name()),
+            width: self.viewport.width,
             mode: self.mode,
-            dimension: self.dimension,
             y_layer: self.y_layer,
-            zoom_percent: self.viewport.scale * 100.0,
-            activity: compact_activity_label(i18n, self),
-            chunk_transfer_progress: self.professional.chunk_transfer_progress.clone(),
+            zoom_percent: self.viewport.scale * 100.,
         }
     }
 
     pub(super) fn tool_stripe_snapshot(&self) -> MapToolStripeSnapshot {
         MapToolStripeSnapshot {
+            workspace: self.ui_state.workspace(),
             world3d_editor_open: self.editor_is_open(),
-            left_panel_open: self.ui_state.left_panel_open,
-            right_panel_open: self.ui_state.right_panel_open,
-            bottom_panel_open: self.ui_state.bottom_panel_open,
-            active_left_panel: self.ui_state.active_left_panel,
-            active_bottom_tab: self.ui_state.active_bottom_tab,
-            active_right_panel: self.ui_state.active_right_panel,
         }
     }
 
@@ -117,108 +107,139 @@ impl View {
         })
     }
 
-    pub(super) fn render_workspace(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex_1()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
-            .flex()
-            .overflow_hidden()
-            .bg(colors.surface)
-            .child(self.tool_stripe_view.clone())
-            .child(splitter_line(SplitPaneAxis::Horizontal, colors.border))
-            .when(self.ui_state.left_panel_open, |this| {
-                this.child(self.render_left_dock(colors, cx))
+    pub(super) fn render_workspace(
+        &self,
+        colors: &ThemeColors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        use crate::ui::animation::{section_entrance, SectionMotion};
+        let page = self.ui_state.workspace();
+        let secondary = match page {
+            Workspace::Players => self.player_workspace.center as usize,
+            Workspace::Map => 0,
+            _ => self.ui_state.import_workspace_mode as usize,
+        };
+        let scene = section_entrance(window, "world-workspace", page as usize * 8 + secondary,
+            SectionMotion { duration: Duration::from_millis(170), travel: 5., from_opacity: 0.68 });
+        let tray = section_entrance(window, "world-utility",
+            if self.ui_state.bottom_panel_open { 1 + self.ui_state.active_bottom_tab as usize } else { 0 },
+            SectionMotion { duration: Duration::from_millis(145), travel: 0., from_opacity: 0.65 });
+        let scene_body = if self.import_active() {
+            self.render_import_workspace(colors, cx)
+        } else if self.player_active() {
+            self.render_player_center_workspace(colors, cx)
+        } else {
+            self.render_world_stage(colors, cx)
+        };
+        let inspector = self.ui_state.right_panel_open
+            && (!self.import_active() || (self.import_has_source() && !self.ui_state.parameters_hidden));
+        let compact = self.window_width <= super::layout::TOOLS_INSPECTOR_COMPACT_WIDTH;
+        let layers = self.ui_state.tools_inspector_visible();
+        let area = div().flex().flex_1().min_h(px(0.)).min_w(px(0.)).overflow_hidden()
+            .when(self.ui_state.player_list_visible(self.window_width), |row| {
+                row.child(self.render_player_left_dock(colors, cx))
                     .child(splitter_line(SplitPaneAxis::Horizontal, colors.border))
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .min_h(px(0.0))
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .child(if self.import_active() {
-                        self.render_import_workspace(colors, cx).into_any_element()
-                    } else if self.player_active()
-                        && self.player_workspace.center != PlayerWorkspaceCenter::Map
-                    {
-                        self.render_player_center_workspace(colors, cx)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .w_full()
-                            .min_h(px(0.0))
-                            .min_w(px(0.0))
-                            .child(self.canvas_view.clone())
-                            .when(self.overlay_options.load_risk, |canvas| {
-                                canvas.child(self.render_load_risk_legend(colors, cx))
-                            })
-                            .into_any_element()
-                    })
-                    .when(self.ui_state.bottom_panel_open, |center| {
-                        center
-                            .child(
-                                split_handle(SplitPaneAxis::Vertical, colors.border).on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                                        this.begin_bottom_panel_resize(event.position, cx)
-                                    }),
-                                ),
-                            )
-                            .child(self.render_bottom_dock(colors, cx))
-                    }),
-            )
-            .when(self.ui_state.right_panel_open, |this| {
-                this.child(
-                    split_handle(SplitPaneAxis::Horizontal, colors.border).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                            this.begin_right_panel_resize(event.position, cx)
-                        }),
-                    ),
-                )
-                .child(self.render_right_dock(colors, cx))
+            .child(div().relative().flex_1().h_full().min_w(px(0.)).min_h(px(0.))
+                .overflow_hidden().flex().flex_col()
+                .child(scene(scene_body.into_any_element()))
+                .when(compact && layers, |center| {
+                    center.child(splitter_line(SplitPaneAxis::Vertical, colors.border))
+                        .child(self.render_tools_left_dock(colors, true, cx))
+                }))
+            .when(inspector, |row| {
+                row.child(split_handle(SplitPaneAxis::Horizontal, colors.border).on_mouse_down(
+                    MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        this.begin_right_panel_resize(event.position, cx)
+                    })))
+                    .child(self.render_right_dock(colors, cx))
+            })
+            .when(layers && !compact, |row| {
+                row.child(splitter_line(SplitPaneAxis::Horizontal, colors.border))
+                    .child(self.render_tools_left_dock(colors, false, cx))
+            });
+        div().relative().flex_1().min_h(px(0.)).min_w(px(0.)).flex().flex_col()
+            .overflow_hidden().bg(colors.bg).child(area)
+            .when(self.ui_state.bottom_panel_open, |body| {
+                body.child(split_handle(SplitPaneAxis::Vertical, colors.border).on_mouse_down(
+                    MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        this.begin_bottom_panel_resize(event.position, cx)
+                    })))
+                    .child(tray(self.render_bottom_dock(colors, cx).into_any_element()))
             })
     }
 
-    pub(super) fn render_left_dock(
-        &self,
-        colors: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        match self.ui_state.active_left_panel {
-            MapViewerLeftPanel::Tools => self.render_tools_left_dock(colors, cx).into_any_element(),
-            MapViewerLeftPanel::Players => {
-                self.render_player_left_dock(colors, cx).into_any_element()
-            }
-        }
+    pub(super) fn render_world_stage(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> Div {
+        div().relative().flex().flex_col().flex_1().size_full().min_w(px(0.)).min_h(px(0.))
+            .when(!self.player_active(), |body| body.child(
+                div().h(px(super::layout::IDE_COMMAND_HEIGHT)).flex_none().px(px(9.))
+                    .flex().items_center().border_b_1().border_color(colors.border)
+                    .bg(colors.paper).child(self.top_bar_view.clone())
+                    .child(div().flex_1())
+                    .when(self.viewport.width > 690., |bar| bar.child(
+                        div().text_size(px(12.)).text_color(colors.text_secondary)
+                            .child(format!("{}  ·  {}", self.version.as_ref().map(|v| v.display_name()).unwrap_or_else(|| self.world_name.clone()), dimension_label(self.dimension)))))
+            ))
+            .child(div().relative().flex().flex_1().min_h(px(0.)).min_w(px(0.))
+                .overflow_hidden().child(self.canvas_view.clone())
+                .when(self.overlay_options.load_risk, |canvas| {
+                    canvas.child(self.render_load_risk_legend(colors, cx))
+                }))
     }
 
     fn render_tools_left_dock(
         &self,
         colors: &ThemeColors,
+        compact: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let i18n = cx.global::<I18n>().clone();
         div()
-            .w(px(IDE_LEFT_DOCK_WIDTH))
             .flex_none()
-            .h_full()
+            .when(compact, |panel| {
+                panel
+                    .w_full()
+                    .h(px(super::layout::TOOLS_INSPECTOR_COMPACT_HEIGHT))
+            })
+            .when(!compact, |panel| {
+                panel.w(px(super::layout::TOOLS_INSPECTOR_WIDTH)).h_full()
+            })
             .min_h(px(0.0))
             .flex()
             .flex_col()
             .gap(px(CHROME_SECTION_GAP))
             .py(px(12.0))
             .px(px(12.0))
-            .bg(colors.surface)
+            .bg(colors.paper)
             .overflow_y_scrollbar()
-            .child(panel_title(colors, t!("MapViewer.tools")))
+            .child(
+                h_stack()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(panel_title(colors, t!("MapViewer.layers_inspector")))
+                    .child(
+                        crate::ui::components::tooltip::Tooltip::new(t!(
+                            "MapViewer.collapse_inspector"
+                        ))
+                        .attach(
+                            crate::ui::components::button::icon_action(
+                                colors,
+                                "map-studio-inspector-collapse",
+                                lucide_gpui::icon!(panel_right),
+                            )
+                            .size(px(34.))
+                            .on_click(cx.listener(
+                                |this, event: &ClickEvent, _, cx| {
+                                    if event.standard_click() {
+                                        this.toggle_left_panel(cx);
+                                    }
+                                },
+                            )),
+                        ),
+                    ),
+            )
             .child(self.render_viewport_inputs(colors, &i18n))
             .child(
                 panel_section_body(colors)
@@ -1185,24 +1206,15 @@ impl View {
             .message
             .clone()
             .unwrap_or_else(|| SharedString::from("-"));
-        let fps = format!("{:.1}", self.frame_stats.fps);
-        let tile_loaded = self.tile_manager.loaded_count().to_string();
-        let tile_queued = self.tile_manager.queued_count().to_string();
-        let tile_loading = self.tile_manager.loading_count().to_string();
-        let tile_failed = self.tile_manager.failed_count().to_string();
-        let tile_empty = self.tile_manager.empty_count().to_string();
-        let batches = self.tile_reveal_state.ready_batches.to_string();
-        let last_batch = self.tile_reveal_state.last_batch_size.to_string();
         let tiles_diagnostics = t!(
-            "MapViewer.tiles_diagnostics",
-            fps = &fps,
-            loaded = &tile_loaded,
-            queued = &tile_queued,
-            loading = &tile_loading,
-            failed = &tile_failed,
-            empty = &tile_empty,
-            batches = &batches,
-            last = &last_batch
+            "MapViewer.studio.tiles",
+            loaded = self.tile_manager.loaded_count(),
+            queued = self.tile_manager.queued_count(),
+            loading = self.tile_manager.loading_count(),
+            failed = self.tile_manager.failed_count(),
+            empty = self.tile_manager.empty_count(),
+            batches = self.tile_reveal_state.ready_batches,
+            last = self.tile_reveal_state.last_batch_size
         );
         let chunks = self
             .chunk_bounds
@@ -1227,44 +1239,18 @@ impl View {
             decode = &cache_decode,
             blob = &blob_decode
         );
-        overlay_panel(colors)
-            .left(px(12.0))
-            .bottom(px(12.0))
-            .max_w(px(620.0))
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors.text_primary)
-                    .child(t!("MapViewer.diagnostics")),
-            )
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(colors.text_secondary)
-                    .child(self.status.clone()),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(colors.text_muted)
-                    .child(tiles_diagnostics),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(colors.text_muted)
-                    .child(chunk_diagnostics),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(colors.text_muted)
-                    .child(format!(
+        let row = |title: SharedString, value: SharedString| {
+            div().flex().w_full().items_start().gap(px(16.)).py(px(6.))
+                .text_size(px(12.)).line_height(px(18.))
+                .child(div().w(px(106.)).flex_none().font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.text_primary).child(title))
+                .child(div().flex_1().min_w(px(0.)).text_color(colors.text_secondary).child(value))
+        };
+        div().w_full().px(px(16.)).py(px(7.)).flex().flex_col()
+            .child(row(t!("MapViewer.studio.updates"), format!("{:.1} / s", self.frame_stats.fps).into()))
+            .child(row(t!("MapViewer.studio.viewport"), tiles_diagnostics))
+            .child(row(t!("MapViewer.chunk_tree"), chunk_diagnostics))
+            .child(row("CPU / GPU".into(), format!(
                         "渲染 线程 {} · 后端 {} · CPU 瓦片 {} · GPU 瓦片 {} · {} · GPU 队列 {}ms · 准备/上传/派发/回读 {}/{}/{}/{}ms · 上传/回读 {}/{} 字节 · 并发峰值 {} · 缓冲复用 {}{}",
                         self.render_stats.peak_worker_threads,
                         resolved_backend_label_zh(self.render_stats.resolved_backend),
@@ -1285,13 +1271,8 @@ impl View {
                             .as_ref()
                             .map(|reason| format!(" · CPU 回退原因 {}", localize_gpu_reason(reason)))
                             .unwrap_or_default(),
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(colors.text_muted)
-                    .child(format!(
+                    ).into()))
+            .child(row(t!("MapViewer.studio.cache"), format!(
                         "数据 缓存 区域 {}/{} · 瓦片索引 T/V/M/E {}/{}/{}/{} · 索引读 {}ms · 依赖校验 {}ms · 写入丢弃 {} · 损坏 miss {} · 局部 chunk {} · 刷新渲染 {} · 冷渲染 {} · 队列未命中 {} · 距离² {} · 缺失区块 {} · 未知方块 {} · 透明像素 {} · 错误像素 {} · 校验 {}",
                         self.render_stats.region_cache_hits,
                         self.render_stats.region_cache_misses,
@@ -1313,14 +1294,7 @@ impl View {
                         self.diagnostics.transparent_pixels,
                         self.diagnostics.purple_error_pixels,
                         validation.as_ref(),
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(colors.text_muted)
-        ,
-            )
+                    ).into()))
     }
 }
 
@@ -1352,20 +1326,10 @@ pub(super) fn compact_activity_label(_i18n: &I18n, view: &View) -> SharedString 
             batches = &batches
         );
     }
-    let queued = view.tile_manager.queued_count();
-    if queued > 0 {
-        return t!("MapViewer.waiting", count = &queued.to_string());
-    }
     if view.tile_manager.failed_count() > 0 {
         return t!(
             "MapViewer.failed_count",
             count = &view.tile_manager.failed_count().to_string()
-        );
-    }
-    if view.tile_manager.empty_count() > 0 {
-        return t!(
-            "MapViewer.empty_count",
-            count = &view.tile_manager.empty_count().to_string()
         );
     }
     t!("MapViewer.ready")
@@ -1373,7 +1337,7 @@ pub(super) fn compact_activity_label(_i18n: &I18n, view: &View) -> SharedString 
 
 pub(super) fn panel_title(colors: &ThemeColors, title: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(12.0))
+        .text_size(px(14.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(colors.text_primary)
         .child(title.into())
@@ -1383,13 +1347,8 @@ pub(super) fn panel_section_body(colors: &ThemeColors) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(8.0))
-        // No border box: sections are separated by whitespace + a header row,
-        // reducing the visual noise the old bordered card produced.
-        .child(div().h(px(1.0)).w_full().bg(Hsla {
-            a: CHROME_HAIRLINE_ALPHA,
-            ..colors.border
-        }))
+        .gap(px(10.))
+        .child(div().h(px(1.)).w_full().bg(colors.border))
 }
 
 /// Icon + label header for a left-dock section.
@@ -1402,9 +1361,9 @@ pub(super) fn panel_section_header(
         .flex()
         .items_center()
         .gap(px(6.0))
-        .text_size(px(11.0))
+        .text_size(px(13.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(colors.text_muted)
+        .text_color(colors.text_primary)
         .child(themed_icon(
             icon_path,
             CHROME_TOOLBAR_ICON_SIZE,
@@ -1421,6 +1380,62 @@ pub(super) fn panel_field_label(colors: &ThemeColors, label: impl Into<SharedStr
         .child(label.into())
 }
 
+pub(super) fn preview_metrics(
+    colors: &ThemeColors,
+    mesh: &Preview3dMesh,
+    details: SharedString,
+) -> gpui::Stateful<Div> {
+    let summary = format!(
+        "{} {}/{}  ·  Y {}–{}",
+        t!("MapViewer.chunks"),
+        mesh.rendered_chunk_count(),
+        mesh.chunk_count,
+        mesh.min_y,
+        mesh.max_y,
+    );
+    crate::ui::components::tooltip::Tooltip::new(details).attach(
+        div()
+            .id("preview-statistics")
+            .flex()
+            .min_w(px(0.))
+            .items_center()
+            .gap(px(5.))
+            .text_size(px(11.))
+            .text_color(colors.text_muted)
+            .child(div().min_w(px(0.)).truncate().child(summary))
+            .child(themed_icon(lucide_gpui::icon!(info), 12., colors.text_muted)),
+    )
+}
+
+pub(super) fn preview_placeholder(colors: &ThemeColors, status: SharedString) -> Div {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .p(px(16.))
+        .gap(px(10.))
+        .text_size(px(12.))
+        .text_center()
+        .text_color(colors.text_secondary)
+        .child(themed_icon(lucide_gpui::icon!(box), 28., colors.text_muted))
+        .child(status)
+}
+
+pub(super) fn preview_control(
+    colors: &ThemeColors,
+    id: &'static str,
+    icon: &'static str,
+    label: SharedString,
+) -> gpui::Stateful<Div> {
+    crate::ui::components::tooltip::Tooltip::new(label).attach(
+        crate::ui::components::button::icon_action(colors, id, icon)
+            .size(px(32.))
+            .rounded_full(),
+    )
+}
+
 pub(super) fn dock_close_button(colors: &ThemeColors) -> Div {
     div()
         .size(px(30.0))
@@ -1428,15 +1443,11 @@ pub(super) fn dock_close_button(colors: &ThemeColors) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
+        .rounded_full()
+        .bg(colors.surface)
         .cursor(CursorStyle::PointingHand)
         .text_color(colors.text_secondary)
-        .hover(|style| {
-            style.bg(Hsla {
-                a: CHROME_ELEVATED_ALPHA,
-                ..colors.surface_hover
-            })
-        })
+        .hover(|style| style.bg(colors.surface_hover))
         .child(themed_icon(
             lucide_gpui::icon!(x),
             CHROME_TAB_ICON_SIZE,
@@ -1457,35 +1468,16 @@ pub(super) fn tab_button_with_icon(
         .gap(px(5.0))
         .px(px(10.0))
         .py(px(5.0))
-        .rounded(px(crate::ui::theme::tokens::radius::XS))
-        .text_size(px(12.0))
+        .rounded(px(8.))
+        .text_size(px(12.))
         .cursor(CursorStyle::PointingHand)
-        .text_color(if active {
-            colors.text_primary
-        } else {
-            colors.text_secondary
-        })
-        .bg(if active {
-            Hsla {
-                a: 0.20,
-                ..colors.accent
-            }
-        } else {
-            Hsla {
-                a: 0.0,
-                ..colors.surface
-            }
-        })
-        .hover(|style| {
-            style.bg(Hsla {
-                a: CHROME_ELEVATED_ALPHA,
-                ..colors.surface_hover
-            })
-        })
+        .text_color(if active { colors.accent_text } else { colors.text_secondary })
+        .bg(if active { colors.accent_wash } else { gpui::transparent_black() })
+        .hover(|style| if active { style } else { style.bg(colors.surface_hover) })
         .child(themed_icon(
             icon_path,
             CHROME_TAB_ICON_SIZE,
-            colors.text_muted,
+            if active { colors.accent } else { colors.text_muted },
         ))
         .child(label.into())
 }
@@ -1502,16 +1494,11 @@ pub(super) fn overlay_panel(colors: &ThemeColors) -> Div {
         .absolute()
         .px(px(8.0))
         .py(px(8.0))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
+        .rounded(px(14.))
         .border_1()
-        .border_color(Hsla {
-            a: 0.14,
-            ..colors.border
-        })
-        .bg(Hsla {
-            a: 0.86,
-            ..colors.surface
-        })
+        .border_color(colors.border)
+        .bg(colors.paper)
+        .shadow_md()
         .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
             cx.stop_propagation()
         })
@@ -1525,22 +1512,9 @@ pub(super) fn toolbar_button(colors: &ThemeColors, label: impl Into<SharedString
     div()
         .px(px(10.0))
         .py(px(6.0))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .border_1()
-        .border_color(Hsla {
-            a: CHROME_HAIRLINE_ALPHA,
-            ..colors.border
-        })
-        .bg(Hsla {
-            a: CHROME_ELEVATED_ALPHA,
-            ..colors.surface_hover
-        })
-        .hover(|style| {
-            style.bg(Hsla {
-                a: CHROME_ELEVATED_ALPHA + 0.15,
-                ..colors.surface_hover
-            })
-        })
+        .rounded(px(9.))
+        .bg(colors.surface)
+        .hover(|style| style.bg(colors.surface_hover))
         .cursor_pointer()
         .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
@@ -1554,39 +1528,17 @@ pub(super) fn mode_button(
     active: bool,
 ) -> Div {
     div()
-        .px(px(10.0))
-        .py(px(6.0))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .border_1()
-        .border_color(if active { colors.accent } else { colors.border })
-        .bg(if active {
-            Hsla {
-                a: 0.18,
-                ..colors.accent
-            }
-        } else {
-            Hsla {
-                a: CHROME_ELEVATED_ALPHA,
-                ..colors.surface_hover
-            }
-        })
-        .hover(|style| {
-            if active {
-                style
-            } else {
-                style.bg(Hsla {
-                    a: CHROME_ELEVATED_ALPHA + 0.15,
-                    ..colors.surface_hover
-                })
-            }
-        })
+        .h(px(32.)).flex().flex_none().items_center().justify_center().px(px(9.))
+        .rounded(px(6.))
+        .when(active, |tab| tab.bg(colors.surface_hover))
+        .when(!active, |tab| tab.hover(|hover| hover.bg(colors.surface)))
         .cursor_pointer()
-        .text_size(px(12.0))
+        .text_size(px(12.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(if active {
-            colors.accent
-        } else {
             colors.text_primary
+        } else {
+            colors.text_secondary
         })
         .child(label.into())
 }

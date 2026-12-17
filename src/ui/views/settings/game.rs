@@ -5,7 +5,9 @@ use crate::ui::views::settings::state::{LauncherDisplayMode, SettingsPageState};
 use gpui::*;
 
 use super::common::{snapshot_from_state, spawn_persist_settings};
-use super::rows::{setting_dropdown_row, setting_toggle_row, tab_title};
+use super::overview::{group, group_stack, surface};
+use super::rows::{form_row, setting_dropdown_row, setting_toggle_row};
+use crate::ui::components::button::command;
 use crate::ui::components::dropdown::DropdownOption;
 
 pub(super) fn render_game_tab(
@@ -15,6 +17,89 @@ pub(super) fn render_game_tab(
 ) -> Div {
     let section = t!("Settings.tabs.game");
 
+    group_stack()
+        .child(super::game_directories::render(colors))
+        .child(group(
+            t!("Settings.install"),
+            surface(colors)
+                .child(visibility_setting(colors, state).border_t(px(0.)))
+                .child(keep_package_setting(colors, state)),
+        ))
+        .child(group(
+            t!("Settings.compatibility"),
+            surface(colors)
+                .child(setting_toggle_row(
+                    colors,
+                    section.clone(),
+                    t!("GameSettings.uwp_minimize_fix"),
+                    t!("GameSettings.uwp_minimize_fix_desc"),
+                    state.fix_uwp_minimize,
+                    "settings-uwp-minimize",
+                    |settings| settings.fix_uwp_minimize = !settings.fix_uwp_minimize,
+                ).border_t(px(0.)))
+                .child(setting_toggle_row(
+                    colors,
+                    section,
+                    t!("GameSettings.modify_appx_manifest"),
+                    t!("GameSettings.modify_appx_manifest_desc"),
+                    state.modify_appx_manifest,
+                    "settings-modify-manifest",
+                    |settings| settings.modify_appx_manifest = !settings.modify_appx_manifest,
+                )),
+        ))
+        .child(group(
+            t!("TopNav.support"),
+            surface(colors).child(
+                form_row(colors).border_t(px(0.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(t!("GameCrash.ui.history")),
+                    )
+                    .child(
+                        command(colors, "game-crash-history-settings", false)
+                            .child(t!("SettingsOverview.view"))
+                            .on_click(|event, _, cx| {
+                                if event.standard_click() {
+                                    open_crash_history(cx);
+                                }
+                            }),
+                    ),
+            ),
+        ))
+}
+
+pub(super) fn open_crash_history(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let history = crate::tasks::runtime::blocking::run_io(|| {
+            crate::core::minecraft::diagnostics::recent_reports(20, false)
+        })
+        .await
+        .unwrap_or_default();
+        let no_reports = history.is_empty();
+        let _ = cx.update_global(|state: &mut GameDiagnosticsState, _| {
+            if let Some(report) = history.first().cloned() {
+                state.select_report(report);
+            } else {
+                state.pending = None;
+            }
+            state.history = history;
+        });
+        if no_reports {
+            let _ = cx.update(|cx| {
+                crate::ui::components::toast::push(cx, t!("Diagnostics.toast.no_recent_errors"));
+            });
+        }
+    })
+    .detach();
+}
+
+pub(super) fn visibility_setting(
+    colors: &ThemeColors,
+    state: &SettingsPageState,
+) -> Stateful<Div> {
+    let section = t!("Settings.tabs.game");
     let display_mode_options = vec![
         DropdownOption::from(t!("GameSettings.visibility.minimize")),
         DropdownOption::from(t!("GameSettings.visibility.close")),
@@ -27,93 +112,49 @@ pub(super) fn render_game_tab(
         LauncherDisplayMode::KeepVisible => (t!("GameSettings.visibility.keep"), 2usize),
     };
 
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(tab_title(colors, section.clone()))
-        .child(super::game_directories::render(colors))
-        .child(setting_dropdown_row(
-            colors,
-            section.clone(),
-            t!("GameSettings.launcher_visibility"),
-            t!("GameSettings.launcher_visibility_desc"),
-            "settings-launcher-display-mode",
-            px(220.),
-            display_mode_label,
-            display_mode_options,
-            display_mode_selected,
-            true,
-            move |index, _window, cx| {
-                let mode = match index {
-                    0 => LauncherDisplayMode::MinimizeOnLaunch,
-                    1 => LauncherDisplayMode::CloseOnLaunch,
-                    _ => LauncherDisplayMode::KeepVisible,
-                };
-                let snapshot = cx.update_global(|settings: &mut SettingsPageState, _cx| {
-                    if settings.launcher_display_mode == mode {
-                        return snapshot_from_state(settings);
-                    }
-                    settings.launcher_display_mode = mode;
-                    snapshot_from_state(settings)
-                });
+    setting_dropdown_row(
+        colors,
+        section,
+        t!("GameSettings.launcher_visibility"),
+        t!("GameSettings.launcher_visibility_desc"),
+        "settings-launcher-display-mode",
+        px(176.),
+        display_mode_label,
+        display_mode_options,
+        display_mode_selected,
+        true,
+        move |index, _window, cx| {
+            let mode = match index {
+                0 => LauncherDisplayMode::MinimizeOnLaunch,
+                1 => LauncherDisplayMode::CloseOnLaunch,
+                _ => LauncherDisplayMode::KeepVisible,
+            };
+            let snapshot = cx.update_global(|settings: &mut SettingsPageState, _cx| {
+                if settings.launcher_display_mode == mode {
+                    return None;
+                }
+                settings.launcher_display_mode = mode;
+                Some(snapshot_from_state(settings))
+            });
+            if let Some(snapshot) = snapshot {
                 spawn_persist_settings(snapshot, None, cx);
-            },
-        ))
-        .child(setting_toggle_row(
-            colors,
-            section.clone(),
-            t!("GameSettings.uwp_minimize_fix"),
-            t!("GameSettings.uwp_minimize_fix_desc"),
-            state.fix_uwp_minimize,
-            "settings-uwp-minimize",
-            |settings| settings.fix_uwp_minimize = !settings.fix_uwp_minimize,
-        ))
-        .child(setting_toggle_row(
-            colors,
-            section.clone(),
-            t!("GameSettings.keep_downloaded_game_package"),
-            t!("GameSettings.keep_downloaded_game_package_desc"),
-            state.keep_downloaded_packages,
-            "settings-keep-package",
-            |settings| settings.keep_downloaded_packages = !settings.keep_downloaded_packages,
-        ))
-        .child(setting_toggle_row(
-            colors,
-            section,
-            t!("GameSettings.modify_appx_manifest"),
-            t!("GameSettings.modify_appx_manifest_desc"),
-            state.modify_appx_manifest,
-            "settings-modify-manifest",
-            |settings| settings.modify_appx_manifest = !settings.modify_appx_manifest,
-        ))
-        .child(
-            div()
-                .id("game-crash-history-settings")
-                .cursor_pointer()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(colors.border)
-                .p(px(14.))
-                .text_color(colors.text_primary)
-                .child(t!("GameCrash.settings.history"))
-                .on_click(|_, _, cx| {
-                    cx.spawn(async move |cx| {
-                        let history = crate::tasks::runtime::blocking::run_io(|| {
-                            crate::core::minecraft::diagnostics::recent_reports(20, false)
-                        })
-                        .await
-                        .unwrap_or_default();
-                        let _ = cx.update_global(|state: &mut GameDiagnosticsState, _| {
-                            if let Some(report) = history.first().cloned() {
-                                state.select_report(report);
-                            } else {
-                                state.pending = None;
-                            }
-                            state.history = history;
-                        });
-                    })
-                    .detach();
-                }),
-        )
+            }
+        },
+    )
+}
+
+pub(super) fn keep_package_setting(
+    colors: &ThemeColors,
+    state: &SettingsPageState,
+) -> impl IntoElement {
+    let section = t!("Settings.tabs.game");
+    setting_toggle_row(
+        colors,
+        section,
+        t!("GameSettings.keep_downloaded_game_package"),
+        t!("GameSettings.keep_downloaded_game_package_desc"),
+        state.keep_downloaded_packages,
+        "settings-keep-package",
+        |settings| settings.keep_downloaded_packages = !settings.keep_downloaded_packages,
+    )
 }

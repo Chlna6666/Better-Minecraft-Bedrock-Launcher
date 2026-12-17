@@ -1,10 +1,12 @@
 pub mod api;
 pub mod catalog_events;
+pub(crate) mod covers;
 pub mod game_info;
 pub mod gdk_users;
 pub mod icons;
-pub mod launch_versions;
 pub mod installed;
+pub mod launch_versions;
 pub(crate) mod locations;
 pub(crate) mod platform;
 pub mod settings;
+pub(crate) mod storage;

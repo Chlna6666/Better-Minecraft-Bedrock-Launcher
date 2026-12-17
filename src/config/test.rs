@@ -123,9 +123,7 @@ fn login_and_bedrock_auth_are_independent_config_sections() {
 #[test]
 fn default_proton_gdk_source_supports_game_login() {
     assert_eq!(
-        super::settings::default_config()
-            .launcher
-            .proton_gdk_source,
+        super::settings::default_config().launcher.proton_gdk_source,
         "roundmcdev"
     );
 }
@@ -286,7 +284,7 @@ fn theme_mode_normalization_defaults_to_light() {
     assert_eq!(normalize_theme_mode("DARK"), "dark");
     assert_eq!(normalize_theme_mode("light"), "light");
     assert_eq!(normalize_theme_mode(""), "light");
-    assert_eq!(normalize_theme_mode("system"), "light");
+    assert_eq!(normalize_theme_mode("system"), "system");
 }
 
 #[test]
@@ -318,7 +316,9 @@ fn error_report_sentry_auto_requires_enabled_reporting() {
     assert!(super::settings::error_report_sentry_auto_enabled(&launcher));
 
     launcher.error_report_sentry_enabled = false;
-    assert!(!super::settings::error_report_sentry_auto_enabled(&launcher));
+    assert!(!super::settings::error_report_sentry_auto_enabled(
+        &launcher
+    ));
 }
 
 #[test]
@@ -406,14 +406,33 @@ fn update_config_requires_startup_initialized_cache() {
 }
 
 #[test]
+fn telemetry_requires_an_explicit_opt_in_and_preserves_saved_choices() {
+    let mut config = super::settings::default_config();
+    let saved = toml::to_string(&config).unwrap();
+    let legacy = saved.replace("stats_upload = false\n", "");
+    assert_ne!(saved, legacy);
+    let legacy: super::settings::Config = toml::from_str(&legacy).unwrap();
+    assert!(!legacy.launcher.stats_upload);
+    for enabled in [false, true] {
+        config.launcher.stats_upload = enabled;
+        let saved = toml::to_string(&config).unwrap();
+        let loaded: super::settings::Config = toml::from_str(&saved).unwrap();
+        assert_eq!(loaded.launcher.stats_upload, enabled);
+    }
+}
+
+#[test]
 fn telemetry_defaults_and_resolvers() {
     let launcher = super::settings::default_config().launcher;
-    assert!(launcher.stats_upload);
+    assert!(!launcher.stats_upload);
     assert_eq!(
         launcher.telemetry_endpoint,
         super::settings::DEFAULT_TELEMETRY_ENDPOINT
     );
-    assert_eq!(launcher.telemetry_key, super::settings::DEFAULT_TELEMETRY_KEY);
+    assert_eq!(
+        launcher.telemetry_key,
+        super::settings::DEFAULT_TELEMETRY_KEY
+    );
     assert_eq!(
         super::settings::resolved_telemetry_endpoint(&launcher),
         super::settings::DEFAULT_TELEMETRY_ENDPOINT
@@ -437,6 +456,29 @@ fn telemetry_defaults_and_resolvers() {
 }
 
 #[test]
+fn curseforge_source_migrates_legacy_default_and_preserves_pins() {
+    use super::settings::{CurseForgeSource, DownloadConfig};
+    let config = super::settings::default_config();
+    assert_eq!(config.launcher.download.curseforge_api_source, CurseForgeSource::Auto);
+    let saved = toml::to_string(&config.launcher.download).unwrap();
+    assert!(saved.contains("curseforge_api_source = \"auto\""));
+    for (raw, expected) in [
+        ("mirror", CurseForgeSource::Auto),
+        ("", CurseForgeSource::Auto),
+        ("auto", CurseForgeSource::Auto),
+        ("official", CurseForgeSource::Official),
+        ("mirror_only", CurseForgeSource::MirrorOnly),
+        (" CUSTOM ", CurseForgeSource::Custom),
+    ] {
+        let legacy = saved.replace("curseforge_api_source = \"auto\"", &format!("curseforge_api_source = \"{raw}\""));
+        let restored: DownloadConfig = toml::from_str(&legacy).unwrap();
+        assert_eq!(restored.curseforge_api_source, expected);
+    }
+    let missing = saved.replace("curseforge_api_source = \"auto\"", "");
+    assert_eq!(toml::from_str::<DownloadConfig>(&missing).unwrap().curseforge_api_source, CurseForgeSource::Auto);
+}
+
+#[test]
 fn api_credentials_roundtrip_without_debug_exposure() {
     let mut config = super::settings::default_config();
     assert!(config.launcher.download.github.api_token.is_empty());
@@ -446,8 +488,14 @@ fn api_credentials_roundtrip_without_debug_exposure() {
     config.launcher.frame_rate_mode = "vsync".into();
     let saved = toml::to_string(&config).expect("API credentials must serialize");
     let restored: super::settings::Config = toml::from_str(&saved).expect("settings parse");
-    assert_eq!(restored.launcher.download.github.api_token, "github-private-test-token");
-    assert_eq!(restored.launcher.download.curseforge_api_key, "curseforge-private-test-key");
+    assert_eq!(
+        restored.launcher.download.github.api_token,
+        "github-private-test-token"
+    );
+    assert_eq!(
+        restored.launcher.download.curseforge_api_key,
+        "curseforge-private-test-key"
+    );
     assert_eq!(restored.launcher.frame_rate_mode, "vsync");
 
     let rendered = format!("{:?}", restored.launcher.download);
@@ -464,3 +512,58 @@ fn api_credentials_roundtrip_without_debug_exposure() {
     assert!(old.launcher.download.curseforge_api_key.is_empty());
 }
 
+#[test]
+fn chrome_material_disables_legacy_liquid_and_keeps_explicit_blur() {
+    use super::settings::{Config, GlassMaterial};
+    let mut cfg = super::defaults::default_config();
+    cfg.custom_style.glass_effect_enabled = true;
+    assert_eq!(cfg.custom_style.chrome_material(), GlassMaterial::Off);
+
+    let base = toml::to_string(&cfg).unwrap();
+    let legacy = base.replace(
+        "[custom_style]\n",
+        "[custom_style]\nglass_material = \"liquid\"\nliquid_tint_percent = 14\n",
+    ).replace("[custom_style.chrome_blur]\n", "[custom_style.chrome_blur]\nliquid_px = 8\n");
+    assert_ne!(legacy, base);
+    let parsed: Config = toml::from_str(&legacy).unwrap();
+    assert!(parsed.custom_style.glass_effect_enabled);
+    assert_eq!(parsed.custom_style.glass_material, Some(GlassMaterial::Off));
+    assert_eq!(parsed.custom_style.chrome_material(), GlassMaterial::Off);
+    assert_eq!(parsed.custom_style.chrome_blur.standard_px, cfg.custom_style.chrome_blur.standard_px);
+    assert_eq!(parsed.custom_style.background_blur, cfg.custom_style.background_blur);
+    assert!(toml::to_string(&parsed).unwrap().contains("glass_material = \"off\""));
+
+    cfg.custom_style.glass_material = Some(GlassMaterial::Blur);
+    cfg.custom_style.chrome_blur.standard_px = 17;
+    let parsed: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(parsed.custom_style.chrome_material(), GlassMaterial::Blur);
+    assert_eq!(parsed.custom_style.chrome_blur.standard_px, 17);
+}
+
+#[test]
+fn background_opacity_is_optional_bounded_and_independent_of_blur() {
+    use super::settings::{Config, clamp_background_opacity, default_background_opacity};
+
+    let mut cfg = super::defaults::default_config();
+    cfg.custom_style.background_blur = 7.5;
+    cfg.custom_style.background_opacity = 0.0;
+    let saved = toml::to_string(&cfg).unwrap();
+    let restored: Config = toml::from_str(&saved).unwrap();
+    assert_eq!(restored.custom_style.background_opacity, 0.0);
+    assert_eq!(restored.custom_style.background_blur, 7.5);
+
+    let legacy = saved
+        .lines()
+        .filter(|line| !line.starts_with("background_opacity ="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let old: Config = toml::from_str(&legacy).unwrap();
+    assert_eq!(old.custom_style.background_opacity, default_background_opacity());
+    assert_eq!(old.custom_style.background_blur, 7.5);
+    assert_eq!(clamp_background_opacity(-0.01), 0.0);
+    assert_eq!(clamp_background_opacity(0.42), 0.42);
+    assert_eq!(clamp_background_opacity(1.01), 1.0);
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(clamp_background_opacity(invalid), default_background_opacity());
+    }
+}

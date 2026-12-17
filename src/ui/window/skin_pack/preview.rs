@@ -1,13 +1,14 @@
 use super::mesh::{
     CapePreviewMode, SkinLayerMode, SkinPreviewGeometrySource, SkinPreviewMeshes, skin_player_mesh,
-    skin_preview_scene_view,
+    skin_preview_motion_scene_view,
 };
 use super::selector::{
-    page_count, page_for_index, render_current_preview, render_skin_selector,
+    page_count, page_for_index, render_current_preview, render_skin_pack_picker,
+    render_skin_selector,
 };
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::theme::ThemeState;
-use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
+use crate::ui::theme::ThemeColors;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::path::Path;
@@ -16,19 +17,30 @@ use std::time::{Duration, Instant};
 
 const SKIN_PREVIEW_WINDOW_WIDTH: f32 = 640.0;
 const SKIN_PREVIEW_WINDOW_HEIGHT: f32 = 600.0;
-const SKIN_PREVIEW_STAGE_MAX_WIDTH: f32 = 608.0;
-const SKIN_PREVIEW_STAGE_MAX_HEIGHT: f32 = 360.0;
 const SKIN_PREVIEW_MIN_ZOOM: f32 = 0.72;
 const SKIN_PREVIEW_MAX_ZOOM: f32 = 1.65;
 const SKIN_PREVIEW_DEFAULT_ZOOM: f32 = 1.0;
 const SKIN_PREVIEW_WHEEL_ZOOM_PER_LINE: f32 = 1.10;
 const SKIN_PREVIEW_MAX_WHEEL_LINES_PER_EVENT: f32 = 4.0;
 
-fn skin_preview_walk_time(walking: bool, started_at: Instant, now: Instant) -> Duration {
-    if walking {
-        now.saturating_duration_since(started_at)
-    } else {
-        Duration::ZERO
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PreviewMotion {
+    #[default]
+    Still,
+    Walk,
+    Run,
+}
+
+impl PreviewMotion {
+    fn time(self, started_at: Instant, now: Instant) -> Duration {
+        let elapsed = now.saturating_duration_since(started_at);
+        match self {
+            Self::Still => Duration::ZERO,
+            Self::Walk => elapsed,
+            // The renderer reuses the same retained rig and continuously samples
+            // its gait at the run cadence, without rebuilding or reloading a mesh.
+            Self::Run => elapsed.mul_f32(1.8),
+        }
     }
 }
 
@@ -66,10 +78,13 @@ pub struct SkinPreviewWindowInit {
 pub struct SkinPreviewWindowView {
     title: SharedString,
     skins: Arc<[SkinPreviewWindowSkin]>,
+    embedded: bool,
+    slim_override: Option<bool>,
+    pack_rig_available: Option<bool>,
     selected_index: usize,
     mesh: Option<Result<Arc<SkinPreviewMeshes>, SharedString>>,
     mesh_request_id: u64,
-    walking: bool,
+    motion: PreviewMotion,
     walk_started_at: Instant,
     view_yaw: f32,
     view_pitch: f32,
@@ -84,11 +99,9 @@ pub struct SkinPreviewWindowView {
 
 impl SkinPreviewWindowView {
     fn new(init: SkinPreviewWindowInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let subscriptions = vec![
-            cx.observe_global::<ThemeState>(|_, cx| {
-                cx.notify();
-            }),
-            cx.observe_global_in::<I18n>(window, |this, window, cx| {
+        let mut this = Self::build(init, false, cx);
+        this._subscriptions
+            .push(cx.observe_global_in::<I18n>(window, |this, window, cx| {
                 let title = if this
                     .current_skin()
                     .is_some_and(|skin| skin.cape_texture_path.is_some())
@@ -99,19 +112,43 @@ impl SkinPreviewWindowView {
                 };
                 window.set_title(title.as_ref());
                 cx.notify();
-            }),
+            }));
+        this
+    }
+
+    pub(crate) fn embedded(init: SkinPreviewWindowInit, cx: &mut Context<Self>) -> Self {
+        Self::build(init, true, cx)
+    }
+
+    fn build(init: SkinPreviewWindowInit, embedded: bool, cx: &mut Context<Self>) -> Self {
+        let subscriptions = vec![
+            cx.observe_global::<ThemeState>(|_, cx| cx.notify()),
+            cx.observe_global::<I18n>(|_, cx| cx.notify()),
         ];
         let selected_index = init.selected_index.min(init.skins.len().saturating_sub(1));
         let selector_page = page_for_index(selected_index);
+        let view_yaw = if embedded
+            && init
+                .skins
+                .get(selected_index)
+                .is_some_and(|skin| skin.cape_texture_path.is_some())
+        {
+            std::f32::consts::PI
+        } else {
+            0.0
+        };
         let mut this = Self {
             title: init.title,
             skins: init.skins,
+            embedded,
+            slim_override: None,
+            pack_rig_available: None,
             selected_index,
             mesh: None,
             mesh_request_id: 0,
-            walking: false,
+            motion: PreviewMotion::Still,
             walk_started_at: Instant::now(),
-            view_yaw: 0.0,
+            view_yaw,
             view_pitch: 0.0,
             view_zoom: SKIN_PREVIEW_DEFAULT_ZOOM,
             drag_position: None,
@@ -135,10 +172,7 @@ impl SkinPreviewWindowView {
         self.mesh_request_id = self.mesh_request_id.saturating_add(1);
         let request_id = self.mesh_request_id;
         let texture_path = skin.texture_path.to_string();
-        let slim_arms = skin
-            .model_label
-            .as_ref()
-            .is_some_and(|label| label.as_ref().eq_ignore_ascii_case("Alex"));
+        let slim_arms = self.slim_arms();
         let layer_mode = self.layer_mode;
         let cape_mode = self.cape_mode;
         let cape_texture_path = skin.cape_texture_path.map(|path| path.to_string());
@@ -147,9 +181,10 @@ impl SkinPreviewWindowView {
             .as_ref()
             .filter(|_| cape_texture_path.is_some())
             .map(|path| path.to_string());
-        let geometry_source = skin
-            .geometry_path
-            .as_ref()
+        let pack_default = self.slim_override.is_none();
+        let geometry_source = pack_default
+            .then_some(skin.geometry_path.as_ref())
+            .flatten()
             .zip(skin.geometry_identifier.as_ref())
             .map(|(path, identifier)| SkinPreviewGeometrySource {
                 path: path.to_string(),
@@ -174,6 +209,12 @@ impl SkinPreviewWindowView {
 
             if let Err(error) = handle.update(cx, |this, cx| {
                 if this.mesh_request_id == request_id {
+                    // A pack can ship one geometry file for many textures. A
+                    // stock skin in that pack still uses the stock layers unless
+                    // its particular geometry identifier actually resolved.
+                    if pack_default && let Ok(mesh) = &result {
+                        this.pack_rig_available = Some(mesh.uses_authored_rig());
+                    }
                     this.mesh = Some(result);
                     cx.notify();
                 }
@@ -187,23 +228,53 @@ impl SkinPreviewWindowView {
 
     fn theme_colors(&self, now: Instant, cx: &App) -> ThemeColors {
         let theme = cx.global::<ThemeState>();
-        lerp_theme_colors(
-            &LightColors::theme(),
-            &DarkColors::theme(),
-            theme.factor(now),
-            theme.accent,
-        )
+        theme.colors(now)
     }
 
     fn current_skin(&self) -> Option<&SkinPreviewWindowSkin> {
         self.skins.get(self.selected_index)
     }
 
-    fn current_model_label(&self) -> SharedString {
+    fn detected_slim_arms(&self) -> bool {
         self.current_skin()
-            .and_then(|skin| skin.model_label.clone())
-            .filter(|label| !label.as_ref().trim().is_empty())
-            .unwrap_or_else(|| SharedString::from("Steve"))
+            .and_then(|skin| skin.model_label.as_ref())
+            .is_some_and(|label| label.as_ref().eq_ignore_ascii_case("Alex"))
+    }
+
+    fn slim_arms(&self) -> bool {
+        self.slim_override.unwrap_or_else(|| self.detected_slim_arms())
+    }
+
+    fn automatic_model_label(&self) -> SharedString {
+        let model = if self.pack_rig_available() {
+            t!("SkinPreview.pack_model")
+        } else if self.detected_slim_arms() {
+            t!("SkinPreview.slim_model")
+        } else {
+            t!("SkinPreview.classic_model")
+        };
+        t!("SkinPreview.auto_model", model = &model)
+    }
+
+    fn select_model(&mut self, index: usize, cx: &mut Context<Self>) {
+        let next = match index {
+            0 => None,
+            1 => Some(false),
+            2 => Some(true),
+            _ => return,
+        };
+        if self.slim_override == next {
+            return;
+        }
+        let previous = (self.uses_pack_geometry(), self.slim_arms());
+        self.slim_override = next;
+        if previous == (self.uses_pack_geometry(), self.slim_arms()) {
+            // Pinning the detected stock model changes only the menu. Avoid a
+            // loading frame or an unnecessary trip through the mesh worker.
+            cx.notify();
+        } else {
+            self.load_mesh(cx);
+        }
     }
 
     fn current_skin_label(&self) -> SharedString {
@@ -219,6 +290,8 @@ impl SkinPreviewWindowView {
         }
 
         self.selected_index = index;
+        self.slim_override = None;
+        self.pack_rig_available = None;
         self.selector_page = page_for_index(index);
         self.walk_started_at = Instant::now();
         self.load_mesh(cx);
@@ -243,10 +316,45 @@ impl SkinPreviewWindowView {
         self.select_skin((self.selected_index + 1) % self.skins.len(), cx);
     }
 
-    fn toggle_walking(&mut self, now: Instant, cx: &mut Context<Self>) {
-        self.walking = !self.walking;
+    fn set_motion(&mut self, motion: PreviewMotion, now: Instant, cx: &mut Context<Self>) {
+        if self.motion == motion {
+            return;
+        }
+        self.motion = motion;
         self.walk_started_at = now;
         cx.notify();
+    }
+
+    fn toggle_walking(&mut self, now: Instant, cx: &mut Context<Self>) {
+        self.set_motion(
+            if self.motion == PreviewMotion::Still {
+                PreviewMotion::Walk
+            } else {
+                PreviewMotion::Still
+            },
+            now,
+            cx,
+        );
+    }
+
+    fn pack_rig_available(&self) -> bool {
+        self.pack_rig_available.unwrap_or_else(|| {
+            self.current_skin().is_some_and(|skin| {
+                skin.geometry_path.is_some() && skin.geometry_identifier.is_some()
+            })
+        })
+    }
+
+    fn uses_pack_geometry(&self) -> bool {
+        self.slim_override.is_none() && self.pack_rig_available()
+    }
+
+    fn shows_texture(&self) -> bool {
+        self.embedded && self.uses_pack_geometry() && self.layer_mode == SkinLayerMode::Flat
+    }
+
+    fn can_animate(&self) -> bool {
+        matches!(&self.mesh, Some(Ok(mesh)) if mesh.has_walk_animation())
     }
 
     fn toggle_layer_mode(&mut self, cx: &mut Context<Self>) {
@@ -255,7 +363,13 @@ impl SkinPreviewWindowView {
         } else {
             SkinLayerMode::Extruded
         };
-        self.load_mesh(cx);
+        if self.uses_pack_geometry() {
+            // The authored rig doesn't describe a separate vanilla clothing
+            // layer. Let the user inspect its actual texture without replacing it.
+            cx.notify();
+        } else {
+            self.load_mesh(cx);
+        }
     }
 
     fn toggle_cape_mode(&mut self, cx: &mut Context<Self>) {
@@ -265,6 +379,13 @@ impl SkinPreviewWindowView {
             CapePreviewMode::ElytraSpread => CapePreviewMode::Cape,
         };
         self.load_mesh(cx);
+    }
+
+    fn reset_view(&mut self, cape: bool, cx: &mut Context<Self>) {
+        self.view_yaw = if cape { std::f32::consts::PI } else { 0. };
+        self.view_pitch = 0.;
+        self.view_zoom = SKIN_PREVIEW_DEFAULT_ZOOM;
+        cx.notify();
     }
 
     fn zoom_preview_by(&mut self, factor: f32, cx: &mut Context<Self>) {
@@ -383,9 +504,14 @@ impl SkinPreviewWindowView {
                 let view_yaw = self.view_yaw;
                 let view_pitch = self.view_pitch;
                 let view_zoom = self.view_zoom;
-                let walk_time = skin_preview_walk_time(self.walking, self.walk_started_at, now);
-                let scene_view = match skin_preview_scene_view(
-                    &mesh, view_yaw, view_pitch, view_zoom, walk_time,
+                let walk_time = self.motion.time(self.walk_started_at, now);
+                let scene_view = match skin_preview_motion_scene_view(
+                    &mesh,
+                    view_yaw,
+                    view_pitch,
+                    view_zoom,
+                    walk_time,
+                    self.motion == PreviewMotion::Run,
                 ) {
                     Ok(scene_view) => scene_view,
                     Err(error) => {
@@ -446,18 +572,373 @@ impl SkinPreviewWindowView {
     }
 }
 
+impl SkinPreviewWindowView {
+    fn render_embedded(
+        &self,
+        c: &ThemeColors,
+        now: Instant,
+        split: bool,
+        stage_height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        use crate::ui::components::{
+            button::{command_with_hover, icon_action},
+            dropdown::{Dropdown, DropdownOption},
+            slider::Slider,
+            tooltip::Tooltip,
+        };
+
+        let cape = self
+            .current_skin()
+            .is_some_and(|skin| skin.cape_texture_path.is_some());
+        let texture_view = self.shows_texture();
+        let owner = cx.entity().downgrade();
+        let rotate = Slider::new(
+            "appearance-preview-rotation",
+            c,
+            0.,
+            360.,
+            self.view_yaw.to_degrees().rem_euclid(360.),
+            move |angle, cx| {
+                let _ = owner.update(cx, |view, cx| {
+                    view.view_yaw = angle.to_radians();
+                    cx.notify();
+                });
+            },
+        )
+        .width(px(if split { 100. } else { 88. }));
+        let mut selection = vec![];
+        if cape {
+            selection.extend([
+                t!("CapePreview.mode_cape"),
+                t!("CapePreview.mode_elytra_folded"),
+                t!("CapePreview.mode_elytra_spread"),
+            ]);
+        } else {
+            selection.push(self.automatic_model_label());
+            selection.push(t!("SkinPreview.classic_model"));
+            selection.push(t!("SkinPreview.slim_model"));
+        }
+        let index = if cape {
+            match self.cape_mode {
+                CapePreviewMode::Cape => 0,
+                CapePreviewMode::ElytraFolded => 1,
+                CapePreviewMode::ElytraSpread => 2,
+            }
+        } else {
+            self.slim_override.map_or(0, |slim| 1 + usize::from(slim))
+        };
+        let owner = cx.entity().downgrade();
+        let mode = Dropdown::new(
+            "appearance-preview-shape",
+            c,
+            px(156.),
+            selection[index].clone(),
+            selection.into_iter().map(DropdownOption::from).collect(),
+            index,
+            self.current_skin().is_some(),
+            move |index, _, cx| {
+                let _ = owner.update(cx, |view, cx| {
+                    if cape {
+                        let next = match index {
+                            1 => CapePreviewMode::ElytraFolded,
+                            2 => CapePreviewMode::ElytraSpread,
+                            _ => CapePreviewMode::Cape,
+                        };
+                        if view.cape_mode != next {
+                            view.cape_mode = next;
+                            view.load_mesh(cx);
+                        }
+                    } else {
+                        view.select_model(index, cx);
+                    }
+                });
+            },
+        )
+        .with_height(px(36.))
+        .fit_trigger_label()
+        .align_menu_end()
+        .activate_on_press();
+
+        let accessory_row = |label: SharedString, right: AnyElement| {
+            h_stack()
+                .w_full()
+                .min_h(px(36.))
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(6.))
+                .text_size(px(13.))
+                .child(div().flex_none().child(label))
+                .child(right)
+        };
+        let segment = |children: Vec<AnyElement>| {
+            h_stack()
+                .flex_wrap()
+                .p(px(3.))
+                .gap(px(2.))
+                .rounded(px(10.))
+                .bg(c.surface)
+                .children(children)
+        };
+        let segment_button = |id, selected, label: SharedString| {
+            command_with_hover(
+                c,
+                id,
+                false,
+                Some(if selected { c.paper } else { c.surface_hover }),
+            )
+            .h(px(30.))
+            .px(px(8.))
+            .rounded(px(8.))
+            .bg(if selected {
+                c.paper
+            } else {
+                transparent_black()
+            })
+            .when(selected, |item| item.font_weight(FontWeight::SEMIBOLD))
+            .child(label)
+        };
+        let layer = segment(
+            [
+                (true, t!("SkinPreview.layer_3d")),
+                (
+                    false,
+                    if self.uses_pack_geometry() {
+                        t!("SkinPreview.flat_texture")
+                    } else {
+                        t!("SkinPreview.layer_flat")
+                    },
+                ),
+            ]
+            .into_iter()
+            .map(|(extruded, label)| {
+                segment_button(
+                    ("appearance-preview-layer", extruded as usize),
+                    extruded == self.layer_mode.is_extruded(),
+                    label,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, _, _, cx| {
+                        if extruded != view.layer_mode.is_extruded() {
+                            view.toggle_layer_mode(cx);
+                        }
+                    }),
+                )
+                .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+                    if event.is_keyboard() && extruded != view.layer_mode.is_extruded() {
+                        view.toggle_layer_mode(cx);
+                    }
+                }))
+                .into_any_element()
+            })
+            .collect(),
+        );
+        let motion = segment(
+            [
+                (PreviewMotion::Still, t!("SkinPreview.motion_still")),
+                (PreviewMotion::Walk, t!("SkinPreview.motion_walk")),
+                (PreviewMotion::Run, t!("SkinPreview.motion_run")),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (motion, label))| {
+                let available =
+                    motion == PreviewMotion::Still || (!texture_view && self.can_animate());
+                segment_button(
+                    ("appearance-preview-motion", index),
+                    self.motion == motion,
+                    label,
+                )
+                .tab_stop(available)
+                .when(!available, |item| item.opacity(0.45).cursor_default())
+                .when(available, |item| {
+                    item.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _, window, cx| {
+                            view.set_motion(motion, window.animation_time(), cx);
+                        }),
+                    )
+                    .on_click(cx.listener(
+                        move |view, event: &ClickEvent, window, cx| {
+                            if event.is_keyboard() {
+                                view.set_motion(motion, window.animation_time(), cx);
+                            }
+                        },
+                    ))
+                })
+                .into_any_element()
+            })
+            .collect(),
+        );
+        let reset = Tooltip::new(t!("SkinPreview.reset_view")).attach(
+            icon_action(
+                c,
+                "appearance-preview-reset-view",
+                lucide_gpui::icon!(rotate_ccw),
+            )
+            .size(px(36.))
+            .rounded_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _, _, cx| {
+                    view.reset_view(cape, cx);
+                }),
+            )
+            .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+                if event.is_keyboard() {
+                    view.reset_view(cape, cx);
+                }
+            })),
+        );
+        let preview = if texture_view {
+            let skin = self
+                .current_skin()
+                .expect("texture view requires a selected skin");
+            center()
+                .size_full()
+                .p(px(16.))
+                .bg(c.surface)
+                .child(
+                    img(std::path::PathBuf::from(skin.texture_path.as_ref()))
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                        .render_to_bounds()
+                        .with_fallback({
+                            let c = *c;
+                            move || centered_status(&c, t!("SkinPreview.no_texture"))
+                        }),
+                )
+                .into_any_element()
+        } else {
+            self.render_canvas(c, now, cx)
+        };
+
+        // Keep camera controls in the preview surface, separate from the
+        // skin inspector. The toolbar is a sibling of the draggable canvas,
+        // so its hit targets don't compete with orbit/zoom.
+        let stage = v_stack()
+            .min_w(px(0.))
+            .when(split, |stage| stage.flex_1())
+            .when(!split, |stage| stage.w_full())
+            .rounded(px(16.))
+            .overflow_hidden()
+            .bg(c.surface)
+            .child(
+                div()
+                    .w_full()
+                    // Keep the sheet and close target stationary when the
+                    // camera toolbar is replaced with a flat texture.
+                    .h(stage_height + if texture_view { px(44.) } else { px(0.) })
+                    .flex_none()
+                    .child(preview),
+            )
+            .when(!texture_view, |stage| {
+                stage.child(
+                    h_stack()
+                        .px(px(12.))
+                        .pb(px(8.))
+                        .min_w(px(0.))
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .text_size(px(12.))
+                                .text_color(c.text_secondary)
+                                .child(t!("SkinPreview.viewport_hint")),
+                        )
+                        .child(
+                            h_stack()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(rotate)
+                                .child(reset),
+                        ),
+                )
+            });
+
+        let controls = v_stack()
+            .min_w(px(0.))
+            .gap(px(8.))
+            .child(accessory_row(
+                if cape {
+                    t!("SkinPreview.display_mode")
+                } else {
+                    t!("SkinPreview.model")
+                },
+                mode.into_any_element(),
+            ))
+            .when(!cape, |panel| {
+                panel.child(accessory_row(
+                    t!("SkinPreview.layer"),
+                    layer.into_any_element(),
+                ))
+            })
+            .when(!texture_view && self.can_animate(), |panel| {
+                panel.child(accessory_row(
+                    t!("SkinPreview.motion"),
+                    motion.into_any_element(),
+                ))
+            })
+            .when(
+                !texture_view && matches!(&self.mesh, Some(Ok(_))) && !self.can_animate(),
+                |panel| {
+                    panel.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(c.text_secondary)
+                            .child(t!("SkinPreview.no_motion_rig")),
+                    )
+                },
+            );
+
+        let panel = v_stack()
+            .min_w(px(0.))
+            .gap(px(20.))
+            .when(split, |panel| panel.w(px(280.)).flex_none())
+            .when(!split, |panel| panel.w_full())
+            .child(render_skin_pack_picker(
+                &self.skins,
+                self.selected_index,
+                self.selector_page,
+                c,
+                cx,
+            ))
+            .child(controls);
+
+        div()
+            .w_full()
+            .flex()
+            .gap(px(if split { 24. } else { 18. }))
+            .items_start()
+            .when(!split, |body| body.flex_col())
+            .child(stage)
+            .child(panel)
+    }
+}
+
 impl Render for SkinPreviewWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = window.animation_time();
-        let has_walk_animation = matches!(
-            &self.mesh,
-            Some(Ok(mesh)) if mesh.has_walk_animation()
-        );
-        if self.walking && has_walk_animation {
+        if self.motion != PreviewMotion::Still && self.can_animate() && !self.shows_texture() {
             window.request_animation_frame();
         }
         let colors = self.theme_colors(now, cx);
-        let model_label = self.current_model_label();
+        if self.embedded {
+            let viewport = window.viewport_size();
+            let split = viewport.width >= px(800.);
+            let stage_height = if split {
+                (viewport.height * 0.58).clamp(px(216.), px(380.))
+            } else {
+                (viewport.height * 0.34).clamp(px(148.), px(220.))
+            };
+            return self.render_embedded(&colors, now, split, stage_height, cx);
+        }
+        let model_label = self.automatic_model_label();
         let skin_label = self.current_skin_label();
         let is_cape_preview = self
             .current_skin()
@@ -480,7 +961,7 @@ impl Render for SkinPreviewWindowView {
 
         div()
             .size_full()
-            .bg(colors.settings_panel_bg)
+            .bg(colors.paper)
             .text_color(colors.text_primary)
             .flex()
             .flex_col()
@@ -594,12 +1075,12 @@ impl Render for SkinPreviewWindowView {
                                 self.render_button(
                                     &colors,
                                     "skin-preview-toggle-motion",
-                                    if self.walking {
+                                    if self.motion != PreviewMotion::Still {
                                         lucide_gpui::icon!(pause)
                                     } else {
                                         lucide_gpui::icon!(play)
                                     },
-                                    self.walking,
+                                    self.motion != PreviewMotion::Still,
                                 )
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -625,22 +1106,8 @@ impl Render for SkinPreviewWindowView {
                 div()
                     .flex_1()
                     .min_h(px(0.))
-                    .p(px(16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .h_full()
-                            .max_w(px(SKIN_PREVIEW_STAGE_MAX_WIDTH))
-                            .max_h(px(SKIN_PREVIEW_STAGE_MAX_HEIGHT))
-                            .rounded(px(crate::ui::theme::tokens::radius::SM))
-                            .border_1()
-                            .border_color(colors.border)
-                            .overflow_hidden()
-                            .child(self.render_canvas(&colors, now, cx)),
-                    ),
+                    .overflow_hidden()
+                    .child(self.render_canvas(&colors,now,cx)),
             )
             .when(self.skins.len() > 1, |this| {
                 this.child(render_skin_selector(
@@ -726,18 +1193,15 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        SKIN_PREVIEW_MAX_WHEEL_LINES_PER_EVENT, SKIN_PREVIEW_WHEEL_ZOOM_PER_LINE,
-        skin_preview_walk_time, skin_preview_wheel_zoom_factor,
+        PreviewMotion, SKIN_PREVIEW_MAX_WHEEL_LINES_PER_EVENT, SKIN_PREVIEW_WHEEL_ZOOM_PER_LINE,
+        skin_preview_wheel_zoom_factor,
     };
 
     #[test]
     fn paused_walk_time_stays_neutral_during_pointer_rerenders() {
         let started = Instant::now();
         let later = started + Duration::from_secs(20);
-        assert_eq!(
-            skin_preview_walk_time(false, started, later),
-            Duration::ZERO,
-        );
+        assert_eq!(PreviewMotion::Still.time(started, later), Duration::ZERO,);
     }
 
     #[test]
@@ -745,9 +1209,17 @@ mod tests {
         let started = Instant::now();
         let now = started + Duration::from_millis(250);
         assert_eq!(
-            skin_preview_walk_time(true, started, now),
+            PreviewMotion::Walk.time(started, now),
             Duration::from_millis(250),
         );
+    }
+
+    #[test]
+    fn run_has_a_faster_cycle_without_advancing_the_still_pose() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(1);
+        assert!(PreviewMotion::Run.time(start, now) > PreviewMotion::Walk.time(start, now));
+        assert_eq!(PreviewMotion::Still.time(start, now), Duration::ZERO);
     }
 
     #[test]

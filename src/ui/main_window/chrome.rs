@@ -1,489 +1,393 @@
 pub(super) mod auth;
 
+use crate::ui::components::chrome_material::{self, ChromeMaterial};
+use crate::ui::components::{
+    button::{command, icon_action_with_hover},
+    icon::themed_icon,
+    tooltip::Tooltip,
+};
+use crate::ui::hooks::local_versions::{VersionRefresh, ensure_loaded};
 use crate::ui::navigation::{self, AppRoute, RouteTarget};
-use crate::ui::state::theme::ThemeState;
 use crate::ui::state::update::UpdateState;
-use crate::ui::theme::{ThemeColors, glass_backdrop_blur_style};
+use crate::ui::theme::ThemeColors;
+use crate::ui::views::manage::state::ManagePageState;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::time::Instant;
 
-pub(crate) struct AppChromeState {
-    pub(crate) titlebar_gesture: crate::ui::window::chrome::TitlebarGesture,
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Panel {
+    #[default]
+    Closed,
+    Launcher,
+    Search,
+    InstanceActions,
+    AddInstance,
+    InstanceIcon,
+    InstanceCover,
+    Notifications,
 }
 
-impl Default for AppChromeState {
-    fn default() -> Self {
-        Self {
-            titlebar_gesture: crate::ui::window::chrome::TitlebarGesture::default(),
-        }
-    }
+#[derive(Default)]
+pub(crate) struct AppChromeState {
+    pub(super) index: usize,
+    pub(super) panel: Panel,
+    pub(super) icon_target: Option<SharedString>,
+    pub(crate) startup_replay_sequence: u64,
+    pub(crate) heading_motion: Option<(u64, Instant, Instant)>,
+    gesture: TitlebarGesture,
 }
 
 impl Global for AppChromeState {}
 
-pub(super) struct NavItem {
-    id: SharedString,
-    icon_path: &'static str,
-    image_icon_path: Option<std::sync::Arc<std::path::Path>>,
-    label: SharedString,
-    target: std::sync::Arc<RouteTarget>,
+impl AppChromeState {
+    pub(crate) fn navigate(&mut self, index: usize) {
+        if self.index != index {
+            let now = Instant::now();
+            let sequence = self.heading_motion.map_or(1, |(id, _, _)| id.wrapping_add(1));
+            let anchor = self.heading_motion
+                .map(|(_, anchor, _)| anchor)
+                .filter(|anchor| now.saturating_duration_since(*anchor) < crate::ui::components::page_shell::ROUTE_HEADING_DURATION)
+                .unwrap_or(now);
+            self.heading_motion = Some((sequence, anchor, now));
+        }
+        self.index = index;
+        self.panel = Panel::Closed;
+        self.icon_target = None;
+    }
 }
 
-const BUILTIN_NAV: [(AppRoute, &'static str, crate::i18n::I18nKey); 5] = [
-    (
-        AppRoute::Home,
-        lucide_gpui::icon!(house),
-        crate::i18n_key!("Sidebar.launch"),
-    ),
-    (
-        AppRoute::Download,
-        lucide_gpui::icon!(download),
-        crate::i18n_key!("Sidebar.download"),
-    ),
-    (
-        AppRoute::Manage,
-        lucide_gpui::icon!(list),
-        crate::i18n_key!("Sidebar.versions"),
-    ),
-    (
-        AppRoute::Tasks,
-        lucide_gpui::icon!(activity),
-        crate::i18n_key!("Tasks.nav_title"),
-    ),
-    (
-        AppRoute::Settings,
-        lucide_gpui::icon!(settings),
-        crate::i18n_key!("Sidebar.settings"),
-    ),
-];
+pub(super) fn show(panel: Panel, cx: &mut App) {
+    cx.update_global(|state: &mut AppChromeState, _| {
+        state.panel = panel;
+        state.icon_target = None;
+    });
+}
 
-pub(super) fn navigation_items(cx: &App) -> Vec<NavItem> {
-    let i18n = cx.global::<crate::ui::state::i18n::I18n>();
-    let mut items = Vec::with_capacity(BUILTIN_NAV.len() + 1);
-    for &(route, icon_path, key) in &BUILTIN_NAV {
-        if route == AppRoute::Tasks && navigation::tools_visible(cx) {
-            items.push(NavItem {
-                id: "/tools".into(),
-                icon_path: lucide_gpui::icon!(wrench),
-                image_icon_path: None,
-                label: i18n.t_key(crate::i18n_key!("Sidebar.tools")),
-                target: std::sync::Arc::new(RouteTarget::Tools),
-            });
-        }
-        items.push(NavItem {
-            id: route.pathname().into(),
-            icon_path,
-            image_icon_path: None,
-            label: i18n.t_key(key),
-            target: std::sync::Arc::new(RouteTarget::Builtin(route)),
+pub(crate) fn replay_startup_preview(cx: &mut App) {
+    let reduce_motion = crate::core::ui_prefs::reduced_motion();
+    if crate::ui::navigation::current_route(cx) == AppRoute::Home {
+        show(Panel::Closed, cx);
+    } else {
+        navigation::set_route(cx, AppRoute::Home);
+    }
+    if !reduce_motion {
+        cx.update_global(|state: &mut AppChromeState, _| {
+            state.startup_replay_sequence = state.startup_replay_sequence.wrapping_add(1);
         });
     }
-    items
 }
 
-fn icon(path: &'static str, color: Hsla, size: Pixels) -> Svg {
-    svg().path(path).size(size).text_color(color)
+pub(crate) fn show_launcher(cx: &mut App) {
+    ensure_loaded(VersionRefresh::IfNeeded, cx);
+    show(Panel::Launcher, cx);
 }
 
-const APP_VERSION_LABEL: &str = concat!("v", env!("BMCBL_BUILD_VERSION"));
-
-pub(super) struct NavRenderState {
-    pub window_width: Pixels,
-    pub visual_active_index: usize,
-    pub pill_from_index: usize,
-    pub pill_epoch: u64,
-    pub labels_layout_factor: f32,
-    pub labels_opacity_factor: f32,
+pub(crate) fn show_instance_actions(cx: &mut App) {
+    show(Panel::InstanceActions, cx);
 }
 
-/// An abrupt 10px -> 13px jump at exactly 1000px used to shift every
-/// navigation item and restart the active-pill geometry as the native resize
-/// bounced around that boundary. Use a deterministic monotonic 40px ramp;
-/// unlike animation state it cannot accumulate, overshoot, or retarget.
-fn nav_link_padding_for_width(window_width: f32) -> Pixels {
-    if !window_width.is_finite() {
-        return px(10.0);
+pub(crate) fn show_instance_icon(cx: &mut App) {
+    show(Panel::InstanceIcon, cx);
+}
+
+pub(crate) fn show_instance_icon_for(path: SharedString, cx: &mut App) {
+    cx.update_global(|state: &mut AppChromeState, _| {
+        state.icon_target = Some(path);
+        state.panel = Panel::InstanceIcon;
+    });
+}
+
+pub(crate) fn show_instance_cover_for(path: SharedString, cx: &mut App) {
+    cx.update_global(|state: &mut AppChromeState, _| {
+        state.icon_target = Some(path);
+        state.panel = Panel::InstanceCover;
+    });
+}
+
+pub(crate) fn show_add_instance(cx: &mut App) {
+    show(Panel::AddInstance, cx);
+}
+
+pub(crate) fn finish_instance_switch(cx: &mut App) {
+    if cx.global::<AppChromeState>().panel == Panel::Launcher {
+        show(Panel::Closed, cx);
     }
-    px(10.0 + 3.0 * ((window_width - 980.0) / 40.0).clamp(0.0, 1.0))
 }
 
-pub(super) fn render_nav(
-    state: NavRenderState,
-    nav_items: &[NavItem],
-    colors: &ThemeColors,
-) -> AnyElement {
-    let window_width_px = state.window_width / px(1.);
-    let labels_layout_factor = state.labels_layout_factor.clamp(0.0, 1.0);
-    let labels_opacity_factor = state.labels_opacity_factor.clamp(0.0, 1.0);
+pub(crate) fn launch_current_instance(cx: &mut App) {
+    let state = cx.global::<ManagePageState>();
+    if let Some(entry) = state.selected().cloned() {
+        entry.launch(None, cx);
+    } else if state.loaded && !state.loading && state.error.is_none() {
+        navigation::set_route(cx, AppRoute::Download);
+    } else {
+        // Show the existing loading/error state rather than silently dropping a click.
+        show_launcher(cx);
+    }
+}
 
-    let link_padding_x = nav_link_padding_for_width(window_width_px);
-    let icon_width = px(18.);
-    let label_width = px(33.) * labels_layout_factor;
-    let label_gap = px(7.) * labels_layout_factor;
-    let item_width = link_padding_x * 2. + icon_width + label_gap + label_width;
-    let item_height = px(34.);
-    let capsule_gap = px(3.);
-    let capsule_padding = px(5.);
-    let navigation_length = nav_items.len();
-    let active_index = state
-        .visual_active_index
-        .min(navigation_length.saturating_sub(1));
-    let step_width_px = (item_width + capsule_gap) / px(1.);
-    let pill_inner_inset_px = 1.5;
-    let pill_width = item_width - px(pill_inner_inset_px * 2.);
-    let pill_offset = px(step_width_px * active_index as f32);
-    let previous_index = state
-        .pill_from_index
-        .min(navigation_length.saturating_sub(1));
+pub(super) fn destinations() -> [(RouteTarget, &'static str, SharedString); 5] {
+    use AppRoute::*;
+    use RouteTarget::Builtin;
+    [
+        (Builtin(Home), lucide_gpui::icon!(house), t!("TopNav.play")),
+        (
+            Builtin(Manage),
+            lucide_gpui::icon!(box),
+            t!("TopNav.library"),
+        ),
+        (
+            Builtin(Download),
+            lucide_gpui::icon!(download),
+            t!("TopNav.explore"),
+        ),
+        (
+            RouteTarget::Tools,
+            lucide_gpui::icon!(hammer),
+            t!("TopNav.toolbox"),
+        ),
+        (
+            Builtin(Settings),
+            lucide_gpui::icon!(sliders_horizontal),
+            t!("Sidebar.settings"),
+        ),
+    ]
+}
 
-    // Keep the base at the selected item. The renderer animates relative to this
-    // final layout, so a settled/absent sample cannot leave the pill on an old tab.
-    let pill = div()
-        .absolute()
-        .left(capsule_padding + px(pill_inner_inset_px) + pill_offset)
-        .top(capsule_padding)
-        .w(pill_width)
-        .h(item_height)
-        .rounded(px(17.))
-        .bg(colors.accent)
-        .with_animation_group(
-            ("chrome-nav-pill", state.pill_epoch),
-            AnimationGroup::horizontal_edges(
-                px(step_width_px * (previous_index as f32 - active_index as f32)),
-                px(0.),
-                crate::ui::animation::apple_spring(0.34, 0.60),
-                crate::ui::animation::apple_spring(0.42, 0.80),
-            ),
-        );
-
-    let nav = div()
-        .relative()
-        .flex()
+fn primary_navigation(c: &ThemeColors, index: usize, compact: bool, separate_row: bool) -> Div {
+    h_stack()
+        .gap(px(3.))
+        .p(px(if separate_row { 3. } else { 5. }))
+        .when(separate_row, |nav| nav.w_full())
         .items_center()
-        .gap(capsule_gap)
-        .p(capsule_padding)
-        .rounded(px(24.))
-        .bg(colors.text_primary.opacity(0.045))
-        .child(pill)
-        .children(nav_items.iter().enumerate().map(|(index, item)| {
-            let active = index == active_index;
-            let foreground = if active {
-                rgb(0xffffff).into()
-            } else {
-                colors.text_primary
+        .children(destinations().into_iter().take(4).enumerate().map(|(i, (target, _, label))| {
+            let width = match (i, compact) {
+                (0 | 2, true) => 54.,
+                (_, true) => 64.,
+                (0 | 2, false) => 66.,
+                (_, false) => 79.,
             };
-            let icon_element = item.image_icon_path.clone().map_or_else(
-                || icon(item.icon_path, foreground, px(18.)).into_any_element(),
-                |path| {
-                    img(path)
-                        .size(px(18.))
-                        .rounded(px(4.))
-                        .object_fit(ObjectFit::Contain)
-                        .into_any_element()
-                },
-            );
-            // Collapsed labels must not enter the scene at all: a zero-width
-            // overflow-hidden text still emits clip/glyph primitives that show up
-            // as white blocks during interactive resize.
-            let show_label = labels_opacity_factor > 0.02;
-            let target = item.target.clone();
+            let selected = i == index;
             div()
-                .id((ElementId::from("main-nav"), item.id.clone()))
-                .relative()
-                .w(item_width)
-                .h(item_height)
-                .rounded(px(17.))
+                .id(("primary-navigation", i))
                 .flex()
                 .items_center()
                 .justify_center()
+                .when(separate_row, |slot| slot.flex_1().min_w(px(0.)))
+                .when(!separate_row, |slot| slot.w(px(width)))
+                .h(px(if separate_row { 30. } else { 36. }))
+                .rounded_full()
+                .text_size(px(13.))
+                .line_height(px(19.5))
+                .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .text_color(if selected { c.text_primary } else { c.text_secondary })
+                .when(selected, |item| item.bg(c.surface))
+                .hover(|style| style.bg(c.surface_hover))
+                .active(|style| style.opacity(0.82))
+                .focus_visible(|style| style.underline().text_color(c.accent_text))
                 .cursor_pointer()
-                .occlude()
+                .tab_index(0)
                 .window_control_area(WindowControlArea::Client)
-                .text_color(foreground)
-                .hover(move |style| style.opacity(0.88))
-                .active(|style| style.scale(0.94))
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    cx.stop_propagation();
-                    navigation::navigate_target(cx, (*target).clone());
+                .on_click(move |_, _, cx| {
+                    if target == RouteTarget::Builtin(AppRoute::Manage) {
+                        cx.update_global(|state: &mut ManagePageState, _| {
+                            state.enter_from_home = false;
+                            state.select_tab(crate::ui::views::manage::state::ManageTab::Overview);
+                        });
+                    }
+                    navigation::navigate_target(cx, target.clone());
                 })
-                .child(
-                    div()
-                        .w(icon_width)
-                        .h_full()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .justify_center()
-                        .child(icon_element),
-                )
-                .children(show_label.then(|| {
-                    div()
-                        .w(label_width)
-                        .ml(label_gap)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .opacity(labels_opacity_factor)
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(item.label.clone())
-                }))
-        }));
-
-    nav.into_any_element()
+                .child(label)
+        }))
 }
 
-pub(super) fn render_controls(theme_target_dark: bool, colors: &ThemeColors) -> AnyElement {
-    let icon_button = |id: &'static str, path: &'static str| {
-        div()
-            .id(id)
-            .size(px(38.))
-            .rounded(px(9.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .occlude()
-            .window_control_area(WindowControlArea::Client)
-            .text_color(colors.text_primary)
-            .hover(|style| style.bg(colors.text_primary.opacity(0.07)))
-            .active(|style| style.bg(colors.text_primary.opacity(0.12)))
-            .child(icon(path, colors.text_primary, px(16.)))
+pub(super) fn titlebar(
+    c: &ThemeColors,
+    auth: AnyElement,
+    glass: ChromeMaterial,
+    over_photo: bool,
+    index: usize,
+    viewport_width: Pixels,
+    cx: &App,
+) -> Div {
+    let gutter = px((viewport_width / px(1.) * 0.031).clamp(24., 64.));
+    let update = cx.global::<UpdateState>();
+    let available = update.available.is_some() && !update.show_modal;
+    let compact = viewport_width <= px(840.);
+    let separate_row = crate::ui::components::page_shell::compact_chrome_extra(viewport_width) > px(0.);
+    let nav_left = if compact { gutter + px(if available { 153. } else { 105. }) } else { px(0.) };
+    let nav_right = if compact { gutter + px(253.) } else { px(0.) };
+    let identity = h_stack()
+        .id("app-brand")
+        .window_control_area(WindowControlArea::Client)
+        .tab_index(0)
+        .cursor_pointer()
+        .on_click(|_, _, cx| navigation::set_route(cx, AppRoute::Home))
+        .h(px(36.))
+        .flex_none()
+        .items_center()
+        .gap(px(11.))
+        .child(
+            div().size(px(31.)).flex_none().child(
+                img("images/logo.png")
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            ),
+        )
+        .child(
+            div()
+                .text_size(px(17.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(c.text_primary)
+                .whitespace_nowrap()
+                .child("BMCBL"),
+        );
+    // The optional update action stays a separate hit target. The identity itself
+    // remains part of the draggable title bar, not a button.
+    let brand = h_stack()
+        .items_center()
+        .gap(px(7.))
+        .child(identity)
+        .when(available, |row| {
+            row.child(
+                command(c, "topbar-update-badge", true)
+                    .h(px(26.))
+                    .rounded_full()
+                    .window_control_area(WindowControlArea::Client)
+                    .child(themed_icon(
+                        lucide_gpui::icon!(circle_arrow_up),
+                        16.,
+                        c.btn_primary_text,
+                    ))
+                    .on_click(|_, _, cx| {
+                        cx.update_global(|s: &mut UpdateState, _| {
+                            s.request_open_modal(Instant::now())
+                        })
+                    }),
+            )
+        });
+    let action = |id, path| {
+        chrome_material::apply(
+            icon_action_with_hover(c, id, path, None)
+                .rounded_full()
+                .border_color(transparent_black())
+                .occlude()
+                .window_control_area(WindowControlArea::Client),
+            c,
+            glass,
+            false,
+        )
     };
-    let controls = div()
-        .flex()
+    let control = |id, path, closing: bool| {
+        let hover = match glass.mode {
+            _ if closing => c.danger.alpha(0.13),
+            crate::config::settings::GlassMaterial::Blur => c.surface_hover.alpha(0.28),
+            crate::config::settings::GlassMaterial::Off => c.surface_hover,
+        };
+        let mut ink = *c;
+        if closing {
+            ink.text_primary = c.danger;
+        }
+        let button = icon_action_with_hover(&ink, id, path, Some(hover))
+            .w(px(36.))
+            .rounded(px(8.))
+            .border_color(transparent_black())
+            .occlude()
+            .window_control_area(WindowControlArea::Client);
+        chrome_material::apply(button, c, glass, false)
+    };
+    let buttons = h_stack()
         .items_center()
         .gap(px(5.))
         .child(
-            icon_button(
-                "theme-toggle-linux",
-                if theme_target_dark {
-                    lucide_gpui::icon!(sun)
-                } else {
-                    lucide_gpui::icon!(moon)
-                },
-            )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-                ThemeState::toggle_global(cx);
-            }),
+            Tooltip::new(format!("{}  Ctrl+K", t!("Dock.jump"))).attach(
+                action("open-jump", lucide_gpui::icon!(search))
+                    .on_click(|_, _, cx| show(Panel::Search, cx)),
+            ),
         )
         .child(
-            icon_button("window-minimize-linux", lucide_gpui::icon!(minus))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    // Do not hide the native window on mouse-down. GPUI must first receive the
-                    // corresponding mouse-up so the transient :active state cannot survive a
-                    // minimize/restore cycle.
-                    cx.stop_propagation();
-                })
-                .on_click(|_, window, _| {
-                    window.refresh();
-                    window.minimize_window();
-                }),
+            Tooltip::new(t!("Tasks.nav_title")).attach(
+                action("open-tasks", lucide_gpui::icon!(arrow_down_to_line))
+                    .on_click(|_, _, cx| navigation::set_route(cx, AppRoute::Tasks)),
+            ),
         )
         .child(
-            icon_button("window-close-linux", lucide_gpui::icon!(x))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(|_, window, _cx| {
-                    #[cfg(windows)]
-                    if crate::ui::overlays::storage_migration::working(_cx) {
-                        return;
-                    }
-                    window.remove_window();
-                }),
-        );
-
-    controls.into_any_element()
-}
-
-pub(super) fn render_brand(
-    colors: &ThemeColors,
-    update_available: bool,
-    update_modal_open: bool,
-) -> AnyElement {
-    let update_active = update_available && !update_modal_open;
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(9.))
-        .child(
-            img("icons/logo.png")
-                .size(px(34.))
-                .flex_shrink_0()
-                .rounded(px(0.))
-                .object_fit(ObjectFit::Contain),
+            Tooltip::new(t!("Sidebar.settings")).attach(
+                action("open-settings", lucide_gpui::icon!(settings))
+                    .on_click(|_, _, cx| {
+                        cx.update_global(|state: &mut crate::ui::views::settings::state::SettingsPageState, _| {
+                            state.tab = crate::ui::views::settings::state::SettingsTab::Overview;
+                        });
+                        navigation::set_route(cx, AppRoute::Settings);
+                    }),
+            ),
         )
+        .child(auth)
         .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .when(update_active, |element| {
-                    element
-                        .cursor_pointer()
-                        .occlude()
-                        .window_control_area(WindowControlArea::Client)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                            cx.update_global(|update: &mut UpdateState, _| {
-                                update.request_open_modal(Instant::now());
-                            });
-                        })
-                })
+            h_stack()
+                .items_center()
+                .gap(px(4.))
                 .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(colors.accent)
-                        .child("BMCBL"),
+                    control("window-minimize", lucide_gpui::icon!(minus), false).on_click(
+                        |_, window, _| {
+                            window.refresh();
+                            window.minimize_window();
+                        },
+                    ),
                 )
                 .child(
-                    div()
-                        .text_size(px(9.5))
-                        .text_color(colors.text_secondary)
-                        .child(APP_VERSION_LABEL),
-                ),
-        )
-        .when(update_active, |element| {
-            element.child(
-                div()
-                    .id("topbar-update-badge")
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(px(crate::ui::theme::tokens::radius::FULL))
-                    .bg(colors.accent.opacity(0.14))
-                    .border_1()
-                    .border_color(colors.accent.opacity(0.30))
-                    .cursor_pointer()
-                    .occlude()
-                    .window_control_area(WindowControlArea::Client)
-                    .hover(|style| style.bg(colors.accent.opacity(0.22)))
-                    .active(|style| style.scale(crate::ui::theme::tokens::motion::PRESS_SCALE))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                        cx.update_global(|update: &mut UpdateState, _| {
-                            update.request_open_modal(Instant::now());
-                        });
-                    })
-                    .child(div().size(px(6.)).rounded_full().bg(colors.accent))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(colors.accent)
-                            .child(t!("Topbar.update_available")),
+                    control("window-close", lucide_gpui::icon!(x), true).on_click(
+                        |_, window, _cx| {
+                            #[cfg(windows)]
+                            if crate::ui::overlays::storage_migration::working(_cx) {
+                                return;
+                            }
+                            window.remove_window();
+                        },
                     ),
-            )
-        })
-        .into_any_element()
-}
-
-pub(super) fn render_shell(
-    colors: &ThemeColors,
-    glass_effect_enabled: bool,
-    brand: AnyElement,
-    controls: AnyElement,
-    nav: AnyElement,
-    auth: AnyElement,
-) -> AnyElement {
-    let titlebar_mouse_down = |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
-        cx.update_global(|state: &mut AppChromeState, _cx| {
-            state
-                .titlebar_gesture
-                .handle_mouse_down(event, window, Instant::now());
-        });
-    };
-    let titlebar_mouse_move = |event: &MouseMoveEvent, window: &mut Window, cx: &mut App| {
-        if event.dragging() {
-            cx.update_global(|state: &mut AppChromeState, _cx| {
-                state.titlebar_gesture.handle_mouse_move(event, window);
-            });
-        }
-    };
-
-    let topbar = div()
+                ),
+        );
+    h_stack()
         .absolute()
-        .top(px(0.))
-        .left(px(0.))
-        .right(px(0.))
-        .h(px(60.))
-        .bg(colors
-            .surface
-            .opacity(if glass_effect_enabled { 0.78 } else { 1.0 }))
-        .when(glass_effect_enabled, |element| {
-            element.background_blur(glass_backdrop_blur_style())
+        .left_0()
+        .right_0()
+        .top_0()
+        .px(gutter)
+        .h(crate::ui::components::page_shell::PAGE_INSET_TOP)
+        .when(!over_photo, |bar| bar.bg(c.bg))
+        .items_center()
+        .justify_between()
+        .when(cfg!(target_os = "windows"), |bar| {
+            bar.window_control_area(WindowControlArea::Drag)
         })
-        .border_b_1()
-        .border_color(colors.border.opacity(0.55))
-        .when(cfg!(target_os = "windows"), |element| {
-            element.window_control_area(WindowControlArea::Drag)
-        })
-        .when(!cfg!(target_os = "windows"), |element| {
-            element
-                .on_mouse_down(MouseButton::Left, titlebar_mouse_down)
-                .on_mouse_move(titlebar_mouse_move)
-                .on_mouse_up(MouseButton::Left, |_, _, cx| {
-                    cx.update_global(|state: &mut AppChromeState, _| {
-                        state.titlebar_gesture.handle_mouse_up();
-                    });
+        .when(!cfg!(target_os = "windows"), |bar| {
+            bar.on_mouse_down(MouseButton::Left, |e, w, cx| {
+                cx.update_global(|s: &mut AppChromeState, _| {
+                    s.gesture.handle_mouse_down(e, w, Instant::now())
                 })
+            })
+            .on_mouse_move(|e, w, cx| {
+                if e.dragging() {
+                    cx.update_global(|s: &mut AppChromeState, _| s.gesture.handle_mouse_move(e, w));
+                }
+            })
+            .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                cx.update_global(|s: &mut AppChromeState, _| s.gesture.handle_mouse_up())
+            })
         })
+        .child(brand)
         .child(
-            div()
-                .size_full()
-                .px(px(18.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(brand)
-                .child(controls),
-        )
-        .child(
-            div()
+            h_stack()
                 .absolute()
-                .inset_0()
-                .flex()
+                .when(separate_row, |row| row
+                    .left(gutter).right(gutter).top(crate::ui::components::page_shell::PAGE_INSET_TOP)
+                    .h(crate::ui::components::page_shell::compact_chrome_extra(viewport_width))
+                    .when(!over_photo, |row| row.bg(c.bg)))
+                .when(!separate_row, |row| row.left(nav_left).right(nav_right).top_0().bottom_0())
                 .items_center()
                 .justify_center()
-                .child(nav),
-        );
-
-    div()
-        .absolute()
-        .inset_0()
-        .child(topbar)
-        .child(auth)
-        .into_any_element()
-}
-
-#[cfg(test)]
-mod native_resize_nav_tests {
-    use super::nav_link_padding_for_width;
-    use gpui::px;
-
-    #[test]
-    fn navigation_item_padding_changes_continuously_around_old_breakpoint() {
-        assert_eq!(nav_link_padding_for_width(970.) / px(1.), 10.);
-        assert_eq!(nav_link_padding_for_width(980.) / px(1.), 10.);
-        assert_eq!(nav_link_padding_for_width(1000.) / px(1.), 11.5);
-        assert_eq!(nav_link_padding_for_width(1020.) / px(1.), 13.);
-        assert_eq!(nav_link_padding_for_width(1100.) / px(1.), 13.);
-        assert_eq!(nav_link_padding_for_width(f32::NAN) / px(1.), 10.);
-        for width in 980..1020 {
-            let delta = (nav_link_padding_for_width((width + 1) as f32)
-                - nav_link_padding_for_width(width as f32))
-                / px(1.);
-            assert!(
-                delta >= 0. && delta <= 0.0751,
-                "native one-pixel size changes must not jump item geometry"
-            );
-        }
-    }
+                .child(primary_navigation(c, index, compact, separate_row)),
+        )
+        .child(buttons)
 }

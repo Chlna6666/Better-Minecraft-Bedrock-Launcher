@@ -5,13 +5,13 @@ use gpui::*;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-const TRACK_WIDTH: f32 = 44.0;
-const TRACK_HEIGHT: f32 = 26.0;
-const KNOB_SIZE: f32 = 22.0;
+const TRACK_WIDTH: f32 = 42.0;
+const TRACK_HEIGHT: f32 = 25.0;
+const KNOB_SIZE: f32 = 21.0;
 const KNOB_INSET_X: f32 = 2.0;
 const KNOB_INSET_Y: f32 = (TRACK_HEIGHT - KNOB_SIZE) * 0.5;
 const KNOB_TRAVEL: f32 = TRACK_WIDTH - KNOB_SIZE - 2.0 * KNOB_INSET_X;
-const ANIMATION_DURATION: Duration = Duration::from_millis(160);
+const ANIMATION_DURATION: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TogglePhase {
@@ -81,11 +81,8 @@ impl ToggleSwitchView {
         }
     }
 
-    fn render_track(&self) -> Div {
-        let off_color = Hsla {
-            a: 1.0,
-            ..self.colors.border
-        };
+    fn render_track(&self) -> Stateful<Div> {
+        let off_color: Hsla = rgba(0xacb0b878).into();
         let accent = div()
             .absolute()
             .inset_0()
@@ -124,7 +121,7 @@ impl ToggleSwitchView {
             .w(px(KNOB_SIZE))
             .h(px(KNOB_SIZE))
             .rounded(px(crate::ui::theme::tokens::radius::FULL))
-            .bg(self.colors.btn_primary_text)
+            .bg(white())
             .shadow(knob_shadow());
         let knob = match self.phase {
             TogglePhase::Opening { .. } => knob
@@ -147,17 +144,36 @@ impl ToggleSwitchView {
         };
 
         let on_toggle = self.on_toggle.clone();
+        let focus = self.colors.accent_text;
         div()
+            .id("switch")
+            .tab_index(0)
+            .group("toggle-switch-hover")
+            .focus_visible(move |s| {
+                s.shadow(vec![BoxShadow {
+                    color: focus.alpha(0.7),
+                    blur_radius: px(0.),
+                    spread_radius: px(2.),
+                    offset: point(px(0.), px(0.)),
+                }])
+            })
             .relative()
             .w(px(TRACK_WIDTH))
             .h(px(TRACK_HEIGHT))
             .rounded(px(crate::ui::theme::tokens::radius::FULL))
             .bg(off_color)
             .cursor_pointer()
-            .shadow(track_shadow())
+            .flex_none()
             .child(accent)
             .child(knob)
-            .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(crate::ui::theme::tokens::radius::FULL))
+                    .group_hover("toggle-switch-hover", |s| s.bg(rgba(0x0000000f))),
+            )
+            .on_click(move |_event, _window, cx| {
                 (on_toggle)(cx);
             })
     }
@@ -215,7 +231,12 @@ impl RenderOnce for ToggleSwitch {
             // use_keyed_state keeps this view alive across parent renders. Entity::update does not
             // implicitly invalidate a view, so a real state transition must notify the retained
             // subtree and start a fresh logical phase at the same presentation timestamp.
-            if view.sync(self.colors, self.enabled, self.on_toggle, now) {
+            let recolor = view.colors.accent != self.colors.accent
+                || view.colors.accent_text != self.colors.accent_text;
+            if view.sync(self.colors, self.enabled, self.on_toggle, now) || recolor {
+                if crate::core::ui_prefs::reduced_motion() {
+                    view.phase = TogglePhase::Stable;
+                }
                 cx.notify();
             }
         });
@@ -223,39 +244,36 @@ impl RenderOnce for ToggleSwitch {
     }
 }
 
-fn track_shadow() -> Vec<BoxShadow> {
-    vec![BoxShadow {
-        color: Hsla {
-            a: 0.10,
-            ..rgb(0x000000).into()
-        },
-        blur_radius: px(8.0),
-        spread_radius: px(-3.0),
-        offset: point(px(0.0), px(2.0)),
-    }]
-}
-
 fn knob_shadow() -> Vec<BoxShadow> {
     vec![BoxShadow {
-        color: Hsla {
-            a: 0.12,
-            ..rgb(0x000000).into()
-        },
-        blur_radius: px(2.0),
-        spread_radius: px(0.0),
-        offset: point(px(0.0), px(0.0)),
+        color: rgba(0x00000033).into(),
+        blur_radius: px(4.),
+        spread_radius: px(0.),
+        offset: point(px(0.), px(1.)),
     }]
 }
 
 #[cfg(test)]
 mod tests {
     use super::{ANIMATION_DURATION, TogglePhase, ToggleSwitchView};
-    use crate::ui::theme::LightColors;
     use std::rc::Rc;
     use std::time::{Duration, Instant};
 
     fn test_view(enabled: bool) -> ToggleSwitchView {
-        ToggleSwitchView::new(LightColors::theme(), enabled, Rc::new(|_| {}))
+        ToggleSwitchView::new(
+            crate::ui::theme::ThemeColors::new(0., None),
+            enabled,
+            Rc::new(|_| {}),
+        )
+    }
+
+    #[test]
+    fn geometry_matches_the_reference_switch() {
+        assert_eq!((super::TRACK_WIDTH, super::TRACK_HEIGHT), (42.0, 25.0));
+        assert_eq!(super::KNOB_SIZE, 21.0);
+        assert_eq!(super::KNOB_INSET_X, 2.0);
+        assert_eq!(super::KNOB_INSET_Y, 2.0);
+        assert_eq!(super::KNOB_INSET_X + super::KNOB_TRAVEL, 19.0);
     }
 
     #[test]
@@ -268,14 +286,29 @@ mod tests {
     fn sync_records_only_real_state_transitions() {
         let now = Instant::now();
         let mut view = test_view(false);
-        assert!(!view.sync(LightColors::theme(), false, Rc::new(|_| {}), now));
+        assert!(!view.sync(
+            crate::ui::theme::ThemeColors::new(0., None),
+            false,
+            Rc::new(|_| {}),
+            now
+        ));
         assert_eq!(view.phase, TogglePhase::Stable);
 
-        assert!(view.sync(LightColors::theme(), true, Rc::new(|_| {}), now));
+        assert!(view.sync(
+            crate::ui::theme::ThemeColors::new(0., None),
+            true,
+            Rc::new(|_| {}),
+            now
+        ));
         assert_eq!(view.phase, TogglePhase::Opening { at: now });
 
         let later = now + Duration::from_millis(20);
-        assert!(view.sync(LightColors::theme(), false, Rc::new(|_| {}), later));
+        assert!(view.sync(
+            crate::ui::theme::ThemeColors::new(0., None),
+            false,
+            Rc::new(|_| {}),
+            later
+        ));
         assert_eq!(view.phase, TogglePhase::Closing { at: later });
     }
 
@@ -283,7 +316,12 @@ mod tests {
     fn completed_closing_phase_settles_to_static_off_state() {
         let started_at = Instant::now();
         let mut view = test_view(true);
-        assert!(view.sync(LightColors::theme(), false, Rc::new(|_| {}), started_at,));
+        assert!(view.sync(
+            crate::ui::theme::ThemeColors::new(0., None),
+            false,
+            Rc::new(|_| {}),
+            started_at,
+        ));
         assert!(
             !view
                 .settle_completed_phase(started_at + ANIMATION_DURATION - Duration::from_millis(1))

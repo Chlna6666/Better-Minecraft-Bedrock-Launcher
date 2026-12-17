@@ -84,7 +84,7 @@ impl GameDialogState {
         &self,
         support: &crate::core::levilamina::support::Database,
     ) -> Vec<String> {
-        if self.is_gdk {
+        if self.is_gdk && self.version_type == 0 {
             support.loader_versions(self.version.as_ref())
         } else {
             Vec::new()
@@ -108,6 +108,8 @@ pub struct GameDialogCdnResult {
 
 #[derive(Clone, Debug)]
 pub struct DownloadRemoteVersion {
+    pub date: Option<SharedString>,
+    pub package_version: Option<SharedString>,
     pub version: SharedString,
     pub package_id: SharedString,
     pub version_type: i32,
@@ -238,17 +240,28 @@ pub struct DownloadPageState {
     pub downloads_index_request_id: u64,
     pub search_input: Option<Entity<InputState>>,
     pub search_query: SharedString,
+    pub(super) catalog_searches: [SharedString; 4],
+    pub(super) mod_catalog_filters_open: bool,
+    pub(super) page_turns: [Option<super::catalog::PageTurn>; 4],
     pub channel_filter: DownloadChannelFilter,
     pub loader_filter: DownloadLoaderFilter,
+    pub sort_by_date: bool,
     pub page_index: usize,
     pub page_size: usize,
-    pub page_jump_input: Option<Entity<InputState>>,
+    pub(super) game_page_anchor: Option<usize>,
+    pub(crate) page_jump: Option<Entity<super::page_jump::PageJumpView>>,
     pub game_dialog: Option<GameDialogState>,
+    pub game_detail: Option<DownloadRemoteVersion>,
     pub game_dialog_input: Option<Entity<InputState>>,
     pub game_dialog_folder_input: Option<Entity<InputState>>,
     pub(crate) game_dialog_scroll: ScrollHandle,
     pub(crate) game_dialog_install_parent: Option<std::path::PathBuf>,
     pub(crate) game_dialog_data_location: crate::core::minecraft::paths::GameDataLocation,
+    pub(crate) game_dialog_keep_package: bool,
+    /// (package URL, version label) used to probe the same real CDN
+    /// endpoints that serve a normal GDK install.
+    pub game_catalog_cdn_sample: Option<(SharedString, SharedString)>,
+    pub(crate) game_preferred_cdn_base: Option<SharedString>,
     pub game_dialog_cdn_loading: bool,
     pub game_dialog_cdn_request_id: u64,
     pub game_dialog_cdn_error: Option<SharedString>,
@@ -266,7 +279,7 @@ pub struct DownloadPageState {
     pub curseforge_results_scroll: ScrollHandle,
     pub curseforge_mod_page_scroll: ScrollHandle,
     pub resource_category: ResourceCategory,
-    pub resource_view_mode: ResourceViewMode,
+    pub(super) catalog_view_modes: [ResourceViewMode; 4],
     pub curseforge_loaded: bool,
     pub curseforge_loading: bool,
     pub curseforge_metadata_request_id: u64,
@@ -281,20 +294,18 @@ pub struct DownloadPageState {
     pub curseforge_sort_order: SharedString,
     pub curseforge_page_index: usize,
     pub curseforge_page_size: u32,
+    pub curseforge_page_anchor: Option<usize>,
     pub curseforge_results_loading: bool,
     pub curseforge_results_error: Option<SharedString>,
     pub curseforge_mods: Vec<CurseForgeModEntry>,
     pub curseforge_results_list_seq: u64,
     pub curseforge_total_count: Option<u32>,
     pub curseforge_has_more: bool,
-    pub curseforge_sub_collapsed: bool,
     pub curseforge_last_query_key: SharedString,
     pub curseforge_view_epoch: u64,
     pub curseforge_results_epoch: u64,
     pub curseforge_results_transition_at: Option<Instant>,
     pub curseforge_results_abort_handle: Option<tokio::task::AbortHandle>,
-    pub curseforge_disable_result_logos: bool,
-    pub curseforge_result_logo_seq: u64,
 
     // 翻页时滚动重置标记：true 表示新数据加载完成后需要重置滚动条到顶部
     pub curseforge_pending_scroll_reset_to_top: bool,
@@ -304,6 +315,7 @@ pub struct DownloadPageState {
     pub curseforge_page_commit_seq: u64,
     pub curseforge_page_commit_task: Option<Task<()>>,
     pub curseforge_pending_page_index: Option<usize>,
+    pub(super) curseforge_failed_page_index: Option<usize>,
     pub curseforge_search_commit_seq: u64,
     pub curseforge_search_commit_task: Option<Task<()>>,
     pub curseforge_mod_page_open: bool,
@@ -315,6 +327,7 @@ pub struct DownloadPageState {
     pub curseforge_mod_page_description_len: usize,
     pub curseforge_mod_page_document: Arc<HtmlDocument>,
     pub curseforge_mod_page_document_revision: u64,
+    pub(crate) curseforge_share_import: Option<Entity<super::curseforge::ShareImport>>,
     pub curseforge_install_open: bool,
     pub curseforge_install_stage: CurseForgeInstallStage,
     pub curseforge_install_error: Option<SharedString>,
@@ -328,7 +341,6 @@ pub struct DownloadPageState {
     pub levilauncher_error: Option<SharedString>,
     pub levilauncher_catalog_revision: u64,
     pub levilauncher_all_mods: Vec<crate::core::levilamina::LeviLaminaModEntry>,
-    pub levilauncher_loaders: Vec<SharedString>,
     pub levilauncher_selected_loader: SharedString,
     pub levilauncher_loader_versions: Vec<SharedString>,
     pub levilauncher_selected_loader_version: SharedString,
@@ -338,8 +350,12 @@ pub struct DownloadPageState {
     pub levilauncher_min_stars: u32,
     pub levilauncher_page_index: usize,
     pub levilauncher_page_size: usize,
+    pub(super) mod_page_anchor: Option<usize>,
     pub levilauncher_scroll: ScrollHandle,
     pub(crate) levilauncher_detail_scroll: ScrollHandle,
+    pub(crate) levilauncher_install_scroll: ScrollHandle,
+    pub(super) levilauncher_install_from_project: bool,
+    pub(super) levilauncher_target_discovery_generation: u64,
     pub levilauncher_modal_open: bool,
     pub(crate) mod_image_cache: Option<WeakEntity<BoundedImageCache>>,
     pub(crate) levilauncher_readme_file: Option<SharedString>,
@@ -361,6 +377,7 @@ pub struct DownloadPageState {
     pub native_mods_loading: bool,
     pub native_mods_error: Option<SharedString>,
     pub native_mods: Vec<crate::core::native_mods::NativeModEntry>,
+    pub(super) native_mod_project: Option<super::native::Project>,
     pub native_mod_modal_open: bool,
     pub native_mod_selected: Option<crate::core::native_mods::NativeModEntry>,
     pub native_mod_selected_file: SharedString,
@@ -369,8 +386,8 @@ pub struct DownloadPageState {
     pub native_mod_target_version: SharedString,
     pub native_mod_install_busy: bool,
     pub native_mod_install_error: Option<SharedString>,
-    pub tab_anim_seq: u64,
-    pub tab_anim_from: DownloadTab,
+    pub tab_fade_started_at: Option<std::time::Instant>,
+    pub tab_switch_revision: u64,
 }
 
 impl Default for DownloadPageState {
@@ -393,17 +410,26 @@ impl Default for DownloadPageState {
             downloads_index_request_id: 0,
             search_input: None,
             search_query: SharedString::from(""),
+            catalog_searches: std::array::from_fn(|_| SharedString::default()),
+            mod_catalog_filters_open: false,
+            page_turns: [None; 4],
             channel_filter: DownloadChannelFilter::Release,
             loader_filter: DownloadLoaderFilter::All,
             page_index: 0,
-            page_size: 10,
-            page_jump_input: None,
+            sort_by_date: true,
+            page_size: 6,
+            game_page_anchor: None,
+            page_jump: None,
             game_dialog: None,
+            game_detail: None,
             game_dialog_input: None,
             game_dialog_folder_input: None,
             game_dialog_scroll: ScrollHandle::new(),
             game_dialog_install_parent: None,
             game_dialog_data_location: Default::default(),
+            game_dialog_keep_package: true,
+            game_catalog_cdn_sample: None,
+            game_preferred_cdn_base: None,
             game_dialog_cdn_loading: false,
             game_dialog_cdn_request_id: 0,
             game_dialog_cdn_error: None,
@@ -421,7 +447,7 @@ impl Default for DownloadPageState {
             curseforge_results_scroll: ScrollHandle::new(),
             curseforge_mod_page_scroll: ScrollHandle::new(),
             resource_category: ResourceCategory::All,
-            resource_view_mode: ResourceViewMode::List,
+            catalog_view_modes: [ResourceViewMode::List; 4],
             curseforge_loaded: false,
             curseforge_loading: false,
             curseforge_metadata_request_id: 0,
@@ -435,27 +461,26 @@ impl Default for DownloadPageState {
             curseforge_sort_field: 1,
             curseforge_sort_order: SharedString::from("desc"),
             curseforge_page_index: 0,
-            curseforge_page_size: 12,
+            curseforge_page_size: super::curseforge::LIST_PAGE_SIZE,
+            curseforge_page_anchor: None,
             curseforge_results_loading: false,
             curseforge_results_error: None,
             curseforge_mods: Vec::new(),
             curseforge_results_list_seq: 0,
             curseforge_total_count: None,
             curseforge_has_more: false,
-            curseforge_sub_collapsed: false,
             curseforge_last_query_key: SharedString::from(""),
             curseforge_view_epoch: 0,
             curseforge_results_epoch: 0,
             curseforge_results_transition_at: None,
             curseforge_results_abort_handle: None,
-            curseforge_disable_result_logos: false,
-            curseforge_result_logo_seq: 0,
             curseforge_pending_scroll_reset_to_top: false,
             curseforge_invalidate_seq: 0,
             curseforge_invalidate_task: None,
             curseforge_page_commit_seq: 0,
             curseforge_page_commit_task: None,
             curseforge_pending_page_index: None,
+            curseforge_failed_page_index: None,
             curseforge_search_commit_seq: 0,
             curseforge_search_commit_task: None,
             curseforge_mod_page_open: false,
@@ -467,6 +492,7 @@ impl Default for DownloadPageState {
             curseforge_mod_page_description_len: 0,
             curseforge_mod_page_document: Arc::default(),
             curseforge_mod_page_document_revision: 0,
+            curseforge_share_import: None,
             curseforge_install_open: false,
             curseforge_install_stage: CurseForgeInstallStage::Idle,
             curseforge_install_error: None,
@@ -480,22 +506,21 @@ impl Default for DownloadPageState {
             levilauncher_error: None,
             levilauncher_catalog_revision: 0,
             levilauncher_all_mods: Vec::new(),
-            levilauncher_loaders: vec![
-                SharedString::from("全部"),
-                SharedString::from("LeviLamina"),
-                SharedString::from("native"),
-            ],
-            levilauncher_selected_loader: SharedString::from("全部"),
+            levilauncher_selected_loader: SharedString::from(super::mods::LEVI_CATALOG_SOURCE),
             levilauncher_loader_versions: Vec::new(),
-            levilauncher_selected_loader_version: SharedString::from("全部版本"),
-            levilauncher_sort: ModSort::Stars,
+            levilauncher_selected_loader_version: SharedString::default(),
+            levilauncher_sort: ModSort::Updated,
             levilauncher_sort_descending: true,
             levilauncher_min_downloads: 0,
             levilauncher_min_stars: 0,
             levilauncher_page_index: 0,
-            levilauncher_page_size: 20,
+            levilauncher_page_size: super::mods::LIST_PAGE_SIZE,
+            mod_page_anchor: None,
             levilauncher_scroll: ScrollHandle::new(),
             levilauncher_detail_scroll: ScrollHandle::new(),
+            levilauncher_install_scroll: ScrollHandle::new(),
+            levilauncher_install_from_project: false,
+            levilauncher_target_discovery_generation: 0,
             levilauncher_modal_open: false,
             mod_image_cache: None,
             levilauncher_readme_file: None,
@@ -517,6 +542,7 @@ impl Default for DownloadPageState {
             native_mods_loading: false,
             native_mods_error: None,
             native_mods: Vec::new(),
+            native_mod_project: None,
             native_mod_modal_open: false,
             native_mod_selected: None,
             native_mod_selected_file: SharedString::from(""),
@@ -525,8 +551,8 @@ impl Default for DownloadPageState {
             native_mod_target_version: SharedString::from(""),
             native_mod_install_busy: false,
             native_mod_install_error: None,
-            tab_anim_seq: 0,
-            tab_anim_from: DownloadTab::Game,
+            tab_fade_started_at: None,
+            tab_switch_revision: 0,
         }
     }
 }
@@ -534,8 +560,25 @@ impl Default for DownloadPageState {
 impl Global for DownloadPageState {}
 
 impl DownloadPageState {
+    pub(crate) fn reset_mod_pagination(&mut self) {
+        self.levilauncher_page_index = 0;
+        self.mod_page_anchor = None;
+        self.page_turns[DownloadTab::Mod.index()] = None;
+        self.levilauncher_scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    pub(crate) fn set_page_index(&mut self, page: usize) {
+        self.page_index = page;
+        self.game_page_anchor = None;
+    }
+
     /// Cancels native-mod release discovery and discards the closed modal's selection.
     pub(crate) fn release_native_mod_state(&mut self) {
+        self.native_mod_project = None;
+        self.release_native_mod_install();
+    }
+
+    pub(super) fn release_native_mod_install(&mut self) {
         self.native_mod_versions.clear();
         self.native_mod_modal_open = false;
         self.native_mod_selected = None;
@@ -547,7 +590,7 @@ impl DownloadPageState {
             || self.tab != DownloadTab::Game
             || self.force_refresh_next
             || self.search_input.is_some()
-            || self.page_jump_input.is_some()
+            || self.page_jump.is_some()
             || self.curseforge_results_abort_handle.is_some()
             || self.curseforge_invalidate_task.is_some()
             || self.curseforge_page_commit_task.is_some()
@@ -566,10 +609,8 @@ impl DownloadPageState {
             || !self.curseforge_mods.is_empty()
             || self.curseforge_total_count.is_some()
             || self.curseforge_has_more
-            || self.curseforge_sub_collapsed
             || !self.curseforge_last_query_key.as_ref().is_empty()
             || self.curseforge_results_transition_at.is_some()
-            || self.curseforge_disable_result_logos
             || self.curseforge_pending_scroll_reset_to_top
             || self.curseforge_mod_page_open
             || self.curseforge_mod_page_loading
@@ -615,7 +656,8 @@ impl DownloadPageState {
         document: HtmlDocument,
     ) {
         self.curseforge_mod_page_document = Arc::new(document);
-        self.curseforge_mod_page_document_revision = self.curseforge_mod_page_document_revision.wrapping_add(1);
+        self.curseforge_mod_page_document_revision =
+            self.curseforge_mod_page_document_revision.wrapping_add(1);
         self.curseforge_mod_page_description_len = description_len;
     }
 
@@ -630,11 +672,13 @@ impl DownloadPageState {
         self.downloads_index_loaded = false;
         self.downloads_index_loading = false;
         self.downloads_index_request_id = self.downloads_index_request_id.wrapping_add(1);
-        self.page_index = 0;
+        self.set_page_index(0);
         self.game_dialog = None;
+        self.game_detail = None;
         self.game_dialog_input = None;
         self.game_dialog_folder_input = None;
         self.game_dialog_scroll = ScrollHandle::new();
+        self.game_catalog_cdn_sample = None;
         self.game_dialog_cdn_loading = false;
         self.game_dialog_cdn_request_id = self.game_dialog_cdn_request_id.wrapping_add(1);
         self.game_dialog_cdn_error = None;
@@ -660,6 +704,7 @@ impl DownloadPageState {
         self.curseforge_page_commit_task.take();
         self.curseforge_search_commit_task.take();
         self.curseforge_pending_page_index = None;
+        self.curseforge_failed_page_index = None;
         self.curseforge_loaded = false;
         self.curseforge_loading = false;
         self.curseforge_error = None;
@@ -677,10 +722,7 @@ impl DownloadPageState {
         self.curseforge_mods.clear();
         self.curseforge_total_count = None;
         self.curseforge_has_more = false;
-        self.curseforge_sub_collapsed = false;
-        self.curseforge_disable_result_logos = false;
         self.curseforge_results_transition_at = None;
-        self.curseforge_result_logo_seq = self.curseforge_result_logo_seq.wrapping_add(1);
         self.curseforge_pending_scroll_reset_to_top = false;
         self.curseforge_results_scroll
             .set_offset(point(px(0.), px(0.)));
@@ -691,6 +733,7 @@ impl DownloadPageState {
         self.curseforge_mod_page_mod_id = None;
         self.curseforge_mod_page_mod = None;
         self.set_mod_page_description(SharedString::from(""));
+        self.curseforge_share_import = None;
         self.curseforge_install_open = false;
         self.curseforge_install_stage = CurseForgeInstallStage::Idle;
         self.curseforge_install_files_request_id =
@@ -715,6 +758,8 @@ mod tests {
     fn cached_game_versions_do_not_force_route_release() {
         let mut state = DownloadPageState::default();
         state.versions.push(DownloadRemoteVersion {
+            date: None,
+            package_version: None,
             version: SharedString::from("1.21.0"),
             package_id: SharedString::from("package"),
             version_type: 0,

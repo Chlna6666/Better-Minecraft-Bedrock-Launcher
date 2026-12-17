@@ -1,7 +1,8 @@
 use super::settings::{
     CURRENT_CONFIG_VERSION, Config, DEFAULT_APPX_API, FONT_SOURCE_DEFAULT, FONT_SOURCE_LOCAL,
     FONT_SOURCE_SYSTEM, INCORRECT_MIRROR_APPX_API, LEGACY_DEFAULT_APPX_API,
-    RETIRED_DEFAULT_APPX_API, clamp_background_blur, default_error_report_sentry_dsn,
+    RETIRED_DEFAULT_APPX_API, clamp_background_blur, clamp_background_opacity,
+    default_error_report_sentry_dsn,
     default_glass_effect_enabled, default_gpu_adapter_name,
     default_config, normalize_font_source, normalize_gpu_adapter_name, normalize_language_code,
     normalize_renderer_backend, normalize_theme_mode,
@@ -97,17 +98,18 @@ fn flush_cached_to_disk() {
     }
 }
 
-/// Persist only the language preference with an observable disk result.
-///
-/// The in-memory cache is committed after the atomic file replacement. This
-/// keeps a failed language save from making the cache disagree with disk while
-/// leaving unrelated in-memory settings untouched.
 pub fn persist_language(code: &str) -> io::Result<()> {
+    persist_preference(|config| config.launcher.language = code.to_string())
+}
+
+/// Save a single preference against the latest cached settings. Commit the cache
+/// only after atomic replacement so a failed save can be reflected in the UI.
+pub(super) fn persist_preference(change: impl FnOnce(&mut Config)) -> io::Result<()> {
     let _sync_guard = SYNC_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut candidate = read_cached().ok_or_else(cache_not_initialized_error)?;
-    candidate.launcher.language = code.to_string();
+    change(&mut candidate);
     persist_to_disk(&candidate)?;
     store_cached(&candidate);
 
@@ -332,7 +334,12 @@ fn load_from_disk() -> io::Result<Config> {
         config.custom_style.background_blur = normalized_background_blur;
         migrated = true;
     }
-    if !has_background_blur {
+    let opacity = clamp_background_opacity(config.custom_style.background_opacity);
+    if config.custom_style.background_opacity != opacity {
+        config.custom_style.background_opacity = opacity;
+        migrated = true;
+    }
+    if !has_background_blur || !content.contains("background_opacity") {
         migrated = true;
     }
     if !has_glass_effect_enabled {

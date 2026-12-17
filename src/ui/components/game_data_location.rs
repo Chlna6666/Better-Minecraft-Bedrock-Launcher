@@ -14,6 +14,17 @@ pub(crate) fn render(
     directory: Option<&Path>,
     on_change: impl Fn(GameDataLocation, &mut App) + 'static,
 ) -> Div {
+    render_with_size(colors, location, directory, px(300.), px(40.), on_change)
+}
+
+pub(crate) fn render_with_size(
+    colors: &ThemeColors,
+    location: &GameDataLocation,
+    directory: Option<&Path>,
+    width: Pixels,
+    height: Pixels,
+    on_change: impl Fn(GameDataLocation, &mut App) + 'static,
+) -> Div {
     let custom = match location {
         GameDataLocation::Custom(path) => Some(path.as_path()),
         _ => None,
@@ -38,7 +49,7 @@ pub(crate) fn render(
     let picker = Dropdown::new(
         "game-data-location-selection",
         colors,
-        px(300.),
+        width,
         label,
         items,
         selected,
@@ -53,6 +64,7 @@ pub(crate) fn render(
             }
         },
     )
+    .with_height(height)
     .with_menu_width_limit(px(560.));
 
     div()

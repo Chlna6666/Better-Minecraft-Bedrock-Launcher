@@ -1,6 +1,6 @@
-use crate::ui::animation::{spring_motion, spring_smooth};
-use crate::ui::components::icon::themed_icon;
-use crate::ui::components::modal;
+use crate::ui::components::{
+    button, dialog, icon::themed_icon, modal, scroll::ScrollableElement as _, tooltip::Tooltip,
+};
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
 use crate::ui::views::settings::state::{
@@ -11,8 +11,6 @@ use gpui::*;
 use std::rc::Rc;
 use std::time::Duration;
 use tracing::warn;
-
-use super::super::common::card;
 
 #[derive(Clone, Copy)]
 struct ConnectivityService {
@@ -76,88 +74,33 @@ const CONNECTIVITY_GROUPS: &[ConnectivityGroup] = &[
     },
 ];
 
-pub(super) fn row(
-    colors: &ThemeColors,
-    _i18n: &I18n,
-    busy: bool,
-) -> impl IntoElement {
-    let can_open = !busy;
+pub(super) fn row(colors: &ThemeColors, _i18n: &I18n, busy: bool) -> impl IntoElement {
+    super::launcher_setting(colors, t!("Settings.connection"))
+        .child(
+            crate::ui::components::button::command(colors, "settings-launcher-connectivity", false)
+                .child(t!("SettingsOverview.connectivity_test"))
+                .on_click(|event, _, cx| {
+                    if event.standard_click() {
+                        open_panel(cx);
+                    }
+                }),
+        )
+        .when(busy, |row| row.opacity(0.75))
+}
 
-    let mut row = card(colors, "settings-launcher-connectivity")
-        .overflow_hidden()
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .p(px(16.))
-        .flex()
-        .items_center()
-        .justify_between();
-
-    if can_open {
-        row = row
-            .cursor_pointer()
-            .hover(|this| {
-                this.bg(Hsla {
-                    a: 0.84,
-                    ..colors.surface_hover
-                })
-                .border_color(Hsla {
-                    a: 0.30,
-                    ..colors.border
-                })
-            })
-            .on_click(move |_, _, cx| {
-                cx.update_global(|settings: &mut SettingsPageState, _cx| {
-                    settings.launcher_connectivity_open = true;
-                });
-                spawn_run_connectivity_tests(cx);
-            });
-    } else {
-        row = row.opacity(0.84);
+pub(in crate::ui::views::settings) fn open_panel(cx: &mut App) {
+    let run = cx.update_global(|s: &mut SettingsPageState, _| {
+        s.launcher_connectivity_open = true;
+        !s.launcher_connectivity_running
+    });
+    if run {
+        spawn_run_connectivity_tests(cx);
     }
-
-    row.child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(7.))
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors.text_primary)
-                    .child(t!("LauncherSettings.connectivity_test")),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(colors.text_secondary)
-                    .child(t!("LauncherSettings.connectivity_test_desc")),
-            ),
-    )
-    .child(
-        div()
-            .px(px(10.))
-            .py(px(6.))
-            .rounded(px(crate::ui::theme::tokens::radius::FULL))
-            .border_1()
-            .border_color(Hsla {
-                a: 0.18,
-                ..colors.border
-            })
-            .bg(Hsla {
-                a: 0.62,
-                ..colors.surface_hover
-            })
-            .child(themed_icon(
-                lucide_gpui::icon!(chevron_right),
-                16.0,
-                colors.text_secondary,
-            )),
-    )
 }
 
 pub(super) fn render_connectivity_modal(
     colors: &ThemeColors,
-    i18n: &I18n,
+    _i18n: &I18n,
     state: &SettingsPageState,
     window_width: Pixels,
     window_height: Pixels,
@@ -165,235 +108,86 @@ pub(super) fn render_connectivity_modal(
     if !state.launcher_connectivity_open {
         return None;
     }
-
-    let release = Rc::new(release_launcher_connectivity_state);
-    let dismiss = Rc::new(close_window);
-    let close_button = release.clone();
-
-    let refresh = Rc::new(|cx: &mut App| {
-        spawn_run_connectivity_tests(cx);
-    });
+    let compact = window_width <= px(760.);
+    let inset = px(if compact { 16. } else { 24. });
+    let actions = colors.system_actions();
+    // Keep the same five-row viewport as the reference; the production-only
+    // endpoints remain available in the scrolling body without growing the shell.
+    let dialog_height = px(if compact { 440. } else { 444. }).min(window_height * 0.90);
+    let handle = modal::DismissHandle::new();
+    let close = handle.clone();
     let busy = state.launcher_connectivity_running;
-
-    let total_count = state.launcher_connectivity_items.len();
-    let loading_count = state
-        .launcher_connectivity_items
-        .iter()
-        .filter(|item| item.status == LauncherConnectivityStatus::Loading)
-        .count();
-    let success_count = state
-        .launcher_connectivity_items
-        .iter()
-        .filter(|item| item.status == LauncherConnectivityStatus::Success)
-        .count();
-    let error_count = state
-        .launcher_connectivity_items
-        .iter()
-        .filter(|item| item.status == LauncherConnectivityStatus::Error)
-        .count();
-    let pending_count = state
-        .launcher_connectivity_items
-        .iter()
-        .filter(|item| item.status == LauncherConnectivityStatus::Pending)
-        .count();
-    let card_width = if window_width <= px(720.) {
-        window_width - px(36.)
-    } else if window_width <= px(1120.) {
-        px(760.)
-    } else {
-        px(860.)
-    };
-    let card_height = if window_height <= px(720.) {
-        window_height - px(36.)
-    } else {
-        px(760.)
-    };
-
-    let header = div()
-        .flex()
-        .flex_col()
-        .gap(px(14.))
-        .px(px(20.))
-        .pt(px(18.))
-        .pb(px(16.))
-        .border_b_1()
-        .border_color(Hsla {
-            a: 0.18,
-            ..colors.border
-        })
-        .child(
-            div()
-                .flex()
-                .items_start()
-                .justify_between()
-                .gap(px(16.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .w(px(34.))
-                                .h(px(34.))
-                                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                                .bg(Hsla {
-                                    a: 0.16,
-                                    ..colors.accent
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    svg()
-                                        .path(lucide_gpui::icon!(globe))
-                                        .w(px(18.))
-                                        .h(px(18.))
-                                        .text_color(colors.accent),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .text_size(px(24. / 1.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.text_primary)
-                                        .child(t!("Connectivity.title")),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(colors.text_secondary)
-                                        .child(t!("LauncherSettings.connectivity_test_desc")),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(icon_button(
-                            colors,
-                            "launcher-connectivity-refresh",
-                            lucide_gpui::icon!(refresh_cw),
-                            !busy,
-                            refresh,
-                        ))
-                        .child(icon_button(
-                            colors,
-                            "launcher-connectivity-close",
-                            lucide_gpui::icon!(x),
-                            true,
-                            close_button.clone(),
-                        )),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_start()
-                .gap(px(8.))
-                .child(stat_chip(
-                    colors,
-                    t!("Connectivity.stats.total"),
-                    total_count,
-                    Hsla {
-                        a: 0.14,
-                        ..colors.text_secondary
-                    },
-                ))
-                .child(stat_chip(
-                    colors,
-                    t!("Connectivity.stats.running"),
-                    loading_count,
-                    colors.accent,
-                ))
-                .child(stat_chip(
-                    colors,
-                    t!("Connectivity.stats.success"),
-                    success_count,
-                    colors.stat_green_text,
-                ))
-                .child(stat_chip(
-                    colors,
-                    t!("Connectivity.stats.error"),
-                    error_count,
-                    colors.danger,
-                ))
-                .child(stat_chip(
-                    colors,
-                    t!("Connectivity.stats.pending"),
-                    pending_count,
-                    colors.text_secondary,
-                )),
-        );
-
-    let card = div()
-        .id("launcher-connectivity-modal")
-        .w(card_width)
-        .h(card_height)
-        .max_w(px(860.))
-        .min_w(px(0.))
-        .max_h(card_height)
-        .flex()
-        .flex_col()
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .overflow_hidden()
-        .border_1()
-        .border_color(Hsla {
-            a: 0.22,
-            ..colors.border
-        })
-        .bg(Hsla {
-            a: 0.98,
-            ..colors.surface
-        })
-        .shadow(vec![BoxShadow {
-            color: Hsla {
-                a: 0.28,
-                ..rgb(0x000000).into()
-            },
-            blur_radius: px(42.),
-            spread_radius: px(0.),
-            offset: point(px(0.), px(18.)),
-        }])
-        .child(header)
-        .child(render_connectivity_list(colors, i18n, state));
-
-    let animated_card = card
-        .with_visual_animation(
-            "launcher-connectivity-modal-card",
-            spring_motion(spring_smooth()).with_property(AnimationProperty::translation_opacity(
-                point(px(28.0), px(6.0)),
-                Point::default(),
-                0.0,
-                1.0,
-            )),
-        )
-        .expect("translation and opacity are declared presentation properties");
-
-    Some(
-        modal::dismissible_layer(
-            div()
-                .w_full()
-                .h_full()
-                .p(px(18.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(animated_card),
-            hsla(0., 0., 0., 0.32),
-            dismiss,
-            modal::DismissOptions::default().on_cleanup(release),
-        )
-        .into_any_element(),
+    let proxy = button::secondary_button(
+        &actions,
+        "launcher-connectivity-proxy",
+        t!("Connectivity.proxy"),
     )
+    .h(px(34.))
+    .on_click(|event, _, cx| {
+        if event.standard_click() {
+            release_launcher_connectivity_state(cx);
+            super::open_panel(super::LauncherPanel::Downloads, cx);
+        }
+    });
+    let retest = button::command(&actions, "launcher-connectivity-refresh", true)
+        .h(px(34.))
+        .tab_stop(!busy)
+        .opacity(if busy { 0.62 } else { 1. })
+        .child(themed_icon(
+            lucide_gpui::icon!(refresh_cw),
+            15.,
+            actions.btn_primary_text,
+        ))
+        .child(t!("DownloadPage.cdn_retest"))
+        .when(!busy, |button| {
+            button.on_click(|event, _, cx| {
+                if event.standard_click() {
+                    spawn_run_connectivity_tests(cx);
+                }
+            })
+        });
+    let body = div()
+        .id("launcher-connectivity-list-scroll")
+        .min_h(px(0.))
+        .flex_shrink()
+        .px(inset)
+        .pt(px(6.))
+        .pb(px(18.))
+        .overflow_y_scrollbar()
+        .child(
+            v_stack()
+                .gap(px(17.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .text_color(colors.text_secondary)
+                        .child(t!("LauncherSettings.connectivity_test_desc")),
+                )
+                .child(render_connectivity_list(colors, state)),
+        );
+    let card = dialog::container(colors, px(472.))
+        .max_w((window_width - px(32.)).max(px(0.)).min(px(472.)))
+        .max_h(dialog_height)
+        .child(
+            dialog::title_bar(colors, t!("Connectivity.title"), move |cx| {
+                close.dismiss(cx)
+            })
+            .h(px(if compact { 60. } else { 58. })),
+        )
+        .child(body)
+        .child(
+            dialog::actions(colors, proxy, retest)
+                .px(inset)
+                .py(px(if compact { 12. } else { 15. }))
+                .min_h(px(if compact { 59. } else { 65. })),
+        );
+    Some(modal::dismissible_layer(
+        card,
+        colors.backdrop,
+        Rc::new(release_launcher_connectivity_state),
+        modal::DismissOptions::default().with_handle(handle),
+    ))
 }
 
 fn initial_items() -> Vec<LauncherConnectivityItem> {
@@ -523,310 +317,79 @@ fn release_launcher_connectivity_state(cx: &mut App) {
     });
 }
 
-fn close_window(cx: &mut App) {
-    cx.update_global(|settings: &mut SettingsPageState, _cx| {
-        settings.launcher_connectivity_open = false;
-    });
-}
-
-fn render_connectivity_list(
-    colors: &ThemeColors,
-    i18n: &I18n,
-    state: &SettingsPageState,
-) -> impl IntoElement {
-    let mut list = div()
-        .id("launcher-connectivity-list-scroll")
-        .w_full()
-        .flex_1()
-        .min_h(px(0.))
-        .overflow_y_scroll()
-        .scrollbar_width(px(0.))
-        .p(px(12.))
-        .flex()
-        .flex_col()
-        .gap(px(12.));
-
+fn render_connectivity_list(colors: &ThemeColors, state: &SettingsPageState) -> Div {
+    let mut list = v_stack().w_full().min_w(px(0.));
     for (group_index, group) in CONNECTIVITY_GROUPS.iter().enumerate() {
-        list = list.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .px(px(4.))
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_secondary)
-                        .child(
-                            i18n.lookup(&format!("Connectivity.groups.{group_index}"))
-                                .unwrap_or_else(|| {
-                                    SharedString::from(format!("Connectivity.groups.{group_index}"))
-                                }),
-                        ),
-                )
-                .children(
-                    group
-                        .services
-                        .iter()
-                        .enumerate()
-                        .map(|(item_index, service)| {
-                            let item = state.launcher_connectivity_items.iter().find(|it| {
-                                it.group_index == group_index && it.item_index == item_index
-                            });
-                            let row_id =
-                                ("launcher-connectivity-row", group_index * 100 + item_index);
-                            match item.map(|it| it.status) {
-                                Some(LauncherConnectivityStatus::Loading) => {
-                                    item_row(colors, i18n, service, item)
-                                        .with_visual_animation(
-                                            row_id,
-                                            spring_motion(spring_smooth()).with_property(
-                                                AnimationProperty::translation_opacity(
-                                                    point(px(12.0), px(0.0)),
-                                                    Point::default(),
-                                                    0.72,
-                                                    1.0,
-                                                ),
-                                            ),
-                                        )
-                                        .expect("translation and opacity are declared presentation properties")
-                                }
-                                _ => item_row(colors, i18n, service, item)
-                                    .with_visual_animation(
-                                        row_id,
-                                        spring_motion(spring_smooth()).with_property(
-                                            AnimationProperty::translation_opacity(
-                                                point(px(14.0), px(0.0)),
-                                                Point::default(),
-                                                0.58,
-                                                1.0,
-                                            ),
-                                        ),
-                                    )
-                                    .expect("translation and opacity are declared presentation properties"),
-                            }
-                        }),
-                ),
-        );
+        for (item_index, service) in group.services.iter().enumerate() {
+            let item = state
+                .launcher_connectivity_items
+                .iter()
+                .find(|item| item.group_index == group_index && item.item_index == item_index);
+            list = list.child(item_row(
+                colors,
+                service,
+                item,
+                group_index * 100 + item_index,
+            ));
+        }
     }
-
     list
 }
 
 fn item_row(
     colors: &ThemeColors,
-    _i18n: &I18n,
     service: &ConnectivityService,
     item: Option<&LauncherConnectivityItem>,
-) -> Div {
-    let status = item
-        .map(|it| it.status)
-        .unwrap_or(LauncherConnectivityStatus::Pending);
-    let latency = item.and_then(|it| it.latency_ms);
-
-    let badge = match status {
-        LauncherConnectivityStatus::Pending => pending_badge(
-            colors.text_secondary,
-            Hsla {
-                a: 0.10,
-                ..colors.text_secondary
-            },
-        ),
-        LauncherConnectivityStatus::Loading => loading_badge(colors),
-        LauncherConnectivityStatus::Success => {
-            let milliseconds = latency.unwrap_or(0);
-            let (background, foreground) = if milliseconds < 200 {
-                (
-                    Hsla {
-                        a: 0.16,
-                        ..colors.stat_green_text
-                    },
-                    colors.stat_green_text,
-                )
-            } else if milliseconds < 600 {
-                (
-                    Hsla {
-                        a: 0.18,
-                        ..colors.stat_orange_text
-                    },
-                    colors.stat_orange_text,
-                )
-            } else {
-                (
-                    Hsla {
-                        a: 0.15,
-                        ..colors.danger
-                    },
-                    colors.danger,
-                )
-            };
-
-            status_badge(
-                foreground,
-                background,
-                lucide_gpui::icon!(check),
-                format!("{milliseconds} ms"),
-            )
+    index: usize,
+) -> Stateful<Div> {
+    let (label, color) = match item.map(|item| item.status) {
+        Some(LauncherConnectivityStatus::Loading) => {
+            (t!("Connectivity.stats.running"), colors.text_secondary)
         }
-        LauncherConnectivityStatus::Error => status_badge(
-            colors.danger,
-            Hsla {
-                a: 0.15,
-                ..colors.danger
-            },
-            lucide_gpui::icon!(x),
-            t!("Connectivity.status.error"),
-        ),
+        Some(LauncherConnectivityStatus::Success) => {
+            let latency = item.and_then(|item| item.latency_ms).unwrap_or(0);
+            let color = if latency < 200 {
+                colors.stat_green_text
+            } else if latency < 600 {
+                colors.stat_orange_text
+            } else {
+                colors.danger
+            };
+            (SharedString::from(format!("{latency} ms")), color)
+        }
+        Some(LauncherConnectivityStatus::Error) => (t!("Connectivity.status.error"), colors.danger),
+        _ => (t!("Connectivity.stats.pending"), colors.text_secondary),
     };
-
-    div()
-        .w_full()
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.14,
-            ..colors.border
-        })
-        .bg(Hsla {
-            a: 0.72,
-            ..colors.surface
-        })
-        .px(px(12.))
-        .py(px(12.))
-        .flex()
-        .items_start()
-        .justify_between()
-        .gap(px(12.))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(5.))
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_primary)
-                        .child(service.name),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(colors.text_secondary)
-                        .truncate()
-                        .child(service.url),
-                ),
-        )
-        .child(badge)
-}
-
-fn stat_chip(
-    colors: &ThemeColors,
-    label: SharedString,
-    value: usize,
-    accent: Hsla,
-) -> impl IntoElement {
-    div()
-        .flex_grow()
-        .flex_basis(px(116.))
-        .min_w(px(100.))
-        .min_h(px(34.))
-        .px(px(8.))
-        .py(px(6.))
-        .rounded(px(crate::ui::theme::tokens::radius::FULL))
-        .border_1()
-        .border_color(Hsla { a: 0.12, ..accent })
-        .bg(Hsla { a: 0.12, ..accent })
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .text_size(px(11.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_secondary)
-                .truncate()
-                .child(label),
-        )
-        .child(
-            div()
-                .flex_none()
-                .min_w(px(18.))
-                .text_align(TextAlign::Right)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(accent)
-                .child(value.to_string()),
-        )
-}
-
-fn status_badge(
-    foreground: Hsla,
-    background: Hsla,
-    icon: &'static str,
-    body: impl IntoElement,
-) -> AnyElement {
-    div()
-        .min_w(px(92.))
-        .px(px(8.))
-        .py(px(6.))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .bg(background)
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .child(
-            div()
-                .w(px(16.))
-                .h(px(16.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    svg()
-                        .path(icon)
-                        .w(px(13.))
-                        .h(px(13.))
-                        .text_color(foreground),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(foreground)
-                .truncate()
-                .child(body),
-        )
-        .into_any_element()
-}
-
-fn pending_badge(foreground: Hsla, background: Hsla) -> AnyElement {
-    div()
-        .min_w(px(30.))
-        .px(px(10.))
-        .py(px(6.))
-        .rounded(px(crate::ui::theme::tokens::radius::FULL))
-        .bg(background)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(foreground)
-                .child("-"),
-        )
-        .into_any_element()
+    let loading = item.is_some_and(|item| item.status == LauncherConnectivityStatus::Loading);
+    let tooltip = item.and_then(|item| item.error.as_deref()).map_or_else(
+        || service.url.to_owned(),
+        |message| crate::utils::log_privacy::redact_log_text(message).into_owned(),
+    );
+    Tooltip::new(tooltip).attach(
+        h_stack()
+            .id(("launcher-connectivity-row", index))
+            .w_full()
+            .min_w(px(0.))
+            .min_h(px(52.))
+            .px(px(12.))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(colors.border)
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .text_size(px(13.))
+            .child(div().min_w(px(0.)).truncate().child(service.name))
+            .child(
+                h_stack()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_color(color)
+                    .when(loading, |state| state.child(loading_badge(colors)))
+                    .child(label),
+            ),
+    )
 }
 
 fn loading_badge(colors: &ThemeColors) -> AnyElement {
@@ -903,44 +466,4 @@ fn loading_dot_motion(duration: Duration) -> Animation {
             .direction(AnimationDirection::Alternate),
     )
     .with_property(AnimationProperty::opacity(0.28, 1.0))
-}
-
-fn icon_button(
-    colors: &ThemeColors,
-    id: &'static str,
-    icon: &'static str,
-    enabled: bool,
-    on_click: Rc<dyn Fn(&mut App)>,
-) -> Stateful<Div> {
-    let mut button = div()
-        .id(id)
-        .w(px(32.))
-        .h(px(32.))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .flex()
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(Hsla {
-            a: 0.22,
-            ..colors.border
-        })
-        .bg(colors.settings_card_bg)
-        .child(
-            svg()
-                .path(icon)
-                .w(px(16.))
-                .h(px(16.))
-                .text_color(colors.text_primary),
-        );
-
-    if enabled {
-        button = button
-            .cursor_pointer()
-            .on_click(move |_, _, cx| on_click(cx));
-    } else {
-        button = button.opacity(0.45);
-    }
-
-    button
 }

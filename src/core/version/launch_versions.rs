@@ -203,10 +203,7 @@ mod tests {
 
     #[test]
     fn folder_identity_normalizes_redundant_path_syntax() {
-        assert!(folder_matches(
-            "versions/./stable/",
-            "versions/stable"
-        ));
+        assert!(folder_matches("versions/./stable/", "versions/stable"));
     }
 
     #[cfg(target_os = "windows")]
@@ -221,10 +218,7 @@ mod tests {
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn folder_identity_preserves_case_on_unix() {
-        assert!(!folder_matches(
-            "versions/Stable",
-            "versions/stable"
-        ));
+        assert!(!folder_matches("versions/Stable", "versions/stable"));
     }
     fn named_version(folder: &str, name: &str, game_version: &str) -> LaunchVersionEntry {
         let mut entry = version(folder, game_version, 0);

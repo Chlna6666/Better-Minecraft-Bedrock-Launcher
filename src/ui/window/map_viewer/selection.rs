@@ -778,6 +778,12 @@ pub(super) fn existing_selection_target(
     bounds: SelectionScreenBounds,
     tolerance_px: f32,
 ) -> ExistingSelectionTarget {
+    // At low zoom the left/right (or top/bottom) hit bands must not
+    // overlap and swallow the whole selection. Keep a draggable middle.
+    let tolerance_px = tolerance_px
+        .min((bounds.right - bounds.left) * 0.25)
+        .min((bounds.bottom - bounds.top) * 0.25)
+        .max(0.0);
     let x = position.x / px(1.0);
     let y = position.y / px(1.0);
     if x < bounds.left - tolerance_px

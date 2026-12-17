@@ -1,6 +1,6 @@
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::theme::ThemeState;
-use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
+use crate::ui::theme::ThemeColors;
 use gpui::*;
 
 pub mod devtools;
@@ -65,12 +65,7 @@ impl Render for DebugView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = window.animation_time();
         let theme = cx.global::<ThemeState>();
-        let colors = lerp_theme_colors(
-            &LightColors::theme(),
-            &DarkColors::theme(),
-            theme.factor(now),
-            theme.accent,
-        );
+        let colors = theme.colors(now);
         let i18n = cx.global::<I18n>().clone();
         let copy = VisualDebugCopy::from_i18n(&i18n);
 
@@ -144,7 +139,7 @@ impl Render for DebugView {
                         })
                         .bg(Hsla {
                             a: 0.86,
-                            ..colors.settings_card_bg
+                            ..colors.surface
                         })
                         .p(px(10.))
                         .flex()
@@ -223,7 +218,7 @@ fn toggle(
         } else {
             Hsla {
                 a: 0.44,
-                ..colors.settings_field_bg
+                ..colors.paper
             }
         });
     track = if enabled {

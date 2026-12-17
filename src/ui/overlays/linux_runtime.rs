@@ -149,7 +149,7 @@ pub fn render(
     }
 
     let surface = modal::surface(
-        colors.settings_panel_bg,
+        colors.paper,
         colors.border,
         px(620.),
         px(480.),
@@ -342,6 +342,7 @@ fn install_progress(
                         .top(px(2.))
                         .bottom(px(2.))
                         .w(relative(0.34))
+                        .left(relative(-0.34))
                         .rounded_full()
                         .bg(linear_gradient(
                             90.0,
@@ -354,7 +355,7 @@ fn install_progress(
                             ),
                             linear_color_stop(colors.progress_fill, 1.0),
                         ))
-                        .with_animation(
+                        .with_visual_animation(
                             "linux-runtime-install-progress",
                             repeating_linear_motion(Duration::from_millis(1200)).with_property(
                                 AnimationProperty::relative_translation(
@@ -362,8 +363,8 @@ fn install_progress(
                                     point(1.40 / 0.34, 0.0),
                                 ),
                             ),
-                            |bar, _| bar.left(relative(-0.34)),
-                        ),
+                        )
+                        .expect("progress uses a presentation-only property"),
                 ),
         )
         .child(
@@ -387,7 +388,7 @@ fn info_row(
     let label = label.into();
     div()
         .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .bg(colors.settings_card_bg)
+        .bg(colors.surface)
         .border_1()
         .border_color(colors.border)
         .px(px(12.))

@@ -46,11 +46,12 @@ use itertools::Itertools;
 use parking_lot::RwLock;
 use slotmap::SlotMap;
 use smallvec::SmallVec;
+#[cfg(test)]
+use std::cmp;
 use std::{
     any::{Any, TypeId},
     borrow::Cow,
     cell::{Cell, RefCell},
-    cmp,
     fmt::{Debug, Display},
     hash::{Hash, Hasher},
     marker::PhantomData,
@@ -121,6 +122,7 @@ mod tab_stop;
 #[cfg(test)]
 mod tests;
 mod titlebar;
+mod tooltip;
 
 pub use content_mask::ContentMask;
 pub use debug_visualization::{DebugFrameOverlayMode, WindowDebugVisualization};
@@ -153,7 +155,7 @@ use frame_lifecycle::FrameCompletion;
 use frame_lifecycle::{FrameWatchdog, WindowFrameThrottle};
 pub use handle::{AnyWindowHandle, WindowHandle};
 pub(crate) use hitbox::{
-    CursorStyleRequest, HitTest, MouseListener, TooltipBounds, TooltipRequest,
+    CursorStyleRequest, HitTest, MouseListener, TooltipBounds, TooltipRequest, TooltipTrigger,
 };
 pub use hitbox::{Hitbox, HitboxBehavior, HitboxId, TooltipId, WindowControlArea};
 pub use id::WindowId;

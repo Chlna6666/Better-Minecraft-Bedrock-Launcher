@@ -1,284 +1,212 @@
 use super::*;
 
-pub(super) fn render_version_header(
-    colors: &ThemeColors,
+use crate::ui::components::{
+    button::{command, ghost_control},
+    icon::themed_icon,
+};
+
+pub(super) fn flat_action(
+    c: &ThemeColors,
+    id: impl Into<ElementId>,
+    primary: bool,
+) -> Stateful<Div> {
+    command(c, id, primary)
+        .rounded(px(10.))
+        .border_color(transparent_black())
+}
+
+pub(super) use crate::ui::components::icon::filled_play;
+
+// Leave room for a 44 px control and a gap above the divider.
+const INSTANCE_HEADER_HEIGHT: Pixels = px(54.);
+
+pub(super) fn version_header(
+    c: &ThemeColors,
     version: &ManagedVersionEntry,
-    state: &ManagePageState,
     cx: &mut Context<ManagePageView>,
 ) -> Div {
-    let _i18n = cx.global::<I18n>().clone();
-    let version_title = {
-        let display_name = version.display_name();
-        if display_name.as_ref().trim().is_empty() {
-            version.version.clone()
-        } else {
-            display_name
-        }
-    };
-    let version_type_label = if version.is_preview() {
+    let channel = if version.is_preview() {
         t!("common.preview")
     } else {
         t!("common.release")
     };
-    let version_type_color = if version.is_preview() {
-        colors.danger
-    } else {
-        colors.text_secondary
-    };
-    let version_meta = div()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .flex_shrink_0()
-        .child(subtle_badge(colors, version.version.clone()))
-        .child(
-            div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(version_type_color)
-                .child(version_type_label),
-        )
-        .children(
-            version
-                .mod_loaders
-                .iter()
-                .map(|loader| render_mod_loader_badge(colors, loader, false)),
-        );
-    let mut status_badges = div().flex().items_center().gap(px(8.)).flex_wrap();
-    let mut has_status_badges = false;
-
-    if state.version_config.enable_redirection {
-        has_status_badges = true;
-        status_badges = status_badges.child(tonal_badge(
-            colors,
-            t!("ManagePage.isolation"),
-            colors.stat_green_text,
-        ));
-    }
-    if state.version_config.editor_mode {
-        has_status_badges = true;
-        status_badges = status_badges.child(subtle_badge(colors, t!("ManagePage.editor_mode")));
-    }
-    if state.version_config.disable_mod_loading {
-        has_status_badges = true;
-        status_badges = status_badges.child(tonal_badge(
-            colors,
-            t!("ManagePage.mod_disabled"),
-            colors.danger,
-        ));
-    }
-
-    let mut header = div()
-        .flex_1()
+    let metadata = format!("{} · {channel}", version.subtitle());
+    h_stack()
+        .w_full()
         .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap(px(4.))
+        .h(INSTANCE_HEADER_HEIGHT)
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .border_b_1()
+        .border_color(c.border)
         .child(
-            div()
-                .flex()
-                .items_center()
+            labelled_compact_icon_button(
+                c,
+                "library-back",
+                lucide_gpui::icon!(chevron_left),
+                t!("common.back"),
+            )
+            .w(px(29.))
+            .h(px(34.))
+            .rounded_full()
+            .on_click(cx.listener(|this, _, _, cx| {
+                let return_home = cx.update_global(|state: &mut ManagePageState, _| {
+                    std::mem::take(&mut state.enter_from_home)
+                });
+                this.set_tab(ManageTab::Overview, cx);
+                if return_home {
+                    crate::ui::navigation::set_route(cx, AppRoute::Home);
+                }
+            })),
+        )
+        .child(
+            ghost_control(c, "library-select-instance")
                 .min_w(px(0.))
-                .w_full()
-                .gap(px(8.))
+                .max_w(relative(0.60))
+                .h(px(44.))
+                .px(px(8.))
+                .rounded(px(12.))
+                .gap(px(10.))
+                .flex_shrink()
+                .child(crate::ui::components::instance::art(
+                    version,
+                    px(32.),
+                    px(7.),
+                ))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
+                    v_stack()
+                        .min_w(px(0.))
+                        .gap(px(1.))
                         .child(
                             div()
-                                .text_size(px(20.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(colors.text_primary)
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(version_title),
+                                .truncate()
+                                .text_size(px(17.))
+                                .line_height(px(20.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(version.display_name()),
                         )
                         .child(
-                            toolbar_glyph_button(
-                                "manage-rename-version-btn",
-                                lucide_gpui::icon!(file_pen_line),
-                                colors,
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_rename_version_dialog(window, cx);
-                                }),
-                            ),
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .line_height(px(15.))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(c.text_secondary)
+                                .child(metadata),
                         ),
                 )
-                .child(version_meta)
-                .when(has_status_badges, |this| this.child(status_badges)),
-        );
-
-    if let Some(error) = state.version_config_error.clone() {
-        header = header.child(
-            div()
-                .text_size(px(12.))
-                .text_color(colors.danger)
-                .child(error),
-        );
-    }
-
-    header
-}
-
-pub(super) fn render_mod_loader_badge(
-    colors: &ThemeColors,
-    loader: &ManagedModLoader,
-    compact: bool,
-) -> Div {
-    div()
-        .min_w(px(0.))
-        .max_w(px(if compact { 118. } else { 180. }))
-        .px(px(if compact { 5. } else { 8. }))
-        .py(px(if compact { 1. } else { 3. }))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .bg(Hsla {
-            a: 0.12,
-            ..colors.accent
-        })
-        .text_size(px(if compact { 9. } else { 11. }))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(colors.accent)
-        .overflow_hidden()
-        .text_ellipsis()
-        .child(SharedString::from(format!(
-            "{} {}",
-            loader.name, loader.version
-        )))
+                .child(themed_icon(
+                    lucide_gpui::icon!(chevron_down),
+                    14.,
+                    c.text_secondary,
+                ).flex_none())
+                .on_click(|event, _, cx| {
+                    if event.standard_click() {
+                        crate::ui::main_window::show_launcher(cx);
+                    }
+                }),
+        )
+        .child(div().flex_1().min_w(px(0.)))
+        .child(
+            h_stack()
+                .items_center()
+                .gap(px(6.))
+                .flex_none()
+                .child(
+                    labelled_compact_icon_button(
+                        c,
+                        "manage-instance-directory",
+                        lucide_gpui::icon!(folder_open),
+                        t!("Library.open"),
+                    )
+                    .size(px(36.))
+                    .rounded_full()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(entry) = cx.global::<ManagePageState>().selected() {
+                            this.instance_menu = Some(InstanceMenu::Locations(entry.path.clone()));
+                            cx.notify();
+                        }
+                    })),
+                )
+                .child(
+                    labelled_compact_icon_button(
+                        c,
+                        "instance-menu",
+                        lucide_gpui::icon!(ellipsis),
+                        t!("Library.more"),
+                    )
+                    .size(px(36.))
+                    .rounded_full()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(entry) = cx.global::<ManagePageState>().selected() {
+                            this.instance_menu = Some(InstanceMenu::Actions(entry.path.clone()));
+                            cx.notify();
+                        }
+                    })),
+                )
+                .child(
+                    flat_action(c, "manage-launch-version", false)
+                        .h(px(34.))
+                        .px(px(15.))
+                        .gap(px(8.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(filled_play(15., c.text_primary))
+                        .child(t!("Sidebar.launch"))
+                        .on_click(cx.listener(|this, _, _, cx| this.launch_selected_version(cx))),
+                ),
+        )
 }
 
 pub(super) fn render_tab_bar(
-    colors: &ThemeColors,
+    c: &ThemeColors,
     state: &ManagePageState,
     cx: &mut Context<ManagePageView>,
-) -> AnyElement {
-    let view_handle = cx.entity().downgrade();
-    let _i18n = cx.global::<I18n>().clone();
-
-    let mut tabs = vec![
-        TabItem::new(
-            "manage-tab-statistics",
-            t!("ManagePage.tabs.statistics"),
-            state.tab == ManageTab::Statistics,
-            {
-                let view_handle = view_handle.clone();
-                move |_window, cx| {
-                    let _ = view_handle.update(cx, |this, cx| {
-                        this.set_tab(ManageTab::Statistics, cx);
-                    });
-                }
-            },
-        )
-        .icon(lucide_gpui::icon!(activity)),
-    ];
-    tabs.extend(vec![
-        TabItem::new(
-            "manage-tab-mod",
-            t!("ManagePage.tabs.mods"),
-            state.tab == ManageTab::Mod,
-            {
-                let view_handle = view_handle.clone();
-                move |_window, cx| {
-                    let _ = view_handle.update(cx, |this, cx| {
-                        this.set_tab(ManageTab::Mod, cx);
-                    });
-                }
-            },
-        )
-        .icon(lucide_gpui::icon!(layers)),
-        TabItem::new(
-            "manage-tab-pack",
-            t!("ManagePage.tabs.resource"),
-            state.tab == ManageTab::ResourcePack,
-            {
-                let view_handle = view_handle.clone();
-                move |_window, cx| {
-                    let _ = view_handle.update(cx, |this, cx| {
-                        this.set_tab(ManageTab::ResourcePack, cx);
-                    });
-                }
-            },
-        )
-        .icon(lucide_gpui::icon!(package)),
-        TabItem::new(
-            "manage-tab-skin-pack",
-            t!("ManagePage.tabs.skins"),
-            state.tab == ManageTab::SkinPack,
-            {
-                let view_handle = view_handle.clone();
-                move |_window, cx| {
-                    let _ = view_handle.update(cx, |this, cx| {
-                        this.set_tab(ManageTab::SkinPack, cx);
-                    });
-                }
-            },
-        )
-        .icon(lucide_gpui::icon!(user)),
-        TabItem::new(
-            "manage-tab-map",
-            t!("ManagePage.tabs.maps"),
-            state.tab == ManageTab::Map,
-            {
-                let view_handle = view_handle.clone();
-                move |_window, cx| {
-                    let _ = view_handle.update(cx, |this, cx| {
-                        this.set_tab(ManageTab::Map, cx);
-                    });
-                }
-            },
-        )
-        .icon(lucide_gpui::icon!(map)),
-        TabItem::new(
-            "manage-tab-screenshot",
-            t!("ManagePage.tabs.screenshots"),
-            state.tab == ManageTab::Screenshot,
-            {
-                let view_handle = view_handle.clone();
-                move |_window, cx| {
-                    let _ = view_handle.update(cx, |this, cx| {
-                        this.set_tab(ManageTab::Screenshot, cx);
-                    });
-                }
-            },
-        )
-        .icon(lucide_gpui::icon!(image)),
-        TabItem::new(
-            "manage-tab-server",
-            t!("ManagePage.tabs.servers"),
-            state.tab == ManageTab::Server,
-            move |_window, cx| {
-                let _ = view_handle.update(cx, |this, cx| {
-                    this.set_tab(ManageTab::Server, cx);
-                });
-            },
-        )
-        .icon(lucide_gpui::icon!(server)),
-    ]);
-    if state.version_config.enable_cosmetics {
-        let view_handle = cx.entity().downgrade();
-        tabs.insert(
-            4,
+) -> Tabs {
+    use ManageTab::*;
+    let tabs = [
+        (Overview, t!("Dock.instances")),
+        (Map, t!("ManagePage.tabs.maps")),
+        (Mod, t!("ManagePage.tabs.mods")),
+        (ResourcePack, t!("ManagePage.tabs.resource")),
+        (SkinPack, t!("ManagePage.tabs.skins")),
+        (Cape, t!("ManagePage.tabs.capes")),
+        (Server, t!("ManagePage.tabs.servers")),
+        (Screenshot, t!("ManagePage.tabs.screenshots")),
+        (Statistics, t!("ManagePage.tabs.statistics")),
+        (VersionSettings, t!("ManagePage.tabs.instance_settings")),
+    ]
+    .into_iter()
+    .filter(|(tab, _)| *tab != Cape || state.version_config.enable_cosmetics)
+    .collect::<Vec<_>>();
+    let items = tabs
+        .into_iter()
+        .map(|(tab, label)| {
+            let view = cx.entity().downgrade();
             TabItem::new(
-                "manage-tab-cape",
-                t!("ManagePage.tabs.capes"),
-                state.tab == ManageTab::Cape,
-                move |_window, cx| {
-                    let _ = view_handle.update(cx, |this, cx| {
-                        this.set_tab(ManageTab::Cape, cx);
-                    });
+                format!("instance-{}", tab.index()),
+                label,
+                state.tab == tab,
+                move |_, cx| {
+                    let _ = view.update(cx, |view, cx| view.set_tab(tab, cx));
                 },
             )
-            .icon(lucide_gpui::icon!(wind)),
-        );
+            .guide_target((tab == Overview).then_some(crate::ui::onboarding::targets::Target::LibraryInstances))
+        })
+        .collect();
+    Tabs::new("instance-tabs", &c.system_actions(), items)
+        .section_tabs()
+        .library_section_spacing()
+        .interruptible_indicator()
+}
+
+pub(super) fn library_segmented_colors(c: &ThemeColors) -> ThemeColors {
+    // These filters are one grouped control, not independent accent buttons.
+    ThemeColors {
+        paper: c.surface,
+        accent_wash: c.paper,
+        ..*c
     }
-    UnderlineTabs::new("manage-primary-tabs", colors, tabs)
-        .gap(px(4.))
-        .item_width(px(68.))
-        .into_any_element()
 }
 
 pub(super) fn render_pack_subtype_switch(
@@ -287,15 +215,14 @@ pub(super) fn render_pack_subtype_switch(
     cx: &mut Context<ManagePageView>,
 ) -> AnyElement {
     let view_handle = cx.entity().downgrade();
-    let _i18n = cx.global::<I18n>().clone();
 
-    AnimatedSegmentTabs::new(
+    Tabs::new(
         "manage-pack-subtype-tabs",
-        colors,
+        &library_segmented_colors(colors),
         vec![
             TabItem::new(
                 "manage-pack-resource",
-                t!("AssetManager.pack_resource_short"),
+                t!("Import.resourcePacks"),
                 state.pack_subtype == ManagePackSubtype::Resource,
                 {
                     let view_handle = view_handle.clone();
@@ -305,51 +232,44 @@ pub(super) fn render_pack_subtype_switch(
                         });
                     }
                 },
-            )
-            .icon(lucide_gpui::icon!(package)),
+            ),
             TabItem::new(
                 "manage-pack-behavior",
-                t!("AssetManager.pack_behavior_short"),
+                t!("Import.behaviorPacks"),
                 state.pack_subtype == ManagePackSubtype::Behavior,
                 move |_window, cx| {
                     let _ = view_handle.update(cx, |this, cx| {
                         this.set_pack_subtype(ManagePackSubtype::Behavior, cx);
                     });
                 },
-            )
-            .icon(lucide_gpui::icon!(layers)),
+            ),
         ],
     )
-    .height(px(28.))
-    .item_width(px(96.))
-    .without_indicator_shadow()
+    .height(px(36.))
+    .item_width(px(63.))
+    .reference_segment()
+    .embedded()
     .into_any_element()
 }
 
 pub(super) fn render_toolbar_search_input(
     input: &Entity<InputState>,
     colors: &ThemeColors,
+    cx: &App,
 ) -> AnyElement {
-    let dark_mode = colors.bg.l < 0.5;
-    let shell_background = colors.settings_field_bg;
-    let shell_border = Hsla {
-        a: if dark_mode { 0.24 } else { 0.14 },
-        ..colors.accent
-    };
-    let icon_color = Hsla {
-        a: if dark_mode { 0.72 } else { 0.86 },
-        ..colors.text_muted
-    };
+    let focus = input.read(cx).focus_handle(cx);
+    let ring = colors.system_actions().accent_text;
     div()
-        .id("manage-search-input-wrapper")
+        .id("library-search-surface")
         .w_full()
-        .min_w(px(0.))
-        .h(px(32.))
-        .px(px(10.))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
+        .h(px(39.))
+        .px(px(11.))
+        .rounded(px(10.))
         .border_1()
-        .border_color(shell_border)
-        .bg(shell_background)
+        .border_color(colors.border)
+        .bg(colors.canvas_field)
+        .track_focus(&focus)
+        .focus(move |field| field.border_color(ring))
         .child(
             Input::new(input)
                 .with_size(InputSize::Small)
@@ -360,22 +280,10 @@ pub(super) fn render_toolbar_search_input(
                 .h_full()
                 .w_full()
                 .prefix(
-                    svg()
-                        .path(lucide_gpui::icon!(search))
-                        .w(px(13.))
-                        .h(px(13.))
-                        .text_color(icon_color),
+                    themed_icon(lucide_gpui::icon!(search), 15., colors.text_secondary).mr(px(4.)),
                 ),
         )
         .into_any_element()
-}
-
-pub(super) fn gdk_user_label(user: &ManageGdkUser) -> SharedString {
-    if user.folder_name.as_ref().eq_ignore_ascii_case("shared") {
-        SharedString::from("Shared")
-    } else {
-        user.folder_name.clone()
-    }
 }
 
 pub(super) fn render_gdk_dropdown(
@@ -383,264 +291,253 @@ pub(super) fn render_gdk_dropdown(
     state: &ManagePageState,
     cx: &mut Context<ManagePageView>,
 ) -> AnyElement {
-    let _i18n = cx.global::<I18n>().clone();
-    let options: Vec<_> = state
-        .gdk_users
-        .iter()
-        .map(gdk_user_label)
-        .map(DropdownOption::from)
-        .collect();
-
-    let selected_index = state
-        .selected_gdk_user
-        .as_ref()
-        .and_then(|selected| {
-            state
-                .gdk_users
-                .iter()
-                .position(|user| user.folder_name == *selected)
-        })
-        .or_else(|| {
-            preferred_gdk_user(&state.gdk_users, state.tab).and_then(|selected| {
-                state
-                    .gdk_users
-                    .iter()
-                    .position(|user| user.folder_name == selected)
-            })
-        })
-        .unwrap_or(0);
-
-    let label = options
-        .get(selected_index)
-        .map(|option| option.label.clone())
-        .unwrap_or_else(|| t!("ManagePage.user_directory"));
-
-    Dropdown::with_trigger(
-        SharedString::from("manage-gdk-user-dropdown"),
-        colors,
-        px(128.),
-        px(34.),
-        label,
-        options,
-        selected_index,
-        !state.gdk_users_loading,
-        |colors, _width, _height, enabled, motion, label| {
-            div()
-                .size_full()
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .text_size(px(12.))
-                        .text_color(if enabled {
-                            colors.text_primary
-                        } else {
-                            colors.text_muted
-                        })
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(label.clone()),
-                )
-                .child(
-                    motion.chevron(
-                        svg()
-                            .path(lucide_gpui::icon!(chevron_down))
-                            .w(px(14.))
-                            .h(px(14.))
-                            .opacity(if enabled { 0.75 } else { 0.35 })
-                            .text_color(colors.text_secondary),
-                    ),
-                )
-                .into_any_element()
-        },
-        {
-            let users = state.gdk_users.clone();
-            move |index, _window, cx| {
-                let selected = users.get(index).map(|user| user.folder_name.clone());
-                cx.update_global(|state: &mut ManagePageState, _cx| {
-                    if state.selected_gdk_user == selected {
-                        return;
-                    }
-                    state.selected_gdk_user = selected.clone();
-                });
-            }
+    let names = crate::ui::components::gdk_player::index(cx);
+    let rows = state.gdk_users.iter().map(|user| crate::ui::components::gdk_player::directory(
+        names, user.folder_name.as_ref(), user.directory_evidence,
+    )).collect();
+    let preferred = if state.selected_gdk_user.as_ref().is_some_and(|selected| {
+        state.gdk_users.iter().any(|user| user.folder_name == *selected)
+    }) {
+        state.selected_gdk_user.clone()
+    } else {
+        preferred_gdk_user(&state.gdk_users, state.tab)
+    };
+    let view = cx.entity().downgrade();
+    crate::ui::components::gdk_player::picker(
+        colors, px(204.), rows, preferred.as_deref(), !state.gdk_users_loading,
+        move |cx| { let _ = view.update(cx, |view, cx| view.recheck_player_directories(cx)); },
+        |folder, cx| {
+            cx.update_global(|state: &mut ManagePageState, _cx| {
+                if state.selected_gdk_user.as_ref() != Some(&folder)
+                    && state.gdk_users.iter().any(|user| user.folder_name == folder)
+                {
+                    state.selected_gdk_user = Some(folder);
+                    state.selected_asset_keys.clear();
+                    state.asset_selection_mode = false;
+                }
+            });
         },
     )
-    .into_any_element()
 }
 
 pub(super) fn should_render_gdk_dropdown(
     state: &ManagePageState,
     version: &ManagedVersionEntry,
 ) -> bool {
-    is_gdk_user_scoped_tab(state.tab) && version.is_gdk() && state.gdk_users.len() > 1
+    is_gdk_user_scoped_tab(state.tab) && version.is_gdk()
 }
 
-pub(super) fn render_sort_controls(
-    colors: &ThemeColors,
-    state: &ManagePageState,
-    cx: &mut Context<ManagePageView>,
-) -> AnyElement {
-    let render_sort_button = |id: &'static str,
-                              key: ManageAssetSortKey,
-                              icon_path: &'static str,
-                              cx: &mut Context<ManagePageView>| {
-        let is_active = state.asset_sort_key == key;
-        div()
-            .id(id)
-            .w(px(28.))
-            .h(px(28.))
-            .rounded(px(crate::ui::theme::tokens::radius::MD))
-            .flex()
-            .items_center()
-            .justify_center()
-            .border_1()
-            .border_color(if is_active {
-                colors.accent
-            } else {
-                colors.border
-            })
-            .bg(if is_active {
-                Hsla {
-                    a: 0.10,
-                    ..colors.accent
-                }
-            } else {
-                colors.surface
-            })
-            .cursor_pointer()
-            .child(
-                svg()
-                    .path(icon_path)
-                    .w(px(14.))
-                    .h(px(14.))
-                    .text_color(if is_active {
-                        colors.accent
-                    } else {
-                        colors.text_secondary
-                    }),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.set_asset_sort(key, cx);
-                }),
-            )
+fn sort_control(c: &ThemeColors, state: &ManagePageState, cx: &mut Context<ManagePageView>) -> Div {
+    use ManageAssetSortKey::{Date, Name, Size};
+    let options = [
+        (Name, false, t!("Library.name_asc")),
+        (Name, true, t!("Library.name_desc")),
+        (Date, true, t!("Library.date_desc")),
+        (Date, false, t!("Library.date_asc")),
+        (Size, true, t!("Library.size_desc")),
+        (Size, false, t!("Library.size_asc")),
+    ];
+    let selected = options
+        .iter()
+        .position(|(key, desc, _)| *key == state.asset_sort_key && *desc == state.asset_sort_desc)
+        .unwrap_or(0);
+    let weak = cx.entity().downgrade();
+    let control_colors = ThemeColors {
+        border: transparent_black(),
+        ..*c
     };
-
-    div()
-        .flex()
-        .gap(px(6.))
-        .child(render_sort_button(
-            "manage-sort-name",
-            ManageAssetSortKey::Name,
-            lucide_gpui::icon!(file_text),
-            cx,
-        ))
-        .child(render_sort_button(
-            "manage-sort-date",
-            ManageAssetSortKey::Date,
-            lucide_gpui::icon!(calendar),
-            cx,
-        ))
-        .child(render_sort_button(
-            "manage-sort-size",
-            ManageAssetSortKey::Size,
-            lucide_gpui::icon!(box),
-            cx,
-        ))
-        .into_any_element()
+    let select = Dropdown::new(
+        "manage-sort",
+        &control_colors,
+        px(130.),
+        options[selected].2.clone(),
+        options
+            .iter()
+            .map(|(_, _, label)| DropdownOption::from(label.clone()))
+            .collect(),
+        selected,
+        true,
+        move |i, _, cx| {
+            let Some((key, desc, _)) = options.get(i) else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                cx.update_global(|s: &mut ManagePageState, _| {
+                    s.asset_sort_key = *key;
+                    s.asset_sort_desc = *desc;
+                });
+                this.reset_asset_list_view();
+                cx.notify();
+            });
+        },
+    )
+    .with_height(px(36.))
+    .rounded(px(10.))
+    .align_menu_end();
+    h_stack().items_center().flex_none().child(select)
 }
 
 pub(super) fn render_active_toolbar_actions(
-    colors: &ThemeColors,
+    c: &ThemeColors,
     state: &ManagePageState,
-    instance_path: &SharedString,
-    mod_update_busy: bool,
     cx: &mut Context<ManagePageView>,
-) -> Vec<AnyElement> {
+) -> Div {
+    let row = h_stack().flex_none().items_center().gap(px(6.));
+    let button = |id: &'static str, label: SharedString| {
+        flat_action(c, id, false)
+            .h(px(36.))
+            .px(px(12.))
+            .child(label)
+    };
+    let selection_control = |id, cx: &mut Context<ManagePageView>| {
+        button(id, if state.asset_selection_mode { t!("ManagePage.finish_mod_selection") }
+            else { t!("ManagePage.select_mods") })
+            .on_click(cx.listener(|_, _, _, cx| {
+                cx.update_global(|state: &mut ManagePageState, _| {
+                    state.asset_selection_mode = !state.asset_selection_mode;
+                    state.selected_asset_keys.clear();
+                });
+                cx.notify();
+            }))
+    };
     match state.tab {
-        ManageTab::Statistics => Vec::new(),
-        ManageTab::Mod
-        | ManageTab::ResourcePack
-        | ManageTab::SkinPack
-        | ManageTab::Cape
-        | ManageTab::Map => {
-            let mut actions = vec![
-                render_sort_controls(colors, state, cx),
-                if state.selected_asset_keys.is_empty() {
-                    toolbar_glyph_button(
-                        "manage-import-assets",
-                        lucide_gpui::icon!(file_up),
-                        colors,
+        ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings => row,
+        ManageTab::Mod => row
+            .child(selection_control("manage-select-mods", cx))
+            .child(
+                flat_action(c, "manage-import-mods", false)
+                    .child(themed_icon(lucide_gpui::icon!(upload), 15., c.text_primary))
+                    .child(t!("Library.import_asset"))
+                    .on_click(cx.listener(|this, _, w, cx| this.import_assets(w, cx))),
+            ),
+        ManageTab::ResourcePack | ManageTab::Map => row
+            .child(sort_control(c, state, cx))
+            .child(selection_control(
+                if state.tab == ManageTab::Map { "manage-select-maps" } else { "manage-select-packs" },
+                cx,
+            ))
+            .child(if state.asset_selection_mode {
+                flat_action(c, "manage-delete-selected-assets", false)
+                    .h(px(36.)).px(px(12.))
+                    .text_color(c.danger)
+                    .child(themed_icon(lucide_gpui::icon!(trash_2), 15., c.danger))
+                    .child(t!("AssetManager.delete_selected"))
+                    .tab_stop(!state.selected_asset_keys.is_empty())
+                    .opacity(if state.selected_asset_keys.is_empty() { 0.52 } else { 1. })
+                    .when(!state.selected_asset_keys.is_empty(), |button| {
+                        button.on_click(cx.listener(|this, _, _, cx| this.request_delete_selected_assets(cx)))
+                    })
+            } else {
+                flat_action(c, "manage-import-assets", false)
+                    .child(themed_icon(lucide_gpui::icon!(upload), 15., c.text_secondary))
+                    .child(t!("Library.import_asset"))
+                    .on_click(cx.listener(|this, _, w, cx| this.import_assets(w, cx)))
+            }),
+        ManageTab::SkinPack | ManageTab::Cape => row
+            .child(sort_control(c, state, cx))
+            .child(if state.selected_asset_keys.is_empty() {
+                flat_action(c, "manage-import-assets", false)
+                    .child(themed_icon(
+                        lucide_gpui::icon!(upload),
+                        15.,
+                        c.text_secondary,
+                    ))
+                    .child(t!("Library.import_asset"))
+                    .on_click(cx.listener(|this, _, w, cx| this.import_assets(w, cx)))
+            } else {
+                button("manage-delete-assets", t!("common.delete"))
+                    .text_color(c.danger)
+                    .on_click(cx.listener(|this, _, _, cx| this.request_delete_selected_assets(cx)))
+            }),
+        ManageTab::Screenshot => row
+            .when(state.screenshots_error.is_some(), |row| row.child(
+                button("manage-retry-screenshots", t!("common.refresh"))
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_screenshots(cx))),
+            ))
+            .child(selection_control("manage-select-screenshots", cx))
+            .child(if state.asset_selection_mode {
+                let enabled = !state.selected_asset_keys.is_empty() && !state.screenshots_loading;
+                flat_action(c, "manage-delete-selected-screenshots", false)
+                    .h(px(36.)).px(px(12.)).text_color(c.danger)
+                    .child(themed_icon(lucide_gpui::icon!(trash_2), 15., c.danger))
+                    .child(t!("AssetManager.delete_selected"))
+                    .tab_stop(enabled).when(!enabled, |button| button.opacity(0.52))
+                    .when(enabled, |button| button.on_click(cx.listener(|this, _, _, cx| {
+                        this.request_delete_selected_screenshots(cx);
+                    })))
+            } else {
+                flat_action(c, "manage-screenshot-directory", false)
+                .child(themed_icon(lucide_gpui::icon!(folder_open), 15., c.text_primary))
+                .child(t!("ManagePage.screenshot_directory"))
+                .on_click(cx.listener(|this, _, _, cx| this.open_screenshots_directory(cx)))
+            }),
+
+        ManageTab::Server => row
+            .child(
+                crate::ui::components::tooltip::Tooltip::new(t!("common.refresh")).attach(
+                    crate::ui::components::button::icon_action_with_hover(
+                        c, "manage-refresh-servers", lucide_gpui::icon!(refresh_cw),
+                        Some(c.surface_hover),
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.import_assets(window, cx);
-                        }),
-                    )
-                    .into_any_element()
-                } else {
-                    toolbar_glyph_button(
-                        "manage-delete-assets",
-                        lucide_gpui::icon!(trash_2),
-                        colors,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.request_delete_selected_assets(cx);
-                        }),
-                    )
-                    .into_any_element()
-                },
-            ];
-            if state.tab == ManageTab::Mod {
-                actions.insert(0, mod_updates::toolbar_button(colors, instance_path, mod_update_busy, cx));
-            }
-            actions
-        }
-        ManageTab::Screenshot => vec![
-            toolbar_glyph_button(
-                "manage-refresh-screenshots",
-                lucide_gpui::icon!(refresh_cw),
-                colors,
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_servers(cx))),
+                ),
             )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.refresh_screenshots(cx);
-                }),
-            )
-            .into_any_element(),
-        ],
-        ManageTab::Server => vec![
-            toolbar_glyph_button(
-                "manage-refresh-servers",
-                lucide_gpui::icon!(refresh_cw),
-                colors,
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.refresh_servers(cx);
-                }),
-            )
-            .into_any_element(),
-            toolbar_glyph_button("manage-add-server", lucide_gpui::icon!(plus), colors)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        this.open_add_server_dialog(window, cx);
-                    }),
-                )
-                .into_any_element(),
-        ],
+            .child(
+                flat_action(c, "manage-add-server", false)
+                    .child(themed_icon(lucide_gpui::icon!(plus), 15., c.text_primary))
+                    .child(t!("ManagePage.server_add"))
+                    .on_click(cx.listener(|this, _, w, cx| this.open_add_server_dialog(w, cx))),
+            ),
     }
+}
+
+pub(super) fn asset_selection_mark(c: &ThemeColors, selected: bool) -> Div {
+    center().size(px(18.)).flex_none().rounded(px(4.)).border_1()
+        .border_color(if selected { c.accent } else { c.border })
+        .when(selected, |check| check.bg(c.accent_wash)
+            .child(themed_icon(lucide_gpui::icon!(check), 11., c.accent_text)))
+}
+
+pub(super) fn render_mod_batch_actions(
+    c: &ThemeColors,
+    state: &ManagePageState,
+    cx: &mut Context<ManagePageView>,
+) -> Div {
+    let count = state.selected_asset_keys.len().to_string();
+    h_stack()
+        .flex_none()
+        .min_h(px(36.))
+        .px(px(9.))
+        .gap(px(8.))
+        .items_center()
+        .rounded(px(7.))
+        .bg(c.surface)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(t!("ManagePage.mod_selection_count", count = &count)),
+        )
+        .child(
+            ghost_button(
+                c,
+                "clear-mod-selection",
+                t!("ManagePage.mod_clear_selection"),
+            )
+            .h(px(30.))
+            .on_click(|_, _, cx| {
+                cx.update_global(|state: &mut ManagePageState, _| {
+                    state.selected_asset_keys.clear()
+                });
+            }),
+        )
+        .child(
+            ghost_button(c, "delete-selected-mods", t!("common.delete"))
+                .h(px(30.))
+                .text_color(c.danger)
+                .on_click(cx.listener(|this, _, _, cx| this.request_delete_selected_assets(cx))),
+        )
 }

@@ -1,11 +1,10 @@
 use super::*;
-use crate::ui::state::navigation::NavState;
 
 impl MainWindowView {
     fn sync_route_navigation(&mut self, route: &RouteTarget, cx: &mut Context<Self>) {
         let index = route.visual_index(cx);
-        cx.update_global(|nav: &mut NavState, _cx| {
-            nav.confirm_route(index);
+        cx.update_global(|nav: &mut AppChromeState, _cx| {
+            nav.navigate(index);
         });
     }
 
@@ -31,6 +30,19 @@ impl MainWindowView {
             );
         }
 
+        if previous_route == Some(&RouteTarget::Diagnostics) && *route != RouteTarget::Diagnostics {
+            crate::ui::views::settings::close_diagnostics_tools(cx);
+        }
+
+        if matches!(previous_route, Some(RouteTarget::Diagnostics | RouteTarget::Tools)) {
+            crate::ui::views::tools::close_console(cx);
+            if cx.global::<crate::ui::state::diagnostics::DiagnosticsState>().tools_console_logs_here {
+                cx.update_global(|state: &mut crate::ui::state::diagnostics::DiagnosticsState, _| {
+                    state.tools_console_logs_here = false;
+                });
+                crate::ui::views::settings::close_diagnostics_tools(cx);
+            }
+        }
         let window_id = self.window_id;
         cx.update_global(
             |state: &mut crate::ui::components::dropdown::DropdownOverlayState, _cx| {
@@ -47,6 +59,9 @@ impl MainWindowView {
     }
 
     fn on_route_changed_bootstrap(&mut self, route: &RouteTarget, cx: &mut Context<Self>) {
+        if *route == RouteTarget::Diagnostics {
+            self.ensure_settings_loaded(cx);
+        }
         let RouteTarget::Builtin(route) = route else {
             return;
         };

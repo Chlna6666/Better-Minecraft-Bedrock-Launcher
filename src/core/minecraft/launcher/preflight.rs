@@ -39,12 +39,23 @@ pub fn detect_platform(kind: &str) -> LaunchPlatform {
 }
 
 pub fn check_prerequisites(kind: &str, package_folder: &str) -> LaunchPrerequisiteCheck {
+    check(kind, package_folder, compute_missing_uwp_dependencies())
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn inspect_prerequisites(kind: &str, package_folder: &str) -> anyhow::Result<LaunchPrerequisiteCheck> {
+    anyhow::ensure!(std::path::Path::new(package_folder).is_dir(), "Instance directory no longer exists");
+    let dependencies = crate::utils::mc_dependency::inspect_uwp_dependencies()?;
+    Ok(check(kind, package_folder, dependencies))
+}
+
+fn check(kind: &str, package_folder: &str, missing_uwp_dependencies: Vec<MissingUwpDependency>) -> LaunchPrerequisiteCheck {
     let platform = detect_platform(kind);
     let check = match platform {
         LaunchPlatform::Uwp => LaunchPrerequisiteCheck {
             platform,
             developer_mode_required: !developer_mode::is_enabled(),
-            missing_uwp_dependencies: compute_missing_uwp_dependencies(),
+            missing_uwp_dependencies,
             game_input_plan: None,
             windows_app_sdk_plan: None,
         },
@@ -54,7 +65,7 @@ pub fn check_prerequisites(kind: &str, package_folder: &str) -> LaunchPrerequisi
             // GDK packages still load shared Microsoft Store/UWP runtimes such as
             // VCLibs and Gaming Services. Check the same registered packages before
             // launch instead of waiting for Minecraft to fail with a missing DLL.
-            missing_uwp_dependencies: compute_missing_uwp_dependencies(),
+            missing_uwp_dependencies,
             game_input_plan: plan_game_input_install(package_folder),
             windows_app_sdk_plan: windows_app_sdk::plan_install(package_folder),
         },

@@ -16,31 +16,7 @@ pub(crate) fn task_text_secondary(colors: &ThemeColors) -> Hsla {
     colors.text_secondary
 }
 
-pub(crate) fn task_text_tertiary(colors: &ThemeColors) -> Hsla {
-    colors.text_muted
-}
-
-pub(crate) fn task_border_color(colors: &ThemeColors) -> Hsla {
-    colors.border
-}
-
-pub(crate) fn task_card_bg(colors: &ThemeColors) -> Hsla {
-    colors.surface
-}
-
-pub(crate) fn task_card_hover_bg(colors: &ThemeColors) -> Hsla {
-    colors.surface_hover
-}
-
-pub(crate) fn task_warning_color(colors: &ThemeColors) -> Hsla {
-    colors.danger
-}
-
-pub(crate) fn task_visual_kind(stage: &str, status: &str) -> TaskVisualKind {
-    if status == "completed" {
-        return TaskVisualKind::Extract;
-    }
-
+pub(crate) fn task_visual_kind(stage: &str) -> TaskVisualKind {
     if matches!(
         stage,
         "downloading"
@@ -77,29 +53,33 @@ pub(crate) fn task_visual_icon(kind: TaskVisualKind) -> &'static str {
     }
 }
 
-pub(crate) fn task_visual_accent(kind: TaskVisualKind, colors: &ThemeColors) -> Hsla {
-    match kind {
-        TaskVisualKind::Download => colors.accent,
-        TaskVisualKind::Install => colors.stat_orange_text,
-        TaskVisualKind::Extract => colors.stat_green_text,
+pub(crate) fn task_status_accent(
+    status: &str,
+    _kind: TaskVisualKind,
+    colors: &ThemeColors,
+) -> Hsla {
+    if status == "error" {
+        colors.danger
+    } else {
+        colors.accent
     }
 }
 
-pub(crate) fn task_status_accent(status: &str, kind: TaskVisualKind, colors: &ThemeColors) -> Hsla {
-    match status {
-        "queued" => colors.text_muted,
-        "pausing" => colors.stat_orange_text,
-        "paused" => colors.stat_orange_text,
-        "cancelling" | "error" => colors.danger,
-        "completed" => colors.stat_green_text,
-        _ => task_visual_accent(kind, colors),
-    }
+pub(crate) fn task_tile(kind: TaskVisualKind, colors: &ThemeColors) -> Div {
+    center()
+        .flex_none()
+        .size(px(46.))
+        .rounded(px(13.))
+        .bg(colors.accent.alpha(0.11))
+        .child(themed_icon(task_visual_icon(kind), 22., colors.accent))
 }
 
 pub(crate) fn page_shell(content: impl IntoElement, colors: &ThemeColors) -> Div {
     crate::ui::components::page_shell::page_frame(
-        crate::ui::components::page_shell::page_panel(colors)
+        div()
             .size_full()
+            .min_h(px(0.))
+            .text_color(colors.text_primary)
             .child(content),
     )
 }
@@ -107,40 +87,25 @@ pub(crate) fn page_shell(content: impl IntoElement, colors: &ThemeColors) -> Div
 pub(crate) fn task_icon_button(
     id: impl Into<ElementId>,
     icon_path: &'static str,
-    danger: bool,
+    icon_color: Hsla,
     enabled: bool,
     colors: &ThemeColors,
 ) -> Stateful<Div> {
     let mut button = div()
         .id(id)
-        .w(px(32.))
-        .h(px(32.))
-        .rounded(px(crate::ui::theme::tokens::radius::XS))
+        .size(px(36.))
+        .rounded_full()
+        .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .border_1()
-        .border_color(Hsla {
-            a: 0.22,
-            ..colors.border
-        })
-        .bg(Hsla {
-            a: 0.72,
-            ..colors.surface
-        })
-        .child(themed_icon(
-            icon_path,
-            16.0,
-            if danger {
-                colors.danger
-            } else {
-                colors.text_secondary
-            },
-        ));
+        .child(themed_icon(icon_path, 19., icon_color));
 
     if enabled {
         button = button
             .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|style| style.bg(colors.accent.alpha(0.16)))
             .hover(|this| this.bg(colors.surface_hover))
             .active(|this| this.scale(crate::ui::theme::tokens::motion::PRESS_SCALE));
     } else {

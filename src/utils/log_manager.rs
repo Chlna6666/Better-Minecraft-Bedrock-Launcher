@@ -719,6 +719,7 @@ pub(crate) fn apply_runtime_config(config: &crate::config::settings::LogManageme
 pub(crate) struct LogStorageStats {
     pub file_count: usize,
     pub archive_count: usize,
+    pub archive_bytes: u64,
     pub pending_count: usize,
     pub total_bytes: u64,
     pub active_bytes: u64,
@@ -761,8 +762,9 @@ fn inspect_directory(
             stats.previous_bytes = bytes;
         }
         match path.extension().and_then(|extension| extension.to_str()) {
-            Some(ARCHIVE_EXTENSION) => {
+            Some(ARCHIVE_EXTENSION) if path.parent() == Some(logs_directory.join(ARCHIVE_DIRECTORY).as_path()) => {
                 stats.archive_count = stats.archive_count.saturating_add(1);
+                stats.archive_bytes = stats.archive_bytes.saturating_add(bytes);
                 if let Some(modified) =
                     archive_source_time(&path).or_else(|| metadata.modified().ok())
                 {
@@ -789,52 +791,49 @@ pub(crate) struct LogCleanupReport {
     pub failed_files: usize,
 }
 
-pub(crate) fn clear_inactive_logs() -> io::Result<LogCleanupReport> {
-    let logs_directory = crate::utils::file_ops::logs_dir();
-    let active_path = logs_directory.join(ACTIVE_LOG_FILE);
-    let mut report = LogCleanupReport::default();
-    clear_directory_files(&logs_directory, &active_path, &mut report)?;
-    Ok(report)
+pub(crate) fn clear_archived_logs() -> io::Result<LogCleanupReport> {
+    clear_archive_directory(&crate::utils::file_ops::logs_dir().join(ARCHIVE_DIRECTORY))
 }
 
-fn clear_directory_files(
-    directory: &Path,
-    active_path: &Path,
-    report: &mut LogCleanupReport,
-) -> io::Result<()> {
-    if !directory.is_dir() {
-        return Ok(());
+fn clear_archive_directory(directory: &Path) -> io::Result<LogCleanupReport> {
+    let mut report = LogCleanupReport::default();
+    let metadata = match fs::symlink_metadata(directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(report),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid log archive directory"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "log archive directory is a reparse point"));
+        }
     }
     for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            clear_directory_files(&path, active_path, report)?;
-            continue;
-        }
-        if !path.is_file() || path == active_path {
-            continue;
-        }
-        if path
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == "proton")
-            && is_recently_modified(&path, AUXILIARY_LOG_SETTLE_AGE)
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some(ARCHIVE_EXTENSION)
+            || !entry.file_type()?.is_file()
         {
             continue;
         }
-        let bytes = path.metadata().map_or(0, |metadata| metadata.len());
+        let bytes = entry.metadata().map_or(0, |metadata| metadata.len());
         match fs::remove_file(&path) {
             Ok(()) => {
                 report.removed_files = report.removed_files.saturating_add(1);
                 report.freed_bytes = report.freed_bytes.saturating_add(bytes);
             }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 report.failed_files = report.failed_files.saturating_add(1);
-                eprintln!("Failed to remove inactive log {}: {error}", path.display());
+                eprintln!("Failed to remove archive {}: {error}", path.display());
             }
         }
     }
-    Ok(())
+    Ok(report)
 }
 
 fn is_recently_modified(path: &Path, settle_age: Duration) -> bool {

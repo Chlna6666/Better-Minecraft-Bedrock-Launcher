@@ -7,7 +7,7 @@ impl View {
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
-        let compact = self.viewport.width < 720.0;
+        let compact = self.stack_source_and_result();
         div()
             .flex_1()
             .min_w(px(0.0))
@@ -30,11 +30,10 @@ impl View {
                             div()
                                 .flex_1()
                                 .min_h(px(0.0))
-                                .p(px(12.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .overflow_hidden()
+                                .overflow_hidden().bg(colors.surface)
                                 .child(
                                     img(source.clone())
                                         .w_full()

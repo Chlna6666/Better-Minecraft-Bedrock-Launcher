@@ -168,7 +168,8 @@ impl View {
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let task = self.import_task_snapshot();
+        let task = self.import_task_snapshot()
+            .filter(|task| !task.is_terminal() || task.status.as_ref() == "error");
         let placement = self.ui_state.import_workspace_mode == ImportWorkspaceMode::Placement;
         let structure_converter = matches!(
             self.ui_state.active_right_panel,
@@ -181,34 +182,23 @@ impl View {
             .min_w(px(0.0))
             .max_h(px(164.0))
             .overflow_y_scrollbar()
-            .mx(px(8.0))
-            .mt(px(6.0))
             .occlude()
-            .p(px(10.0))
-            .rounded(px(8.0))
-            .bg(colors.surface)
+            .px(px(12.))
+            .when(placement || !structure_converter || task.is_some(), |bar| bar.pb(px(10.)))
+            .border_b_1()
+            .border_color(colors.border)
+            .bg(colors.paper)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(
-                (!placement || self.ui_state.active_right_panel == MapViewerRightPanel::MapImage)
-                    && self.ui_state.active_right_panel != MapViewerRightPanel::Generator,
-                |bar| {
-                    // Avoid constructing hidden conversion actions (and their event
-                    // handlers) on every world-placement render.
-                    let actions = match self.ui_state.active_right_panel {
-                        MapViewerRightPanel::Generator => self.obj_import_actions(colors, cx),
-                        MapViewerRightPanel::ImageGenerator => {
-                            self.image_import_actions(colors, cx)
-                        }
-                        _ => self.render_map_import_actions(colors, cx),
-                    };
-                    bar.child(actions)
-                },
+                self.ui_state.active_right_panel == MapViewerRightPanel::MapImage
+                    && (self.map_image.source.is_some() || self.map_image.pending_bundle.is_some()),
+                |bar| bar.child(self.render_map_import_actions(colors, cx)),
             )
             .when(placement && structure_converter, |bar| {
                 bar.child(self.render_structure_placement_commands(colors, cx))
             })
             .when_some(
-                task.filter(|task| !task.is_terminal() || task.status.as_ref() == "error"),
+                task,
                 |bar, task| bar.child(self.render_import_task_status(colors, task, cx)),
             )
     }

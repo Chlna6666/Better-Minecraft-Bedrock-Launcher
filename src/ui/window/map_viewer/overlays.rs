@@ -91,6 +91,7 @@ impl View {
     }
 
     pub(super) fn refresh_professional_overlays(&mut self, cx: &mut Context<Self>) {
+        if !self.map_canvas_visible() { return; }
         let chunks_per_tile = u16::try_from(self.active_layout.chunks_per_tile)
             .unwrap_or(CHUNKS_PER_TILE as u16)
             .max(1);
@@ -561,6 +562,7 @@ impl View {
     }
 
     pub(super) fn refresh_professional_render_caches(&mut self, cx: &mut Context<Self>) {
+        if !self.map_canvas_visible() { return; }
         self.refresh_slime_overlay_run_cache(cx);
         self.refresh_slime_farm_candidate_cache(cx);
     }

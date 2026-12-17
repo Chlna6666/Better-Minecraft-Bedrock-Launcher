@@ -1,22 +1,13 @@
-use super::actions::MapViewerAction;
-use super::layout::IDE_LEFT_STRIPE_WIDTH;
-use super::state::{MapViewerBottomTab, MapViewerLeftPanel, MapViewerRightPanel};
-use crate::ui::state::i18n::I18n;
-use crate::ui::theme::ThemeColors;
-use gpui::{
-    App, Context, CursorStyle, Div, EventEmitter, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Render, Styled, Window, div, prelude::FluentBuilder as _, px,
-};
+//! The editor is a native document window. Its activity bar stays anchored;
+//! open tabs are references to existing workspaces, never hidden render trees.
+use super::prelude::*;
+use super::layout::{IDE_ACTIVITY_WIDTH, IDE_COMMAND_HEIGHT, IDE_DOCUMENT_HEIGHT};
+use crate::ui::components::{icon::themed_icon, tooltip::Tooltip};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MapToolStripeSnapshot {
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct MapToolStripeSnapshot {
+    pub workspace: Workspace,
     pub world3d_editor_open: bool,
-    pub left_panel_open: bool,
-    pub right_panel_open: bool,
-    pub bottom_panel_open: bool,
-    pub active_left_panel: MapViewerLeftPanel,
-    pub active_bottom_tab: MapViewerBottomTab,
-    pub active_right_panel: MapViewerRightPanel,
 }
 
 #[derive(Default)]
@@ -26,11 +17,10 @@ pub struct MapToolStripeView {
 
 impl MapToolStripeView {
     pub fn set_snapshot(&mut self, snapshot: MapToolStripeSnapshot, cx: &mut Context<Self>) {
-        if self.snapshot == Some(snapshot) {
-            return;
+        if self.snapshot.as_ref() != Some(&snapshot) {
+            self.snapshot = Some(snapshot);
+            cx.notify();
         }
-        self.snapshot = Some(snapshot);
-        cx.notify();
     }
 }
 
@@ -38,267 +28,73 @@ impl EventEmitter<MapViewerAction> for MapToolStripeView {}
 
 impl Render for MapToolStripeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = theme_colors(window.animation_time(), cx);
-        let _i18n = cx.global::<I18n>().clone();
-        let snapshot = self.snapshot.unwrap_or(MapToolStripeSnapshot {
-            world3d_editor_open: false,
-            left_panel_open: true,
-            right_panel_open: false,
-            bottom_panel_open: false,
-            active_left_panel: MapViewerLeftPanel::Tools,
-            active_bottom_tab: MapViewerBottomTab::ChunkTree,
-            active_right_panel: MapViewerRightPanel::Nbt,
-        });
-
-        div()
-            .w(px(IDE_LEFT_STRIPE_WIDTH))
-            .flex_none()
-            .h_full()
-            .min_h(px(0.0))
-            .py(px(6.0))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(2.0))
-            .bg(colors.surface)
-            .child(stripe_button(
-                "stripe-tools",
-                &colors,
-                lucide_gpui::icon!(wrench),
-                t!("MapViewer.tools"),
-                snapshot.left_panel_open && snapshot.active_left_panel == MapViewerLeftPanel::Tools,
-                cx.listener(|_this, _event, _window, cx| {
-                    cx.emit(MapViewerAction::ToggleLeftPanelKind(
-                        MapViewerLeftPanel::Tools,
-                    ));
-                }),
-            ))
-            .child(stripe_button(
-                "stripe-players",
-                &colors,
-                lucide_gpui::icon!(users),
-                t!("MapViewer.players"),
-                snapshot.left_panel_open
-                    && snapshot.active_left_panel == MapViewerLeftPanel::Players,
-                cx.listener(|_this, _event, _window, cx| {
-                    cx.emit(MapViewerAction::ToggleLeftPanelKind(
-                        MapViewerLeftPanel::Players,
-                    ));
-                }),
-            ))
-            .child(stripe_separator(&colors))
-            .child(stripe_button(
-                "stripe-chunks",
-                &colors,
-                lucide_gpui::icon!(layers),
-                t!("MapViewer.chunks"),
-                snapshot.bottom_panel_open
-                    && snapshot.active_bottom_tab == MapViewerBottomTab::ChunkTree,
-                cx.listener(|_this, _event, _window, cx| {
-                    cx.emit(MapViewerAction::ToggleBottomTab(
-                        MapViewerBottomTab::ChunkTree,
-                    ));
-                }),
-            ))
-            .child(stripe_button(
-                "stripe-details",
-                &colors,
-                lucide_gpui::icon!(info),
-                t!("MapViewer.details"),
-                snapshot.bottom_panel_open
-                    && snapshot.active_bottom_tab == MapViewerBottomTab::Details,
-                cx.listener(|_this, _event, _window, cx| {
-                    cx.emit(MapViewerAction::ToggleBottomTab(
-                        MapViewerBottomTab::Details,
-                    ));
-                }),
-            ))
-            .child(stripe_separator(&colors))
-            .child(stripe_button(
-                "stripe-3d-editor",
-                &colors,
-                lucide_gpui::icon!(boxes),
-                t!("MapViewer.core.tool_stripe.world3d_editor"),
-                snapshot.world3d_editor_open,
-                cx.listener(|_this, _event, _window, cx| {
-                    cx.emit(MapViewerAction::ShowWorld3dEditor);
-                }),
-            ))
-            .child(stripe_button(
-                "stripe-3d",
-                &colors,
-                lucide_gpui::icon!(box),
-                t!("MapViewer.core.tool_stripe.preview_3d"),
-                snapshot.right_panel_open
-                    && snapshot.active_right_panel == MapViewerRightPanel::Preview3d,
-                cx.listener(|_this, _event, _window, cx| {
-                    cx.emit(MapViewerAction::ToggleRightPanel(
-                        MapViewerRightPanel::Preview3d,
-                    ));
-                }),
-            ))
-            .child(stripe_button(
-                "stripe-generator",
-                &colors,
-                lucide_gpui::icon!(blocks),
-                t!("MapViewer.core.tool_stripe.model_to_blocks"),
-                snapshot.right_panel_open
-                    && snapshot.active_right_panel == MapViewerRightPanel::Generator,
-                cx.listener(|_this, _event, _window, cx| {
-                    cx.emit(MapViewerAction::ToggleRightPanel(
-                        MapViewerRightPanel::Generator,
-                    ));
-                }),
-            ))
-            .child(stripe_button(
-                "stripe-image-generator",
-                &colors,
-                lucide_gpui::icon!(image),
-                t!("MapViewer.core.tool_stripe.pixel_art"),
-                snapshot.right_panel_open
-                    && snapshot.active_right_panel == MapViewerRightPanel::ImageGenerator,
-                cx.listener(|_this, _event, _window, cx| {
-                    cx.emit(MapViewerAction::ToggleRightPanel(
-                        MapViewerRightPanel::ImageGenerator,
-                    ));
-                }),
-            ))
-            .child(stripe_button(
-                "stripe-map-image",
-                &colors,
-                lucide_gpui::icon!(map),
-                t!("MapViewer.core.tool_stripe.map_art"),
-                snapshot.right_panel_open
-                    && snapshot.active_right_panel == MapViewerRightPanel::MapImage,
-                cx.listener(|_this, _event, _window, cx| {
-                    cx.emit(MapViewerAction::ToggleRightPanel(
-                        MapViewerRightPanel::MapImage,
-                    ));
-                }),
-            ))
-            .child(stripe_button(
-                "stripe-nbt",
-                &colors,
-                lucide_gpui::icon!(file_text),
-                "NBT",
-                snapshot.right_panel_open
-                    && snapshot.active_right_panel == MapViewerRightPanel::Nbt,
-                cx.listener(|_this, _event, _window, cx| {
-                    cx.emit(MapViewerAction::ToggleRightPanel(MapViewerRightPanel::Nbt));
-                }),
-            ))
+        let c = cx.global::<ThemeState>().colors(window.animation_time());
+        let Some(s) = self.snapshot.as_ref() else { return div() };
+        let destinations = [
+            ("map", lucide_gpui::icon!(map), t!("MapViewer.map"), Workspace::Map),
+            ("players", lucide_gpui::icon!(users), t!("MapViewer.players"), Workspace::Players),
+            ("model", lucide_gpui::icon!(blocks), t!("MapViewer.core.tool_stripe.model_to_blocks"), Workspace::Model),
+            ("pixels", lucide_gpui::icon!(image), t!("MapViewer.core.tool_stripe.pixel_art"), Workspace::Pixels),
+            ("maps", lucide_gpui::icon!(layers), t!("MapViewer.core.tool_stripe.map_art"), Workspace::MapArt),
+        ];
+        let activity = |id: &'static str, icon, label: SharedString, selected: bool, action| {
+            Tooltip::new(label).attach(
+                div().id(id).relative().w_full().h(px(IDE_COMMAND_HEIGHT)).flex_none().cursor_pointer()
+                    .flex().justify_center().items_center()
+                    .when(selected, |el| el.bg(c.paper)
+                        .child(div().absolute().left_0().top(px(9.)).bottom(px(9.)).w(px(3.)).bg(c.accent)))
+                    .when(!selected, |el| el.hover(|h| h.bg(c.surface_hover)))
+                    .child(themed_icon(icon, 19., if selected { c.accent } else { c.text_secondary }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+                        cx.emit(action);
+                        cx.stop_propagation();
+                    })),
+            )
+        };
+        div().w(px(IDE_ACTIVITY_WIDTH)).h_full().flex_none().flex().flex_col()
+            .border_r_1().border_color(c.border).bg(c.surface)
+            .children(destinations.into_iter().map(|(id, icon, title, page)| {
+                activity(id, icon, title, s.workspace == page, MapViewerAction::Navigate(page))
+            }))
             .child(div().flex_1())
-            .child(stripe_button(
-                "stripe-diagnostics",
-                &colors,
-                lucide_gpui::icon!(activity),
-                t!("MapViewer.diagnostics"),
-                snapshot.bottom_panel_open
-                    && snapshot.active_bottom_tab == MapViewerBottomTab::Diagnostics,
-                cx.listener(|_this, _event, _window, cx| {
-                    cx.emit(MapViewerAction::ToggleBottomTab(
-                        MapViewerBottomTab::Diagnostics,
-                    ));
-                }),
-            ))
-            .child(stripe_button(
-                "stripe-history",
-                &colors,
-                lucide_gpui::icon!(history),
-                t!("MapViewer.history"),
-                snapshot.bottom_panel_open
-                    && snapshot.active_bottom_tab == MapViewerBottomTab::History,
-                cx.listener(|_this, _event, _window, cx| {
-                    cx.emit(MapViewerAction::ToggleBottomTab(
-                        MapViewerBottomTab::History,
-                    ));
-                }),
-            ))
+            .child(activity("world-3d", lucide_gpui::icon!(boxes), t!("MapViewer.core.tool_stripe.world3d_editor"),
+                s.world3d_editor_open, MapViewerAction::ShowWorld3dEditor))
     }
 }
 
-fn theme_colors(now: std::time::Instant, cx: &App) -> ThemeColors {
-    let theme = cx.global::<crate::ui::state::theme::ThemeState>();
-    crate::ui::theme::lerp_theme_colors(
-        &crate::ui::theme::LightColors::theme(),
-        &crate::ui::theme::DarkColors::theme(),
-        theme.factor(now),
-        theme.accent,
-    )
-}
-
-fn stripe_separator(colors: &ThemeColors) -> Div {
-    div().w(px(24.0)).h(px(1.0)).my(px(3.0)).bg(Hsla {
-        a: super::layout::CHROME_HAIRLINE_ALPHA,
-        ..colors.border
-    })
-}
-
-fn stripe_button(
-    id: &'static str,
-    colors: &ThemeColors,
-    icon_path: &'static str,
-    label: impl Into<gpui::SharedString>,
-    active: bool,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let accent = colors.accent;
-    let muted = colors.text_muted;
-    let hover_bg = Hsla {
-        a: super::layout::CHROME_ELEVATED_ALPHA,
-        ..colors.surface_hover
-    };
-    let active_bg = Hsla {
-        a: super::layout::CHROME_ELEVATED_ALPHA * 0.55,
-        ..accent
-    };
-    let foreground = if active { accent } else { muted };
-    div()
-        .id(id)
-        .relative()
-        .w(px(IDE_LEFT_STRIPE_WIDTH - 8.0))
-        .h(px(42.0))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(2.0))
-        .rounded(px(crate::ui::theme::tokens::radius::XS))
-        .cursor(CursorStyle::PointingHand)
-        .bg(if active {
-            Hsla {
-                a: 0.12,
-                ..active_bg
-            }
-        } else {
-            gpui::transparent_black()
-        })
-        .hover(|style| if active { style } else { style.bg(hover_bg) })
-        .when(active, |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .left(px(0.0))
-                    .top(px(6.0))
-                    .bottom(px(6.0))
-                    .w(px(super::layout::CHROME_ACTIVE_RAIL_WIDTH))
-                    .bg(accent),
+impl super::model::View {
+    pub(super) fn render_documents(&self, c: &ThemeColors, window: &Window, cx: &mut Context<Self>) -> Div {
+        let active = self.ui_state.workspace();
+        let Some(studio) = self.studio.upgrade() else {return div()};
+        let tabs = studio.read(cx).tab_row(c, self.window_width, self.studio.clone());
+        let command = |id: &'static str, icon, label: SharedString, selected: bool, action| {
+            Tooltip::new(label).attach(
+                div().id(id).size(px(30.)).flex_none().rounded(px(6.)).cursor_pointer()
+                    .window_control_area(WindowControlArea::Client)
+                    .flex().items_center().justify_center().hover(|h| h.bg(c.surface_hover))
+                    .child(themed_icon(icon, 16., if selected { c.accent } else { c.text_primary }))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        this.handle_action(action, cx);
+                        cx.stop_propagation();
+                    })),
             )
-        })
-        .child(crate::ui::components::icon::themed_icon(
-            icon_path,
-            super::layout::CHROME_ICON_SIZE - 2.0,
-            foreground,
-        ))
-        .child(
-            div()
-                .max_w(px(IDE_LEFT_STRIPE_WIDTH - 4.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(px(9.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(foreground)
-                .child(label.into()),
-        )
-        .on_mouse_down(MouseButton::Left, on_click)
+        };
+        let panel = self.ui_state.right_panel_open.then_some(self.ui_state.active_right_panel);
+        div().h(px(IDE_DOCUMENT_HEIGHT)).flex_none().flex().items_center()
+            .bg(c.surface).border_b_1().border_color(c.border).pr(px(6.))
+            .when(cfg!(windows), |bar| bar.window_control_area(WindowControlArea::Drag))
+            .child(tabs)
+            .child(div().flex_1().h_full()
+                .when(cfg!(windows), |space| space.occlude().window_control_area(WindowControlArea::Drag)))
+            .when(active == Workspace::Map, |bar| bar
+                .child(command("import", lucide_gpui::icon!(upload), t!("MapViewer.import"), false, MapViewerAction::ImportStructureFile))
+                .child(command("nbt", lucide_gpui::icon!(file_text), "NBT".into(), panel == Some(MapViewerRightPanel::Nbt), MapViewerAction::ToggleRightPanel(MapViewerRightPanel::Nbt)))
+                .child(command("preview", lucide_gpui::icon!(box), t!("MapViewer.core.tool_stripe.preview_3d"), panel == Some(MapViewerRightPanel::Preview3d), MapViewerAction::ToggleRightPanel(MapViewerRightPanel::Preview3d)))
+                .child(command("inspector", lucide_gpui::icon!(panel_right), t!("MapViewer.layers_inspector"), self.ui_state.tools_inspector_visible(), MapViewerAction::ToggleLeftPanelKind(MapViewerLeftPanel::Tools))))
+            .when(self.import_active() && self.import_has_source(), |bar| bar.child(
+                command("parameters", lucide_gpui::icon!(panel_right), t!("MapViewer.studio.parameters"),
+                    !self.ui_state.parameters_hidden, MapViewerAction::ToggleParameters)))
+            .child(command("more", lucide_gpui::icon!(ellipsis), t!("MapViewer.more"), false, MapViewerAction::ToggleTopMore))
+            .when(cfg!(windows), |bar| bar.child(super::studio::Studio::caption_controls(c, window, self.studio.clone())))
+    }
 }

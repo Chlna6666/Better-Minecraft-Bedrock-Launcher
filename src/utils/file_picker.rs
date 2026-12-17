@@ -70,6 +70,20 @@ pub fn pick_directory_path(window: &Window) -> Option<String> {
         .map(|path| path.to_string_lossy().into_owned())
 }
 
+/// Match prompt_for_file_path without entering a nested modal event loop
+/// inside a GPUI click handler (in particular for owned editor windows).
+pub fn prompt_for_directory_path(
+    window: &Window,
+) -> Option<impl Future<Output = Option<PathBuf>> + use<>> {
+    let guard = try_open_native_file_dialog()?;
+    window.activate_window();
+    let dialog = rfd::AsyncFileDialog::new().set_parent(window);
+    Some(async move {
+        let _guard = guard;
+        dialog.pick_folder().await.map(|dir| dir.path().to_owned())
+    })
+}
+
 /// Opens a native file picker, optionally parented to a window.
 pub fn pick_file_path(
     window: Option<&Window>,

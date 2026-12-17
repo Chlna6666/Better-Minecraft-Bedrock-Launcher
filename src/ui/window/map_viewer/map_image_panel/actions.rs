@@ -2,6 +2,26 @@ use super::*;
 use crate::ui::components::button::{ghost_button, primary_button, secondary_button};
 
 impl View {
+    pub(in super::super) fn map_bundle_button(
+        &self,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        secondary_button(
+            colors,
+            "map-import-select-nbt",
+            if self.map_image.pending_bundle.is_some() {
+                t!("MapViewer.imagegen.actions.replace_nbt")
+            } else {
+                t!("MapViewer.imagegen.actions.import_bundle")
+            },
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.import_map_bundle_file_selected(cx)),
+        )
+    }
+
     /// Primary actions and target feedback stay beside the world canvas.
     pub(in super::super) fn render_map_import_actions(
         &self,
@@ -313,25 +333,7 @@ impl View {
                             ),
                         )
                     })
-                    .when(!busy, |bar| {
-                        bar.child(
-                            secondary_button(
-                                colors,
-                                "map-import-select-nbt",
-                                if pending.is_some() {
-                                    t!("MapViewer.imagegen.actions.replace_nbt")
-                                } else {
-                                    t!("MapViewer.imagegen.actions.import_bundle")
-                                },
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.import_map_bundle_file_selected(cx)
-                                }),
-                            ),
-                        )
-                    })
+                    .when(!busy, |bar| bar.child(self.map_bundle_button(colors, cx)))
                     .when(pending.is_some() && !busy, |bar| {
                         bar.child(
                             ghost_button(

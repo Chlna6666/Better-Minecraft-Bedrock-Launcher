@@ -15,10 +15,7 @@ impl View {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(Hsla {
-                a: CHROME_SURFACE_ALPHA,
-                ..colors.surface
-            })
+            .bg(colors.paper)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {

@@ -63,36 +63,6 @@ fn file_entries_from_query(
         .collect()
 }
 
-pub(super) fn render_install_modal(
-    colors: &ThemeColors,
-    i18n: &I18n,
-    state: &DownloadPageState,
-    selected_folder: Option<SharedString>,
-    local_versions: &crate::ui::hooks::local_versions::LocalVersionsSnapshot,
-) -> AnyElement {
-    super::render_install_modal(colors, i18n, state, selected_folder, local_versions)
-}
-
-pub(super) fn render_mod_page_modal(
-    colors: &ThemeColors,
-    i18n: &I18n,
-    state: &DownloadPageState,
-    detail_image_cache: &Entity<BoundedImageCache>,
-    selected_folder: Option<SharedString>,
-    local_versions: &crate::ui::hooks::local_versions::LocalVersionsSnapshot,
-    owner_view: EntityId,
-) -> AnyElement {
-    super::render_mod_page_modal(
-        colors,
-        i18n,
-        state,
-        detail_image_cache,
-        selected_folder,
-        local_versions,
-        owner_view,
-    )
-}
-
 fn mod_entry_by_id(
     mod_id: i32,
     cx: &App,
@@ -106,9 +76,37 @@ fn mod_entry_by_id(
     })
 }
 
+fn detail_is_open_for(state: &DownloadPageState, mod_id: i32) -> bool {
+    state.curseforge_mod_page_open && state.curseforge_mod_page_mod_id == Some(mod_id)
+}
+
+fn file_project_matches(state: &DownloadPageState, mod_id: i32) -> bool {
+    state.curseforge_install_mod.as_ref().map_or_else(
+        || detail_is_open_for(state, mod_id),
+        |project| project.id == mod_id,
+    )
+}
+
+fn reusable_detail_files(state: &DownloadPageState, mod_id: i32) -> bool {
+    use crate::ui::views::download::state::CurseForgeInstallStage;
+    detail_is_open_for(state, mod_id)
+        && file_project_matches(state, mod_id)
+        && (state.curseforge_install_stage == CurseForgeInstallStage::LoadingFiles
+            || (state.curseforge_install_stage == CurseForgeInstallStage::Idle
+                && !state.curseforge_install_files.is_empty()))
+}
+
 pub(super) fn close_install_modal(cx: &mut App) {
     cx.update_global(|state: &mut DownloadPageState, _cx| {
         state.curseforge_install_open = false;
+        if state
+            .curseforge_install_mod
+            .as_ref()
+            .is_some_and(|project| detail_is_open_for(state, project.id))
+        {
+            // The project owns this file list even after the install overlay closes.
+            return;
+        }
         state.curseforge_install_stage =
             crate::ui::views::download::state::CurseForgeInstallStage::Idle;
         state.curseforge_install_error = None;
@@ -188,7 +186,7 @@ fn local_version_supports_file(
     })
 }
 
-fn launch_version_supports_file(
+pub(super) fn launch_version_supports_file(
     version: &crate::core::version::launch_versions::LaunchVersionEntry,
     file: &crate::ui::views::download::state::CurseForgeFileEntry,
 ) -> bool {
@@ -213,12 +211,26 @@ fn version_text_matches_game_version(version_text: &str, game_version: &str) -> 
 
     let version_parts = numeric_version_parts(version_text);
     let game_version_parts = numeric_version_parts(game_version);
-    !game_version_parts.is_empty()
-        && version_parts.len() >= game_version_parts.len()
-        && game_version_parts
-            .iter()
-            .zip(version_parts.iter())
-            .all(|(game_part, version_part)| game_part == version_part)
+    if game_version_parts.is_empty() {
+        return false;
+    }
+    if version_parts.starts_with(&game_version_parts) {
+        return true;
+    }
+    // CurseForge's 26.60 is the public version label, while a Windows
+    // package may report 1.26.60.5. Do not normalize older 1.x versions.
+    let numeric_label = |value: &str| {
+        value
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    };
+    numeric_label(version_text)
+        && numeric_label(game_version)
+        && game_version_parts.len() >= 2
+        && game_version_parts[0] >= 26
+        && version_parts
+            .strip_prefix(&[1])
+            .is_some_and(|package| package.starts_with(&game_version_parts))
 }
 
 fn numeric_version_parts(text: &str) -> Vec<u64> {
@@ -345,20 +357,24 @@ pub(super) fn show_install_modal(
     default_target: Option<SharedString>,
     cx: &mut App,
 ) {
-    cx.update_global(|state: &mut DownloadPageState, _cx| {
+    let mod_id = mod_entry.id;
+    let reused = cx.update_global(|state: &mut DownloadPageState, _cx| {
+        let reused = reusable_detail_files(state, mod_id);
         state.curseforge_install_open = true;
-        state.curseforge_install_stage =
-            crate::ui::views::download::state::CurseForgeInstallStage::LoadingFiles;
-        state.curseforge_install_error = None;
-        state.curseforge_install_mod = Some(mod_entry.clone());
-        state.curseforge_install_files.clear();
-        state.curseforge_install_files_request_id =
-            state.curseforge_install_files_request_id.wrapping_add(1);
+        state.curseforge_install_mod = Some(mod_entry);
         state.curseforge_install_selected_file_id = None;
         state.curseforge_install_target_folder = default_target;
+        if !reused {
+            state.curseforge_install_stage =
+                crate::ui::views::download::state::CurseForgeInstallStage::LoadingFiles;
+            state.curseforge_install_error = None;
+            state.curseforge_install_files.clear();
+        }
+        reused
     });
-
-    load_install_files(mod_entry.id, cx);
+    if !reused {
+        load_install_files(mod_id, cx);
+    }
 }
 
 pub(super) fn open_install_modal_for_file(
@@ -401,12 +417,8 @@ fn load_install_files(mod_id: i32, cx: &mut App) {
             Ok(files) => {
                 let files = file_entries_from_query(files);
                 if let Err(error) = cx.update_global(|state: &mut DownloadPageState, _cx| {
-                    let current_mod_id = state
-                        .curseforge_install_mod
-                        .as_ref()
-                        .map(|mod_entry| mod_entry.id);
                     if state.curseforge_install_files_request_id != request_id
-                        || current_mod_id != Some(mod_id)
+                        || !file_project_matches(state, mod_id)
                     {
                         return;
                     }
@@ -423,12 +435,8 @@ fn load_install_files(mod_id: i32, cx: &mut App) {
             }
             Err(error) => {
                 if let Err(update_error) = cx.update_global(|state: &mut DownloadPageState, _cx| {
-                    let current_mod_id = state
-                        .curseforge_install_mod
-                        .as_ref()
-                        .map(|mod_entry| mod_entry.id);
                     if state.curseforge_install_files_request_id != request_id
-                        || current_mod_id != Some(mod_id)
+                        || !file_project_matches(state, mod_id)
                     {
                         return;
                     }
@@ -443,4 +451,32 @@ fn load_install_files(mod_id: i32, cx: &mut App) {
         Ok::<(), ()>(())
     })
     .detach();
+}
+
+#[cfg(test)]
+mod file_request_tests {
+    use super::*;
+    use crate::ui::views::download::state::CurseForgeInstallStage;
+
+    #[::core::prelude::v1::test]
+    fn short_curseforge_release_matches_windows_manifest_without_matching_other_patches() {
+        assert!(version_text_matches_game_version("1.26.60.5", "26.60"));
+        assert!(!version_text_matches_game_version("1.26.40.5", "26.60"));
+        assert!(!version_text_matches_game_version("1.26.60.5", "26.600"));
+        assert!(!version_text_matches_game_version(
+            "fixture 1.26.60.5",
+            "26.60"
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn detail_from_share_owns_files_before_project_metadata_arrives() {
+        let mut state = DownloadPageState::default();
+        state.curseforge_mod_page_open = true;
+        state.curseforge_mod_page_mod_id = Some(42);
+        state.curseforge_install_stage = CurseForgeInstallStage::LoadingFiles;
+        assert!(reusable_detail_files(&state, 42));
+        assert!(!file_project_matches(&state, 43));
+        assert!(!reusable_detail_files(&state, 43));
+    }
 }

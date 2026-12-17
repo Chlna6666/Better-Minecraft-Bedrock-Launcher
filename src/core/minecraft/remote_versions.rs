@@ -26,6 +26,10 @@ const REMOTE_VERSIONS_RETRY_DELAY_MS: u64 = 250;
 #[serde(rename_all = "camelCase")]
 pub struct RemoteMinecraftVersion {
     pub version: String,
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub package_version: Option<String>,
     pub package_id: String,
     pub version_type: i32,
     pub version_type_str: String,
@@ -147,6 +151,8 @@ fn compare_versions_desc(a: &str, b: &str) -> std::cmp::Ordering {
 #[serde(rename_all = "PascalCase")]
 struct RemoteItem {
     #[serde(default)]
+    date: Option<String>,
+    #[serde(default)]
     r#type: String,
     #[serde(default)]
     build_type: String,
@@ -251,6 +257,8 @@ fn push_remote_version(
 
     versions.push(RemoteMinecraftVersion {
         version: version_key,
+        date: item.date.filter(|d| !d.trim().is_empty()),
+        package_version: item.id.contains('.').then_some(item.id),
         package_id,
         version_type,
         version_type_str: type_str,
@@ -520,6 +528,7 @@ mod tests {
                 "26.21": {
                     "BuildType": "GDK",
                     "ID": "1.26.2101",
+                    "Date": "2026-05-22",
                     "Type": "Release",
                     "Variations": [{
                         "Arch": "x64",
@@ -537,6 +546,8 @@ mod tests {
         let version = versions.first().expect("mirror version should be present");
 
         assert_eq!(version.version, "26.21");
+        assert_eq!(version.date.as_deref(), Some("2026-05-22"));
+        assert_eq!(version.package_version.as_deref(), Some("1.26.2101"));
         assert_eq!(
             version.package_id,
             "https://assets.example/Minecraft.msixvc"

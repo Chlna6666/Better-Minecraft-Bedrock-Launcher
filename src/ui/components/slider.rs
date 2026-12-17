@@ -2,10 +2,10 @@ use crate::ui::theme::ThemeColors;
 use gpui::*;
 use std::{cell::RefCell, rc::Rc};
 
-const SLIDER_HEIGHT: f32 = 30.0;
-const TRACK_HEIGHT: f32 = 4.0;
-const TRACK_INSET: f32 = 8.0;
-const HANDLE_SIZE: f32 = 16.0;
+const SLIDER_HEIGHT: f32 = 24.0;
+const TRACK_HEIGHT: f32 = 5.0;
+const TRACK_INSET: f32 = 9.0;
+const HANDLE_SIZE: f32 = 18.0;
 
 #[derive(Clone)]
 pub struct SliderDrag {
@@ -17,7 +17,7 @@ pub struct SliderDrag {
 
 #[derive(Default)]
 struct SliderState {
-    active_drag_id: Option<String>,
+    active_drag: Option<(u64, String, Pixels)>,
 }
 
 impl Global for SliderState {}
@@ -84,28 +84,38 @@ impl Slider {
         min + (max - min) * ratio
     }
 
-    fn is_active_drag(id: &str, cx: &App) -> bool {
-        cx.try_global::<SliderState>()
-            .is_some_and(|state| state.active_drag_id.as_deref() == Some(id))
+    fn grab_offset(position: Pixels, bounds: Bounds<Pixels>, fill_width: f32) -> Pixels {
+        let center = bounds.left() + px(TRACK_INSET + fill_width);
+        let distance = position - center;
+        if distance >= px(-HANDLE_SIZE / 2.0) && distance <= px(HANDLE_SIZE / 2.0) {
+            distance
+        } else {
+            px(0.0)
+        }
     }
 
-    fn begin_active_drag(id: &str, cx: &mut App) {
+    fn active_offset(id: &str, window: &Window, cx: &App) -> Option<Pixels> {
+        let (owner, active, offset) = cx.try_global::<SliderState>()?.active_drag.as_ref()?;
+        (*owner == window.window_handle().window_id().as_u64() && active == id).then_some(*offset)
+    }
+
+    fn begin_active_drag(id: &str, window: &Window, offset: Pixels, cx: &mut App) {
         if !cx.has_global::<SliderState>() {
             cx.set_global(SliderState::default());
         }
-        cx.update_global(|state: &mut SliderState, _cx| {
-            state.active_drag_id = Some(id.to_string());
+        cx.update_global(|state: &mut SliderState, _| {
+            state.active_drag = Some((
+                window.window_handle().window_id().as_u64(),
+                id.to_owned(),
+                offset,
+            ));
         });
     }
 
-    fn end_active_drag(id: &str, cx: &mut App) -> bool {
-        if !Self::is_active_drag(id, cx) {
-            return false;
-        }
-        cx.update_global(|state: &mut SliderState, _cx| {
-            state.active_drag_id = None;
-        });
-        true
+    fn end_active_drag(id: &str, window: &Window, cx: &mut App) -> Option<Pixels> {
+        let offset = Self::active_offset(id, window, cx)?;
+        cx.update_global(|state: &mut SliderState, _| state.active_drag = None);
+        Some(offset)
     }
 }
 
@@ -128,6 +138,7 @@ impl RenderOnce for Slider {
         let slider_bounds: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::default();
         let slider_bounds_for_prepaint = slider_bounds.clone();
         let slider_bounds_for_click = slider_bounds.clone();
+        let slider_bounds_for_move = slider_bounds.clone();
         let slider_bounds_for_commit = slider_bounds.clone();
         let slider_bounds_for_commit_out = slider_bounds.clone();
         let on_commit_inside = on_commit.clone();
@@ -155,50 +166,60 @@ impl RenderOnce for Slider {
             .flex_shrink_0()
             .cursor_pointer()
             .on_drag(drag, |_: &SliderDrag, _, _, cx| cx.new(|_| Empty))
-            .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
-                Self::begin_active_drag(&id_for_mouse_down, cx);
+            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                 if let Some(bounds) = *slider_bounds_for_click.borrow() {
-                    let value = Self::value_from_position(min, max, event.position.x, bounds);
+                    let offset = Self::grab_offset(event.position.x, bounds, fill_width);
+                    Self::begin_active_drag(&id_for_mouse_down, window, offset, cx);
+                    let value =
+                        Self::value_from_position(min, max, event.position.x - offset, bounds);
                     (on_click_change)(value, cx);
                 }
             })
-            .on_mouse_down_out(move |_event, _window, cx| {
-                let _ = Self::end_active_drag(&id_for_mouse_down_out, cx);
+            .on_mouse_down_out(move |_, window, cx| {
+                let _ = Self::end_active_drag(&id_for_mouse_down_out, window, cx);
             })
-            .on_mouse_up(MouseButton::Left, move |event, _window, cx| {
-                if !Self::end_active_drag(&id_for_commit, cx) {
-                    return;
-                }
-                let Some(on_commit) = on_commit_inside.as_ref() else {
-                    return;
-                };
-                if let Some(bounds) = *slider_bounds_for_commit.borrow() {
-                    let value = Self::value_from_position(min, max, event.position.x, bounds);
-                    on_commit(value, cx);
-                }
-            })
-            .on_mouse_up_out(MouseButton::Left, move |event, _window, cx| {
-                if !Self::end_active_drag(&id_for_commit_out, cx) {
-                    return;
-                }
-                let Some(on_commit) = on_commit_outside.as_ref() else {
-                    return;
-                };
-                if let Some(bounds) = *slider_bounds_for_commit_out.borrow() {
-                    let value = Self::value_from_position(min, max, event.position.x, bounds);
-                    on_commit(value, cx);
+            .on_mouse_up(MouseButton::Left, move |event, window, cx| {
+                if let (Some(offset), Some(on_commit), Some(bounds)) = (
+                    Self::end_active_drag(&id_for_commit, window, cx),
+                    on_commit_inside.as_ref(),
+                    *slider_bounds_for_commit.borrow(),
+                ) {
+                    on_commit(
+                        Self::value_from_position(min, max, event.position.x - offset, bounds),
+                        cx,
+                    );
                 }
             })
-            .on_drag_move::<SliderDrag>(move |event, _window, cx| {
+            .on_mouse_up_out(MouseButton::Left, move |event, window, cx| {
+                if let (Some(offset), Some(on_commit), Some(bounds)) = (
+                    Self::end_active_drag(&id_for_commit_out, window, cx),
+                    on_commit_outside.as_ref(),
+                    *slider_bounds_for_commit_out.borrow(),
+                ) {
+                    on_commit(
+                        Self::value_from_position(min, max, event.position.x - offset, bounds),
+                        cx,
+                    );
+                }
+            })
+            .on_drag_move::<SliderDrag>(move |event, window, cx| {
                 let drag = event.drag(cx);
                 if drag.id != id_for_drag {
                     return;
                 }
+                let Some(offset) = Self::active_offset(&id_for_drag, window, cx) else {
+                    return;
+                };
+                let Some(bounds) = *slider_bounds_for_move.borrow() else {
+                    return;
+                };
                 let on_change = drag.on_change.clone();
-                let min = drag.min;
-                let max = drag.max;
-                let value =
-                    Self::value_from_position(min, max, event.event.position.x, event.bounds);
+                let value = Self::value_from_position(
+                    drag.min,
+                    drag.max,
+                    event.event.position.x - offset,
+                    bounds,
+                );
                 (on_change)(value, cx);
             })
             .child(div().w(self.width).h(px(SLIDER_HEIGHT)))
@@ -210,10 +231,7 @@ impl RenderOnce for Slider {
                     .w(px(track_width))
                     .h(px(TRACK_HEIGHT))
                     .rounded_full()
-                    .bg(Hsla {
-                        a: 0.72,
-                        ..colors.settings_field_bg
-                    }),
+                    .bg(colors.text_muted.alpha(0.24)),
             )
             .child(
                 div()
@@ -223,10 +241,7 @@ impl RenderOnce for Slider {
                     .w(px(fill_width))
                     .h(px(TRACK_HEIGHT))
                     .rounded_full()
-                    .bg(Hsla {
-                        a: 0.9,
-                        ..colors.accent
-                    }),
+                    .bg(colors.accent),
             )
             .child(
                 div()
@@ -236,12 +251,45 @@ impl RenderOnce for Slider {
                     .w(px(HANDLE_SIZE))
                     .h(px(HANDLE_SIZE))
                     .rounded_full()
-                    .bg(colors.accent)
-                    .border_2()
-                    .border_color(Hsla {
-                        a: 0.86,
-                        ..colors.surface
-                    }),
+                    .bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(rgba(0x11111122))
+                    .shadow(vec![BoxShadow {
+                        color: rgba(0x11111133).into(),
+                        blur_radius: px(5.),
+                        spread_radius: px(0.),
+                        offset: point(px(0.), px(1.)),
+                    }]),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SLIDER_HEIGHT, Slider, TRACK_INSET};
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn thumb_grab_preserves_offset_and_track_click_uses_absolute_position() {
+        let bounds = Bounds {
+            origin: point(px(30.), px(0.)),
+            size: size(px(148.), px(SLIDER_HEIGHT)),
+        };
+        let fill = (148. - TRACK_INSET * 2.) * 0.72;
+        let center = bounds.left() + px(TRACK_INSET + fill);
+        let grab = center + px(6.);
+        let offset = Slider::grab_offset(grab, bounds, fill);
+        assert_eq!(offset, px(6.));
+        let value = Slider::value_from_position(0., 10., grab - offset, bounds);
+        assert!((value - 7.2).abs() < 0.00001);
+        assert_eq!(Slider::grab_offset(bounds.right(), bounds, fill), px(0.));
+        assert_eq!(
+            Slider::value_from_position(0., 10., bounds.left() - px(100.), bounds),
+            0.
+        );
+        assert_eq!(
+            Slider::value_from_position(0., 10., bounds.right() + px(100.), bounds),
+            10.
+        );
     }
 }

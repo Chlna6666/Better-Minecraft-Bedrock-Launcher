@@ -6,8 +6,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
 use super::super::common::{
-    card, card_header, sub_api_key_row, sub_input_row,
-    snapshot_from_state, spawn_persist_settings,
+    card_header, snapshot_from_state, spawn_persist_settings, sub_api_key_row, sub_input_row,
 };
 use super::super::rows::setting_dropdown_row;
 
@@ -16,19 +15,53 @@ pub(super) fn render_download_settings(
     i18n: &I18n,
     state: &SettingsPageState,
 ) -> impl IntoElement {
-    div()
+    use super::super::overview::{group, surface};
+    let directory = crate::core::curseforge::export::managed_directory();
+    let display = SharedString::from(directory.to_string_lossy().into_owned());
+    v_stack()
         .w_full()
-        .mt(px(14.))
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(section_title(colors, i18n))
-        .child(multi_thread_row(colors, i18n, state))
-        .child(auto_thread_count_row(colors, i18n, state))
-        .child(max_threads_row(colors, i18n, state))
-        .child(proxy_mode_row(colors, i18n, state))
-        .child(github_source_row(colors, i18n, state))
-        .child(curseforge_source_row(colors, i18n, state))
+        .gap(px(20.))
+        .child(group(
+            t!("CurseForge.managed_downloads"),
+            surface(colors).child(
+                card_header(colors, t!("CurseForge.managed_download_path"), display)
+                    .child(crate::ui::components::button::command(
+                        colors, "settings-open-managed-download-directory", false,
+                    )
+                    .flex_shrink_0()
+                    .child(t!("CurseForge.open_download_folder"))
+                    .on_click(move |event, _, cx| {
+                        if event.standard_click() {
+                            super::super::open_managed_download_folder(directory.clone(), true, cx);
+                        }
+                    })),
+            ),
+        ))
+        .child(group(
+            t!("SettingsOverview.thread_group"),
+            surface(colors)
+                .child(multi_thread_row(colors, i18n, state))
+                .child(auto_thread_count_row(colors, i18n, state))
+                .child(max_threads_row(colors, i18n, state)),
+        ))
+        .child(group(
+            t!("SettingsOverview.source_group"),
+            surface(colors)
+                .child(github_source_row(colors, i18n, state))
+                .child(curseforge_source_row(colors, i18n, state)),
+        ))
+        .child(group(
+            t!("LauncherSettings.download.proxy.mode"),
+            surface(colors).child(proxy_mode_row(colors, i18n, state)),
+        ))
+}
+
+fn field_group(colors: &ThemeColors, id: &'static str) -> Stateful<Div> {
+    v_stack()
+        .id(id)
+        .w_full()
+        .border_t_1()
+        .border_color(colors.border)
 }
 
 fn github_source_row(
@@ -75,7 +108,7 @@ fn github_source_row(
         },
     );
 
-    card(colors, "settings-launcher-download-github-source")
+    field_group(colors, "settings-launcher-download-github-source")
         .child(
             card_header(
                 colors,
@@ -99,22 +132,6 @@ fn github_source_row(
             state.download_github_key_configured,
             "github",
         ))
-}
-
-fn section_title(colors: &ThemeColors, _i18n: &I18n) -> impl IntoElement {
-    div()
-        .w_full()
-        .pt(px(12.))
-        .pb(px(4.))
-        .text_size(px(15.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(colors.text_primary)
-        .child(
-            div()
-                .px(px(4.))
-                .py(px(2.))
-                .child(t!("LauncherSettings.download.title")),
-        )
 }
 
 fn multi_thread_row(
@@ -244,7 +261,7 @@ fn proxy_mode_row(
         },
     );
 
-    card(colors, "settings-launcher-download-proxy-mode")
+    field_group(colors, "settings-launcher-download-proxy-mode")
         .child(
             card_header(
                 colors,
@@ -276,26 +293,29 @@ fn curseforge_source_row(
     _i18n: &I18n,
     state: &SettingsPageState,
 ) -> impl IntoElement {
-    let values = vec![
-        SharedString::from("official"),
-        SharedString::from("mirror"),
-        SharedString::from("custom"),
+    use crate::config::settings::CurseForgeSource;
+    let values = [
+        CurseForgeSource::Auto,
+        CurseForgeSource::Official,
+        CurseForgeSource::MirrorOnly,
+        CurseForgeSource::Custom,
     ];
+    let automatic = if CurseForgeSource::Auto.uses_official(state.download_curseforge_key_configured) {
+        t!("LauncherSettings.download.curseforge_api_source.auto_official")
+    } else {
+        t!("LauncherSettings.download.curseforge_api_source.auto_mirror")
+    };
     let options = vec![
-        DropdownOption::from(t!(
-            "LauncherSettings.download.curseforge_api_source.official"
-        )),
+        DropdownOption::from(automatic),
+        DropdownOption::from(t!("LauncherSettings.download.curseforge_api_source.official")),
         DropdownOption::from(t!("LauncherSettings.download.curseforge_api_source.mirror")),
         DropdownOption::from(t!("LauncherSettings.download.curseforge_api_source.custom")),
     ];
     let selected_index = values
         .iter()
-        .position(|value| value.as_ref() == state.download_curseforge_api_source.as_ref())
-        .unwrap_or(1);
-    let label = options
-        .get(selected_index)
-        .map(|option| option.label.clone())
-        .unwrap_or_else(|| t!("LauncherSettings.download.curseforge_api_source.mirror"));
+        .position(|value| *value == state.download_curseforge_api_source)
+        .unwrap_or_default();
+    let label = options[selected_index].label.clone();
     let source_dropdown = Dropdown::new(
         SharedString::from("settings-launcher-download-cf-source-dropdown"),
         colors,
@@ -305,29 +325,31 @@ fn curseforge_source_row(
         selected_index,
         true,
         move |index, _window, cx| {
-            let selected = values
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| SharedString::from("mirror"));
+            let Some(&selected) = values.get(index) else { return };
             let snapshot = cx.update_global(|settings: &mut SettingsPageState, _cx| {
-                settings.download_curseforge_api_source = selected.clone();
+                settings.download_curseforge_api_source = selected;
                 snapshot_from_state(settings)
             });
             spawn_persist_settings(snapshot, None, cx);
         },
     );
 
-    card(colors, "settings-launcher-download-cf-source")
+    field_group(colors, "settings-launcher-download-cf-source")
         .child(
             card_header(
                 colors,
                 t!("LauncherSettings.download.curseforge_api_source"),
-                t!("LauncherSettings.download.curseforge_api_source_desc"),
+                match state.download_curseforge_api_source {
+                    CurseForgeSource::Auto => t!("LauncherSettings.download.curseforge_api_source_desc"),
+                    CurseForgeSource::MirrorOnly => t!("LauncherSettings.download.curseforge_api_source_desc.mirror"),
+                    CurseForgeSource::Official => t!("LauncherSettings.download.curseforge_api_source_desc.official"),
+                    CurseForgeSource::Custom => t!("LauncherSettings.download.curseforge_api_source_desc.custom"),
+                },
             )
             .child(source_dropdown),
         )
         .when(
-            state.download_curseforge_api_source.as_ref() == "custom",
+            state.download_curseforge_api_source == CurseForgeSource::Custom,
             |this| {
                 this.child(sub_input_row(
                     colors,

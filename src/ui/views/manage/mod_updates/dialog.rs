@@ -1,6 +1,6 @@
 use super::*;
 use crate::core::levilamina::updates::{CheckItem, CheckState};
-use crate::ui::components::dialog;
+use crate::ui::components::{dialog, tooltip::Tooltip};
 
 pub(in crate::ui::views::manage) fn render(
     state: &UpdateDialog,
@@ -198,10 +198,28 @@ fn render_report(
         .gap(px(10.))
         .text_size(px(13.))
         .text_color(colors.text_secondary)
-        .child(summary)
-        .when(
-            report.checked != 0 && (count != 0 || report.failures.is_empty()),
-            |content| content.child(t!("LeviLaminaUpdates.checked", count = report.checked)),
+        .child(
+            h_stack()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .pb(px(8.))
+                .border_b_1()
+                .border_color(colors.border)
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.text_primary)
+                        .child(summary),
+                )
+                .when(count != 0, |row| {
+                    row.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(colors.text_secondary)
+                            .child(t!("LeviLaminaUpdates.checked", count = report.checked)),
+                    )
+                }),
         );
     if count != 0 {
         let all = selected.iter().all(|selected| *selected);

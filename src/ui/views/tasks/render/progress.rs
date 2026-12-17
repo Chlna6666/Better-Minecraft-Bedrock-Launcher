@@ -79,6 +79,7 @@ fn downloaded_range_fill(segment: &DownloadedRangeSegment, fill: Hsla) -> AnyEle
         .bottom(px(0.))
         .left(relative(segment.start_offset))
         .w(relative(segment.width_fraction))
+        .rounded_full()
         .bg(fill)
         .into_any_element()
 }
@@ -95,10 +96,7 @@ pub(crate) fn panel(
 ) -> Div {
     let mode = mode(status, percent_opt);
     let fill = task_status_accent(status, kind, colors);
-    let track = Hsla {
-        a: if status == "completed" { 0.18 } else { 0.10 },
-        ..fill
-    };
+    let track = colors.surface;
 
     let mut bar = div()
         .w_full()

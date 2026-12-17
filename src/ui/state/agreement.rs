@@ -15,6 +15,7 @@ const AGREEMENT_EN_MD: &str = include_str!(concat!(
 pub struct AgreementState {
     pub accepted: bool,
     pub show_modal: bool,
+    in_onboarding: bool,
     pub agreement_scroll_handle: ScrollHandle,
     pub accept_unlocked: bool,
     cached_locale_key: Option<String>,
@@ -24,7 +25,8 @@ pub struct AgreementState {
 impl Global for AgreementState {}
 
 impl AgreementState {
-    pub fn initialize(&mut self, accepted: bool) {
+    pub fn initialize(&mut self, accepted: bool, in_onboarding: bool) {
+        self.in_onboarding = in_onboarding;
         self.accepted = accepted;
         self.show_modal = !accepted;
         self.agreement_scroll_handle = ScrollHandle::new();
@@ -39,6 +41,10 @@ impl AgreementState {
 
     pub fn is_visible(&self) -> bool {
         self.show_modal && !self.accepted
+    }
+
+    pub fn shows_standalone(&self) -> bool {
+        self.is_visible() && !self.in_onboarding
     }
 
     pub fn document(&mut self, locale_code: &str) -> Arc<Document> {
@@ -71,15 +77,7 @@ impl AgreementState {
             return false;
         }
 
-        let viewport_height = self.agreement_scroll_handle.bounds().size.height / px(1.);
-        if viewport_height <= 1.0 {
-            return false;
-        }
-
-        let max_scroll_y = self.agreement_scroll_handle.max_offset().height / px(1.);
-        let current_scroll_y = -(self.agreement_scroll_handle.offset().y / px(1.));
-        let reached_bottom = max_scroll_y <= 1.0 || current_scroll_y + 2.0 >= max_scroll_y;
-
+        let reached_bottom = scroll_reached_end(&self.agreement_scroll_handle);
         if reached_bottom {
             self.accept_unlocked = true;
             return true;
@@ -87,4 +85,27 @@ impl AgreementState {
 
         false
     }
+}
+
+pub(crate) fn scroll_reached_end(handle: &ScrollHandle) -> bool {
+    let viewport = handle.bounds();
+    let Some(content) = handle.bounds_for_item(0) else {
+        return false;
+    };
+    let measured_overflow = (content.bottom() - viewport.bottom()).max(px(0.));
+    let overflow = measured_overflow.max(handle.max_offset().height);
+    let scroll = -handle.offset().y;
+    viewport.size.height > px(1.) && content.size.height > px(1.) && scroll + px(2.) >= overflow
+}
+
+pub(crate) fn localized_document(locale: crate::i18n::Locale) -> Arc<Document> {
+    let markdown = if matches!(
+        locale,
+        crate::i18n::Locale::ZhCn | crate::i18n::Locale::ZhTw
+    ) {
+        AGREEMENT_ZH_MD
+    } else {
+        AGREEMENT_EN_MD
+    };
+    Arc::new(parse_document(markdown))
 }

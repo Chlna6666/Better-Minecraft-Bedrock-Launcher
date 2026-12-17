@@ -2,7 +2,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
 use crate::core::minecraft::launcher::preflight::{LaunchPlatform, detect_platform};
-use crate::ui::components::modal;
+use crate::ui::components::{button, dialog, modal};
 use crate::ui::components::scroll::ScrollableElement as _;
 use crate::ui::hooks::launcher::{
     cancel_prerequisites, dismiss_prerequisites, enable_developer_mode, install_game_input,
@@ -13,7 +13,7 @@ use crate::ui::hooks::launcher::{
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::launch_prereq::{LaunchPrereqOperation, LaunchPrereqState};
 use crate::ui::state::theme::ThemeState;
-use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
+use crate::ui::theme::ThemeColors;
 use crate::utils::mc_dependency::{
     GAMEINPUT_RELEASES_URL, GameInputInstallerSource,
 };
@@ -32,12 +32,7 @@ pub(super) fn render(
 
     let now = window.animation_time();
     let theme_state = cx.global::<ThemeState>();
-    let colors = lerp_theme_colors(
-        &LightColors::theme(),
-        &DarkColors::theme(),
-        theme_state.factor(now),
-        theme_state.accent,
-    );
+    let colors = theme_state.colors(now);
     let i18n = cx.global::<I18n>();
     let version = state.version.as_ref();
     let platform = state
@@ -76,7 +71,8 @@ pub(super) fn render(
     let action_enabled = !state.is_busy();
 
     let mut content = div()
-        .flex_1()
+        .id("launch-prerequisite-scroll")
+        .flex_shrink()
         .min_h(px(0.))
         .overflow_y_scrollbar()
         .scrollbar_width(px(0.))
@@ -116,14 +112,14 @@ pub(super) fn render(
     content = content.child(render_issue_sections(state, &colors, action_enabled, i18n));
     content = content.child(render_logs_section(state, &colors, i18n));
 
-    let mut recheck_button = secondary_button(&colors, t!("LaunchPrereq.recheck"), action_enabled);
+    let mut recheck_button = secondary_button(&colors, "prereq-recheck", t!("LaunchPrereq.recheck"), action_enabled);
     if action_enabled {
-        recheck_button = recheck_button.on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+        recheck_button = recheck_button.on_click(|_event, _window, cx| {
             recheck_prerequisites(cx);
         });
     }
-    let mut close_button = secondary_button(&colors, t!("common.cancel"), true);
-    close_button = close_button.on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+    let mut close_button = secondary_button(&colors, "prereq-cancel", t!("common.cancel"), true);
+    close_button = close_button.on_click(|_event, _window, cx| {
         if cx.global::<LaunchPrereqState>().is_busy() {
             cancel_prerequisites(cx);
         } else {
@@ -139,11 +135,13 @@ pub(super) fn render(
             platform,
             platform_label,
             t!("LaunchPrereq.footerHint"),
+            window.viewport_size(),
+            state.is_busy(),
             content,
             recheck_button,
             close_button,
         ),
-        hsla(0.0, 0.0, 0.0, 0.34),
+        colors.backdrop,
     )
     .into_any_element()
 }
@@ -240,23 +238,25 @@ fn render_issue_sections(
     if check.developer_mode_required {
         let mut open_settings_button = secondary_button(
             colors,
+            "prereq-open-settings",
             t!("LaunchPrereq.issueDeveloperMode.openSettings"),
             close_enabled,
         );
         if close_enabled {
             open_settings_button = open_settings_button
-                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                .on_click(|_event, _window, cx| {
                     open_developer_mode_settings(cx)
                 });
         }
         let mut modify_registry_button = primary_button(
             colors,
+            "prereq-modify-registry",
             t!("LaunchPrereq.issueDeveloperMode.modifyRegistry"),
             close_enabled,
         );
         if close_enabled {
             modify_registry_button = modify_registry_button
-                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                .on_click(|_event, _window, cx| {
                     enable_developer_mode(cx)
                 });
         }
@@ -277,12 +277,13 @@ fn render_issue_sections(
     if !check.missing_uwp_dependencies.is_empty() {
         let mut install_button = primary_button(
             colors,
+            "prereq-install-uwp",
             t!("LaunchPrereq.issueUwpDependencies.install"),
             close_enabled,
         );
         if close_enabled {
             install_button = install_button
-                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                .on_click(|_event, _window, cx| {
                     install_uwp_dependencies(cx)
                 });
         }
@@ -348,12 +349,13 @@ fn render_issue_sections(
     if let Some(plan) = check.game_input_plan.as_ref() {
         let mut install_button = primary_button(
             colors,
+            "prereq-install-game-input",
             t!("LaunchPrereq.issueGameInput.install"),
             close_enabled,
         );
         if close_enabled {
             install_button = install_button
-                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                .on_click(|_event, _window, cx| {
                     install_game_input(cx)
                 });
         }
@@ -424,12 +426,13 @@ fn render_issue_sections(
     if let Some(plan) = check.windows_app_sdk_plan.as_ref() {
         let mut install_button = primary_button(
             colors,
+            "prereq-install-app-sdk",
             t!("LaunchPrereq.issueWindowsAppSdk.install"),
             close_enabled,
         );
         if close_enabled {
             install_button = install_button
-                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                .on_click(|_event, _window, cx| {
                     install_windows_app_sdk(cx)
                 });
         }
@@ -567,109 +570,38 @@ fn render_shell(
     platform: LaunchPlatform,
     platform_label: SharedString,
     footer_hint: SharedString,
+    viewport: Size<Pixels>,
+    busy: bool,
     content: impl IntoElement,
-    recheck_button: Div,
-    close_button: Div,
-) -> Div {
-    let shell_radius = px(crate::ui::theme::tokens::radius::MD);
-
-    div()
-        .w(px(696.))
-        .max_w(relative(1.0))
-        .max_h(relative(1.0))
-        .rounded(shell_radius)
-        .bg(shell_bg(colors))
-        .border_1()
-        .border_color(shell_border(colors))
-        .shadow(shell_shadow(colors))
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .bg(header_bg(colors))
-                .rounded_t(shell_radius)
-                .px(px(22.))
-                .py(px(18.))
-                .border_b_1()
-                .border_color(section_border(colors))
-                .flex()
-                .items_start()
-                .justify_between()
-                .gap(px(16.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .items_start()
-                        .gap(px(12.))
-                        .child(icon_shell(
-                            colors,
-                            lucide_gpui::icon!(shield_check),
-                            colors.accent,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .text_size(px(18.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(colors.text_primary)
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .line_height(relative(1.45))
-                                        .text_color(colors.text_secondary)
-                                        .child(subtitle),
-                                ),
-                        ),
-                )
-                .child(platform_badge(colors, platform, platform_label)),
-        )
-        .child(
-            div()
-                .bg(body_bg(colors))
-                .flex_1()
-                .min_h(px(0.))
-                .p(px(18.))
-                .flex()
-                .flex_col()
-                .child(content),
-        )
-        .child(
-            div()
-                .bg(footer_bg(colors))
-                .rounded_b(shell_radius)
-                .px(px(18.))
-                .py(px(14.))
-                .border_t_1()
-                .border_color(section_border(colors))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(colors.text_muted)
-                        .child(footer_hint),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(recheck_button)
-                        .child(close_button),
-                ),
-        )
+    recheck_button: Stateful<Div>,
+    close_button: Stateful<Div>,
+) -> Stateful<Div> {
+    let compact = viewport.width <= px(760.);
+    let inset = px(if compact { 16. } else { 24. });
+    let shell_width = px(472.).min((viewport.width - px(32.)).max(px(0.)));
+    let header = if busy {
+        // A system repair cannot be dismissed through the title bar while it is active.
+        dialog::header(colors, title, None::<SharedString>).px(inset)
+    } else {
+        dialog::title_bar(colors, title, dismiss_prerequisites).pl(inset)
+    };
+    let summary = h_stack().items_center().justify_between().flex_wrap().gap(px(8.))
+        .px(inset).pb(px(14.)).flex_none()
+        .child(div().flex_1().min_w(px(0.)).text_size(px(13.)).line_height(px(19.))
+            .text_color(colors.text_secondary).child(subtitle))
+        .child(platform_badge(colors, platform, platform_label));
+    dialog::container(colors, shell_width)
+        .id("launch-prerequisite-dialog")
+        .debug_selector(|| "launch-prerequisite-dialog".to_string())
+        .max_h(viewport.height * 0.90)
+        .child(header.flex_none())
+        .child(summary)
+        .child(div().flex().flex_col().flex_shrink().min_h(px(0.)).overflow_hidden()
+            .px(inset).pb(px(12.)).child(content))
+        .child(dialog::actions(colors,
+            div().flex_1().min_w(px(96.)).text_size(px(11.)).text_color(colors.text_muted).child(footer_hint),
+            h_stack().flex_none().items_center().gap(px(8.)).child(recheck_button).child(close_button),
+        ).px(inset))
 }
 
 fn issue_card(
@@ -744,7 +676,7 @@ fn section_card(colors: &ThemeColors) -> Div {
         .gap(px(10.))
 }
 
-fn developer_mode_actions(open_settings_button: Div, modify_registry_button: Div) -> AnyElement {
+fn developer_mode_actions(open_settings_button: Stateful<Div>, modify_registry_button: Stateful<Div>) -> AnyElement {
     div()
         .flex_none()
         .w(px(200.))
@@ -994,7 +926,7 @@ fn platform_badge(
     label: SharedString,
 ) -> AnyElement {
     let (background, foreground) = match platform {
-        LaunchPlatform::Uwp => (colors.badge_stable_bg, colors.badge_stable_text),
+        LaunchPlatform::Uwp => (colors.accent_wash, colors.accent_text),
         LaunchPlatform::Gdk => (colors.badge_beta_bg, colors.badge_beta_text),
     };
 
@@ -1010,8 +942,10 @@ fn platform_badge(
         .into_any_element()
 }
 
-fn primary_button(colors: &ThemeColors, label: SharedString, enabled: bool) -> Div {
-    div()
+fn primary_button(
+    colors: &ThemeColors, id: &'static str, label: SharedString, enabled: bool,
+) -> Stateful<Div> {
+    div().id(id)
         .h(px(36.))
         .min_w(px(82.))
         .px(px(14.))
@@ -1024,40 +958,18 @@ fn primary_button(colors: &ThemeColors, label: SharedString, enabled: bool) -> D
         .font_weight(FontWeight::BOLD)
         .text_color(colors.btn_primary_text)
         .when(enabled, |this| {
-            this.cursor_pointer()
+            this.tab_index(0).focus_visible(|style| style.underline())
+                .cursor_pointer()
                 .hover(|style| style.bg(colors.accent_hover))
         })
         .when(!enabled, |this| this.opacity(0.45))
         .child(label)
 }
 
-fn secondary_button(colors: &ThemeColors, label: SharedString, enabled: bool) -> Div {
-    div()
-        .h(px(36.))
-        .min_w(px(82.))
-        .px(px(14.))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(Hsla {
-            a: 0.68,
-            ..colors.settings_field_bg
-        })
-        .border_1()
-        .border_color(Hsla {
-            a: 0.10,
-            ..colors.border
-        })
-        .text_size(px(13.))
-        .font_weight(FontWeight::BOLD)
-        .text_color(colors.text_primary)
-        .when(enabled, |this| {
-            this.cursor_pointer()
-                .hover(|style| style.bg(colors.surface_hover))
-        })
-        .when(!enabled, |this| this.opacity(0.45))
-        .child(label)
+fn secondary_button(colors: &ThemeColors, id: &'static str, label: SharedString, enabled: bool) -> Stateful<Div> {
+    button::secondary_button(&colors.system_actions(), id, label)
+        .h(px(34.)).min_w(px(76.)).tab_stop(enabled)
+        .opacity(if enabled { 1. } else { 0.5 })
 }
 
 fn operation_label(operation: LaunchPrereqOperation, _i18n: &I18n) -> SharedString {
@@ -1102,46 +1014,8 @@ fn is_dark(colors: &ThemeColors) -> bool {
     colors.bg.l < 0.45
 }
 
-fn shell_bg(colors: &ThemeColors) -> Hsla {
-    Hsla {
-        a: 0.98,
-        ..colors.bg
-    }
-}
-
-fn shell_border(colors: &ThemeColors) -> Hsla {
-    colors.border
-}
-
-fn shell_shadow(colors: &ThemeColors) -> Vec<BoxShadow> {
-    let shadow_alpha = if is_dark(colors) {
-        0.18
-    } else {
-        0.14
-    };
-
-    vec![BoxShadow {
-        color: hsla(0.0, 0.0, 0.0, shadow_alpha),
-        blur_radius: px(24.),
-        spread_radius: px(-12.),
-        offset: point(px(0.), px(12.)),
-    }]
-}
-
-fn header_bg(colors: &ThemeColors) -> Hsla {
-    colors.surface
-}
-
-fn body_bg(colors: &ThemeColors) -> Hsla {
-    colors.bg
-}
-
-fn footer_bg(colors: &ThemeColors) -> Hsla {
-    colors.surface
-}
-
 fn section_bg(colors: &ThemeColors) -> Hsla {
-    colors.settings_card_bg
+    colors.surface
 }
 
 fn section_border(colors: &ThemeColors) -> Hsla {
@@ -1149,7 +1023,7 @@ fn section_border(colors: &ThemeColors) -> Hsla {
 }
 
 fn nested_bg(colors: &ThemeColors) -> Hsla {
-    colors.settings_field_bg
+    colors.paper
 }
 
 fn issue_row_bg(

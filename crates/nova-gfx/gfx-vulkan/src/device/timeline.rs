@@ -18,11 +18,15 @@ pub(super) struct TimelinePoint {
 
 impl TimelinePoint {
     pub(super) fn wait(self) -> std::result::Result<(), vk::Result> {
+        self.wait_with_timeout(u64::MAX)
+    }
+
+    pub(super) fn wait_with_timeout(&self, timeout_ns: u64) -> std::result::Result<(), vk::Result> {
         let semaphores = [self.semaphore];
         let values = [self.value];
         let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
         // SAFETY: device teardown joins every worker before destroying the semaphore.
-        unsafe { self.device.wait_semaphores(&info, u64::MAX) }
+        unsafe { self.device.wait_semaphores(&info, timeout_ns) }
     }
 }
 

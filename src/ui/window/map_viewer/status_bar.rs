@@ -1,6 +1,7 @@
 use crate::tasks::TaskStage;
 use super::model::*;
-use super::panels::{compact_activity_label, dimension_label, panel_title};
+use super::panels::{compact_activity_label, panel_title};
+use crate::ui::components::{icon::themed_icon, tooltip::Tooltip};
 use super::prelude::*;
 
 impl View {
@@ -111,139 +112,76 @@ impl View {
         cx: &mut Context<Self>,
     ) -> Div {
         let i18n = cx.global::<I18n>().clone();
-        let visible_local_progress = self.visible_chunk_transfer_progress();
-        let local_progress = visible_local_progress.map(|(progress, _active)| progress);
-        let local_progress_active =
-            visible_local_progress.is_some_and(|(_progress, active)| active);
-        let active_tasks = self.active_task_snapshots();
-        let finished_tasks = self.finished_task_snapshots(1);
-        let task_count = active_tasks.len();
-        let has_running_work = local_progress_active || task_count > 0;
-        let task_label = match (
-            local_progress_active,
-            local_progress.is_some(),
-            task_count,
-            finished_tasks.first(),
-        ) {
-            (true, _, 0, _) => t!("MapViewer.progress_open"),
-            (true, _, 1, _) => t!(
-                "MapViewer.progress_open_stage",
-                stage = &active_tasks[0].stage
-            ),
-            (true, _, count, _) => {
-                let count = count.to_string();
-                t!("MapViewer.progress_open_tasks", count = &count)
+        let c = colors;
+        let local = self.visible_chunk_transfer_progress();
+        // The closed tray needs a single running task, not two sorted copies
+        // of the complete task history on each pan or hover.
+        let task = self.task_snapshots.values()
+            .filter(|task| !task.is_terminal())
+            .max_by_key(|task| (task.started_at_unix, task.last_update_unix));
+        let map = self.map_canvas_visible();
+        let status = if self.import_active() && !self.import_has_source() {
+            match self.ui_state.workspace() {
+                Workspace::Model => t!("MapViewer.core.tool_stripe.model_to_blocks"),
+                Workspace::Pixels => t!("MapViewer.core.tool_stripe.pixel_art"),
+                _ => t!("MapViewer.core.tool_stripe.map_art"),
             }
-            (false, true, 0, _) => t!("MapViewer.recent_completed"),
-            (false, true, 1, _) => t!(
-                "MapViewer.recent_completed_stage",
-                stage = &active_tasks[0].stage
-            ),
-            (false, true, count, _) => {
-                let count = count.to_string();
-                t!("MapViewer.recent_completed_tasks", count = &count)
-            }
-            (false, false, 0, Some(snapshot)) => t!(
-                "MapViewer.task_status",
-                status = &task_status_label(&i18n, snapshot.status.as_ref()),
-                title = &snapshot.title
-            ),
-            (false, false, 0, None) => t!("MapViewer.no_background_tasks"),
-            (false, false, 1, _) => t!(
-                "MapViewer.background_task_stage",
-                stage = &active_tasks[0].stage
-            ),
-            (false, false, count, _) => {
-                let count = count.to_string();
-                t!("MapViewer.background_tasks", count = &count)
-            }
-        };
-        let primary_active_task = local_progress
-            .is_none()
-            .then(|| active_tasks.first().cloned())
-            .flatten();
-        let activity_label = if local_progress_active {
-            t!("MapViewer.running")
-        } else if local_progress.is_some() {
-            t!("MapViewer.completed")
         } else {
-            compact_activity_label(&i18n, self)
+            self.status.clone()
         };
-        let center = self.viewport.center_block(self.active_layout);
-        let hover = self.hover_chunk_pos();
-
-        div()
-            .h(px(IDE_STATUS_BAR_HEIGHT))
-            .flex_none()
-            .border_t_1()
-            .border_color(Hsla {
-                a: CHROME_HAIRLINE_ALPHA,
-                ..colors.border
+        let active = self.ui_state.bottom_panel_open.then_some(self.ui_state.active_bottom_tab);
+        let entries = [
+            ("tile-tree", lucide_gpui::icon!(layers), t!("MapViewer.chunk_tree"), MapViewerBottomTab::ChunkTree),
+            ("details", lucide_gpui::icon!(info), t!("MapViewer.details"), MapViewerBottomTab::Details),
+            ("history", lucide_gpui::icon!(history), t!("MapViewer.history"), MapViewerBottomTab::History),
+            ("diagnostics", lucide_gpui::icon!(activity), t!("MapViewer.diagnostics"), MapViewerBottomTab::Diagnostics),
+            ("tasks", lucide_gpui::icon!(list), t!("MapViewer.studio.tasks"), MapViewerBottomTab::Tasks),
+        ];
+        div().h(px(IDE_STATUS_BAR_HEIGHT)).flex_none().border_t_1().border_color(c.border)
+            .bg(c.paper).px(px(10.)).flex().items_center().gap(px(4.))
+            .text_size(px(12.)).text_color(c.text_secondary)
+            .children(entries.into_iter().map(|(id, icon, title, tab)| {
+                let selected = active == Some(tab);
+                let running = tab == MapViewerBottomTab::Tasks && (task.is_some() || local.is_some_and(|(_,a)| a));
+                let color = if selected || running { c.accent } else { c.text_secondary };
+                div().id(id).flex().flex_none().items_center().gap(px(5.)).h(px(26.)).px(px(8.))
+                    .cursor_pointer().text_color(color)
+                    .when(selected, |button| button.bg(c.surface_hover).border_t_2().border_color(c.accent))
+                    .when(!selected, |button| button.hover(|h| h.bg(c.surface_hover)))
+                    .child(themed_icon(icon, 14., color))
+                    .child(title)
+                    .when(running, |button| button.child(div().size(px(5.)).rounded_full().bg(c.accent)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this,_,_,cx| {
+                        this.toggle_bottom_tab(tab, cx);
+                        cx.stop_propagation();
+                    }))
+            }))
+            .child(separator(c))
+            .child(Tooltip::new(status.clone()).attach(div().id("world-status").flex_1().min_w(px(0.))
+                .px(px(5.)).text_ellipsis().text_size(px(11.5)).child(status)))
+            .when_some(local, |bar, (progress, active)| bar.child(local_progress_inline(c, progress, active)))
+            .when(local.is_none(), |bar| {
+                if let Some(task) = task {
+                    bar.child(task_progress_inline(c, &i18n, task))
+                } else if map {
+                    let center = self.viewport.center_block(self.active_layout);
+                    let hover = self.hover_chunk_pos();
+                    let label = compact_activity_label(&i18n, self);
+                    bar.child(div().flex_none().px(px(6.)).child(label))
+                        .when(self.window_width >= 1130., |bar| {
+                            bar.child(separator(c)).child(div().px(px(6.)).child(t!(
+                                "MapViewer.studio.coords", x = hover.x, z = hover.z,
+                                cx = center.0.div_euclid(16), cz = center.1.div_euclid(16)
+                            )))
+                        })
+                } else { bar }
             })
-            .bg(Hsla {
-                a: CHROME_SURFACE_ALPHA,
-                ..colors.surface
+            .when(active.is_some(), |bar| {
+                bar.child(div().size(px(26.)).flex().items_center().justify_center().rounded(px(7.))
+                    .cursor_pointer().hover(|h| h.bg(c.surface_hover))
+                    .child(themed_icon(lucide_gpui::icon!(chevron_down), 15., c.text_primary))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.toggle_bottom_panel(cx))))
             })
-            .px(px(10.0))
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .text_size(px(11.0))
-            .text_color(colors.text_secondary)
-            .child(
-                div()
-                    .flex_none()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors.text_primary)
-                    .child(activity_label),
-            )
-            .child(separator(colors))
-            .child(div().flex_none().child(format!(
-                "{} · Y {} · {:.0}%",
-                dimension_label(self.dimension),
-                self.y_layer,
-                self.viewport.scale * 100.0
-            )))
-            .child(separator(colors))
-            .child(div().flex_none().child(format!(
-                "Hover chunk {},{} · Center {},{}",
-                hover.x,
-                hover.z,
-                center.0.div_euclid(16),
-                center.1.div_euclid(16)
-            )))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .text_color(colors.text_muted)
-                    .child(self.status.clone()),
-            )
-            .when_some(visible_local_progress, |this, (progress, active)| {
-                this.child(local_progress_inline(colors, progress, active))
-            })
-            .when_some(primary_active_task.as_ref(), |this, snapshot| {
-                this.child(task_progress_inline(colors, &i18n, snapshot))
-            })
-            .child(
-                div()
-                    .flex_none()
-                    .cursor_pointer()
-                    .text_color(if has_running_work {
-                        colors.accent
-                    } else {
-                        colors.text_muted
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| {
-                            this.set_bottom_tab(MapViewerBottomTab::ChunkTree, cx);
-                        }),
-                    )
-                    .child(task_label),
-            )
     }
 
     pub(super) fn render_operation_progress_panel(
@@ -254,23 +192,12 @@ impl View {
         let i18n = cx.global::<I18n>().clone();
         let active_tasks = self.active_task_snapshots();
         let finished_tasks = self.finished_task_snapshots(3);
-        let width = (self.window_width * 0.28).clamp(300.0, 380.0);
 
         div()
-            .w(px(width))
-            .flex_none()
-            .min_h(px(0.0))
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .border_1()
-            .border_color(Hsla {
-                a: 0.24,
-                ..colors.border
-            })
-            .bg(Hsla {
-                a: 0.38,
-                ..colors.surface_hover
-            })
-            .p(px(10.0))
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .p(px(12.))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -287,13 +214,7 @@ impl View {
                 |this| {
                     this.child(
                         div()
-                            .rounded(px(crate::ui::theme::tokens::radius::SM))
-                            .border_1()
-                            .border_color(Hsla {
-                                a: 0.18,
-                                ..colors.border
-                            })
-                            .p(px(10.0))
+                            .min_w(px(0.))
                             .text_size(px(12.0))
                             .line_height(px(18.0))
                             .text_color(colors.text_muted)

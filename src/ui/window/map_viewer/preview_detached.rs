@@ -153,7 +153,11 @@ impl Render for DetachedPreview3dView {
                 main.preview_3d.model_rotation,
                 main.preview_3d.signature.map(|signature| signature.bounds),
                 main.preview_3d.render_in_flight,
-                main.preview_3d_stats_label(),
+                if main.preview_3d.mesh.is_some() {
+                    main.preview_3d_stats_label()
+                } else {
+                    main.preview_3d_empty_label()
+                },
             )
         });
 
@@ -177,11 +181,11 @@ impl Render for DetachedPreview3dView {
             .min_h(px(0.0))
             .flex()
             .flex_col()
-            .bg(colors.bg)
+            .bg(colors.paper)
             .track_focus(&self.focus)
             .child(
                 div()
-                    .h(px(52.0))
+                    .h(px(56.))
                     .flex_none()
                     .px(px(12.0))
                     .border_b_1()
@@ -194,15 +198,23 @@ impl Render for DetachedPreview3dView {
                             .flex_1()
                             .min_w(px(0.0))
                             .flex()
-                            .items_center()
-                            .gap(px(8.0))
+                            .flex_col()
+                            .gap(px(2.))
                             .child(panel_title(&colors, t!("MapViewer.preview_model")))
-                            .when(mesh.is_some() && loading, |this| {
-                                this.child(status_badge(&colors, t!("MapViewer.streaming_update")))
+                            .when_some(mesh.as_deref(), |header, mesh| {
+                                header.child(preview_metrics(&colors, mesh, stats.clone()))
                             }),
                     )
+                    .when(mesh.is_some() && loading, |bar| {
+                        bar.child(status_badge(&colors, t!("MapViewer.streaming_update")))
+                    })
                     .child(
-                        toolbar_button(&colors, t!("MapViewer.refresh")).on_mouse_down(
+                        preview_control(
+                            &colors,
+                            "preview-refresh",
+                            lucide_gpui::icon!(refresh_cw),
+                            t!("MapViewer.refresh"),
+                        ).on_mouse_down(
                             MouseButton::Left,
                             move |_event, _window, cx| {
                                 if let Some(owner) = owner_for_refresh.upgrade() {
@@ -212,7 +224,12 @@ impl Render for DetachedPreview3dView {
                         ),
                     )
                     .child(
-                        toolbar_button(&colors, t!("MapViewer.reset_view")).on_mouse_down(
+                        preview_control(
+                            &colors,
+                            "preview-reset",
+                            lucide_gpui::icon!(rotate_ccw),
+                            t!("MapViewer.reset_view"),
+                        ).on_mouse_down(
                             MouseButton::Left,
                             move |_event, _window, cx| {
                                 if let Some(owner) = owner_for_reset.upgrade() {
@@ -222,7 +239,12 @@ impl Render for DetachedPreview3dView {
                         ),
                     )
                     .child(
-                        toolbar_button(&colors, t!("MapViewer.redock")).on_mouse_down(
+                        preview_control(
+                            &colors,
+                            "preview-dock",
+                            lucide_gpui::icon!(minimize_2),
+                            t!("MapViewer.redock"),
+                        ).on_mouse_down(
                             MouseButton::Left,
                             move |_event, _window, cx| {
                                 if let Some(owner) = owner_for_dock.upgrade() {
@@ -235,29 +257,12 @@ impl Render for DetachedPreview3dView {
                         ),
                     ),
             )
-            .when(mesh.is_some(), |this| {
-                this.child(
-                    div()
-                        .h(px(28.0))
-                        .flex_none()
-                        .px(px(12.0))
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.0))
-                        .text_color(colors.text_muted)
-                        .child(stats),
-                )
-            })
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .min_w(px(0.0))
                     .min_h(px(0.0))
-                    .m(px(10.0))
-                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                    .border_1()
-                    .border_color(colors.border)
                     .bg(colors.surface)
                     .overflow_hidden()
                     .on_mouse_down(
@@ -306,6 +311,7 @@ impl Render for DetachedPreview3dView {
                         this.with_owner(cx, |main, cx| main.preview_3d_zoom_by(factor, cx));
                         cx.stop_propagation();
                     }))
+                    .when(mesh.is_none(), |panel| panel.child(preview_placeholder(&colors, stats)))
                     .when_some(mesh, |this, mesh| {
                         let frame = detached_preview_world_frame(mesh.as_ref(), selection_bounds);
                         match mesh.scene_view_for(
@@ -377,12 +383,7 @@ fn detached_preview_world_frame(
 
 fn detached_theme_colors(now: std::time::Instant, cx: &App) -> ThemeColors {
     let theme = cx.global::<ThemeState>();
-    lerp_theme_colors(
-        &LightColors::theme(),
-        &DarkColors::theme(),
-        theme.factor(now),
-        theme.accent,
-    )
+    theme.colors(now)
 }
 
 impl View {

@@ -21,7 +21,6 @@ pub(super) struct SettingsSnapshot {
     pub(super) frame_rate_limit: u32,
     pub(super) renderer_backend: String,
     pub(super) gpu_adapter_name: String,
-    pub(super) stats_upload: bool,
     pub(super) error_report_sentry_enabled: bool,
     pub(super) error_report_sentry_auto: bool,
     pub(super) update_channel_nightly: bool,
@@ -32,7 +31,7 @@ pub(super) struct SettingsSnapshot {
     pub(super) download_proxy_type: String,
     pub(super) download_github_source: String,
     pub(super) download_github_custom_mirror: String,
-    pub(super) download_curseforge_api_source: String,
+    pub(super) download_curseforge_api_source: crate::config::settings::CurseForgeSource,
     pub(super) download_curseforge_api_base: String,
     pub(super) download_http_proxy_url: String,
     pub(super) download_socks_proxy_url: String,
@@ -40,7 +39,6 @@ pub(super) struct SettingsSnapshot {
     pub(super) background_option: String,
     pub(super) local_image_path: String,
     pub(super) network_image_url: String,
-    pub(super) background_blur: f32,
     pub(super) show_launch_animation: bool,
     pub(super) font_source: String,
     pub(super) local_font_path: String,
@@ -60,7 +58,6 @@ pub(super) fn snapshot_from_state(state: &SettingsPageState) -> SettingsSnapshot
         frame_rate_limit: state.frame_rate_limit,
         renderer_backend: state.renderer_backend.to_string(),
         gpu_adapter_name: state.gpu_adapter_name.to_string(),
-        stats_upload: state.stats_upload,
         error_report_sentry_enabled: state.error_report_sentry_enabled,
         error_report_sentry_auto: state.error_report_sentry_auto,
         update_channel_nightly: state.update_channel_nightly,
@@ -71,7 +68,7 @@ pub(super) fn snapshot_from_state(state: &SettingsPageState) -> SettingsSnapshot
         download_proxy_type: state.download_proxy_type.to_string(),
         download_github_source: state.download_github_source.to_string(),
         download_github_custom_mirror: state.download_github_custom_mirror.to_string(),
-        download_curseforge_api_source: state.download_curseforge_api_source.to_string(),
+        download_curseforge_api_source: state.download_curseforge_api_source,
         download_curseforge_api_base: state.download_curseforge_api_base.to_string(),
         download_http_proxy_url: state.download_http_proxy_url.to_string(),
         download_socks_proxy_url: state.download_socks_proxy_url.to_string(),
@@ -79,7 +76,6 @@ pub(super) fn snapshot_from_state(state: &SettingsPageState) -> SettingsSnapshot
         background_option: state.background_option.to_string(),
         local_image_path: state.local_image_path.to_string(),
         network_image_url: state.network_image_url.to_string(),
-        background_blur: crate::config::settings::clamp_background_blur(state.background_blur),
         show_launch_animation: state.show_launch_animation,
         font_source: state.font_source.to_string(),
         local_font_path: state.local_font_path.to_string(),
@@ -126,7 +122,6 @@ pub(super) fn spawn_persist_settings(
                     crate::config::settings::normalize_renderer_backend(&snapshot.renderer_backend);
                 cfg.launcher.gpu_adapter_name =
                     crate::config::settings::normalize_gpu_adapter_name(&snapshot.gpu_adapter_name);
-                cfg.launcher.stats_upload = snapshot.stats_upload;
                 cfg.launcher.error_report_sentry_enabled = snapshot.error_report_sentry_enabled;
                 if cfg.launcher.error_report_sentry_dsn.trim().is_empty() {
                     cfg.launcher.error_report_sentry_dsn =
@@ -157,29 +152,17 @@ pub(super) fn spawn_persist_settings(
                         _ => crate::config::settings::GithubSource::Auto,
                     };
                 cfg.launcher.download.github.custom_mirror = snapshot.download_github_custom_mirror;
-                let old_curseforge_source = cfg.launcher.download.curseforge_api_source.clone();
-                let old_curseforge_base = cfg.launcher.download.curseforge_api_base.clone();
-                cfg.launcher.download.curseforge_api_source = match snapshot
-                    .download_curseforge_api_source
-                    .to_lowercase()
-                    .as_str()
-                {
-                    "official" => "official".to_string(),
-                    "custom" => "custom".to_string(),
-                    _ => "mirror".to_string(),
-                };
+                curseforge_source_changed = cfg.launcher.download.curseforge_api_source
+                    != snapshot.download_curseforge_api_source
+                    || cfg.launcher.download.curseforge_api_base != snapshot.download_curseforge_api_base;
+                cfg.launcher.download.curseforge_api_source = snapshot.download_curseforge_api_source;
                 cfg.launcher.download.curseforge_api_base = snapshot.download_curseforge_api_base;
-                curseforge_source_changed = old_curseforge_source
-                    != cfg.launcher.download.curseforge_api_source
-                    || old_curseforge_base != cfg.launcher.download.curseforge_api_base;
                 cfg.launcher.download.proxy.http_proxy_url = snapshot.download_http_proxy_url;
                 cfg.launcher.download.proxy.socks_proxy_url = snapshot.download_socks_proxy_url;
                 cfg.custom_style.theme_color = snapshot.theme_color;
                 cfg.custom_style.background_option = snapshot.background_option;
                 cfg.custom_style.local_image_path = snapshot.local_image_path;
                 cfg.custom_style.network_image_url = snapshot.network_image_url;
-                cfg.custom_style.background_blur =
-                    crate::config::settings::clamp_background_blur(snapshot.background_blur);
                 cfg.custom_style.show_launch_animation = snapshot.show_launch_animation;
                 cfg.custom_style.font_source =
                     crate::config::settings::normalize_font_source(&snapshot.font_source);
@@ -236,130 +219,156 @@ pub(super) fn spawn_persist_settings(
     .detach();
 }
 
-pub(super) fn spawn_persist_background_blur(blur: f32, cx: &mut App) {
-    let blur = crate::config::settings::clamp_background_blur(blur);
+// Slider changes never write to disk. Save both effects as one revision on release
+// (or when leaving the dialog), independent of unrelated font and source edits.
+pub(crate) fn commit_background_preview(state: &mut SettingsPageState, cx: &mut App) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_REQUEST: AtomicU64 = AtomicU64::new(0);
+
+    if !state.loaded || !state.background_preview_changed() {
+        return;
+    }
+    let blur = crate::config::settings::clamp_background_blur(state.background_blur_preview);
+    let opacity = crate::config::settings::clamp_background_opacity(state.background_opacity_preview);
+    state.background_blur = blur;
+    state.background_blur_preview = blur;
+    state.background_opacity = opacity;
+    state.background_opacity_preview = opacity;
+
+    let request = LAST_REQUEST.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     cx.spawn(async move |_cx| {
         let result = crate::tasks::runtime::blocking::run_io(move || {
             crate::config::settings::update(|cfg| {
-                cfg.custom_style.background_blur = blur;
-            })?;
-            Ok::<(), std::io::Error>(())
+                if LAST_REQUEST.load(Ordering::Acquire) == request {
+                    cfg.custom_style.background_blur = blur;
+                    cfg.custom_style.background_opacity = opacity;
+                }
+            })
         })
         .await;
+        if let Err(error) = result.and_then(|r| r.map_err(|error| error.to_string())) {
+            warn!(%error, "persist background effects failed");
+        }
+    })
+    .detach();
+}
 
-        match result {
-            Err(error) => warn!("persist background blur join error: {error}"),
-            Ok(Err(error)) => warn!("persist background blur failed: {error}"),
-            Ok(Ok(())) => {}
+pub(super) fn persist_chrome_material(mode: crate::config::settings::GlassMaterial, cx: &mut App) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_REQUEST: AtomicU64 = AtomicU64::new(0);
+    let style = cx.global::<SettingsPageState>();
+    let blur = style.chrome_blur;
+    let request = LAST_REQUEST.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    cx.spawn(async move |_cx| {
+        let result = crate::tasks::runtime::blocking::run_io(move || {
+            if LAST_REQUEST.load(Ordering::Acquire) != request {
+                return Ok(());
+            }
+            crate::config::settings::update(|cfg| {
+                if LAST_REQUEST.load(Ordering::Acquire) != request {
+                    return;
+                }
+                cfg.custom_style.glass_material = Some(mode);
+                cfg.custom_style.chrome_blur = blur;
+                cfg.custom_style.glass_effect_enabled =
+                    mode != crate::config::settings::GlassMaterial::Off;
+            })
+        })
+        .await;
+        if let Err(error) = result.and_then(|r| r.map_err(|error| error.to_string())) {
+            tracing::warn!(%error, "persist chrome material failed");
         }
     })
     .detach();
 }
 
 pub(super) fn card(colors: &ThemeColors, id: &'static str) -> Stateful<Div> {
-    // 设置页位于可自定义背景之上：提高表面不透明度，保证文字对比度稳定。
-    crate::ui::components::page_shell::glass_card(colors)
-        .shadow(Vec::new())
-        .bg(Hsla {
-            a: 0.94,
-            ..colors.settings_card_bg
-        })
-        .border_color(Hsla {
-            a: 0.28,
-            ..colors.border
-        })
+    crate::ui::components::page_shell::page_panel(colors)
         .id(id)
-        .relative()
+        .w_full()
+        .flex_none()
+}
+
+pub(super) fn group(c: &ThemeColors, title: SharedString) -> Div {
+    crate::ui::components::page_shell::page_panel(c)
+        .flex_none()
+        .flex()
+        .flex_col()
         .w_full()
         .child(
-            div()
-                .absolute()
-                .top_0()
-                .left(px(14.))
-                .right(px(14.))
-                .h(px(1.))
-                .bg(Hsla {
-                    a: 0.10,
-                    ..colors.border
-                }),
+            h_stack()
+                .h(px(35.))
+                .items_center()
+                .px(px(13.))
+                .text_size(px(14.))
+                .font_weight(FontWeight::BOLD)
+                .child(title),
         )
 }
 
-pub(super) fn flat_card(colors: &ThemeColors, id: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .relative()
+pub(super) fn disclosure(
+    c: &ThemeColors,
+    state: &SettingsPageState,
+    id: &'static str,
+    title: SharedString,
+    body: impl FnOnce() -> Div,
+) -> Div {
+    let open = state.expanded.contains(id);
+    crate::ui::components::page_shell::page_panel(c)
         .w_full()
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .overflow_hidden()
-        .border_1()
-        .border_color(Hsla {
-            a: 0.28,
-            ..colors.border
-        })
-        .bg(Hsla {
-            a: 0.94,
-            ..colors.settings_card_bg
-        })
+        .flex_none()
         .child(
-            div()
-                .absolute()
-                .top_0()
-                .left(px(14.))
-                .right(px(14.))
-                .h(px(1.))
-                .bg(Hsla {
-                    a: 0.10,
-                    ..colors.border
+            crate::ui::components::button::selectable(c, id)
+                .flex()
+                .h(px(38.))
+                .px(px(13.))
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(crate::ui::components::icon::themed_icon(
+                    if open {
+                        lucide_gpui::icon!(chevron_down)
+                    } else {
+                        lucide_gpui::icon!(chevron_right)
+                    },
+                    14.,
+                    c.text_primary,
+                ))
+                .child(title)
+                .on_click(move |_, _, cx| {
+                    cx.update_global(|s: &mut SettingsPageState, _| {
+                        if !s.expanded.remove(id) {
+                            s.expanded.insert(id);
+                        }
+                    })
                 }),
         )
+        .when(open, |s| s.child(body()))
+}
+
+pub(super) fn row(c: &ThemeColors) -> Div {
+    h_stack()
+        .flex_none()
+        .w_full()
+        .min_h(px(44.))
+        .px(px(13.))
+        .py(px(5.))
+        .border_t_1()
+        .border_color(c.border)
+        .gap(px(12.))
+        .items_center()
+        .justify_between()
+        .text_color(c.text_primary)
+        .text_size(px(14.))
+        .font_weight(FontWeight::SEMIBOLD)
 }
 
 pub(super) fn inline_card(colors: &ThemeColors, id: &'static str) -> Stateful<Div> {
-    card(colors, id)
-        .px(px(16.))
-        .py(px(16.))
-        .flex()
-        .items_start()
-        .justify_between()
-        .gap(px(22.))
-        .hover(|this| {
-            this.bg(Hsla {
-                a: 0.94,
-                ..colors.surface_hover
-            })
-            .border_color(Hsla {
-                a: 0.30,
-                ..colors.border
-            })
-        })
+    row(colors).id(id)
 }
 
-pub(super) fn flat_inline_card(colors: &ThemeColors, id: &'static str) -> Stateful<Div> {
-    flat_card(colors, id)
-        .px(px(16.))
-        .py(px(16.))
-        .flex()
-        .items_start()
-        .justify_between()
-        .gap(px(22.))
-        .hover(|this| {
-            this.bg(Hsla {
-                a: 0.94,
-                ..colors.surface_hover
-            })
-            .border_color(Hsla {
-                a: 0.30,
-                ..colors.border
-            })
-        })
-}
-
-pub(super) fn card_header(
-    colors: &ThemeColors,
-    title: SharedString,
-    desc: SharedString,
-) -> Div {
+pub(super) fn card_header(colors: &ThemeColors, title: SharedString, desc: SharedString) -> Div {
     div()
         .w_full()
         .px(px(14.))
@@ -371,33 +380,16 @@ pub(super) fn card_header(
         .child(card_text(colors, title, desc))
 }
 
-pub(super) fn card_text(
-    colors: &ThemeColors,
-    title: SharedString,
-    desc: SharedString,
-) -> Div {
+pub(super) fn card_text(colors: &ThemeColors, title: SharedString, desc: SharedString) -> Div {
     div()
         .flex_1()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .gap(px(4.))
+        .min_w(px(80.))
+        .text_size(px(14.))
+        .font_weight(FontWeight::NORMAL)
+        .text_color(colors.text_primary)
         .child(
-            div()
-                .text_size(px(15.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_primary)
-                .child(title),
-        )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .line_height(relative(1.45))
-                .text_color(Hsla {
-                    a: 0.92,
-                    ..colors.text_secondary
-                })
-                .child(desc),
+            crate::ui::components::tooltip::Tooltip::new(desc)
+                .attach(div().id(title.clone()).child(title)),
         )
 }
 
@@ -433,66 +425,9 @@ pub(super) fn option_row_shell(
     colors: &ThemeColors,
     label: SharedString,
     desc: SharedString,
-    active: bool,
+    _active: bool,
 ) -> Div {
-    div()
-        .w_full()
-        .px(px(14.))
-        .py(px(10.))
-        .border_t_1()
-        .border_color(Hsla {
-            a: 0.12,
-            ..colors.border
-        })
-        .bg(if active {
-            Hsla {
-                a: 0.08,
-                ..colors.accent
-            }
-        } else {
-            Hsla {
-                a: 0.0,
-                ..colors.surface
-            }
-        })
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(14.))
-        .child(
-            div()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active {
-                            colors.text_primary
-                        } else {
-                            Hsla {
-                                a: 0.92,
-                                ..colors.text_secondary
-                            }
-                        })
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(Hsla {
-                            a: 0.76,
-                            ..colors.text_muted
-                        })
-                        .child(desc),
-                ),
-        )
+    super::rows::form_row(colors).flex_wrap().child(card_text(colors, label, desc))
 }
 
 pub(super) fn control_box(
@@ -509,7 +444,7 @@ pub(super) fn control_box(
         .text_color(colors.text_primary)
         .bg(Hsla {
             a: 0.84,
-            ..colors.settings_field_bg
+            ..colors.paper
         })
         .border_1()
         .border_color(Hsla {
@@ -544,11 +479,7 @@ pub(super) fn value_box(
     )
 }
 
-pub(super) fn action_button(
-    colors: &ThemeColors,
-    label: SharedString,
-    enabled: bool,
-) -> Div {
+pub(super) fn action_button(colors: &ThemeColors, label: SharedString, enabled: bool) -> Div {
     div()
         .w(px(92.))
         .flex_shrink_0()
@@ -557,7 +488,7 @@ pub(super) fn action_button(
         .rounded(px(crate::ui::theme::tokens::radius::SM))
         .bg(Hsla {
             a: 0.84,
-            ..colors.settings_field_bg
+            ..colors.paper
         })
         .border_1()
         .border_color(Hsla {
@@ -577,11 +508,7 @@ pub(super) fn action_button(
         )
 }
 
-pub(super) fn sub_row(
-    colors: &ThemeColors,
-    label: SharedString,
-    control: impl IntoElement,
-) -> Div {
+pub(super) fn sub_row(colors: &ThemeColors, label: SharedString, control: impl IntoElement) -> Div {
     div()
         .w_full()
         .px(px(14.))
@@ -629,11 +556,13 @@ pub(super) fn sub_numeric_row(
                 .into_any_element()
         },
     );
-    sub_row(
-        colors,
-        label,
-        control_box(colors, false, px(180.), control),
-    )
+    super::rows::form_row(colors)
+        .child(div().flex_1().min_w(px(80.)).child(label))
+        .child(
+            h_stack().w(px(210.)).max_w_full().h(px(39.)).items_center().px(px(11.))
+                .rounded(px(10.)).border_1().border_color(colors.border).bg(colors.surface)
+                .child(control),
+        )
 }
 
 /// Saved API credentials never enter the SettingsSnapshot or input widget.
@@ -705,7 +634,7 @@ pub(crate) fn persist_download_api_key(kind: &'static str, secret: String, cx: &
     // Never put a credential into a toast, tracing span, or error string.
     cx.spawn(async move |cx| {
         let result = crate::tasks::runtime::blocking::run_io(move || {
-            let configured = !secret.is_empty();
+            let configured = !secret.trim().is_empty();
             crate::config::settings::update(|config| match kind {
                 "curseforge" => config.launcher.download.curseforge_api_key = secret,
                 "github" => config.launcher.download.github.api_token = secret,
@@ -769,34 +698,5 @@ pub(super) fn sub_input_row(
             .into_any_element()
     };
 
-    sub_row(
-        colors,
-        label,
-        control_box(colors, false, px(280.), control),
-    )
-}
-
-pub(super) fn page_shell(
-    content: impl IntoElement,
-    colors: &ThemeColors,
-    layout: &super::layout::SettingsLayout,
-) -> Div {
-    // 统一页面容器：配方（含渐变与高光线）来自 page_shell::page_panel。
-    crate::ui::components::page_shell::page_frame(
-        div().size_full().flex().justify_center().child(
-            crate::ui::components::page_shell::page_panel(colors)
-                .w_full()
-                .h_full()
-                .bg(Hsla {
-                    a: 0.96,
-                    ..colors.settings_panel_bg
-                })
-                .border_color(Hsla {
-                    a: 0.28,
-                    ..colors.border
-                })
-                .p(layout.page_padding)
-                .child(content),
-        ),
-    )
+    sub_row(colors, label, control_box(colors, false, px(280.), control))
 }

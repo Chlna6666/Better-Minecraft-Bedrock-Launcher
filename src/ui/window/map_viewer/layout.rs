@@ -1,23 +1,26 @@
 use gpui::{Bounds, Pixels, point, px, size};
 
-pub const IDE_TOP_BAR_HEIGHT: f32 = 54.0;
-pub const IDE_LEFT_STRIPE_WIDTH: f32 = 52.0;
-pub const IDE_LEFT_DOCK_WIDTH: f32 = 264.0;
+pub const IDE_ACTIVITY_WIDTH: f32 = 48.0;
+pub const IDE_DOCUMENT_HEIGHT: f32 = 36.0;
+/// 3 × 36 px commands and a separated 17 px gutter. Kept in sync with the
+/// overflow menu's anchor; only Windows draws its caption inside the strip.
+pub const IDE_CAPTION_WIDTH: f32 = if cfg!(windows) { 125.0 } else { 0.0 };
+pub const IDE_COMMAND_HEIGHT: f32 = 40.0;
+pub const IDE_TOP_BAR_HEIGHT: f32 = IDE_DOCUMENT_HEIGHT + IDE_COMMAND_HEIGHT;
+pub const TOOLS_INSPECTOR_WIDTH: f32 = 300.0;
+pub const TOOLS_INSPECTOR_COMPACT_HEIGHT: f32 = 232.0;
+pub const TOOLS_INSPECTOR_COMPACT_WIDTH: f32 = 760.0;
+pub const IDE_LEFT_DOCK_WIDTH: f32 = 224.0;
 pub const IDE_SPLITTER_WIDTH: f32 = 6.0;
 pub const IDE_DIVIDER_WIDTH: f32 = 1.0;
-pub const IDE_STATUS_BAR_HEIGHT: f32 = 24.0;
+pub const IDE_STATUS_BAR_HEIGHT: f32 = 30.0;
 
-// Chrome design tokens — unify the alpha layers scattered across the map_viewer
-// chrome so top bar / docks / status bar share one consistent visual hierarchy.
-// Three tiers: opaque-ish surface, semi-elevated controls, faint hairlines.
-pub const CHROME_SURFACE_ALPHA: f32 = 0.92; // top bar / status bar / dock backgrounds
 pub const CHROME_ELEVATED_ALPHA: f32 = 0.55; // buttons / badges / input fields
 pub const CHROME_HAIRLINE_ALPHA: f32 = 0.16; // all dividers / borders
 pub const CHROME_ICON_SIZE: f32 = 18.0;
 pub const CHROME_TOOLBAR_ICON_SIZE: f32 = 16.0;
 pub const CHROME_TAB_ICON_SIZE: f32 = 14.0;
 pub const CHROME_SECTION_GAP: f32 = 14.0;
-pub const CHROME_ACTIVE_RAIL_WIDTH: f32 = 2.0; // left accent rail on active stripe tab
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TopToolbarLayout {
@@ -59,23 +62,30 @@ pub fn center_stage_rect(
     left_open: bool,
     right_open: bool,
     right_width: f32,
+    tools_inspector_open: bool,
     bottom_open: bool,
     bottom_height: f32,
     min_center_width: f32,
     min_center_height: f32,
 ) -> Bounds<Pixels> {
-    let mut left = IDE_LEFT_STRIPE_WIDTH + IDE_DIVIDER_WIDTH;
-    if left_open {
-        left += IDE_LEFT_DOCK_WIDTH + IDE_DIVIDER_WIDTH;
-    }
+    let left = IDE_ACTIVITY_WIDTH + if left_open {
+        IDE_LEFT_DOCK_WIDTH + IDE_DIVIDER_WIDTH
+    } else {
+        0.0
+    };
 
     let mut width = window_width - left;
+    let compact_inspector = tools_inspector_open && window_width <= TOOLS_INSPECTOR_COMPACT_WIDTH;
     if right_open {
         width -= right_width + IDE_SPLITTER_WIDTH;
+    } else if tools_inspector_open && !compact_inspector {
+        width -= TOOLS_INSPECTOR_WIDTH + IDE_DIVIDER_WIDTH;
     }
     let mut height = window_height - IDE_TOP_BAR_HEIGHT - IDE_STATUS_BAR_HEIGHT;
     if bottom_open {
         height -= bottom_height + IDE_SPLITTER_WIDTH;
+    } else if compact_inspector {
+        height -= TOOLS_INSPECTOR_COMPACT_HEIGHT + IDE_DIVIDER_WIDTH;
     }
 
     Bounds::new(

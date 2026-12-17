@@ -1,9 +1,11 @@
 use super::snapshots::{Key, Kind, Lookup, Snapshot};
+use super::state::LibrarySort;
 use super::*;
 use crate::core::minecraft::paths::{BuildType, GameDataRoot, GamePathOptions, game_root_at};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ManagePageRenderSignature {
+    compact: bool,
     pub(super) tab: ManageTab,
     pub(super) versions_revision: u64,
     pub(super) loaded: bool,
@@ -20,6 +22,12 @@ pub(super) struct ManagePageRenderSignature {
 impl ManagePageRenderSignature {
     pub(super) fn from_state(state: &ManagePageState) -> Self {
         Self {
+            compact: match state.tab {
+                ManageTab::Screenshot => state.screenshots.is_empty(),
+                ManageTab::Server => state.servers.is_empty(),
+                ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings => false,
+                _ => state.assets_loaded && state.assets.is_empty(),
+            },
             tab: state.tab,
             versions_revision: state.versions_revision,
             loaded: state.loaded,
@@ -57,13 +65,23 @@ pub(super) struct ManageTabBodyRenderSignature {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum ManageTabBodyDataSignature {
-    Statistics,
+    Library {
+        list: ManagePageRenderSignature,
+        sort: LibrarySort,
+        input: Option<EntityId>,
+    },
+    Summary,
+    Statistics {
+        loading: bool,
+        error: Option<SharedString>,
+    },
     Assets {
         search_query: SharedString,
         pack_subtype: ManagePackSubtype,
         pack_subtype_anim_seq: u64,
         asset_sort_key: ManageAssetSortKey,
         asset_sort_desc: bool,
+        asset_selection_mode: bool,
         selected_asset_keys: Vec<SharedString>,
         assets_ptr: usize,
         assets_len: usize,
@@ -74,6 +92,8 @@ pub(super) enum ManageTabBodyDataSignature {
     },
     Screenshots {
         search_query: SharedString,
+        selecting: bool,
+        keys: Vec<SharedString>,
         screenshots_ptr: usize,
         screenshots_len: usize,
         screenshots_loaded: bool,
@@ -99,7 +119,16 @@ pub(super) enum ManageTabBodyDataSignature {
 impl ManageTabBodyRenderSignature {
     pub(super) fn from_state(state: &ManagePageState) -> Self {
         let data = match state.tab {
-            ManageTab::Statistics => ManageTabBodyDataSignature::Statistics,
+            ManageTab::Overview => ManageTabBodyDataSignature::Library {
+                list: ManagePageRenderSignature::from_state(state),
+                sort: state.library_sort,
+                input: state.search_input.as_ref().map(|input| input.entity_id()),
+            },
+            ManageTab::Statistics => ManageTabBodyDataSignature::Statistics {
+                loading: state.loading,
+                error: state.error.clone(),
+            },
+            ManageTab::VersionSettings => ManageTabBodyDataSignature::Summary,
             ManageTab::Mod
             | ManageTab::ResourcePack
             | ManageTab::SkinPack
@@ -110,6 +139,7 @@ impl ManageTabBodyRenderSignature {
                 pack_subtype_anim_seq: state.pack_subtype_anim_seq,
                 asset_sort_key: state.asset_sort_key,
                 asset_sort_desc: state.asset_sort_desc,
+                asset_selection_mode: state.asset_selection_mode,
                 selected_asset_keys: state.selected_asset_keys.clone(),
                 assets_ptr: state.assets.as_ptr() as usize,
                 assets_len: state.assets.len(),
@@ -120,6 +150,8 @@ impl ManageTabBodyRenderSignature {
             },
             ManageTab::Screenshot => ManageTabBodyDataSignature::Screenshots {
                 search_query: state.screenshot_search_query.clone(),
+                selecting: state.asset_selection_mode,
+                keys: state.selected_asset_keys.clone(),
                 screenshots_ptr: state.screenshots.as_ptr() as usize,
                 screenshots_len: state.screenshots.len(),
                 screenshots_loaded: state.screenshots_loaded,
@@ -184,8 +216,12 @@ mod render_signature_tests {
             path: Arc::from(Path::new("redirected")),
             ..shared.clone()
         };
+        use super::super::state::ManageGdkUser;
         let users: Arc<[ManageGdkUser]> = Arc::from([ManageGdkUser {
             folder_name: "player".into(),
+            directory_evidence: crate::core::minecraft::player_directory::Evidence::new(
+                "player", Default::default(),
+            ),
             has_worlds: false,
             has_screenshots: true,
             has_servers: false,
@@ -212,6 +248,18 @@ mod render_signature_tests {
             assert!(state.gdk_users.is_empty());
             assert!(state.selected_gdk_user.is_none());
         });
+    }
+
+    #[test]
+    fn statistics_settles_a_retry_even_when_the_snapshot_revision_is_unchanged() {
+        let mut state = ManagePageState { tab: ManageTab::Statistics, ..ManagePageState::default() };
+        let ready = ManageTabBodyRenderSignature::from_state(&state);
+        state.loading = true;
+        let loading = ManageTabBodyRenderSignature::from_state(&state);
+        state.loading = false;
+        state.error = Some("read failed".into());
+        let failed = ManageTabBodyRenderSignature::from_state(&state);
+        assert!(ready != loading && failed != loading && ready != failed);
     }
 
     #[test]
@@ -267,7 +315,7 @@ impl ManagePageView {
             let initial = state.asset_search_query.to_string();
             cx.new(|cx| {
                 let mut input_state = InputState::new(window, cx);
-                input_state.set_placeholder(t!("Manage.search_assets"), cx);
+                input_state.set_placeholder(t!("Library.search_name"), cx);
                 if !initial.trim().is_empty() {
                     input_state.set_value(SharedString::from(initial), window, cx);
                 }
@@ -308,7 +356,7 @@ impl ManagePageView {
             let initial = state.screenshot_search_query.to_string();
             cx.new(|cx| {
                 let mut input_state = InputState::new(window, cx);
-                input_state.set_placeholder(t!("Manage.search_screenshots"), cx);
+                input_state.set_placeholder(t!("Library.search_name"), cx);
                 if !initial.trim().is_empty() {
                     input_state.set_value(SharedString::from(initial), window, cx);
                 }
@@ -349,7 +397,7 @@ impl ManagePageView {
             let initial = state.server_search_query.to_string();
             cx.new(|cx| {
                 let mut input_state = InputState::new(window, cx);
-                input_state.set_placeholder(t!("Manage.search_servers"), cx);
+                input_state.set_placeholder(t!("Library.search_name"), cx);
                 if !initial.trim().is_empty() {
                     input_state.set_value(SharedString::from(initial), window, cx);
                 }
@@ -383,7 +431,7 @@ impl ManagePageView {
             return;
         }
 
-        let version = self.selected_version(state);
+        let version = state.selected();
         let runtime = version.and_then(crate::ui::hooks::local_versions::manage_runtime);
         let key = version.map(Key::config);
         let config = key.as_ref().and_then(snapshots::cached);
@@ -455,17 +503,6 @@ impl ManagePageView {
         });
     }
 
-    pub(super) fn selected_version<'a>(
-        &self,
-        state: &'a ManagePageState,
-    ) -> Option<&'a ManagedVersionEntry> {
-        let selected = state.selected_folder.as_ref()?;
-        state
-            .versions
-            .iter()
-            .find(|version| &version.folder == selected)
-    }
-
     pub(super) fn sync_data_requests(&mut self, cx: &mut Context<Self>) {
         if !self.active {
             return;
@@ -497,8 +534,8 @@ impl ManagePageView {
         });
         let Some(kind) = kind else { return };
         if kind == Kind::Cape
-            && !self
-                .selected_version(state)
+            && !state
+                .selected()
                 .is_some_and(version_settings::supports_capes)
         {
             return;
@@ -535,6 +572,54 @@ impl ManagePageView {
                 self.refresh_server_motds(cx);
             }
         }
+    }
+
+    pub(super) fn recheck_player_directories(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.last_gdk_users_signature.clone() else {
+            return;
+        };
+        let state = cx.global::<ManagePageState>();
+        if !self.active || state.gdk_users_loading || self.player_directory_probe.as_ref() == Some(&key) {
+            return;
+        }
+        let Some(root) = self.game_root.clone() else {
+            return;
+        };
+        let cached = state.gdk_users.clone();
+        let evidence = cached.iter().map(|entry| {
+            (entry.folder_name.to_string(), entry.directory_evidence)
+        }).collect();
+        self.player_directory_probe = Some(key.clone());
+        cx.spawn(async move |view, cx| {
+            let result = gpui_tokio::Tokio::spawn_result(cx, async move {
+                let changed = crate::tasks::manage_service::gdk_users_changed(
+                    root.path.join("Users"), evidence,
+                ).await.map_err(anyhow::Error::msg)?;
+                if !changed {
+                    return Ok(None);
+                }
+                let users = data::load_gdk_users(&root).await.map_err(anyhow::Error::msg)?;
+                Ok(Some(Snapshot::Users(users.into())))
+            }).await;
+            let _ = view.update(cx, |this, cx| {
+                if this.player_directory_probe.as_ref() != Some(&key) {
+                    return;
+                }
+                this.player_directory_probe = None;
+                let state = cx.global::<ManagePageState>();
+                if !this.active || this.last_gdk_users_signature.as_ref() != Some(&key)
+                    || state.gdk_users_loading
+                    || !Arc::ptr_eq(&cached, &state.gdk_users)
+                {
+                    return;
+                }
+                if let Ok(Some(snapshot)) = result {
+                    snapshots::store(key, snapshot.clone());
+                    this.apply_snapshot(Kind::Users, Ok(snapshot), cx);
+                    this.sync_data_requests(cx);
+                }
+            });
+        }).detach();
     }
 
     fn snapshot_signature(&mut self, kind: Kind) -> &mut Option<Key> {
@@ -706,7 +791,7 @@ impl ManagePageView {
     ) {
         if let Ok(Snapshot::Config(config)) = &result {
             let state = cx.global::<ManagePageState>();
-            let root = self.selected_version(state).and_then(|version| {
+            let root = state.selected().and_then(|version| {
                 let options = GamePathOptions {
                     build_type: version.build_type(),
                     edition: version.edition(),
@@ -754,7 +839,12 @@ impl ManagePageView {
                             .iter()
                             .any(|user| &user.folder_name == selected)
                     }) {
-                        state.selected_gdk_user = preferred_gdk_user(&state.gdk_users, state.tab);
+                        let preferred = preferred_gdk_user(&state.gdk_users, state.tab);
+                        if state.selected_gdk_user != preferred {
+                            state.selected_asset_keys.clear();
+                            state.asset_selection_mode = false;
+                        }
+                        state.selected_gdk_user = preferred;
                     }
                 }
                 (Kind::Screenshot, value) => {

@@ -2,7 +2,11 @@ use super::*;
 
 impl ManagePageView {
     pub fn close_version_settings(&mut self, cx: &mut Context<Self>) {
+        self.loader_dialog_path = None;
         self.version_settings_modal = None;
+        if cx.global::<ManagePageState>().tab == ManageTab::VersionSettings {
+            self.set_tab(ManageTab::Overview, cx);
+        }
         cx.notify();
     }
 
@@ -145,7 +149,9 @@ impl ManagePageView {
                 match result {
                     Ok(()) => {
                         toast::success(cx, t!("ManagePage.settings_saved"));
-                        if same_dialog {
+                        if same_dialog
+                            && cx.global::<ManagePageState>().tab != ManageTab::VersionSettings
+                        {
                             this.version_settings_modal = None;
                         }
                     }
@@ -168,9 +174,12 @@ impl ManagePageView {
         let message = t!("ManagePage.refreshing_versions");
         toast::push(cx, message);
     }
-    pub(super) fn open_version_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn ensure_version_settings_draft(&mut self, cx: &mut Context<Self>) {
+        if self.version_settings_modal.is_some() {
+            return;
+        }
         let state = cx.global::<ManagePageState>();
-        let Some(version) = self.selected_version(state).cloned() else {
+        let Some(version) = state.selected().cloned() else {
             return;
         };
         if state.version_config_loading || state.version_config_error.is_some() {
@@ -211,82 +220,32 @@ impl ManagePageView {
         if state.selected_folder.as_ref() == Some(&folder) {
             return;
         }
-        let same_root = state.tab != ManageTab::Mod
-            && state
-                .versions
-                .iter()
-                .find(|version| version.folder == folder)
-                .and_then(crate::ui::hooks::local_versions::manage_runtime)
-                .is_some_and(|(_, root)| self.game_root.as_ref() == Some(&root));
-        if !same_root
-            && is_asset_tab(state.tab)
-            && state.assets_loaded
-            && state.assets_error.is_none()
-            && !state.assets.is_empty()
-        {
-            self.asset_list_cache.refresh(state);
-            let first = ((-self.asset_scroll_handle.offset().y / px(MANAGE_ASSET_ROW_PITCH_PX))
-                .max(0.0)) as usize;
-            let visible: Vec<_> = self
-                .asset_list_cache
-                .filtered_indices()
-                .iter()
-                .copied()
-                .skip(first)
-                .take(16)
-                .collect();
-            self.pending_asset_preview =
-                (!visible.is_empty()).then(|| (state.tab, state.assets.clone(), visible));
-        }
-        cx.update_global(|state: &mut ManagePageState, _cx| {
-            state.selected_folder = Some(folder);
-            state.tab_anim_from = state.tab;
-            state.tab_anim_started_at = None;
-            state.pack_subtype_anim_from = state.pack_subtype;
-            state.pack_subtype_anim_started_at = None;
-        });
+        let Some(entry) = state.versions.iter().find(|version| version.folder == folder) else {
+            return;
+        };
+        let path = entry.path.clone();
+        cx.update_global(|state: &mut ManagePageState, _| state.select(&folder, &path));
         self.sync_data_requests(cx);
         cx.notify();
     }
 
     pub(super) fn set_tab(&mut self, tab: ManageTab, cx: &mut Context<Self>) {
-        if cx.global::<ManagePageState>().tab != tab {
-            self.pending_asset_preview = None;
-        }
-        let started_at = Instant::now();
-        let previous_tab = cx.update_global(|state: &mut ManagePageState, _cx| {
-            if state.tab == tab {
-                return None;
-            }
-
-            let previous_tab = state.tab;
-            state.tab_anim_from = previous_tab;
-            state.tab_anim_seq = state.tab_anim_seq.wrapping_add(1);
-            state.tab_anim_started_at = Some(started_at);
-            state.tab = tab;
-            state.selected_asset_keys.clear();
-            match tab {
-                ManageTab::Map | ManageTab::Screenshot => {
-                    state.asset_sort_key = ManageAssetSortKey::Date;
-                    state.asset_sort_desc = true;
-                }
-                ManageTab::Statistics
-                | ManageTab::Mod
-                | ManageTab::ResourcePack
-                | ManageTab::SkinPack
-                | ManageTab::Cape
-                | ManageTab::Server => {
-                    state.asset_sort_key = ManageAssetSortKey::Name;
-                    state.asset_sort_desc = false;
-                }
-            }
-            Some(previous_tab)
-        });
-        if previous_tab.is_none() {
+        if !cx.update_global(|s: &mut ManagePageState, _| s.select_tab(tab)) {
             return;
         }
-
-        self.sync_data_requests(cx);
+        if tab != ManageTab::VersionSettings {
+            self.loader_dialog_path = None;
+        }
+        if tab != ManageTab::VersionSettings
+            && self
+                .version_settings_modal
+                .as_ref()
+                .is_some_and(|draft| !draft.saving)
+        {
+            self.version_settings_modal = None;
+        }
+        // The render preflight reads the most recent tab and requests its snapshot.
+        // Do not make rapid pointer releases wait on work for superseded tabs.
         match tab {
             ManageTab::Mod
             | ManageTab::ResourcePack
@@ -302,7 +261,7 @@ impl ManagePageView {
             ManageTab::Server => {
                 self.server_scroll_handle.set_offset(point(px(0.), px(0.)));
             }
-            ManageTab::Statistics => {
+            ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings => {
                 self.statistics_scroll_handle
                     .set_offset(point(px(0.), px(0.)));
             }
@@ -339,9 +298,17 @@ impl ManagePageView {
 
     pub(super) fn request_delete_version(&mut self, cx: &mut Context<Self>) {
         let state = cx.global::<ManagePageState>();
-        let Some(version) = self.selected_version(state).cloned() else {
+        let Some(version) = state.selected().cloned() else {
             return;
         };
+        self.request_delete_for(version, cx);
+    }
+
+    pub(super) fn request_delete_for(
+        &mut self,
+        version: ManagedVersionEntry,
+        cx: &mut Context<Self>,
+    ) {
         let _i18n = cx.global::<I18n>().clone();
         let version_name = version.display_name().to_string();
         self.confirm_dialog = Some(ConfirmDialogState {
@@ -360,28 +327,24 @@ impl ManagePageView {
 
     pub(super) fn launch_selected_version(&mut self, cx: &mut Context<Self>) {
         let state = cx.global::<ManagePageState>();
-        let Some(version) = self.selected_version(state) else {
+        let Some(version) = state.selected() else {
             return;
         };
-        let descriptor = LaunchVersionDescriptor {
-            folder: version.folder.clone(),
-            name: version.name.clone(),
-            version: version.version.clone(),
-            kind: version.kind.clone(),
-            path: version.path.clone(),
-            launch_args: None,
-        };
-        let _ = launcher::start(descriptor, cx);
+        version.clone().launch(None, cx);
     }
 
     pub(super) fn create_selected_version_shortcut(&mut self, cx: &mut Context<Self>) {
         let state = cx.global::<ManagePageState>();
-        let Some(version) = self.selected_version(state) else {
+        let Some(version) = state.selected() else {
             return;
         };
-        let folder = version.folder.to_string();
+        let folder = version.folder.clone();
+        self.create_shortcut_for(&folder, cx);
+    }
+
+    pub(super) fn create_shortcut_for(&mut self, folder: &str, cx: &mut Context<Self>) {
         let _i18n = cx.global::<I18n>().clone();
-        match crate::utils::shortcut::create_desktop_shortcut(&folder, &folder) {
+        match crate::utils::shortcut::create_desktop_shortcut(folder, folder) {
             Ok(path) => {
                 let message = t!(
                     "ManagePage.shortcut_created",

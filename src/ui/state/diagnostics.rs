@@ -11,15 +11,40 @@ pub struct DiagnosticsState {
     pub auto_report_attempted: bool,
     pub sentry_submission_failed: bool,
     pub exporting_bundle: bool,
+    pub tools_origin_settings: bool,
+    pub tools_console: Option<ConsoleSnapshot>,
+    pub tools_console_generation: u64,
+    pub tools_console_logs_here: bool,
+    #[cfg(target_os = "windows")]
+    pub tools_preflight: Option<PreflightInspection>,
+    #[cfg(target_os = "windows")]
+    pub tools_preflight_generation: u64,
     recent_operation_reports: VecDeque<DiagnosticsReport>,
     active_operation_report_id: Option<String>,
+}
+
+#[cfg(target_os = "windows")]
+pub struct PreflightInspection {
+    pub name: gpui::SharedString,
+    pub path: gpui::SharedString,
+    pub kind: gpui::SharedString,
+    pub result: Option<Result<crate::core::minecraft::launcher::preflight::LaunchPrerequisiteCheck, ()>>,
+}
+
+pub struct ConsoleSnapshot {
+    pub generation: u64,
+    pub tail: Option<Result<gpui::SharedString, ()>>,
+    pub scroll: gpui::ScrollHandle,
 }
 
 impl Global for DiagnosticsState {}
 
 impl DiagnosticsState {
     pub fn set_pending_report(&mut self, report: Option<DiagnosticsReport>) {
-        let old_id = self.pending_report.as_ref().map(|report| report.id.as_str());
+        let old_id = self
+            .pending_report
+            .as_ref()
+            .map(|report| report.id.as_str());
         let new_id = report.as_ref().map(|report| report.id.as_str());
         if old_id != new_id {
             self.submitting_sentry = false;
@@ -91,7 +116,11 @@ impl DiagnosticsState {
     }
 
     pub fn show_operation_report(&mut self, id: &str) -> bool {
-        if self.recent_operation_reports.iter().any(|report| report.id == id) {
+        if self
+            .recent_operation_reports
+            .iter()
+            .any(|report| report.id == id)
+        {
             self.active_operation_report_id = Some(id.to_owned());
             true
         } else {
@@ -109,7 +138,9 @@ impl DiagnosticsState {
 
     pub fn active_operation_report(&self) -> Option<&DiagnosticsReport> {
         let id = self.active_operation_report_id.as_ref()?;
-        self.recent_operation_reports.iter().find(|report| &report.id == id)
+        self.recent_operation_reports
+            .iter()
+            .find(|report| &report.id == id)
     }
 
     pub fn active_operation_report_id(&self) -> Option<&str> {
@@ -165,7 +196,12 @@ mod tests {
         assert!(state.has_visible_report());
         assert!(!state.submitting_sentry);
         assert_eq!(
-            state.pending_report.as_ref().unwrap().sentry_submitted_at.as_deref(),
+            state
+                .pending_report
+                .as_ref()
+                .unwrap()
+                .sentry_submitted_at
+                .as_deref(),
             Some("2026-11-09T08:00:00Z")
         );
         assert!(!state.begin_sentry_submission(&id, true));

@@ -80,14 +80,20 @@ pub(super) struct SkinPreviewGeometrySource {
 #[derive(Clone)]
 pub(super) struct SkinPreviewMeshes {
     scene_view: Arc<SceneView>,
+    run_scene_view: Arc<SceneView>,
     _textures: Vec<Arc<TextureAsset>>,
     walk_period: Duration,
     walk_track_count: usize,
     front_yaw: f32,
+    authored_rig: bool,
     bounds: Option<Aabb>,
 }
 
 impl SkinPreviewMeshes {
+    pub(super) const fn uses_authored_rig(&self) -> bool {
+        self.authored_rig
+    }
+
     pub(super) const fn has_walk_animation(&self) -> bool {
         self.walk_track_count != 0
     }
@@ -198,12 +204,24 @@ pub(super) fn skin_player_mesh(
 }
 
 /// Samples the preview scene at one camera pose.
+#[cfg(test)]
 pub(super) fn skin_preview_scene_view(
     meshes: &SkinPreviewMeshes,
     view_yaw: f32,
     view_pitch: f32,
     view_zoom: f32,
     walk_time: Duration,
+) -> Result<Arc<SceneView>, String> {
+    skin_preview_motion_scene_view(meshes, view_yaw, view_pitch, view_zoom, walk_time, false)
+}
+
+pub(super) fn skin_preview_motion_scene_view(
+    meshes: &SkinPreviewMeshes,
+    view_yaw: f32,
+    view_pitch: f32,
+    view_zoom: f32,
+    gait_time: Duration,
+    running: bool,
 ) -> Result<Arc<SceneView>, String> {
     let scale = SKIN_PREVIEW_SCALE;
     let scene_transform = Transform {
@@ -228,12 +246,16 @@ pub(super) fn skin_preview_scene_view(
             100.0,
         ),
     };
-    let scene_view = meshes
-        .scene_view
+    let base_view = if running {
+        &meshes.run_scene_view
+    } else {
+        &meshes.scene_view
+    };
+    let scene_view = base_view
         .with_camera(camera)
         .with_scene_transform(scene_transform)
         .map_err(|error| error.to_string())?
-        .with_animation_time(meshes.walk_clip_time(walk_time));
+        .with_animation_time(meshes.walk_clip_time(gait_time));
     Ok(Arc::new(scene_view))
 }
 
@@ -320,6 +342,7 @@ fn build_meshes(
     let mut scene = Scene::new();
     let material = baked_skin_material(AlphaMode::Opaque);
     let mut tracks = Vec::new();
+    let mut run_tracks = Vec::new();
 
     for part in parts {
         let (pivot, mesh_offset, swing_sign) =
@@ -330,7 +353,8 @@ fn build_meshes(
         let mesh = Arc::new(build_skin_mesh(part.vertices, part.indices)?);
         let node = insert_part_node(&mut scene, pivot, mesh_offset, mesh, &material)?;
         if swing_sign != 0.0 {
-            tracks.push(skin_walk_track(node, swing_sign)?);
+            tracks.push(skin_gait_track(node, swing_sign, 0.55)?);
+            run_tracks.push(skin_gait_track(node, swing_sign, 1.0)?);
         }
     }
 
@@ -340,7 +364,9 @@ fn build_meshes(
         None,
         None,
         tracks,
+        run_tracks,
         CUSTOM_GEOMETRY_PREVIEW_FRONT_YAW,
+        true,
     )
 }
 
@@ -443,6 +469,7 @@ fn build_skin_player_meshes(
     let base_material = textured_skin_material(&texture, AlphaMode::Opaque);
     let layer_material = textured_skin_material(&texture, AlphaMode::Mask);
     let mut tracks = Vec::new();
+    let mut run_tracks = Vec::new();
 
     for part in parts {
         let (pivot, mesh_offset, swing_sign) = skin_part_layout(part.part);
@@ -467,7 +494,8 @@ fn build_skin_player_meshes(
             insert_mesh_node(&mut scene, node, mesh_offset, layer_mesh, &layer_material)?;
         }
         if swing_sign != 0.0 {
-            tracks.push(skin_walk_track(node, swing_sign)?);
+            tracks.push(skin_gait_track(node, swing_sign, 0.55)?);
+            run_tracks.push(skin_gait_track(node, swing_sign, 1.0)?);
         }
     }
 
@@ -475,6 +503,7 @@ fn build_skin_player_meshes(
         insert_cape_preview(
             &mut scene,
             &mut tracks,
+            &mut run_tracks,
             cape_texture,
             cape_elytra_texture.as_ref(),
             cape_mode,
@@ -486,7 +515,9 @@ fn build_skin_player_meshes(
         cape_texture,
         cape_elytra_texture,
         tracks,
+        run_tracks,
         VANILLA_PREVIEW_FRONT_YAW,
+        false,
     )
 }
 
@@ -501,6 +532,7 @@ fn build_skin_player_meshes(
 fn insert_cape_preview(
     scene: &mut Scene,
     tracks: &mut Vec<TransformTrack>,
+    run_tracks: &mut Vec<TransformTrack>,
     cape_texture: &Arc<TextureAsset>,
     elytra_texture: Option<&Arc<TextureAsset>>,
     mode: CapePreviewMode,
@@ -542,7 +574,9 @@ fn insert_cape_preview(
             mesh,
             &textured_skin_material(cape_texture, AlphaMode::Mask),
         )?;
-        tracks.push(cape_motion_track(pivot)?);
+        let cape_track = cape_motion_track(pivot)?;
+        tracks.push(cape_track.clone());
+        run_tracks.push(cape_track);
         return Ok(());
     }
 
@@ -687,7 +721,9 @@ fn finish_skin_preview(
     cape_texture: Option<Arc<TextureAsset>>,
     cape_elytra_texture: Option<Arc<TextureAsset>>,
     tracks: Vec<TransformTrack>,
+    run_tracks: Vec<TransformTrack>,
     front_yaw: f32,
+    authored_rig: bool,
 ) -> Result<SkinPreviewMeshes, String> {
     let bounds = scene.bounds().map_err(|error| error.to_string())?;
     let walk_track_count = tracks.len();
@@ -709,8 +745,6 @@ fn finish_skin_preview(
     let scene_view = SceneView::new(Arc::new(scene), camera)
         .with_textures(textures.clone())
         .map_err(|error| error.to_string())?
-        .with_animation(tracks, Duration::ZERO)
-        .map_err(|error| error.to_string())?
         .with_projection_region(ProjectionRegion::VisibleSquare)
         .with_projection_inset(6.0, 0.08)
         .map_err(|error| error.to_string())?
@@ -718,12 +752,21 @@ fn finish_skin_preview(
         .map_err(|error| error.to_string())?
         .with_sampling(TextureSampling::Nearest);
 
+    let run_scene_view = scene_view
+        .clone()
+        .with_animation(run_tracks, Duration::ZERO)
+        .map_err(|error| error.to_string())?;
+    let walk_scene_view = scene_view
+        .with_animation(tracks, Duration::ZERO)
+        .map_err(|error| error.to_string())?;
     Ok(SkinPreviewMeshes {
-        scene_view: Arc::new(scene_view),
+        scene_view: Arc::new(walk_scene_view),
+        run_scene_view: Arc::new(run_scene_view),
         _textures: textures,
         walk_period: WALK_PERIOD,
         walk_track_count,
         front_yaw,
+        authored_rig,
         bounds,
     })
 }
@@ -750,7 +793,11 @@ fn baked_skin_material(alpha_mode: AlphaMode) -> Arc<Material> {
     Arc::new(material)
 }
 
-fn skin_walk_track(node: gpui_3d::NodeId, swing_sign: f32) -> Result<TransformTrack, String> {
+fn skin_gait_track(
+    node: gpui_3d::NodeId,
+    swing_sign: f32,
+    amplitude: f32,
+) -> Result<TransformTrack, String> {
     let mut keys = Vec::with_capacity(usize::try_from(WALK_KEYFRAMES).unwrap_or(0) + 1);
     let frame_count = u16::try_from(WALK_KEYFRAMES).map_err(|error| error.to_string())?;
     for step in 0..=WALK_KEYFRAMES {
@@ -760,7 +807,7 @@ fn skin_walk_track(node: gpui_3d::NodeId, swing_sign: f32) -> Result<TransformTr
                 .map_err(|error| error.to_string())?,
         );
         let phase = std::f32::consts::TAU * f32::from(step) / f32::from(frame_count);
-        let angle = phase.sin() * 0.55 * swing_sign;
+        let angle = phase.sin() * amplitude * swing_sign;
         let rotation = Quat::from_axis_angle(Vec3::X, angle)
             .ok_or_else(|| t!("SkinPreview.error.invalid_animation_rotation").to_string())?;
         keys.push(Keyframe::new(time, rotation));

@@ -18,15 +18,18 @@ pub(super) enum ConfirmAction {
     DeleteScreenshot {
         entry: ManageScreenshotEntry,
     },
+    DeleteScreenshots {
+        instance: SharedString,
+        user: Option<SharedString>,
+        entries: Vec<ManageScreenshotEntry>,
+    },
     DeleteServer {
         version: ManagedVersionEntry,
         config: ManageVersionConfig,
         selected_gdk_user: Option<SharedString>,
         entry: ManageServerEntry,
     },
-    ImportVersions {
-        paths: Vec<String>,
-    },
+    RemoveLeviLamina { instance: SharedString },
 }
 
 #[derive(Clone)]
@@ -198,6 +201,29 @@ impl ManagePageView {
                 }
                 cx.notify();
             }
+            ConfirmAction::DeleteScreenshots { instance, user, entries } => {
+                let state = cx.global::<ManagePageState>();
+                let same_scope = state.tab == ManageTab::Screenshot
+                    && state.selected().is_some_and(|entry| entry.path == instance)
+                    && state.selected_gdk_user == user;
+                self.confirm_dialog = None;
+                if same_scope {
+                    cx.update_global(|state: &mut ManagePageState, _| {
+                        state.selected_asset_keys.clear();
+                        state.asset_selection_mode = false;
+                    });
+                    for entry in entries {
+                        match data::start_delete_screenshot_task(&entry) {
+                            Ok(task) => watch_resource_mutation(
+                                task, t!("ManagePage.screenshot_deleted"),
+                                ResourceChange::DeleteScreenshot(entry.image_path), cx,
+                            ),
+                            Err(error) => { toast::error(cx, SharedString::from(error)); }
+                        }
+                    }
+                }
+                cx.notify();
+            }
             ConfirmAction::DeleteServer {
                 version,
                 config,
@@ -230,11 +256,18 @@ impl ManagePageView {
                 }
                 cx.notify();
             }
-            ConfirmAction::ImportVersions { paths } => {
+            ConfirmAction::RemoveLeviLamina { instance } => {
                 self.confirm_dialog = None;
-                start_version_imports(paths, cx);
+                if self.version_settings_modal.as_ref().is_some_and(|draft| {
+                    draft.version.path == instance
+                        && !draft.saving
+                        && draft.config == cx.global::<ManagePageState>().version_config
+                }) {
+                    self.uninstall_levilamina(cx);
+                }
                 cx.notify();
             }
+
         }
     }
 
@@ -244,9 +277,18 @@ impl ManagePageView {
         cx: &mut Context<Self>,
     ) {
         let state = cx.global::<ManagePageState>();
-        let Some(version) = self.selected_version(state).cloned() else {
+        let Some(version) = state.selected().cloned() else {
             return;
         };
+        self.open_rename_for(version, window, cx);
+    }
+
+    fn open_rename_for(
+        &mut self,
+        version: ManagedVersionEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let input = cx.new(|cx| {
             let mut input_state = InputState::new(window, cx);
             input_state.set_value(version.folder.clone(), window, cx);
@@ -410,19 +452,16 @@ impl ManagePageView {
         let version = dialog.version.clone();
         let target = dialog.target.clone();
         let mod_type = dialog.selected_mod_type.to_string();
-        let delay_text = dialog.delay_input.read(cx).value().to_string();
-        let delay = match delay_text.trim().parse::<u64>() {
-            Ok(value) => value,
-            Err(error) => {
-                toast::error(
-                    cx,
-                    t!("ManagePage.invalid_input", message = &error.to_string()),
-                );
-                return;
-            }
-        };
         let is_hot_inject = mod_type == "hot-inject";
-        let inject_delay_ms = if is_hot_inject { delay } else { 0 };
+        let inject_delay_ms = if is_hot_inject {
+            match dialog.delay_input.read(cx).value().trim().parse::<u64>() {
+                Ok(value) => value,
+                Err(error) => {
+                    toast::error(cx, t!("ManagePage.invalid_input", message = &error.to_string()));
+                    return;
+                }
+            }
+        } else { 0 };
 
         match target {
             ModTypeDialogTarget::ExistingAsset { asset } => {
@@ -513,11 +552,38 @@ pub(super) fn render_confirm_dialog(
     )
 }
 
+fn mod_settings_row(
+    colors: &ThemeColors,
+    label: SharedString,
+    control: impl IntoElement,
+    separated: bool,
+) -> Div {
+    h_stack().w_full().min_w(px(0.)).items_center().gap(px(12.))
+        .min_h(px(if separated { 59. } else { 58. }))
+        .when(separated, |row| row.border_t_1().border_color(colors.border))
+        .child(div().flex_1().min_w(px(0.)).text_size(px(13.)).child(label))
+        .child(control)
+}
+
+fn fixed_mod_loading_label(asset: &ManageAssetEntry) -> SharedString {
+    if asset.folder_name.starts_with("levilamina:") {
+        SharedString::from("LeviLamina")
+    } else {
+        match asset.mod_type.as_deref() {
+            Some("mod-preload") => t!("AssetManager.mod_type_mod_preload"),
+            Some("hot-native") => t!("AssetManager.mod_type_hot_native"),
+            Some("hot-inject") => t!("AssetManager.mod_type_hot_inject"),
+            _ => t!("AssetManager.mod_type_mod_native"),
+        }
+    }
+}
+
 pub(super) fn render_value_prompt(
     dialog: &ValuePromptDialogState,
     colors: &ThemeColors,
     i18n: &I18n,
     view_handle: WeakEntity<ManagePageView>,
+    body_inset: Pixels,
 ) -> AnyElement {
     let modal_dismiss_handle = modal::DismissHandle::new();
     let dismiss_handle = view_handle.clone();
@@ -533,6 +599,87 @@ pub(super) fn render_value_prompt(
             this.close_value_prompt(cx);
         });
     });
+
+    if matches!(dialog.target, ValuePromptTarget::RenameVersion { .. }) {
+        let colors = &colors.system_actions();
+        let close = modal_dismiss_handle.clone();
+        let pending = dialog.pending;
+        let panel = dialog::container(colors, px(472.))
+            .child(dialog::title_bar(colors, dialog.title.clone(), move |cx| {
+                if !pending {
+                    close.dismiss(cx);
+                }
+            }))
+            .child(
+                div().px(body_inset).pt(px(4.)).pb(px(17.)).child(
+                    Input::new(&dialog.input).neutral_shell().w_full(),
+                ),
+            )
+            .child(dialog::actions(
+                colors,
+                Empty,
+                primary_button(
+                    colors,
+                    "rename-instance-save",
+                    if pending {
+                        t!("common.saving")
+                    } else {
+                        t!("common.save")
+                    },
+                )
+                .min_w(px(76.))
+                .h(px(34.))
+                .tab_stop(!pending)
+                .opacity(if pending { 0.55 } else { 1. })
+                .on_click(move |_, _, cx| {
+                    if !pending {
+                        let _ = view_handle.update(cx, |this, cx| this.save_value_prompt(cx));
+                    }
+                }),
+            ));
+        return modal::dismissible_layer(
+            panel,
+            colors.backdrop,
+            dismiss,
+            modal::DismissOptions::default().with_handle(modal_dismiss_handle),
+        );
+    }
+
+    if let ValuePromptTarget::ModInjectDelay { asset, .. } = &dialog.target {
+        let close = modal_dismiss_handle.clone();
+        let save = view_handle.clone();
+        let pending = dialog.pending;
+        let compact = body_inset == px(16.);
+        let actions = colors.system_actions();
+        let delay = Input::new(&dialog.input).neutral_shell().w(px(210.)).max_w(relative(0.56));
+        let footer = dialog::actions(
+            colors,
+            Empty,
+            primary_button(
+                &actions, "mod-delay-save",
+                if pending { t!("common.saving") } else { t!("Import.done") },
+            )
+            .min_w(px(76.)).h(px(34.)).tab_stop(!pending)
+            .opacity(if pending { 0.65 } else { 1. })
+            .when(!pending, |button| button.on_click(move |_, _, cx| {
+                let _ = save.update(cx, |this, cx| this.save_value_prompt(cx));
+            })),
+        ).when(compact, |row| row.py(px(12.)).min_h(px(59.)));
+        let content = dialog::container(colors, px(472.))
+            .child(dialog::title_bar(colors, asset.display_name.clone(), move |cx| close.dismiss(cx))
+                .when(compact, |head| head.h(px(61.))))
+            .child(v_stack().px(body_inset).pt(px(6.)).pb(px(18.))
+                .child(mod_settings_row(colors, t!("ManagePage.mod_loading_method"),
+                    div().max_w(relative(0.56)).text_size(px(13.)).text_color(colors.text_secondary)
+                        .truncate().child(fixed_mod_loading_label(asset)), false))
+                .child(mod_settings_row(colors, format!("{} (ms)", t!("ManagePage.inject_delay")).into(),
+                    delay, true)))
+            .child(footer);
+        return modal::dismissible_layer(
+            content, colors.backdrop, dismiss,
+            modal::DismissOptions::default().with_handle(modal_dismiss_handle),
+        ).into_any_element();
+    }
 
     let save_view_handle = view_handle.clone();
     dialog::prompt_dialog(
@@ -559,6 +706,7 @@ pub(super) fn render_mod_type_dialog(
     colors: &ThemeColors,
     _i18n: &I18n,
     view_handle: WeakEntity<ManagePageView>,
+    body_inset: Pixels,
 ) -> AnyElement {
     let (title, display_name, progress, import_mode) = match &dialog.target {
         ModTypeDialogTarget::ExistingAsset { asset } => (
@@ -665,119 +813,151 @@ pub(super) fn render_mod_type_dialog(
     let cancel_dismiss = modal_dismiss_handle.clone();
     let save_view_handle = view_handle.clone();
 
-    let content = dialog::container(colors, px(540.))
-        .child(
-            div()
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_y_scrollbar()
-                .p(px(22.))
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .text_size(px(18.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(colors.text_primary)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(colors.text_secondary)
-                        .child(display_name),
-                )
-                .when_some(progress, |this, progress| {
-                    this.child(
-                        div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors.accent)
-                            .child(progress),
-                    )
-                })
-                .when(import_mode, |this| {
-                    this.child(
-                        div()
+    if !import_mode {
+        let close = modal_dismiss_handle.clone();
+        let actions = colors.system_actions();
+        let compact = body_inset == px(16.);
+        let delay = if dialog.selected_mod_type.as_ref() == "hot-inject" {
+            Input::new(&dialog.delay_input).neutral_shell().w(px(210.)).max_w(relative(0.56)).into_any_element()
+        } else {
+            div().w(px(210.)).max_w(relative(0.56)).h(px(38.)).rounded(px(10.))
+                .border_1().border_color(colors.border).bg(colors.canvas_field).px(px(11.))
+                .flex().items_center().text_color(colors.text_muted).child("—").into_any_element()
+        };
+        let footer = dialog::actions(
+            colors,
+            Empty,
+            primary_button(&actions, "manage-mod-type-save",
+                if dialog.pending { t!("common.saving") } else { t!("Import.done") })
+                .min_w(px(76.)).h(px(34.)).tab_stop(!dialog.pending)
+                .when(!dialog.pending, |button| button.on_click(move |_, _, cx| {
+                    let _ = save_view_handle.update(cx, |this, cx| this.save_mod_type_dialog(cx));
+                })),
+        ).when(compact, |footer| footer.py(px(12.)).min_h(px(59.)));
+        let content = dialog::container(colors, px(472.))
+            .child(dialog::title_bar(colors, display_name, move |cx| close.dismiss(cx))
+                .when(compact, |head| head.h(px(61.))))
+            .child(v_stack().px(body_inset).pt(px(6.)).pb(px(18.))
+                .child(mod_settings_row(colors, t!("ManagePage.mod_loading_method"),
+                    dropdown.fit_trigger_label().with_height(px(38.)), false))
+                .child(mod_settings_row(colors, format!("{} (ms)", t!("ManagePage.inject_delay")).into(),
+                    delay, true)))
+            .child(footer);
+        return modal::dismissible_layer(
+            content, colors.backdrop, dismiss,
+            modal::DismissOptions::default().with_handle(modal_dismiss_handle),
+        ).into_any_element();
+    }
+
+    let field_label = |label: SharedString| {
+        div()
+            .text_size(px(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(colors.text_primary)
+            .child(label)
+    };
+    let content =
+        dialog::container(colors, px(488.))
+            .child(dialog::header(colors, title, None::<SharedString>).pb(px(12.)))
+            .child(
+                v_stack()
+                    .id("manage-mod-settings-body")
+                    .min_h(px(0.))
+                    .overflow_y_scrollbar()
+                    .px(px(22.))
+                    .pb(px(20.))
+                    .gap(px(14.))
+                    .child(
+                        h_stack()
+                            .min_w(px(0.))
+                            .items_center()
+                            .gap(px(9.))
                             .px(px(10.))
                             .py(px(8.))
-                            .rounded(px(crate::ui::theme::tokens::radius::SM))
-                            .bg(Hsla {
-                                a: 0.08,
-                                ..colors.accent
-                            })
-                            .text_size(px(11.))
-                            .text_color(colors.text_secondary)
-                            .child(t!("Manage.mod_import_batch_hint")),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(colors.text_primary)
-                                .child(t!("ManagePage.injection_method")),
-                        )
-                        .child(dropdown),
-                )
-                .when(dialog.selected_mod_type.as_ref() == "hot-inject", |this| {
-                    this.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
+                            .rounded(px(8.))
+                            .bg(colors.surface)
+                            .child(div().flex_none().child(
+                                crate::ui::components::icon::themed_icon(
+                                    lucide_gpui::icon!(layers),
+                                    16.,
+                                    colors.text_secondary,
+                                ),
+                            ))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors.text_primary)
-                                    .child(t!("ManagePage.inject_delay")),
+                                    .child(display_name),
                             )
-                            .child(
-                                Input::new(&dialog.delay_input)
-                                    .with_size(InputSize::Medium)
-                                    .w_full(),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(colors.text_muted)
-                                    .child(t!("ManagePage.inject_delay_hint")),
-                            ),
+                            .when_some(progress, |row, step| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.))
+                                        .text_color(colors.text_secondary)
+                                        .child(step),
+                                )
+                            }),
                     )
-                }),
-        )
-        .child(dialog::actions(
-            colors,
-            ghost_button(colors, "manage-mod-type-cancel", t!("common.cancel")).on_mouse_down(
-                MouseButton::Left,
-                move |_, _, cx| {
-                    cancel_dismiss.dismiss(cx);
-                },
-            ),
-            primary_button(
-                colors,
-                "manage-mod-type-save",
-                if dialog.pending {
-                    t!("common.saving")
-                } else {
-                    confirm_label
-                },
+                    .child(
+                        v_stack()
+                            .gap(px(6.))
+                            .child(field_label(t!("ManagePage.injection_method")))
+                            .child(dropdown),
+                    )
+                    .when(dialog.selected_mod_type.as_ref() == "hot-inject", |body| {
+                        body.child(
+                            v_stack()
+                                .gap(px(6.))
+                                .child(field_label(t!("ManagePage.inject_delay")))
+                                .child(
+                                    Input::new(&dialog.delay_input)
+                                        .with_size(InputSize::Medium)
+                                        .w_full(),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(colors.text_muted)
+                                        .child(t!("ManagePage.inject_delay_hint")),
+                                ),
+                        )
+                    })
+                    .when(import_mode, |body| {
+                        body.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(colors.text_secondary)
+                                .child(t!("Manage.mod_import_batch_hint")),
+                        )
+                    }),
             )
-            .opacity(if dialog.pending { 0.72 } else { 1.0 })
-            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                let _ = save_view_handle.update(cx, |this, cx| {
-                    this.save_mod_type_dialog(cx);
-                });
-            }),
-        ));
+            .child(dialog::actions(
+                colors,
+                ghost_button(colors, "manage-mod-type-cancel", t!("common.cancel")).on_click(
+                    move |_, _, cx| {
+                        cancel_dismiss.dismiss(cx);
+                    },
+                ),
+                primary_button(
+                    colors,
+                    "manage-mod-type-save",
+                    if dialog.pending {
+                        t!("common.saving")
+                    } else {
+                        confirm_label
+                    },
+                )
+                .opacity(if dialog.pending { 0.72 } else { 1.0 })
+                .on_click(move |_, _, cx| {
+                    let _ = save_view_handle.update(cx, |this, cx| {
+                        this.save_mod_type_dialog(cx);
+                    });
+                }),
+            ));
 
     modal::dismissible_layer(
         content,
@@ -788,34 +968,571 @@ pub(super) fn render_mod_type_dialog(
     .into_any_element()
 }
 
+#[derive(Clone)]
+pub(super) enum InstanceMenu {
+    Actions(SharedString),
+    Locations(SharedString),
+    Add,
+}
+
+fn instance_locations(
+    path: &SharedString,
+    c: &ThemeColors,
+    view: &Entity<ManagePageView>,
+    cx: &App,
+) -> AnyElement {
+    use crate::ui::components::{
+        button::{secondary_button, selectable},
+        icon::themed_icon,
+    };
+
+    let handle = modal::DismissHandle::new();
+    let close = handle.clone();
+    let weak = view.downgrade();
+    let title = cx
+        .global::<ManagePageState>()
+        .versions
+        .iter()
+        .find(|entry| entry.path == *path)
+        .map(ManagedVersionEntry::display_name)
+        .unwrap_or_else(|| t!("Library.path"));
+    let path_label = if path.chars().count() > 49 {
+        let mut parts = path.rsplitn(3, ['/', '\\']);
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(leaf), Some(parent), Some(_)) => {
+                let sep = if path.contains('\\') { '\\' } else { '/' };
+                SharedString::from(format!("…{sep}{parent}{sep}{leaf}"))
+            }
+            _ => path.clone(),
+        }
+    } else {
+        path.clone()
+    };
+    let reveal_path = path.clone();
+    let reveal_owner = weak.clone();
+    let summary = h_stack()
+        .flex_none()
+        .px(px(24.))
+        .pb(px(14.))
+        .items_center()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex_none()
+                .size(px(40.))
+                .rounded(px(10.))
+                .bg(c.accent_wash)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(themed_icon(lucide_gpui::icon!(folder), 19., c.accent_text)),
+        )
+        .child(
+            v_stack()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(c.text_secondary)
+                        .child(path_label),
+                ),
+        )
+        .child(
+            secondary_button(c, "instance-location-reveal", t!("Library.open"))
+                .flex_none()
+                .on_click(move |event, _, cx| {
+                    if event.standard_click() {
+                        cx.stop_propagation();
+                        let _ = reveal_owner.update(cx, |view, cx| {
+                            if let Some(entry) = cx
+                                .global::<ManagePageState>()
+                                .versions
+                                .iter()
+                                .find(|entry| entry.path == reveal_path)
+                            {
+                                view.open_path_background(entry.path.clone(), cx);
+                            }
+                            view.instance_menu = None;
+                            cx.notify();
+                        });
+                    }
+                }),
+        );
+
+    let mut list = v_stack()
+        .w_full()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(c.border)
+        .overflow_hidden();
+    for (index, (name, label, glyph, tab, resource_kind)) in [
+        (
+            "minecraftWorlds",
+            t!("ManagePage.tabs.maps"),
+            lucide_gpui::icon!(map),
+            ManageTab::Map,
+            None,
+        ),
+        (
+            "resource_packs",
+            t!("ManagePage.tabs.resource"),
+            lucide_gpui::icon!(layers),
+            ManageTab::ResourcePack,
+            Some(ManagePackSubtype::Resource),
+        ),
+        (
+            "behavior_packs",
+            t!("Import.behaviorPacks"),
+            lucide_gpui::icon!(package),
+            ManageTab::ResourcePack,
+            Some(ManagePackSubtype::Behavior),
+        ),
+        (
+            "skin_packs",
+            t!("Import.skinPacks"),
+            lucide_gpui::icon!(shirt),
+            ManageTab::SkinPack,
+            None,
+        ),
+        (
+            "screenshots",
+            t!("ManagePage.tabs.screenshots"),
+            lucide_gpui::icon!(image),
+            ManageTab::Screenshot,
+            None,
+        ),
+        (
+            "mods",
+            t!("ManagePage.tabs.mods"),
+            lucide_gpui::icon!(puzzle),
+            ManageTab::Mod,
+            None,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let owner = weak.clone();
+        let target = path.clone();
+        list = list.child(
+            selectable(c, SharedString::from(format!("instance-location-{name}")))
+                .w_full()
+                .h(px(43.))
+                .flex_none()
+                .px(px(12.))
+                .when(index != 0, |row| row.border_t_1().border_color(c.border))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_none()
+                        .child(themed_icon(glyph, 16., c.text_secondary)),
+                )
+                .child(
+                    v_stack()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(13.))
+                                .line_height(px(17.))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.))
+                                .line_height(px(14.))
+                                .text_color(c.text_secondary)
+                                .child(name),
+                        ),
+                )
+                .child(div().flex_none().child(themed_icon(
+                    lucide_gpui::icon!(chevron_right),
+                    14.,
+                    c.text_muted,
+                )))
+                .on_click(move |event, _, cx| {
+                    if !event.standard_click() {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let _ = owner.update(cx, |this, cx| {
+                        let chosen = cx.update_global(|state: &mut ManagePageState, _| {
+                            let Some(folder) = state
+                                .versions
+                                .iter()
+                                .find(|entry| entry.path == target)
+                                .map(|entry| entry.folder.clone())
+                            else {
+                                return false;
+                            };
+                            if !state.select(&folder, &target) {
+                                return false;
+                            }
+                            if let Some(kind) = resource_kind {
+                                state.pack_subtype = kind;
+                            }
+                            true
+                        });
+                        this.instance_menu = None;
+                        if chosen {
+                            this.set_tab(tab, cx);
+                            this.sync_data_requests(cx);
+                        }
+                        cx.notify();
+                    });
+                }),
+        );
+    }
+    let copy_path = path.to_string();
+    let panel = dialog::container(c, px(488.))
+        .child(dialog::title_bar(
+            c,
+            t!("Library.file_locations"),
+            move |cx| close.dismiss(cx),
+        ))
+        .child(summary)
+        .child(
+            div()
+                .id("instance-location-scroll")
+                .min_h(px(0.))
+                .overflow_y_scrollbar()
+                .child(
+                    v_stack().px(px(24.)).pb(px(18.)).child(
+                        v_stack()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(c.text_secondary)
+                                    .child(t!("Library.location_in_launcher")),
+                            )
+                            .child(list),
+                    ),
+                ),
+        )
+        .child(
+            h_stack()
+                .px(px(22.))
+                .py(px(15.))
+                .min_h(px(64.))
+                .flex_none()
+                .items_center()
+                .justify_end()
+                .border_t_1()
+                .border_color(c.border)
+                .child(
+                    secondary_button(
+                        c,
+                        "instance-location-copy",
+                        t!("Library.location_copy_path"),
+                    )
+                    .on_click(move |event, _, cx| {
+                        if event.standard_click() {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                            crate::ui::components::toast::success(
+                                cx,
+                                t!("Library.location_copied"),
+                            );
+                        }
+                    }),
+                ),
+        );
+    modal::dismissible_layer(
+        panel,
+        c.bg,
+        Rc::new(move |cx| {
+            let _ = weak.update(cx, |view, cx| {
+                view.instance_menu = None;
+                cx.notify();
+            });
+        }),
+        modal::DismissOptions::default().with_handle(handle),
+    )
+}
+
+fn instance_menu(
+    menu: InstanceMenu,
+    c: &ThemeColors,
+    view: &Entity<ManagePageView>,
+    cx: &App,
+) -> AnyElement {
+    use crate::ui::components::{button::selectable, icon::themed_icon};
+    let handle = modal::DismissHandle::new();
+    let dismiss = handle.clone();
+    let weak = view.downgrade();
+    let path = match &menu {
+        InstanceMenu::Actions(path) | InstanceMenu::Locations(path) => Some(path.clone()),
+        InstanceMenu::Add => None,
+    };
+    let item = |id: &'static str,
+                label: SharedString,
+                glyph: &'static str,
+                danger: bool,
+                run: fn(
+        &mut ManagePageView,
+        Option<ManagedVersionEntry>,
+        &mut Window,
+        &mut Context<ManagePageView>,
+    )| {
+        let view = weak.clone();
+        let path = path.clone();
+        let ink = if danger { c.danger } else { c.text_primary };
+        selectable(c, id)
+            .w_full()
+            .h(px(42.))
+            .flex_none()
+            .rounded(px(9.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(11.))
+            .text_size(px(13.))
+            .text_color(ink)
+            .child(themed_icon(glyph, 17., ink))
+            .child(label)
+            .on_click(move |event, window, cx| {
+                if event.standard_click() {
+                    cx.stop_propagation();
+                    let _ = view.update(cx, |this, cx| {
+                        this.instance_menu = None;
+                        let target = path.as_ref().and_then(|path| {
+                            cx.global::<ManagePageState>()
+                                .versions
+                                .iter()
+                                .find(|instance| instance.path == *path)
+                                .cloned()
+                        });
+                        if path.is_none() || target.is_some() {
+                            run(this, target, window, cx);
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+    };
+    let mut rows = v_stack().gap(px(1.)).px(px(24.)).pb(px(20.));
+    let title = match menu {
+        InstanceMenu::Locations(path) => return instance_locations(&path, c, view, cx),
+        InstanceMenu::Add => {
+            rows = rows
+                .child(item(
+                    "instance-menu-install",
+                    t!("Library.install"),
+                    lucide_gpui::icon!(plus),
+                    false,
+                    |_, _, w, cx| {
+                        crate::ui::navigation::set_route(cx, AppRoute::Download);
+                        crate::ui::views::download::select_tab(
+                            crate::ui::views::download::state::DownloadTab::Game,
+                            w,
+                            cx,
+                        );
+                    },
+                ))
+                .child(item(
+                    "instance-menu-import",
+                    t!("Library.import"),
+                    lucide_gpui::icon!(upload),
+                    false,
+                    |v, _, w, cx| v.import_version_package(w, cx),
+                ))
+                .child(item(
+                    "instance-menu-refresh",
+                    t!("common.refresh"),
+                    lucide_gpui::icon!(refresh_cw),
+                    false,
+                    |v, _, _, cx| v.refresh_versions(cx),
+                ));
+            t!("Dock.add")
+        }
+        InstanceMenu::Actions(path) => {
+            rows = rows
+                .child(item(
+                    "instance-menu-rename",
+                    t!("Library.rename"),
+                    lucide_gpui::icon!(pencil),
+                    false,
+                    |v, target, w, cx| {
+                        if let Some(entry) = target {
+                            v.open_rename_for(entry, w, cx);
+                        }
+                    },
+                ))
+                .child(item(
+                    "instance-menu-image",
+                    t!("TopNav.edit_icon"),
+                    lucide_gpui::icon!(image),
+                    false,
+                    |_, target, _, cx| {
+                        if let Some(entry) = target {
+                            crate::ui::main_window::show_instance_icon_for(entry.path, cx);
+                        }
+                    },
+                ))
+                .child(item(
+                    "instance-menu-cover",
+                    t!("Library.cover_choose"),
+                    lucide_gpui::icon!(image),
+                    false,
+                    |_, target, _, cx| {
+                        if let Some(entry) = target {
+                            crate::ui::main_window::show_instance_cover_for(entry.path, cx);
+                        }
+                    },
+                ))
+                .child(item(
+                    "instance-menu-folder",
+                    t!("Library.open"),
+                    lucide_gpui::icon!(folder_open),
+                    false,
+                    |v, target, _, _cx| {
+                        if let Some(entry) = target {
+                            v.instance_menu = Some(InstanceMenu::Locations(entry.path));
+                        }
+                    },
+                ))
+                .child(item(
+                    "instance-menu-shortcut",
+                    t!("Library.shortcut"),
+                    lucide_gpui::icon!(external_link),
+                    false,
+                    |v, target, _, cx| {
+                        if let Some(entry) = target {
+                            v.create_shortcut_for(&entry.folder, cx);
+                        }
+                    },
+                ));
+            if view.read(cx).level_dat_editor.is_some() {
+                rows = rows.child(item(
+                    "instance-menu-editor",
+                    t!("Library.resume"),
+                    lucide_gpui::icon!(file_text),
+                    false,
+                    |v, _, _, cx| v.resume_level_dat_editor(cx),
+                ));
+            }
+            rows = rows.child(item(
+                "instance-menu-remove",
+                t!("Library.remove"),
+                lucide_gpui::icon!(trash_2),
+                true,
+                |v, target, _, cx| {
+                    if let Some(entry) = target {
+                        v.request_delete_for(entry, cx);
+                    }
+                },
+            ));
+            cx.global::<ManagePageState>()
+                .versions
+                .iter()
+                .find(|entry| entry.path == path)
+                .map(|entry| entry.display_name())
+                .unwrap_or_else(|| t!("Library.actions"))
+        }
+    };
+    let panel = dialog::container(c, px(472.))
+        .child(dialog::title_bar(c, title, move |cx| dismiss.dismiss(cx)))
+        .child(div().min_h(px(0.)).overflow_y_scrollbar().child(rows));
+    modal::dismissible_layer(
+        panel,
+        c.bg,
+        Rc::new(move |cx| {
+            let _ = weak.update(cx, |view, cx| {
+                view.instance_menu = None;
+                cx.notify();
+            });
+        }),
+        modal::DismissOptions::default().with_handle(handle),
+    )
+}
+
 pub fn render_manage_overlay(
     colors: &ThemeColors,
     i18n: &I18n,
     view: &Entity<ManagePageView>,
+    viewport: Size<Pixels>,
     cx: &App,
 ) -> Option<AnyElement> {
-    let (
-        version_settings_modal,
-        confirm_dialog,
-        value_prompt,
-        mod_type_dialog,
-        server_editor_dialog,
-        mod_updates_dialog,
-    ) = view.read_with(cx, |this, cx| {
-        (
-            this.version_settings_modal.clone(),
-            this.confirm_dialog.clone(),
-            this.value_prompt.clone(),
-            this.mod_type_dialog.clone(),
-            this.server_editor_dialog.clone(),
-            this.mod_updates_dialog.as_ref()
-                .and_then(|path| cx.global::<mod_updates::UpdateChecks>().get(path))
-                .cloned(),
-        )
-    });
+    let body_inset = px(if viewport.width <= px(760.) { 16. } else { 24. });
+    if let Some(confirm) = &view.read(cx).confirm_dialog
+        && matches!(&confirm.action, ConfirmAction::RemoveLeviLamina { .. })
+    {
+        return Some(render_confirm_dialog(confirm, colors, i18n, view.downgrade()));
+    }
+    if let Some(loader) = super::version_settings::render_loader_dialog(colors, view, cx) {
+        return Some(loader);
+    }
+    if let Some(details) = &view.read(cx).pack_details
+        && let Some(modal) = assets_tab::pack_list::render_details(colors, details, view, cx)
+    {
+        return Some(modal);
+    }
+    if let Some(menu) = view.read(cx).instance_menu.clone() {
+        return Some(instance_menu(menu, colors, view, cx));
+    }
+    if let Some((title, preview, handle)) = view.read(cx).appearance_preview.clone() {
+        let close = handle.clone();
+        let owner = view.downgrade();
+        let wide = viewport.width >= px(800.);
+        let body = dialog::container(colors, px(if wide { 824. } else { 560. }))
+            // The preview is informational. Keep a single close target in the
+            // header, with Esc supplied by the shared modal layer.
+            .occlude()
+            .max_h(viewport.height * 0.90)
+            .child(dialog::title_bar_with_pointer(colors, title, true, move |cx| close.dismiss(cx)))
+            .child(
+                div()
+                    .id("appearance-preview-scroll")
+                    .min_h(px(0.))
+                    .flex_shrink()
+                    .overflow_y_scrollbar()
+                    .px(px(if wide { 24. } else { 16. }))
+                    .pt(px(4.))
+                    .pb(px(24.))
+                    .child(preview),
+            );
+        return Some(modal::dismissible_layer(body, colors.backdrop, Rc::new(move |cx| {
+            let _ = owner.update(cx, |view, cx| {
+                view.appearance_preview = None;
+                cx.notify();
+            });
+        }), modal::DismissOptions::default().with_handle(handle)));
+    }
+    if cx.global::<ManagePageState>().tab == ManageTab::Screenshot
+        && let Some(photo) = view.read(cx).screenshot_preview.as_ref()
+    {
+        return Some(render_screenshot_preview(photo, colors, view.downgrade()));
+    }
+    let (confirm_dialog, value_prompt, mod_type_dialog, server_editor_dialog, mod_updates_dialog) =
+        view.read_with(cx, |this, cx| {
+            (
+                this.confirm_dialog.clone(),
+                this.value_prompt.clone(),
+                this.mod_type_dialog.clone(),
+                this.server_editor_dialog.clone(),
+                this.mod_updates_dialog
+                    .as_ref()
+                    .and_then(|path| cx.global::<mod_updates::UpdateChecks>().get(path))
+                    .cloned(),
+            )
+        });
 
-    if version_settings_modal.is_none()
-        && confirm_dialog.is_none()
+    if confirm_dialog.is_none()
         && value_prompt.is_none()
         && mod_type_dialog.is_none()
         && server_editor_dialog.is_none()
@@ -827,14 +1544,6 @@ pub fn render_manage_overlay(
     let view_handle = view.downgrade();
     let mut root = div().absolute().inset_0();
 
-    if let Some(modal) = version_settings_modal.as_ref() {
-        root = root.child(version_settings::render(
-            modal,
-            colors,
-            i18n,
-            view_handle.clone(),
-        ));
-    }
     if let Some(dialog) = confirm_dialog.as_ref() {
         root = root.child(render_confirm_dialog(
             dialog,
@@ -849,6 +1558,7 @@ pub fn render_manage_overlay(
             colors,
             i18n,
             view_handle.clone(),
+            body_inset,
         ));
     }
     if let Some(dialog) = mod_type_dialog.as_ref() {
@@ -857,6 +1567,7 @@ pub fn render_manage_overlay(
             colors,
             i18n,
             view_handle.clone(),
+            body_inset,
         ));
     }
     if let Some(dialog) = server_editor_dialog.as_ref() {
@@ -865,6 +1576,7 @@ pub fn render_manage_overlay(
             colors,
             i18n,
             view_handle.clone(),
+            body_inset,
         ));
     }
     if let Some(dialog) = mod_updates_dialog.as_ref() {

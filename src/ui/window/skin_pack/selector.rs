@@ -28,11 +28,7 @@ pub(super) fn page_for_index(index: usize) -> usize {
     index / SELECTOR_PAGE_SIZE
 }
 
-pub(super) fn range(
-    skin_count: usize,
-    expanded: bool,
-    page_index: usize,
-) -> Range<usize> {
+pub(super) fn range(skin_count: usize, expanded: bool, page_index: usize) -> Range<usize> {
     if expanded {
         return 0..skin_count;
     }
@@ -57,7 +53,6 @@ pub(super) fn render_current_preview(
         colors,
         CURRENT_PREVIEW_SIZE,
         8.0,
-        false,
     )
 }
 
@@ -150,7 +145,7 @@ pub(super) fn render_skin_selector(
     div()
         .border_t_1()
         .border_color(colors.border)
-        .bg(colors.settings_panel_bg)
+        .bg(colors.paper)
         .px(px(16.0))
         .py(px(8.0))
         .flex()
@@ -195,6 +190,138 @@ pub(super) fn render_skin_selector(
                 cx.stop_propagation();
             }),
         ))
+}
+
+pub(super) fn render_skin_pack_picker(
+    skins: &[SkinPreviewWindowSkin],
+    selected: usize,
+    page: usize,
+    c: &ThemeColors,
+    cx: &mut Context<SkinPreviewWindowView>,
+) -> Div {
+    let name = skins
+        .get(selected)
+        .map(|skin| skin.display_name.clone())
+        .unwrap_or_default();
+    let selected_page = page.min(page_count(skins.len()).saturating_sub(1));
+    let indices = range(skins.len(), false, selected_page);
+    let controls =
+        h_stack()
+            .flex_none()
+            .gap(px(4.))
+            .items_center()
+            .when(page_count(skins.len()) > 1, |row| {
+                row.child(
+                    crate::ui::components::button::icon_action(
+                        c,
+                        "appearance-picker-prev",
+                        lucide_gpui::icon!(chevron_left),
+                    )
+                    .size(px(28.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _, cx| {
+                            view.select_previous_selector_page(cx);
+                        }),
+                    )
+                    .on_click(cx.listener(
+                        |view, event: &ClickEvent, _, cx| {
+                            if event.is_keyboard() {
+                                view.select_previous_selector_page(cx);
+                            }
+                        },
+                    )),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c.text_secondary)
+                        .child(format!("{}/{}", selected_page + 1, page_count(skins.len()))),
+                )
+                .child(
+                    crate::ui::components::button::icon_action(
+                        c,
+                        "appearance-picker-next",
+                        lucide_gpui::icon!(chevron_right),
+                    )
+                    .size(px(28.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, _, cx| {
+                            view.select_next_selector_page(cx);
+                        }),
+                    )
+                    .on_click(cx.listener(
+                        |view, event: &ClickEvent, _, cx| {
+                            if event.is_keyboard() {
+                                view.select_next_selector_page(cx);
+                            }
+                        },
+                    )),
+                )
+            });
+    v_stack()
+        .min_w(px(0.))
+        .w_full()
+        .gap(px(7.))
+        .child(
+            h_stack()
+                .items_center()
+                .gap(px(8.))
+                .justify_between()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(14.))
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(c.text_secondary)
+                        .child(format!(
+                            "{}/{}",
+                            if skins.is_empty() { 0 } else { selected + 1 },
+                            skins.len()
+                        )),
+                ),
+        )
+        .when(skins.len() > 1, |picker| {
+            picker.child(
+                div()
+                    .id(("appearance-picker-grid", selected_page))
+                    .w_full()
+                    .min_w(px(0.))
+                    .max_h(px(146.))
+                    .overflow_y_scrollbar()
+                    .child(
+                        h_stack()
+                            .w_full()
+                            .flex_wrap()
+                            .content_start()
+                            .items_start()
+                            .gap(px(4.))
+                            .children(indices.map(|index| {
+                                render_skin_selector_item(
+                                    index,
+                                    &skins[index],
+                                    index == selected,
+                                    c,
+                                    42.,
+                                    36.,
+                                    9.,
+                                    6.,
+                                    cx,
+                                )
+                            })),
+                    ),
+            )
+        })
+        .when(page_count(skins.len()) > 1, |picker| picker.child(controls))
 }
 
 fn render_selector_summary(
@@ -252,11 +379,7 @@ fn render_selector_summary(
         )
 }
 
-fn icon_button(
-    colors: &ThemeColors,
-    id: &'static str,
-    icon: &'static str,
-) -> Stateful<Div> {
+fn icon_button(colors: &ThemeColors, id: &'static str, icon: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .w(px(34.0))
@@ -301,53 +424,37 @@ fn render_skin_selector_item(
     item_radius: f32,
     image_radius: f32,
     cx: &mut Context<SkinPreviewWindowView>,
-) -> Div {
-    let border_color = if selected {
-        colors.accent
-    } else {
-        Hsla {
-            a: 0.20,
-            ..colors.border
-        }
-    };
-    let background = if selected {
-        Hsla {
-            a: 0.10,
-            ..colors.accent
-        }
-    } else {
-        colors.surface
-    };
-
-    div()
+) -> Stateful<Div> {
+    center()
+        .id(("skin-preview-choice", index))
+        .tab_index(0)
+        .focus_visible(|style| style.bg(colors.accent_wash))
         .relative()
-        .w(px(item_size))
-        .h(px(item_size))
-        .min_w(px(item_size))
-        .max_w(px(item_size))
-        .min_h(px(item_size))
-        .max_h(px(item_size))
+        .size(px(item_size))
         .flex_none()
         .rounded(px(item_radius))
-        .border_1()
-        .border_color(border_color)
-        .bg(background)
-        .p(px(((item_size - image_size) * 0.5 - 1.0).max(2.0)))
+        .when(selected, |s| s.bg(colors.accent_wash))
+        .hover(|s| s.bg(colors.surface_hover))
         .cursor_pointer()
         .child(render_skin_image_frame(
             skin.preview_path.as_ref(),
             colors,
             image_size,
             image_radius,
-            selected,
         ))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _, _, cx| {
-                this.select_skin(index, cx);
+            cx.listener(move |view, _, _, cx| {
+                view.select_skin(index, cx);
                 cx.stop_propagation();
             }),
         )
+        .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+            if event.is_keyboard() {
+                view.select_skin(index, cx);
+                cx.stop_propagation();
+            }
+        }))
 }
 
 fn render_skin_image_frame(
@@ -355,34 +462,15 @@ fn render_skin_image_frame(
     colors: &ThemeColors,
     size_px: f32,
     radius_px: f32,
-    selected: bool,
 ) -> Div {
     let radius = px(radius_px);
-    let border_color = if selected {
-        Hsla {
-            a: 0.58,
-            ..colors.accent
-        }
-    } else {
-        Hsla {
-            a: 0.18,
-            ..colors.border
-        }
-    };
-    let mut frame = div()
+    let frame = div()
         .relative()
-        .w(px(size_px))
-        .h(px(size_px))
-        .min_w(px(size_px))
-        .max_w(px(size_px))
-        .min_h(px(size_px))
-        .max_h(px(size_px))
+        .size(px(size_px))
         .flex_none()
         .rounded(radius)
-        .bg(colors.surface)
         .overflow_hidden();
-
-    frame = if let Some(path) = preview_path {
+    if let Some(path) = preview_path {
         frame.child(
             img(PathBuf::from(path.as_ref()))
                 .absolute()
@@ -398,16 +486,7 @@ fn render_skin_image_frame(
         )
     } else {
         frame.child(skin_preview_placeholder(colors))
-    };
-
-    frame.child(
-        div()
-            .absolute()
-            .inset_0()
-            .rounded(radius)
-            .border_1()
-            .border_color(border_color),
-    )
+    }
 }
 
 fn skin_preview_placeholder(colors: &ThemeColors) -> Div {

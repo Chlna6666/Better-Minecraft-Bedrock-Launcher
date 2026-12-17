@@ -1,7 +1,7 @@
 use super::state::{FrameRequestReason, InputModality};
 use super::*;
 use crate::gestures::RecognizedTouchGesture;
-use crate::{ExternalPaths, PlatformInputDispatchClass, TouchEvent, TouchPhase};
+use crate::{ExternalPaths, PlatformInputDispatchClass, ScrollWheelEvent, TouchEvent, TouchPhase};
 
 mod control;
 
@@ -304,6 +304,7 @@ impl Window {
             && !matches!(&event, PlatformInput::MouseMove(_))
         {
             if self.last_input_modality == InputModality::Keyboard {
+                self.dismiss_passive_tooltip(false);
                 // Keyboard input suppresses hover without moving the pointer.
                 // Real pointer moves reconcile modality and geometry together
                 // in their normal dispatch, never against the previous position.
@@ -465,7 +466,10 @@ impl Window {
             self.dispatch_mouse_event(
                 any_mouse_event,
                 cx,
-                input_modality_changed && matches!(&event, PlatformInput::MouseMove(_)),
+                // A synchronous scroll-input refresh can publish the new hit test
+                // before dispatch. Entering the window is still a real hover transition.
+                (input_modality_changed || pointer_was_outside)
+                    && matches!(&event, PlatformInput::MouseMove(_)),
             );
             false
         } else if let Some(any_key_event) = event.keyboard_event() {
@@ -723,6 +727,14 @@ impl Window {
         let hit_test_unchanged = !geometry_changed && !hover_modality_changed;
         if geometry_changed {
             self.mouse_hit_test = hit_test;
+        }
+
+        // A parent, native resize, or popover may consume these events. Cancel
+        // before routing so a pending tip cannot survive the consumed action.
+        if event.is::<MouseDownEvent>() || event.is::<ScrollWheelEvent>() || event.is::<MouseExitEvent>() {
+            self.dismiss_passive_tooltip(false);
+        } else if let Some(movement) = mouse_move {
+            self.reconcile_passive_tooltip_move(movement.pressed_button.is_some(), cx);
         }
 
         // Dispatch and cursor selection use the same geometry and edge result.

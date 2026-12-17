@@ -1,10 +1,11 @@
 use crate::plugins::runtime::PluginRegistry;
 use crate::ui::components::button::Button;
 use crate::ui::components::modal;
+use crate::ui::navigation::{AppRoute, RouteTarget};
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::theme::ThemeState;
 use crate::ui::state::update::UpdateState;
-use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
+use crate::ui::theme::ThemeColors;
 use crate::ui::views::settings::state::{SettingsPageState, SettingsTab};
 use gpui::*;
 use std::rc::Rc;
@@ -12,21 +13,73 @@ use std::sync::Arc;
 
 mod about;
 mod common;
-pub(crate) use common::persist_download_api_key;
+pub(crate) use common::{commit_background_preview, persist_download_api_key};
+
+pub(crate) fn open_installed_plugin(cx: &mut App, id: SharedString) {
+    crate::ui::navigation::set_route(cx, crate::ui::navigation::AppRoute::Settings);
+    tabs::select(state::SettingsTab::Plugins, cx);
+    plugins::set_detail(Some(id), cx);
+}
+
 mod content;
 mod customization;
 mod game;
 mod game_directories;
 mod launcher;
+pub(crate) use launcher::{apply_onboarding_language, onboarding_language_code, toggle_usage_stats};
 mod layout;
-mod navigation;
+mod overview;
 mod plugins;
+mod preview;
 #[cfg(target_os = "linux")]
 mod proton_gdk;
 mod rows;
 pub mod state;
-mod surface;
+mod storage;
 mod tabs;
+
+pub(crate) fn open_download_preferences(cx: &mut App) {
+    tabs::select(SettingsTab::Launcher, cx);
+    launcher::open_panel(state::LauncherPanel::Downloads, cx);
+    crate::ui::navigation::navigate_to(cx, crate::ui::navigation::AppRoute::Settings);
+}
+
+pub(crate) fn open_log_settings(cx: &mut App) {
+    tabs::select(SettingsTab::Launcher, cx);
+    launcher::open_panel(state::LauncherPanel::Logs, cx);
+    crate::ui::navigation::navigate_to(cx, AppRoute::Settings);
+}
+
+pub(crate) fn open_diagnostics_logs(cx: &mut App) {
+    launcher::open_panel(state::LauncherPanel::Logs, cx);
+}
+
+pub(crate) fn open_diagnostics_network(cx: &mut App) {
+    launcher::connectivity::open_panel(cx);
+}
+
+pub(crate) fn open_diagnostics_game_history(cx: &mut App) {
+    game::open_crash_history(cx);
+}
+
+pub(crate) fn close_diagnostics_tools(cx: &mut App) {
+    #[cfg(target_os = "windows")]
+    cx.update_global(|s: &mut crate::ui::state::diagnostics::DiagnosticsState, _| {
+        s.tools_preflight = None;
+    });
+    cx.update_global(|s: &mut SettingsPageState, _| {
+        s.launcher_panel = None;
+        s.launcher_connectivity_open = false;
+    });
+}
+
+pub(crate) fn render_diagnostics_tools_overlay(
+    colors: &ThemeColors, width: Pixels, height: Pixels, cx: &App,
+) -> Option<AnyElement> {
+    launcher::render_launcher_overlay(
+        colors, width, height, cx.global::<I18n>(), cx.global::<SettingsPageState>(),
+    )
+}
 
 const STATIC_ASSET_PRELOAD_LIMIT: usize = 4;
 
@@ -44,7 +97,12 @@ pub(crate) fn preload_static_assets(cx: &mut App) -> usize {
 pub struct SettingsPageView {
     _subscriptions: Vec<Subscription>,
     content_view: Entity<SettingsContentView>,
+    back_target: RouteTarget,
     last_tab: SettingsTab,
+    last_credits: bool,
+    last_preview_project: bool,
+    last_plugin_detail: bool,
+    last_preview_fixture_page: bool,
     last_content_window_size: Option<(Pixels, Pixels)>,
     active: bool,
     background_prepare_scheduled: bool,
@@ -53,13 +111,36 @@ pub struct SettingsPageView {
 
 impl SettingsPageView {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let last_tab = cx.global::<SettingsPageState>().tab;
+        let state = cx.global::<SettingsPageState>();
+        let last_tab = state.tab;
+        let last_credits = last_tab == SettingsTab::About && state.credits;
+        let last_plugin_detail = last_tab == SettingsTab::Plugins && state.selected_plugin_id.is_some();
+        let last_preview_fixture_page = state.preview_page.is_some();
         let content_view = cx.new(SettingsContentView::new);
         let subscriptions = vec![
+            cx.observe(&content_view, |this, content, cx| {
+                let active_project = content.read(cx).gallery.project_is_open();
+                if this.last_preview_project != active_project {
+                    this.last_preview_project = active_project;
+                    if this.active && this.last_tab == SettingsTab::Preview {
+                        cx.notify();
+                    }
+                }
+            }),
             cx.observe_global::<SettingsPageState>(|this, cx| {
-                let tab = cx.global::<SettingsPageState>().tab;
-                if this.last_tab != tab {
+                let state = cx.global::<SettingsPageState>();
+                let tab = state.tab;
+                let credits = tab == SettingsTab::About && state.credits;
+                let preview_fixture_page = state.preview_page.is_some();
+                let plugin_detail = tab == SettingsTab::Plugins && state.selected_plugin_id.is_some();
+                if this.last_tab != tab || this.last_credits != credits
+                    || this.last_preview_fixture_page != preview_fixture_page
+                    || this.last_plugin_detail != plugin_detail
+                {
                     this.last_tab = tab;
+                    this.last_credits = credits;
+                    this.last_plugin_detail = plugin_detail;
+                    this.last_preview_fixture_page = preview_fixture_page;
                     if this.active {
                         tracing::trace!(?tab, "settings shell notify source=tab");
                         cx.notify();
@@ -80,7 +161,12 @@ impl SettingsPageView {
         Self {
             _subscriptions: subscriptions,
             content_view,
+            back_target: RouteTarget::Builtin(AppRoute::Home),
             last_tab,
+            last_credits,
+            last_preview_project: false,
+            last_plugin_detail,
+            last_preview_fixture_page,
             last_content_window_size: None,
             active: false,
             background_prepare_scheduled: false,
@@ -88,14 +174,27 @@ impl SettingsPageView {
         }
     }
 
-    pub(crate) fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_active(&mut self, active: bool, previous: Option<&RouteTarget>, cx: &mut Context<Self>) {
         if self.active == active {
             return;
         }
         self.active = active;
+        if !active {
+            cx.update_global(|state: &mut SettingsPageState, _| {
+                state.launcher_panel = None;
+                state.plugin_uninstall_confirmation = None;
+                state.plugin_list_actions_open = false;
+            });
+        }
         self.content_view
             .update(cx, |content, cx| content.set_active(active, cx));
         if active {
+            // Capture the entry route once; opening a subpage or evicting the
+            // previous page on minimize must not change the overview's Back target.
+            self.back_target = previous.cloned().unwrap_or(RouteTarget::Builtin(AppRoute::Home));
+            if self.last_tab == SettingsTab::Storage {
+                self.prepared_tab = None;
+            }
             cx.notify();
         }
     }
@@ -111,8 +210,9 @@ enum SettingsContentProjection {
         keep_downloaded_packages: bool,
         modify_appx_manifest: bool,
         directory_revision: u64,
+        compatibility: bool,
     },
-    About,
+    About(bool),
     Conservative(SettingsTab),
 }
 
@@ -125,10 +225,11 @@ impl SettingsContentProjection {
                 keep_downloaded_packages: state.keep_downloaded_packages,
                 modify_appx_manifest: state.modify_appx_manifest,
                 directory_revision: state.directory_revision,
+                compatibility: state.expanded.contains("game-compatibility"),
             },
             // The About main content depends on UpdateState, ThemeState and I18n.
             // Sponsors/dependencies/agreement dialogs have a separate overlay View.
-            SettingsTab::About => Self::About,
+            SettingsTab::About => Self::About(state.credits),
             tab => Self::Conservative(tab),
         }
     }
@@ -140,6 +241,7 @@ impl SettingsContentProjection {
 
 struct SettingsContentView {
     _subscriptions: Vec<Subscription>,
+    gallery: preview::Gallery,
     last_update_checking: bool,
     last_projection: SettingsContentProjection,
     active: bool,
@@ -173,6 +275,11 @@ impl SettingsContentView {
                     cx.notify();
                 }
             }),
+            cx.observe_global::<crate::ui::state::bedrock_auth::BedrockAuthState>(|this, cx| {
+                if this.active && cx.global::<SettingsPageState>().tab == SettingsTab::Overview {
+                    cx.notify();
+                }
+            }),
             cx.observe_global::<UpdateState>(|this, cx| {
                 let route = crate::ui::navigation::current_route(cx);
                 let settings_state = cx.global::<SettingsPageState>();
@@ -187,6 +294,13 @@ impl SettingsContentView {
                     cx.notify();
                 }
             }),
+            cx.observe_global::<crate::ui::state::local_versions::LocalVersionsState>(
+                |this, cx| {
+                    if this.active && cx.global::<SettingsPageState>().tab == SettingsTab::Storage {
+                        storage::scan(cx);
+                    }
+                },
+            ),
             cx.observe_global::<PluginRegistry>(|this, cx| {
                 let route = crate::ui::navigation::current_route(cx);
                 let tab = cx.global::<SettingsPageState>().tab;
@@ -200,6 +314,7 @@ impl SettingsContentView {
         ];
         Self {
             _subscriptions: subscriptions,
+            gallery: preview::Gallery::new(cx),
             last_update_checking,
             last_projection,
             active: false,
@@ -238,40 +353,37 @@ impl Render for SettingsPageView {
         if self.active && self.prepared_tab != Some(active_tab) {
             self.prepared_tab = Some(active_tab);
             window.on_next_frame(move |_window, cx| match active_tab {
-                SettingsTab::Launcher => {
-                    tabs::refresh_gpu_adapters(cx);
-                    launcher::logs::refresh_log_stats(cx);
-                }
+                SettingsTab::Launcher => tabs::refresh_gpu_adapters(cx),
+                SettingsTab::Storage => storage::visit(cx),
                 SettingsTab::Plugins => {}
                 #[cfg(target_os = "linux")]
                 SettingsTab::ProtonGdk => {
                     proton_gdk::ensure_runner_snapshot(cx);
                 }
-                SettingsTab::Game | SettingsTab::Customization | SettingsTab::About => {}
+                SettingsTab::Overview | SettingsTab::Preview | SettingsTab::Game | SettingsTab::Customization | SettingsTab::About => {}
             });
         }
 
         let theme = cx.global::<ThemeState>();
-        let colors = lerp_theme_colors(
-            &LightColors::theme(),
-            &DarkColors::theme(),
-            theme.factor(window.animation_time()),
-            theme.accent,
-        );
+        let colors = theme.colors(window.animation_time());
         let window_size = window.bounds().size;
         let content_size = (window_size.width, window_size.height);
         if self.last_content_window_size != Some(content_size) {
             self.last_content_window_size = Some(content_size);
             self.content_view.update(cx, |_, cx| cx.notify());
         }
-        render_settings_page(
-            colors,
-            window_size.width,
-            window_size.height,
-            cx.global::<I18n>(),
-            active_tab,
-            self.content_view.clone(),
-        )
+        if active_tab == SettingsTab::Preview
+            && (self.last_preview_project || self.last_preview_fixture_page)
+        {
+            return crate::ui::components::page_shell::page_frame(self.content_view.clone());
+        }
+        let state = cx.global::<SettingsPageState>();
+        let title = if active_tab == SettingsTab::Plugins && state.selected_plugin_id.is_some() {
+            t!("PluginSettings.detail_title")
+        } else {
+            tabs::title(active_tab, state.credits)
+        };
+        layout::page(&colors, self.back_target.clone(), title, self.content_view.clone(), window.viewport_size().width)
     }
 }
 
@@ -279,12 +391,7 @@ impl Render for SettingsContentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = window.animation_time();
         let theme = cx.global::<ThemeState>();
-        let colors = lerp_theme_colors(
-            &LightColors::theme(),
-            &DarkColors::theme(),
-            theme.factor(now),
-            theme.accent,
-        );
+        let colors = theme.colors(now);
         let window_size = window.bounds().size;
         let active_tab = cx.global::<SettingsPageState>().tab;
         tracing::trace!(
@@ -293,6 +400,23 @@ impl Render for SettingsContentView {
             ?active_tab,
             "settings view render"
         );
+        let credits = active_tab == SettingsTab::About && cx.global::<SettingsPageState>().credits;
+        let preview_fixture_page = active_tab == SettingsTab::Preview
+            && cx.global::<SettingsPageState>().preview_page.is_some();
+        let entrance = crate::ui::animation::section_entrance(
+            window, "settings-section-slide", 3 * active_tab as usize + usize::from(credits)
+                + usize::from(preview_fixture_page)
+                + 2 * usize::from(active_tab == SettingsTab::Preview && self.gallery.project_is_open()),
+            crate::ui::animation::SectionMotion {
+                travel: 5., from_opacity: 0.62, duration: std::time::Duration::from_millis(215),
+            },
+        );
+        let transition = |panel: AnyElement| {
+            entrance(div().size_full().flex().flex_col().min_h(px(0.)).child(panel).into_any_element())
+        };
+        if active_tab == SettingsTab::Preview {
+            return transition(self.render_preview(&colors, window_size.width, cx).into_any_element());
+        }
         let render_engine = if active_tab == SettingsTab::About {
             about::render_engine_label(window)
         } else {
@@ -314,60 +438,30 @@ impl Render for SettingsContentView {
             plugin_statuses,
             colors.bg.l < 0.5,
         );
-        let settings_layout = layout::SettingsLayout::new(window_size.width, window_size.height);
-        content::render_settings_content(
+        let panel = content::render_settings_content(
             &colors,
             window_size.width,
             render_engine,
             cx.global::<I18n>(),
             cx.global::<SettingsPageState>(),
+            cx.try_global::<crate::ui::state::bedrock_auth::BedrockAuthState>().map(|state| &state.snapshot),
             &plugin_model,
             cx.global::<UpdateState>(),
             system_font_names.as_ref(),
-            &settings_layout,
+            {
+                let theme = cx.global::<ThemeState>();
+                if theme.follow_system {
+                    crate::config::settings::THEME_MODE_SYSTEM
+                } else if theme.target_dark {
+                    crate::config::settings::THEME_MODE_DARK
+                } else {
+                    crate::config::settings::THEME_MODE_LIGHT
+                }
+            },
         )
-        .into_any_element()
+        .into_any_element();
+        transition(panel)
     }
-}
-
-fn render_settings_page(
-    colors: ThemeColors,
-    window_width: Pixels,
-    window_height: Pixels,
-    i18n: &I18n,
-    active_tab: SettingsTab,
-    content_view: Entity<SettingsContentView>,
-) -> impl IntoElement + use<> {
-    let settings_layout = layout::SettingsLayout::new(window_width, window_height);
-    surface::page_shell(
-        div()
-            .size_full()
-            .min_w(px(0.))
-            .min_h(px(0.))
-            .flex()
-            .flex_col()
-            .gap(settings_layout.content_gap)
-            .child(navigation::render_tabs(
-                &colors,
-                i18n,
-                active_tab,
-                &settings_layout,
-            ))
-            .child(
-                // A retained child View still needs a definite flex viewport.
-                // Without a flex parent its own flex_1 expands with the rows,
-                // so the outer clipped page hides content instead of scrolling it.
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .min_h(px(0.))
-                    .flex()
-                    .flex_col()
-                    .child(content_view),
-            ),
-        &colors,
-        &settings_layout,
-    )
 }
 
 pub fn render_settings_overlay(
@@ -380,23 +474,46 @@ pub fn render_settings_overlay(
     state: &SettingsPageState,
     agreement_document: Arc<crate::ui::components::markdown::Document>,
 ) -> Option<AnyElement> {
+    if state.tab == SettingsTab::Preview && let Some(dialog) = state.preview_dialog {
+        return Some(preview::overlay(
+            colors, dialog, agreement_document, (window_width, window_height), state,
+        ));
+    }
+    if state.tab == SettingsTab::Plugins && state.plugin_list_actions_open {
+        return Some(plugins::render_plugin_list_actions(colors));
+    }
+    if state.tab == SettingsTab::Plugins && let Some(confirmation) = state.plugin_uninstall_confirmation.as_ref() {
+        return Some(plugins::render_uninstall_confirmation(colors, i18n, confirmation));
+    }
     if state.font_restart_confirm_open {
         return Some(render_font_restart_modal(colors, i18n));
     }
 
-    if state.tab == SettingsTab::Customization && state.theme_color_picker_popup_open {
-        return Some(customization::render_theme_color_popup(colors, state, window_height));
+    if state.tab == SettingsTab::Customization && state.background_dialog_open {
+        return Some(customization::render_background_dialog(colors, state));
     }
 
-    if state.tab == SettingsTab::Game
+    if state.tab == SettingsTab::Customization && state.theme_color_picker_popup_open {
+        return Some(customization::render_theme_color_popup(
+            colors,
+            state,
+            window_height,
+        ));
+    }
+
+    if matches!(state.tab, SettingsTab::Game | SettingsTab::Storage)
         && let Some(editor) = &state.directory_editor
     {
         return Some(game_directories::render_editor(colors, i18n, editor));
     }
 
+    if state.tab == SettingsTab::Storage && state.storage_directories_open {
+        return Some(game_directories::render_storage_library(colors));
+    }
+
     if state.tab == crate::ui::views::settings::state::SettingsTab::Launcher {
         if let Some(modal) =
-            launcher::render_connectivity_modal(colors, window_width, window_height, i18n, state)
+            launcher::render_launcher_overlay(colors, window_width, window_height, i18n, state)
         {
             return Some(modal);
         }
@@ -621,4 +738,39 @@ mod content_projection_tests {
         assert!(about.should_notify(launcher));
         assert!(launcher.should_notify(launcher));
     }
+}
+
+
+pub(crate) fn open_managed_download_folder(
+    folder: std::path::PathBuf,
+    create: bool,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        let dir = folder.clone();
+        let ready = crate::tasks::runtime::blocking::run_io(move || {
+            if create {
+                std::fs::create_dir_all(&dir)
+            } else if dir.is_dir() {
+                Ok(())
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            }
+        })
+        .await;
+        let result = match ready {
+            Ok(Ok(())) => crate::utils::open_path::open(folder.to_string_lossy().into_owned()).await,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(t!("CurseForge.download_folder_missing").to_string())
+            }
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = result {
+            let _ = cx.update(|cx| {
+                crate::ui::components::toast::error(cx, SharedString::from(error));
+            });
+        }
+    })
+    .detach();
 }

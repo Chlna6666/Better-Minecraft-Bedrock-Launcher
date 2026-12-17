@@ -311,6 +311,9 @@ pub(super) struct RegionManager {
     pub(super) next_access: u64,
     pub(super) loaded_estimated_bytes: usize,
     pub(super) state_counts: TileLoadStateCounts,
+    // A clean rectangle certifies the priorities of existing non-edit entries.
+    // Insertions and terminal events invalidate it before changing priority.
+    priority_bounds: Option<TileBounds>,
 }
 
 impl RegionManager {
@@ -321,6 +324,7 @@ impl RegionManager {
             .filter_map(tile_entry_take_render_image)
             .collect::<Vec<_>>();
         self.entries.clear();
+        self.priority_bounds = None;
         self.next_sequence = 0;
         self.next_access = 0;
         self.loaded_estimated_bytes = 0;
@@ -338,6 +342,7 @@ impl RegionManager {
                 Some(entry) => {
                     entry.last_access = last_access;
                     if priority < entry.priority {
+                        self.priority_bounds = None;
                         entry.priority = priority;
                         entry.sequence = sequence;
                     }
@@ -365,22 +370,43 @@ impl RegionManager {
                     self.state_counts.increment(TileLoadState::Queued);
                     let mut entry = TileEntry::queued(priority, sequence);
                     entry.last_access = last_access;
+                    self.priority_bounds = None;
                     self.entries.insert(*coord, entry);
                 }
             }
         }
     }
 
-    pub(super) fn reconcile_viewport_priorities(&mut self, visible_tiles: &BTreeSet<(i32, i32)>) {
-        for (coord, entry) in &mut self.entries {
-            if entry.priority == TilePriority::EditRefresh {
-                continue;
+    pub(super) fn reconcile_viewport_priorities(&mut self, visible: TileBounds) {
+        let previous = self.priority_bounds.replace(visible);
+        if previous == Some(visible) {
+            return;
+        }
+        // The map is keyed by (x, z). A horizontal pan only changes two column
+        // ranges, irrespective of the size of the out-of-view tile manifest.
+        let update = |(coord, entry): (&(i32, i32), &mut TileEntry)| {
+            if entry.priority != TilePriority::EditRefresh {
+                entry.priority = if visible.contains(*coord) {
+                    TilePriority::Visible
+                } else {
+                    TilePriority::Prefetch
+                };
             }
-            entry.priority = if visible_tiles.contains(coord) {
-                TilePriority::Visible
-            } else {
-                TilePriority::Prefetch
-            };
+        };
+        if let Some(old) = previous
+            && old.min_z == visible.min_z && old.max_z == visible.max_z
+            && old.max_x >= visible.min_x && visible.max_x >= old.min_x
+        {
+            use std::ops::Bound::{Excluded, Included};
+            let (a, b) = (old.min_x, visible.min_x);
+            self.entries.range_mut((a.min(b), i32::MIN)..(a.max(b), i32::MIN)).for_each(update);
+            let (a, b) = (old.max_x, visible.max_x);
+            self.entries.range_mut((
+                Excluded((a.min(b), i32::MAX)),
+                Included((a.max(b), i32::MAX)),
+            )).for_each(update);
+        } else {
+            self.entries.iter_mut().for_each(update);
         }
     }
 
@@ -414,6 +440,7 @@ impl RegionManager {
                 entry.state = TileLoadState::Queued;
             }
             entry.source_status = TileSourceStatus::Miss;
+            self.priority_bounds = None;
             entry.priority = entry.priority.min(priority);
             if entry.state == TileLoadState::Queued {
                 entry.sequence = sequence;
@@ -433,6 +460,7 @@ impl RegionManager {
             let sequence = self.next_sequence;
             self.next_sequence = self.next_sequence.saturating_add(1);
             let last_access = self.allocate_access_stamp();
+            self.priority_bounds = None;
             let mut previous = self.entries.remove(coord);
             let previous_bytes = previous
                 .as_ref()
@@ -633,7 +661,7 @@ impl RegionManager {
         prioritize_center: bool,
         limit: usize,
     ) -> Vec<(i32, i32)> {
-        if limit == 0 {
+        if limit == 0 || self.queued_count() == 0 {
             return Vec::new();
         }
         let now = Instant::now();
@@ -779,37 +807,43 @@ impl RegionManager {
         processing_tiles: &ActiveRenderTiles,
         limit: usize,
     ) -> Vec<(i32, i32)> {
-        if limit == 0 {
+        if limit == 0 || self.queued_count() == 0 {
             return Vec::new();
         }
+        // One map probe per visible coordinate. Preserve the four stable
+        // priority lanes (edited, edited retry, visible, visible retry).
         let now = Instant::now();
-        let mut coords = Vec::with_capacity(limit.min(visible_tiles.len()));
-        for select_edit_refresh in [true, false] {
-            for include_failed in [false, true] {
-                for coord in visible_tiles {
-                    if coords.len() >= limit {
-                        return coords;
-                    }
-                    if processing_tiles.contains(coord) {
-                        continue;
-                    }
-                    let Some(entry) = self.entries.get(coord) else {
-                        continue;
-                    };
-                    if (entry.priority == TilePriority::EditRefresh) != select_edit_refresh
-                        || matches!(entry.state, TileLoadState::Failed) != include_failed
-                        || !queued_entry_is_ready(entry, now)
-                    {
-                        continue;
-                    }
-                    coords.push(*coord);
-                }
+        let mut lanes: [Vec<(i32, i32)>; 4] = Default::default();
+        for &coord in visible_tiles {
+            let Some(entry) = self.entries.get(&coord) else { continue };
+            if !queued_entry_is_ready(entry, now) || processing_tiles.contains(&coord) {
+                continue;
             }
+            let lane = 2 * usize::from(entry.priority != TilePriority::EditRefresh)
+                + usize::from(entry.state == TileLoadState::Failed);
+            if lanes[lane].len() < limit {
+                lanes[lane].push(coord);
+            }
+            if lanes[0].len() == limit {
+                break;
+            }
+        }
+        let [mut coords, retry_edits, visible, retries] = lanes;
+        for lane in [retry_edits, visible, retries] {
+            if coords.is_empty() {
+                coords = lane;
+            } else {
+                coords.extend(lane.into_iter().take(limit - coords.len()));
+            }
+            if coords.len() == limit { break; }
         }
         coords
     }
 
     pub(super) fn has_queued_work_for_tiles(&self, tiles: &[(i32, i32)]) -> bool {
+        if self.queued_count() == 0 {
+            return false;
+        }
         let now = Instant::now();
         tiles.iter().any(|coord| {
             self.entries
@@ -823,7 +857,7 @@ impl RegionManager {
         prefetch_tiles: &[(i32, i32)],
         limit: usize,
     ) -> Vec<(i32, i32)> {
-        if limit == 0 {
+        if limit == 0 || self.queued_count() == 0 {
             return Vec::new();
         }
         let now = Instant::now();
@@ -866,6 +900,9 @@ impl RegionManager {
     }
 
     pub(super) fn has_visible_work(&self) -> bool {
+        if self.queued_count() == 0 {
+            return false;
+        }
         let now = Instant::now();
         self.entries.values().any(|entry| {
             entry.priority <= TilePriority::Visible
@@ -903,6 +940,7 @@ impl RegionManager {
             let mut entry = TileEntry::queued(TilePriority::Prefetch, sequence);
             entry.last_access = last_access;
             previous_bytes = 0;
+            self.priority_bounds = None;
             entry.state = TileLoadState::Loaded;
             entry.source_status = TileSourceStatus::Fresh;
             entry.image = Some(tile);
@@ -974,6 +1012,7 @@ impl RegionManager {
         coord: (i32, i32),
         message: SharedString,
     ) -> Option<Arc<RenderImage>> {
+        self.priority_bounds = None;
         let sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.saturating_add(1);
         let (previous_bytes, retained_bytes, dropped_image) =
@@ -1000,6 +1039,7 @@ impl RegionManager {
     }
 
     pub(super) fn mark_empty(&mut self, coord: (i32, i32)) -> Option<Arc<RenderImage>> {
+        self.priority_bounds = None;
         let sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.saturating_add(1);
         let (previous_bytes, dropped_image) = if let Some(entry) = self.entries.get_mut(&coord) {
@@ -1035,6 +1075,7 @@ impl RegionManager {
         coord: (i32, i32),
         message: SharedString,
     ) -> Option<Arc<RenderImage>> {
+        self.priority_bounds = None;
         let sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.saturating_add(1);
         let (previous_bytes, dropped_image) = if let Some(entry) = self.entries.get_mut(&coord) {

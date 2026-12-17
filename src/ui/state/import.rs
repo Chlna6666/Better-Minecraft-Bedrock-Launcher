@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use crate::launch::ImportLaunchContext;
 use crate::ui::components::modal::DismissHandle;
 use crate::ui::window::import::ImportWindowView;
-use crate::ui::window::import::{ImportWindowTarget, view::ImportPresentation};
+use crate::ui::window::import::{AssetImportPicker, ImportWindowTarget, view::ImportPresentation};
 
 #[derive(Default)]
 pub struct AssetChangeState {
@@ -23,9 +23,19 @@ pub struct ImportOverlayEntry {
 #[derive(Default)]
 pub struct ImportOverlayState {
     pub active: Option<ImportOverlayEntry>,
+    pub(crate) version: Option<crate::ui::window::import::PackageSheet>,
 }
 
 impl Global for ImportOverlayState {}
+
+impl ImportOverlayState {
+    pub(crate) fn entity_in(&self, owner: u64) -> Option<gpui::EntityId> {
+        self.version.as_ref().filter(|entry| entry.owner_window_id == owner)
+            .map(|entry| entry.view.entity_id())
+            .or_else(|| self.active.as_ref().filter(|entry| entry.owner_window_id == owner)
+                .map(|entry| entry.view.entity_id()))
+    }
+}
 
 pub(crate) fn publish_asset_changes(paths: Option<std::sync::Arc<[PathBuf]>>, cx: &mut App) {
     cx.update_global(|state: &mut AssetChangeState, _cx| {
@@ -48,9 +58,27 @@ pub fn show_import_overlay_batch(
     window: &mut Window,
     cx: &mut App,
 ) {
-    if file_paths.is_empty() {
-        return;
+    if !file_paths.is_empty() {
+        mount_import_sheet(file_paths, target, None, window, cx);
     }
+}
+
+pub(crate) fn show_import_picker_sheet(
+    picker: AssetImportPicker,
+    target: ImportWindowTarget,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    mount_import_sheet(Vec::new(), target, Some(picker), window, cx);
+}
+
+fn mount_import_sheet(
+    file_paths: Vec<PathBuf>,
+    target: ImportWindowTarget,
+    picker: Option<AssetImportPicker>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let owner_window_id = window.window_handle().window_id().as_u64();
     // A dropdown from the page underneath must not survive into a newly opened Import modal,
     // but dropdowns belonging to other windows are independent.
@@ -74,7 +102,9 @@ pub fn show_import_overlay_batch(
     }
 
     let view = cx.new(|cx| {
-        ImportWindowView::new_batch(file_paths, target, ImportPresentation::Overlay, window, cx)
+        let mut view = ImportWindowView::new_batch(file_paths, target, ImportPresentation::Overlay, window, cx);
+        view.use_picker(picker);
+        view
     });
     let entry = ImportOverlayEntry {
         view,
@@ -82,6 +112,7 @@ pub fn show_import_overlay_batch(
         owner_window_id,
     };
     cx.update_global(|state: &mut ImportOverlayState, _cx| {
+        state.version = None;
         state.active = Some(entry);
     });
 }
@@ -89,7 +120,10 @@ pub fn show_import_overlay_batch(
 pub fn dismiss_import_overlay(cx: &mut App) {
     let dismiss = cx
         .try_global::<ImportOverlayState>()
-        .and_then(|state| state.active.as_ref().map(|entry| entry.dismiss.clone()));
+        .and_then(|state| {
+            state.version.as_ref().map(|entry| entry.dismiss.clone())
+                .or_else(|| state.active.as_ref().map(|entry| entry.dismiss.clone()))
+        });
     if let Some(dismiss) = dismiss {
         dismiss.dismiss(cx);
     }
@@ -98,7 +132,10 @@ pub fn dismiss_import_overlay(cx: &mut App) {
 pub fn clear_import_overlay(cx: &mut App) {
     let owner_window_id = cx
         .try_global::<ImportOverlayState>()
-        .and_then(|state| state.active.as_ref().map(|entry| entry.owner_window_id));
+        .and_then(|state| {
+            state.version.as_ref().map(|entry| entry.owner_window_id)
+                .or_else(|| state.active.as_ref().map(|entry| entry.owner_window_id))
+        });
     if let Some(owner_window_id) = owner_window_id {
         cx.update_global(
             |overlay: &mut crate::ui::components::dropdown::DropdownOverlayState, _cx| {
@@ -108,5 +145,6 @@ pub fn clear_import_overlay(cx: &mut App) {
     }
     cx.update_global(|state: &mut ImportOverlayState, _cx| {
         state.active = None;
+        state.version = None;
     });
 }

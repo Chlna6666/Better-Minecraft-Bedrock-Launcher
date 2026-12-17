@@ -407,6 +407,7 @@ impl Window {
             self.scale_factor,
         );
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
+        self.commit_passive_tooltip_binding();
         self.mounted_scroll_routing.get_mut().commit_source_storage(
             &mut self.rendered_frame.mounted_scroll_sources,
             &mut self.rendered_frame.mounted_scroll_registration,
@@ -745,6 +746,17 @@ impl Window {
             } else {
                 self.add_direct_view_damage(&mut dirty_region, directly_dirty_views);
             }
+            // Tooltip overlays can vanish during a replay-only draw with no dirty
+            // app views. Damage their actual old/new pixels, including the shadow,
+            // or a partial presenter can keep the old bubble in its framebuffer.
+            if self.rendered_frame.painted_tooltip != self.next_frame.painted_tooltip {
+                for (_, bounds) in [self.rendered_frame.painted_tooltip, self.next_frame.painted_tooltip]
+                    .into_iter()
+                    .flatten()
+                {
+                    dirty_region.push(bounds);
+                }
+            }
             for rect in self.animation_dirty_region.rects() {
                 dirty_region.push(rect.bounds);
             }
@@ -1008,6 +1020,7 @@ impl Window {
         let prepaint_started_at = Instant::now();
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();
+        self.passive_tooltip_binding = Default::default();
         super::element_work::reset();
 
         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
@@ -1064,6 +1077,9 @@ impl Window {
         let mut prompt_element = None;
         let mut active_drag_element = None;
         let mut tooltip_element = None;
+        let tooltip_hits = (!self.draw_was_degraded())
+            .then(|| self.reconcile_passive_tooltip_prepaint(cx))
+            .flatten();
         let has_overlay_work = self.prompt.is_some()
             || cx.active_drag.is_some()
             || !self.next_frame.tooltip_requests.is_empty();
@@ -1081,7 +1097,7 @@ impl Window {
             active_drag_element = Some(element);
             cx.active_drag = Some(active_drag);
         } else {
-            tooltip_element = self.prepaint_tooltip(cx);
+            tooltip_element = self.prepaint_tooltip(tooltip_hits, cx);
         }
 
         let overlay_prepaint_elapsed = overlay_prepaint_started_at.elapsed();
@@ -1149,7 +1165,13 @@ impl Window {
         } else if let Some(mut drag_element) = active_drag_element {
             drag_element.paint(self, cx);
         } else if let Some(mut tooltip_element) = tooltip_element {
+            let start = self.next_frame.scene().len();
             tooltip_element.paint(self, cx);
+            let scene = self.next_frame.scene();
+            let bounds = scene.bounds_for_range(start..scene.len());
+            self.next_frame.painted_tooltip = self.tooltip_bounds.as_ref()
+                .zip(bounds)
+                .map(|(tooltip, bounds)| (tooltip.view, bounds));
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1209,7 +1231,10 @@ impl Window {
         }
     }
 
-    fn prepaint_tooltip(&mut self, cx: &mut App) -> Option<AnyElement> {
+    fn prepaint_tooltip(&mut self, mut source_hits: Option<HitTest>, cx: &mut App) -> Option<AnyElement> {
+        // Inspect the current frame's source hitboxes, not the bounds retained
+        // by the paint that armed the timer. Clipping, scroll, and overlays can
+        // remove hover even when no new mouse move is dispatched.
         for tooltip_request_index in (0..self.next_frame.tooltip_requests.len()).rev() {
             if self.draw_budget_exhausted() {
                 self.degrade_current_draw();
@@ -1225,40 +1250,34 @@ impl Window {
                 log::error!("Unexpectedly absent TooltipRequest");
                 continue;
             };
+            if let Some(trigger) = &tooltip_request.trigger {
+                if let Some(ticket) = trigger.passive {
+                    if !self.passive_tooltip_prepaint_accepted(ticket) {
+                        continue;
+                    }
+                } else {
+                    let source_is_hovered = self.is_window_active()
+                        && source_hits
+                            .get_or_insert_with(|| {
+                                self.pointer_hit_test(&self.next_frame, self.mouse_position)
+                            })
+                            .hovering_tooltip_source(trigger.hitbox);
+                    if !source_is_hovered {
+                        (trigger.on_leave)(self);
+                        continue;
+                    }
+                }
+            }
             let mut element = tooltip_request.tooltip.view.clone().into_any_element();
             let mouse_position = tooltip_request.tooltip.mouse_position;
             let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
 
-            let mut tooltip_bounds =
-                Bounds::new(mouse_position + point(px(1.), px(1.)), tooltip_size);
-            let window_bounds = Bounds {
-                origin: Point::default(),
-                size: self.viewport_size(),
-            };
-
-            if tooltip_bounds.right() > window_bounds.right() {
-                let new_x = mouse_position.x - tooltip_bounds.size.width - px(1.);
-                if new_x >= Pixels::ZERO {
-                    tooltip_bounds.origin.x = new_x;
-                } else {
-                    tooltip_bounds.origin.x = cmp::max(
-                        Pixels::ZERO,
-                        tooltip_bounds.origin.x - tooltip_bounds.right() - window_bounds.right(),
-                    );
-                }
-            }
-
-            if tooltip_bounds.bottom() > window_bounds.bottom() {
-                let new_y = mouse_position.y - tooltip_bounds.size.height - px(1.);
-                if new_y >= Pixels::ZERO {
-                    tooltip_bounds.origin.y = new_y;
-                } else {
-                    tooltip_bounds.origin.y = cmp::max(
-                        Pixels::ZERO,
-                        tooltip_bounds.origin.y - tooltip_bounds.bottom() - window_bounds.bottom(),
-                    );
-                }
-            }
+            let tooltip_bounds = self.placed_tooltip_bounds(
+                tooltip_request.tooltip.view.entity_id(),
+                mouse_position,
+                tooltip_size,
+                tooltip_request.trigger.as_ref().map(|trigger| trigger.hitbox),
+            );
 
             let is_visible =
                 (tooltip_request.tooltip.check_visible_and_update)(tooltip_bounds, self, cx);
@@ -1272,6 +1291,7 @@ impl Window {
 
             self.tooltip_bounds = Some(TooltipBounds {
                 id: tooltip_request.id,
+                view: tooltip_request.tooltip.view.entity_id(),
                 bounds: tooltip_bounds,
             });
             return Some(element);

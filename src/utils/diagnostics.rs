@@ -730,7 +730,7 @@ fn read_sanitized_log_tail(path: &Path) -> Result<String> {
     read_sanitized_log_tail_bounded(path, MAX_LOG_TAIL_BYTES)
 }
 
-fn read_sanitized_log_tail_bounded(path: &Path, limit: usize) -> Result<String> {
+pub(crate) fn read_sanitized_log_tail_bounded(path: &Path, limit: usize) -> Result<String> {
     if !path.exists() {
         return Ok(String::new());
     }
@@ -782,7 +782,7 @@ fn mask_key_value(input: &str, key: &str) -> String {
             if let Some(separator_offset) = line[position..].find(['=', ':']) {
                 let separator_index = position + separator_offset;
                 output.push_str(&line[..=separator_index]);
-                output.push_str(" [redacted]");
+                output.push_str(" \"[redacted]\"");
                 output.push('\n');
                 continue;
             }
@@ -893,7 +893,8 @@ mod tests {
     fn sanitize_masks_sensitive_lines() {
         let input = "authorization: bearer abc\npath=C:\\Users\\alice\\file";
         let output = sanitize_string(input.to_string());
-        assert!(output.contains("[redacted]"));
+        assert!(output.contains("[敏感字段]"));
+        assert!(!output.contains("[敏感字段]]"));
         assert!(!output.contains("bearer abc"));
     }
 

@@ -1,5 +1,7 @@
 use super::*;
-use crate::ui::animation::{settled_animation, tab_list_item_motion, tab_list_stagger_active};
+use crate::ui::components::dropdown::{Dropdown, DropdownOption};
+
+const SERVER_ROW_PITCH_PX: f32 = 77.;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ServerListSignature {
@@ -15,6 +17,22 @@ pub(super) struct ServerListRenderCache {
     filtered_indices: Rc<[usize]>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServerField {
+    Name,
+    Address,
+    Port,
+}
+
+impl ServerField {
+    fn is_valid(self, value: &str) -> bool {
+        match self {
+            Self::Name | Self::Address => !value.trim().is_empty(),
+            Self::Port => value.trim().parse::<u16>().is_ok_and(|port| port != 0),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ServerEditorDialogState {
     pub(super) version: ManagedVersionEntry,
@@ -25,6 +43,8 @@ pub(super) struct ServerEditorDialogState {
     pub(super) address_input: Entity<InputState>,
     pub(super) port_input: Entity<InputState>,
     pub(super) pending: bool,
+    validation: Option<(ServerField, SharedString)>,
+    _input_subscriptions: Rc<[Subscription; 3]>,
 }
 
 impl ManagePageView {
@@ -38,7 +58,7 @@ impl ManagePageView {
         cx: &mut Context<Self>,
     ) {
         let state = cx.global::<ManagePageState>();
-        let Some(version) = self.selected_version(state).cloned() else {
+        let Some(version) = state.selected().cloned() else {
             return;
         };
         let _i18n = cx.global::<I18n>().clone();
@@ -65,7 +85,7 @@ impl ManagePageView {
     pub(super) fn open_add_server_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (version, config, selected_gdk_user) = {
             let state = cx.global::<ManagePageState>();
-            let Some(version) = self.selected_version(state).cloned() else {
+            let Some(version) = state.selected().cloned() else {
                 return;
             };
             (
@@ -80,7 +100,7 @@ impl ManagePageView {
             return;
         };
         let Some(address_input) =
-            create_text_input(window, cx, t!("ManagePage.server_address").as_ref(), "")
+            create_text_input(window, cx, t!("ManagePage.server_address_placeholder").as_ref(), "")
         else {
             return;
         };
@@ -89,6 +109,11 @@ impl ManagePageView {
         else {
             return;
         };
+        let input_subscriptions = Rc::new([
+            Self::observe_server_validation(cx, &name_input, ServerField::Name),
+            Self::observe_server_validation(cx, &address_input, ServerField::Address),
+            Self::observe_server_validation(cx, &port_input, ServerField::Port),
+        ]);
         self.server_editor_dialog = Some(ServerEditorDialogState {
             version,
             config,
@@ -98,6 +123,8 @@ impl ManagePageView {
             address_input,
             port_input,
             pending: false,
+            validation: None,
+            _input_subscriptions: input_subscriptions,
         });
         cx.notify();
     }
@@ -110,7 +137,7 @@ impl ManagePageView {
     ) {
         let (version, config, selected_gdk_user) = {
             let state = cx.global::<ManagePageState>();
-            let Some(version) = self.selected_version(state).cloned() else {
+            let Some(version) = state.selected().cloned() else {
                 return;
             };
             (
@@ -143,6 +170,11 @@ impl ManagePageView {
         ) else {
             return;
         };
+        let input_subscriptions = Rc::new([
+            Self::observe_server_validation(cx, &name_input, ServerField::Name),
+            Self::observe_server_validation(cx, &address_input, ServerField::Address),
+            Self::observe_server_validation(cx, &port_input, ServerField::Port),
+        ]);
         self.server_editor_dialog = Some(ServerEditorDialogState {
             version,
             config,
@@ -152,8 +184,41 @@ impl ManagePageView {
             address_input,
             port_input,
             pending: false,
+            validation: None,
+            _input_subscriptions: input_subscriptions,
         });
         cx.notify();
+    }
+
+    fn observe_server_validation(
+        cx: &mut Context<Self>,
+        input: &Entity<InputState>,
+        field: ServerField,
+    ) -> Subscription {
+        cx.subscribe(input, move |this, input, event: &InputEvent, cx| {
+            if !matches!(event, InputEvent::Change)
+                || !field.is_valid(input.read(cx).value().as_ref())
+            {
+                return;
+            }
+            let Some(dialog) = this.server_editor_dialog.as_mut() else {
+                return;
+            };
+            let current = match field {
+                ServerField::Name => &dialog.name_input,
+                ServerField::Address => &dialog.address_input,
+                ServerField::Port => &dialog.port_input,
+            };
+            if *current == input
+                && dialog
+                    .validation
+                    .as_ref()
+                    .is_some_and(|(invalid, _)| *invalid == field)
+            {
+                dialog.validation = None;
+                cx.notify();
+            }
+        })
     }
 
     pub(super) fn close_server_editor_dialog(&mut self, cx: &mut Context<Self>) {
@@ -173,26 +238,38 @@ impl ManagePageView {
         let name = dialog.name_input.read(cx).value().to_string();
         let address = dialog.address_input.read(cx).value().to_string();
         if name.trim().is_empty() {
-            toast::error(cx, t!("ManagePage.server_name_required"));
+            dialog.validation = Some((ServerField::Name, t!("ManagePage.server_name_required")));
+            cx.notify();
             return;
         }
         if address.trim().is_empty() {
-            toast::error(cx, t!("ManagePage.server_address_required"));
+            dialog.validation = Some((
+                ServerField::Address,
+                t!("ManagePage.server_address_required"),
+            ));
+            cx.notify();
             return;
         }
         let port_text = dialog.port_input.read(cx).value().to_string();
         let port = match port_text.trim().parse::<u16>() {
             Ok(port) if port != 0 => port,
             Ok(_) => {
-                toast::error(cx, t!("ManagePage.server_port_positive"));
+                dialog.validation =
+                    Some((ServerField::Port, t!("ManagePage.server_port_positive")));
+                cx.notify();
                 return;
             }
             Err(error) => {
-                toast::error(cx, t!("ManagePage.server_port_invalid", error = &error));
+                dialog.validation = Some((
+                    ServerField::Port,
+                    t!("ManagePage.server_port_invalid", error = &error),
+                ));
+                cx.notify();
                 return;
             }
         };
 
+        dialog.validation = None;
         let version = dialog.version.clone();
         let config = dialog.config.clone();
         let selected_gdk_user = dialog.selected_gdk_user.clone();
@@ -338,7 +415,24 @@ pub(super) fn render_server_list(
     }
 
     if state.servers_loading && state.servers.is_empty() {
-        return render_manage_loading_rows(colors, 6).into_any_element();
+        use crate::ui::components::skeleton::{static_block, text_lines, skeleton_text};
+        let c = *colors;
+        return loading_viewport(
+            "manage-server-loading-reference",
+            window.viewport_size().height,
+            SERVER_ROW_PITCH_PX,
+            cx,
+            move |index| {
+                h_stack().h(px(SERVER_ROW_PITCH_PX)).w_full().items_center()
+                    .px(px(19.)).gap(px(15.)).border_b_1().border_color(c.border)
+                    .child(static_block(px(38.), px(38.), px(9.), c.text_secondary, 0.1))
+                    .child(div().flex_1().child(skeleton_text(
+                        format!("server-preview-{index}").into(),
+                        text_lines(&c, &[(112., 12.), (160., 10.)], px(8.)),
+                    )))
+                    .child(static_block(px(30.), px(21.), px(8.), c.text_secondary, 0.1))
+            },
+        ).into_any_element();
     }
 
     if let Some(error) = state.servers_error.clone() {
@@ -355,61 +449,36 @@ pub(super) fn render_server_list(
         .into_any_element();
     }
 
-    let animate_rows = state.servers_loaded
-        && state.tab_anim_seq != 0
-        && state.tab_anim_from != state.tab
-        && !crate::core::ui_prefs::reduced_motion()
-        && tab_list_stagger_active(window.animation_time(), state.tab_anim_started_at);
-    let animation_from = state.tab_anim_from.index();
-    let animation_to = state.tab.index();
-    let animation_seq = state.tab_anim_seq;
-    let direction = crate::ui::animation::tab_transition_direction(animation_from, animation_to);
     let colors = colors.clone();
     let entries = state.servers.clone();
     let motds = state.server_motd.clone();
     let count = filtered_indices.len();
     let handle = UniformListScrollHandle::with_base_handle(scroll_handle.clone());
     let scroll_handle_for_event = scroll_handle.clone();
+    let border = colors.border;
+    let paper = colors.paper;
 
     // GPUI supplies the materialization range from the current viewport.
     // The factory owns only the immutable data it actually needs.
-    uniform_list(
+    let list = uniform_list(
         "manage-server-list-scroll",
         count,
         cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
-            let first = range.start;
-            range.map(|virtual_index| {
-                let entry = &entries[filtered_indices[virtual_index]];
-                let row = div()
-                    .w_full()
-                    .h(px(MANAGE_ASSET_ROW_PITCH_PX))
-                    .pb(px(MANAGE_ASSET_ROW_GAP_PX))
-                    .flex_none()
-                    .child(render_server_row(&colors, entry, motds.get(&entry.key), cx));
-                row.with_visual_animation(
-                    SharedString::from(format!(
-                        "manage-server-row-enter-{}-{}",
-                        animation_seq, entry.key.as_ref()
-                    )),
-                    if animate_rows {
-                        tab_list_item_motion(
-                            animation_from, animation_to, virtual_index.saturating_sub(first),
-                        ).with_property(AnimationProperty::clipped_translation(
-                            point(px(12.0 * direction), px(0.0)), Point::default(),
-                        ))
-                    } else {
-                        settled_animation().with_property(AnimationProperty::translation(
-                            Point::default(), Point::default(),
-                        ))
-                    },
-                )
-                .expect("animation declares presentation properties")
-                .into_any_element()
-            }).collect()
+            range
+                .map(|virtual_index| {
+                    let entry = &entries[filtered_indices[virtual_index]];
+                    div()
+                        .w_full()
+                        .h(px(SERVER_ROW_PITCH_PX))
+                        .flex_none()
+                        .child(render_server_row(&colors, entry, motds.get(&entry.key), virtual_index != 0, cx))
+                        .into_any_element()
+                })
+                .collect()
         }),
     )
     .with_sizing_behavior(ListSizingBehavior::Auto)
-    .with_item_height(px(MANAGE_ASSET_ROW_PITCH_PX))
+    .with_item_height(px(SERVER_ROW_PITCH_PX))
     .track_scroll(handle)
     .w_full()
     .h_full()
@@ -417,13 +486,20 @@ pub(super) fn render_server_list(
     .min_w(px(0.))
     .on_scroll_wheel(move |event, window, cx| {
         clamp_scroll_at_edges(&scroll_handle_for_event, event, window, cx);
-    })
-    .into_any_element()
+    });
+
+    div().w_full().min_w(px(0.)).min_h(px(0.))
+        .flex_1()
+        .max_h(px(SERVER_ROW_PITCH_PX * count as f32 + 2.))
+        .rounded(px(16.)).overflow_hidden()
+        .border_1().border_color(border).bg(paper)
+        .child(list).into_any_element()
 }
 pub(super) fn render_server_row(
     colors: &ThemeColors,
     entry: &ManageServerEntry,
     motd_status: Option<&ManageServerMotdStatus>,
+    separated: bool,
     cx: &mut Context<ManagePageView>,
 ) -> Stateful<Div> {
     let _i18n = cx.global::<I18n>();
@@ -471,59 +547,38 @@ pub(super) fn render_server_row(
         }
     };
 
-    let actions = div()
-        .flex()
-        .items_center()
-        .justify_end()
-        .gap(px(6.))
-        .child(
-            compact_icon_button(
-                colors,
-                SharedString::from(format!("manage-server-edit-{}", entry.key)),
-                lucide_gpui::icon!(file_pen_line),
-            )
-            .on_mouse_down(MouseButton::Left, {
-                let key = entry.key.clone();
-                cx.listener(move |this, _, window, cx| {
-                    let server = resolve_server_by_key(cx.global::<ManagePageState>(), &key);
-                    if let Some(server) = server {
-                        this.open_edit_server_dialog(server, window, cx);
-                    }
-                })
-            }),
-        )
-        .child(
-            compact_icon_button(
-                colors,
-                SharedString::from(format!("manage-server-refresh-{}", entry.key)),
-                lucide_gpui::icon!(refresh_cw),
-            )
-            .on_mouse_down(MouseButton::Left, {
-                cx.listener(move |this, _, _, cx| {
-                    let server = resolve_server_by_key(cx.global::<ManagePageState>(), &key);
-                    if let Some(server) = server {
-                        this.request_server_motds(vec![ManageServerMotdTarget::from(&server)], cx);
-                    }
-                })
-            }),
-        )
-        .child(
-            compact_icon_button(
-                colors,
-                SharedString::from(format!("manage-server-delete-{}", entry.key)),
-                lucide_gpui::icon!(trash_2),
-            )
-            .on_mouse_down(MouseButton::Left, {
-                let key = entry.key.clone();
-                cx.listener(move |this, _, _, cx| {
-                    let server = resolve_server_by_key(cx.global::<ManagePageState>(), &key);
-                    if let Some(server) = server {
-                        this.request_delete_server(server, cx);
-                    }
-                })
-            }),
-        );
-
+    let row_owner = cx.entity().downgrade();
+    let actions = Dropdown::with_trigger(
+        SharedString::from(format!("manage-server-more-{}", entry.key)),
+        colors,
+        px(34.),
+        px(34.),
+        t!("Library.more"),
+        vec![
+            DropdownOption::from(t!("ManagePage.server_edit")),
+            DropdownOption::from(t!("common.refresh")),
+            DropdownOption::from(t!("ManagePage.server_delete")),
+        ],
+        usize::MAX,
+        true,
+        |c, _, _, _, _, _| {
+            div().size_full().rounded(px(10.)).flex().items_center().justify_center()
+                .hover(|this| this.bg(c.surface_hover))
+                .child(crate::ui::components::icon::themed_icon(lucide_gpui::icon!(ellipsis), 16., c.text_primary))
+                .into_any_element()
+        },
+        move |choice, window, cx| {
+            let entry = resolve_server_by_key(cx.global::<ManagePageState>(), &key);
+            if let Some(entry) = entry {
+                let _ = row_owner.update(cx, |this, cx| match choice {
+                    0 => this.open_edit_server_dialog(entry, window, cx),
+                    1 => this.request_server_motds(vec![ManageServerMotdTarget::from(&entry)], cx),
+                    2 => this.request_delete_server(entry, cx),
+                    _ => {}
+                });
+            }
+        },
+    );
     let title = div()
         .flex_1()
         .min_w(px(0.))
@@ -534,34 +589,30 @@ pub(super) fn render_server_row(
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(colors.text_primary)
         .child(entry.name.clone());
-    let title_row = div()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .min_w(px(0.))
-        .child(title)
-        .child(badges);
+    let address = if entry.address.contains(':') {
+        format!(
+            "[{}]:{}",
+            entry.address.trim_matches(['[', ']']),
+            entry.port
+        )
+    } else if entry.port == 19132 {
+        entry.address.to_string()
+    } else {
+        format!("{}:{}", entry.address, entry.port)
+    };
     let has_motd_line = motd_line.is_some();
 
-    div()
-        .id(SharedString::from(format!(
-            "manage-server-row-{}",
-            entry.key
-        )))
-        .w_full()
-        .h(px(MANAGE_ASSET_ROW_HEIGHT_PX))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1()
-        .border_color(colors.border)
-        .bg(colors.surface)
-        .px(px(10.))
+    div().id(SharedString::from(format!("manage-server-row-{}", entry.key)))
+        .w_full().h(px(SERVER_ROW_PITCH_PX)).flex_none()
+        .when(separated, |row| row.border_t_1().border_color(colors.border))
+        .px(px(19.))
         .flex()
         .items_center()
-        .gap(px(12.))
+        .gap(px(15.))
         .child(
             div()
-                .w(px(32.))
-                .h(px(32.))
+                .w(px(38.))
+                .h(px(38.))
                 .rounded(px(crate::ui::theme::tokens::radius::MD))
                 .bg(colors.surface_hover)
                 .flex()
@@ -582,7 +633,14 @@ pub(super) fn render_server_row(
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(title_row)
+                .child(title)
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(colors.text_secondary)
+                        .child(address),
+                )
                 .child(
                     div()
                         .overflow_hidden()
@@ -609,6 +667,7 @@ pub(super) fn render_server_row(
                         }),
                 ),
         )
+        .child(badges)
         .child(actions)
 }
 pub(super) fn render_server_editor_dialog(
@@ -616,6 +675,7 @@ pub(super) fn render_server_editor_dialog(
     colors: &ThemeColors,
     _i18n: &I18n,
     view_handle: WeakEntity<ManagePageView>,
+    body_inset: Pixels,
 ) -> AnyElement {
     let editing = dialog.editing_key.is_some();
     let dismiss_handle = view_handle.clone();
@@ -632,107 +692,112 @@ pub(super) fn render_server_editor_dialog(
         });
     });
 
-    let input_row = |label: SharedString, input: &Entity<InputState>| {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
+    let input_row = |label: SharedString, input: &Entity<InputState>, last: bool| {
+        h_stack()
+            .min_h(px(if last { 58. } else { 59. }))
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .when(!last, |row| row.border_b_1().border_color(colors.border))
+            .child(div().min_w(px(0.)).text_size(px(13.)).child(label))
             .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(colors.text_secondary)
-                    .child(label),
+                Input::new(input)
+                    .neutral_shell()
+                    .w(px(210.))
+                    .max_w(relative(0.56)),
             )
-            .child(Input::new(input).with_size(InputSize::Medium).w_full())
     };
 
-    modal::dismissible_layer(
-        div()
-            .w_full()
-            .max_w(px(520.))
-            .rounded(px(crate::ui::theme::tokens::radius::MD))
-            .border_1()
-            .border_color(Hsla {
-                a: 0.18,
-                ..colors.border
-            })
-            .bg(colors.settings_panel_bg)
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .p(px(22.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .child(
+    let title = if editing {
+        t!("ManagePage.server_edit")
+    } else {
+        t!("ManagePage.server_add")
+    };
+    let close = dismiss.clone();
+    let save = view_handle;
+    let waiting = dialog.pending;
+    let actions = colors.system_actions();
+    let panel = crate::ui::components::dialog::container(colors, px(472.))
+        .child(crate::ui::components::dialog::title_bar(
+            colors,
+            title,
+            move |cx| close(cx),
+        ).when(body_inset == px(16.), |header| header.h(px(61.))))
+        .child(
+            v_stack()
+                .px(body_inset)
+                .pt(px(6.))
+                .pb(px(18.))
+                .child(input_row(
+                    t!("ManagePage.server_label_name"),
+                    &dialog.name_input,
+                    false,
+                ))
+                .child(input_row(
+                    t!("ManagePage.server_label_address"),
+                    &dialog.address_input,
+                    false,
+                ))
+                .child(input_row(
+                    t!("ManagePage.server_port"),
+                    &dialog.port_input,
+                    true,
+                ))
+                .when_some(dialog.validation.as_ref(), |body, (_, message)| {
+                    body.child(
                         div()
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(colors.text_primary)
-                            .child(if editing {
-                                t!("ManagePage.server_edit")
-                            } else {
-                                t!("ManagePage.server_add")
-                            }),
+                            .pt(px(6.))
+                            .text_size(px(13.))
+                            .text_color(colors.danger)
+                            .whitespace_normal()
+                            .child(message.clone()),
                     )
-                    .child(input_row(t!("ManagePage.server_name"), &dialog.name_input))
-                    .child(input_row(
-                        t!("ManagePage.server_address"),
-                        &dialog.address_input,
-                    ))
-                    .child(input_row(t!("ManagePage.server_port"), &dialog.port_input)),
+                }),
+        )
+        .child(crate::ui::components::dialog::actions(
+            colors,
+            Empty,
+            primary_button(
+                &actions,
+                "manage-server-editor-save",
+                if waiting {
+                    t!("ManagePage.server_saving")
+                } else {
+                    t!("common.save")
+                },
             )
-            .child(
-                div()
-                    .px(px(22.))
-                    .pb(px(22.))
-                    .flex()
-                    .justify_end()
-                    .gap(px(10.))
-                    .child({
-                        let view_handle = view_handle.clone();
-                        ghost_button(
-                            colors,
-                            "manage-server-editor-cancel",
-                            t!("ManagePage.server_cancel"),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |_, _, cx| {
-                                let _ = view_handle.update(cx, |this, cx| {
-                                    this.close_server_editor_dialog(cx);
-                                });
-                            },
-                        )
-                    })
-                    .child({
-                        let view_handle = view_handle.clone();
-                        primary_button(
-                            colors,
-                            "manage-server-editor-save",
-                            if dialog.pending {
-                                t!("ManagePage.server_saving")
-                            } else if editing {
-                                t!("common.save")
-                            } else {
-                                t!("ManagePage.server_add")
-                            },
-                        )
-                        .opacity(if dialog.pending { 0.72 } else { 1.0 })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |_, _, cx| {
-                                let _ = view_handle.update(cx, |this, cx| {
-                                    this.save_server_editor_dialog(cx);
-                                });
-                            },
-                        )
-                    }),
-            ),
+            .min_w(px(76.))
+            .h(px(34.))
+            .tab_stop(!waiting)
+            .opacity(if waiting { 0.65 } else { 1. })
+            .when(!waiting, |button| {
+                button.on_click(move |_, _, cx| {
+                    let _ = save.update(cx, |this, cx| this.save_server_editor_dialog(cx));
+                })
+            }),
+        ).when(body_inset == px(16.), |footer| footer.py(px(12.)).min_h(px(59.))));
+    modal::dismissible_layer(
+        panel,
         colors.backdrop,
         dismiss,
         modal::DismissOptions::default(),
     )
-    .into_any_element()
+}
+
+#[cfg(test)]
+mod form_validation_tests {
+    use super::ServerField;
+
+    #[test]
+    fn required_fields_and_port_range_match_save_validation() {
+        assert!(!ServerField::Name.is_valid(" "));
+        assert!(!ServerField::Address.is_valid(""));
+        assert!(ServerField::Address.is_valid("::1"));
+        for invalid in ["", "0", "-1", "65536", "19132.0", "abc"] {
+            assert!(!ServerField::Port.is_valid(invalid));
+        }
+        for valid in ["1", "19132", " 65535 "] {
+            assert!(ServerField::Port.is_valid(valid));
+        }
+    }
 }

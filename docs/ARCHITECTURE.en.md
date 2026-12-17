@@ -165,6 +165,19 @@ installations do not contribute cross-version overlays. The application owns ima
 generation: color images filter alpha coverage, while normal and MER/MERS maps filter linear data
 channels. MERS alpha represents subsurface scattering, not opacity, and must not erase roughness.
 
+### UI animation paths
+
+Use GPUI's retained presentation lanes when only pixels change and layout and hit targets stay
+fixed. Sample page and section position and opacity together; do not animate `left`, `top` or
+margins on every frame. Move text, SVG, images and clipping in one composite for complex panels.
+Switch to the new content immediately without waiting for the animation, and skip the slide
+when reduced motion is enabled.
+
+Use the layout lane for interactions that actually change size, layout, visible content or hit
+targets, such as a dragged sheet, a collapsing list, scroll position or a changing counter.
+Verify migrations with frame-by-frame displacement, frame intervals and a quick reversal.
+Removing unused compatibility APIs alone is not a measured performance improvement.
+
 ## 5. Backend selection
 
 - Windows default build: DX11 (target dependency) + DX12 + Vulkan + OpenGL; the application

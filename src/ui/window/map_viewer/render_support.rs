@@ -3,9 +3,10 @@ use super::prelude::*;
 
 const MIN_REGION_CACHE_ENTRIES: usize = 131_072;
 const MAX_REGION_CACHE_ENTRIES: usize = 262_144;
-const MIN_REGION_CACHE_BYTES: usize = 96 * 1024 * 1024;
-const MAX_REGION_CACHE_BYTES: usize = 384 * 1024 * 1024;
-const TARGET_RESIDENT_TILE_IMAGES: usize = 4_096;
+// This is separate from the sparse region manifest: a single decoded image
+// already costs 64 KiB at one pixel per block. The session must release old
+// references even after the UI evicts images or switches layers.
+const SESSION_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) fn probe_blocking_pool(stage: &'static str) {
     if let Err(error) = crate::tasks::runtime::spawn_io(async move {
@@ -135,7 +136,12 @@ pub(super) fn cpu_chunk_batch_size(worker_count: usize) -> usize {
     worker_count.saturating_mul(4).clamp(4, 32)
 }
 
-pub(super) fn tile_cache_memory_limit(cpu_budget: RenderCpuBudget) -> usize {
+pub(super) fn session_tile_capacity(layout: RenderLayout) -> usize {
+    let side = layout.tile_size().unwrap_or(128).max(1) as usize;
+    (SESSION_IMAGE_BYTES / side.saturating_mul(side).saturating_mul(4)).max(1)
+}
+
+pub(super) fn tile_manifest_capacity(cpu_budget: RenderCpuBudget) -> usize {
     cpu_budget
         .thread_count()
         .saturating_mul(16_384)
@@ -151,15 +157,16 @@ pub(super) fn ui_tile_memory_budget_bytes(
         .map_or(128usize, |size| size as usize)
         .max(1);
     let tile_bytes = tile_size.saturating_mul(tile_size).saturating_mul(4);
-    let visible_tiles =
-        visible_tile_count(viewport, tile_size, RETAIN_RADIUS).min(TARGET_RESIDENT_TILE_IMAGES);
-    let visible_budget = visible_tiles.saturating_mul(tile_bytes);
-    let available_budget =
-        usize::try_from(available_system_memory_bytes() / 24).unwrap_or(MIN_REGION_CACHE_BYTES);
-
+    // Retained tiles are explicitly protected by the eviction filter. Budget
+    // only a modest warm margin on top of the current view, not a fraction of
+    // all free RAM as an unconditional minimum, even when zoomed in.
+    let visible_budget = visible_tile_count(viewport, tile_size, RETAIN_RADIUS)
+        .saturating_mul(tile_bytes);
+    let warm_margin = (available_system_memory_bytes() / 256)
+        .min(MIN_UI_TILE_MEMORY_BUDGET_BYTES as u64) as usize;
     visible_budget
-        .max(available_budget)
-        .clamp(MIN_REGION_CACHE_BYTES, MAX_REGION_CACHE_BYTES)
+        .saturating_add(warm_margin)
+        .clamp(MIN_UI_TILE_MEMORY_BUDGET_BYTES, MAX_UI_TILE_MEMORY_BUDGET_BYTES)
 }
 
 pub(super) fn tile_count_for_viewport(viewport: MapViewport, radius: i32) -> Option<usize> {

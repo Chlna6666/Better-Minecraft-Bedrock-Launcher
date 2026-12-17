@@ -6,7 +6,6 @@ use super::tile_state::TileLoadState;
 use crate::ui::window::map_viewer::lifecycle::VIEWPORT_COMPOSITE_ENABLED;
 use std::time::Duration;
 
-pub use super::model::Init;
 
 const MAP_VIEWER_DEFAULT_WINDOW_WIDTH: f32 = 1500.0;
 const MAP_VIEWER_DEFAULT_WINDOW_HEIGHT: f32 = 860.0;
@@ -15,7 +14,7 @@ const MAP_VIEWER_MIN_WINDOW_HEIGHT: f32 = 680.0;
 const MAP_VIEWER_MAX_DISPLAY_RATIO: f32 = 0.96;
 const VIEWPORT_WATCHDOG_INTERVAL: Duration = Duration::from_millis(80);
 
-fn visible_tile_frontend_ready(
+pub(super) fn visible_tile_frontend_ready(
     tile_manager: &super::tile_state::RegionManager,
     coord: (i32, i32),
 ) -> bool {
@@ -62,7 +61,7 @@ impl Drop for View {
 }
 
 impl View {
-    fn release_window_resources(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn release_window_resources(&mut self, cx: &mut Context<Self>) {
         self.release_world3d_link(cx);
         self.cancel_metadata_scan();
         self.cancel_active_render();
@@ -170,7 +169,12 @@ impl View {
         let import_active = self.import_active();
         div()
             .absolute()
-            .inset_0()
+            // GPUI dispatches native title drags only to the foremost hitbox.
+            // Keep the file-drop receiver in the work area, below the tabs.
+            .top(px(super::layout::IDE_DOCUMENT_HEIGHT))
+            .left_0()
+            .right_0()
+            .bottom_0()
             .can_drop(move |value, _window, _cx| {
                 value.downcast_ref::<ExternalPaths>().is_some_and(|paths| {
                     if import_active {
@@ -200,16 +204,16 @@ impl View {
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = window.animation_time();
-        let i18n = cx.global::<I18n>().clone();
         let preview_3d_motion_active = self
             .preview_3d
             .tick_motion(now, self.preview_3d_focus_handle.is_focused(window));
-        let paste_preview_auto_pan_active = self.tick_paste_preview_auto_pan(cx);
+        let map_visible = self.map_canvas_visible();
+        let paste_preview_auto_pan_active = map_visible && self.tick_paste_preview_auto_pan(cx);
         let viewport_size_changed = self.update_viewport_size(window);
         let initial_tiles_pending = self.render_session.is_some()
             && self.last_visible_tile_signature.is_none()
             && !self.session_loading;
-        if viewport_size_changed || initial_tiles_pending {
+        if map_visible && (viewport_size_changed || initial_tiles_pending) {
             self.ensure_visible_tiles(cx);
             self.refresh_professional_render_caches(cx);
         }
@@ -223,11 +227,13 @@ impl Render for View {
             window.request_animation_frame();
         }
         let colors = self.theme_colors_at(now, cx);
-        let top_bar_snapshot = self.top_bar_snapshot(&i18n);
+        let top_bar_snapshot = self.top_bar_snapshot();
         let tool_stripe_snapshot = self.tool_stripe_snapshot();
         let menu_overlay_snapshot = self.menu_overlay_snapshot();
         let top_bar_view = self.top_bar_view.clone();
-        top_bar_view.update(cx, |view, cx| view.set_snapshot(top_bar_snapshot, cx));
+        if map_visible && !self.import_active() && !self.player_active() {
+            top_bar_view.update(cx, |view, cx| view.set_snapshot(top_bar_snapshot, cx));
+        }
         let tool_stripe_view = self.tool_stripe_view.clone();
         tool_stripe_view.update(cx, |view, cx| {
             view.set_snapshot(tool_stripe_snapshot, cx);
@@ -236,7 +242,7 @@ impl Render for View {
         menu_overlay_view.update(cx, |view, cx| {
             view.set_snapshot(menu_overlay_snapshot, cx);
         });
-        if !self.viewport_interaction_active() {
+        if map_visible && !self.viewport_interaction_active() {
             self.sync_canvas_snapshot(colors, cx);
         }
         let slime_advanced_scan_modal = self.render_advanced_slime_scan_modal(&colors, cx);
@@ -357,8 +363,11 @@ impl Render for View {
                     .inset_0()
                     .flex()
                     .flex_col()
-                    .child(self.top_bar_view.clone())
-                    .child(self.render_workspace(&colors, cx))
+                    .child(self.render_documents(&colors, window, cx))
+                    .child(div().flex().flex_1().min_h(px(0.)).overflow_hidden()
+                        .child(self.tool_stripe_view.clone())
+                        .child(div().flex().flex_col().flex_1().min_w(px(0.)).min_h(px(0.))
+                            .child(self.render_workspace(&colors, window, cx))))
                     .child(self.render_map_status_bar(&colors, cx)),
             )
             .when(self.ui_state.dock_drag.is_some(), |this| {
@@ -379,51 +388,7 @@ fn external_paths_are_importable(paths: &ExternalPaths) -> bool {
         .any(|path| region_package::is_path(path) || mcstructure::is_mcstructure_path(path))
 }
 
-pub fn open(init: Init, cx: &mut App) {
-    let title = t!("MapViewer.window_title", name = &init.asset.display_name).to_string();
-    let options = window_options(cx, SharedString::from(title.clone()));
-    let window = cx.open_window(options, move |window, cx| {
-        window.set_title(&title);
-        window.activate_window();
-        let view = cx.new(|cx| View::new(init, window, cx));
-        let close_view = view.clone();
-        window.on_window_should_close(cx, move |window, cx| {
-            let restored_bounds = window.window_bounds().bounds();
-            let prefs = crate::core::ui_prefs::MapViewerWindowPrefs {
-                width: restored_bounds.size.width / px(1.0),
-                height: restored_bounds.size.height / px(1.0),
-            };
-            crate::core::ui_prefs::cache_map_viewer_window_prefs(prefs);
-            if let Err(error) = crate::tasks::runtime::spawn_io(async move {
-                let result = crate::tasks::runtime::blocking::run_io(move || {
-                    crate::core::ui_prefs::save_map_viewer_window_prefs(&prefs)
-                })
-                .await;
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, "failed to save map viewer window size");
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "map viewer window size save worker failed");
-                    }
-                }
-            }) {
-                tracing::warn!(%error, "failed to schedule map viewer window size save");
-            }
-            close_view.update(cx, |this, cx| this.release_window_resources(cx));
-            window.remove_window();
-            true
-        });
-        view.update(cx, |this, cx| this.spawn_viewport_watchdog(cx));
-        cx.new(|cx| crate::ui::runtime::root_view::RootView::new(view, window, cx))
-    });
-    if let Err(error) = window {
-        eprintln!("Failed to open map viewer window: {error:?}");
-    }
-}
-
-fn window_options(cx: &mut App, title: SharedString) -> WindowOptions {
+pub(super) fn window_options(cx: &mut App, title: SharedString) -> WindowOptions {
     let mut options = WindowOptions::default();
     options.window_bounds = Some(WindowBounds::centered(map_viewer_window_size(cx), cx));
     options.window_min_size = Some(size(
@@ -437,9 +402,10 @@ fn window_options(cx: &mut App, title: SharedString) -> WindowOptions {
     {
         options.titlebar = Some(TitlebarOptions {
             title: Some(title),
-            appears_transparent: false,
+            appears_transparent: true,
             ..Default::default()
         });
+        options.window_corner_preference = WindowCornerPreference::Rounded;
         options.window_background = WindowBackgroundAppearance::Opaque;
     }
     options
@@ -503,7 +469,7 @@ pub(super) fn map_render_layer_order() -> [MapLayerKind; 4] {
 }
 
 impl View {
-    fn spawn_viewport_watchdog(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn spawn_viewport_watchdog(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |handle, cx| {
             loop {
                 Timer::after(VIEWPORT_WATCHDOG_INTERVAL).await;
@@ -511,7 +477,7 @@ impl View {
                     break;
                 };
                 view.update(cx, |this, cx| {
-                    if this.render_session.is_none() || this.session_loading {
+                    if !this.map_canvas_visible() || this.render_session.is_none() || this.session_loading {
                         return;
                     }
                     let visible_tiles = this.visible_coords();
@@ -526,7 +492,7 @@ impl View {
                     let viewport_composite_active = VIEWPORT_COMPOSITE_ENABLED
                         && (this.viewport_composite_request_id.is_some()
                             || !this.canvas_tile_snapshot.screen_images.is_empty());
-                    let orphaned_loading = if viewport_composite_active {
+                    let orphaned_loading = if viewport_composite_active || this.tile_manager.loading_count() == 0 {
                         Vec::new()
                     } else {
                         visible_tiles

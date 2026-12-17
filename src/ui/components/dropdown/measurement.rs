@@ -54,6 +54,12 @@ impl LabelMeasurement {
     }
 }
 
+pub(super) fn measure_trigger_label(window: &Window, label: &SharedString, size: Pixels) -> Pixels {
+    let mut font = LabelMeasurement::measurement_font(window);
+    font.weight = FontWeight::NORMAL;
+    measure_label(window, &font, label, size)
+}
+
 fn measure_label(window: &Window, font: &Font, label: &SharedString, size: Pixels) -> Pixels {
     if label.is_empty() {
         return px(0.0);

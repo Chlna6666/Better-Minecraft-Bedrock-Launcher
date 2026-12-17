@@ -7,65 +7,7 @@ impl View {
         cx: &mut Context<Self>,
     ) -> Div {
         let busy = self.generator_busy();
-        // Keep import/export/placement in the same toolbar as the Preview/Placement
-        // workflow tabs. A second full-width floating action card consumed a
-        // large part of the model canvas and disconnected the actions from the
-        // step that owns them.
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(5.0))
-            .py(px(4.0))
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .border_1()
-            .border_color(colors.border)
-            .bg(colors.surface_hover)
-            .child(
-                crate::ui::components::button::secondary_button(
-                    colors,
-                    "obj-workspace-import",
-                    if self.generator.source.is_some() {
-                        t!("MapViewer.generator.render.change_model")
-                    } else {
-                        t!("MapViewer.generator.render.import_model")
-                    },
-                )
-                .px(px(12.0))
-                .py(px(7.0))
-                .opacity(if busy { 0.45 } else { 1.0 })
-                .when(!busy, |button| {
-                    button.on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.choose_generator_obj(cx)),
-                    )
-                }),
-            )
-            .when(
-                self.generator.preview_result_active
-                    && self.generator.preview_displayed_options == Some(self.generator.options)
-                    && !busy,
-                |bar| {
-                bar.child(
-                    crate::ui::components::button::primary_button(
-                        colors,
-                        "obj-workspace-place",
-                        t!("MapViewer.generator.render.place_in_world"),
-                    )
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_import_workspace_mode(
-                                super::super::state::ImportWorkspaceMode::Placement,
-                                cx,
-                            )
-                        }),
-                    ),
-                )
-            })
+        div().flex().flex_wrap().items_center().gap(px(6.))
             .child(
                 crate::ui::components::button::secondary_button(
                     colors,

@@ -1,6 +1,6 @@
 use gpui::{
-    Animation, AnimationDriver, AnimationProperty, AnimationSpec, Easing, FillMode,
-    HorizontalRevealEdge, RepeatMode, SharedString, Spring, SpringPhysics, Window, point, px,
+    Animation, AnimationDriver, AnimationExt as _, AnimationProperty, AnimationSpec, AnyElement,
+    Easing, FillMode, IntoElement as _, Point, RepeatMode, Spring, SpringPhysics, Window, point, px,
 };
 use std::time::{Duration, Instant};
 
@@ -40,26 +40,8 @@ pub fn spring_bouncy() -> Spring {
     apple_spring(0.42, 0.62)
 }
 
-const TAB_TRANSITION_RESPONSE: f32 = 0.34;
-const TAB_TRANSITION_DAMPING: f32 = 0.92;
-const TAB_LIST_ITEM_MAX_STAGGER_SLOT: usize = 8;
-const TAB_LIST_ITEM_MAX_STAGGER_MS: u64 = 112;
-const TAB_LIST_STAGGER_WINDOW: Duration = Duration::from_millis(760);
-
-fn tab_transition_spring() -> Spring {
-    apple_spring(TAB_TRANSITION_RESPONSE, TAB_TRANSITION_DAMPING)
-}
-
 pub fn tab_transition_direction(from_index: usize, to_index: usize) -> f32 {
     if to_index >= from_index { 1.0 } else { -1.0 }
-}
-
-pub fn tab_toolbar_motion() -> Animation {
-    Animation::from_spec(
-        AnimationSpec::new(Duration::from_millis(240))
-            .fill_mode(FillMode::Both)
-            .ease(Easing::OutCubic),
-    )
 }
 
 pub fn settled_animation() -> Animation {
@@ -70,104 +52,12 @@ pub fn settled_animation() -> Animation {
     )
 }
 
-/// Shared renderer-owned transition for tab/subpage content.
-///
-/// Main content and visible list rows intentionally use the same physical spring so their velocity
-/// profile stays coherent. Rows add only a short nonlinear start delay.
-pub fn tab_content_motion(from_index: usize, to_index: usize) -> Animation {
-    if from_index == to_index {
-        return settled_animation().with_property(AnimationProperty::clipped_translation_opacity(
-            Default::default(),
-            Default::default(),
-            1.0,
-            1.0,
-        ));
-    }
-    let direction = tab_transition_direction(from_index, to_index);
-    spring_motion(tab_transition_spring()).with_property(
-        AnimationProperty::clipped_translation_opacity(
-            point(px(16.0 * direction), px(0.0)),
-            point(px(0.0), px(0.0)),
-            0.90,
-            1.0,
-        ),
-    )
-}
-
-/// Short outgoing motion used only while an asset-to-asset target is loading.
-///
-/// The previous list moves opposite to the incoming direction and stays partially visible instead
-/// of being replaced by a full-panel loading placeholder.
-pub fn tab_stale_content_motion(_from_index: usize, _to_index: usize) -> Animation {
-    Animation::from_spec(
-        AnimationSpec::new(Duration::from_millis(160))
-            .fill_mode(FillMode::Both)
-            .ease(Easing::OutCubic),
-    )
-}
-
-fn tab_list_item_delay(visible_index: usize) -> Duration {
-    let slot = visible_index.min(TAB_LIST_ITEM_MAX_STAGGER_SLOT);
-    if slot == 0 {
-        return Duration::ZERO;
-    }
-
-    let t = slot as f32 / TAB_LIST_ITEM_MAX_STAGGER_SLOT as f32;
-    // Concave ease-out spacing: 0, 26, 49, 68, 84, 96, 105, 110, 112 ms.
-    // Keep the first rows distinct without leaving most of the list temporarily transparent.
-    let curved = 1.0 - (1.0 - t).powi(2);
-    Duration::from_millis((TAB_LIST_ITEM_MAX_STAGGER_MS as f32 * curved).round() as u64)
-}
-
-/// Bound row entrances to the navigation event, rather than the first loaded/rendered row.
-/// Late async results and remounts must not extend an earlier tab's entrance window.
-pub fn tab_list_stagger_active(now: Instant, started_at: Option<Instant>) -> bool {
-    started_at
-        .is_some_and(|started| now.saturating_duration_since(started) <= TAB_LIST_STAGGER_WINDOW)
-}
-
-/// Direction-aware row entrance timeline used by management lists.
-///
-/// Callers keep final row geometry and apply only a small relative paint offset. Delays are capped
-/// so a long or virtualized list never turns into a long animation queue.
-pub fn tab_list_item_motion(
-    _from_index: usize,
-    _to_index: usize,
-    visible_index: usize,
-) -> Animation {
-    spring_motion(tab_transition_spring())
-        .delay(tab_list_item_delay(visible_index))
-        .fill_mode(FillMode::Both)
-}
-
-/// Direction-aware underline reveal for variable-width primary tabs.
-pub fn tab_underline_motion(from_index: usize, to_index: usize) -> Animation {
-    let edge = if to_index >= from_index {
-        HorizontalRevealEdge::Left
-    } else {
-        HorizontalRevealEdge::Right
-    };
-
-    Animation::from_spec(
-        AnimationSpec::new(Duration::from_millis(180))
-            .fill_mode(FillMode::Both)
-            .ease(Easing::OutCubic),
-    )
-    .with_property(AnimationProperty::horizontal_reveal(edge, 0.0, 1.0))
-}
-
-/// The statistics metrics and every nonzero chart bar share one entrance
-/// specification. Index-based delays made data from the final days start after
-/// the numerical counters had already finished animating.
+/// One short, non-overshooting timing curve for every visible day. The bar and
+/// its annotation are sampled together; the summary itself is immediately readable.
 pub fn statistics_entrance_spec() -> AnimationSpec {
-    AnimationSpec::new(Duration::from_millis(520))
+    AnimationSpec::new(Duration::from_millis(260))
         .fill_mode(FillMode::Both)
         .ease(Easing::OutCubic)
-}
-
-/// Stable transition key helper for state-driven tab/subpage switches.
-pub fn tab_content_animation_key(scope: &str, sequence: u64) -> SharedString {
-    SharedString::from(format!("{scope}-{sequence}"))
 }
 
 /// 一次采样得到的弹簧状态。
@@ -309,6 +199,101 @@ fn responsive_retarget_velocity(current_velocity: f32, delta: f32) -> f32 {
     current_velocity.clamp(-max_velocity, max_velocity)
 }
 
+#[derive(Clone, Copy)]
+struct SectionEntrance {
+    section: usize,
+    generation: usize,
+    flight: Option<(Instant, f32)>,
+}
+
+impl SectionEntrance {
+    fn update(&mut self, section: usize, now: Instant, duration: Duration, enabled: bool) {
+        let previous = std::mem::replace(&mut self.section, section);
+        if !enabled {
+            self.flight = None;
+        } else if previous != section && !self.flight.is_some_and(|(started, _)| {
+            now.saturating_duration_since(started) < duration
+        }) {
+            self.generation = self.generation.wrapping_add(1);
+            self.flight = Some((now, tab_transition_direction(previous, section)));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SectionMotion {
+    pub duration: Duration,
+    pub travel: f32,
+    pub from_opacity: f32,
+}
+
+/// Keep the section's layout, hitboxes and scroll geometry stable during an entrance.
+/// GPUI captures the panel once and samples the retained visual track on the renderer.
+pub(crate) fn section_entrance(
+    window: &mut Window,
+    key: &'static str,
+    section: usize,
+    motion: SectionMotion,
+) -> impl FnOnce(AnyElement) -> AnyElement + use<> {
+    let now = window.animation_time();
+    let enabled = !crate::core::ui_prefs::reduced_motion();
+    let entrance = window.with_global_id(key.into(), |id, window| {
+        window.with_element_state::<SectionEntrance, _>(id, |old, _| {
+            let mut state = old.unwrap_or(SectionEntrance {
+                section, generation: 0, flight: None,
+            });
+            state.update(section, now, motion.duration, enabled);
+            (state, state)
+        })
+    });
+    move |panel| {
+        let (animation, offset, opacity) = match entrance.flight {
+            Some((_, direction)) => (
+                ease_out_cubic_motion(motion.duration),
+                point(px(motion.travel * direction), px(0.)),
+                motion.from_opacity,
+            ),
+            None => (settled_animation(), Point::default(), 1.),
+        };
+        panel.with_visual_animation(
+            (key, entrance.generation),
+            animation.with_property(AnimationProperty::clipped_translation_opacity(
+                offset, Point::default(), opacity, 1.,
+            )),
+        ).expect("section uses a presentation-only property").into_any_element()
+    }
+}
+
+const TAB_CONTENT_FADE: Duration = Duration::from_millis(180);
+
+/// Consecutive selections share the current fade rather than dipping back to its
+/// starting opacity when the user quickly changes their mind.
+pub(crate) fn tab_fade_anchor(previous: Option<Instant>, now: Instant) -> Instant {
+    previous.filter(|&start| now.saturating_duration_since(start) < TAB_CONTENT_FADE)
+        .unwrap_or(now)
+}
+
+pub(crate) fn fade_tab_content(
+    content: impl gpui::IntoElement + 'static,
+    id: &'static str,
+    started_at: Option<Instant>,
+    now: Instant,
+) -> gpui::AnyElement {
+    use gpui::{AnimationExt as _, IntoElement as _};
+
+    let progress = started_at
+        .filter(|_| !crate::core::ui_prefs::reduced_motion())
+        .map_or(1., |start| eased_progress(now, start, TAB_CONTENT_FADE));
+    // Sample on the scene lane. Text, clips, and hitboxes keep exactly the
+    // same position during the transition, including when loading finishes.
+    content.with_stable_sampled_animation(
+        id,
+        AnimationProperty::opacity(0.72, 1.),
+        progress,
+        progress < 1.,
+    ).into_any_element()
+}
+
 pub fn ease_out_cubic(t: f32) -> f32 {
     Easing::OutCubic.sample(t)
 }
@@ -321,15 +306,6 @@ pub fn ease_out_back(t: f32, overshoot: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     let p = t - 1.0;
     1.0 + (overshoot + 1.0) * p.powi(3) + overshoot * p.powi(2)
-}
-
-pub fn ease_in_back(t: f32, overshoot: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * ((overshoot + 1.0) * t - overshoot)
-}
-
-pub fn ease_out_elastic(t: f32) -> f32 {
-    Easing::OutElastic.sample(t)
 }
 
 pub fn raw_progress(now: Instant, started_at: Instant, duration: Duration) -> f32 {
@@ -371,10 +347,6 @@ pub fn ease_out_cubic_motion(duration: Duration) -> Animation {
     motion(duration, Easing::OutCubic)
 }
 
-pub fn ease_in_cubic_motion(duration: Duration) -> Animation {
-    motion(duration, Easing::InCubic)
-}
-
 pub fn repeating_linear_motion(duration: Duration) -> Animation {
     repeating_motion(duration, Easing::Linear)
 }
@@ -389,14 +361,6 @@ pub fn request_layout_frame(window: &mut Window) {
     window.request_animation_engine_frame(AnimationDriver::Layout);
 }
 
-/// Request layout-animation samples until the supplied deadline.
-#[track_caller]
-pub fn request_layout_frame_until(window: &mut Window, deadline: Option<Instant>) {
-    if deadline.is_some_and(|deadline| window.animation_time() < deadline) {
-        window.request_animation_engine_frame(AnimationDriver::Layout);
-    }
-}
-
 fn element_motion_from_spec(spec: AnimationSpec) -> Animation {
     let mut spec = spec;
     spec.duration = spec.duration.max(MIN_ANIMATION_DURATION);
@@ -408,57 +372,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn statistics_metrics_and_all_days_start_together() {
+    fn section_entrance_keeps_in_flight_motion_and_does_not_replay_on_refresh() {
+        let start = Instant::now();
+        let duration = Duration::from_millis(200);
+        let mut state = SectionEntrance { section: 0, generation: 0, flight: None };
+        state.update(0, start, duration, true);
+        assert!(state.flight.is_none());
+        state.update(1, start, duration, true);
+        assert_eq!(state.flight, Some((start, 1.)));
+        state.update(0, start + Duration::from_millis(40), duration, true);
+        assert_eq!(state.flight, Some((start, 1.)));
+        assert_eq!(state.generation, 1);
+        let later = start + duration;
+        state.update(0, later, duration, true);
+        assert_eq!(state.generation, 1);
+        state.update(2, later, duration, true);
+        assert_eq!(state.flight, Some((later, 1.)));
+        state.update(0, later + duration, duration, true);
+        assert_eq!(state.flight, Some((later + duration, -1.)));
+        state.update(0, later + duration, duration, false);
+        state.update(0, later + duration, duration, true);
+        assert!(state.flight.is_none());
+    }
+
+    #[test]
+    fn rapid_tab_switch_does_not_restart_fade() {
+        let start = Instant::now();
+        let midway = start + Duration::from_millis(80);
+        let end = start + TAB_CONTENT_FADE;
+        assert_eq!(tab_fade_anchor(None, start), start);
+        assert_eq!(tab_fade_anchor(Some(start), midway), start);
+        assert_eq!(tab_fade_anchor(Some(start), end), end);
+    }
+
+    #[test]
+    fn statistics_marks_start_together_without_stagger() {
         let spec = statistics_entrance_spec();
         assert_eq!(spec.delay, Duration::ZERO);
-        assert_eq!(spec.duration, Duration::from_millis(520));
+        assert_eq!(spec.duration, Duration::from_millis(260));
         assert_eq!(spec.sample_elapsed(Duration::ZERO).eased_progress, 0.0);
         assert!(spec.sample_elapsed(spec.duration).done);
-    }
-
-    #[test]
-    fn tab_list_stagger_front_loads_spacing_then_converges() {
-        let delays = (0..=TAB_LIST_ITEM_MAX_STAGGER_SLOT)
-            .map(|index| tab_list_item_delay(index).as_millis() as u64)
-            .collect::<Vec<_>>();
-        assert_eq!(delays, vec![0, 26, 49, 68, 84, 96, 105, 110, 112]);
-
-        let gaps = delays
-            .windows(2)
-            .map(|pair| pair[1] - pair[0])
-            .collect::<Vec<_>>();
-        assert!(
-            gaps.windows(2).all(|pair| pair[0] > pair[1]),
-            "stagger gaps should shrink monotonically: {gaps:?}"
-        );
-        assert_eq!(
-            tab_list_item_delay(TAB_LIST_ITEM_MAX_STAGGER_SLOT + 20),
-            Duration::from_millis(TAB_LIST_ITEM_MAX_STAGGER_MS)
-        );
-    }
-
-    #[test]
-    fn tab_list_stagger_does_not_restart_for_late_results() {
-        let clicked_at = Instant::now();
-        assert!(tab_list_stagger_active(clicked_at, Some(clicked_at)));
-        assert!(!tab_list_stagger_active(clicked_at, None));
-        let loaded_at = clicked_at + TAB_LIST_STAGGER_WINDOW + Duration::from_millis(1);
-        assert!(!tab_list_stagger_active(loaded_at, Some(clicked_at)));
-        assert!(!tab_list_stagger_active(
-            loaded_at + Duration::from_millis(50),
-            Some(clicked_at)
-        ));
-    }
-
-    #[test]
-    fn tab_list_stagger_window_outlives_the_last_delayed_spring() {
-        let latest_delay = tab_list_item_delay(TAB_LIST_ITEM_MAX_STAGGER_SLOT);
-        let remaining = TAB_LIST_STAGGER_WINDOW.saturating_sub(latest_delay);
-        let sample = tab_transition_spring().sample_with_velocity(remaining.as_secs_f32(), 0.0);
-        assert!(
-            sample.done,
-            "stagger owner must remain active until the last row spring settles"
-        );
     }
 
     #[test]

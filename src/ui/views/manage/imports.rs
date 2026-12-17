@@ -13,6 +13,7 @@ struct AssetImportContext {
     version: ManagedVersionEntry,
     tab: ManageTab,
     selected_gdk_user: Option<SharedString>,
+    player_label: Option<SharedString>,
 }
 
 struct ImportPickerSpec {
@@ -37,7 +38,7 @@ pub(super) struct ManageDropHoverState {
 impl ManagePageView {
     fn start_cape_import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let state = cx.global::<ManagePageState>();
-        let Some(version) = self.selected_version(state) else {
+        let Some(version) = state.selected() else {
             return;
         };
         if !version_settings::supports_capes(version) {
@@ -81,40 +82,24 @@ impl ManagePageView {
     }
 
     pub(super) fn import_version_package(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.defer(cx, move |window, cx| {
-            let Some(path) =
-                pick_file_path(Some(window), "Packages", LOCAL_GAME_PACKAGE_EXTENSIONS)
-            else {
-                return;
-            };
-            start_version_imports(vec![path], cx);
-        });
+        pick_version_package(window, cx)
     }
 
-    pub(super) fn import_dropped_versions(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+    pub(super) fn import_dropped_versions(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_drop_hover(cx);
         let paths = supported_paths(paths, LOCAL_GAME_PACKAGE_EXTENSIONS);
         if paths.is_empty() {
-            let _i18n = cx.global::<I18n>().clone();
             toast::error(cx, t!("Manage.drop_version_package"));
             return;
         }
-
-        let _i18n = cx.global::<I18n>().clone();
-        let files = summarize_string_paths(&paths);
-        self.confirm_dialog = Some(ConfirmDialogState {
-            title: t!("Manage.drop_version_confirm_title"),
-            description: t!(
-                "Manage.drop_version_confirm_desc",
-                count = &paths.len().to_string(),
-                files = &files
-            ),
-            confirm_label: t!("Manage.drop_version_confirm_action"),
-            danger: false,
-            pending: false,
-            action: ConfirmAction::ImportVersions { paths },
-        });
-        cx.notify();
+        crate::ui::window::import::open_version_package_sheet_with_paths(
+            window, paths.into_iter().map(PathBuf::from).collect(), cx,
+        );
     }
 
     pub(super) fn import_assets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -147,7 +132,7 @@ impl ManagePageView {
                     });
                 }
             } else {
-                crate::ui::window::import::pick_and_open_import_window(
+                crate::ui::window::import::open_import_picker_sheet(
                     window,
                     picker.filter_name,
                     picker.extensions,
@@ -263,8 +248,8 @@ impl ManagePageView {
         let target = match target {
             ManageDropTarget::Assets(active) => {
                 let state = cx.global::<ManagePageState>();
-                let routed = self
-                    .selected_version(state)
+                let routed = state
+                    .selected()
                     .and_then(|version| routed_asset_tab(active, paths, version))
                     .unwrap_or(active);
                 ManageDropTarget::Assets(routed)
@@ -375,7 +360,7 @@ impl ManagePageView {
                 .inset_0()
                 .bg(Hsla {
                     a: 0.90,
-                    ..colors.settings_panel_bg
+                    ..colors.paper
                 })
                 .border_2()
                 .border_color(Hsla { a: 0.70, ..accent })
@@ -443,10 +428,24 @@ impl ManagePageView {
 
     fn asset_import_context(&self, cx: &App) -> Option<AssetImportContext> {
         let state = cx.global::<ManagePageState>();
+        let version = state.selected()?.clone();
+        let player_label = if version.is_gdk() && state.tab == ManageTab::Map {
+            state.selected_gdk_user.as_ref()
+                .and_then(|folder| state.gdk_users.iter().find(|user| user.folder_name == *folder))
+                .map(|user| {
+                    let names = crate::ui::components::gdk_player::index(cx);
+                    crate::ui::components::gdk_player::directory(
+                        names, user.folder_name.as_ref(), user.directory_evidence,
+                    ).compact()
+                })
+        } else {
+            None
+        };
         Some(AssetImportContext {
-            version: self.selected_version(state)?.clone(),
+            version,
             tab: state.tab,
             selected_gdk_user: state.selected_gdk_user.clone(),
+            player_label,
         })
     }
 }
@@ -458,6 +457,7 @@ impl AssetImportContext {
             self.version.folder.clone(),
             self.version.version.clone(),
             self.selected_gdk_user.clone(),
+            self.player_label.clone(),
         )
     }
 }
@@ -484,7 +484,9 @@ fn asset_picker_spec(tab: ManageTab) -> Option<ImportPickerSpec> {
             filter_name: "Maps",
             extensions: MAP_EXTENSIONS,
         }),
-        ManageTab::Statistics | ManageTab::Screenshot | ManageTab::Server => None,
+        ManageTab::Overview | ManageTab::Statistics | ManageTab::Screenshot | ManageTab::Server | ManageTab::VersionSettings => {
+            None
+        }
     }
 }
 
@@ -588,33 +590,18 @@ fn drop_target_label(target: ManageDropTarget, i18n: &I18n) -> SharedString {
         ManageDropTarget::Assets(ManageTab::SkinPack) => "ManagePage.tabs.skins",
         ManageDropTarget::Assets(ManageTab::Cape) => "ManagePage.tabs.capes",
         ManageDropTarget::Assets(ManageTab::Map) => "ManagePage.tabs.maps",
+        ManageDropTarget::Assets(ManageTab::Overview) => "Library.overview",
         ManageDropTarget::Assets(ManageTab::Statistics) => "ManagePage.tabs.statistics",
         ManageDropTarget::Assets(ManageTab::Screenshot) => "ManagePage.tabs.screenshots",
         ManageDropTarget::Assets(ManageTab::Server) => "ManagePage.tabs.servers",
+        ManageDropTarget::Assets(ManageTab::VersionSettings) => "ManagePage.version_settings",
     };
     i18n.lookup(key)
         .unwrap_or_else(|| SharedString::from(key.to_string()))
 }
 
-pub(super) fn start_version_imports(paths: Vec<String>, cx: &mut App) {
-    let _i18n = cx.global::<I18n>().clone();
-    cx.spawn(async move |cx| {
-        for path in paths {
-            let task_id = start_import(path).await;
-
-            cx.update(|cx| match task_id {
-                Ok(task_id) => {
-                    toast::push(cx, t!("Manage.import_task_started"));
-                    watch_import_task(task_id, cx);
-                }
-                Err(error) => {
-                    toast::error(cx, SharedString::from(error));
-                }
-            })?;
-        }
-        Ok::<(), anyhow::Error>(())
-    })
-    .detach();
+pub(crate) fn pick_version_package(window: &mut Window, cx: &mut App) {
+    crate::ui::window::import::open_version_package_sheet(window, cx);
 }
 
 pub(super) fn start_mod_import(

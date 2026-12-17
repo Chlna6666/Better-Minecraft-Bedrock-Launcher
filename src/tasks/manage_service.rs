@@ -24,6 +24,7 @@ use super::runtime::blocking;
 mod gdk_users;
 mod scans;
 pub use gdk_users::load_gdk_users;
+pub(crate) use gdk_users::gdk_users_changed;
 
 #[derive(Clone, Copy)]
 pub enum PackKind {

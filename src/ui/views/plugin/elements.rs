@@ -7,7 +7,7 @@ use crate::ui::components::dropdown::{Dropdown, DropdownOption};
 use crate::ui::components::icon::themed_icon;
 use crate::ui::components::input::{Input, InputEvent, InputSize, InputState};
 use crate::ui::state::theme::ThemeState;
-use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
+use crate::ui::theme::ThemeColors;
 
 use bmcbl_plugin_runtime::{
     Align, BadgeNode, ButtonNode, CheckboxNode, ContainerNode, IconNode, ImageFit, ImageNode,
@@ -57,7 +57,7 @@ fn render_node(
                 && style.align == Align::Center
                 && style.full_width;
             let surface = (style.background == Some(ThemeToken::Surface))
-                .then(|| crate::ui::components::page_shell::glass_card(&colors));
+                .then(|| crate::ui::components::page_shell::page_panel(&colors));
             let mut element = styled_container_on(style, &colors, surface);
             if columns {
                 // A two-child full-width row is normally "field + action button".
@@ -473,7 +473,6 @@ fn render_node(
                 .h(px(frame_height))
                 .rounded(radius)
                 .overflow_hidden()
-                .bg(token_color(ThemeToken::Surface, &colors))
                 .child(
                     img(source)
                         .absolute()
@@ -727,12 +726,7 @@ fn image_replacement_element(label: SharedString, colors: ThemeColors) -> gpui::
 
 fn current_theme_colors(now: std::time::Instant, cx: &App) -> ThemeColors {
     let theme = cx.global::<ThemeState>();
-    lerp_theme_colors(
-        &LightColors::theme(),
-        &DarkColors::theme(),
-        theme.factor(now),
-        theme.accent,
-    )
+    theme.colors(now)
 }
 
 fn token_color(token: ThemeToken, colors: &ThemeColors) -> Hsla {
@@ -741,7 +735,7 @@ fn token_color(token: ThemeToken, colors: &ThemeColors) -> Hsla {
         ThemeToken::SecondaryText => colors.text_secondary,
         ThemeToken::MutedText => colors.text_muted,
         ThemeToken::Accent => colors.accent,
-        ThemeToken::Surface => colors.settings_card_bg,
+        ThemeToken::Surface => colors.surface,
         ThemeToken::Border => colors.border,
         ThemeToken::Danger => colors.danger,
     }
@@ -769,7 +763,7 @@ pub(crate) fn icon_path(name: &str) -> &'static str {
 }
 
 pub fn fallback_panel(message: impl Into<SharedString>) -> gpui::Div {
-    let colors = LightColors::theme();
+    let colors = crate::ui::theme::ThemeColors::new(0., None);
     div()
         .flex()
         .flex_col()
@@ -794,7 +788,7 @@ pub fn fallback_panel(message: impl Into<SharedString>) -> gpui::Div {
 }
 
 pub fn loading_panel(message: impl Into<SharedString>) -> gpui::Div {
-    let colors = LightColors::theme();
+    let colors = crate::ui::theme::ThemeColors::new(0., None);
     div()
         .flex()
         .flex_col()

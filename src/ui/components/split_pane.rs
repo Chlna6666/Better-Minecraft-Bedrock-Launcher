@@ -1,4 +1,4 @@
-use gpui::{CursorStyle, Div, Hsla, InteractiveElement, Pixels, Styled, div, hsla, px};
+use gpui::{CursorStyle, Div, Hsla, InteractiveElement, ParentElement, Pixels, Styled, div, px};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SplitPaneAxis {
@@ -32,39 +32,24 @@ pub fn clamp_split_size(value: f32, limits: SplitPaneLimits, available: f32) -> 
 
 #[must_use]
 pub fn split_handle(axis: SplitPaneAxis, color: Hsla) -> Div {
-    let hover = hsla(color.h, color.s, (color.l + 0.12).min(1.0), 0.78);
-    let base = hsla(color.h, color.s, color.l, 0.38);
-    match axis {
-        SplitPaneAxis::Horizontal => div()
-            .w(px(6.0))
-            .h_full()
-            .flex_none()
-            .cursor(CursorStyle::ResizeColumn)
-            .bg(base)
-            .hover(|style| style.bg(hover)),
-        SplitPaneAxis::Vertical => div()
-            .w_full()
-            .h(px(6.0))
-            .flex_none()
-            .cursor(CursorStyle::ResizeRow)
-            .bg(base)
-            .hover(|style| style.bg(hover)),
-    }
+    let handle = match axis {
+        SplitPaneAxis::Horizontal => div().w(px(6.0)).h_full().cursor(CursorStyle::ResizeColumn),
+        SplitPaneAxis::Vertical => div().w_full().h(px(6.0)).cursor(CursorStyle::ResizeRow),
+    };
+    handle
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(|style| style.bg(color))
+        .child(splitter_line(axis, color))
 }
 
 #[must_use]
 pub fn splitter_line(axis: SplitPaneAxis, color: Hsla) -> Div {
     match axis {
-        SplitPaneAxis::Horizontal => div()
-            .w(px(1.0))
-            .h_full()
-            .flex_none()
-            .bg(hsla(color.h, color.s, color.l, 0.42)),
-        SplitPaneAxis::Vertical => div()
-            .w_full()
-            .h(px(1.0))
-            .flex_none()
-            .bg(hsla(color.h, color.s, color.l, 0.42)),
+        SplitPaneAxis::Horizontal => div().w(px(1.0)).h_full().flex_none().bg(color),
+        SplitPaneAxis::Vertical => div().w_full().h(px(1.0)).flex_none().bg(color),
     }
 }
 

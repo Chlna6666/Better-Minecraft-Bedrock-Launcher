@@ -8,7 +8,7 @@ use crate::ui::components::scroll::ScrollableElement as _;
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::launch_prereq::PendingLaunchVersion;
 use crate::ui::state::theme::ThemeState;
-use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
+use crate::ui::theme::ThemeColors;
 use crate::ui::views::download::state::{DownloadPageState, GameDialogState};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -18,6 +18,7 @@ pub enum UwpSafetyGuideTrigger {
     DownloadPreview,
     Import,
     Launch,
+    ManualReleaseBackup,
 }
 
 pub struct UwpSafetyGuideState {
@@ -30,6 +31,7 @@ pub struct UwpSafetyGuideState {
     active_download_package: Option<SharedString>,
     suspended_download_dialog: Option<GameDialogState>,
     pending_launch: Option<PendingLaunchVersion>,
+    manual_check_failed: bool,
 }
 
 impl Global for UwpSafetyGuideState {}
@@ -46,6 +48,7 @@ impl Default for UwpSafetyGuideState {
             active_download_package: None,
             suspended_download_dialog: None,
             pending_launch: None,
+            manual_check_failed: false,
         }
     }
 }
@@ -76,6 +79,19 @@ impl UwpSafetyGuideState {
     fn begin_launch(&mut self, version: PendingLaunchVersion) -> (u64, UwpSafetyGuideTrigger) {
         self.pending_launch = Some(version);
         self.begin_check(UwpSafetyGuideTrigger::Launch)
+    }
+
+    fn begin_manual_release_backup(&mut self) -> Option<(u64, UwpSafetyGuideTrigger)> {
+        if self.visible
+            || self.pending
+            || self.checking
+            || self.pending_launch.is_some()
+            || self.suspended_download_dialog.is_some()
+        {
+            return None;
+        }
+        self.manual_check_failed = false;
+        Some(self.begin_check(UwpSafetyGuideTrigger::ManualReleaseBackup))
     }
 
     fn begin_check(&mut self, trigger: UwpSafetyGuideTrigger) -> (u64, UwpSafetyGuideTrigger) {
@@ -207,6 +223,17 @@ pub fn request_download(package_id: SharedString, version_type: i32, cx: &mut Ap
     }
 }
 
+/// Read the current Windows user's Store release registration and offer an opt-in backup.
+pub fn request_manual_release_backup(cx: &mut App) {
+    cx.default_global::<UwpSafetyGuideState>();
+    if let Some((request_id, trigger)) =
+        cx.update_global(|state: &mut UwpSafetyGuideState, _| state.begin_manual_release_backup())
+    {
+        super::uwp_backup_tools::sync_from_safety(cx);
+        start_system_registration_check(request_id, trigger, cx);
+    }
+}
+
 pub fn request_import(cx: &mut App) {
     cx.default_global::<UwpSafetyGuideState>();
     let (request_id, trigger) =
@@ -247,7 +274,7 @@ pub fn activate_pending(cx: &mut App) {
 fn start_system_registration_check(request_id: u64, trigger: UwpSafetyGuideTrigger, cx: &mut App) {
     cx.spawn(async move |cx| {
         let result = crate::tasks::runtime::blocking::run_io(move || match trigger {
-            UwpSafetyGuideTrigger::DownloadRelease => {
+            UwpSafetyGuideTrigger::DownloadRelease | UwpSafetyGuideTrigger::ManualReleaseBackup => {
                 crate::core::minecraft::uwp_registration::system_registration(
                     MinecraftUwpChannel::Release,
                 )
@@ -267,6 +294,21 @@ fn start_system_registration_check(request_id: u64, trigger: UwpSafetyGuideTrigg
         .await;
 
         cx.update(|cx| {
+            if trigger == UwpSafetyGuideTrigger::ManualReleaseBackup {
+                let current = cx.update_global(|state: &mut UwpSafetyGuideState, _| {
+                    if state.request_id != request_id || state.trigger != Some(trigger) {
+                        return false;
+                    }
+                    state.checking = false;
+                    state.manual_check_failed = result.is_err();
+                    state.system_registration = result.ok().flatten();
+                    true
+                });
+                if current {
+                    super::uwp_backup_tools::sync_from_safety(cx);
+                }
+                return;
+            }
             let restore_dialog = match result {
                 Ok(registration) => {
                     let tour_visible = cx
@@ -335,15 +377,19 @@ pub fn render_uwp_safety_guide(
     state: &UwpSafetyGuideState,
     window: &mut Window,
     cx: &App,
-) -> impl IntoElement {
+) -> AnyElement {
+    if state.trigger == Some(UwpSafetyGuideTrigger::ManualReleaseBackup) {
+        return super::uwp_backup_tools::render_manual_release_backup(
+            state.checking,
+            state.manual_check_failed,
+            state.system_registration.as_ref(),
+            window,
+            cx,
+        );
+    }
     let now = window.animation_time();
     let theme = cx.global::<ThemeState>();
-    let colors = lerp_theme_colors(
-        &LightColors::theme(),
-        &DarkColors::theme(),
-        theme.factor(now),
-        theme.accent,
-    );
+    let colors = theme.colors(now);
     let i18n = cx.global::<I18n>().clone();
     let size = window.bounds().size;
     let width = size.width / px(1.0);
@@ -544,6 +590,7 @@ pub fn render_uwp_safety_guide(
         .items_center()
         .justify_center()
         .child(card)
+        .into_any_element()
 }
 
 fn render_checking_body(colors: &ThemeColors, _i18n: &I18n) -> Div {
@@ -602,6 +649,7 @@ fn render_safety_body(
         }
         UwpSafetyGuideTrigger::Import => t!("UwpSafety.context_import"),
         UwpSafetyGuideTrigger::Launch => t!("UwpSafety.context_launch"),
+        UwpSafetyGuideTrigger::ManualReleaseBackup => t!("UwpBackup.tool_subtitle"),
     };
 
     let mut content = div()
@@ -736,4 +784,42 @@ fn safety_step(
                         .child(detail),
                 ),
         )
+}
+
+pub(super) fn close_manual_release_backup(cx: &mut App) {
+    let handled = cx.update_global(|state: &mut UwpSafetyGuideState, _| {
+        if state.trigger != Some(UwpSafetyGuideTrigger::ManualReleaseBackup) {
+            return false;
+        }
+        state.request_id = state.request_id.wrapping_add(1).max(1);
+        state.checking = false;
+        state.finish_visible_guide();
+        true
+    });
+    if handled {
+        super::uwp_backup_tools::sync_from_safety(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn manual_release_check_never_claims_an_existing_guide() {
+        let mut state = UwpSafetyGuideState::default();
+        let (original, _) = state.begin_import();
+        assert_eq!(state.begin_manual_release_backup(), None);
+        assert_eq!(state.request_id, original);
+        assert_eq!(state.trigger, Some(UwpSafetyGuideTrigger::Import));
+
+        state.checking = false;
+        state.finish_visible_guide();
+        let (manual, trigger) = state.begin_manual_release_backup().unwrap();
+        assert_ne!(manual, original);
+        assert_eq!(trigger, UwpSafetyGuideTrigger::ManualReleaseBackup);
+        assert!(state.visible && state.checking);
+        assert!(state.pending_launch.is_none());
+        assert!(state.suspended_download_dialog.is_none());
+    }
 }

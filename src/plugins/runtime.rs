@@ -4624,6 +4624,14 @@ pub fn reload_plugins(cx: &mut App) {
 }
 
 pub fn start_import_plugin_task(cx: &mut App, source_path: PathBuf) -> Result<String> {
+    start_plugin_import(cx, source_path, None)
+}
+
+pub(crate) fn start_reviewed_plugin_import(cx: &mut App, source_path: PathBuf, sha256: String) -> Result<String> {
+    start_plugin_import(cx, source_path, Some(sha256))
+}
+
+fn start_plugin_import(cx: &mut App, source_path: PathBuf, expected_sha256: Option<String>) -> Result<String> {
     ensure_loaded(cx);
 
     let extension = source_path
@@ -4666,7 +4674,7 @@ pub fn start_import_plugin_task(cx: &mut App, source_path: PathBuf) -> Result<St
                 bail!("插件导入已取消");
             }
 
-            crate::plugins::manifest::install_package(&source_path, &plugins_dir)
+            crate::plugins::manifest::install_reviewed_package(&source_path, &plugins_dir, expected_sha256.as_deref())
                 .with_context(|| format!("install plugin package {}", source_path.display()))?;
             Ok(())
         })

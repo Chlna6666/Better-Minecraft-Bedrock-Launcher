@@ -1,38 +1,21 @@
-use crate::ui::components::color_picker::{
-    DEFAULT_THEME_COLOR_PRESETS, control, normalize_hex_color, popup,
-};
-use crate::ui::state::i18n::I18n;
+use crate::ui::components::color_picker::{control, normalize_hex_color, popup};
 use crate::ui::state::theme::ThemeState;
 use crate::ui::theme::ThemeColors;
 use crate::ui::views::settings::state::SettingsPageState;
 use gpui::*;
 
-use crate::ui::views::settings::common::{
-    card, card_header, snapshot_from_state, spawn_persist_settings,
-};
+use crate::ui::views::settings::common::{snapshot_from_state, spawn_persist_settings};
 
 const COLOR_PICKER_ID: &str = "settings-theme-color-picker";
 const THEME_COLOR_PERSIST_DEBOUNCE_MS: u64 = 260;
 
-pub(super) fn render_theme_color_card(
-    colors: &ThemeColors,
-    _i18n: &I18n,
-    state: &SettingsPageState,
-) -> impl IntoElement {
-    card(colors, "settings-theme-color").child(
-        card_header(
-            colors,
-            t!("CustomizationSettings.theme_color"),
-            t!("CustomizationSettings.theme_color_desc"),
-        )
-        .child(control(
-            COLOR_PICKER_ID,
-            colors,
-            state.theme_color.as_ref(),
-            state.theme_color_input.as_ref(),
-            DEFAULT_THEME_COLOR_PRESETS,
-            apply_theme_color,
-        )),
+pub(super) fn accent_control(colors: &ThemeColors, state: &SettingsPageState) -> Stateful<Div> {
+    control(
+        COLOR_PICKER_ID,
+        colors,
+        state.theme_color.as_ref(),
+        &["#0877ec", "#8252d1", "#188663", "#d04264", "#cf7225"],
+        apply_theme_color,
     )
 }
 
@@ -45,6 +28,7 @@ pub(in crate::ui::views::settings) fn render_theme_color_popup(
         COLOR_PICKER_ID,
         colors,
         state.theme_color.as_ref(),
+        state.theme_color_input.as_ref(),
         point(
             px(state.theme_color_picker_popup_anchor_x),
             px(state.theme_color_picker_popup_anchor_y),
@@ -55,7 +39,7 @@ pub(in crate::ui::views::settings) fn render_theme_color_popup(
 }
 
 fn apply_theme_color(picked: &str, _window: &mut Window, cx: &mut App) {
-    let normalized = normalize_hex_color(picked).unwrap_or_else(|| "#a0d9b6".to_string());
+    let normalized = normalize_hex_color(picked).unwrap_or_else(|| "#0877ec".to_string());
     let input = cx.update_global(|state: &mut SettingsPageState, _| {
         state.theme_color = SharedString::from(normalized.clone());
         state.theme_color_input.clone()

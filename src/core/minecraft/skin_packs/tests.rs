@@ -76,14 +76,19 @@ fn skins_json_accepts_lossy_utf8_in_strings() {
 }
 
 #[test]
-fn custom_geometry_labels_as_custom_model() {
-    assert_eq!(model_label_from_geometry("geometry.n0"), "自定义");
+fn recognizes_only_stock_bedrock_arm_identifiers() {
+    assert_eq!(ArmModel::declared("geometry.n0"), None);
+    assert_eq!(ArmModel::declared("geometry.mypack.slim.whale"), None);
     assert_eq!(
-        model_label_from_geometry("geometry.humanoid.custom"),
-        "自定义"
+        ArmModel::declared("geometry.humanoid.custom"),
+        Some(ArmModel::Classic)
     );
     assert_eq!(
-        model_label_from_geometry("geometry.humanoid.customSlim"),
+        ArmModel::declared(" Geometry.Humanoid.CustomSlim "),
+        Some(ArmModel::Slim)
+    );
+    assert_eq!(
+        preview_info(None, Some("geometry.humanoid.customSlim")).1,
         "Alex"
     );
 }

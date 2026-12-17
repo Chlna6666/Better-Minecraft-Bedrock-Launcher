@@ -1,9 +1,12 @@
 use crate::ui::animation::{is_running, raw_progress};
-use gpui::{App, BorrowAppContext, Global, Hsla, SharedString};
+use gpui::{App, BorrowAppContext, Global, Hsla, SharedString, WindowAppearance};
+use crate::config::settings::{THEME_MODE_DARK, THEME_MODE_LIGHT, THEME_MODE_SYSTEM, normalize_theme_mode};
+use crate::ui::theme::ThemeColors;
 use std::time::{Duration, Instant};
 
 pub struct ThemeState {
     pub target_dark: bool,
+    pub follow_system: bool,
     pub from: f32,
     pub to: f32,
     pub started_at: Option<Instant>,
@@ -11,6 +14,9 @@ pub struct ThemeState {
     // Accent overrides derived from config `custom_style.theme_color` (hex).
     pub accent_hex: SharedString,
     pub accent: Option<Hsla>,
+    palettes: [ThemeColors; 2],
+    pending_mode_write: Option<String>,
+    mode_writer_running: bool,
 }
 
 impl Global for ThemeState {}
@@ -19,12 +25,16 @@ impl Default for ThemeState {
     fn default() -> Self {
         Self {
             target_dark: false,
+            follow_system: false,
             from: 0.0,
             to: 0.0,
             started_at: None,
             duration: Duration::from_millis(260),
             accent_hex: SharedString::from(""),
             accent: None,
+            palettes: [ThemeColors::new(0., None), ThemeColors::new(1., None)],
+            pending_mode_write: None,
+            mode_writer_running: false,
         }
     }
 }
@@ -33,16 +43,19 @@ impl ThemeState {
     pub fn sync_component_theme(_dark: bool, _cx: &mut App) {}
 
     pub fn apply_startup_config(theme_color_hex: &str, theme_mode: &str, cx: &mut App) {
-        let target_dark = crate::config::settings::normalize_theme_mode(theme_mode)
-            == crate::config::settings::THEME_MODE_DARK;
+        let mode = normalize_theme_mode(theme_mode);
+        let follow_system = mode == THEME_MODE_SYSTEM;
+        let target_dark = mode == THEME_MODE_DARK || (follow_system && Self::os_dark(cx.window_appearance()));
         let accent = crate::ui::theme::parse_hex_color(theme_color_hex);
         cx.update_global(|theme: &mut ThemeState, cx| {
             theme.target_dark = target_dark;
+            theme.follow_system = follow_system;
             theme.from = if target_dark { 1.0 } else { 0.0 };
             theme.to = theme.from;
             theme.started_at = None;
             theme.accent_hex = SharedString::from(theme_color_hex.to_string());
             theme.accent = accent;
+            theme.palettes = [ThemeColors::new(0., accent), ThemeColors::new(1., accent)];
             Self::sync_component_theme(target_dark, cx);
         });
     }
@@ -56,17 +69,49 @@ impl ThemeState {
         cx.update_global(|theme: &mut ThemeState, _cx| {
             theme.accent_hex = SharedString::from(hex.to_string());
             theme.accent = accent;
+            theme.palettes = [ThemeColors::new(0., accent), ThemeColors::new(1., accent)];
         });
     }
 
+    fn os_dark(appearance: WindowAppearance) -> bool {
+        matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark)
+    }
+
     pub fn toggle_global(cx: &mut App) {
-        let now = Instant::now();
-        let target_dark = cx.update_global(|theme: &mut ThemeState, cx| {
-            let target_dark = theme.toggle(now);
+        let mode = if cx.global::<Self>().target_dark { THEME_MODE_LIGHT } else { THEME_MODE_DARK };
+        Self::set_mode_global(mode, cx);
+    }
+
+    pub(crate) fn set_mode_global(mode: &str, cx: &mut App) {
+        let mode = normalize_theme_mode(mode);
+        let follow_system = mode == THEME_MODE_SYSTEM;
+        let target_dark = mode == THEME_MODE_DARK || (follow_system && Self::os_dark(cx.window_appearance()));
+        let theme = cx.global::<ThemeState>();
+        if theme.follow_system == follow_system && theme.target_dark == target_dark { return; }
+        cx.update_global(|theme: &mut ThemeState, cx| {
+            theme.follow_system = follow_system;
+            theme.retarget(target_dark, Instant::now());
             Self::sync_component_theme(target_dark, cx);
-            target_dark
         });
-        Self::persist_theme_mode(target_dark, cx);
+        Self::persist_theme_mode(mode, cx);
+    }
+
+    pub(crate) fn system_appearance_changed(appearance: WindowAppearance, cx: &mut App) {
+        let theme = cx.global::<Self>();
+        let dark = Self::os_dark(appearance);
+        if !theme.follow_system || theme.target_dark == dark { return; }
+        cx.update_global(|theme: &mut ThemeState, cx| {
+            theme.retarget(dark, Instant::now());
+            Self::sync_component_theme(dark, cx);
+        });
+    }
+
+    pub fn colors(&self, now: Instant) -> ThemeColors {
+        match self.factor(now) {
+            0. => self.palettes[0],
+            1. => self.palettes[1],
+            t => ThemeColors::new(t, self.accent),
+        }
     }
 
     pub fn factor(&self, now: Instant) -> f32 {
@@ -89,35 +134,56 @@ impl ThemeState {
         is_running(now, self.started_at, self.duration)
     }
 
-    pub fn toggle(&mut self, now: Instant) -> bool {
-        let cur = self.factor(now);
-        self.target_dark = !self.target_dark;
-        self.from = cur;
-        self.to = if self.target_dark { 1.0 } else { 0.0 };
-        self.started_at = Some(now);
-        self.target_dark
+    fn retarget(&mut self, target_dark: bool, now: Instant) {
+        if self.target_dark == target_dark { return; }
+        let current = self.factor(now);
+        self.target_dark = target_dark;
+        self.to = f32::from(target_dark);
+        if crate::core::ui_prefs::reduced_motion() {
+            self.from = self.to;
+            self.started_at = None;
+        } else {
+            self.from = current;
+            self.started_at = Some(now);
+        }
     }
 
-    fn persist_theme_mode(target_dark: bool, cx: &mut App) {
-        let theme_mode = if target_dark {
-            crate::config::settings::THEME_MODE_DARK
-        } else {
-            crate::config::settings::THEME_MODE_LIGHT
+    fn persist_theme_mode(theme_mode: String, cx: &mut App) {
+        let start_writer = cx.update_global(|theme: &mut ThemeState, _| {
+            theme.pending_mode_write = Some(theme_mode);
+            if theme.mode_writer_running {
+                return false;
+            }
+            theme.mode_writer_running = true;
+            true
+        });
+        if !start_writer {
+            return;
         }
-        .to_string();
-
-        cx.spawn(async move |_cx| {
-            let result = crate::tasks::runtime::blocking::run_io(move || {
-                crate::config::settings::update(|config| {
-                    config.custom_style.theme_mode = theme_mode;
+        cx.spawn(async move |cx| {
+            loop {
+                let Ok(Some(mode)) = cx.update(|cx| {
+                    cx.update_global(|theme: &mut ThemeState, _| {
+                        let next = theme.pending_mode_write.take();
+                        if next.is_none() {
+                            theme.mode_writer_running = false;
+                        }
+                        next
+                    })
+                }) else {
+                    return;
+                };
+                let result = crate::tasks::runtime::blocking::run_io(move || {
+                    crate::config::settings::update(|config| {
+                        config.custom_style.theme_mode = mode;
+                    })
                 })
-            })
-            .await;
-
-            match result {
-                Err(error) => tracing::warn!("persist theme mode join error: {error}"),
-                Ok(Err(error)) => tracing::warn!("persist theme mode failed: {error}"),
-                Ok(Ok(())) => {}
+                .await;
+                match result {
+                    Err(error) => tracing::warn!("persist theme mode join error: {error}"),
+                    Ok(Err(error)) => tracing::warn!("persist theme mode failed: {error}"),
+                    Ok(Ok(())) => {}
+                }
             }
         })
         .detach();

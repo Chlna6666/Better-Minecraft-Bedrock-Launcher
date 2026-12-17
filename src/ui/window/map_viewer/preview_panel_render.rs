@@ -26,31 +26,14 @@ impl View {
         let detach_view = view.downgrade();
 
         let header = div()
+            .flex_none()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .px(px(10.0))
-            .pt(px(10.0))
+            .px(px(14.))
+            .py(px(10.))
             .min_w(px(0.0))
-            .cursor_move()
-            .id("preview-3d-detach-header")
-            .on_drag(
-                Preview3dDetachDrag,
-                move |_drag: &Preview3dDetachDrag, position, window, cx| {
-                    let window_origin = window.bounds().origin;
-                    let detached_origin = point(
-                        window_origin.x + position.x - px(140.0),
-                        window_origin.y + position.y - px(28.0),
-                    );
-                    if let Some(view) = detach_view.upgrade() {
-                        view.update(cx, |this, cx| {
-                            this.open_detached_preview_3d(Some(detached_origin), false, cx)
-                        });
-                    }
-                    cx.new(|_| Preview3dDetachDrag)
-                },
-            )
             .child(
                 div()
                     .flex()
@@ -58,11 +41,30 @@ impl View {
                     .flex_1()
                     .min_w(px(0.0))
                     .gap(px(3.0))
+                    .cursor_move()
+                    .id("preview-3d-detach-header")
+                    .on_drag(
+                        Preview3dDetachDrag,
+                        move |_drag: &Preview3dDetachDrag, position, window, cx| {
+                            let window_origin = window.bounds().origin;
+                            let detached_origin = point(
+                                window_origin.x + position.x - px(140.0),
+                                window_origin.y + position.y - px(28.0),
+                            );
+                            if let Some(view) = detach_view.upgrade() {
+                                view.update(cx, |this, cx| {
+                                    this.open_detached_preview_3d(Some(detached_origin), false, cx)
+                                });
+                            }
+                            cx.new(|_| Preview3dDetachDrag)
+                        },
+                    )
                     .child(panel_title(colors, t!("MapViewer.preview_3d")))
                     .child(
                         div()
                             .min_w(px(0.0))
-                            .line_clamp(2)
+                            .truncate()
+                            .text_size(px(11.))
                             .text_color(colors.text_muted)
                             .child(selection),
                     ),
@@ -72,22 +74,36 @@ impl View {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .flex_wrap()
-                    .gap(px(6.0))
+                    .gap(px(3.))
                     .child(
-                        toolbar_button(colors, t!("MapViewer.separate_window")).on_mouse_down(
+                        preview_control(
+                            colors,
+                            "preview-detach",
+                            lucide_gpui::icon!(external_link),
+                            t!("MapViewer.separate_window"),
+                        ).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _event, _window, cx| {
                                 this.open_detached_preview_3d(None, false, cx)
                             }),
                         ),
                     )
-                    .child(toolbar_button(colors, t!("common.refresh")).on_mouse_down(
+                    .child(preview_control(
+                        colors,
+                        "preview-refresh",
+                        lucide_gpui::icon!(refresh_cw),
+                        t!("common.refresh"),
+                    ).on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| this.refresh_preview_3d_exact(cx)),
                     ))
                     .child(
-                        toolbar_button(colors, t!("MapViewer.reset_camera")).on_mouse_down(
+                        preview_control(
+                            colors,
+                            "preview-reset",
+                            lucide_gpui::icon!(rotate_ccw),
+                            t!("MapViewer.reset_camera"),
+                        ).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _event, _window, cx| {
                                 this.reset_preview_3d_camera(cx)
@@ -104,134 +120,56 @@ impl View {
             .size_full()
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .p(px(10.0))
-            .child(
-                div()
-                    .size_full()
-                    .min_w(px(0.0))
-                    .min_h(px(0.0))
-                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                    .border_1()
-                    .border_color(Hsla {
-                        a: 0.24,
-                        ..colors.border
-                    })
-                    .bg(Hsla {
-                        a: 0.38,
-                        ..colors.surface_hover
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .overflow_hidden()
-                    .text_size(px(12.0))
-                    .text_color(colors.text_secondary)
-                    .child(header)
-                    // Keep progress/error text visible without restoring the old blocking
-                    // loading placeholder. The canvas remains live and streams partial meshes.
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .min_w(px(0.0))
-                            .child(status_badge(colors, status)),
-                    )
-                    .when(mesh.is_some(), |this| {
-                        this.child(
-                            div()
-                                .px(px(10.0))
-                                .min_w(px(0.0))
-                                .line_clamp(2)
-                                .text_color(colors.text_muted)
-                                .child(stats),
-                        )
-                    })
-                    .child(self.render_preview_3d_canvas(
-                        colors,
-                        mesh,
-                        camera,
-                        model_rotation,
-                        view,
-                        cx,
-                    )),
-            )
+            .bg(colors.paper)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .text_size(px(12.))
+            .text_color(colors.text_secondary)
+            .child(header)
+            .when_some(mesh.as_deref(), |panel, mesh| {
+                panel.child(
+                    div()
+                        .flex_none()
+                        .px(px(14.))
+                        .pb(px(10.))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(status_badge(colors, status))
+                        .child(preview_metrics(colors, mesh, stats)),
+                )
+            })
+            .child(self.render_preview_3d_canvas(colors, mesh, camera, model_rotation, cx))
     }
 
-    pub(super) fn render_preview_3d_canvas(
-        &self,
-        colors: &ThemeColors,
-        mesh: Option<Arc<Preview3dMesh>>,
-        camera: Preview3dCamera,
-        model_rotation: Preview3dModelRotation,
-        _view: Entity<Self>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let mut panel = div()
-            .flex_1()
-            .w_full()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
-            .mx(px(10.0))
-            .mb(px(10.0))
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .border_1()
-            .border_color(Hsla {
-                a: 0.20,
-                ..colors.border
-            })
-            .bg(colors.surface)
-            .track_focus(&self.preview_3d_focus_handle)
-            .overflow_hidden()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.preview_3d_focus_handle.focus(window, cx);
-                    this.cancel_pointer_captures("preview_3d mouse down", cx);
-                    this.preview_3d_begin_drag(Preview3dDragMode::RotateModel, event.position, cx);
+    /// Both sides of an import comparison manipulate one camera. Use the
+    /// same capture/release paths for source and output, including release
+    /// outside the view and an interrupted right-button orbit.
+    pub(super) fn preview_pointer_surface(&self, colors: &ThemeColors, cx: &Context<Self>) -> Div {
+        let mut canvas = div().flex_1().w_full().min_w(px(0.)).min_h(px(0.))
+            .overflow_hidden().bg(colors.surface);
+        for (button, mode) in [
+            (MouseButton::Left, Preview3dDragMode::RotateModel),
+            (MouseButton::Right, Preview3dDragMode::OrbitCamera),
+        ] {
+            let release = |this: &mut Self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if this.release_preview_3d_pointer_capture("preview pointer release", cx) {
                     cx.stop_propagation();
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                }
+            };
+            canvas = canvas
+                .on_mouse_down(button, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     this.preview_3d_focus_handle.focus(window, cx);
-                    this.cancel_pointer_captures("preview_3d right mouse down", cx);
-                    this.preview_3d_begin_drag(Preview3dDragMode::OrbitCamera, event.position, cx);
+                    this.cancel_pointer_captures("preview pointer down", cx);
+                    this.preview_3d_begin_drag(mode, event.position, cx);
                     cx.stop_propagation();
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
-                    if this.release_preview_3d_pointer_capture("preview_3d mouse up", cx) {
-                        cx.stop_propagation();
-                    }
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
-                    if this.release_preview_3d_pointer_capture("preview_3d right mouse up", cx) {
-                        cx.stop_propagation();
-                    }
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
-                    if this.release_preview_3d_pointer_capture("preview_3d mouse up out", cx) {
-                        cx.stop_propagation();
-                    }
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Right,
-                cx.listener(|this, _event: &MouseUpEvent, _window, cx| {
-                    if this.release_preview_3d_pointer_capture("preview_3d right mouse up out", cx)
-                    {
-                        cx.stop_propagation();
-                    }
-                }),
-            )
+                }))
+                .on_mouse_up(button, cx.listener(release))
+                .on_mouse_up_out(button, cx.listener(release));
+        }
+        canvas
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
                 if event.pressed_button.is_none() {
                     this.release_preview_3d_pointer_capture(
@@ -267,6 +205,18 @@ impl View {
                 this.preview_3d_zoom_by(factor, cx);
                 cx.stop_propagation();
             }))
+    }
+
+    pub(super) fn render_preview_3d_canvas(
+        &self,
+        colors: &ThemeColors,
+        mesh: Option<Arc<Preview3dMesh>>,
+        camera: Preview3dCamera,
+        model_rotation: Preview3dModelRotation,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut panel = self.preview_pointer_surface(colors, cx)
+            .track_focus(&self.preview_3d_focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
                 if is_preview_3d_navigation_key(key) {
@@ -322,6 +272,8 @@ impl View {
                     tracing::error!(%error, "failed to configure map preview scene view");
                 }
             }
+        } else {
+            panel = panel.child(preview_placeholder(colors, self.preview_3d_empty_label()));
         }
 
         panel
@@ -366,7 +318,9 @@ fn preview_3d_world_frame(
 
     Preview3dWorldFrame {
         center: [center_x, center_y, center_z],
-        fit_scale: if import_preview { 2.12 } else { 1.48 } / fitted_span,
+        // Leave room for perspective and the bottom corners of a rotated
+        // model. This changes camera framing only, never mesh density or LOD.
+        fit_scale: if import_preview { 1.68 } else { 1.48 } / fitted_span,
     }
 }
 

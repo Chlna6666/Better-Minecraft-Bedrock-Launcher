@@ -65,12 +65,14 @@ pub(super) fn draw_grid_lines(
     bounds: Bounds<Pixels>,
     viewport: MapViewport,
     layout: RenderLayout,
+    block_bounds: (i32, i32, i32, i32),
     step: i32,
+    skip_multiple: Option<i32>,
     color: Hsla,
     width: Pixels,
     window: &mut Window,
 ) {
-    let (min_x, min_z, max_x, max_z) = block_bounds(viewport, layout);
+    let (min_x, min_z, max_x, max_z) = block_bounds;
     let step = step.max(1);
     let start_x = min_x.div_euclid(step).saturating_mul(step);
     let end_x = max_x.saturating_add(step);
@@ -79,9 +81,11 @@ pub(super) fn draw_grid_lines(
     let mut builder = PathBuilder::stroke(width);
     let mut x = start_x;
     while x <= end_x {
-        let screen_x = block_screen_x(bounds, viewport, layout, x).floor();
-        builder.move_to(point(px(screen_x), bounds.top()));
-        builder.line_to(point(px(screen_x), bounds.bottom()));
+        if skip_multiple.is_none_or(|coarse| x % coarse != 0) {
+            let screen_x = block_screen_x(bounds, viewport, layout, x).floor();
+            builder.move_to(point(px(screen_x), bounds.top()));
+            builder.line_to(point(px(screen_x), bounds.bottom()));
+        }
         x = x.saturating_add(step);
         if x == i32::MAX {
             break;
@@ -89,9 +93,11 @@ pub(super) fn draw_grid_lines(
     }
     let mut z = start_z;
     while z <= end_z {
-        let screen_y = block_screen_y(bounds, viewport, layout, z).floor();
-        builder.move_to(point(bounds.left(), px(screen_y)));
-        builder.line_to(point(bounds.right(), px(screen_y)));
+        if skip_multiple.is_none_or(|coarse| z % coarse != 0) {
+            let screen_y = block_screen_y(bounds, viewport, layout, z).floor();
+            builder.move_to(point(bounds.left(), px(screen_y)));
+            builder.line_to(point(bounds.right(), px(screen_y)));
+        }
         z = z.saturating_add(step);
         if z == i32::MAX {
             break;
@@ -355,6 +361,7 @@ pub(super) const fn tile_paint_sort_key(coord: (i32, i32)) -> (i32, i32) {
     (coord.1, coord.0)
 }
 
+#[cfg(test)]
 pub(super) fn paint_order_tiles(bounds: TileBounds) -> Vec<(i32, i32)> {
     if bounds.min_x > bounds.max_x || bounds.min_z > bounds.max_z {
         return Vec::new();
@@ -657,7 +664,7 @@ pub(super) fn collect_circular_tile_coords(
         return coords;
     }
     let radius_squared = i64::from(radius.max(0)).saturating_mul(i64::from(radius.max(0)));
-    let mut coords = Vec::new();
+    let mut coords = Vec::with_capacity(tile_bounds_count(expanded));
     for ring in 0..=max_tile_ring(expanded, center) {
         if ring == 0 {
             push_tile_if_selected(
@@ -784,65 +791,27 @@ fn push_ring_clockwise_tiles(
     radius: i32,
     radius_squared: i64,
 ) {
-    for offset_x in 0..=ring {
-        push_ring_coordinate(
-            coords,
-            center,
-            offset_x,
-            -ring,
-            visible,
-            expanded,
-            radius,
-            radius_squared,
-        );
+    let mut visit = |dx, dz| {
+        push_ring_coordinate(coords, center, dx, dz, visible, expanded, radius, radius_squared);
+    };
+    let min_x = expanded.min_x.saturating_sub(center.0);
+    let max_x = expanded.max_x.saturating_sub(center.0);
+    let min_z = expanded.min_z.saturating_sub(center.1);
+    let max_z = expanded.max_z.saturating_sub(center.1);
+    if min_z <= -ring {
+        for x in 0..=ring.min(max_x) { visit(x, -ring); }
     }
-    for offset_z in (-ring + 1)..=ring {
-        push_ring_coordinate(
-            coords,
-            center,
-            ring,
-            offset_z,
-            visible,
-            expanded,
-            radius,
-            radius_squared,
-        );
+    if max_x >= ring {
+        for z in (1 - ring).max(min_z)..=ring.min(max_z) { visit(ring, z); }
     }
-    for offset_x in (-ring..ring).rev() {
-        push_ring_coordinate(
-            coords,
-            center,
-            offset_x,
-            ring,
-            visible,
-            expanded,
-            radius,
-            radius_squared,
-        );
+    if max_z >= ring {
+        for x in ((-ring).max(min_x)..=(ring - 1).min(max_x)).rev() { visit(x, ring); }
     }
-    for offset_z in (-ring + 1..ring).rev() {
-        push_ring_coordinate(
-            coords,
-            center,
-            -ring,
-            offset_z,
-            visible,
-            expanded,
-            radius,
-            radius_squared,
-        );
+    if min_x <= -ring {
+        for z in ((-ring).max(min_z)..=(ring - 1).min(max_z)).rev() { visit(-ring, z); }
     }
-    for offset_x in -ring..0 {
-        push_ring_coordinate(
-            coords,
-            center,
-            offset_x,
-            -ring,
-            visible,
-            expanded,
-            radius,
-            radius_squared,
-        );
+    if min_z <= -ring {
+        for x in ((1 - ring).max(min_x)..0).rev() { visit(x, -ring); }
     }
 }
 

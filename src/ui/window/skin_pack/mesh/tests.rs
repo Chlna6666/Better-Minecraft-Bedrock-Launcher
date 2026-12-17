@@ -367,7 +367,9 @@ fn skin_view_changes_reuse_scene_and_renderer_identity() -> Result<(), String> {
         None,
         None,
         Vec::new(),
+        Vec::new(),
         VANILLA_PREVIEW_FRONT_YAW,
+        false,
     )?;
     let base = skin_preview_scene_view(&meshes, 0.0, 0.0, 1.0, Duration::ZERO)?;
     let rotated = skin_preview_scene_view(&meshes, 0.4, -0.2, 1.0, Duration::ZERO)?;

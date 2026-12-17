@@ -8,7 +8,7 @@ use crate::ui::components::markdown::{
 use crate::ui::components::modal;
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::update::UpdateState;
-use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
+use crate::ui::theme::ThemeColors;
 use crate::utils::format_bytes::{format, per_second};
 use crate::utils::updater::ReleaseSummary;
 use gpui::AnimationExt;
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 const UPDATE_MODAL_MARGIN_PX: f32 = 40.0;
 const UPDATE_MODAL_MIN_WIDTH_PX: f32 = 340.0;
-const UPDATE_MODAL_MAX_WIDTH_PX: f32 = 520.0;
+const UPDATE_MODAL_MAX_WIDTH_PX: f32 = 472.0;
 const UPDATE_MODAL_MIN_HEIGHT_PX: f32 = 300.0;
 const UPDATE_INFO_MAX_HEIGHT_PX: f32 = 560.0;
 const UPDATE_DOWNLOAD_MAX_HEIGHT_PX: f32 = 240.0;
@@ -154,6 +154,14 @@ fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
     }
 }
 
+pub(crate) fn dismiss_if_idle(cx: &mut App) {
+    cx.update_global(|state: &mut UpdateState, _| {
+        if !state.downloading {
+            state.set_show_modal(false, Instant::now());
+        }
+    });
+}
+
 pub fn render_modal(
     release: ReleaseSummary,
     markdown_view: Option<Entity<UpdateMarkdownView>>,
@@ -180,12 +188,7 @@ pub fn render_modal(
         .asset_size
         .map(format)
         .unwrap_or_else(|| t!("UpdateModal.size.unknown").to_string());
-    let colors = lerp_theme_colors(
-        &LightColors::theme(),
-        &DarkColors::theme(),
-        theme_factor,
-        accent_override,
-    );
+    let colors = crate::ui::theme::ThemeColors::new(theme_factor, accent_override);
     let panel_edge_color = if theme_factor > 0.5 {
         Hsla {
             h: colors.bg.h,
@@ -206,8 +209,8 @@ pub fn render_modal(
     } else {
         (
             t!("common.release"),
-            colors.badge_stable_bg,
-            colors.badge_stable_text,
+            colors.accent_wash,
+            colors.accent_text,
         )
     };
 
@@ -256,10 +259,8 @@ pub fn render_modal(
                 .max(UPDATE_MODAL_MIN_HEIGHT_PX.min(available_card_h / px(1.0))),
         )
     };
-    let overlay_bg = hsla(0., 0., 0.08, 0.32);
     let asset_url = release.asset_url.clone();
     let asset_name = release.asset_name.clone();
-    let card_bg = colors.bg;
 
     // ========== Header 区域 ==========
     let header = div()
@@ -307,7 +308,8 @@ pub fn render_modal(
         )
         .child(
             // 关闭按钮
-            div()
+            div().id("update-close")
+                .bg(colors.surface)
                 .w(px(28.))
                 .h(px(28.))
                 .rounded_full()
@@ -319,9 +321,11 @@ pub fn render_modal(
                     this.opacity(0.35).cursor(CursorStyle::OperationNotAllowed)
                 })
                 .when(!downloading, |this| {
-                    this.cursor_pointer()
-                        .hover(|s| s.bg(colors.surface).text_color(colors.text_primary))
-                        .on_mouse_down(MouseButton::Left, |_, _window, cx| {
+                    this.tab_index(0)
+                        .focus_visible(|style| style.bg(colors.surface_hover))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(colors.surface_hover).text_color(colors.text_primary))
+                        .on_click(|_, _window, cx| {
                             let now = Instant::now();
                             cx.update_global(|u: &mut UpdateState, _cx| {
                                 u.set_show_modal(false, now);
@@ -394,6 +398,8 @@ pub fn render_modal(
 
         let cancel_btn = div()
             .id("update-cancel")
+            .tab_index(0)
+            .focus_visible(|style| style.underline())
             .px(px(16.))
             .py(px(7.))
             .rounded(px(crate::ui::theme::tokens::radius::SM))
@@ -410,7 +416,7 @@ pub fn render_modal(
                     .border_color(with_alpha(colors.danger, 0.25))
             })
             .active(|this| this.scale(crate::ui::theme::tokens::motion::PRESS_SCALE))
-            .on_mouse_down(MouseButton::Left, {
+            .on_click({
                 let id = task_id.clone();
                 move |_, _window, cx| {
                     if let Some(id) = id.clone() {
@@ -590,7 +596,7 @@ pub fn render_modal(
             .text_color(colors.accent)
             .hover(|this| this.text_color(colors.accent_hover));
         if let Some(url) = asset_url.clone() {
-            el = el.on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+            el = el.tab_index(0).focus_visible(|style| style.underline()).on_click(move |_, _window, cx| {
                 cx.open_url(&url);
             });
         } else {
@@ -608,6 +614,8 @@ pub fn render_modal(
 
     let later = div()
         .id("update-later")
+        .tab_index(0)
+        .focus_visible(|style| style.underline())
         .px(px(16.))
         .py(px(7.))
         .rounded(px(crate::ui::theme::tokens::radius::SM))
@@ -616,7 +624,7 @@ pub fn render_modal(
         .font_weight(FontWeight::MEDIUM)
         .text_color(colors.text_secondary)
         .hover(|this| this.bg(colors.surface).text_color(colors.text_primary))
-        .on_mouse_down(MouseButton::Left, |_, _window, cx| {
+        .on_click(|_, _window, cx| {
             let now = Instant::now();
             cx.update_global(|u: &mut UpdateState, _cx| {
                 u.set_show_modal(false, now);
@@ -639,7 +647,7 @@ pub fn render_modal(
             .active(|this| this.scale(crate::ui::theme::tokens::motion::PRESS_SCALE));
         if let Some(url) = asset_url.clone() {
             let filename_hint = asset_name.clone();
-            el = el.on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+            el = el.tab_index(0).focus_visible(|style| style.underline()).on_click(move |_, _window, cx| {
                 let url = url.clone();
                 let filename_hint = filename_hint.clone();
                 let task_id = format!("update-task-{}", uuid::Uuid::new_v4().to_string());
@@ -764,27 +772,11 @@ pub fn render_modal(
         .child(actions);
 
     // ========== 弹窗卡片主体 ==========
-    let card = div()
+    let card = crate::ui::components::dialog::container(&colors, card_w)
         .w(card_w)
         .h(card_h)
-        .flex()
-        .flex_col()
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .overflow_hidden()
+        .max_h_full()
         .occlude()
-        .bg(card_bg)
-        .shadow(vec![BoxShadow {
-            color: Hsla {
-                h: 0.,
-                s: 0.,
-                l: 0.,
-                a: 0.16,
-            },
-            blur_radius: px(24.),
-            spread_radius: px(0.),
-            offset: point(px(0.), px(12.)),
-        }])
-        .border_1()
         .border_color(panel_edge_color)
         .child(
             div()
@@ -811,9 +803,89 @@ pub fn render_modal(
 
     modal::retained_layer(
         card_shell,
-        overlay_bg,
+        colors.backdrop,
         modal_visible,
         "update-modal-motion",
         modal_duration,
     )
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+    use std::time::Duration;
+
+    struct UpdateDialogProbe {
+        trigger: FocusHandle,
+    }
+
+    impl Render for UpdateDialogProbe {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let metrics = window.viewport_size();
+            let state = cx.global::<UpdateState>();
+            let visible = state.modal_visible;
+            let body = if visible {
+                render_modal(
+                    ReleaseSummary {
+                        tag: "v0.0.0-test".into(), name: None, prerelease: false,
+                        published_at: None, asset_name: None, asset_url: None,
+                        asset_size: None, body: None,
+                    },
+                    None, ScrollHandle::new(), metrics.width, metrics.height, true,
+                    state.downloading, None, None, None, 0., Duration::ZERO, None,
+                    cx.global::<I18n>(),
+                ).into_any_element()
+            } else {
+                div().into_any_element()
+            };
+            div().size_full()
+                .child(div().track_focus(&self.trigger).child("Update"))
+                .child(modal::retained_dialog_keyboard(
+                    body, "update-test", visible, dismiss_if_idle, window, cx,
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn update_dialog_keyboard_preserves_active_download_and_restores_focus(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(I18n::new());
+            cx.set_global(UpdateState::default());
+        });
+        let (view, visual) = cx.add_window_view(|_, cx| {
+            cx.observe_global::<UpdateState>(|_, cx| cx.notify()).detach();
+            UpdateDialogProbe { trigger: cx.focus_handle().tab_stop(true) }
+        });
+        let trigger = view.read_with(visual, |view, _| view.trigger.clone());
+        visual.update(|window, cx| {
+            window.focus(&trigger, cx);
+            cx.update_global(|state: &mut UpdateState, _| {
+                state.set_show_modal(true, Instant::now());
+                state.downloading = true;
+                state.task_id = Some("test-task-never-started".to_owned());
+            });
+        });
+        visual.run_until_parked();
+        for key in ["tab", "tab", "shift-tab"] {
+            visual.simulate_keystrokes(key);
+            visual.update(|window, cx| {
+                assert!(window.focused(cx).is_some());
+                assert!(!trigger.is_focused(window), "focus escaped via {key}");
+            });
+        }
+        visual.simulate_keystrokes("escape");
+        visual.update(|window, cx| {
+            let state = cx.global::<UpdateState>();
+            assert!(state.modal_visible && state.downloading);
+            assert_eq!(state.task_id.as_deref(), Some("test-task-never-started"));
+            assert!(!trigger.is_focused(window));
+            cx.update_global(|state: &mut UpdateState, _| state.downloading = false);
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("escape");
+        visual.update(|window, cx| {
+            assert!(!cx.global::<UpdateState>().modal_visible);
+            assert!(trigger.is_focused(window), "focus did not return");
+        });
+    }
 }

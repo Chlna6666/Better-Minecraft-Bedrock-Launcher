@@ -7,7 +7,6 @@ use crate::core::levilamina::{
     LeviLaminaInstallStage, start_mod_update,
     updates::{self, CheckProgress, ModUpdate, UpdateReport},
 };
-use crate::ui::components::tooltip::Tooltip;
 mod dialog;
 
 pub(super) use dialog::render;
@@ -52,7 +51,7 @@ pub(super) enum UpdateDialog {
 impl ManagePageView {
     fn open_mod_updates(&mut self, cx: &mut Context<Self>) {
         let state = cx.global::<ManagePageState>();
-        let Some(version) = self.selected_version(state).filter(|version| {
+        let Some(version) = state.selected().filter(|version| {
             state.tab == ManageTab::Mod && !self.mod_update_instances.contains(&version.path)
         }) else {
             return;
@@ -104,7 +103,7 @@ impl ManagePageView {
             return;
         };
         let state = cx.global::<ManagePageState>();
-        let Some(version) = self.selected_version(state).filter(|version| {
+        let Some(version) = state.selected().filter(|version| {
             &version.path == path
                 && state.tab == ManageTab::Mod
                 && state.selected_instance_revision() == self.last_selected_instance_revision
@@ -234,29 +233,24 @@ pub(super) fn toolbar_button(
     busy: bool,
     cx: &mut Context<ManagePageView>,
 ) -> AnyElement {
-    let (icon, label) = match cx.global::<UpdateChecks>().phase(path) {
-        _ if busy => (
-            lucide_gpui::icon!(loader_circle),
-            t!("LeviLaminaMods.installing"),
-        ),
-        Some(CheckPhase::Checking) => (
-            lucide_gpui::icon!(loader_circle),
-            t!("LeviLaminaUpdates.view_progress"),
-        ),
-        Some(CheckPhase::Result) => (
-            lucide_gpui::icon!(list_checks),
-            t!("LeviLaminaUpdates.view_result"),
-        ),
-        None => (
-            lucide_gpui::icon!(refresh_cw),
-            t!("LeviLaminaUpdates.check"),
-        ),
+    let label = match cx.global::<UpdateChecks>().phase(path) {
+        _ if busy => t!("LeviLaminaMods.installing"),
+        Some(CheckPhase::Checking) => t!("LeviLaminaUpdates.view_progress"),
+        Some(CheckPhase::Result) => t!("LeviLaminaUpdates.view_result"),
+        None => t!("LeviLaminaUpdates.check"),
     };
-    let button = toolbar_glyph_button("manage-check-mod-updates", icon, colors)
-        .flex_none()
+    let button = crate::ui::components::button::command(colors, "manage-check-mod-updates", false)
+        .child(crate::ui::components::icon::themed_icon(
+            lucide_gpui::icon!(refresh_cw),
+            15.,
+            colors.text_primary,
+        ))
+        .child(label)
+        .h(px(36.))
+        .px(px(10.))
         .when(busy, |button| button.opacity(0.55).cursor_default())
         .when(!busy, |button| {
             button.on_click(cx.listener(|this, _, _, cx| this.open_mod_updates(cx)))
         });
-    Tooltip::new(label).attach(button).into_any_element()
+    button.into_any_element()
 }

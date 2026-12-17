@@ -792,12 +792,36 @@ fn install_from_package(package_path: &Path, plugins_dir: &Path) -> Result<Plugi
 }
 
 pub(super) fn install_package(package_path: &Path, plugins_dir: &Path) -> Result<PluginManifest> {
+    install_reviewed_package(package_path, plugins_dir, None)
+}
+
+pub(super) fn install_reviewed_package(package_path: &Path, plugins_dir: &Path, expected_sha256: Option<&str>) -> Result<PluginManifest> {
     if !is_plugin_package_path(package_path) {
         bail!("plugin package must use .{PLUGIN_PACKAGE_EXTENSION} extension");
     }
 
-    let package_file = fs::File::open(package_path)
+    let mut package_file = fs::File::open(package_path)
         .with_context(|| format!("open plugin package {}", package_path.display()))?;
+    if let Some(expected) = expected_sha256 {
+        // Review and installation must use the same archive, not just the same pathname.
+        // Check the same open file that ZipArchive will read, with a bounded stream.
+        use sha2::{Digest, Sha256};
+        const MAX_VERIFIED_PACKAGE: u64 = 256 * 1024 * 1024;
+        let mut digest = Sha256::new();
+        let mut bounded = (&mut package_file).take(MAX_VERIFIED_PACKAGE + 1);
+        let mut bytes = 0;
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let read = bounded.read(&mut buffer)?;
+            if read == 0 { break; }
+            digest.update(&buffer[..read]);
+            bytes += read as u64;
+        }
+        if bytes > MAX_VERIFIED_PACKAGE || hex::encode(digest.finalize()) != expected {
+            bail!("plugin package changed after permission review; reopen the review and retry");
+        }
+        package_file.rewind()?;
+    }
     let mut archive = zip::ZipArchive::new(package_file)
         .with_context(|| format!("read plugin package {}", package_path.display()))?;
     let manifest_text = read_package_entry_to_string(&mut archive, PLUGIN_MANIFEST_FILE)
@@ -1317,12 +1341,22 @@ fn read_package_entry_to_string<R: Read + Seek>(
     String::from_utf8(bytes).with_context(|| format!("plugin package entry {name} is not utf-8"))
 }
 
-pub(super) fn read_package_readme(
+pub(crate) fn inspect_catalog_package(path: &Path, id: &str, version: &str) -> Result<PluginManifest> {
+    let mut archive = zip::ZipArchive::new(fs::File::open(path)?)?;
+    let text = read_package_text(&mut archive, PLUGIN_MANIFEST_FILE, 64 * 1024)?;
+    let manifest = PluginManifest::parse(path, &text)?;
+    if manifest.id != id || manifest.version != version {
+        bail!("plugin package identity or version does not match the catalog");
+    }
+    Ok(manifest)
+}
+
+pub(super) fn read_catalog_project(
     path: &Path,
     id: &str,
     version: &str,
     locale: &str,
-) -> Result<Option<String>> {
+) -> Result<(PluginManifest, Option<String>)> {
     let mut archive = zip::ZipArchive::new(fs::File::open(path)?)?;
     let manifest = read_package_text(&mut archive, PLUGIN_MANIFEST_FILE, 64 * 1024)?;
     let manifest = PluginManifest::parse(path, &manifest)?;
@@ -1335,7 +1369,8 @@ pub(super) fn read_package_readme(
             .any(|name| name.is_ok_and(|name| name == "README.md"))
             .then_some("README.md")
     });
-    entry.map(|entry| read_package_text(&mut archive, entry, 256 * 1024)).transpose()
+    let readme = entry.map(|entry| read_package_text(&mut archive, entry, 256 * 1024)).transpose()?;
+    Ok((manifest, readme))
 }
 
 fn read_package_text<R: Read + Seek>(
@@ -2291,7 +2326,7 @@ game_versions = ["1.26.60"]
         let wasm = b"fixture";
         write_test_package_with_resources(&path, &test_manifest("1.0.0", &sha256_hex(wasm)), wasm);
 
-        let read = |version, locale| read_package_readme(&path, "bmcbl-essentials", version, locale);
+        let read = |version, locale| read_catalog_project(&path, "bmcbl-essentials", version, locale).map(|(_, readme)| readme);
         assert_eq!(read("1.0.0", "zh-CN").unwrap().as_deref(), Some("# Essentials CN\n"));
         assert_eq!(read("1.0.0", "en-US").unwrap().as_deref(), Some("# Essentials\n"));
         assert!(read("2.0.0", "en-US").is_err());

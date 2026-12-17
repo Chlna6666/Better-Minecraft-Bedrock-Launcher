@@ -9,7 +9,7 @@ static URL: Lazy<Regex> = Lazy::new(|| {
 });
 static SECRET: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r#"(?i)\b(?:authorization|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|password|passwd|secret|client[_-]?secret|api[_-]?key|apikey|cookie|session[_-]?key|xsts|xuid|uhs|user[_-]?id|username|gamertag|display_name|world_root|target_exe_path)\b["']?\s*[:=]\s*(?:Some\([^)\r\n]*\)|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]]+)"#,
+        r#"(?i)\b(?:authorization|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|password|passwd|secret|client[_-]?secret|api[_-]?key|apikey|cookie|session[_-]?key|xsts|(?:xbox[_-]?)?(?:xuid|uhs|gamertag)|user[_-]?id|username|display_name|world_root|target_exe_path)\b["']?\s*[:=]\s*(?:Some\([^)\r\n]*\)|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]]+)"#,
     ).expect("valid secret-field regex")
 });
 static BEARER: Lazy<Regex> = Lazy::new(|| {
@@ -89,6 +89,16 @@ mod tests {
         for value in ["eyJ0eXAi", "private phrase", "secret-value", "private user world"] {
             assert!(!output.contains(value), "{output}");
         }
+    }
+
+    #[test]
+    fn redacts_structured_xbox_identity_fields() {
+        let input = r#"xbox_gamertag="Private Test Name" xbox_xuid=123456789012345 xbox_uhs=fixture-hash system_signed_in=true"#;
+        let output = redact_log_text(input);
+        assert!(!output.contains("Private Test Name"));
+        assert!(!output.contains("123456789012345"));
+        assert!(!output.contains("fixture-hash"));
+        assert!(output.contains("system_signed_in=true"));
     }
 
     #[test]

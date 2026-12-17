@@ -1,198 +1,252 @@
 use super::*;
-use std::time::Duration;
+use crate::ui::components::{dialog, modal};
+use std::{rc::Rc, time::Duration};
 
-pub(super) fn body(state: &RenderState, colors: &ThemeColors) -> AnyElement {
-    let body = match state.snapshot.phase {
-        AuthPhase::SignedIn | AuthPhase::SignedOut => add_account(state, colors),
-        AuthPhase::WaitingForUser => device_code(state, colors),
-        AuthPhase::Error => error(state, colors),
-        _ => busy(state, colors),
+pub(super) fn overlay(state: &RenderState, c: &ThemeColors) -> AnyElement {
+    let phase = state.snapshot.phase;
+    let finish = phase == AuthPhase::SignedIn;
+    let has_link = phase == AuthPhase::WaitingForUser
+        && state
+            .snapshot
+            .verification_url
+            .as_ref()
+            .is_some_and(|url| !url.is_empty());
+    let actions = c.system_actions();
+    let handle = modal::DismissHandle::default();
+    let close = handle.clone();
+    let cancel = handle.clone();
+    let dismiss = Rc::new(move |cx: &mut App| {
+        if cx.global::<BedrockAuthState>().snapshot.phase == AuthPhase::SignedIn {
+            Action::FinishLogin.run(false, cx);
+        } else {
+            Action::CancelLogin.run(false, cx);
+        }
+    });
+    let content = match phase {
+        AuthPhase::WaitingForUser => device_code(state, c),
+        AuthPhase::Error => div()
+            .p(px(16.))
+            .rounded(px(12.))
+            .bg(c.danger.opacity(0.08))
+            .text_size(px(13.))
+            .text_color(c.danger)
+            .child(
+                state
+                    .snapshot
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| t!("Auth.login_error").to_string()),
+            )
+            .into_any_element(),
+        AuthPhase::SignedIn => success(state, c),
+        _ => busy(state, c),
     };
-    div().mt(px(16.)).child(body).into_any_element()
-}
-
-fn add_account(state: &RenderState, colors: &ThemeColors) -> AnyElement {
-    button(
-        "add-xbox-account",
-        Action::Login,
-        state,
-        colors,
-        state.interactive(),
-        0.45,
-    )
-    .w_full()
-    .h(px(40.))
-    .bg(colors.accent.opacity(0.08))
-    .text_color(colors.accent)
-    .font_weight(FontWeight::SEMIBOLD)
-    .child(icon(lucide_gpui::icon!(user_plus), colors.accent, 16.))
-    .child(if state.snapshot.accounts.is_empty() {
-        t!("Auth.login_with_microsoft")
-    } else {
-        t!("Auth.add_microsoft_account")
-    })
-    .into_any_element()
-}
-
-fn device_code(state: &RenderState, colors: &ThemeColors) -> AnyElement {
-    let has_code = state
-        .snapshot
-        .user_code
-        .as_ref()
-        .is_some_and(|code| !code.is_empty());
-    let has_link = state
-        .snapshot
-        .verification_url
-        .as_ref()
-        .is_some_and(|url| !url.is_empty());
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .when(state.snapshot.profile.is_some(), |body| {
-            body.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(colors.text_secondary)
-                    .child(t!("Auth.waiting_confirmation_hint")),
+    let left = div()
+        .flex_1()
+        .min_w(px(0.))
+        .when(phase == AuthPhase::WaitingForUser, |view| {
+            view.child(
+                button(
+                    "copy-xbox-login-link",
+                    Action::CopyLink,
+                    state,
+                    c,
+                    has_link,
+                    0.45,
+                )
+                .h(px(34.))
+                .px(px(2.))
+                .gap(px(5.))
+                .text_color(actions.accent_text)
+                .child(icon(
+                    if state.copied == Some("link") {
+                        lucide_gpui::icon!(check)
+                    } else {
+                        lucide_gpui::icon!(link)
+                    },
+                    actions.accent_text,
+                    15.,
+                ))
+                .child(t!("Auth.device_dialog_copy_link")),
+            )
+        });
+    let exit = crate::ui::components::button::command(&actions, "xbox-login-close", finish)
+        .min_w(px(76.))
+        .h(px(34.))
+        .border_color(transparent_black())
+        .child(if finish {
+            t!("Auth.device_dialog_done")
+        } else {
+            t!("common.cancel")
+        })
+        .on_click(move |_, _, cx| cancel.dismiss(cx));
+    let right = h_stack()
+        .items_center()
+        .gap(px(12.))
+        .child(exit)
+        .when(phase == AuthPhase::WaitingForUser, |view| {
+            view.child(
+                actions::button_with_hover(
+                    "open-xbox-login",
+                    Action::OpenLink,
+                    state,
+                    &actions,
+                    has_link,
+                    0.45,
+                    Some(actions.accent_hover),
+                )
+                .rounded(px(10.))
+                .px(px(14.))
+                .h(px(34.))
+                .bg(actions.accent)
+                .text_color(actions.btn_primary_text)
+                .child(icon(
+                    lucide_gpui::icon!(arrow_up_right),
+                    actions.btn_primary_text,
+                    15.,
+                ))
+                .child(t!("Auth.device_dialog_open")),
             )
         })
+        .when(phase == AuthPhase::Error, |view| {
+            view.child(
+                actions::button_with_hover(
+                    "retry-xbox-login",
+                    Action::Login,
+                    state,
+                    &actions,
+                    true,
+                    0.45,
+                    Some(actions.accent_hover),
+                )
+                .px(px(14.))
+                .h(px(34.))
+                .bg(actions.accent)
+                .text_color(actions.btn_primary_text)
+                .child(t!("Auth.retry_login")),
+            )
+        });
+    let panel = dialog::container(c, px(472.))
+        .child(dialog::title_bar(
+            c,
+            if finish {
+                t!("Auth.device_dialog_success")
+            } else {
+                t!("Auth.device_dialog_title")
+            },
+            move |cx| close.dismiss(cx),
+        ))
+        .child(div().px(px(24.)).pt(px(7.)).pb(px(18.)).child(content))
+        .child(dialog::actions(c, left, right));
+    modal::dismissible_layer(
+        panel,
+        c.backdrop,
+        dismiss,
+        modal::DismissOptions::default().with_handle(handle),
+    )
+}
+
+fn device_code(state: &RenderState, c: &ThemeColors) -> AnyElement {
+    let code = state.snapshot.user_code.clone().unwrap_or_default();
+    let has_code = !code.is_empty();
+    let status = match state.copied {
+        Some("code") => t!("Auth.device_dialog_code_copied"),
+        Some("link") => t!("Auth.device_dialog_link_copied"),
+        _ => t!("Auth.device_dialog_waiting"),
+    };
+    v_stack()
+        .gap(px(18.))
         .child(
-            div()
-                .h(px(48.))
-                .px(px(12.))
-                .rounded(px(10.))
-                .border_1()
-                .border_color(colors.border)
-                .bg(colors.text_primary.opacity(0.035))
-                .flex()
+            v_stack()
                 .items_center()
-                .justify_between()
+                .gap(px(16.))
+                .text_size(px(13.))
+                .text_color(c.text_secondary)
+                .child(t!("Auth.device_dialog_hint"))
                 .child(
-                    div()
-                        .font_family("monospace")
-                        .text_size(px(18.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(state.snapshot.user_code.clone().unwrap_or_default()),
+                    h_stack()
+                        .gap(px(10.))
+                        .items_center()
+                        .child(
+                            div()
+                                .font_family("monospace")
+                                .text_size(px(28.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.text_primary)
+                                .child(code),
+                        )
+                        .child(
+                            button(
+                                "copy-xbox-device-code",
+                                Action::CopyCode,
+                                state,
+                                c,
+                                has_code,
+                                0.45,
+                            )
+                            .size(px(34.))
+                            .rounded_full()
+                            .child(icon(
+                                if state.copied == Some("code") {
+                                    lucide_gpui::icon!(check)
+                                } else {
+                                    lucide_gpui::icon!(copy)
+                                },
+                                c.text_muted,
+                                16.,
+                            )),
+                        ),
                 )
                 .child(
-                    button(
-                        "copy-xbox-device-code",
-                        Action::CopyCode,
-                        state,
-                        colors,
-                        state.open && has_code,
-                        0.45,
-                    )
-                    .size(px(34.))
-                    .child(icon(
-                        if state.copied == Some("code") {
-                            lucide_gpui::icon!(check)
-                        } else {
-                            lucide_gpui::icon!(copy)
-                        },
-                        colors.accent,
-                        16.,
-                    )),
+                    h_stack()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(icon(lucide_gpui::icon!(clock_3), c.text_muted, 15.))
+                        .child(status),
                 ),
         )
-        .child(
-            button(
-                "open-xbox-login",
-                Action::OpenLink,
-                state,
-                colors,
-                state.open && has_link,
-                0.45,
-            )
-            .h(px(40.))
-            .bg(colors.accent.opacity(0.12))
-            .child(icon(lucide_gpui::icon!(external_link), colors.accent, 16.))
-            .child(t!("Auth.open_login_page")),
-        )
-        .child(
-            button(
-                "copy-xbox-login-link",
-                Action::CopyLink,
-                state,
-                colors,
-                state.open && has_link,
-                0.45,
-            )
-            .h(px(38.))
-            .border_1()
-            .border_color(colors.border)
-            .child(icon(
-                if state.copied == Some("link") {
-                    lucide_gpui::icon!(check)
-                } else {
-                    lucide_gpui::icon!(link)
-                },
-                colors.text_primary,
-                15.,
-            ))
-            .child(t!("Auth.copy_login_link")),
-        )
-        .child(
-            button(
-                "cancel-xbox-login",
-                Action::CancelLogin,
-                state,
-                colors,
-                state.open,
-                0.45,
-            )
-            .h(px(32.))
-            .child(t!("Auth.cancel_login")),
-        )
-        .into_any_element()
-}
-
-fn error(state: &RenderState, colors: &ThemeColors) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(12.))
         .child(
             div()
-                .p(px(12.))
-                .rounded(px(9.))
-                .bg(Hsla {
-                    a: 0.08,
-                    ..rgb(0xdc2626).into()
-                })
-                .text_size(px(12.))
-                .line_height(px(18.))
-                .text_color(rgb(0xdc2626))
-                .child(
-                    state
-                        .snapshot
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| t!("Auth.login_error").to_string()),
-                ),
+                .rounded(px(12.))
+                .bg(c.surface)
+                .p(px(16.))
+                .text_size(px(13.))
+                .text_color(c.text_secondary)
+                .child(t!("Auth.device_dialog_note")),
         )
-        .child(
-            button(
-                "retry-xbox-login",
-                Action::Retry,
-                state,
-                colors,
-                state.interactive(),
-                0.45,
-            )
-            .h(px(38.))
-            .bg(colors.accent.opacity(0.12))
-            .child(t!("Auth.retry_login")),
-        )
-        .when(!state.snapshot.accounts.is_empty(), |panel| {
-            panel.child(add_account(state, colors))
-        })
         .into_any_element()
 }
 
-fn busy(state: &RenderState, colors: &ThemeColors) -> AnyElement {
-    let spinner = icon(lucide_gpui::icon!(loader_circle), colors.accent, 16.);
+fn success(state: &RenderState, c: &ThemeColors) -> AnyElement {
+    let profile = active_profile(&state.snapshot);
+    h_stack()
+        .gap(px(12.))
+        .items_center()
+        .child(avatar(profile, c.text_primary, 48.))
+        .child(
+            v_stack()
+                .flex_1()
+                .min_w(px(0.))
+                .child(
+                    div().font_weight(FontWeight::SEMIBOLD).truncate().child(
+                        profile
+                            .map(|profile| SharedString::from(profile.gamertag.clone()))
+                            .unwrap_or_else(|| t!("Auth.xbox")),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(c.text_secondary)
+                        .child(t!("Auth.device_dialog_gamertag")),
+                ),
+        )
+        .child(icon(lucide_gpui::icon!(circle_check), c.accent_text, 21.))
+        .into_any_element()
+}
+
+pub(super) fn busy(state: &RenderState, colors: &ThemeColors) -> AnyElement {
+    let spinner = icon(lucide_gpui::icon!(loader_circle), colors.accent_text, 16.);
     let spinner = if state.reduced_motion {
         spinner.into_any_element()
     } else {
@@ -217,7 +271,7 @@ fn busy(state: &RenderState, colors: &ThemeColors) -> AnyElement {
         .justify_center()
         .gap(px(9.))
         .text_size(px(12.))
-        .text_color(colors.accent)
+        .text_color(colors.accent_text)
         .child(spinner)
         .child(status_label(&state.snapshot))
         .into_any_element()

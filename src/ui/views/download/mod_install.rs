@@ -36,6 +36,9 @@ pub(super) fn open_modal(mod_entry: LeviLaminaModEntry, prepare: bool, cx: &mut 
         state.levilauncher_detail_state = ModDetailState::Loading;
         reset_readme(state, cx);
         state.levilauncher_detail_scroll = gpui::ScrollHandle::new();
+        state.levilauncher_install_scroll = gpui::ScrollHandle::new();
+        state.levilauncher_install_from_project = false;
+        state.levilauncher_target_discovery_generation = 0;
         state.levilauncher_targets_started = prepare;
         state.levilauncher_install_target_path = None;
         state.levilauncher_install_target_version = SharedString::from("");
@@ -92,7 +95,7 @@ pub(super) fn open_modal(mod_entry: LeviLaminaModEntry, prepare: bool, cx: &mut 
 /// Discover local targets only for an explicit installation action. The
 /// project detail is already available; changing releases does not reread disk.
 pub(super) fn prepare_targets(cx: &mut App) {
-    let request = cx.update_global(|state: &mut DownloadPageState, cx| {
+    let request = cx.update_global(|state: &mut DownloadPageState, _| {
         if !state.levilauncher_modal_open
             || state.levilauncher_detail_state != ModDetailState::Ready
             || state.levilauncher_install_targets_loading
@@ -101,8 +104,10 @@ pub(super) fn prepare_targets(cx: &mut App) {
             return None;
         }
         let detail = state.levilauncher_selected_mod.clone()?;
-        reset_readme(state, cx);
-        state.levilauncher_detail_scroll = gpui::ScrollHandle::new();
+        let generation = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+        state.levilauncher_target_discovery_generation = generation;
+        state.levilauncher_install_from_project = !state.levilauncher_targets_started;
+        state.levilauncher_install_scroll = gpui::ScrollHandle::new();
         state.levilauncher_targets_started = true;
         state.levilauncher_install_targets_loading = true;
         state.levilauncher_install_targets.clear();
@@ -110,9 +115,9 @@ pub(super) fn prepare_targets(cx: &mut App) {
         state.levilauncher_install_target_version = SharedString::from("");
         state.levilauncher_selected_version = SharedString::from("");
         state.levilauncher_install_error = None;
-        Some((state.levilauncher_install_targets_request_id, detail))
+        Some((state.levilauncher_install_targets_request_id, generation, detail))
     });
-    let Some((request_id, detail)) = request else {
+    let Some((request_id, generation, detail)) = request else {
         return;
     };
     let candidates = cx.read_global(|versions: &LocalVersionsState, _| {
@@ -128,7 +133,11 @@ pub(super) fn prepare_targets(cx: &mut App) {
         });
         let result = task.await;
         cx.update_global(|state: &mut DownloadPageState, _| {
-            if !state.levilauncher_modal_open || state.levilauncher_install_targets_request_id != request_id {
+            if !state.levilauncher_modal_open
+                || !state.levilauncher_targets_started
+                || state.levilauncher_install_targets_request_id != request_id
+                || state.levilauncher_target_discovery_generation != generation
+            {
                 return;
             }
             state.levilauncher_install_targets_loading = false;
@@ -236,6 +245,7 @@ fn select_download(
                     data_location: Default::default(),
                     package: Package { source, file_name: file_name.to_string(), md5: game.md5.clone() },
                     cache_policy: CachePolicy::Reuse,
+                    keep_downloaded_package: true,
                     levilamina_version: Some(loader_version),
                     levilamina_mod: Some(LeviLaminaModInstall {
                         package_id: format!("{}#{}", entry.package_id, variant.label),
@@ -279,21 +289,40 @@ fn start_download(cx: &mut App, request: GameInstallRequest) -> Result<(), Strin
     Ok(())
 }
 
+pub(super) fn cancel_install_or_close(cx: &mut App) {
+    let state = cx.global::<DownloadPageState>();
+    if state.levilauncher_install_busy {
+        return;
+    }
+    if state.levilauncher_targets_started && state.levilauncher_install_from_project {
+        cx.update_global(|state: &mut DownloadPageState, _| reset_install_configuration(state));
+    } else {
+        dismiss_modal(cx);
+    }
+}
+
+fn reset_install_configuration(state: &mut DownloadPageState) {
+    state.levilauncher_targets_started = false;
+    state.levilauncher_install_from_project = false;
+    state.levilauncher_target_discovery_generation = 0;
+    state.levilauncher_install_scroll = gpui::ScrollHandle::new();
+    state.levilauncher_selected_version = SharedString::from("");
+    state.levilauncher_install_targets.clear();
+    state.levilauncher_install_targets_loading = false;
+    state.levilauncher_install_target_path = None;
+    state.levilauncher_install_target_version = SharedString::from("");
+    state.levilauncher_install_busy = false;
+    state.levilauncher_install_error = None;
+}
+
 pub(super) fn dismiss_modal(cx: &mut App) {
     cx.update_global(|state: &mut DownloadPageState, cx| {
         state.levilauncher_modal_open = false;
         state.levilauncher_detail_state = ModDetailState::Idle;
         reset_readme(state, cx);
-        state.levilauncher_targets_started = false;
+        reset_install_configuration(state);
         state.levilauncher_selected_mod = None;
-        state.levilauncher_selected_version = SharedString::from("");
         state.levilauncher_install_targets_request_id = 0;
-        state.levilauncher_install_targets.clear();
-        state.levilauncher_install_targets_loading = false;
-        state.levilauncher_install_target_path = None;
-        state.levilauncher_install_target_version = SharedString::from("");
-        state.levilauncher_install_busy = false;
-        state.levilauncher_install_error = None;
     });
 }
 
@@ -444,4 +473,39 @@ async fn discover_targets(
         .to_string());
     }
     Ok(targets)
+}
+
+
+#[cfg(test)]
+mod project_cancel_tests {
+    use super::*;
+
+    #[test]
+    fn undo_install_options_preserves_open_project_and_readme() {
+        let mut state = DownloadPageState::default();
+        state.levilauncher_modal_open = true;
+        state.levilauncher_detail_state = ModDetailState::Ready;
+        state.levilauncher_install_targets_request_id = 12;
+        state.levilauncher_selected_mod = Some(LeviLaminaModEntry {
+            package_id: "example/foo".into(), ..Default::default()
+        });
+        state.levilauncher_readme_file = Some("README.zh.md".into());
+        state.levilauncher_readme = ModReadmeState::Loading;
+        state.levilauncher_readme_request = 13;
+        state.levilauncher_targets_started = true;
+        state.levilauncher_install_from_project = true;
+        state.levilauncher_install_targets_loading = true;
+        state.levilauncher_target_discovery_generation = 33;
+
+        reset_install_configuration(&mut state);
+
+        assert!(state.levilauncher_modal_open);
+        assert_eq!(state.levilauncher_install_targets_request_id, 12);
+        assert_eq!(state.levilauncher_readme_request, 13);
+        assert_eq!(state.levilauncher_readme_file.as_deref(), Some("README.zh.md"));
+        assert_eq!(state.levilauncher_selected_mod.as_ref().map(|entry| entry.package_id.as_str()), Some("example/foo"));
+        assert!(!state.levilauncher_targets_started);
+        assert!(!state.levilauncher_install_targets_loading);
+        assert_eq!(state.levilauncher_target_discovery_generation, 0);
+    }
 }

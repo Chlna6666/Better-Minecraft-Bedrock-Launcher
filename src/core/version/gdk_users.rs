@@ -1,5 +1,6 @@
 // src-tauri/src/commands/gdk_users.rs
 use serde::Serialize;
+use crate::core::minecraft::player_directory::{self, RecordedXuid};
 use std::{fs, path::PathBuf};
 
 use tracing::{debug, error, warn};
@@ -10,7 +11,8 @@ pub struct GdkUser {
     pub edition: String,
     pub edition_label: String,
     pub user_folder: String,
-    pub user_id: Option<u64>,
+    pub folder_id: Option<u64>,
+    pub xuid: Option<u64>,
 }
 
 pub fn scan(edition: String) -> Result<Vec<GdkUser>, String> {
@@ -93,8 +95,14 @@ pub fn scan(edition: String) -> Result<Vec<GdkUser>, String> {
             path: path_str,
             edition: candidate_dir_name.to_string(),
             edition_label: edition_label.to_string(),
-            user_folder: user_folder_name,
-            user_id: parsed_id,
+            user_folder: user_folder_name.clone(),
+            folder_id: parsed_id,
+            xuid: player_directory::Evidence::new(
+                &user_folder_name,
+                if name_lower == "shared" { RecordedXuid::Missing } else {
+                    player_directory::read_recorded_xuid(&user_path)
+                },
+            ).identity().xuid(),
         });
     }
 

@@ -1521,11 +1521,28 @@ impl ApplicationHandler<WindowsUserEvent> for WindowsApplication {
                 if !state.hovered.get() {
                     state.hovered.set(true);
                     let callback = state.callbacks.hovered_status_change.take();
+                    // Winit 0.30 filters CursorMoved at its last client pixel,
+                    // even across CursorLeft. Re-entry at that exact position
+                    // must still reach the core as a verified positional event.
+                    // For a different pixel, leave dispatch to CursorMoved.
+                    let same_position = window.native_hwnd().and_then(|hwnd| {
+                        current_cursor_position(hwnd, window.committed_scale_factor())
+                    }).filter(|position| *position == state.mouse_position.get());
+                    let same_position_input = same_position
+                        .zip(state.callbacks.input.take_if(|_| same_position.is_some()));
                     drop(state);
                     if let Some(mut callback) = callback {
                         callback(true);
                         window.0.state.borrow_mut().callbacks.hovered_status_change =
                             Some(callback);
+                    }
+                    if let Some((position, mut callback)) = same_position_input {
+                        let _ = callback(PlatformInput::MouseMove(MouseMoveEvent {
+                            position,
+                            pressed_button: window.0.pressed_button.get(),
+                            modifiers: self.current_modifiers,
+                        }));
+                        window.0.state.borrow_mut().callbacks.input = Some(callback);
                     }
                 }
             }

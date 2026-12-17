@@ -314,8 +314,15 @@ fn save_version_config_to_directory(
     let serialized = serialized
         .as_object()
         .ok_or_else(|| "实例配置序列化结果不是对象".to_string())?;
-    let previous_bmcbl =
+    let mut previous_bmcbl =
         normalized_bmcbl_object(read_json_object(&bmcbl_config_path(instance_directory))?);
+    // The skin redirect is an owned root setting, not an unknown field. It is
+    // omitted when None, so merging the serialized object alone would revive
+    // the removed redirect on the next load.
+    previous_bmcbl.remove("vanilla_skin_pack_redirect");
+    if config.vanilla_skin_pack_redirect.is_none() {
+        root.remove("vanilla_skin_pack_redirect");
+    }
     for (key, value) in serialized {
         if !BMCBL_CONFIG_KEYS.contains(&key.as_str()) && !previous_bmcbl.contains_key(key) {
             root.insert(key.clone(), value.clone());
@@ -397,7 +404,8 @@ mod tests {
 
         let sandbox = tempfile::tempdir().unwrap();
         let instance = sandbox.path().join("instance");
-        let previous = instance.join("Minecraft Bedrock/Users/Shared/games/com.mojang/minecraftWorlds/World");
+        let previous =
+            instance.join("Minecraft Bedrock/Users/Shared/games/com.mojang/minecraftWorlds/World");
         std::fs::create_dir_all(&previous).unwrap();
         let level = previous.join("level.dat");
         std::fs::write(&level, b"world").unwrap();
@@ -552,6 +560,42 @@ mod tests {
         let bmcbl = read_json_object(&bmcbl_config_path(directory.path()))?;
         assert_eq!(bmcbl.get("editor_mode"), Some(&serde_json::json!(true)));
         assert_eq!(bmcbl.get("unknown_bmcbl"), Some(&serde_json::json!("keep")));
+        Ok(())
+    }
+
+    #[test]
+    fn clearing_skin_redirect_removes_the_persisted_field() -> Result<(), String> {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let path = directory.path();
+        std::fs::write(
+            path.join("config.json"),
+            r#"{"network_hook":{"enabled":true}}"#,
+        )
+        .map_err(|error| error.to_string())?;
+        let mut config = load_version_config_from_directory(path)?;
+        config.set_vanilla_skin_pack_redirect(Some(r"C:\fixture\skin".to_string()));
+        save_version_config_to_directory(path, &config)?;
+        let mut reloaded = load_version_config_from_directory(path)?;
+        assert_eq!(
+            reloaded.vanilla_skin_pack_redirect,
+            config.vanilla_skin_pack_redirect
+        );
+        reloaded.set_vanilla_skin_pack_redirect(None);
+        save_version_config_to_directory(path, &reloaded)?;
+        let cleared = load_version_config_from_directory(path)?;
+        assert!(cleared.vanilla_skin_pack_redirect.is_none());
+        assert!(
+            cleared
+                .file_redirections
+                .iter()
+                .all(|r| r.source != VANILLA_SKIN_PACK_REDIRECTION_SOURCE)
+        );
+        let raw = read_json_object(&path.join("config.json"))?;
+        assert!(!raw.contains_key("vanilla_skin_pack_redirect"));
+        assert_eq!(
+            raw.get("network_hook"),
+            Some(&serde_json::json!({"enabled":true}))
+        );
         Ok(())
     }
 

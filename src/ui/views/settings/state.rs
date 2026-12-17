@@ -9,14 +9,24 @@ use crate::ui::components::input::InputState;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingsTab {
+    Overview,
+    Preview,
     Game,
     Launcher,
     #[cfg(target_os = "linux")]
     ProtonGdk,
     Customization,
+    Storage,
     Plugins,
     About,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum LauncherPanel {
+    Downloads,
+    Logs,
+}
+
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PluginSettingsSubTab {
@@ -77,11 +87,19 @@ pub struct ProtonGdkRunnerEntry {
 
 pub struct SettingsPageState {
     pub tab: SettingsTab,
+    pub(super) preview_page: Option<super::preview::PreviewPage>,
+    pub(crate) preview_share_import: Option<Entity<crate::ui::views::download::curseforge::ShareImport>>,
+    pub(super) preview_dialog: Option<(super::preview::Dialog, usize)>,
+    pub(super) preview_agreement_scroll: gpui::ScrollHandle,
+    pub(super) expanded: std::collections::BTreeSet<&'static str>,
+    pub(super) credits: bool,
+    pub(super) storage: super::storage::Storage,
     pub launcher_display_mode: LauncherDisplayMode,
     pub fix_uwp_minimize: bool,
     pub keep_downloaded_packages: bool,
     pub modify_appx_manifest: bool,
     pub(crate) directory_revision: u64,
+    pub(crate) storage_directories_open: bool,
     pub(crate) directory_editor: Option<super::game_directories::DirectoryEditor>,
     pub language: SharedString,
     pub renderer_backend: SharedString,
@@ -93,6 +111,7 @@ pub struct SettingsPageState {
     pub frame_rate_limit: u32,
     pub frame_rate_limit_input: Option<Entity<InputState>>,
     pub stats_upload: bool,
+    pub(super) stats_saving: bool,
     pub error_report_sentry_enabled: bool,
     pub error_report_sentry_auto: bool,
     pub update_channel_nightly: bool,
@@ -107,6 +126,8 @@ pub struct SettingsPageState {
     pub log_cleanup_running: bool,
     pub log_file_count: usize,
     pub log_archive_count: usize,
+    pub log_archive_bytes: u64,
+    pub log_policy_saving: bool,
     pub log_pending_count: usize,
     pub log_total_bytes: u64,
     pub log_active_bytes: u64,
@@ -121,7 +142,7 @@ pub struct SettingsPageState {
     /// Presence only: never mirror saved secret material into UI state.
     pub download_github_key_configured: bool,
     pub download_github_key_input: Option<Entity<InputState>>,
-    pub download_curseforge_api_source: SharedString,
+    pub download_curseforge_api_source: crate::config::settings::CurseForgeSource,
     pub download_curseforge_api_base: SharedString,
     pub download_curseforge_key_configured: bool,
     pub download_curseforge_key_input: Option<Entity<InputState>>,
@@ -132,6 +153,7 @@ pub struct SettingsPageState {
     pub download_socks_proxy_url_input: Option<Entity<InputState>>,
     pub download_github_custom_mirror_input: Option<Entity<InputState>>,
     pub launcher_connectivity_open: bool,
+    pub(crate) launcher_panel: Option<LauncherPanel>,
     pub launcher_connectivity_running: bool,
     pub launcher_connectivity_req_id: u64,
     pub launcher_connectivity_items: Vec<LauncherConnectivityItem>,
@@ -155,9 +177,13 @@ pub struct SettingsPageState {
     pub background_option: SharedString,
     pub local_image_path: SharedString,
     pub network_image_url: SharedString,
+    pub background_opacity_preview: f32,
+    pub background_opacity: f32,
     pub background_blur_preview: f32,
     pub background_blur: f32,
-    pub glass_effect_enabled: bool,
+    pub glass_material: crate::config::settings::GlassMaterial,
+    pub chrome_blur: crate::config::settings::ChromeBlur,
+    pub chrome_blur_preview: crate::config::settings::ChromeBlur,
     pub font_source: SharedString,
     pub local_font_path: SharedString,
     pub local_font_family: SharedString,
@@ -170,6 +196,7 @@ pub struct SettingsPageState {
     pub theme_color_input: Option<Entity<InputState>>,
     pub local_image_path_input: Option<Entity<InputState>>,
     pub network_image_url_input: Option<Entity<InputState>>,
+    pub background_dialog_open: bool,
     pub theme_color_picker_popup_open: bool,
     pub theme_color_picker_drag_target: SharedString,
     pub theme_color_picker_drag_origin_x: f32,
@@ -185,17 +212,20 @@ pub struct SettingsPageState {
     pub about_sponsors_open: bool,
     pub about_sponsors_loading: bool,
     pub about_sponsors_error: Option<SharedString>,
-    pub about_sponsors: Vec<AboutSponsorEntry>,
+    pub about_sponsors: std::rc::Rc<[AboutSponsorEntry]>,
     pub about_sponsors_page: usize,
     pub about_sponsors_page_size: usize,
     pub about_sponsors_skeleton_phase: u8,
     pub about_sponsors_req_id: u64,
     pub about_dependencies_open: bool,
+    pub about_dependencies_dismiss: crate::ui::components::modal::DismissHandle,
     pub about_dependencies_scroll_handle: ScrollHandle,
     pub about_agreement_open: bool,
     pub about_agreement_scroll_handle: ScrollHandle,
     pub font_restart_confirm_open: bool,
     pub selected_plugin_id: Option<SharedString>,
+    pub(crate) plugin_uninstall_confirmation: Option<(String, String)>,
+    pub(crate) plugin_list_actions_open: bool,
     pub plugin_sub_tab: PluginSettingsSubTab,
     pub plugin_detail_scroll: ScrollHandle,
     pub plugin_config_draft: SharedString,
@@ -204,10 +234,8 @@ pub struct SettingsPageState {
     pub plugin_config_inputs_for: Option<SharedString>,
     pub plugin_cached_generation: u64,
     pub plugin_cached_locale: SharedString,
-    pub plugin_readme_cache: BTreeMap<
-        PluginReadmeCacheKey,
-        Option<Arc<crate::ui::components::markdown::Document>>,
-    >,
+    pub plugin_readme_cache:
+        BTreeMap<PluginReadmeCacheKey, Option<Arc<crate::ui::components::markdown::Document>>>,
     pub plugin_config_cache: BTreeMap<PluginResourceCacheKey, Option<String>>,
     pub(super) plugin_config_schema_cache:
         BTreeMap<PluginResourceCacheKey, Option<Arc<super::plugins::PluginConfigSchema>>>,
@@ -236,12 +264,20 @@ impl Global for SettingsPageState {}
 impl SettingsPageState {
     fn unconfigured() -> Self {
         Self {
-            tab: SettingsTab::Game,
+            tab: SettingsTab::Overview,
+            preview_page: None,
+            preview_share_import: None,
+            preview_dialog: None,
+            preview_agreement_scroll: gpui::ScrollHandle::new(),
+            expanded: Default::default(),
+            credits: false,
+            storage: Default::default(),
             launcher_display_mode: LauncherDisplayMode::KeepVisible,
             fix_uwp_minimize: false,
             keep_downloaded_packages: false,
             modify_appx_manifest: false,
             directory_revision: 0,
+            storage_directories_open: false,
             directory_editor: None,
             language: SharedString::from(""),
             renderer_backend: SharedString::from(""),
@@ -253,6 +289,7 @@ impl SettingsPageState {
             frame_rate_limit: 120,
             frame_rate_limit_input: None,
             stats_upload: false,
+            stats_saving: false,
             error_report_sentry_enabled: false,
             error_report_sentry_auto: false,
             update_channel_nightly: false,
@@ -267,6 +304,8 @@ impl SettingsPageState {
             log_cleanup_running: false,
             log_file_count: 0,
             log_archive_count: 0,
+            log_archive_bytes: 0,
+            log_policy_saving: false,
             log_pending_count: 0,
             log_total_bytes: 0,
             log_active_bytes: 0,
@@ -280,7 +319,7 @@ impl SettingsPageState {
             download_github_custom_mirror: SharedString::from(""),
             download_github_key_configured: false,
             download_github_key_input: None,
-            download_curseforge_api_source: SharedString::from(""),
+            download_curseforge_api_source: Default::default(),
             download_curseforge_api_base: SharedString::from(""),
             download_curseforge_key_configured: false,
             download_curseforge_key_input: None,
@@ -291,6 +330,7 @@ impl SettingsPageState {
             download_socks_proxy_url_input: None,
             download_github_custom_mirror_input: None,
             launcher_connectivity_open: false,
+            launcher_panel: None,
             launcher_connectivity_running: false,
             launcher_connectivity_req_id: 0,
             launcher_connectivity_items: Vec::new(),
@@ -314,9 +354,13 @@ impl SettingsPageState {
             background_option: SharedString::from(""),
             local_image_path: SharedString::from(""),
             network_image_url: SharedString::from(""),
+            background_opacity_preview: crate::config::settings::default_background_opacity(),
+            background_opacity: crate::config::settings::default_background_opacity(),
             background_blur_preview: 0.0,
             background_blur: 0.0,
-            glass_effect_enabled: false,
+            glass_material: crate::config::settings::GlassMaterial::Off,
+            chrome_blur: Default::default(),
+            chrome_blur_preview: Default::default(),
             font_source: SharedString::from(""),
             local_font_path: SharedString::from(""),
             local_font_family: SharedString::from(""),
@@ -329,6 +373,7 @@ impl SettingsPageState {
             theme_color_input: None,
             local_image_path_input: None,
             network_image_url_input: None,
+            background_dialog_open: false,
             theme_color_picker_popup_open: false,
             theme_color_picker_drag_target: SharedString::from(""),
             theme_color_picker_drag_origin_x: 0.0,
@@ -344,17 +389,20 @@ impl SettingsPageState {
             about_sponsors_open: false,
             about_sponsors_loading: false,
             about_sponsors_error: None,
-            about_sponsors: Vec::new(),
+            about_sponsors: Default::default(),
             about_sponsors_page: 0,
             about_sponsors_page_size: 60,
             about_sponsors_skeleton_phase: 0,
             about_sponsors_req_id: 0,
             about_dependencies_open: false,
+            about_dependencies_dismiss: crate::ui::components::modal::DismissHandle::new(),
             about_dependencies_scroll_handle: ScrollHandle::new(),
             about_agreement_open: false,
             about_agreement_scroll_handle: ScrollHandle::new(),
             font_restart_confirm_open: false,
             selected_plugin_id: None,
+            plugin_uninstall_confirmation: None,
+            plugin_list_actions_open: false,
             plugin_sub_tab: PluginSettingsSubTab::Readme,
             plugin_detail_scroll: ScrollHandle::new(),
             plugin_config_draft: SharedString::from(""),
@@ -427,23 +475,11 @@ impl SettingsPageState {
         self.download_github_custom_mirror =
             SharedString::from(config.launcher.download.github.custom_mirror.clone());
         self.download_github_key_configured = !config.launcher.download.github.api_token.is_empty();
-        self.download_curseforge_api_source = SharedString::from(
-            match config
-                .launcher
-                .download
-                .curseforge_api_source
-                .to_lowercase()
-                .as_str()
-            {
-                "official" => "official",
-                "custom" => "custom",
-                _ => "mirror",
-            },
-        );
+        self.download_curseforge_api_source = config.launcher.download.curseforge_api_source;
         self.download_curseforge_api_base =
             SharedString::from(config.launcher.download.curseforge_api_base.clone());
         self.download_curseforge_key_configured =
-            !config.launcher.download.curseforge_api_key.is_empty();
+            !config.launcher.download.curseforge_api_key.trim().is_empty();
         self.download_http_proxy_url =
             SharedString::from(config.launcher.download.proxy.http_proxy_url.clone());
         self.download_socks_proxy_url =
@@ -478,11 +514,16 @@ impl SettingsPageState {
         self.local_font_family = SharedString::from(config.custom_style.local_font_family.clone());
         self.system_font_family =
             SharedString::from(config.custom_style.system_font_family.clone());
+        self.background_opacity =
+            crate::config::settings::clamp_background_opacity(config.custom_style.background_opacity);
+        self.background_opacity_preview = self.background_opacity;
         let background_blur =
             crate::config::settings::clamp_background_blur(config.custom_style.background_blur);
         self.background_blur_preview = background_blur;
         self.background_blur = background_blur;
-        self.glass_effect_enabled = config.custom_style.glass_effect_enabled;
+        self.glass_material = config.custom_style.chrome_material();
+        self.chrome_blur = config.custom_style.chrome_blur;
+        self.chrome_blur_preview = self.chrome_blur;
         self.network_image_refresh_nonce = 0;
         self.network_image_refreshing = false;
         self.network_image_refresh_started_at = None;
@@ -510,6 +551,7 @@ impl SettingsPageState {
 
     pub fn open_about_dependencies(&mut self) {
         self.about_dependencies_open = true;
+        self.about_dependencies_dismiss = crate::ui::components::modal::DismissHandle::new();
         self.about_dependencies_scroll_handle = ScrollHandle::new();
     }
 
@@ -528,19 +570,17 @@ impl SettingsPageState {
         self.launcher_connectivity_task = None;
     }
 
-    pub fn commit_background_blur_preview(&mut self) -> bool {
+    pub(super) fn background_preview_changed(&self) -> bool {
         let blur = crate::config::settings::clamp_background_blur(self.background_blur_preview);
-        self.background_blur_preview = blur;
-        if (self.background_blur - blur).abs() <= f32::EPSILON {
-            return false;
-        }
-        self.background_blur = blur;
-        true
+        let opacity =
+            crate::config::settings::clamp_background_opacity(self.background_opacity_preview);
+        (self.background_blur - blur).abs() > f32::EPSILON
+            || (self.background_opacity - opacity).abs() > f32::EPSILON
     }
 
     pub fn has_releasable_route_state(&self) -> bool {
-        let blur = crate::config::settings::clamp_background_blur(self.background_blur_preview);
-        (self.background_blur - blur).abs() > f32::EPSILON
+        self.background_preview_changed()
+            || self.preview_page.is_some()
             || self.frame_rate_limit_input.is_some()
             || self.download_curseforge_api_base_input.is_some()
             || self.download_http_proxy_url_input.is_some()
@@ -549,6 +589,7 @@ impl SettingsPageState {
             || self.download_github_key_input.is_some()
             || self.download_curseforge_key_input.is_some()
             || self.launcher_connectivity_open
+            || self.launcher_panel.is_some()
             || self.launcher_connectivity_running
             || self.launcher_connectivity_cancel_tx.is_some()
             || !self.launcher_connectivity_items.is_empty()
@@ -556,6 +597,7 @@ impl SettingsPageState {
             || self.theme_color_input.is_some()
             || self.local_image_path_input.is_some()
             || self.network_image_url_input.is_some()
+            || self.background_dialog_open
             || self.theme_color_picker_popup_open
             || !self.theme_color_picker_drag_target.as_ref().is_empty()
             || self.network_image_refreshing
@@ -587,6 +629,10 @@ impl SettingsPageState {
         if let Some(cancel_tx) = self.launcher_connectivity_cancel_tx.take() {
             let _ = cancel_tx.send(true);
         }
+        self.launcher_panel = None;
+        self.preview_page = None;
+        self.preview_dialog = None;
+        self.preview_share_import = None;
         self.frame_rate_limit_input = None;
         self.download_curseforge_api_base_input = None;
         self.download_http_proxy_url_input = None;
@@ -602,6 +648,7 @@ impl SettingsPageState {
         self.theme_color_input = None;
         self.local_image_path_input = None;
         self.network_image_url_input = None;
+        self.background_dialog_open = false;
         self.theme_color_picker_popup_open = false;
         self.theme_color_picker_drag_target = SharedString::from("");
         self.network_image_refreshing = false;
@@ -610,8 +657,7 @@ impl SettingsPageState {
         self.about_sponsors_open = false;
         self.about_sponsors_loading = false;
         self.about_sponsors_error = None;
-        self.about_sponsors.clear();
-        self.about_sponsors.shrink_to_fit();
+        self.about_sponsors = Default::default();
         self.about_sponsors_page = 0;
         self.about_sponsors_skeleton_phase = 0;
         self.about_sponsors_req_id = self.about_sponsors_req_id.saturating_add(1);
@@ -699,5 +745,23 @@ mod tests {
             state.launcher_display_mode,
             LauncherDisplayMode::KeepVisible
         );
+    }
+}
+
+impl SettingsPageState {
+    pub(crate) fn preview_dialog_open(&self) -> bool {
+        self.tab == SettingsTab::Preview && self.preview_dialog.is_some()
+    }
+
+    pub(crate) fn preview_dialog_projection(&self) -> Option<u64> {
+        use std::hash::Hash as _;
+        if self.tab != SettingsTab::Preview {
+            return None;
+        }
+        self.preview_dialog.map(|dialog| {
+            let mut projection = gpui::RenderFingerprint::new();
+            dialog.hash(&mut projection);
+            projection.value()
+        })
     }
 }

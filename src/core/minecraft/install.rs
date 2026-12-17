@@ -27,6 +27,7 @@ pub(crate) struct GameInstallRequest {
     pub(crate) data_location: GameDataLocation,
     pub(crate) package: Package,
     pub(crate) cache_policy: CachePolicy,
+    pub(crate) keep_downloaded_package: bool,
     pub(crate) levilamina_version: Option<String>,
     pub(crate) levilamina_mod: Option<LeviLaminaModInstall>,
     pub(crate) content_import: Option<ContentImport>,
@@ -218,8 +219,21 @@ async fn run(
         None => None,
     };
 
-    let package_path =
-        download_package(request, operation_id, active_child_task, download_weight).await?;
+    // Only newly downloaded data in this owned directory becomes temporary;
+    // existing cached packages and user-supplied files are never cleaned here.
+    let package_staging = if request.keep_downloaded_package {
+        None
+    } else {
+        let staging = crate::tasks::runtime::blocking::run_io(|| {
+            let parent = crate::utils::file_ops::cache_subdir("game-install-staging");
+            std::fs::create_dir_all(&parent)?;
+            tempfile::Builder::new().prefix("package-").tempdir_in(parent)
+        }).await?.map_err(|error| format!("建立安装临时目录失败: {error}"))?;
+        Some(Arc::new(staging))
+    };
+    let package_path = download_package(
+        request, operation_id, active_child_task, download_weight, package_staging.clone(),
+    ).await?;
     check_cancelled(operation_id)?;
     wait_workflow_active(operation_id).await?;
     let extract_task_id = start_extract(request, &package_path).await?;
@@ -339,10 +353,13 @@ async fn download_package(
     operation_id: &str,
     active_child_task: &Arc<Mutex<Option<String>>>,
     download_weight: u64,
+    package_staging: Option<Arc<tempfile::TempDir>>,
 ) -> Result<String, String> {
     check_cancelled(operation_id)?;
     wait_workflow_active(operation_id).await?;
-    let task_id = match game_package::acquire(&request.package, request.cache_policy).await? {
+    let task_id = match game_package::acquire_with_staging(
+        &request.package, request.cache_policy, package_staging,
+    ).await? {
         Acquisition::Cached(path) => {
             set_game_install_progress(operation_id, download_weight, TaskStage::DOWNLOADING_GAME);
             return Ok(path.to_string_lossy().into_owned());

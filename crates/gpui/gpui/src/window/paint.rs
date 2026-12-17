@@ -418,6 +418,13 @@ impl Window {
             .is_empty()
     }
 
+    /// Whether this paint context can retain a native blinking quad. Captured
+    /// scroll rows and blur layers contain static geometry rather than tracks.
+    pub fn supports_blinking_quad(&self) -> bool {
+        self.next_frame.painter.scroll_capture_index().is_none()
+            && !self.next_frame.painter.is_capturing_blur()
+    }
+
     /// Paint a two-state blinking quad on the native scene animation lane.
     ///
     /// Supply a stable element id while the blink should continue and change
@@ -428,9 +435,7 @@ impl Window {
         &mut self, id: impl Into<ElementId>, quad: PaintQuad, half_period: std::time::Duration,
     ) {
         self.invalidator.debug_assert_paint();
-        if half_period.is_zero() || self.next_frame.painter.scroll_capture_index().is_some()
-            || self.next_frame.painter.is_capturing_blur()
-        {
+        if half_period.is_zero() || !self.supports_blinking_quad() {
             self.paint_quad(quad);
             return;
         }

@@ -32,9 +32,8 @@ pub use scheduler::AnimationDriver;
 pub use spring::{Spring, SpringSample};
 pub use timeline::{
     AnimationDirection, AnimationParallel, AnimationSequence, AnimationSpec, AnimationStagger,
-    FillMode, LegacyAnimationRawSample, LegacyAnimationSample, LegacyAnimationSpec,
-    LegacyAnimationTimeline, LegacyAnimationTiming, ParallelTimelineSample, RepeatMode,
-    SequencedTimelineSample, StaggerTimelineSample, TimelineSample, TransitionSpec,
+    FillMode, ParallelTimelineSample, RepeatMode, SequencedTimelineSample, StaggerTimelineSample,
+    TimelineSample, TransitionSpec,
 };
 pub use transition::{Transition, TransitionProperty, TransitionStyle};
 
@@ -868,74 +867,6 @@ mod tests {
             merge_requested_drivers(Some(AnimationDriver::Paint), AnimationDriver::Layout),
             AnimationDriver::Auto
         );
-    }
-
-    #[test]
-    fn legacy_timeline_preserves_chained_oneshot_semantics() {
-        let now = Instant::now();
-        let mut timeline = LegacyAnimationTimeline::new(now);
-        let specs = [
-            LegacyAnimationSpec {
-                duration: Duration::from_millis(100),
-                oneshot: true,
-                easing: Easing::Linear,
-            },
-            LegacyAnimationSpec {
-                duration: Duration::from_millis(100),
-                oneshot: false,
-                easing: Easing::Linear,
-            },
-        ];
-
-        let sample = timeline.sample(&specs, now + Duration::from_millis(120));
-        assert_eq!(sample.animation_index, 0);
-        assert!(!sample.done);
-        assert_eq!(timeline.animation_index, 1);
-
-        let sample = timeline.sample(&specs, now + Duration::from_millis(170));
-        assert_eq!(sample.animation_index, 1);
-        assert!(!sample.done);
-    }
-
-    #[test]
-    fn legacy_zero_duration_repeat_finishes_without_frame_loop() {
-        let now = Instant::now();
-        let mut timeline = LegacyAnimationTimeline::new(now);
-        let specs = [LegacyAnimationSpec {
-            duration: Duration::ZERO,
-            oneshot: false,
-            easing: Easing::Linear,
-        }];
-
-        let sample = timeline.sample(&specs, now);
-        assert_eq!(sample.animation_index, 0);
-        assert_eq!(sample.progress, 1.0);
-        assert!(sample.done);
-    }
-
-    #[test]
-    fn legacy_empty_chain_is_done() {
-        let now = Instant::now();
-        let mut timeline = LegacyAnimationTimeline::new(now);
-
-        let sample = timeline.sample(&[], now);
-        assert_eq!(sample.animation_index, 0);
-        assert_eq!(sample.progress, 1.0);
-        assert!(sample.done);
-    }
-
-    #[test]
-    fn legacy_sampling_preserves_overshoot_and_sanitizes_nonfinite_values() {
-        let now = Instant::now();
-        let spec = LegacyAnimationSpec {
-            duration: Duration::from_secs(1),
-            oneshot: true,
-            easing: Easing::OutBack,
-        };
-        let sample =
-            LegacyAnimationTimeline::new(now).sample(&[spec], now + Duration::from_millis(800));
-        assert!(sample.progress > 1.0);
-        assert!(!sample.done);
     }
 
     #[test]

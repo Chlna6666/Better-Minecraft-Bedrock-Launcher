@@ -3,6 +3,8 @@ use std::collections::HashSet;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{Hsla, ParentElement, SharedString, Styled, div, px};
 
+use crate::ui::components::icon::themed_icon;
+
 use crate::core::minecraft::import::compatibility::{Compatibility, Requirements, Version};
 use crate::core::minecraft::paths::Edition;
 use crate::core::version::launch_versions::{LaunchVersionEntry, folder_matches};
@@ -68,15 +70,21 @@ pub(super) fn render(
         }
         Compatibility::BelowMinimum => t!("Import.compatibility.below_engine_minimum"),
     };
-    let color = match status {
-        Compatibility::BelowMinimum => colors.danger,
+    let (symbol, color, caution) = match status {
+        Compatibility::BelowMinimum => (lucide_gpui::icon!(circle_alert), colors.danger, true),
         Compatibility::OlderThanWorld
         | Compatibility::NewerThanWorld
-        | Compatibility::NewerThanMinimum => colors.stat_orange_text,
-        Compatibility::SameWorldVersion | Compatibility::MeetsRequirements => {
-            colors.stat_green_text
-        }
-        Compatibility::Unknown => colors.text_secondary,
+        | Compatibility::NewerThanMinimum => (
+            lucide_gpui::icon!(triangle_alert),
+            colors.stat_orange_text,
+            true,
+        ),
+        Compatibility::SameWorldVersion | Compatibility::MeetsRequirements => (
+            lucide_gpui::icon!(circle_check),
+            colors.stat_green_text,
+            false,
+        ),
+        Compatibility::Unknown => (lucide_gpui::icon!(info), colors.text_secondary, false),
     };
     let details = [
         (
@@ -97,18 +105,58 @@ pub(super) fn render(
         ),
     ];
 
+    let resolved = instance.is_some() || fallback_version.is_some();
+    let has_details = details.iter().any(|(_, version)| version.is_some());
+    let preview = instance.is_some_and(is_preview);
+    if !resolved && !has_details {
+        return div();
+    }
+
     div()
         .w_full()
-        .rounded(px(8.))
-        .p(px(10.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(if caution {
+            Hsla { a: 0.25, ..color }
+        } else {
+            colors.border
+        })
+        .bg(if caution {
+            Hsla { a: 0.06, ..color }
+        } else {
+            colors.surface
+        })
+        .px(px(12.))
+        .py(px(9.))
         .flex()
         .flex_col()
-        .gap(px(5.))
-        .text_size(px(11.))
+        .gap(px(6.))
+        .text_size(px(12.))
         .text_color(colors.text_secondary)
-        .bg(Hsla { a: 0.08, ..color })
-        .when(instance.is_some() || fallback_version.is_some(), |panel| {
-            panel.child(div().text_color(color).child(message))
+        .when(resolved, |panel| {
+            panel.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(7.))
+                    .child(
+                        div()
+                            .mt(px(2.))
+                            .flex_none()
+                            .child(themed_icon(symbol, 14., color)),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(if caution {
+                                colors.text_primary
+                            } else {
+                                colors.text_secondary
+                            })
+                            .child(message),
+                    ),
+            )
         })
         .children(details.into_iter().filter_map(|(label, version)| {
             Some(
@@ -121,11 +169,18 @@ pub(super) fn render(
                     .child(
                         div()
                             .flex_shrink_0()
+                            .text_color(colors.text_primary)
                             .child(SharedString::from(version?.to_string())),
                     ),
             )
         }))
-        .when(instance.is_some_and(is_preview), |panel| {
-            panel.child(div().child(t!("Import.compatibility.preview")))
+        .when(preview, |panel| {
+            panel.child(
+                div()
+                    .when(has_details, |note| {
+                        note.pt(px(5.)).border_t_1().border_color(colors.border)
+                    })
+                    .child(t!("Import.compatibility.preview")),
+            )
         })
 }

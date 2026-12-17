@@ -1,6 +1,3 @@
-use crate::ui::components::scroll::ScrollableElement as _;
-use crate::ui::state::i18n::I18n;
-use crate::ui::theme::ThemeColors;
 use crate::ui::views::settings::state::{SettingsPageState, SettingsTab};
 use gpui::*;
 
@@ -37,8 +34,9 @@ pub(super) fn refresh_gpu_adapters_for_backend(renderer_backend: String, cx: &mu
         .unwrap_or_default();
 
         let _ = cx.update_global(|state: &mut SettingsPageState, _cx| {
-            let current_renderer_backend =
-                crate::config::settings::normalize_renderer_backend(state.renderer_backend.as_ref());
+            let current_renderer_backend = crate::config::settings::normalize_renderer_backend(
+                state.renderer_backend.as_ref(),
+            );
             if current_renderer_backend != requested_renderer_backend {
                 return;
             }
@@ -48,178 +46,36 @@ pub(super) fn refresh_gpu_adapters_for_backend(renderer_backend: String, cx: &mu
     .detach();
 }
 
-pub(super) fn render_tabs(
-    colors: &ThemeColors,
-    _i18n: &I18n,
-    active: SettingsTab,
-) -> impl IntoElement {
-    let tab = |id: &'static str,
-               icon: &'static str,
-               label: SharedString,
-               tab: SettingsTab,
-               active: SettingsTab| {
-        let is_active = tab == active;
-        let bg = if is_active {
-            Hsla {
-                a: 0.16,
-                ..colors.accent
-            }
-        } else {
-            Hsla {
-                a: 0.0,
-                ..colors.surface
-            }
-        };
-        let border = if is_active {
-            Hsla {
-                a: 0.34,
-                ..colors.accent
-            }
-        } else {
-            Hsla {
-                a: 0.14,
-                ..colors.border
-            }
-        };
-        let fg = if is_active {
-            colors.text_primary
-        } else {
-            colors.text_secondary
-        };
+pub(super) fn title(tab: SettingsTab, credits: bool) -> SharedString {
+    use SettingsTab::*;
+    match tab {
+        Overview => t!("Sidebar.settings"),
+        Preview => t!("TopNav.interface_preview"),
+        Game => t!("Settings.tabs.game"),
+        Launcher => t!("Settings.tabs.launcher"),
+        #[cfg(target_os = "linux")]
+        ProtonGdk => "Proton-GDK".into(),
+        Customization => t!("Settings.tabs.customization"),
+        Storage => t!("Settings.tabs.storage"),
+        Plugins => t!("Settings.tabs.plugins"),
+        About if credits => t!("AboutSection.thanks.title"),
+        About => t!("Settings.tabs.about"),
+    }
+}
 
-        div()
-            .id(id)
-            .flex_shrink_0()
-            .min_h(px(42.))
-            .flex()
-            .items_center()
-            .gap(px(9.))
-            .px(px(14.))
-            .py(px(10.))
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .cursor_pointer()
-            .child(
-                div().text_color(fg).child(
-                    svg()
-                        .path(icon)
-                        .w(px(15.))
-                        .h(px(15.))
-                        .text_color(fg)
-                        .opacity(if is_active { 1.0 } else { 0.72 }),
-                ),
-            )
-            .child(
-                div()
-                    .text_size(px(13.5))
-                    .font_weight(if is_active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::default()
-                    })
-                    .text_color(fg)
-                    .child(label),
-            )
-            .hover(|this| {
-                this.bg(Hsla {
-                    a: 0.58,
-                    ..colors.surface_hover
-                })
-            })
-            .active(|this| {
-                this.opacity(0.88).bg(Hsla {
-                    a: 0.20,
-                    ..colors.accent
-                })
-            })
-            .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
-                let (changed, committed_blur) =
-                    cx.update_global(|s: &mut SettingsPageState, _cx| {
-                        if s.tab == tab {
-                            return (false, None);
-                        }
-                        let committed_blur = s
-                            .commit_background_blur_preview()
-                            .then_some(s.background_blur);
-                        s.tab = tab;
-                        (true, committed_blur)
-                    });
-                if !changed {
-                    return;
-                }
-                if let Some(blur) = committed_blur {
-                    crate::ui::views::settings::common::spawn_persist_background_blur(blur, cx);
-                }
-                // SettingsPageView observes the committed tab and schedules any secondary work
-                // exactly once after this visual transition frame.
-            })
-    };
-
-    let container = div()
-        .w_full()
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .bg(Hsla {
-            a: 0.92,
-            ..colors.settings_card_bg
-        })
-        .border_1()
-        .border_color(Hsla {
-            a: 0.20,
-            ..colors.border
-        })
-        .p(px(7.))
-        .flex()
-        .min_w(px(0.))
-        .overflow_x_scrollbar()
-        .scrollbar_width(px(0.))
-        .items_center()
-        .gap(px(8.))
-        .child(tab(
-            "settings-tab-game",
-            lucide_gpui::icon!(gamepad_2),
-            t!("Settings.tabs.game"),
-            SettingsTab::Game,
-            active,
-        ))
-        .child(tab(
-            "settings-tab-launcher",
-            lucide_gpui::icon!(rocket),
-            t!("Settings.tabs.launcher"),
-            SettingsTab::Launcher,
-            active,
-        ));
-
-    #[cfg(target_os = "linux")]
-    let container = container.child(tab(
-        "settings-tab-proton-gdk",
-        lucide_gpui::icon!(box),
-        SharedString::from("Proton-GDK"),
-        SettingsTab::ProtonGdk,
-        active,
-    ));
-
-    container
-        .child(tab(
-            "settings-tab-customize",
-            lucide_gpui::icon!(palette),
-            t!("Settings.tabs.customization"),
-            SettingsTab::Customization,
-            active,
-        ))
-        .child(tab(
-            "settings-tab-plugins",
-            lucide_gpui::icon!(plug),
-            t!("Settings.tabs.plugins"),
-            SettingsTab::Plugins,
-            active,
-        ))
-        .child(tab(
-            "settings-tab-about",
-            lucide_gpui::icon!(info),
-            t!("Settings.tabs.about"),
-            SettingsTab::About,
-            active,
-        ))
+pub(super) fn select(tab: SettingsTab, cx: &mut App) {
+    cx.update_global(|state: &mut SettingsPageState, cx| {
+        if state.tab == tab {
+            return;
+        }
+        state.tab = tab;
+        state.preview_page = None;
+        state.preview_dialog = None;
+        state.launcher_panel = None;
+        state.storage_directories_open = false;
+        if tab == SettingsTab::About {
+            state.credits = false;
+        }
+        super::common::commit_background_preview(state, cx);
+    });
 }

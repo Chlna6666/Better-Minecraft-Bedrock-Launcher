@@ -1,9 +1,9 @@
 use crate::core::native_mods::NativeModEntry;
 use crate::core::native_mods::releases::{Release, fetch};
-use crate::ui::components::button::Button;
+use crate::ui::components::button::secondary_button;
 use crate::ui::components::dropdown::{Dropdown, DropdownOption};
 use crate::ui::theme::ThemeColors;
-use crate::ui::views::download::state::DownloadPageState;
+use crate::ui::views::download::{mod_install_dialog as ui, state::DownloadPageState};
 use gpui::*;
 
 #[derive(Default)]
@@ -18,6 +18,10 @@ pub(crate) struct VersionState {
 }
 
 impl VersionState {
+    pub(crate) fn render_signature(&self) -> (u64, bool, usize, Option<&str>, Option<&str>) {
+        (self.request_id, self.loading, self.releases.len(), self.selected.as_deref(), self.error.as_deref())
+    }
+
     pub(crate) fn clear(&mut self) {
         self.task.take();
         self.request_id = self.request_id.wrapping_add(1);
@@ -119,50 +123,31 @@ fn apply_releases(
     }
 }
 
-pub(super) fn render(colors: &ThemeColors, cx: &App, entry: &NativeModEntry) -> Div {
+pub(super) fn render(colors: &ThemeColors, cx: &App, entry: &NativeModEntry, layout: ui::Layout) -> Option<Div> {
     let state = cx.global::<DownloadPageState>();
-    if !state.native_mod_selected_file.as_ref().is_empty()
-        && entry
-            .files
-            .get(state.native_mod_selected_file.as_ref())
-            .is_none_or(|file| !file.url.contains("{{tag}}"))
+    if entry.files.get(state.native_mod_selected_file.as_ref()).is_none_or(|file| !file.url.contains("{{tag}}"))
     {
-        return div();
+        return None;
     }
     let versions = &state.native_mod_versions;
-    let dropdown = render_dropdown(colors, state, entry);
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_primary)
-                .child(t!("NativeMods.select_version")),
-        )
-        .child(dropdown)
-        .children(versions.error.as_ref().map(|error| {
-            div()
-                .text_size(px(12.))
-                .text_color(colors.danger)
-                .child(error.clone())
-        }))
-        .when(versions.error.is_some(), |div| {
-            div.child(
-                Button::new("native-mod-versions-retry")
-                    .label(t!("NativeMods.reload"))
-                    .on_click(|_, _, cx| load(cx)),
-            )
-        })
+    let dropdown = render_dropdown(colors, state, entry, layout);
+    let mut section = v_stack().w_full().min_w(px(0.))
+        .child(ui::row(colors, t!("NativeMods.select_version"), dropdown, true));
+    if let Some(error) = versions.error.as_ref() {
+        section = section.child(v_stack().w_full().px(px(12.)).pb(px(9.)).gap(px(7.))
+            .child(div().text_size(px(12.)).text_color(colors.danger).child(error.clone()))
+            .child(secondary_button(colors, "native-mod-versions-retry", t!("NativeMods.reload"))
+                .on_click(|_, _, cx| load(cx))));
+    }
+    Some(section)
 }
 
 fn render_dropdown(
     colors: &ThemeColors,
     state: &DownloadPageState,
     entry: &NativeModEntry,
-) -> Dropdown {
+    layout: ui::Layout,
+) -> AnyElement {
     let versions = &state.native_mod_versions;
     let tags = versions.tags(entry, &state.native_mod_selected_file);
     let selected_index = versions
@@ -184,10 +169,11 @@ fn render_dropdown(
         .map(SharedString::from)
         .map(DropdownOption::from)
         .collect();
-    Dropdown::new(
+    let only = (versions.loading || tags.len() <= 1).then(|| label.clone());
+    let dropdown = Dropdown::new(
         "native-mod-version-dropdown",
         colors,
-        px(260.),
+        layout.field,
         label,
         options,
         selected_index,
@@ -201,8 +187,9 @@ fn render_dropdown(
             }
         },
     )
-    .with_height(px(32.))
-    .rounded(px(crate::ui::theme::tokens::radius::SM))
+    .with_height(px(35.))
+    .rounded(px(crate::ui::theme::tokens::radius::SM));
+    layout.choice(only, dropdown)
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ use super::player_workspace::{
     PlayerInspectorMode, PlayerItemSelection, inventory_kind_capacity, parse_workspace_item_import,
     set_workspace_item_slot,
 };
-use super::players::{player_id_label, player_inventory_entries};
+use super::players::player_id_label;
 use super::prelude::*;
 use std::fs;
 
@@ -249,8 +249,7 @@ impl View {
             return;
         };
         let capacity = inventory_kind_capacity(selection.kind);
-        let occupied = player_inventory_entries(&detail.nbt)
-            .into_iter()
+        let occupied = detail.items.iter()
             .filter(|item| item.kind == selection.kind)
             .map(|item| item.slot.unwrap_or(item.list_index as i32))
             .collect::<BTreeSet<_>>();
@@ -319,8 +318,7 @@ impl View {
             return;
         };
         let player_id = player_id_label(&detail.id);
-        let items = player_inventory_entries(&detail.nbt)
-            .into_iter()
+        let items = detail.items.iter()
             .map(|entry| {
                 let item = serde_json::to_value(&entry.item.nbt).unwrap_or(serde_json::Value::Null);
                 serde_json::json!({

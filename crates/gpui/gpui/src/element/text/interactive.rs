@@ -3,7 +3,7 @@ use super::StyledText;
 use crate::{
     AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox,
     HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, TooltipId, Window,
+    MouseUpEvent, Pixels, Window,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -20,7 +20,6 @@ pub struct InteractiveText {
         Option<Box<dyn Fn(&[Range<usize>], InteractiveTextClickEvent, &mut Window, &mut App)>>,
     hover_listener: Option<Box<dyn Fn(Option<usize>, MouseMoveEvent, &mut Window, &mut App)>>,
     tooltip_builder: Option<Rc<dyn Fn(usize, &mut Window, &mut App) -> Option<AnyView>>>,
-    tooltip_id: Option<TooltipId>,
     clickable_ranges: Vec<Range<usize>>,
 }
 
@@ -48,7 +47,6 @@ impl InteractiveText {
             click_listener: None,
             hover_listener: None,
             tooltip_builder: None,
-            tooltip_id: None,
             clickable_ranges: Vec::new(),
         }
     }
@@ -127,19 +125,22 @@ impl Element for InteractiveText {
                 let mut interactive_state = interactive_state
                     .map(|interactive_state| interactive_state.unwrap_or_default());
 
+                self.text
+                    .prepaint(None, inspector_id, bounds, state, window, cx);
+                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
                 if let Some(interactive_state) = interactive_state.as_mut() {
                     if self.tooltip_builder.is_some() {
-                        self.tooltip_id =
-                            set_tooltip_on_window(&interactive_state.active_tooltip, window);
+                        set_tooltip_on_window(
+                            &interactive_state.active_tooltip,
+                            Some(hitbox.id),
+                            interactive_state.long_press_tooltip_active.get(),
+                            window,
+                        );
                     } else {
                         interactive_state.long_press_tooltip_active.set(false);
                         interactive_state.active_tooltip.take();
                     }
                 }
-
-                self.text
-                    .prepaint(None, inspector_id, bounds, state, window, cx);
-                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
                 (hitbox, interactive_state)
             },
         )
@@ -268,7 +269,7 @@ impl Element for InteractiveText {
                     });
 
                     let check_is_hovered_during_prepaint = Rc::new({
-                        let source_bounds = hitbox.bounds;
+                        let source_bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
                         let text_layout = text_layout.clone();
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
@@ -295,7 +296,8 @@ impl Element for InteractiveText {
 
                     register_tooltip_mouse_handlers(
                         &active_tooltip,
-                        self.tooltip_id,
+                        None,
+                        Some(hitbox.id),
                         build_tooltip,
                         check_is_hovered,
                         check_is_hovered_during_prepaint,

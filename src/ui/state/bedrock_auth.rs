@@ -1,8 +1,13 @@
 use crate::core::bedrock_auth::{AuthPhase, AuthSnapshot, XboxProfile};
+use crate::core::minecraft::player_directory::AccountIndex;
 use crate::ui::animation::{SpringValue, apple_spring};
 use crate::ui::theme::tokens::motion;
-use gpui::{App, BorrowAppContext as _, Global};
+use gpui::{
+    App, AssetLease, AssetLocation, BorrowAppContext as _, Global, ImageCacheError, RenderImage,
+    ResourceImageLoader,
+};
 use std::time::Instant;
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 fn account_motion(value: f32, response: f32) -> SpringValue {
     SpringValue::new(value).with_spring(apple_spring(response, 1.0))
@@ -11,17 +16,23 @@ fn account_motion(value: f32, response: f32) -> SpringValue {
 pub(crate) struct AccountRow {
     pub(crate) profile: XboxProfile,
     pub(crate) presence: SpringValue,
-    pub(crate) selection: SpringValue,
 }
 
+type AvatarLease = AssetLease<Result<Arc<RenderImage>, ImageCacheError>>;
+
 pub(crate) struct BedrockAuthState {
+    avatar_preloads: HashMap<PathBuf, AvatarLease>,
     pub(crate) snapshot: AuthSnapshot,
-    pub(crate) dialog_open: bool,
+    pub(crate) player_directories: AccountIndex<gpui::SharedString>,
+    system_player: Option<(u64, String)>,
+    player_index_generation: u64,
+    pub(crate) account_page_active: bool,
+    pub(crate) device_login_dialog_open: bool,
     pub(crate) pending_delete_account_id: Option<String>,
-    pub(crate) dialog_motion: SpringValue,
     pub(crate) rows: Vec<AccountRow>,
     pub(crate) feedback: Option<String>,
     pub(crate) copied: Option<&'static str>,
+    pub(crate) retry_account_id: Option<String>,
     pub(crate) keyboard_navigation: bool,
 }
 
@@ -29,13 +40,17 @@ impl Default for BedrockAuthState {
     fn default() -> Self {
         Self {
             snapshot: AuthSnapshot::signed_out(),
-            dialog_open: false,
+            player_directories: AccountIndex::default(),
+            system_player: None,
+            player_index_generation: 0,
+            avatar_preloads: HashMap::new(),
+            account_page_active: false,
+            device_login_dialog_open: false,
             pending_delete_account_id: None,
-            dialog_motion: SpringValue::new(0.0)
-                .with_spring(apple_spring(motion::POPOVER_RESPONSE, 0.72)),
             rows: Vec::new(),
             feedback: None,
             copied: None,
+            retry_account_id: None,
             keyboard_navigation: false,
         }
     }
@@ -44,30 +59,6 @@ impl Default for BedrockAuthState {
 impl Global for BedrockAuthState {}
 
 impl BedrockAuthState {
-    pub(crate) fn toggle_dialog(&mut self) {
-        if self.dialog_open {
-            self.close_dialog();
-        } else {
-            self.dialog_open = true;
-            self.update_dialog_motion(Instant::now());
-        }
-    }
-
-    pub(crate) fn close_dialog(&mut self) {
-        self.dialog_open = false;
-        self.pending_delete_account_id = None;
-        self.update_dialog_motion(Instant::now());
-    }
-
-    fn update_dialog_motion(&mut self, now: Instant) {
-        let target = f32::from(self.dialog_open);
-        if self.keyboard_navigation {
-            self.dialog_motion.snap_to(target);
-        } else {
-            self.dialog_motion.retarget(target, now);
-        }
-    }
-
     pub(crate) fn request_account_deletion(&mut self, account_id: String) {
         if crate::core::bedrock_auth::is_system_local_account(&account_id) {
             self.pending_delete_account_id = None;
@@ -80,16 +71,53 @@ impl BedrockAuthState {
         self.pending_delete_account_id = None;
     }
 
+    fn schedule_player_index(&mut self, snapshot: &AuthSnapshot, cx: &mut App) {
+        fn names(snapshot: &AuthSnapshot) -> impl Iterator<Item = (&str, &str)> {
+            snapshot.profile.iter().chain(snapshot.accounts.iter())
+                .map(|profile| (profile.xuid.as_str(), profile.gamertag.trim()))
+        }
+        let system = crate::core::bedrock_auth::system_player_identity();
+        if system == self.system_player && names(&self.snapshot).eq(names(snapshot)) {
+            return;
+        }
+        self.system_player = system.clone();
+        self.player_index_generation = self.player_index_generation.wrapping_add(1);
+        let generation = self.player_index_generation;
+        // Do not expose names for a removed account while the new index is in flight.
+        self.player_directories = AccountIndex::default();
+        let profiles: Vec<_> = names(snapshot).map(|(id, name)| (id.to_owned(), name.to_owned())).collect();
+        let build = cx.background_executor().spawn(async move {
+            AccountIndex::new(profiles.iter().filter_map(|(id, name)| {
+                if name.is_empty() {
+                    return None;
+                }
+                Some((id.parse::<u64>().ok()?, gpui::SharedString::from(name.as_str())))
+            }).chain(system.iter().map(|(xuid, name)| (*xuid, gpui::SharedString::from(name.as_str())))))
+        });
+        cx.spawn(async move |cx| {
+            let index = build.await;
+            let _ = cx.update(|cx| {
+                if cx.global::<BedrockAuthState>().player_index_generation != generation {
+                    return;
+                }
+                cx.update_global(|state: &mut BedrockAuthState, _| {
+                    state.player_directories = index;
+                });
+            });
+        }).detach();
+    }
+
     fn apply_snapshot(&mut self, snapshot: AuthSnapshot, now: Instant) {
-        // Open once when a flow needs attention, never from render: explicit dismissal wins.
+        // Auth phases update contents without navigating or stealing focus.
         if self.snapshot.phase != snapshot.phase {
             self.copied = None;
             self.feedback = None;
             self.pending_delete_account_id = None;
-            if matches!(snapshot.phase, AuthPhase::WaitingForUser | AuthPhase::Error) {
-                self.dialog_open = true;
-                self.update_dialog_motion(now);
-            }
+        }
+        if matches!(snapshot.phase, AuthPhase::SignedIn | AuthPhase::SignedOut)
+            && self.retry_account_id.as_deref() == snapshot.active_account_id.as_deref()
+        {
+            self.retry_account_id = None;
         }
         self.sync_rows(&snapshot, now);
         if self
@@ -111,28 +139,20 @@ impl BedrockAuthState {
                 .iter()
                 .find(|profile| profile.xuid == row.profile.xuid);
             row.presence.retarget(f32::from(profile.is_some()), now);
-            row.selection.retarget(
-                f32::from(snapshot.active_account_id.as_deref() == Some(row.profile.xuid.as_str())),
-                now,
-            );
             if let Some(profile) = profile {
                 row.profile = profile.clone();
             }
         }
         for profile in &snapshot.accounts {
             if !self.rows.iter().any(|row| row.profile.xuid == profile.xuid) {
-                let mut presence =
-                    account_motion(f32::from(!self.dialog_open), motion::FEEDBACK_RESPONSE);
+                let mut presence = account_motion(
+                    f32::from(!self.account_page_active),
+                    motion::FEEDBACK_RESPONSE,
+                );
                 presence.retarget(1.0, now);
                 self.rows.push(AccountRow {
                     profile: profile.clone(),
                     presence,
-                    selection: account_motion(
-                        f32::from(
-                            snapshot.active_account_id.as_deref() == Some(profile.xuid.as_str()),
-                        ),
-                        motion::FEEDBACK_RESPONSE,
-                    ),
                 });
             }
         }
@@ -156,13 +176,37 @@ fn apply_cached_avatar_paths(snapshot: &mut AuthSnapshot) {
     }
 }
 
+fn warm_avatar_images(state: &mut BedrockAuthState, cx: &mut App) {
+    // Real cache files are bounded thumbnails, not remote URLs. Keep the
+    // active row and the first saved rows decoded independently of the account page.
+    let paths = state
+        .snapshot
+        .profile
+        .iter()
+        .chain(state.snapshot.accounts.iter())
+        .filter_map(|profile| profile.avatar_url.as_ref())
+        .map(PathBuf::from)
+        .take(9)
+        .collect::<Vec<_>>();
+    state.avatar_preloads.retain(|path, _| paths.contains(path));
+    for path in paths {
+        state
+            .avatar_preloads
+            .entry(path.clone())
+            .or_insert_with(|| {
+                cx.fetch_asset::<ResourceImageLoader>(&AssetLocation::Path(path.into()))
+            });
+    }
+}
+
 pub(crate) fn start_event_bridge(cx: &mut App) {
     cx.spawn_stream(crate::core::xbox_avatar_cache::event_stream(), |_, cx| {
-        cx.update_global(|state: &mut BedrockAuthState, _cx| {
+        cx.update_global(|state: &mut BedrockAuthState, cx| {
             apply_cached_avatar_paths(&mut state.snapshot);
             for row in &mut state.rows {
                 apply_profile_avatar_path(&mut row.profile);
             }
+            warm_avatar_images(state, cx);
         });
     })
     .detach();
@@ -181,8 +225,10 @@ pub(crate) fn start_event_bridge(cx: &mut App) {
             crate::core::xbox_avatar_cache::refresh_profiles(profiles);
             apply_cached_avatar_paths(&mut snapshot);
 
-            cx.update_global(|state: &mut BedrockAuthState, _cx| {
+            cx.update_global(|state: &mut BedrockAuthState, cx| {
+                state.schedule_player_index(&snapshot, cx);
                 state.apply_snapshot(snapshot, Instant::now());
+                warm_avatar_images(state, cx);
             });
         },
     )

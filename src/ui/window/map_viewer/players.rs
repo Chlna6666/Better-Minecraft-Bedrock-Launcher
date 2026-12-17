@@ -6,8 +6,7 @@ use super::prelude::*;
 use std::collections::HashMap;
 use std::fs;
 
-const PLAYER_MAIN_INVENTORY_SIZE: i32 = 36;
-const PLAYER_ITEM_CATALOG_LIMIT: usize = 96;
+const PLAYER_ITEM_CATALOG_LIMIT: usize = 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum PlayerRecordHealth {
@@ -173,90 +172,6 @@ pub(super) struct PlayerItemTexture {
     pub(super) id: SharedString,
     pub(super) label: SharedString,
     pub(super) path: Arc<Path>,
-}
-
-#[derive(Clone, Debug)]
-pub(super) enum PlayerItemMutation {
-    AddItem {
-        kind: PlayerInventoryKind,
-        name: String,
-    },
-    DeleteItem {
-        kind: PlayerInventoryKind,
-        list_index: usize,
-    },
-    DuplicateItem {
-        kind: PlayerInventoryKind,
-        list_index: usize,
-    },
-    AdjustCount {
-        kind: PlayerInventoryKind,
-        list_index: usize,
-        delta: i32,
-    },
-    SetCount {
-        kind: PlayerInventoryKind,
-        list_index: usize,
-        value: i8,
-    },
-    AdjustDamage {
-        kind: PlayerInventoryKind,
-        list_index: usize,
-        delta: i32,
-    },
-    SetDamage {
-        kind: PlayerInventoryKind,
-        list_index: usize,
-        value: i16,
-    },
-    SetCustomName {
-        kind: PlayerInventoryKind,
-        list_index: usize,
-        value: String,
-    },
-    SetLore {
-        kind: PlayerInventoryKind,
-        list_index: usize,
-        lines: Vec<String>,
-    },
-    AddEnchant {
-        kind: PlayerInventoryKind,
-        list_index: usize,
-        id: i16,
-        level: i16,
-    },
-    AdjustEnchant {
-        kind: PlayerInventoryKind,
-        list_index: usize,
-        enchant_index: usize,
-        delta: i16,
-    },
-    RemoveEnchant {
-        kind: PlayerInventoryKind,
-        list_index: usize,
-        enchant_index: usize,
-    },
-}
-
-impl PlayerItemMutation {
-    fn history_label(&self) -> String {
-        match self {
-            Self::AddItem { .. } => t!("MapViewer.player.players.history_add_item").to_string(),
-            Self::DeleteItem { .. } => t!("MapViewer.player.players.history_delete_item").to_string(),
-            Self::DuplicateItem { .. } => t!("MapViewer.player.players.history_duplicate_item").to_string(),
-            Self::AdjustCount { .. } | Self::SetCount { .. } => {
-                t!("MapViewer.player.players.history_adjust_count").to_string()
-            }
-            Self::AdjustDamage { .. } | Self::SetDamage { .. } => {
-                t!("MapViewer.player.players.history_adjust_damage").to_string()
-            }
-            Self::SetCustomName { .. } => t!("MapViewer.player.players.history_set_custom_name").to_string(),
-            Self::SetLore { .. } => t!("MapViewer.player.players.history_set_lore").to_string(),
-            Self::AddEnchant { .. } | Self::AdjustEnchant { .. } | Self::RemoveEnchant { .. } => {
-                t!("MapViewer.player.players.history_modify_enchant").to_string()
-            }
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -456,6 +371,10 @@ impl View {
 
     pub(super) fn load_player_detail(&mut self, id: PlayerId, cx: &mut Context<Self>) {
         self.players.generation = self.players.generation.saturating_add(1);
+        // Do not expose the previous player's items under a new selection.
+        if self.players.detail.as_ref().is_some_and(|detail| detail.id != id) {
+            self.players.detail = None;
+        }
         self.players.selected = Some(id.clone());
         if self.slime_farm_scope_mode == SlimeFarmScopeMode::SelectedPlayer {
             self.cancel_slime_farm_candidate_query();
@@ -526,189 +445,6 @@ impl View {
         self.open_right_nbt_panel(cx);
         self.status = t!("MapViewer.player.players.editor_opened");
         cx.notify();
-    }
-
-    pub(super) fn add_item_from_clipboard(&mut self, cx: &mut Context<Self>) {
-        let text = clipboard_text(cx);
-        let Some(name) = parse_item_id(&text) else {
-            self.status = t!("MapViewer.player.players.clipboard_no_item_id");
-            cx.notify();
-            return;
-        };
-        self.run_player_item_mutation(
-            PlayerItemMutation::AddItem {
-                kind: PlayerInventoryKind::Inventory,
-                name,
-            },
-            cx,
-        );
-    }
-
-    pub(super) fn paste_item_name(
-        &mut self,
-        kind: PlayerInventoryKind,
-        list_index: usize,
-        cx: &mut Context<Self>,
-    ) {
-        let value = clipboard_text(cx).trim().to_string();
-        if value.is_empty() {
-            self.status = t!("MapViewer.player.players.clipboard_name_empty");
-            cx.notify();
-            return;
-        }
-        self.run_player_item_mutation(
-            PlayerItemMutation::SetCustomName {
-                kind,
-                list_index,
-                value,
-            },
-            cx,
-        );
-    }
-
-    pub(super) fn paste_item_lore(
-        &mut self,
-        kind: PlayerInventoryKind,
-        list_index: usize,
-        cx: &mut Context<Self>,
-    ) {
-        let text = clipboard_text(cx);
-        let lines = text
-            .lines()
-            .map(str::trim_end)
-            .filter(|line| !line.is_empty())
-            .map(ToOwned::to_owned)
-            .collect::<Vec<_>>();
-        if lines.is_empty() {
-            self.status = t!("MapViewer.player.players.clipboard_lore_empty");
-            cx.notify();
-            return;
-        }
-        self.run_player_item_mutation(
-            PlayerItemMutation::SetLore {
-                kind,
-                list_index,
-                lines,
-            },
-            cx,
-        );
-    }
-
-    pub(super) fn paste_item_enchant(
-        &mut self,
-        kind: PlayerInventoryKind,
-        list_index: usize,
-        cx: &mut Context<Self>,
-    ) {
-        let text = clipboard_text(cx);
-        let Some((id, level)) = parse_enchant_spec(&text) else {
-            self.status = t!("MapViewer.player.players.clipboard_enchant_invalid");
-            cx.notify();
-            return;
-        };
-        self.run_player_item_mutation(
-            PlayerItemMutation::AddEnchant {
-                kind,
-                list_index,
-                id,
-                level,
-            },
-            cx,
-        );
-    }
-
-    pub(super) fn run_player_item_mutation(
-        &mut self,
-        mutation: PlayerItemMutation,
-        cx: &mut Context<Self>,
-    ) {
-        let _i18n = cx.global::<I18n>().clone();
-        let player_item_written = t!("MapViewer.player_item_written");
-        let Some(id) = self.players.selected.clone() else {
-            self.status = t!("MapViewer.select_player_record");
-            cx.notify();
-            return;
-        };
-        if self.players.saving {
-            self.status = t!("MapViewer.player_write_pending");
-            cx.notify();
-            return;
-        }
-
-        let label = mutation.history_label();
-        self.players.pending_save_confirmation = None;
-        self.players.saving = true;
-        self.players.generation = self.players.generation.saturating_add(1);
-        let generation = self.players.generation;
-        let world_path = self.world_path.clone();
-        self.status = t!("MapViewer.performing_edit", action = &label);
-        cx.notify();
-
-        cx.spawn(async move |handle, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let mut options = bedrock_world::OpenOptions::default();
-                    options.read_only = false;
-                    let world = World::open(&world_path, options)
-                        .map_err(|error| error.to_string())?;
-                    let history_capture =
-                        capture_player_history(&world_path, &id, label.clone());
-
-                    let mut data = world
-                        .player(&id)
-                        .map_err(|error| error.to_string())?
-                        .ok_or_else(|| t!("MapViewer.player.players.record_missing").to_string())?;
-                    apply_player_item_mutation(&mut data.nbt, &mutation)?;
-                    data.refresh_saved_items();
-                    world
-                        .save_player(&data)
-                        .map_err(|error| error.to_string())?;
-                    let detail = player_detail_from_data(data).map_err(|error| error.to_string());
-
-                    match (history_capture, detail) {
-                        (Ok(capture), Ok(detail)) => {
-                            complete_after(capture, label.clone())?;
-                            Ok(detail)
-                        }
-                        (Ok(capture), Err(error)) => {
-                            let _ = complete_failed(capture, error.clone());
-                            Err(error)
-                        }
-                        (Err(error), Ok(detail)) => {
-                            tracing::warn!(%error, "map history capture failed after player item edit");
-                            Ok(detail)
-                        }
-                        (Err(history_error), Err(write_error)) => {
-                            Err(t!("MapViewer.player.players.history_capture_failed", error = write_error, history = history_error)
-                                .to_string())
-                        }
-                    }
-                })
-                .await;
-
-            let Some(view) = handle.upgrade() else {
-                return Ok(());
-            };
-            view.update(cx, move |this, cx| {
-                if this.players.generation != generation {
-                    return;
-                }
-                this.players.saving = false;
-                match result {
-                    Ok(detail) => {
-                        this.players.detail = Some(detail);
-                        this.status = player_item_written.clone();
-                    }
-                    Err(error) => {
-                        this.players.error = Some(SharedString::from(error.clone()));
-                        this.status = SharedString::from(error);
-                    }
-                }
-                cx.notify();
-            })?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .detach();
     }
 
     pub(super) fn run_player_quick_edit(&mut self, edit: PlayerQuickEdit, cx: &mut Context<Self>) {
@@ -856,7 +592,8 @@ impl View {
             return;
         }
 
-        let instance_root = PathBuf::from(self.version.path.as_ref());
+        let Some(version) = self.version.as_ref() else { return };
+        let instance_root = PathBuf::from(version.path.as_ref());
         let slot = player_item_catalog_slot(&instance_root);
         if let Some(cached) = slot.get().cloned() {
             self.player_item_catalog = cached;
@@ -889,12 +626,24 @@ impl View {
         .detach();
     }
 
-    pub(super) fn player_item_catalog(&self) -> Arc<Vec<PlayerItemTexture>> {
-        Arc::clone(&self.player_item_catalog)
+    pub(super) fn player_item_texture(&self, item_name: Option<&str>) -> Option<Arc<Path>> {
+        let name = item_name?.trim();
+        if name.is_empty() { return None; }
+        let id = normalize_item_id(name);
+        self.player_item_catalog.textures.get(&id).cloned()
     }
+}
 
-    pub(super) fn player_quick_item_catalog(&self) -> Vec<PlayerItemTexture> {
-        let catalog = self.player_item_catalog();
+/// Build once per instance in the existing background loader. The render path
+/// uses a borrowed inventory snapshot and constant-time texture lookups.
+#[derive(Default)]
+pub(super) struct PlayerCatalog {
+    textures: HashMap<String, Arc<Path>>,
+    pub(super) quick: Vec<PlayerItemTexture>,
+}
+
+impl PlayerCatalog {
+    fn build(catalog: BTreeMap<String, PlayerItemTexture>) -> Self {
         let common = [
             "minecraft:stone",
             "minecraft:dirt",
@@ -923,12 +672,12 @@ impl View {
         let mut output = Vec::with_capacity(PLAYER_ITEM_CATALOG_LIMIT);
         let mut used = BTreeSet::new();
         for id in common {
-            if let Some(entry) = catalog.iter().find(|entry| entry.id.as_ref() == id) {
+            if let Some(entry) = catalog.get(id) {
                 used.insert(entry.id.to_string());
                 output.push(entry.clone());
             }
         }
-        for entry in catalog.iter() {
+        for entry in catalog.values() {
             if output.len() >= PLAYER_ITEM_CATALOG_LIMIT {
                 break;
             }
@@ -936,29 +685,15 @@ impl View {
                 output.push(entry.clone());
             }
         }
-        output
-    }
 
-    pub(super) fn player_item_texture(&self, item_name: Option<&str>) -> Option<Arc<Path>> {
-        let name = item_name?.trim();
-        if name.is_empty() {
-            return None;
+        let mut textures = HashMap::with_capacity(catalog.len());
+        for (id, entry) in catalog {
+            if let Some(stem) = entry.path.file_stem().and_then(|s| s.to_str()) {
+                textures.entry(normalize_item_id(stem)).or_insert_with(|| entry.path.clone());
+            }
+            textures.entry(id).or_insert(entry.path);
         }
-        let normalized = normalize_item_id(name);
-        let short = normalized
-            .strip_prefix("minecraft:")
-            .unwrap_or(normalized.as_str());
-        self.player_item_catalog()
-            .iter()
-            .find(|entry| {
-                entry.id.as_ref().eq_ignore_ascii_case(&normalized)
-                    || entry
-                        .path
-                        .file_stem()
-                        .and_then(|value| value.to_str())
-                        .is_some_and(|stem| stem.eq_ignore_ascii_case(short))
-            })
-            .map(|entry| entry.path.clone())
+        Self { textures, quick: output }
     }
 }
 
@@ -1101,7 +836,7 @@ pub(super) fn player_detail_from_data(data: PlayerData) -> Result<PlayerDetail, 
             return Err(t!("MapViewer.player.players.nbt_root_not_compound").to_string());
         }
     };
-    let items = collect_inventory_items(&data.nbt);
+    let items = player_inventory_entries(&data.nbt);
     let json = pretty_json(
         serde_json::to_value(&data.nbt)
             .map_err(|error| t!("MapViewer.player.players.nbt_to_json_failed", error = error).to_string())?,
@@ -1112,7 +847,7 @@ pub(super) fn player_detail_from_data(data: PlayerData) -> Result<PlayerDetail, 
         position: nbt_vec3_f64(root.get("Pos")),
         dimension_id: root.get("DimensionId").and_then(NbtTag::as_i32),
         item_count: items.len(),
-        items,
+        items: items.into(),
         nbt: data.nbt,
         json,
     })
@@ -1168,14 +903,7 @@ fn inventory_kind_rank(kind: PlayerInventoryKind) -> u8 {
     }
 }
 
-pub(super) fn collect_inventory_items(tag: &NbtTag) -> Vec<bedrock_world::ItemStack> {
-    player_inventory_entries(tag)
-        .into_iter()
-        .map(|entry| entry.item)
-        .collect()
-}
-
-fn item_stack_from_compound(
+pub(super) fn item_stack_from_compound(
     compound: &indexmap::IndexMap<String, NbtTag>,
     item: &NbtTag,
 ) -> bedrock_world::ItemStack {
@@ -1225,22 +953,6 @@ pub(super) fn player_item_custom_name(tag: &NbtTag) -> Option<String> {
         return None;
     };
     nbt_string_any(display.get("Name"))
-}
-
-pub(super) fn player_item_lore_count(tag: &NbtTag) -> usize {
-    let Some(item) = nbt_compound(tag) else {
-        return 0;
-    };
-    let Some(NbtTag::Compound(user_tag)) = item.get("tag") else {
-        return 0;
-    };
-    let Some(NbtTag::Compound(display)) = user_tag.get("display") else {
-        return 0;
-    };
-    let Some(NbtTag::List(lines)) = display.get("Lore") else {
-        return 0;
-    };
-    lines.len()
 }
 
 pub(super) fn localized_enchant_name(i18n: &I18n, id: i16) -> SharedString {
@@ -1351,344 +1063,11 @@ pub(super) fn apply_player_quick_edit(
     Ok(())
 }
 
-pub(super) fn apply_player_item_mutation(
-    tag: &mut NbtTag,
-    mutation: &PlayerItemMutation,
-) -> Result<(), String> {
-    let root = player_root_mut(tag)?;
-    match mutation {
-        PlayerItemMutation::AddItem { kind, name } => {
-            let list = inventory_list_mut(root, *kind)?;
-            let slot = if *kind == PlayerInventoryKind::Inventory {
-                next_free_slot(list, PLAYER_MAIN_INVENTORY_SIZE)
-                    .ok_or_else(|| t!("MapViewer.player.players.main_inventory_full").to_string())?
-            } else {
-                next_free_slot(list, i32::from(i8::MAX))
-                    .unwrap_or(i32::try_from(list.len()).unwrap_or(i32::from(i8::MAX)))
-            };
-            let item = new_item(name, slot)?;
-            replace_empty_slot_or_push(list, slot, item);
-        }
-        PlayerItemMutation::DeleteItem { kind, list_index } => {
-            let list = inventory_list_mut(root, *kind)?;
-            let item = list
-                .get(*list_index)
-                .ok_or_else(|| t!("MapViewer.player.players.item_index_stale").to_string())?;
-            let slot = nbt_compound(item)
-                .and_then(|compound| compound.get("Slot").and_then(NbtTag::as_i32))
-                .unwrap_or(*list_index as i32);
-            list[*list_index] = empty_item_for_slot(slot);
-        }
-        PlayerItemMutation::DuplicateItem { kind, list_index } => {
-            let list = inventory_list_mut(root, *kind)?;
-            let mut cloned = list
-                .get(*list_index)
-                .cloned()
-                .ok_or_else(|| t!("MapViewer.player.players.item_index_stale").to_string())?;
-            let slot = if *kind == PlayerInventoryKind::Inventory {
-                next_free_slot(list, PLAYER_MAIN_INVENTORY_SIZE)
-                    .ok_or_else(|| t!("MapViewer.player.players.main_inventory_full").to_string())?
-            } else {
-                next_free_slot(list, i32::from(i8::MAX))
-                    .unwrap_or(i32::try_from(list.len()).unwrap_or(i32::from(i8::MAX)))
-            };
-            set_item_slot(&mut cloned, slot)?;
-            replace_empty_slot_or_push(list, slot, cloned);
-        }
-        PlayerItemMutation::AdjustCount {
-            kind,
-            list_index,
-            delta,
-        } => {
-            let item = inventory_item_mut(root, *kind, *list_index)?;
-            let compound = item_compound_mut(item)?;
-            let current = compound.get("Count").and_then(NbtTag::as_i32).unwrap_or(1);
-            let value = current.saturating_add(*delta).clamp(1, i32::from(i8::MAX)) as i8;
-            compound.insert("Count".to_string(), NbtTag::Byte(value));
-        }
-        PlayerItemMutation::SetCount {
-            kind,
-            list_index,
-            value,
-        } => {
-            let item = inventory_item_mut(root, *kind, *list_index)?;
-            item_compound_mut(item)?.insert("Count".to_string(), NbtTag::Byte((*value).max(1)));
-        }
-        PlayerItemMutation::AdjustDamage {
-            kind,
-            list_index,
-            delta,
-        } => {
-            let item = inventory_item_mut(root, *kind, *list_index)?;
-            let compound = item_compound_mut(item)?;
-            let current = compound.get("Damage").and_then(NbtTag::as_i32).unwrap_or(0);
-            let value = current
-                .saturating_add(*delta)
-                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-            compound.insert("Damage".to_string(), NbtTag::Short(value));
-        }
-        PlayerItemMutation::SetDamage {
-            kind,
-            list_index,
-            value,
-        } => {
-            let item = inventory_item_mut(root, *kind, *list_index)?;
-            item_compound_mut(item)?.insert("Damage".to_string(), NbtTag::Short(*value));
-        }
-        PlayerItemMutation::SetCustomName {
-            kind,
-            list_index,
-            value,
-        } => {
-            let item = inventory_item_mut(root, *kind, *list_index)?;
-            let compound = item_compound_mut(item)?;
-            let user_tag = nested_compound_mut(compound, "tag");
-            let display = nested_compound_mut(user_tag, "display");
-            display.insert("Name".to_string(), NbtTag::String(value.clone()));
-        }
-        PlayerItemMutation::SetLore {
-            kind,
-            list_index,
-            lines,
-        } => {
-            let item = inventory_item_mut(root, *kind, *list_index)?;
-            let compound = item_compound_mut(item)?;
-            let user_tag = nested_compound_mut(compound, "tag");
-            let display = nested_compound_mut(user_tag, "display");
-            display.insert(
-                "Lore".to_string(),
-                NbtTag::List(lines.iter().cloned().map(NbtTag::String).collect()),
-            );
-        }
-        PlayerItemMutation::AddEnchant {
-            kind,
-            list_index,
-            id,
-            level,
-        } => {
-            let item = inventory_item_mut(root, *kind, *list_index)?;
-            let compound = item_compound_mut(item)?;
-            let user_tag = nested_compound_mut(compound, "tag");
-            let enchantments = nested_list_mut(user_tag, "ench");
-            if let Some(existing) = enchantments.iter_mut().find(|value| {
-                nbt_compound(value).and_then(|compound| compound.get("id").and_then(NbtTag::as_i32))
-                    == Some(i32::from(*id))
-            }) {
-                let existing = item_compound_mut(existing)?;
-                existing.insert("lvl".to_string(), NbtTag::Short(*level));
-            } else {
-                enchantments.push(enchant_tag(*id, *level));
-            }
-        }
-        PlayerItemMutation::AdjustEnchant {
-            kind,
-            list_index,
-            enchant_index,
-            delta,
-        } => {
-            let item = inventory_item_mut(root, *kind, *list_index)?;
-            let compound = item_compound_mut(item)?;
-            let user_tag = nested_compound_mut(compound, "tag");
-            let enchantments = nested_list_mut(user_tag, "ench");
-            let enchantment = enchantments
-                .get_mut(*enchant_index)
-                .ok_or_else(|| t!("MapViewer.player.players.enchant_index_stale").to_string())?;
-            let enchantment = item_compound_mut(enchantment)?;
-            let current = enchantment.get("lvl").and_then(NbtTag::as_i32).unwrap_or(1);
-            let value = current
-                .saturating_add(i32::from(*delta))
-                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-            enchantment.insert("lvl".to_string(), NbtTag::Short(value));
-        }
-        PlayerItemMutation::RemoveEnchant {
-            kind,
-            list_index,
-            enchant_index,
-        } => {
-            let item = inventory_item_mut(root, *kind, *list_index)?;
-            let compound = item_compound_mut(item)?;
-            let user_tag = nested_compound_mut(compound, "tag");
-            let enchantments = nested_list_mut(user_tag, "ench");
-            if *enchant_index >= enchantments.len() {
-                return Err(t!("MapViewer.player.players.enchant_index_stale").to_string());
-            }
-            enchantments.remove(*enchant_index);
-        }
-    }
-    Ok(())
-}
-
 fn player_root_mut(tag: &mut NbtTag) -> Result<&mut indexmap::IndexMap<String, NbtTag>, String> {
     match tag {
         NbtTag::Compound(root) => Ok(root),
         _ => Err(t!("MapViewer.player.players.nbt_root_not_compound").to_string()),
     }
-}
-
-fn inventory_list_mut(
-    root: &mut indexmap::IndexMap<String, NbtTag>,
-    kind: PlayerInventoryKind,
-) -> Result<&mut Vec<NbtTag>, String> {
-    let key = kind.nbt_key().to_string();
-    if !root.contains_key(&key) {
-        root.insert(key.clone(), NbtTag::List(Vec::new()));
-    }
-    match root.get_mut(&key) {
-        Some(NbtTag::List(items)) => Ok(items),
-        Some(_) => Err(t!("MapViewer.player.players.nbt_not_list", kind = kind.nbt_key()).to_string()),
-        None => Err(t!("MapViewer.player.players.nbt_create_failed", kind = kind.nbt_key()).to_string()),
-    }
-}
-
-fn inventory_item_mut(
-    root: &mut indexmap::IndexMap<String, NbtTag>,
-    kind: PlayerInventoryKind,
-    list_index: usize,
-) -> Result<&mut NbtTag, String> {
-    inventory_list_mut(root, kind)?
-        .get_mut(list_index)
-        .ok_or_else(|| t!("MapViewer.player.players.item_index_stale").to_string())
-}
-
-fn item_compound_mut(tag: &mut NbtTag) -> Result<&mut indexmap::IndexMap<String, NbtTag>, String> {
-    match tag {
-        NbtTag::Compound(compound) => Ok(compound),
-        _ => Err(t!("MapViewer.player.players.item_nbt_not_compound").to_string()),
-    }
-}
-
-fn nested_compound_mut<'a>(
-    parent: &'a mut indexmap::IndexMap<String, NbtTag>,
-    key: &str,
-) -> &'a mut indexmap::IndexMap<String, NbtTag> {
-    if !matches!(parent.get(key), Some(NbtTag::Compound(_))) {
-        parent.insert(key.to_string(), NbtTag::Compound(indexmap::IndexMap::new()));
-    }
-    match parent.get_mut(key) {
-        Some(NbtTag::Compound(compound)) => compound,
-        _ => unreachable!("compound was inserted above"),
-    }
-}
-
-fn nested_list_mut<'a>(
-    parent: &'a mut indexmap::IndexMap<String, NbtTag>,
-    key: &str,
-) -> &'a mut Vec<NbtTag> {
-    if !matches!(parent.get(key), Some(NbtTag::List(_))) {
-        parent.insert(key.to_string(), NbtTag::List(Vec::new()));
-    }
-    match parent.get_mut(key) {
-        Some(NbtTag::List(items)) => items,
-        _ => unreachable!("list was inserted above"),
-    }
-}
-
-fn next_free_slot(items: &[NbtTag], max_slots: i32) -> Option<i32> {
-    let mut occupied = BTreeSet::new();
-    for (index, item) in items.iter().enumerate() {
-        let Some(compound) = nbt_compound(item) else {
-            continue;
-        };
-        let Some(name) = nbt_string_any(compound.get("Name")) else {
-            continue;
-        };
-        if name.trim().is_empty() {
-            continue;
-        }
-        let slot = compound.get("Slot").and_then(NbtTag::as_i32).unwrap_or(index as i32);
-        occupied.insert(slot);
-    }
-    (0..max_slots).find(|slot| !occupied.contains(slot))
-}
-
-fn replace_empty_slot_or_push(items: &mut Vec<NbtTag>, slot: i32, item: NbtTag) {
-    if let Some(index) = items.iter().position(|value| {
-        let Some(compound) = nbt_compound(value) else {
-            return false;
-        };
-        let value_slot = compound.get("Slot").and_then(NbtTag::as_i32);
-        let empty = nbt_string_any(compound.get("Name")).is_none_or(|name| name.trim().is_empty());
-        empty && value_slot == Some(slot)
-    }) {
-        items[index] = item;
-    } else {
-        items.push(item);
-    }
-}
-
-fn new_item(name: &str, slot: i32) -> Result<NbtTag, String> {
-    let slot = i8::try_from(slot).map_err(|_| t!("MapViewer.player.players.slot_out_of_byte_range").to_string())?;
-    let mut compound = indexmap::IndexMap::new();
-    compound.insert("Name".to_string(), NbtTag::String(normalize_item_id(name)));
-    compound.insert("Count".to_string(), NbtTag::Byte(1));
-    compound.insert("Damage".to_string(), NbtTag::Short(0));
-    compound.insert("Slot".to_string(), NbtTag::Byte(slot));
-    compound.insert("WasPickedUp".to_string(), NbtTag::Byte(0));
-    Ok(NbtTag::Compound(compound))
-}
-
-fn empty_item_for_slot(slot: i32) -> NbtTag {
-    let mut compound = indexmap::IndexMap::new();
-    compound.insert("Name".to_string(), NbtTag::String(String::new()));
-    compound.insert("Count".to_string(), NbtTag::Byte(0));
-    compound.insert("Damage".to_string(), NbtTag::Short(0));
-    if let Ok(slot) = i8::try_from(slot) {
-        compound.insert("Slot".to_string(), NbtTag::Byte(slot));
-    }
-    compound.insert("WasPickedUp".to_string(), NbtTag::Byte(0));
-    NbtTag::Compound(compound)
-}
-
-fn set_item_slot(item: &mut NbtTag, slot: i32) -> Result<(), String> {
-    let slot = i8::try_from(slot).map_err(|_| t!("MapViewer.player.players.slot_out_of_byte_range").to_string())?;
-    item_compound_mut(item)?.insert("Slot".to_string(), NbtTag::Byte(slot));
-    Ok(())
-}
-
-fn enchant_tag(id: i16, level: i16) -> NbtTag {
-    let mut compound = indexmap::IndexMap::new();
-    compound.insert("id".to_string(), NbtTag::Short(id));
-    compound.insert("lvl".to_string(), NbtTag::Short(level));
-    NbtTag::Compound(compound)
-}
-
-fn clipboard_text(cx: &mut Context<View>) -> String {
-    cx.read_from_clipboard()
-        .and_then(|item| item.text())
-        .unwrap_or_default()
-}
-
-fn parse_item_id(text: &str) -> Option<String> {
-    let token = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?
-        .split_whitespace()
-        .next()?
-        .trim_matches(|character: char| {
-            matches!(
-                character,
-                '"' | '\'' | '`' | ',' | ';' | '[' | ']' | '{' | '}'
-            )
-        });
-    if token.is_empty()
-        || !token
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "_:-./".contains(character))
-    {
-        return None;
-    }
-    Some(normalize_item_id(token))
-}
-
-fn parse_enchant_spec(text: &str) -> Option<(i16, i16)> {
-    let normalized = text.trim().replace('=', ":").replace(',', ":");
-    let mut parts = normalized
-        .split(|character: char| character == ':' || character.is_whitespace())
-        .filter(|part| !part.is_empty());
-    let id = parts.next()?.parse::<i16>().ok()?;
-    let level = parts.next().unwrap_or("1").parse::<i16>().ok()?;
-    Some((id, level))
 }
 
 fn normalize_item_id(value: &str) -> String {
@@ -1700,7 +1079,7 @@ fn normalize_item_id(value: &str) -> String {
     }
 }
 
-type PlayerItemCatalogSlot = Arc<OnceLock<Arc<Vec<PlayerItemTexture>>>>;
+type PlayerItemCatalogSlot = Arc<OnceLock<Arc<PlayerCatalog>>>;
 
 fn player_item_catalog_slot(instance_root: &Path) -> PlayerItemCatalogSlot {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, PlayerItemCatalogSlot>>> = OnceLock::new();
@@ -1717,7 +1096,7 @@ fn player_item_catalog_slot(instance_root: &Path) -> PlayerItemCatalogSlot {
 
 pub(super) fn cached_item_catalog_snapshot(
     instance_root: &Path,
-) -> Option<Arc<Vec<PlayerItemTexture>>> {
+) -> Option<Arc<PlayerCatalog>> {
     player_item_catalog_slot(instance_root).get().cloned()
 }
 
@@ -1801,7 +1180,7 @@ fn scan_flat_textures(by_id: &mut BTreeMap<String, PlayerItemTexture>, dir: &Pat
             });
     }
 }
-fn load_item_catalog(instance_root: &Path) -> Vec<PlayerItemTexture> {
+fn load_item_catalog(instance_root: &Path) -> PlayerCatalog {
     let mut by_id = BTreeMap::<String, PlayerItemTexture>::new();
     for pack in player_resource_pack_roots(instance_root) {
         let textures = pack.join("textures");
@@ -1821,7 +1200,7 @@ fn load_item_catalog(instance_root: &Path) -> Vec<PlayerItemTexture> {
         scan_flat_textures(&mut by_id, &textures.join("items"));
         scan_flat_textures(&mut by_id, &textures.join("blocks"));
     }
-    by_id.into_values().collect()
+    PlayerCatalog::build(by_id)
 }
 
 fn texture_reference(value: &serde_json::Value) -> Option<&str> {
@@ -1898,56 +1277,19 @@ pub(super) fn nbt_number_f64(tag: &NbtTag) -> Option<f64> {
 }
 
 pub(super) fn player_detail_grid(colors: &ThemeColors, detail: &PlayerDetail) -> Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .gap(px(6.0))
-        .child(status_badge(colors, player_id_label(&detail.id)))
-        .child(status_badge(
-            colors,
-            detail
-                .unique_id
-                .map_or_else(|| "UID unknown".to_string(), |value| format!("UID {value}")),
-        ))
-        .child(status_badge(
-            colors,
-            detail.position.map_or_else(
-                || "Pos unknown".to_string(),
-                |position| {
-                    format!(
-                        "Pos {:.1}, {:.1}, {:.1}",
-                        position[0], position[1], position[2]
-                    )
-                },
-            ),
-        ))
-        .child(status_badge(
-            colors,
-            detail
-                .dimension_id
-                .map_or_else(|| "Dim unknown".to_string(), |value| format!("Dim {value}")),
-        ))
-}
-
-pub(super) fn player_inventory_summary(detail: &PlayerDetail) -> SharedString {
-    let entries = player_inventory_entries(&detail.nbt);
-    let mut main = 0usize;
-    let mut armor = 0usize;
-    let mut offhand = 0usize;
-    let mut ender = 0usize;
-    for entry in entries {
-        match entry.kind {
-            PlayerInventoryKind::Inventory => main += 1,
-            PlayerInventoryKind::Armor => armor += 1,
-            PlayerInventoryKind::Offhand => offhand += 1,
-            PlayerInventoryKind::EnderChest => ender += 1,
-        }
-    }
-    t!(
-        "MapViewer.player.players.inventory_summary",
-        main = main,
-        armor = armor,
-        offhand = offhand,
-        ender = ender
-    )
+    let row = |key: &'static str, title: SharedString, content: String| {
+        let visible = super::player_workspace::stable_middle_ellipsis(&content, 27);
+        let value = div().id(key).flex_1().min_w(px(0.)).text_right()
+            .text_color(colors.text_primary).truncate().child(visible);
+        div().flex().items_start().py(px(9.)).gap(px(9.)).border_b_1().border_color(colors.border)
+            .child(div().min_w(px(56.)).text_color(colors.text_secondary).child(title))
+            .child(crate::ui::components::tooltip::Tooltip::new(content).attach(value))
+    };
+    div().flex().flex_col().text_size(px(12.5)).line_height(px(18.))
+        .child(row("player-inspector-record", t!("MapViewer.studio.identity"), player_id_label(&detail.id)))
+        .child(row("player-inspector-uid", "UID".into(), detail.unique_id.map_or_else(|| "–".into(), |id| id.to_string())))
+        .child(row("player-inspector-position", t!("MapViewer.studio.location"), detail.position.map_or_else(|| "–".into(),
+            |[x,y,z]| format!("{x:.1}, {y:.1}, {z:.1}"))))
+        .child(row("player-inspector-dimension", t!("MapViewer.dimension"), detail.dimension_id.map_or_else(|| "–".into(),
+            |id| dimension_label(Dimension::from_id(id)))))
 }

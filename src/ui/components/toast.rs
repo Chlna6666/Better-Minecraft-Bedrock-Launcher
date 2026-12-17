@@ -1,84 +1,84 @@
-use crate::ui::animation::{ease_in_cubic, ease_out_back, ease_out_cubic};
-use crate::ui::components::page_shell::card_shadow;
+use crate::ui::animation::ease_out_cubic;
+use crate::ui::components::icon::themed_icon;
 use crate::ui::theme::ThemeColors;
 use gpui::AnimationExt as _;
 use gpui::*;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-const MAX_TOASTS: usize = 4;
+const MAX_TOASTS: usize = 3;
 const DEFAULT_DURATION: Duration = Duration::from_secs(3);
 const ERROR_DURATION: Duration = Duration::from_secs(30);
-const TOAST_WAKE_EPSILON: Duration = Duration::from_millis(8);
-// --- 动效参数（建议集中放这里，方便调参）---
-// Web 参考：`.upstream_bmbl_1/src/components/Toast.css`（`--toast-anim-duration`）
-const FADE_IN: Duration = Duration::from_millis(280); // 进入动画时长
-const FADE_OUT: Duration = Duration::from_millis(280); // 退出 + 回收（折叠）动画时长
-
-// 多个 Toast 连续弹出时，后续 Toast 的入场延迟。
-// 0 = 同时入场；多个 Toast 连续触发时可避免排队造成的层叠抖动感。
-const STAGGER_IN_MS: u64 = 0;
-
-// 外观几何参数。
-const TOAST_RADIUS_PX: f32 = crate::ui::theme::tokens::radius::MD; // 圆角半径（紧凑浮层统一 12）
-const TOAST_SPACING_PX: f32 = 6.0; // Toast 堆叠间距（垂直）
-const TOAST_MIN_WIDTH_PX: f32 = 180.0;
-const TOAST_MAX_WIDTH_PX: f32 = 400.0;
-const TOAST_SIDE_PADDING_PX: f32 = 24.0;
-const TOAST_CONTENT_GAP_PX: f32 = 8.0;
-const TOAST_ICON_PX: f32 = 16.0;
-const TOAST_CLOSE_HIT_SIZE_PX: f32 = 24.0;
-const TOAST_BODY_H_PX: f32 = 32.0;
-const TOAST_SLOT_H_PX: f32 = 40.0;
-const ERROR_TOAST_SLOT_H_PX: f32 = 80.0;
-
-// 进入/退出滑动距离（像素）。
-const ENTER_SLIDE_PX: f32 = 56.0; // 入场时从屏外滑入的距离
-const EXIT_SLIDE_PX: f32 = 24.0; // 退场时滑走的距离
-
-fn width_for_message(message: &str) -> Pixels {
-    let mut body_width = 0.0;
-    for character in message.chars() {
-        body_width += if character.is_ascii() {
-            match character {
-                ' ' => 4.5,
-                'i' | 'l' | 'I' | '1' | '!' | ':' | ';' | '.' | ',' => 4.5,
-                'm' | 'w' | 'M' | 'W' => 9.5,
-                _ => 7.0,
-            }
-        } else {
-            12.0
-        };
-    }
-
-    let estimated_width = TOAST_SIDE_PADDING_PX
-        + TOAST_ICON_PX
-        + TOAST_CONTENT_GAP_PX
-        + body_width
-        + TOAST_CONTENT_GAP_PX
-        + TOAST_CLOSE_HIT_SIZE_PX
-        + TOAST_SIDE_PADDING_PX;
-
-    px(estimated_width.clamp(TOAST_MIN_WIDTH_PX, TOAST_MAX_WIDTH_PX))
-}
+const PENDING_DURATION: Duration = Duration::from_secs(60);
+const FADE_IN: Duration = Duration::from_millis(180);
+const FADE_OUT: Duration = Duration::from_millis(135);
+const GAP: f32 = 8.;
+const ICON: f32 = 17.;
+const CLOSE: f32 = 26.;
+const TEXT_SIZE: f32 = 13.;
+const LINE_HEIGHT: f32 = 18.;
+const DETAILS_HEIGHT: f32 = 19.;
+const MAX_LINES: usize = 3;
+const MAX_WIDTH: f32 = 420.;
+const LEADING: f32 = 14.;
+const TRAILING: f32 = 8.;
+const CHROME_WIDTH: f32 = LEADING + ICON + GAP + GAP + CLOSE + TRAILING;
 
 fn slide_translation(direction: ToastSlideDirection, distance: f32) -> Point<Pixels> {
     match direction {
-        ToastSlideDirection::FromTop => point(px(0.0), px(-distance)),
-        ToastSlideDirection::FromBottom => point(px(0.0), px(distance)),
-        ToastSlideDirection::FromLeft => point(px(-distance), px(0.0)),
-        ToastSlideDirection::FromRight => point(px(distance), px(0.0)),
+        ToastSlideDirection::FromTop => point(px(0.), px(-distance)),
+        ToastSlideDirection::FromBottom => point(px(0.), px(distance)),
+        ToastSlideDirection::FromLeft => point(px(-distance), px(0.)),
+        ToastSlideDirection::FromRight => point(px(distance), px(0.)),
     }
 }
 
-fn visual_animating(
-    now: Instant,
-    visible_from: Instant,
-    appear_t: f32,
-    fade_from: Instant,
-    disappear_t: f32,
-) -> bool {
-    now < visible_from || appear_t < 1.0 || (now >= fade_from && disappear_t < 1.0)
+/// One timeline for the card, its glyphs and the space it occupies in the stack.
+#[derive(Debug, Clone, Copy)]
+struct Motion {
+    opacity: f32,
+    travel: f32,
+    occupancy: f32,
+    animating: bool,
+}
+
+impl Motion {
+    fn sample(item: &ToastItem, now: Instant, reduced: bool) -> Self {
+        let fade = item.fade_from();
+        if reduced {
+            let visible = if fade.is_some_and(|time| now >= time) {
+                0.
+            } else {
+                1.
+            };
+            return Self {
+                opacity: visible,
+                travel: 0.,
+                occupancy: visible,
+                animating: false,
+            };
+        }
+        // Dismissing during entry must start at the actual presentation value,
+        // not briefly brighten a partially shown toast or make it jump.
+        let entry_time = fade.map_or(now, |at| at.min(now));
+        let enter = ease_out_cubic(
+            (entry_time
+                .saturating_duration_since(item.entered_at)
+                .as_secs_f32()
+                / FADE_IN.as_secs_f32())
+            .min(1.),
+        );
+        let exit = fade.filter(|at| now >= *at).map_or(0., |at| {
+            ease_out_cubic((now.duration_since(at).as_secs_f32() / FADE_OUT.as_secs_f32()).min(1.))
+        });
+        Self {
+            opacity: enter * (1. - exit),
+            travel: (1. - enter) * 10. * (1. - exit) + exit * 6.,
+            // Give a new card room early; reclaim the slot as its ink disappears.
+            occupancy: (enter * 1.6).min(1.) * (1. - exit * exit),
+            animating: !item.expired(now) && (enter < 1. || fade.is_some_and(|at| now >= at)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -176,10 +176,10 @@ impl ToastOverlayOptions {
 impl Default for ToastOverlayOptions {
     fn default() -> Self {
         Self {
-            placement: ToastPlacement::BottomRight,
+            placement: ToastPlacement::BottomCenter,
             stack_direction: ToastStackDirection::Up,
-            slide_direction: ToastSlideDirection::FromRight,
-            insets: ToastInsets::all(px(22.0)),
+            slide_direction: ToastSlideDirection::FromBottom,
+            insets: ToastInsets::all(px(16.)).with_bottom(px(28.)),
         }
     }
 }
@@ -193,22 +193,93 @@ struct ToastItem {
     target_window: Option<WindowId>,
     kind: ToastKind,
     message: SharedString,
-    created_at: Instant,
-    anim_delay: Duration,
+    // A progress update changes the deadline, not the entrance animation.
+    entered_at: Instant,
+    refreshed_at: Instant,
     duration: Duration,
+    pending: bool,
+    paused_at: Option<Instant>,
     dismissed_at: Option<Instant>,
     diagnostic_report_id: Option<String>,
+}
+
+impl ToastItem {
+    fn new(
+        id: ToastId,
+        target_window: Option<WindowId>,
+        kind: ToastKind,
+        message: SharedString,
+        duration: Duration,
+        now: Instant,
+    ) -> Self {
+        Self {
+            id,
+            target_window,
+            kind,
+            message,
+            entered_at: now,
+            refreshed_at: now,
+            duration: if kind == ToastKind::Error {
+                duration.max(ERROR_DURATION)
+            } else {
+                duration
+            },
+            pending: false,
+            paused_at: None,
+            dismissed_at: None,
+            diagnostic_report_id: None,
+        }
+    }
+
+    fn fade_from(&self) -> Option<Instant> {
+        self.dismissed_at.or_else(|| {
+            self.paused_at
+                .is_none()
+                .then(|| self.refreshed_at.checked_add(self.duration))
+                .flatten()
+        })
+    }
+
+    fn active(&self, now: Instant) -> bool {
+        self.fade_from().is_none_or(|fade| now < fade)
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.fade_from()
+            .is_some_and(|fade| now.saturating_duration_since(fade) >= FADE_OUT)
+    }
+
+    fn dismiss(&mut self, now: Instant) {
+        if self.active(now) {
+            self.dismissed_at = Some(now);
+            self.paused_at = None;
+        }
+    }
+
+    fn hover(&mut self, over: bool, now: Instant) {
+        if !self.active(now) {
+            return;
+        }
+        if over {
+            self.paused_at.get_or_insert(now);
+        } else if let Some(start) = self.paused_at.take() {
+            self.refreshed_at += now.saturating_duration_since(start);
+        }
+    }
+
+    fn refresh(&mut self, now: Instant) {
+        self.refreshed_at = now;
+        if self.paused_at.is_some() {
+            self.paused_at = Some(now);
+        }
+    }
 }
 
 pub struct ToastState {
     next_id: u64,
     items: VecDeque<ToastItem>,
     breadcrumb: Option<ToastItem>,
-
-    placement: ToastPlacement,
-    stack_direction: ToastStackDirection,
-    slide_direction: ToastSlideDirection,
-    insets: ToastInsets,
+    options: ToastOverlayOptions,
 }
 
 impl Default for ToastState {
@@ -217,10 +288,7 @@ impl Default for ToastState {
             next_id: 1,
             items: VecDeque::new(),
             breadcrumb: None,
-            placement: ToastPlacement::BottomRight,
-            stack_direction: ToastStackDirection::Up,
-            slide_direction: ToastSlideDirection::FromRight,
-            insets: ToastInsets::all(px(22.0)),
+            options: ToastOverlayOptions::default(),
         }
     }
 }
@@ -228,6 +296,12 @@ impl Default for ToastState {
 impl Global for ToastState {}
 
 impl ToastState {
+    fn allocate_id(&mut self) -> ToastId {
+        let id = ToastId(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
     fn push(
         &mut self,
         target_window: Option<WindowId>,
@@ -236,60 +310,88 @@ impl ToastState {
         duration: Duration,
         now: Instant,
     ) -> ToastId {
-        if message.as_ref().trim().is_empty() {
+        if message.trim().is_empty() {
             return ToastId(0);
         }
-
-        let id = ToastId(self.next_id);
-        self.next_id = self.next_id.saturating_add(1);
-        let queue_index = self.items.len().min(MAX_TOASTS.saturating_sub(1)) as u64;
-        let anim_delay = Duration::from_millis(STAGGER_IN_MS.saturating_mul(queue_index));
-
-        self.items.push_back(ToastItem {
+        // Repeated feedback is one piece of information. Never share an id
+        // between unresolved tasks, even if they use the same status label.
+        if duration == DEFAULT_DURATION
+            && let Some(item) = self.items.iter_mut().rev().find(|item| {
+                !item.pending
+                    && item.active(now)
+                    && item.target_window == target_window
+                    && item.kind == kind
+                    && item.message == message
+                    && item.duration
+                        == if kind == ToastKind::Error {
+                            ERROR_DURATION
+                        } else {
+                            duration
+                        }
+            })
+        {
+            item.refresh(now);
+            return item.id;
+        }
+        let id = self.allocate_id();
+        self.items.push_back(ToastItem::new(
             id,
             target_window,
             kind,
             message,
-            created_at: now,
-            anim_delay,
-            duration: if kind == ToastKind::Error {
-                duration.max(ERROR_DURATION)
-            } else {
-                duration
-            },
-            dismissed_at: None,
-            diagnostic_report_id: None,
-        });
+            duration,
+            now,
+        ));
 
-        // If we exceed the visible limit, start an exit animation for the oldest toast instead of
-        // removing it immediately. Immediate removal causes visible stack "jitter".
-        let mut active_count = self
+        // The import window must not evict the main window's notifications.
+        // One transient exit slot per window bounds layout work during bursts.
+        let mut count = 0;
+        for item in self
+            .items
+            .iter_mut()
+            .rev()
+            .filter(|item| item.target_window == target_window)
+        {
+            if item.active(now) {
+                count += 1;
+                if count > MAX_TOASTS {
+                    item.dismiss(now);
+                }
+            }
+        }
+        while self
             .items
             .iter()
-            .filter(|item| item.dismissed_at.is_none())
-            .count();
-        while active_count > MAX_TOASTS {
-            if let Some(oldest) = self
-                .items
-                .iter_mut()
-                .find(|item| item.dismissed_at.is_none())
-            {
-                oldest.dismissed_at.get_or_insert(now);
-            } else {
-                break;
-            }
-            active_count = self
+            .filter(|item| item.target_window == target_window)
+            .count()
+            > MAX_TOASTS + 1
+        {
+            let Some(index) = self
                 .items
                 .iter()
-                .filter(|item| item.dismissed_at.is_none())
-                .count();
+                .position(|item| item.target_window == target_window && !item.active(now))
+            else {
+                break;
+            };
+            self.items.remove(index);
         }
-
-        // Hard cap to prevent unbounded growth if pushes happen faster than we can animate out.
-        while self.items.len() > MAX_TOASTS.saturating_add(6) {
+        // A retired window can no longer send a pointer-leave notification.
+        while self.items.len() > 32 {
             self.items.pop_front();
         }
+        id
+    }
 
+    fn push_pending(
+        &mut self,
+        target: Option<WindowId>,
+        message: SharedString,
+        now: Instant,
+    ) -> ToastId {
+        let id = self.push(target, ToastKind::Info, message, PENDING_DURATION, now);
+        if let Some(item) = self.items.back_mut().filter(|item| item.id == id) {
+            item.pending = true;
+        }
         id
     }
 
@@ -299,66 +401,51 @@ impl ToastState {
         message: SharedString,
         now: Instant,
     ) -> ToastId {
-        if message.as_ref().trim().is_empty() {
+        if message.trim().is_empty() {
             return ToastId(0);
         }
-
-        let id = if let Some(item) = self.breadcrumb.as_mut() {
-            item.target_window = target_window;
+        if let Some(item) = self
+            .breadcrumb
+            .as_mut()
+            .filter(|item| item.target_window == target_window && item.active(now))
+        {
             item.message = message;
-            item.created_at = now;
-            item.anim_delay = Duration::ZERO;
-            item.duration = DEFAULT_DURATION;
-            item.dismissed_at = None;
-            item.id
-        } else {
-            let id = ToastId(self.next_id);
-            self.next_id = self.next_id.saturating_add(1);
-            self.breadcrumb = Some(ToastItem {
-                id,
-                target_window,
-                kind: ToastKind::Info,
-                message,
-                created_at: now,
-                anim_delay: Duration::ZERO,
-                duration: DEFAULT_DURATION,
-                dismissed_at: None,
-                diagnostic_report_id: None,
-            });
-            id
-        };
-
+            item.refresh(now);
+            return item.id;
+        }
+        let id = self.allocate_id();
+        self.breadcrumb = Some(ToastItem::new(
+            id,
+            target_window,
+            ToastKind::Info,
+            message,
+            DEFAULT_DURATION,
+            now,
+        ));
         id
     }
 
+    fn get_mut(&mut self, id: ToastId) -> Option<&mut ToastItem> {
+        self.items
+            .iter_mut()
+            .chain(self.breadcrumb.iter_mut())
+            .find(|item| item.id == id)
+    }
+
     fn attach_diagnostic(&mut self, toast_id: ToastId, report_id: String) {
-        if let Some(item) = self.items.iter_mut().find(|item| item.id == toast_id) {
+        if let Some(item) = self.get_mut(toast_id) {
             item.diagnostic_report_id = Some(report_id);
         }
     }
 
-    fn fade_from(item: &ToastItem) -> Instant {
-        item.dismissed_at
-            .unwrap_or_else(|| item.created_at + item.anim_delay + item.duration)
-    }
-
-    fn is_expired(item: &ToastItem, now: Instant) -> bool {
-        now.saturating_duration_since(Self::fade_from(item)) >= FADE_OUT
-    }
-
     fn prune_expired(&mut self, now: Instant) {
-        while let Some(front) = self.items.front() {
-            if !Self::is_expired(front, now) {
-                break;
-            }
-            self.items.pop_front();
-        }
-
-        let breadcrumb_expired = self
+        // A 30 s diagnostic or a paused toast can outlive later entries.
+        self.items.retain(|item| !item.expired(now));
+        if self
             .breadcrumb
             .as_ref()
-            .is_some_and(|item| Self::is_expired(item, now));
-        if breadcrumb_expired {
+            .is_some_and(|item| item.expired(now))
+        {
             self.breadcrumb = None;
         }
     }
@@ -368,72 +455,34 @@ impl ToastState {
             .iter()
             .chain(self.breadcrumb.iter())
             .filter(|item| item.target_window == Some(window_id))
-            .filter_map(|item| {
-                if Self::is_expired(item, now) {
-                    return None;
-                }
-
-                let fade_from = Self::fade_from(item);
-                if now < fade_from {
-                    Some(fade_from)
-                } else if now < fade_from + FADE_OUT {
-                    None
-                } else {
-                    Some(now)
-                }
-            })
+            .filter_map(ToastItem::fade_from)
+            .filter(|fade| *fade > now)
             .min()
     }
 
     fn dismiss(&mut self, id: ToastId, now: Instant) {
-        if id.0 == 0 {
-            return;
-        }
-        if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
-            item.dismissed_at.get_or_insert(now);
-            return;
-        }
-
-        if let Some(item) = self.breadcrumb.as_mut().filter(|item| item.id == id) {
-            item.dismissed_at.get_or_insert(now);
+        if let Some(item) = self.get_mut(id) {
+            item.dismiss(now);
         }
     }
 
     fn resolve(&mut self, id: ToastId, kind: ToastKind, message: SharedString, now: Instant) {
-        if id.0 == 0 {
-            return;
-        }
-        if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
-            item.kind = kind;
-            if kind != ToastKind::Error {
-                item.diagnostic_report_id = None;
+        if let Some(item) = self.get_mut(id) {
+            if item.active(now) {
+                item.refresh(now);
+            } else if item.dismissed_at.is_none() {
+                // An already fading timeout must not be pushed back by resolution.
+                item.dismissed_at = item.fade_from();
             }
+            item.kind = kind;
+            item.pending = false;
+            item.diagnostic_report_id = None;
             item.message = message;
-            item.created_at = now;
-            item.anim_delay = Duration::ZERO;
             item.duration = if kind == ToastKind::Error {
                 ERROR_DURATION
             } else {
                 DEFAULT_DURATION
             };
-            // Respect a manually dismissed pending toast when an async job completes.
-            return;
-        }
-
-        if let Some(item) = self.breadcrumb.as_mut().filter(|item| item.id == id) {
-            item.kind = kind;
-            if kind != ToastKind::Error {
-                item.diagnostic_report_id = None;
-            }
-            item.message = message;
-            item.created_at = now;
-            item.anim_delay = Duration::ZERO;
-            item.duration = if kind == ToastKind::Error {
-                ERROR_DURATION
-            } else {
-                DEFAULT_DURATION
-            };
-            // Breadcrumb updates must not silently undo a manual dismissal.
         }
     }
 }
@@ -450,19 +499,19 @@ fn target_window(cx: &App) -> Option<WindowId> {
 
 pub fn set_placement(cx: &mut App, placement: ToastPlacement) {
     cx.update_global(|state: &mut ToastState, _cx| {
-        state.placement = placement;
+        state.options.placement = placement;
     });
 }
 
 pub fn set_stack_direction(cx: &mut App, direction: ToastStackDirection) {
     cx.update_global(|state: &mut ToastState, _cx| {
-        state.stack_direction = direction;
+        state.options.stack_direction = direction;
     });
 }
 
 pub fn set_slide_direction(cx: &mut App, direction: ToastSlideDirection) {
     cx.update_global(|state: &mut ToastState, _cx| {
-        state.slide_direction = direction;
+        state.options.slide_direction = direction;
     });
 }
 
@@ -472,7 +521,7 @@ pub fn set_margin(cx: &mut App, margin: Pixels) {
 
 pub fn set_insets(cx: &mut App, insets: ToastInsets) {
     cx.update_global(|state: &mut ToastState, _cx| {
-        state.insets = insets;
+        state.options.insets = insets;
     });
 }
 
@@ -489,7 +538,12 @@ pub fn error(cx: &mut App, message: SharedString) -> ToastId {
 }
 
 pub fn pending(cx: &mut App, message: SharedString) -> ToastId {
-    push_kind_duration(cx, ToastKind::Info, message, Duration::from_secs(60))
+    let now = Instant::now();
+    let target = target_window(cx);
+    cx.update_global(|state: &mut ToastState, _| {
+        state.prune_expired(now);
+        state.push_pending(target, message, now)
+    })
 }
 
 pub fn push_kind(cx: &mut App, kind: ToastKind, message: SharedString) -> ToastId {
@@ -625,14 +679,7 @@ pub mod async_app {
             .flatten();
         match cx.update_global(|state: &mut ToastState, _cx| {
             state.prune_expired(now);
-            let id = state.push(
-                target_window,
-                ToastKind::Info,
-                message,
-                Duration::from_secs(60),
-                now,
-            );
-            id
+            state.push_pending(target_window, message, now)
         }) {
             Ok(id) => id,
             Err(err) => {
@@ -701,6 +748,58 @@ pub mod async_app {
     }
 }
 
+struct Metrics {
+    width: Pixels,
+    height: Pixels,
+}
+
+impl Metrics {
+    fn measure(window: &Window, item: &ToastItem, available_width: Pixels) -> Self {
+        let max_width = available_width.min(px(MAX_WIDTH));
+        let body_limit = (max_width - px(CHROME_WIDTH)).max(px(1.));
+        let style = window.text_style();
+        let message = &item.message;
+        let mut width = px(0.);
+        let mut lines = 0;
+        if let Ok(shaped) = window.text_system().shape_text(
+            message.clone(),
+            px(TEXT_SIZE),
+            &[style.to_run(message.len())],
+            Some(body_limit),
+            Some(MAX_LINES),
+        ) {
+            for line in &shaped {
+                width = width.max(line.width().ceil());
+                lines += 1 + line.wrap_boundaries().len();
+            }
+        }
+        let details = item.diagnostic_report_id.is_some();
+        let lines = lines.clamp(1, MAX_LINES);
+        // Once a message wraps, use the complete available measure, avoiding a
+        // second, narrower reflow after line breaking. Keep the link readable.
+        if lines > 1 || width == px(0.) {
+            width = body_limit;
+        } else if details {
+            let link = t!("Diagnostics.toast.open_details");
+            width = width.max(
+                window
+                    .text_system()
+                    .shape_line(link.clone(), px(12.), &[style.to_run(link.len())], None)
+                    .width
+                    .ceil()
+                    + px(12.),
+            );
+        }
+        Self {
+            width: (width + px(CHROME_WIDTH + 1.)).max(px(140.)).min(max_width),
+            height: px((LINE_HEIGHT * lines as f32
+                + if details { DETAILS_HEIGHT } else { 0. }
+                + 16.)
+                .max(44.)),
+        }
+    }
+}
+
 pub fn render_overlay(
     window: &mut Window,
     cx: &App,
@@ -709,184 +808,130 @@ pub fn render_overlay(
     state: &ToastState,
     options: ToastOverlayOptions,
 ) -> AnyElement {
+    render_lane(window, cx, colors, now, state, options, false)
+}
+
+pub fn render_breadcrumb_overlay(
+    window: &mut Window,
+    cx: &App,
+    colors: &ThemeColors,
+    now: Instant,
+    state: &ToastState,
+) -> AnyElement {
+    let mut options = ToastOverlayOptions::new(ToastPlacement::TopCenter)
+        .with_slide_direction(ToastSlideDirection::FromTop);
+    options.insets.top = crate::ui::components::page_shell::PAGE_INSET_TOP
+        + crate::ui::components::page_shell::compact_chrome_extra(window.viewport_size().width);
+    render_lane(window, cx, colors, now, state, options, true)
+}
+
+fn render_lane(
+    window: &mut Window,
+    cx: &App,
+    colors: &ThemeColors,
+    now: Instant,
+    state: &ToastState,
+    options: ToastOverlayOptions,
+    breadcrumb: bool,
+) -> AnyElement {
     let window_id = window.window_handle().window_id();
-    if !has_visible_toasts(window_id, now, state) {
-        return div().into_any_element();
-    }
-
-    let mut any_animating = false;
-    let mut outer = div()
+    let reduced = crate::core::ui_prefs::reduced_motion();
+    let insets = options.insets;
+    let size = window.viewport_size();
+    let width = (size.width - insets.left - insets.right).max(px(0.));
+    let height = (size.height - insets.top - insets.bottom).max(px(0.));
+    let bottom = matches!(
+        options.placement,
+        ToastPlacement::BottomCenter | ToastPlacement::BottomRight | ToastPlacement::BottomLeft
+    );
+    let newest_first = bottom == (options.stack_direction == ToastStackDirection::Up);
+    let mut lane = div()
         .absolute()
-        .inset_0()
-        .pt(options.insets.top)
-        .pr(options.insets.right)
-        .pb(options.insets.bottom)
-        .pl(options.insets.left)
-        .flex();
+        .top(insets.top)
+        .left(insets.left)
+        .right(insets.right)
+        .bottom(insets.bottom);
 
-    outer = match options.placement {
-        ToastPlacement::BottomRight => outer.justify_end().items_end(),
-        ToastPlacement::BottomLeft => outer.justify_start().items_end(),
-        ToastPlacement::TopRight => outer.justify_end().items_start(),
-        ToastPlacement::TopLeft => outer.justify_start().items_start(),
-        ToastPlacement::TopCenter => outer.justify_center().items_start(),
-        ToastPlacement::BottomCenter => outer.justify_center().items_end(),
-    };
-
-    let toast_iter: Box<dyn Iterator<Item = &ToastItem>> = match options.stack_direction {
-        ToastStackDirection::Up => Box::new(state.items.iter()),
-        ToastStackDirection::Down => Box::new(state.items.iter().rev()),
-    };
-    let visible_items: Vec<&ToastItem> = toast_iter
-        .filter(|item| item.target_window == Some(window_id) && !ToastState::is_expired(item, now))
-        .collect();
-    let mut layout_items = Vec::with_capacity(visible_items.len());
-    for item in visible_items.iter().copied() {
-        let visible_from = item.created_at + item.anim_delay;
-        let dt = now.saturating_duration_since(visible_from);
-        let appear_t = if now < visible_from {
-            0.0
-        } else {
-            (dt.as_secs_f32() / FADE_IN.as_secs_f32()).clamp(0.0, 1.0)
-        };
-
-        let fade_from = ToastState::fade_from(item);
-        let disappear_t = if now >= fade_from {
-            (now.saturating_duration_since(fade_from).as_secs_f32() / FADE_OUT.as_secs_f32())
-                .clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let item_animating =
-            visual_animating(now, visible_from, appear_t, fade_from, disappear_t);
-        any_animating |= item_animating;
-        let disappear_k = ease_out_cubic(disappear_t);
-
-        let opacity = (appear_t * (1.0 - disappear_k)).clamp(0.0, 1.0);
-        let enter_slide = (1.0 - ease_out_back(appear_t, 2.35)) * ENTER_SLIDE_PX;
-        let exit_slide = ease_in_cubic(disappear_t) * EXIT_SLIDE_PX;
-
-        let toast_id = item.id;
-        let diagnostic_report_id = item.diagnostic_report_id.clone();
-        let toast_width = width_for_message(item.message.as_ref());
-        let shell = shell(colors, item);
-
-        layout_items.push((
-            toast_id,
-            diagnostic_report_id,
-            toast_width,
-            shell,
-            opacity,
-            enter_slide,
-            exit_slide,
-            item_animating,
-            if item.kind == ToastKind::Error {
-                ERROR_TOAST_SLOT_H_PX / TOAST_SLOT_H_PX
-            } else {
-                1.0
-            },
-        ));
-    }
-
-    let occupied_sizes: Vec<f32> = layout_items
-        .iter()
-        .map(|(_, _, _, _, _, _, _, _, slot_factor)| {
-            (TOAST_SLOT_H_PX + TOAST_SPACING_PX) * *slot_factor
-        })
-        .collect();
-
-    let mut offsets = Vec::with_capacity(layout_items.len());
-    match options.placement {
-        ToastPlacement::BottomRight | ToastPlacement::BottomLeft | ToastPlacement::BottomCenter => {
-            let mut running = 0.0;
-            for size in occupied_sizes.iter().rev() {
-                offsets.push(running);
-                running += *size;
-            }
-            offsets.reverse();
+    let mut offset = px(0.);
+    let mut cards = Vec::with_capacity(MAX_TOASTS + 1);
+    let mut append = |item: &ToastItem| {
+        if item.target_window != Some(window_id)
+            || item.expired(now)
+            || (reduced && !item.active(now))
+        {
+            return;
         }
-        ToastPlacement::TopRight | ToastPlacement::TopLeft | ToastPlacement::TopCenter => {
-            let mut running = 0.0;
-            for size in &occupied_sizes {
-                offsets.push(running);
-                running += *size;
-            }
+        let metrics = Metrics::measure(window, item, width);
+        let motion = Motion::sample(item, now, reduced);
+        if !cards.is_empty() && offset + metrics.height > height {
+            return;
         }
-    }
-
-    let mut lane = div().relative().w(px(TOAST_MAX_WIDTH_PX)).h_full();
-    for (index, layout_item) in layout_items.into_iter().enumerate() {
-        let (toast_id, diagnostic_report_id, toast_width, shell, opacity, enter_slide, exit_slide, item_animating, _) =
-            layout_item;
-        let offset = offsets[index];
-        let mut toast = div()
-            .id(SharedString::from(format!("toast-wrap-{}", toast_id.0)))
+        let left = match options.placement {
+            ToastPlacement::TopLeft | ToastPlacement::BottomLeft => px(0.),
+            ToastPlacement::TopRight | ToastPlacement::BottomRight => width - metrics.width,
+            ToastPlacement::TopCenter | ToastPlacement::BottomCenter => {
+                ((width - metrics.width) * 0.5).round()
+            }
+        };
+        let position = div()
             .absolute()
-            .w(toast_width)
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, move |_ev, _window, cx| {
-                if let Some(report_id) = diagnostic_report_id.as_deref() {
-                    cx.update_global(
-                        |state: &mut crate::ui::state::diagnostics::DiagnosticsState, _cx| {
-                            state.show_operation_report(report_id);
-                        },
-                    );
-                }
-                cx.update_global(|state: &mut ToastState, _cx| {
-                    let now = Instant::now();
-                    state.prune_expired(now);
-                    state.dismiss(toast_id, now);
-                });
-            });
-
-        toast = match options.placement {
-            ToastPlacement::BottomRight => toast.right(px(0.0)).bottom(px(offset)),
-            ToastPlacement::BottomLeft => toast.left(px(0.0)).bottom(px(offset)),
-            ToastPlacement::TopRight => toast.right(px(0.0)).top(px(offset)),
-            ToastPlacement::TopLeft => toast.left(px(0.0)).top(px(offset)),
-            ToastPlacement::TopCenter => match options.slide_direction {
-                ToastSlideDirection::FromLeft => toast.left(px(0.0)).top(px(offset)),
-                ToastSlideDirection::FromRight
-                | ToastSlideDirection::FromTop
-                | ToastSlideDirection::FromBottom => toast.right(px(0.0)).top(px(offset)),
-            },
-            ToastPlacement::BottomCenter => match options.slide_direction {
-                ToastSlideDirection::FromLeft => toast.left(px(0.0)).bottom(px(offset)),
-                ToastSlideDirection::FromRight
-                | ToastSlideDirection::FromTop
-                | ToastSlideDirection::FromBottom => toast.right(px(0.0)).bottom(px(offset)),
-            },
+            .left(left)
+            .w(metrics.width)
+            .h(metrics.height);
+        let position = if bottom {
+            position.bottom(offset)
+        } else {
+            position.top(offset)
         };
-
-        let translation =
-            slide_translation(options.slide_direction, enter_slide + exit_slide);
-        let toast = toast
-            .child(shell)
+        let offset_delta = (metrics.height + px(GAP)) * motion.occupancy;
+        offset += offset_delta;
+        let translation = slide_translation(options.slide_direction, motion.travel);
+        let card = position
+            .child(shell(colors, item))
             .composite_layer()
             .with_stable_sampled_animation(
-                SharedString::from(format!("toast-motion-{}", toast_id.0)),
-                AnimationProperty::translation_opacity(Point::default(), translation, 1.0, opacity),
-                1.0,
-                item_animating,
+                ("toast-motion", item.id.0),
+                AnimationProperty::translation_opacity(
+                    Point::default(),
+                    translation,
+                    1.,
+                    motion.opacity,
+                ),
+                1.,
+                motion.animating,
             );
-
-        lane = lane.child(toast);
+        cards.push(card);
+    };
+    if breadcrumb {
+        if let Some(item) = state.breadcrumb.as_ref() {
+            append(item);
+        }
+    } else if newest_first {
+        for item in state.items.iter().rev() {
+            append(item);
+        }
+    } else {
+        for item in &state.items {
+            append(item);
+        }
     }
-
-    if !any_animating && let Some(deadline) = state.next_static_deadline(window_id, now) {
-        window.request_invalidation_at(deadline + TOAST_WAKE_EPSILON, cx);
+    // Newest renders above the older siblings while their slots move.
+    if newest_first {
+        cards.reverse();
     }
-    outer.child(lane).into_any_element()
+    for card in cards {
+        lane = lane.child(card);
+    }
+    if let Some(deadline) = state.next_static_deadline(window_id, now) {
+        // A single coalesced wake at the actual deadline; no idle frame loop.
+        window.request_invalidation_at(deadline, cx);
+    }
+    lane.into_any_element()
 }
 
 impl ToastState {
     pub fn overlay_options(&self) -> ToastOverlayOptions {
-        ToastOverlayOptions {
-            placement: self.placement,
-            stack_direction: self.stack_direction,
-            slide_direction: self.slide_direction,
-            insets: self.insets,
-        }
+        self.options
     }
 
     pub fn has_content(&self) -> bool {
@@ -898,131 +943,168 @@ pub fn has_visible_toasts(window_id: WindowId, now: Instant, state: &ToastState)
     state
         .items
         .iter()
-        .any(|item| item.target_window == Some(window_id) && !ToastState::is_expired(item, now))
-}
-
-pub fn render_breadcrumb_overlay(
-    window: &mut Window,
-    cx: &App,
-    colors: &ThemeColors,
-    now: Instant,
-    state: &ToastState,
-) -> AnyElement {
-    let Some(item) = state.breadcrumb.as_ref() else {
-        return div().into_any_element();
-    };
-    let window_id = window.window_handle().window_id();
-    if item.target_window != Some(window_id) || ToastState::is_expired(item, now) {
-        return div().into_any_element();
-    }
-
-    let visible_from = item.created_at + item.anim_delay;
-    let dt = now.saturating_duration_since(visible_from);
-    let appear_t = if now < visible_from {
-        0.0
-    } else {
-        (dt.as_secs_f32() / FADE_IN.as_secs_f32()).clamp(0.0, 1.0)
-    };
-
-    let fade_from = ToastState::fade_from(item);
-    let disappear_t = if now >= fade_from {
-        (now.saturating_duration_since(fade_from).as_secs_f32() / FADE_OUT.as_secs_f32())
-            .clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let disappear_k = ease_out_cubic(disappear_t);
-    let opacity = (appear_t * (1.0 - disappear_k)).clamp(0.0, 1.0);
-    let slide_distance =
-        (1.0 - ease_out_back(appear_t, 2.35)) * 16.0 + ease_in_cubic(disappear_t) * 10.0;
-    let animating = visual_animating(now, visible_from, appear_t, fade_from, disappear_t);
-
-    let toast = div()
-        .absolute()
-        .w(width_for_message(item.message.as_ref()))
-        .top(px(10.0))
-        .child(
-            div()
-                .max_w(px(TOAST_MAX_WIDTH_PX))
-                .min_w(px(TOAST_MIN_WIDTH_PX))
-                .child(shell(colors, item)),
-        );
-
-    let toast = match state.slide_direction {
-        ToastSlideDirection::FromLeft => toast.left(px(0.0)),
-        ToastSlideDirection::FromRight
-        | ToastSlideDirection::FromTop
-        | ToastSlideDirection::FromBottom => toast.right(px(0.0)),
-    };
-    let translation = slide_translation(state.slide_direction, slide_distance);
-
-    if !animating
-        && disappear_t <= 0.0
-        && let Some(deadline) = state.next_static_deadline(window_id, now)
-    {
-        window.request_invalidation_at(deadline + TOAST_WAKE_EPSILON, cx);
-    }
-    toast
-        .composite_layer()
-        .with_stable_sampled_animation(
-            SharedString::from(format!("toast-breadcrumb-motion-{}", item.id.0)),
-            AnimationProperty::translation_opacity(Point::default(), translation, 1.0, opacity),
-            1.0,
-            animating,
-        )
-        .into_any_element()
+        .any(|item| item.target_window == Some(window_id) && !item.expired(now))
 }
 
 pub fn has_visible_breadcrumb(window_id: WindowId, now: Instant, state: &ToastState) -> bool {
-    state.breadcrumb.as_ref().is_some_and(|item| {
-        item.target_window == Some(window_id) && !ToastState::is_expired(item, now)
-    })
+    state
+        .breadcrumb
+        .as_ref()
+        .is_some_and(|item| item.target_window == Some(window_id) && !item.expired(now))
 }
 
 pub(crate) fn window_content_revision(window_id: WindowId, state: &ToastState) -> u64 {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let mut has_window_content = false;
+    let mut has_content = false;
     for item in state
         .items
         .iter()
+        .chain(state.breadcrumb.iter())
         .filter(|item| item.target_window == Some(window_id))
     {
-        has_window_content = true;
+        has_content = true;
         item.id.hash(&mut hasher);
         (item.kind as u8).hash(&mut hasher);
         item.message.hash(&mut hasher);
+        item.refreshed_at.hash(&mut hasher);
+        item.paused_at.hash(&mut hasher);
         item.dismissed_at.hash(&mut hasher);
+        item.diagnostic_report_id.hash(&mut hasher);
+        item.pending.hash(&mut hasher);
     }
-    if let Some(item) = state
-        .breadcrumb
-        .as_ref()
-        .filter(|item| item.target_window == Some(window_id))
-    {
-        has_window_content = true;
-        item.id.hash(&mut hasher);
-        (item.kind as u8).hash(&mut hasher);
-        item.message.hash(&mut hasher);
-        item.dismissed_at.hash(&mut hasher);
-    }
-    if has_window_content {
-        (state.placement as u8).hash(&mut hasher);
-        (state.stack_direction as u8).hash(&mut hasher);
-        (state.slide_direction as u8).hash(&mut hasher);
-        state.insets.top.hash(&mut hasher);
-        state.insets.right.hash(&mut hasher);
-        state.insets.bottom.hash(&mut hasher);
-        state.insets.left.hash(&mut hasher);
+    if has_content {
+        let options = state.options;
+        (options.placement as u8).hash(&mut hasher);
+        (options.stack_direction as u8).hash(&mut hasher);
+        (options.slide_direction as u8).hash(&mut hasher);
+        options.insets.top.hash(&mut hasher);
+        options.insets.right.hash(&mut hasher);
+        options.insets.bottom.hash(&mut hasher);
+        options.insets.left.hash(&mut hasher);
     }
     hasher.finish()
+}
+
+fn shell(colors: &ThemeColors, item: &ToastItem) -> impl IntoElement {
+    // Use the same inverse surface in both themes; distinguish outcomes by
+    // shape, not just hue. No green independent of the selected accent.
+    let ink = colors.bg;
+    let glyph = if item.pending {
+        lucide_gpui::icon!(clock_3)
+    } else {
+        match item.kind {
+            ToastKind::Info => lucide_gpui::icon!(info),
+            ToastKind::Success => lucide_gpui::icon!(check),
+            ToastKind::Error => lucide_gpui::icon!(circle_x),
+        }
+    };
+    let id = item.id;
+    let mut body = v_stack().min_w(px(0.)).flex_1().child(
+        div()
+            .text_size(px(TEXT_SIZE))
+            .line_height(px(LINE_HEIGHT))
+            .line_clamp(MAX_LINES)
+            .max_h(px(LINE_HEIGHT * MAX_LINES as f32))
+            .whitespace_normal()
+            .text_ellipsis()
+            .text_color(ink)
+            .child(item.message.clone()),
+    );
+    if item.diagnostic_report_id.is_some() {
+        body = body.child(
+            div()
+                .h(px(DETAILS_HEIGHT))
+                .text_size(px(12.))
+                .line_height(px(DETAILS_HEIGHT))
+                .text_color(ink)
+                .underline()
+                .truncate()
+                .child(t!("Diagnostics.toast.open_details")),
+        );
+    }
+    let close_button = div()
+        .id(("toast-close", id.0))
+        .tab_index(0)
+        .flex_none()
+        .size(px(CLOSE))
+        .rounded_full()
+        .border_1()
+        .border_color(transparent_black())
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |button| button.bg(ink.alpha(0.13)))
+        .active(move |button| button.bg(ink.alpha(0.22)))
+        .focus_visible(move |button| button.border_color(ink))
+        .child(themed_icon(lucide_gpui::icon!(x), 14., ink))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |event, _, cx| {
+            if event.standard_click() {
+                cx.stop_propagation();
+                dismiss(cx, id);
+            }
+        });
+    let content = h_stack()
+        .id(("toast-body", id.0))
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .items_center()
+        .gap(px(GAP))
+        .child(themed_icon(glyph, ICON, ink))
+        .child(body)
+        .when_some(item.diagnostic_report_id.clone(), |body, report| {
+            body.tab_index(0)
+                .cursor_pointer()
+                .focus_visible(|s| s.underline())
+                .on_click(move |event, _, cx| {
+                    if event.standard_click() {
+                        cx.stop_propagation();
+                        cx.update_global(
+                            |state: &mut crate::ui::state::diagnostics::DiagnosticsState, _| {
+                                state.show_operation_report(&report);
+                            },
+                        );
+                        dismiss(cx, id);
+                    }
+                })
+        });
+
+    h_stack()
+        .id(("toast", id.0))
+        .occlude()
+        .size_full()
+        .items_center()
+        .gap(px(GAP))
+        .pl(px(LEADING))
+        .pr(px(TRAILING))
+        .rounded(px(16.))
+        .bg(colors.text_primary)
+        .shadow(vec![BoxShadow {
+            color: Hsla::black().alpha(0.15),
+            blur_radius: px(24.),
+            spread_radius: px(-2.),
+            offset: point(px(0.), px(5.)),
+        }])
+        .on_hover(move |over, _, cx| {
+            let now = Instant::now();
+            cx.update_global(|state: &mut ToastState, _| {
+                if let Some(item) = state.get_mut(id) {
+                    item.hover(*over, now);
+                }
+            });
+        })
+        .child(content)
+        .child(close_button)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_DURATION, FADE_IN, FADE_OUT, ToastKind, ToastState, has_visible_toasts,
-        visual_animating,
+        DEFAULT_DURATION, FADE_IN, FADE_OUT, Motion, ToastKind, ToastState, has_visible_toasts,
     };
     use gpui::{SharedString, WindowId};
     use std::time::{Duration, Instant};
@@ -1068,16 +1150,15 @@ mod tests {
     #[test]
     fn steady_toast_does_not_request_animation_frames() {
         let now = Instant::now();
-        let visible_from = now - FADE_IN - Duration::from_millis(1);
-        let fade_from = now + Duration::from_secs(2);
-
-        assert!(!visual_animating(
+        let mut state = ToastState::default();
+        state.push(
+            Some(WindowId::from(1)),
+            ToastKind::Info,
+            "ready".into(),
+            DEFAULT_DURATION,
             now,
-            visible_from,
-            1.0,
-            fade_from,
-            0.0
-        ));
+        );
+        assert!(!Motion::sample(&state.items[0], now + FADE_IN, false).animating);
     }
 
     #[test]
@@ -1102,12 +1183,20 @@ mod tests {
         let mut state = ToastState::default();
         let start = Instant::now();
         let id = state.push(
-            Some(WindowId::from(1)), ToastKind::Info,
-            SharedString::from("installing"), Duration::from_secs(60), start,
+            Some(WindowId::from(1)),
+            ToastKind::Info,
+            SharedString::from("installing"),
+            Duration::from_secs(60),
+            start,
         );
         let dismissed = start + Duration::from_millis(400);
         state.dismiss(id, dismissed);
-        state.resolve(id, ToastKind::Success, SharedString::from("installed"), dismissed);
+        state.resolve(
+            id,
+            ToastKind::Success,
+            SharedString::from("installed"),
+            dismissed,
+        );
         let toast = state.items.back().expect("toast remains during exit");
         assert_eq!(toast.dismissed_at, Some(dismissed));
         assert_eq!(toast.kind, ToastKind::Success);
@@ -1120,16 +1209,38 @@ mod tests {
         let mut state = ToastState::default();
         let now = Instant::now();
         let first = state.push(
-            Some(WindowId::from(1)), ToastKind::Info,
-            SharedString::from("first"), DEFAULT_DURATION, now,
+            Some(WindowId::from(1)),
+            ToastKind::Info,
+            SharedString::from("first"),
+            DEFAULT_DURATION,
+            now,
         );
         let second = state.push(
-            Some(WindowId::from(1)), ToastKind::Info,
-            SharedString::from("second"), DEFAULT_DURATION, now,
+            Some(WindowId::from(1)),
+            ToastKind::Info,
+            SharedString::from("second"),
+            DEFAULT_DURATION,
+            now,
         );
         state.dismiss(first, now);
-        assert!(state.items.iter().find(|item| item.id == first).unwrap().dismissed_at.is_some());
-        assert!(state.items.iter().find(|item| item.id == second).unwrap().dismissed_at.is_none());
+        assert!(
+            state
+                .items
+                .iter()
+                .find(|item| item.id == first)
+                .unwrap()
+                .dismissed_at
+                .is_some()
+        );
+        assert!(
+            state
+                .items
+                .iter()
+                .find(|item| item.id == second)
+                .unwrap()
+                .dismissed_at
+                .is_none()
+        );
     }
 
     #[test]
@@ -1149,114 +1260,152 @@ mod tests {
         assert!(has_visible_toasts(target, now, &state));
         assert!(!has_visible_toasts(WindowId::from(2), now, &state));
     }
-}
 
-fn shell(colors: &ThemeColors, item: &ToastItem) -> impl IntoElement {
-    let (accent, icon) = match item.kind {
-        ToastKind::Info => (colors.accent, lucide_gpui::icon!(info)),
-        ToastKind::Success => (
-            hsla(142.0 / 360.0, 0.62, 0.42, 1.0),
-            lucide_gpui::icon!(check),
-        ),
-        ToastKind::Error => (colors.danger, lucide_gpui::icon!(circle_x)),
-    };
+    #[test]
+    fn duplicate_feedback_extends_the_deadline_without_replaying_the_entrance() {
+        let mut state = ToastState::default();
+        let now = Instant::now();
+        let target = WindowId::from(1);
+        let id = state.push(
+            Some(target),
+            ToastKind::Success,
+            "saved".into(),
+            DEFAULT_DURATION,
+            now,
+        );
+        let revision = super::window_content_revision(target, &state);
+        let later = now + Duration::from_secs(1);
+        assert_eq!(
+            id,
+            state.push(
+                Some(target),
+                ToastKind::Success,
+                "saved".into(),
+                DEFAULT_DURATION,
+                later
+            )
+        );
+        assert_eq!(state.items.len(), 1);
+        assert_ne!(revision, super::window_content_revision(target, &state));
+        assert!(!Motion::sample(&state.items[0], later, false).animating);
+        assert_eq!(
+            state.next_static_deadline(target, later),
+            Some(later + DEFAULT_DURATION)
+        );
+    }
 
-    let close_id = item.id;
-    // Stop propagation: the close click must not open the error diagnostic report.
-    let close_button = div()
-        .id(SharedString::from(format!("toast-close-{}", close_id.0)))
-        .flex_none()
-        .w(px(TOAST_CLOSE_HIT_SIZE_PX))
-        .h(px(TOAST_CLOSE_HIT_SIZE_PX))
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_color(colors.text_secondary)
-        .hover(|button| {
-            button.bg(Hsla { a: 0.16, ..colors.border })
-                .text_color(colors.text_primary)
-        })
-        .child(svg().path(lucide_gpui::icon!(x)).w(px(14.)).h(px(14.)))
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            cx.stop_propagation();
-            let now = Instant::now();
-            cx.update_global(|state: &mut ToastState, _cx| {
-                state.prune_expired(now);
-                state.dismiss(close_id, now);
-            });
-        });
+    #[test]
+    fn pending_tasks_keep_distinct_ids_and_late_resolution_does_not_flash() {
+        let mut state = ToastState::default();
+        let now = Instant::now();
+        let target = Some(WindowId::from(1));
+        let first = state.push_pending(target, "saving".into(), now);
+        let second = state.push_pending(target, "saving".into(), now);
+        assert_ne!(first, second);
+        let resolved_at = now + Duration::from_secs(12);
+        state.resolve(first, ToastKind::Success, "saved".into(), resolved_at);
+        assert!(!state.items[0].pending);
+        assert!(state.items[1].pending);
+        assert_eq!(
+            state.items[0].fade_from(),
+            Some(resolved_at + DEFAULT_DURATION)
+        );
+        assert_eq!(
+            Motion::sample(&state.items[0], resolved_at, false).opacity,
+            1.
+        );
+    }
 
-    // 取消倒计时边框描边：不再渲染描边 canvas，因此这里不需要为边框预留 padding。
-    div()
-        .id(SharedString::from(format!("toast-{}", item.id.0)))
-        .w_full()
-        .bg(Hsla {
-            a: 0.94,
-            ..colors.settings_panel_bg
-        })
-        .border_1()
-        .border_color(Hsla {
-            a: 0.22,
-            ..colors.border
-        })
-        .shadow(card_shadow())
-        .rounded(px(TOAST_RADIUS_PX))
-        .px(px(12.))
-        .py(px(8.))
-        .min_h(px(if item.kind == ToastKind::Error {
-            ERROR_TOAST_SLOT_H_PX - 8.0
-        } else {
-            TOAST_BODY_H_PX
-        }))
-        .hover(|this| {
-            this.bg(Hsla {
-                a: 0.98,
-                ..colors.settings_panel_bg
-            })
-        })
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    svg()
-                        .path(icon)
-                        .w(px(16.))
-                        .h(px(16.))
-                        .text_color(accent)
-                        .opacity(0.92),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .line_height(px(17.))
-                                .max_h(px(if item.kind == ToastKind::Error { 42. } else { 20. }))
-                                .overflow_hidden()
-                                .whitespace_normal()
-                                .text_color(colors.text_primary)
-                                .child(item.message.clone()),
-                        )
-                        .when(item.kind == ToastKind::Error, |body| {
-                            body.child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors.danger)
-                                    .child(t!("Diagnostics.toast.open_details")),
-                            )
-                        }),
-                )
-                .child(close_button),
-        )
+    #[test]
+    fn paused_time_is_not_charged_to_the_reader() {
+        let mut state = ToastState::default();
+        let start = Instant::now();
+        let target = WindowId::from(1);
+        let id = state.push(
+            Some(target),
+            ToastKind::Info,
+            "ready".into(),
+            DEFAULT_DURATION,
+            start,
+        );
+        state
+            .get_mut(id)
+            .unwrap()
+            .hover(true, start + Duration::from_secs(1));
+        let later = start + Duration::from_secs(15);
+        assert!(has_visible_toasts(target, later, &state));
+        assert_eq!(state.next_static_deadline(target, later), None);
+        state.get_mut(id).unwrap().hover(false, later);
+        assert_eq!(
+            state.next_static_deadline(target, later),
+            Some(later + Duration::from_secs(2))
+        );
+    }
+
+    #[test]
+    fn stacks_are_bounded_per_window_and_expire_out_of_order() {
+        let mut state = ToastState::default();
+        let now = Instant::now();
+        let target = WindowId::from(1);
+        let import = WindowId::from(2);
+        let id = state.push(
+            Some(import),
+            ToastKind::Error,
+            "failure".into(),
+            DEFAULT_DURATION,
+            now,
+        );
+        for i in 0..100 {
+            state.push(
+                Some(target),
+                ToastKind::Info,
+                format!("event {i}").into(),
+                DEFAULT_DURATION,
+                now,
+            );
+        }
+        assert_eq!(
+            state
+                .items
+                .iter()
+                .filter(|item| item.target_window == Some(target) && item.active(now))
+                .count(),
+            super::MAX_TOASTS
+        );
+        assert!(state.items.len() <= super::MAX_TOASTS + 2);
+        state.prune_expired(now + DEFAULT_DURATION + FADE_OUT);
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.items[0].id, id);
+    }
+
+    #[test]
+    fn interruption_continues_at_the_current_opacity_and_reduce_motion_is_static() {
+        let mut state = ToastState::default();
+        let start = Instant::now();
+        let id = state.push(
+            Some(WindowId::from(1)),
+            ToastKind::Info,
+            "ready".into(),
+            DEFAULT_DURATION,
+            start,
+        );
+        let now = start + Duration::from_millis(30);
+        let enter = Motion::sample(&state.items[0], now, false);
+        assert!(enter.opacity > 0. && enter.opacity < 1.);
+        let reduced = Motion::sample(&state.items[0], now, true);
+        assert_eq!(
+            (reduced.opacity, reduced.travel, reduced.animating),
+            (1., 0., false)
+        );
+        state.dismiss(id, now);
+        let exit = Motion::sample(&state.items[0], now, false);
+        assert_eq!(enter.opacity, exit.opacity);
+        assert_eq!(enter.travel, exit.travel);
+        assert!(
+            Motion::sample(&state.items[0], now + Duration::from_millis(15), false).opacity
+                < enter.opacity
+        );
+        assert_eq!(Motion::sample(&state.items[0], now, true).opacity, 0.);
+        assert!(!Motion::sample(&state.items[0], now + FADE_OUT, false).animating);
+    }
 }

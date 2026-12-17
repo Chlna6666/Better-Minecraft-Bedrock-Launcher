@@ -8,8 +8,9 @@ use crate::core::minecraft::import::compatibility::{Requirements, Version};
 use crate::core::minecraft::import::{
     ImportCheckResult, PackagePreview, PreviewIconData, PreviewImageFormat, WorldPackReference,
 };
+use crate::core::minecraft::paths::{BuildType, Edition};
 use crate::core::minecraft::remote_versions::RemoteMinecraftVersion;
-use crate::core::version::launch_versions::folder_matches;
+use crate::core::version::launch_versions::{LaunchVersionEntry, folder_matches};
 use crate::launch::ImportLaunchContext;
 use crate::ui::components::dropdown::{self, Dropdown, DropdownOption};
 use crate::ui::components::minecraft_text::MinecraftFormattedText;
@@ -18,8 +19,8 @@ use crate::ui::components::toast;
 use crate::ui::hooks::launcher;
 use crate::ui::hooks::launcher::{LaunchVersionDescriptor, LauncherSnapshot};
 use crate::ui::hooks::local_versions::{
-    VersionRefresh, build_type, edition, enable_isolation, ensure_loaded, isolation_label,
-    primary_label, snapshot, target_root_path, type_summary_label,
+    VersionRefresh, build_type, edition, enable_isolation, ensure_loaded, primary_label, snapshot,
+    target_root_path,
 };
 use crate::ui::state::i18n::I18n;
 #[cfg(target_os = "windows")]
@@ -27,19 +28,19 @@ use crate::ui::state::launch_prereq::LaunchPrereqState;
 use crate::ui::state::launcher::LauncherState;
 use crate::ui::state::local_versions::LocalVersionsState;
 use crate::ui::state::theme::ThemeState;
-use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
+use crate::ui::theme::ThemeColors;
 use crate::ui::window::import::ImportWindowTarget;
 use futures_util::future::join_all;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui::{InteractiveElement, ParentElement, Styled};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
 mod download;
 
-const IMPORT_WINDOW_NARROW_WIDTH_PX: f32 = 520.0;
 const IMPORT_WINDOW_COMPACT_WIDTH_PX: f32 = 420.0;
 const IMPORT_WINDOW_TWO_COLUMN_WIDTH_PX: f32 = 900.0;
 const IMPORT_BREAKPOINT_HYSTERESIS_PX: f32 = 8.0;
@@ -88,17 +89,54 @@ struct ImportFilePreview {
     error: Option<SharedString>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct ImportOptions {
-    overwrite: bool,
-    allow_shared_fallback: bool,
-    launch_after_import: bool,
+impl ImportFilePreview {
+    fn ready(&self) -> bool {
+        self.error.is_none() && self.preview.as_ref().is_some_and(|preview| preview.valid)
+    }
 }
 
-impl ImportOptions {
-    fn requires_preflight(self) -> bool {
-        !self.overwrite && !self.allow_shared_fallback
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ImportTargetSignature {
+    folder: SharedString,
+    instance_path: Arc<str>,
+    data_root: Option<SharedString>,
+    player_id: Option<String>,
+    build_type: BuildType,
+    edition: Edition,
+    isolated: bool,
+    catalog_generation: u64,
+    snapshot_revision: u64,
+}
+
+struct ImportPreflight {
+    target: ImportTargetSignature,
+    files: Vec<PathBuf>,
+    launch: Option<LaunchVersionDescriptor>,
+}
+
+impl ImportPreflight {
+    fn matches_current(&self, target: Option<&ImportTargetSignature>, files: &[PathBuf]) -> bool {
+        target == Some(&self.target) && files == self.files.as_slice()
     }
+}
+
+struct ImportConflictReview {
+    preflight: ImportPreflight,
+    conflicts: Vec<ImportCheckResult>,
+    overwrite: bool,
+    shared_fallback: bool,
+}
+
+impl ImportConflictReview {
+    fn confirmation_blocked(&self) -> bool {
+        blocks_shared_fallback(self.preflight.files.len(), self.overwrite, self.shared_fallback)
+    }
+}
+
+fn blocks_shared_fallback(file_count: usize, overwrite: bool, shared_fallback: bool) -> bool {
+    // These flags apply to every file, not just entries mentioned in the
+    // review. The original preflight did not authorize replacement in Shared.
+    shared_fallback && (file_count != 1 || overwrite)
 }
 
 fn extend_unique_import_paths(
@@ -120,6 +158,7 @@ pub struct ImportWindowView {
     presentation: ImportPresentation,
     import_context: ImportLaunchContext,
     file_paths: Vec<PathBuf>,
+    sheet_picker: Option<super::AssetImportPicker>,
     batch_previews: Vec<ImportFilePreview>,
     preview_index: Option<usize>,
     target: ImportWindowTarget,
@@ -131,22 +170,18 @@ pub struct ImportWindowView {
     download_lookup: Option<Task<()>>,
     download_target: Option<Result<(RemoteMinecraftVersion, Version), SharedString>>,
     status: Option<(StatusKind, SharedString)>,
-    conflict: Option<ImportCheckResult>,
-    conflict_count: usize,
-    conflict_requires_overwrite: bool,
-    conflict_requires_shared_fallback: bool,
-    show_conflict_dialog: bool,
+    conflict_review: Option<ImportConflictReview>,
     is_inspecting: bool,
     inspect_task_id: Option<String>,
     is_importing: bool,
-    launch_after_import: bool,
     close_after_launch_completion: bool,
     launch_completion_close_scheduled: bool,
     launcher_snapshot: LauncherSnapshot,
     titlebar_gesture: crate::ui::window::chrome::TitlebarGesture,
+    window_focus: FocusHandle,
     two_column_layout: bool,
     header_compact_controls: bool,
-    header_hide_file_path: bool,
+    show_file_locations: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -288,20 +323,26 @@ impl ImportWindowView {
 
         let initial_window_width = window.bounds().size.width / px(1.0);
         let initial_content_width = if presentation == ImportPresentation::Overlay {
-            (initial_window_width - 32.0).min(900.0)
+            initial_window_width.min(super::IMPORT_SHEET_WIDTH_PX)
         } else {
             initial_window_width
         };
-        let initial_header_width = if presentation == ImportPresentation::Overlay {
-            900.0
-        } else {
-            initial_window_width
-        };
+        let initial_header_width = initial_content_width;
+        let window_focus = cx.focus_handle();
+        if presentation == ImportPresentation::Window {
+            let initial_focus = window_focus.clone();
+            window.defer(cx, move |window, cx| {
+                if window.focused(cx).is_none() {
+                    window.focus(&initial_focus, cx);
+                }
+            });
+        }
         let mut this = Self {
             window_id: None,
             presentation,
             import_context,
             file_paths,
+            sheet_picker: None,
             batch_previews: Vec::new(),
             preview_index: None,
             selected_folder: target.version_folder.clone(),
@@ -313,34 +354,32 @@ impl ImportWindowView {
             download_target: None,
             target,
             status: None,
-            conflict: None,
-            conflict_count: 0,
-            conflict_requires_overwrite: false,
-            conflict_requires_shared_fallback: false,
-            show_conflict_dialog: false,
+            conflict_review: None,
             is_inspecting: false,
             inspect_task_id: None,
             is_importing: false,
-            launch_after_import: false,
             close_after_launch_completion: false,
             launch_completion_close_scheduled: false,
             launcher_snapshot,
             titlebar_gesture: crate::ui::window::chrome::TitlebarGesture::default(),
             two_column_layout: initial_content_width >= IMPORT_WINDOW_TWO_COLUMN_WIDTH_PX,
+            window_focus,
             header_compact_controls: initial_header_width <= IMPORT_WINDOW_COMPACT_WIDTH_PX,
-            header_hide_file_path: initial_header_width <= IMPORT_WINDOW_NARROW_WIDTH_PX,
+            show_file_locations: false,
             _subscriptions: subscriptions,
         };
         this.sync_selected_folder(cx);
-        this.inspect_file(cx);
+        if !this.file_paths.is_empty() {
+            this.inspect_file(cx);
+        }
         this
     }
 
     fn sync_selected_folder(&mut self, cx: &mut Context<Self>) {
-        let snapshot = snapshot(cx);
-        if self.is_importing {
+        if self.import_selection_frozen() {
             return;
         }
+        let snapshot = snapshot(cx);
 
         if self.target.lock_version {
             if let Some(target) = self.target.version_folder.as_ref()
@@ -537,8 +576,26 @@ impl ImportWindowView {
         .detach();
     }
 
+    pub(crate) fn use_picker(&mut self, picker: Option<super::AssetImportPicker>) {
+        self.sheet_picker = picker;
+    }
+
+    fn pick_sheet_assets(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = self.sheet_picker else { return };
+        if self.import_selection_frozen() {
+            return;
+        }
+        let handle = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let paths = crate::utils::file_picker::pick_file_paths(
+                window, picker.filter_name, picker.extensions,
+            ).into_iter().map(PathBuf::from).collect();
+            let _ = handle.update(cx, |view, cx| view.append_paths(paths, cx));
+        });
+    }
+
     pub(crate) fn append_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if self.is_importing || paths.is_empty() {
+        if self.is_importing || self.did_import() || paths.is_empty() {
             return;
         }
 
@@ -553,6 +610,24 @@ impl ImportWindowView {
             "Import window merged additional drop paths: files={}",
             self.file_paths.len()
         );
+        // A new drop invalidates the earlier batch's confirmation. Never
+        // apply its approval to a file that was not part of the review.
+        self.conflict_review = None;
+        self.inspect_file(cx);
+        cx.notify();
+    }
+
+    fn remove_batch_file(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        if self.is_importing || self.did_import() || self.conflict_review.is_some()
+            || self.file_paths.len() < 2
+        {
+            return;
+        }
+        let Some(index) = self.file_paths.iter().position(|entry| entry == path) else {
+            return;
+        };
+        self.file_paths.remove(index);
+        self.import_context.file_path = self.file_paths[0].clone();
         self.inspect_file(cx);
         cx.notify();
     }
@@ -564,21 +639,85 @@ impl ImportWindowView {
             .as_ref()
     }
 
-    fn has_invalid_or_failed_preview(&self) -> bool {
-        self.is_inspecting
-            || self.batch_previews.len() != self.file_paths.len()
-            || self.batch_previews.iter().any(|entry| {
-                entry.error.is_some() || entry.preview.as_ref().is_none_or(|preview| !preview.valid)
-            })
+    fn did_import(&self) -> bool {
+        matches!(&self.status, Some((StatusKind::Success, _)))
     }
 
-    fn import_now(&mut self, options: ImportOptions, cx: &mut Context<Self>) {
-        let ImportOptions {
-            overwrite,
-            allow_shared_fallback,
-            launch_after_import,
-        } = options;
-        if self.is_importing {
+    fn has_invalid_or_failed_preview(&self) -> bool {
+        self.file_paths.is_empty()
+            || self.is_inspecting
+            || self.batch_previews.len() != self.file_paths.len()
+            || self.batch_previews.iter().any(|entry| !entry.ready())
+    }
+
+    fn import_selection_frozen(&self) -> bool {
+        self.is_importing || self.conflict_review.is_some() || self.did_import()
+    }
+
+    fn import_target_signature(
+        &self,
+        version: &LaunchVersionEntry,
+        cx: &App,
+    ) -> ImportTargetSignature {
+        let local = cx.global::<LocalVersionsState>();
+        let folder = SharedString::from(version.folder.clone());
+        let player_id = self.target_user_id(&folder);
+        ImportTargetSignature {
+            folder,
+            instance_path: version.path.clone(),
+            data_root: target_root_path(version),
+            player_id,
+            build_type: build_type(version),
+            edition: edition(version),
+            isolated: enable_isolation(version),
+            catalog_generation: local.catalog_generation,
+            snapshot_revision: local.snapshot_revision,
+        }
+    }
+
+    fn preflight_is_current(&self, preflight: &ImportPreflight, cx: &App) -> bool {
+        let versions = snapshot(cx);
+        let target = selected_launch_version(self, &versions)
+            .map(|version| self.import_target_signature(version, cx));
+        preflight.matches_current(target.as_ref(), &self.file_paths)
+    }
+
+    fn reject_stale_preflight(&mut self, cx: &mut Context<Self>) {
+        self.is_importing = false;
+        self.conflict_review = None;
+        self.status = Some((StatusKind::Error, t!("Import.preflight_changed")));
+        self.sync_selected_folder(cx);
+        cx.notify();
+    }
+
+    fn dismiss_import_review(&mut self, cx: &mut Context<Self>) {
+        if self.conflict_review.take().is_some() {
+            self.sync_selected_folder(cx);
+            cx.notify();
+        }
+    }
+
+    fn confirm_import_review(&mut self, cx: &mut Context<Self>) {
+        if self.is_importing
+            || self
+                .conflict_review
+                .as_ref()
+                .is_none_or(ImportConflictReview::confirmation_blocked)
+        {
+            return;
+        }
+        if let Some(review) = self.conflict_review.take() {
+            self.start_validated_import(
+                review.preflight,
+                review.overwrite,
+                review.shared_fallback,
+                cx,
+            );
+        }
+    }
+
+    fn import_now(&mut self, launch: bool, cx: &mut Context<Self>) {
+        if self.import_selection_frozen() {
             return;
         }
         if self.has_invalid_or_failed_preview() {
@@ -586,9 +725,11 @@ impl ImportWindowView {
             cx.notify();
             return;
         }
-        let Some(selected_folder) = self.selected_folder.clone() else {
-            if self.suggested_download(&snapshot(cx)).is_some() {
-                self.start_download(launch_after_import, cx);
+
+        let versions = snapshot(cx);
+        if self.selected_folder.is_none() {
+            if self.suggested_download(&versions).is_some() {
+                self.start_download(launch, cx);
                 return;
             }
             if self.download_lookup.is_some() {
@@ -597,174 +738,134 @@ impl ImportWindowView {
             self.status = Some((StatusKind::Error, t!("Import.errors.no_selected_version")));
             cx.notify();
             return;
-        };
-
-        self.launch_after_import = launch_after_import;
-        self.is_importing = true;
-        self.status = None;
-        self.show_conflict_dialog = false;
-
-        let versions = snapshot(cx);
-        let Some(selected_version) = selected_launch_version(self, &versions) else {
-            self.is_importing = false;
+        }
+        let Some(version) = selected_launch_version(self, &versions) else {
             self.status = Some((StatusKind::Error, t!("Import.errors.no_target_version")));
             cx.notify();
             return;
         };
 
-        let build_type = build_type(selected_version);
-        let edition = edition(selected_version);
-        let enable_isolation = enable_isolation(selected_version);
-        let user_id = self.target_user_id(&selected_folder);
-        let launch_version = LaunchVersionDescriptor::from(selected_version);
-        let file_paths = self
-            .file_paths
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>();
-        let file_count = file_paths.len();
-        debug!(
-            "Import window action start: files={}, version={}, build={:?}, edition={:?}, isolation={}, overwrite={}, shared_fallback={}, launch_after_import={}",
-            file_count,
-            selected_folder,
-            build_type,
-            edition,
-            enable_isolation,
-            overwrite,
-            allow_shared_fallback,
-            launch_after_import
-        );
+        let preflight = ImportPreflight {
+            target: self.import_target_signature(version, cx),
+            files: self.file_paths.clone(),
+            launch: launch.then(|| LaunchVersionDescriptor::from(version)),
+        };
+        self.is_importing = true;
+        self.status = None;
+        cx.notify();
 
-        let selected_folder_text = selected_folder.to_string();
         cx.spawn(async move |handle, cx| {
-            // The confirmation dialog is shown only after checking every file in the batch.
-            // Once approved, avoid another scan and proceed with the authorized options.
-            let check_results =
-                if options.requires_preflight() {
-                    let checks = file_paths.iter().cloned().map(|file_path| {
-                        let request = CheckImportRequest {
-                            build_type: build_type.clone(),
-                            edition: edition.clone(),
-                            version_name: selected_folder_text.clone(),
-                            enable_isolation,
-                            user_id: user_id.clone(),
-                            file_path: file_path.clone(),
-                            allow_shared_fallback,
-                        };
-                        async move { (file_path, check_import_conflict(request).await) }
-                    });
-                    join_all(checks).await
-                } else {
-                    Vec::new()
+            let target = &preflight.target;
+            let checks = preflight.files.iter().map(|file_path| {
+                let request = CheckImportRequest {
+                    build_type: target.build_type,
+                    edition: target.edition,
+                    version_name: target.folder.to_string(),
+                    enable_isolation: target.isolated,
+                    user_id: target.player_id.clone(),
+                    file_path: file_path.display().to_string(),
+                    allow_shared_fallback: false,
                 };
-            let mut conflicts = Vec::new();
-            for (file_path, result) in check_results {
-                match result {
-                    Ok(conflict) => {
-                        debug!(
-                            "Import window conflict check result: path={}, has_conflict={}, target={}",
-                            file_path, conflict.has_conflict, conflict.target_name
-                        );
-                        if conflict.has_conflict {
-                            conflicts.push(conflict);
+                async move { check_import_conflict(request).await }
+            });
+            let results = join_all(checks).await;
+            handle.update(cx, |this, cx| {
+                if !this.preflight_is_current(&preflight, cx) {
+                    this.reject_stale_preflight(cx);
+                    return;
+                }
+
+                let mut conflicts = Vec::new();
+                for result in results {
+                    match result {
+                        Ok(conflict) if !conflict.related_conflicts.is_empty() => {
+                            conflicts.extend(conflict.related_conflicts);
                         }
-                    }
-                    Err(error) => {
-                        warn!(
-                            "Import window conflict check failed: path={}, error={}",
-                            file_path, error
-                        );
-                        handle.update(cx, |this, cx| {
+                        Ok(conflict) if conflict.has_conflict => conflicts.push(conflict),
+                        Ok(_) => {}
+                        Err(error) => {
                             this.is_importing = false;
                             this.status = Some((StatusKind::Error, SharedString::from(error)));
                             cx.notify();
-                        })?;
-                        return Ok::<(), anyhow::Error>(());
+                            return;
+                        }
                     }
                 }
-            }
 
-            let requires_shared_fallback = conflicts.iter().any(|conflict| {
-                conflict.conflict_type.as_deref() == Some("shared_fallback")
-            });
-            let requires_overwrite = conflicts.iter().any(|conflict| {
-                conflict.conflict_type.as_deref() != Some("shared_fallback")
-            });
-            if (requires_shared_fallback && !allow_shared_fallback)
-                || (requires_overwrite && !overwrite)
-            {
-                let conflict_count = conflicts.len();
-                let first_conflict = conflicts.into_iter().next();
-                handle.update(cx, |this, cx| {
-                    this.is_importing = false;
-                    this.conflict = first_conflict;
-                    this.conflict_count = conflict_count;
-                    this.conflict_requires_overwrite = requires_overwrite;
-                    this.conflict_requires_shared_fallback = requires_shared_fallback;
-                    this.show_conflict_dialog = true;
-                    cx.notify();
-                })?;
-                return Ok::<(), anyhow::Error>(());
-            }
-
-            let title = if file_count > 1 {
-                t!("Import.content_task_title", count = file_count).to_string()
-            } else {
-                t!("Import.content_task_title_plain").to_string()
-            };
-            let task_id = match start_import_assets_task(
-                ImportAssetsRequest {
-                    build_type,
-                    edition,
-                    version_name: selected_folder_text,
-                    enable_isolation,
-                    user_id,
-                    file_paths,
+                if conflicts.is_empty() {
+                    this.start_validated_import(preflight, false, false, cx);
+                    return;
+                }
+                let shared_fallback = conflicts.iter().any(|conflict| {
+                    conflict.conflict_type.as_deref() == Some("shared_fallback")
+                });
+                let overwrite = conflicts.iter().any(|conflict| {
+                    conflict.conflict_type.as_deref() != Some("shared_fallback")
+                });
+                this.is_importing = false;
+                this.conflict_review = Some(ImportConflictReview {
+                    preflight,
+                    conflicts,
                     overwrite,
-                    allow_shared_fallback,
-                },
-                title,
-            ) {
-                Ok(task_id) => task_id,
-                Err(error) => {
-                    handle.update(cx, |this, cx| {
-                        this.finish_import_task(
-                            Err(error),
-                            launch_after_import.then_some(launch_version),
-                            cx,
-                        );
-                    })?;
-                    return Ok::<(), anyhow::Error>(());
-                }
-            };
-
-            debug!(
-                "Import window registered BMCBL task: files={}, task_id={}",
-                file_count, task_id
-            );
-            let terminal = crate::tasks::task_manager::wait_for_task(&task_id).await;
-
-            handle.update(cx, |this, cx| {
-                if let Ok(snapshot) = &terminal {
-                    debug!(
-                        "Import window task terminal: task_id={}, status={}, message={:?}, launch_after_import={}",
-                        snapshot.id,
-                        snapshot.status,
-                        snapshot.message,
-                        launch_after_import
-                    );
-                } else if let Err(error) = &terminal {
-                    warn!(
-                        "Import window task wait failed: files={}, error={}",
-                        file_count, error
-                    );
-                }
-                this.finish_import_task(
-                    terminal,
-                    launch_after_import.then_some(launch_version),
-                    cx,
-                );
+                    shared_fallback,
+                });
+                cx.notify();
             })?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .detach();
+    }
+
+    fn start_validated_import(
+        &mut self,
+        preflight: ImportPreflight,
+        overwrite: bool,
+        allow_shared_fallback: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // Confirmations carry the reviewed data, never a freshly selected target.
+        // Validate and register the job in one UI update with no await between.
+        if !self.preflight_is_current(&preflight, cx) {
+            self.reject_stale_preflight(cx);
+            return;
+        }
+
+        let ImportPreflight { target, files, launch } = preflight;
+        let file_count = files.len();
+        let title = if file_count > 1 {
+            t!("Import.content_task_title", count = file_count)
+        } else {
+            t!("Import.content_task_title_plain")
+        };
+        self.is_importing = true;
+        self.status = None;
+        let task_id = match start_import_assets_task(
+            ImportAssetsRequest {
+                build_type: target.build_type,
+                edition: target.edition,
+                version_name: target.folder.to_string(),
+                enable_isolation: target.isolated,
+                user_id: target.player_id,
+                file_paths: files.iter().map(|path| path.display().to_string()).collect(),
+                overwrite,
+                allow_shared_fallback,
+            },
+            title.to_string(),
+        ) {
+            Ok(task_id) => task_id,
+            Err(error) => {
+                self.finish_import_task(Err(error), launch, cx);
+                return;
+            }
+        };
+        debug!(
+            "Import window registered BMCBL task: files={}, task_id={}, launch_after_import={}",
+            file_count, task_id, launch.is_some(),
+        );
+        cx.notify();
+        cx.spawn(async move |handle, cx| {
+            let terminal = crate::tasks::task_manager::wait_for_task(&task_id).await;
+            handle.update(cx, |this, cx| this.finish_import_task(terminal, launch, cx))?;
             Ok::<(), anyhow::Error>(())
         })
         .detach();
@@ -777,14 +878,9 @@ impl ImportWindowView {
         cx: &mut Context<Self>,
     ) {
         self.is_importing = false;
-        let should_launch_after_import = self.launch_after_import;
-        self.launch_after_import = false;
-
         match terminal {
             Ok(snapshot) if snapshot.status.as_ref() == "completed" => {
-                let launch_started = should_launch_after_import
-                    .then_some(())
-                    .and(launch_version)
+                let launch_started = launch_version
                     .and_then(|version| launcher::start(version, cx))
                     .is_some();
                 let message = if launch_started {
@@ -910,6 +1006,10 @@ impl ImportWindowView {
         }
     }
 
+    pub(super) fn conflict_dialog_visible(&self) -> bool {
+        self.conflict_review.is_some()
+    }
+
     pub fn attach_window_id(&mut self, window_id: u64, cx: &mut Context<Self>) {
         self.window_id = Some(window_id);
         cx.notify();
@@ -917,12 +1017,7 @@ impl ImportWindowView {
 
     fn theme_colors(&self, now: Instant, cx: &App) -> ThemeColors {
         let theme = cx.global::<ThemeState>();
-        lerp_theme_colors(
-            &LightColors::theme(),
-            &DarkColors::theme(),
-            theme.factor(now),
-            theme.accent,
-        )
+        theme.colors(now)
     }
 
     fn kind_label(kind: &str, cx: &App) -> SharedString {
@@ -936,7 +1031,7 @@ impl ImportWindowView {
     }
 
     fn set_selected_folder(&mut self, folder: Option<SharedString>, cx: &mut Context<Self>) {
-        if self.target.lock_version || self.is_importing {
+        if self.target.lock_version || self.import_selection_frozen() {
             return;
         }
         self.selected_folder = folder;
@@ -1002,7 +1097,7 @@ impl Render for ImportWindowView {
             launcher::sync_state(frame_now, cx);
         }
         let window_width_px = if self.presentation == ImportPresentation::Overlay {
-            ((window.bounds().size.width / px(1.0)) - 32.0).min(900.0)
+            (window.viewport_size().width / px(1.0)).min(super::IMPORT_SHEET_WIDTH_PX)
         } else {
             window.bounds().size.width / px(1.0)
         };
@@ -1011,32 +1106,26 @@ impl Render for ImportWindowView {
             IMPORT_WINDOW_TWO_COLUMN_WIDTH_PX,
             self.two_column_layout,
         );
-        let header_width = if self.presentation == ImportPresentation::Overlay {
-            900.0
-        } else {
-            window_width_px
-        };
+        let header_width = window_width_px;
         self.header_compact_controls = responsive_at_most(
             header_width,
             IMPORT_WINDOW_COMPACT_WIDTH_PX,
             self.header_compact_controls,
         );
-        self.header_hide_file_path = responsive_at_most(
-            header_width,
-            IMPORT_WINDOW_NARROW_WIDTH_PX,
-            self.header_hide_file_path,
-        );
         let use_two_column_layout = self.two_column_layout;
         let colors = self.theme_colors(frame_now, cx);
         let is_overlay = self.presentation == ImportPresentation::Overlay;
-        let content_padding = px(if is_overlay { 16.0 } else { 20.0 });
+        let compact_sheet = is_overlay && window.viewport_size().width <= px(760.);
+        let content_padding = px(if is_overlay {
+            if compact_sheet { 16. } else { 24. }
+        } else { 24. });
         let instance_width = px((window_width_px * 0.37).clamp(304.0, 420.0));
         let card_width = if use_two_column_layout {
             instance_width
         } else {
             px(window_width_px) - content_padding * 2.
         };
-        let dropdown_width = (card_width - px(50.)).max(px(200.));
+        let dropdown_width = card_width.max(px(200.));
         let versions = snapshot(cx);
         let launcher_snapshot = if self.presentation == ImportPresentation::Window
             || self.close_after_launch_completion
@@ -1056,7 +1145,12 @@ impl Render for ImportWindowView {
             self.close_after_launch_completion = false;
             self.schedule_window_close_after(Duration::from_millis(1200), cx);
         }
-        let title = t!("Import.title");
+        let has_files = !self.file_paths.is_empty();
+        let title = if self.file_paths.len() > 1 {
+            t!("Import.sheet_title")
+        } else {
+            t!("Import.content_task_title_plain")
+        };
         let processing_label = t!("Import.processing");
         let done_label = t!("Import.done");
         let download_target =
@@ -1072,54 +1166,166 @@ impl Render for ImportWindowView {
             t!("Import.startImportAndLaunch")
         };
 
-        let preview = render_preview_card(self, &colors, cx);
+        let preview = if let Some(picker) = self.sheet_picker.filter(|_| !self.did_import()) {
+            let disabled = self.import_selection_frozen();
+            let action = colors.system_actions();
+            let surface = if has_files {
+                crate::ui::components::button::command(&colors, "import-sheet-pick-files", false)
+                    .w_full()
+                    .h(px(42.))
+            } else {
+                super::file_drop_surface(&colors, "import-sheet-pick-files", px(184.))
+            };
+            let pick = surface
+                .tab_stop(!disabled)
+                .opacity(if disabled { 0.5 } else { 1. })
+                .when(has_files, |button| {
+                    button.rounded(px(10.)).child(
+                        h_stack()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon(lucide_gpui::icon!(plus), 16., action.accent_text))
+                            .child(t!("Import.sheet_add_files")),
+                    )
+                })
+                .when(!has_files, |button| {
+                    button.child(
+                        v_stack()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon(lucide_gpui::icon!(upload), 24., action.accent_text))
+                            .child(
+                                div()
+                                    .text_color(colors.text_primary)
+                                    .text_size(px(crate::ui::theme::tokens::font::BODY))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(t!("Import.version_drop_prompt")),
+                            )
+                            .child(
+                                div()
+                                    .text_color(colors.text_secondary)
+                                    .text_size(px(crate::ui::theme::tokens::font::FOOTNOTE))
+                                    .whitespace_normal()
+                                    .text_center()
+                                    .child(
+                                        picker
+                                            .extensions
+                                            .iter()
+                                            .map(|ext| format!(".{ext}"))
+                                            .collect::<Vec<_>>()
+                                            .join(" · "),
+                                    ),
+                            ),
+                    )
+                })
+                .when(!disabled, |button| {
+                    button
+                        .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                            let accepted = paths
+                                .paths()
+                                .iter()
+                                .filter(|path| {
+                                    super::has_supported_extension(path, picker.extensions)
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            if accepted.is_empty() {
+                                toast::error(cx, t!("Import.unsupported_file"));
+                            } else {
+                                this.append_paths(accepted, cx);
+                            }
+                        }))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.pick_sheet_assets(window, cx)),
+                        )
+                });
+            v_stack()
+                .gap(px(12.))
+                .when(has_files, |view| {
+                    view.child(render_preview_card(self, &colors, cx))
+                })
+                .child(pick)
+                .into_any_element()
+        } else {
+            render_preview_card(self, &colors, cx)
+        };
         let target = div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(render_versions_card(
-                self,
-                &colors,
-                cx,
-                &versions,
-                dropdown_width,
-            ))
-            .children(render_status_box(self, &colors));
+            .when(has_files || self.target.lock_version, |target| {
+                target.child(render_versions_card(
+                    self,
+                    &colors,
+                    cx,
+                    &versions,
+                    dropdown_width,
+                ))
+            })
+            .children(render_status_box(self, &colors))
+            .when(has_files, |target| {
+                target.child(render_file_locations(self, &versions, &colors, cx))
+            });
         let content = if use_two_column_layout {
             div()
                 .flex()
                 .gap(px(12.))
                 .child(
-                    scroll_pane(preview, &self.content_scroll, "import-preview", &colors).flex_1(),
+                    scroll_pane(preview, &self.content_scroll, "import-preview", &colors, is_overlay).flex_1(),
                 )
                 .child(
-                    scroll_pane(target, &self.instance_scroll, "import-instance", &colors)
+                    scroll_pane(target, &self.instance_scroll, "import-instance", &colors, is_overlay)
                         .flex_none()
                         .w(instance_width),
                 )
         } else {
             scroll_pane(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .child(target)
-                    .child(preview),
+                v_stack().gap(px(if window.viewport_size().height < px(500.) { 10. } else { 16. })).child(preview).child(target),
                 &self.content_scroll,
                 "import-preview",
                 &colors,
+                is_overlay,
             )
         };
         let mut root = div()
             .relative()
             .size_full()
-            .bg(if is_overlay {
-                colors.settings_panel_bg
-            } else {
-                colors.bg
+            .when(!is_overlay, |root| {
+                root.track_focus(&self.window_focus)
+                    .tab_group()
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        let key = &event.keystroke;
+                        if this.conflict_review.is_some() || this.launcher_snapshot.show_modal {
+                            return;
+                        }
+                        #[cfg(target_os = "windows")]
+                        {
+                            let prereq = cx.global::<LaunchPrereqState>();
+                            if prereq.visible && !prereq.is_onboarding() {
+                                return;
+                            }
+                        }
+                        if key.key == "escape" {
+                            if !dropdown::dismiss_active(window, cx) {
+                                this.request_close(window, cx);
+                            }
+                            cx.stop_propagation();
+                        } else if key.key == "tab"
+                            && !key.modifiers.alt
+                            && !key.modifiers.control
+                            && !key.modifiers.platform
+                        {
+                            cx.stop_propagation();
+                            if key.modifiers.shift {
+                                window.focus_prev(cx);
+                            } else {
+                                window.focus_next(cx);
+                            }
+                        }
+                    }))
             })
-            .when(!is_overlay, |this| this.child(background_layer(&colors)))
+            .bg(if is_overlay { colors.paper } else { colors.bg })
             .child(
                 div()
                     .relative()
@@ -1134,32 +1340,38 @@ impl Render for ImportWindowView {
                         &colors,
                         if self.is_importing {
                             processing_label.clone()
-                        } else if self
-                            .status
-                            .as_ref()
-                            .is_some_and(|(kind, _)| *kind == StatusKind::Success)
-                        {
+                        } else if self.did_import() {
                             done_label.clone()
                         } else {
                             start_import_label
                         },
-                        if self.is_importing {
-                            processing_label
-                        } else {
-                            start_import_and_launch_label
-                        },
-                        (!download_target
-                            && (self.selected_folder.is_none() || versions.versions.is_empty()))
+                        start_import_and_launch_label,
+                        (!download_target && selected_launch_version(self, &versions).is_none())
                             || self.has_invalid_or_failed_preview(),
+                        compact_sheet,
+                        window_width_px < if download_target { 560. } else { 440. },
                         cx,
                     )),
             );
 
-        if self.show_conflict_dialog {
-            if let Some(conflict) = self.conflict.as_ref() {
-                root = root.child(render_conflict_dialog(self, conflict, &colors, cx));
-            }
-        }
+        let conflict_open = self.conflict_review.is_some();
+        let conflict_layer = self.conflict_review.as_ref().map_or_else(
+            || div().into_any_element(),
+            |review| render_conflict_dialog(self, review, &colors, cx),
+        );
+        let import_view = cx.entity().downgrade();
+        root = root.child(crate::ui::components::modal::retained_dialog_keyboard(
+            conflict_layer,
+            "import-conflict-keyboard",
+            conflict_open,
+            move |cx| {
+                let _ = import_view.update(cx, |view, cx| {
+                    view.dismiss_import_review(cx);
+                });
+            },
+            window,
+            cx,
+        ));
 
         if self.presentation == ImportPresentation::Window && launcher_snapshot.show_modal {
             root = root.child(crate::ui::overlays::launcher::render_launcher_overlay(
@@ -1171,13 +1383,8 @@ impl Render for ImportWindowView {
 
         #[cfg(target_os = "windows")]
         {
-            let launch_prereq_state = cx.global::<LaunchPrereqState>();
-            if self.presentation == ImportPresentation::Window && launch_prereq_state.visible {
-                root = root.child(crate::ui::overlays::launch_prereq::render(
-                    launch_prereq_state,
-                    window,
-                    cx,
-                ));
+            if self.presentation == ImportPresentation::Window {
+                root = root.child(crate::ui::overlays::launch_prereq::render(window, cx));
             }
         }
 
@@ -1209,7 +1416,7 @@ impl Render for ImportWindowView {
 
         let dropdown_state = cx.global::<dropdown::DropdownOverlayState>();
         if self.presentation == ImportPresentation::Window
-            && dropdown::has_visible_overlay(window, dropdown_state)
+            && dropdown::has_interactive_overlay(window, dropdown_state)
         {
             root = root.child(dropdown::render_overlay(window, dropdown_state));
         }
@@ -1223,7 +1430,9 @@ fn scroll_pane(
     scroll: &ScrollHandle,
     id: &'static str,
     colors: &ThemeColors,
+    sheet: bool,
 ) -> Div {
+    let top_inset = px(if sheet { 6. } else { 16. });
     div()
         .relative()
         .min_w(px(0.))
@@ -1234,8 +1443,8 @@ fn scroll_pane(
                 .size_full()
                 .overflow_y_scrollbar()
                 .track_scroll(scroll)
-                .pr(px(12.))
-                .py(px(16.))
+                .pt(top_inset)
+                .pb(px(16.))
                 .flex()
                 .flex_col()
                 .child(div().w_full().flex_none().child(content)),
@@ -1243,8 +1452,8 @@ fn scroll_pane(
         .child(
             div()
                 .absolute()
-                .top(px(16.))
-                .right_0()
+                .top(top_inset)
+                .right(px(-12.))
                 .bottom(px(16.))
                 .child(Scrollbar::new((id, 1_u32), scroll, colors).compact()),
         )
@@ -1258,26 +1467,34 @@ fn render_window_header(
     cx: &mut Context<ImportWindowView>,
 ) -> AnyElement {
     let is_overlay = view.presentation == ImportPresentation::Overlay;
+    if is_overlay {
+        return crate::ui::components::dialog::title_bar(
+            colors,
+            title,
+            crate::ui::state::import::dismiss_import_overlay,
+        )
+        .h(px(if window.viewport_size().width <= px(760.) {
+            60.
+        } else {
+            76.
+        }))
+        .into_any_element();
+    }
     let compact_controls = view.header_compact_controls;
-    let hide_file_path = view.header_hide_file_path;
     let controls_width = if compact_controls { px(56.) } else { px(68.) };
 
     let drag_surface = div()
         .w_full()
-        .h(px(if is_overlay { 56.0 } else { 46.0 }))
-        .px(px(if is_overlay { 16.0 } else { 12.0 }))
+        .h(px(52.))
+        .flex_none()
+        .pl(px(24.))
+        .pr(px(12.))
         .flex()
         .items_center()
         .justify_between()
-        .bg(Hsla {
-            a: 0.94,
-            ..colors.settings_panel_bg
-        })
+        .bg(colors.bg)
         .border_b_1()
-        .border_color(Hsla {
-            a: 0.12,
-            ..colors.border
-        })
+        .border_color(colors.border)
         .when(!is_overlay && !cfg!(windows), |this| {
             this.on_mouse_down(
                 MouseButton::Left,
@@ -1303,146 +1520,33 @@ fn render_window_header(
                 .flex()
                 .items_center()
                 .gap(px(10.))
+                .child(icon(
+                    lucide_gpui::icon!(package_open),
+                    20.,
+                    colors.text_secondary,
+                ))
                 .child(
                     div()
-                        .flex_none()
-                        .w(px(28.))
-                        .h(px(28.))
-                        .rounded(px(crate::ui::theme::tokens::radius::SM))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(Hsla {
-                            a: 0.10,
-                            ..colors.accent
-                        })
-                        .child(icon(lucide_gpui::icon!(package_open), 15.0, colors.accent)),
-                )
-                .child(
-                    div()
-                        .flex_1()
                         .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.))
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(colors.text_primary)
-                                .child(title),
-                        )
-                        .when(!hide_file_path, |this| {
-                            this.child(
-                                div()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .text_size(px(10.))
-                                    .text_color(colors.text_secondary)
-                                    .child(import_file_summary(view)),
-                            )
-                        }),
+                        .text_ellipsis()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.text_primary)
+                        .child(title),
                 ),
         )
-        .child(if is_overlay {
-            render_overlay_controls(colors, controls_width, cx)
-        } else {
-            render_window_controls(colors, window, compact_controls, controls_width)
-        });
+        .child(render_window_controls(
+            colors,
+            window,
+            compact_controls,
+            controls_width,
+        ));
 
     drag_surface.into_any_element()
 }
 
-fn render_overlay_controls(
-    colors: &ThemeColors,
-    width: Pixels,
-    cx: &mut Context<ImportWindowView>,
-) -> Div {
-    div()
-        .flex_none()
-        .w(width)
-        .flex()
-        .justify_end()
-        .items_center()
-        .child(
-            titlebar_button(colors, lucide_gpui::icon!(x), true, false)
-                .id("import-overlay-close")
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.request_close(window, cx);
-                })),
-        )
-}
-
-fn background_layer(colors: &ThemeColors) -> Div {
-    div().absolute().inset_0().bg(linear_gradient(
-        135.,
-        linear_color_stop(
-            Hsla {
-                a: 0.12,
-                ..colors.accent
-            },
-            0.0,
-        ),
-        linear_color_stop(
-            Hsla {
-                a: 0.08,
-                ..colors.stat_green_text
-            },
-            1.0,
-        ),
-    ))
-}
-
-fn section_divider(colors: &ThemeColors) -> Div {
-    div().w_full().h(px(1.)).bg(Hsla {
-        a: 0.08,
-        ..colors.border
-    })
-}
-
 fn section_shell(colors: &ThemeColors) -> Div {
-    div()
-        .w_full()
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .px(px(18.))
-        .py(px(18.))
-        .bg(Hsla {
-            a: 0.82,
-            ..colors.settings_panel_bg
-        })
-        .border_1()
-        .border_color(Hsla {
-            a: 0.08,
-            ..colors.border
-        })
-        .flex()
-        .flex_col()
-        .gap(px(14.))
-}
-
-fn overlay_panel(colors: &ThemeColors) -> Div {
-    div()
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .bg(Hsla {
-            a: 0.88,
-            ..colors.settings_panel_bg
-        })
-        .border_1()
-        .border_color(Hsla {
-            a: 0.12,
-            ..colors.border
-        })
-        .shadow(vec![BoxShadow {
-            color: Hsla {
-                a: 0.12,
-                ..rgb(0x000000).into()
-            },
-            blur_radius: px(24.),
-            spread_radius: px(-10.),
-            offset: point(px(0.), px(12.)),
-        }])
+    v_stack().w_full().gap(px(12.)).text_color(colors.text_primary)
 }
 
 fn titlebar_button(
@@ -1451,22 +1555,8 @@ fn titlebar_button(
     danger: bool,
     compact: bool,
 ) -> Div {
-    let hover = if danger {
-        Hsla {
-            a: 0.14,
-            ..colors.danger
-        }
-    } else {
-        Hsla {
-            a: 0.10,
-            ..colors.surface_hover
-        }
-    };
-    let tone = if danger {
-        colors.danger
-    } else {
-        colors.text_secondary
-    };
+    let hover = if danger { colors.danger.opacity(0.12) } else { colors.surface_hover };
+    let tone = colors.text_secondary;
 
     div()
         .flex_none()
@@ -1529,24 +1619,14 @@ fn preview_icon(
     colors: &ThemeColors,
 ) -> AnyElement {
     let mut frame = div()
-        .w(px(size_px))
-        .h(px(size_px))
+        .size(px(size_px))
         .flex_none()
         .rounded(px((size_px / 4.0).round()))
-        .overflow_hidden()
-        .bg(Hsla {
-            a: 0.48,
-            ..colors.surface
-        })
-        .border_1()
-        .border_color(Hsla {
-            a: 0.08,
-            ..colors.border
-        });
+        .overflow_hidden();
     if let Some(source) = preview_icon_source(icon_data) {
         frame = frame.child(img(source).w_full().h_full());
     } else {
-        frame = frame.child(
+        frame = frame.bg(colors.surface).child(
             div()
                 .size_full()
                 .flex()
@@ -1580,7 +1660,11 @@ fn image_format_for_preview_icon(format: PreviewImageFormat) -> ImageFormat {
     }
 }
 
-fn render_preview_card(this: &ImportWindowView, colors: &ThemeColors, cx: &App) -> AnyElement {
+fn render_preview_card(
+    this: &ImportWindowView,
+    colors: &ThemeColors,
+    cx: &mut Context<ImportWindowView>,
+) -> AnyElement {
     let _i18n = cx.global::<I18n>();
     if this.is_inspecting {
         return section_shell(colors)
@@ -1864,64 +1948,62 @@ fn render_preview_card(this: &ImportWindowView, colors: &ThemeColors, cx: &App) 
             return card.into_any_element();
         }
 
-        let mut card = section_shell(colors).flex().flex_col().gap(px(14.)).child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(16.))
-                .items_start()
-                .child(preview_icon(preview.icon.as_ref(), 64.0, colors))
+        use crate::ui::theme::tokens::{font, space};
+        let mut card = section_shell(colors).gap(px(space::LG)).child(
+            h_stack()
+                .w_full()
+                .gap(px(space::LG))
+                .items_center()
+                .child(preview_icon(preview.icon.as_ref(), 64., colors))
                 .child(
-                    div()
+                    v_stack()
                         .flex_1()
                         .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
+                        .gap(px(space::XS))
                         .child(
-                            MinecraftFormattedText::new(
-                                SharedString::from(preview.name.clone()),
-                                colors,
-                            )
-                            .text_size(px(15.))
-                            .line_height(relative(1.25))
-                            .color(colors.text_primary),
+                            div().font_weight(FontWeight::SEMIBOLD).child(
+                                MinecraftFormattedText::new(
+                                    SharedString::from(preview.name.clone()),
+                                    colors,
+                                )
+                                .text_size(px(font::TITLE))
+                                .line_height(relative(1.2))
+                                .color(colors.text_primary),
+                            ),
                         )
-                        .child(
-                            MinecraftFormattedText::new(
-                                if preview.description.is_empty() {
-                                    t!("Import.noDescription")
-                                } else {
-                                    SharedString::from(preview.description.clone())
-                                },
-                                colors,
+                        .when(!preview.description.is_empty(), |body| {
+                            body.child(
+                                MinecraftFormattedText::new(
+                                    SharedString::from(preview.description.clone()),
+                                    colors,
+                                )
+                                .text_size(px(font::SUBHEAD))
+                                .line_height(relative(1.4))
+                                .color(colors.text_secondary),
                             )
-                            .text_size(px(12.))
-                            .line_height(relative(1.45))
-                            .color(colors.text_secondary),
-                        )
+                        })
                         .child(
-                            div()
-                                .flex()
-                                .gap(px(6.))
+                            h_stack()
+                                .items_center()
                                 .flex_wrap()
+                                .gap(px(space::SM))
                                 .child(meta_pill(
                                     colors,
                                     ImportWindowView::kind_label(&preview.kind, cx),
                                     true,
                                 ))
-                                .when_some(preview.version.as_ref(), |this, version| {
-                                    this.child(meta_pill(
-                                        colors,
-                                        SharedString::from(format!("v{version}")),
-                                        false,
-                                    ))
-                                })
-                                .child(meta_pill(
-                                    colors,
-                                    SharedString::from(format_size(preview.size)),
-                                    false,
-                                )),
+                                .child(
+                                    div()
+                                        .text_size(px(font::FOOTNOTE))
+                                        .text_color(colors.text_secondary)
+                                        .child(match preview.version.as_ref() {
+                                            Some(version) => format!(
+                                                "v{version} · {}",
+                                                format_size(preview.size)
+                                            ),
+                                            None => format_size(preview.size),
+                                        }),
+                                ),
                         ),
                 ),
         );
@@ -1981,7 +2063,7 @@ fn render_preview_card(this: &ImportWindowView, colors: &ThemeColors, cx: &App) 
                         .py(px(8.))
                         .bg(Hsla {
                             a: 0.36,
-                            ..colors.settings_field_bg
+                            ..colors.paper
                         })
                         .border_1()
                         .border_color(Hsla {
@@ -2056,7 +2138,15 @@ fn render_preview_card(this: &ImportWindowView, colors: &ThemeColors, cx: &App) 
 
 fn import_file_summary(view: &ImportWindowView) -> SharedString {
     if view.file_paths.len() <= 1 {
-        return SharedString::from(view.import_context.file_path.display().to_string());
+        return view.file_paths.first().map_or_else(
+            || t!("Import.preview_unavailable"),
+            |path| {
+                path.file_name().map_or_else(
+                    || t!("Import.preview_unavailable"),
+                    |name| SharedString::from(name.to_string_lossy().into_owned()),
+                )
+            },
+        );
     }
 
     t!(
@@ -2068,7 +2158,7 @@ fn import_file_summary(view: &ImportWindowView) -> SharedString {
 fn render_batch_preview_cards(
     view: &ImportWindowView,
     colors: &ThemeColors,
-    cx: &App,
+    cx: &mut Context<ImportWindowView>,
 ) -> AnyElement {
     let list_max_height = px(if view.presentation == ImportPresentation::Overlay {
         320.0
@@ -2099,7 +2189,7 @@ fn render_batch_preview_cards(
                 count = &view
                     .batch_previews
                     .iter()
-                    .filter(|entry| entry.preview.is_some() && entry.error.is_none())
+                    .filter(|entry| entry.ready())
                     .count()
                     .to_string()
             ),
@@ -2133,7 +2223,7 @@ fn render_batch_preview_cards(
             .py(px(10.))
             .bg(Hsla {
                 a: 0.36,
-                ..colors.settings_field_bg
+                ..colors.paper
             })
             .border_1()
             .border_color(Hsla {
@@ -2230,7 +2320,24 @@ fn render_batch_preview_cards(
                     ),
             )
         };
-        rows = rows.child(row);
+        let path = entry.path.clone();
+        rows = rows.child(row.when(
+            !view.is_importing && !view.did_import() && view.conflict_review.is_none(),
+            |row| {
+                row.child(
+                    crate::ui::components::button::ghost_button(
+                        colors,
+                        ("import-batch-remove-file", index),
+                        t!("Import.remove_file"),
+                    )
+                    .h(px(32.))
+                    .flex_none()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.remove_batch_file(&path, cx);
+                    })),
+                )
+            },
+        ));
     }
 
     section_shell(colors)
@@ -2250,7 +2357,6 @@ fn render_versions_card(
     versions: &crate::ui::hooks::local_versions::LocalVersionsSnapshot,
     dropdown_width: Pixels,
 ) -> AnyElement {
-    let i18n = cx.global::<I18n>();
     let show_compatibility = !this.is_inspecting && this.preview().is_some();
     let target_locked = this.target.lock_version;
     let fallback_version = target_locked
@@ -2272,9 +2378,9 @@ fn render_versions_card(
     let show_download = this.needs_download(versions);
     let mut card = section_shell(colors).flex().flex_col().gap(px(10.)).child(
         div()
-            .text_size(px(12.))
+            .text_size(px(14.))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(colors.text_secondary)
+            .text_color(colors.text_primary)
             .child(t!("Import.targetVersion")),
     );
 
@@ -2315,7 +2421,7 @@ fn render_versions_card(
         ))),
     });
     let selected_option = selected_version
-        .map(|version| instance_option(version, this.requirements, target_locked))
+        .map(|version| instance_option(version, target_locked))
         .or_else(|| download_option.clone());
     let dropdown_label = selected_option
         .as_ref()
@@ -2343,13 +2449,20 @@ fn render_versions_card(
         .chain(
             ordered
                 .iter()
-                .map(|version| instance_option(version, this.requirements, target_locked)),
+                .map(|version| instance_option(version, target_locked)),
         )
         .collect::<Vec<_>>();
     let view_handle = cx.entity().downgrade();
     let trigger_meta = selected_option
         .and_then(|option| option.detail)
         .or_else(|| this.target.game_version.clone())
+        .map(|meta| {
+            if let Some(player) = &this.target.player_label {
+                SharedString::from(format!("{meta} · {player}"))
+            } else {
+                meta
+            }
+        })
         .map(|meta| {
             if target_locked {
                 t!("Import.locked_instance", meta = &meta)
@@ -2358,8 +2471,11 @@ fn render_versions_card(
             }
         });
 
-    card = card
-        .child(Dropdown::with_trigger(
+    let can_choose = !target_locked
+        && !this.import_selection_frozen()
+        && (folder_values.len() > 1 || selected_index.is_none());
+    let trigger = if can_choose {
+        Dropdown::with_trigger(
             SharedString::from("import-target-version-dropdown"),
             colors,
             dropdown_width,
@@ -2367,64 +2483,20 @@ fn render_versions_card(
             dropdown_label,
             dropdown_options,
             selected_index.unwrap_or(usize::MAX),
-            !target_locked && folder_values.len() > 1,
-            move |colors, _width, _trigger_height, enabled, motion, label| {
-                let chevron = svg()
-                    .path(lucide_gpui::icon!(chevron_down))
-                    .w(px(18.))
-                    .h(px(18.))
-                    .text_color(colors.text_secondary)
-                    .opacity(if enabled { 0.78 } else { 0.36 });
-                let chevron = motion.chevron(chevron);
-
-                div()
-                    .size_full()
-                    .px(px(14.))
-                    .py(px(11.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .min_w(px(0.))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(icon(
-                                lucide_gpui::icon!(folder_open),
-                                16.0,
-                                if enabled {
-                                    colors.accent
-                                } else {
-                                    colors.text_muted
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .min_w(px(0.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.))
-                                    .child(
-                                        div()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .text_size(px(13.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(colors.text_primary)
-                                            .child(label.clone()),
-                                    )
-                                    .children(trigger_meta.clone().map(|meta| {
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(colors.text_secondary)
-                                            .child(meta)
-                                    })),
-                            ),
-                    )
-                    .child(chevron)
-                    .into_any_element()
+            true,
+            move |colors, _, _, _, motion, label| {
+                let chevron = motion.chevron(icon(
+                    lucide_gpui::icon!(chevron_down),
+                    15.,
+                    colors.text_secondary,
+                ));
+                destination_content(
+                    colors,
+                    label.clone(),
+                    trigger_meta.clone(),
+                    Some(chevron.into_any_element()),
+                )
+                .into_any_element()
             },
             move |index, _window, cx| {
                 if let Some(folder) = folder_values.get(index).cloned() {
@@ -2435,7 +2507,19 @@ fn render_versions_card(
                     }
                 }
             },
-        ))
+        )
+        .into_any_element()
+    } else {
+        destination_content(colors, dropdown_label, trigger_meta, None)
+            .min_h(px(58.))
+            .rounded(px(crate::ui::theme::tokens::radius::MD))
+            .border_1()
+            .border_color(colors.border)
+            .into_any_element()
+    };
+
+    card = card
+        .child(trigger)
         .when(show_compatibility, |card| {
             card.child(compatibility::render(
                 this.requirements,
@@ -2446,9 +2530,6 @@ fn render_versions_card(
         })
         .when(show_download, |card| {
             card.child(download::render(this, versions, colors))
-        })
-        .when(selected_version.is_some() || target_locked, |card| {
-            card.child(info_summary_panel(colors, i18n, selected_version))
         });
     card.into_any_element()
 }
@@ -2497,7 +2578,7 @@ fn render_embedded_pack_list(
                 .py(px(8.))
                 .bg(Hsla {
                     a: 0.36,
-                    ..colors.settings_field_bg
+                    ..colors.paper
                 })
                 .border_1()
                 .border_color(Hsla {
@@ -2726,62 +2807,216 @@ fn matched_pack_name_for_reference(
     })
 }
 
-fn info_summary_panel(
+fn destination_content(
     colors: &ThemeColors,
-    i18n: &I18n,
-    selected_version: Option<&crate::core::version::launch_versions::LaunchVersionEntry>,
-) -> AnyElement {
-    let target_path = selected_version
-        .and_then(target_root_path)
-        .unwrap_or_else(|| SharedString::from("-"));
-    let isolation = selected_version
-        .map(|version| {
-            if compatibility::public_root(version).is_some() {
-                t!("Import.public_directory")
-            } else {
-                isolation_label(version, i18n)
-            }
-        })
-        .unwrap_or_else(|| SharedString::from("-"));
-    let version_type = selected_version
-        .map(|version| type_summary_label(version, i18n))
-        .unwrap_or_else(|| SharedString::from("-"));
-
-    div()
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
+    label: SharedString,
+    meta: Option<SharedString>,
+    disclosure: Option<AnyElement>,
+) -> Div {
+    h_stack()
+        .w_full()
+        .items_center()
         .px(px(12.))
-        .py(px(12.))
-        .flex()
-        .flex_col()
+        .py(px(8.))
         .gap(px(10.))
-        .bg(Hsla {
-            a: 0.32,
-            ..colors.settings_field_bg
+        .child(
+            div()
+                .size(px(32.))
+                .flex_none()
+                .rounded(px(8.))
+                .bg(Hsla {
+                    a: 0.1,
+                    ..colors.accent
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(
+                    lucide_gpui::icon!(folder_open),
+                    16.,
+                    colors.accent_text,
+                )),
+        )
+        .child(
+            v_stack()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.text_primary)
+                        .child(label),
+                )
+                .children(meta.map(|meta| {
+                    div()
+                        .when(disclosure.is_some(), |line| line.truncate())
+                        .when(disclosure.is_none(), |line| line.whitespace_normal())
+                        .text_size(px(12.))
+                        .text_color(colors.text_secondary)
+                        .child(meta)
+                })),
+        )
+        .children(disclosure)
+}
+
+fn render_file_locations(
+    view: &ImportWindowView,
+    versions: &crate::ui::hooks::local_versions::LocalVersionsSnapshot,
+    colors: &ThemeColors,
+    cx: &mut Context<ImportWindowView>,
+) -> AnyElement {
+    use crate::ui::components::button;
+    let expanded = view.show_file_locations;
+    let toggle = button::selectable(colors, "import-location-disclosure")
+        .min_h(px(36.))
+        .w_full()
+        .rounded(px(8.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(icon(
+            if expanded {
+                lucide_gpui::icon!(chevron_down)
+            } else {
+                lucide_gpui::icon!(chevron_right)
+            },
+            14.,
+            colors.text_secondary,
+        ))
+        .child(div().text_size(px(13.)).child(t!("Import.file_locations")))
+        .on_click(cx.listener(|view, _, _, cx| {
+            view.show_file_locations = !view.show_file_locations;
+            if view.show_file_locations && view.file_paths.len() == 1 {
+                // Reveal both paths on short windows. A batch can have hundreds
+                // of rows; keep its first row near the disclosure instead.
+                let scroll = if view.two_column_layout {
+                    &view.instance_scroll
+                } else {
+                    &view.content_scroll
+                };
+                scroll.scroll_to_bottom();
+            }
+            cx.notify();
+        }));
+
+    v_stack()
+        .w_full()
+        .border_t_1()
+        .border_color(colors.border)
+        .pt(px(4.))
+        .child(toggle)
+        .when(expanded, |group| {
+            let target = selected_launch_version(view, versions).and_then(target_root_path);
+            group.child(
+                v_stack()
+                    .w_full()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(colors.border)
+                    .children(view.file_paths.iter().enumerate().map(|(index, path)| {
+                        let label = if view.file_paths.len() > 1 {
+                            t!("Import.source_file_number", index = (index + 1).to_string())
+                        } else {
+                            t!("Import.source_file")
+                        };
+                        path_detail_row(
+                            colors,
+                            ("import-source-path", index),
+                            label,
+                            SharedString::from(path.to_string_lossy().into_owned()),
+                            index != 0,
+                        )
+                    }))
+                    .when_some(target, |group, target| {
+                        group.child(path_detail_row(
+                            colors,
+                            ("import-destination-path", 0),
+                            t!("Import.target_data_directory"),
+                            target,
+                            true,
+                        ))
+                    }),
+            )
         })
-        .border_1()
-        .border_color(Hsla {
-            a: 0.08,
-            ..colors.border
-        })
-        .child(info_summary_row(
-            colors,
-            t!("Import.targetPath"),
-            target_path,
-            lucide_gpui::icon!(folder_tree),
-        ))
-        .child(info_summary_row(
-            colors,
-            t!("Import.isolationStatus"),
-            isolation,
-            lucide_gpui::icon!(hard_drive),
-        ))
-        .child(info_summary_row(
-            colors,
-            t!("Import.versionType"),
-            version_type,
-            lucide_gpui::icon!(boxes),
-        ))
         .into_any_element()
+}
+
+fn path_detail_row(
+    colors: &ThemeColors,
+    id: (&'static str, usize),
+    label: SharedString,
+    path: SharedString,
+    separated: bool,
+) -> AnyElement {
+    use crate::ui::components::{button, tooltip::Tooltip};
+    let row = h_stack()
+        .w_full()
+        .items_center()
+        .gap(px(8.))
+        .px(px(11.))
+        .py(px(8.))
+        .when(separated, |row| {
+            row.border_t_1().border_color(colors.border)
+        });
+    let copy = path.clone();
+    // Natural line breaks between path components, without changing copied bytes.
+    let display = SharedString::from(
+        path.replace('\\', "\\\u{200b}").replace('/', "/\u{200b}"),
+    );
+    row.child(
+        v_stack()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(2.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(colors.text_primary)
+                    .child(label),
+            )
+            .child(Tooltip::new(display.clone()).attach(
+                div()
+                    .id(id)
+                    .min_w(px(0.))
+                    .whitespace_normal()
+                    .line_height(relative(1.4))
+                    .text_size(px(12.))
+                    .text_color(colors.text_secondary)
+                    .child(display),
+            )),
+    )
+    .child(
+        button::ghost_button(
+            colors,
+            (
+                if id.0 == "import-source-path" {
+                    "import-copy-source-path"
+                } else {
+                    "import-copy-destination-path"
+                },
+                id.1,
+            ),
+            t!("Library.location_copy_path"),
+        )
+        .h(px(32.))
+        .flex_none()
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
+            if cx
+                .read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref()
+                == Some(copy.as_ref())
+            {
+                toast::push(cx, t!("Import.path_copied"));
+            }
+        }),
+    )
+    .into_any_element()
 }
 
 fn info_summary_row(
@@ -2804,7 +3039,7 @@ fn info_summary_row(
                 .gap(px(2.))
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(12.))
                         .text_color(colors.text_muted)
                         .child(label),
                 )
@@ -2812,9 +3047,9 @@ fn info_summary_row(
                     div()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .text_size(px(11.))
+                        .text_size(px(13.))
                         .line_height(relative(1.35))
-                        .text_color(colors.text_secondary)
+                        .text_color(colors.text_primary)
                         .child(value),
                 ),
         )
@@ -2853,7 +3088,6 @@ fn selected_launch_version<'a>(
 
 fn instance_option(
     version: &crate::core::version::launch_versions::LaunchVersionEntry,
-    requirements: Requirements,
     target_locked: bool,
 ) -> DropdownOption {
     let game_version = compatibility::game_version(version);
@@ -2867,16 +3101,17 @@ fn instance_option(
     } else {
         primary_label(version)
     };
-    let detail = match (
-        public,
-        requirements.match_priority(game_version),
-        game_version,
-    ) {
-        (true, Some(0 | 1), Some(game_version)) => format!("{platform} · {game_version}"),
-        (true, _, _) => platform,
-        (false, _, Some(game_version)) => format!("{game_version} · {platform}"),
-        (false, _, None) => format!("{} · {platform}", t!("Import.unknown")),
+    // A locked target keeps the instance name even when its data is shared.
+    // Explain the scope in that case, but never repeat the public-folder label.
+    let mut detail = match game_version {
+        Some(version) => format!("{platform} · {version}"),
+        None => platform,
     };
+    if enable_isolation(version) {
+        detail.push_str(&format!(" · {}", t!("LocalVersions.isolated")));
+    } else if target_locked && compatibility::public_root(version).is_some() {
+        detail.push_str(&format!(" · {}", t!("Import.public_directory")));
+    }
     DropdownOption {
         label,
         detail: Some(SharedString::from(detail)),
@@ -2937,557 +3172,346 @@ fn render_footer(
     import_label: SharedString,
     import_and_launch_label: SharedString,
     disabled_by_context: bool,
+    compact_sheet: bool,
+    stack_actions: bool,
     cx: &mut Context<ImportWindowView>,
 ) -> AnyElement {
-    let disabled = this.is_importing || this.show_conflict_dialog || disabled_by_context;
-    let is_overlay = this.presentation == ImportPresentation::Overlay;
+    // Before a file is chosen the drop surface is the sole action, not a
+    // disabled pair of import buttons. The sheet header already has Close.
+    if this.sheet_picker.is_some() && this.file_paths.is_empty() {
+        return div().into_any_element();
+    }
+    let succeeded = this.did_import();
+    let disabled = this.is_importing
+        || this.conflict_review.is_some()
+        || (!succeeded && disabled_by_context);
+    let show_launch = !succeeded && !this.is_importing;
+    use crate::ui::components::{button, dialog};
+    let actions = colors.system_actions();
+    let import = button::primary_button(&actions, "import-sheet-submit", import_label)
+        .h(px(34.))
+        .min_w(px(76.))
+        .tab_stop(!disabled)
+        .opacity(if disabled { 0.5 } else { 1. })
+        .when(!disabled, |button| {
+            button.on_click(cx.listener(move |this, _, window, cx| {
+                if this.conflict_review.is_some() {
+                    return;
+                }
+                if succeeded {
+                    this.request_close(window, cx);
+                } else {
+                    this.import_now(false, cx);
+                }
+            }))
+        });
+    let secondary = show_launch.then(|| {
+        button::ghost_control(colors, "import-sheet-launch")
+            .min_h(px(34.))
+            .gap(px(6.))
+            .tab_stop(!disabled)
+            .opacity(if disabled { 0.5 } else { 1. })
+            .child(icon(lucide_gpui::icon!(play), 13., colors.text_secondary))
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .whitespace_normal()
+                    .child(import_and_launch_label),
+            )
+            .when(!disabled, |button| {
+                button.on_click(cx.listener(|this, _, _, cx| this.import_now(true, cx)))
+            })
+    });
+    let confirm_row = h_stack()
+        .justify_end()
+        .items_center()
+        .flex_wrap()
+        .gap(px(9.))
+        .when(!succeeded, |row| {
+            row.child(
+                dialog::confirm_cancel_button(
+                    colors,
+                    "import-sheet-cancel",
+                    if this.is_importing {
+                        t!("common.close")
+                    } else {
+                        t!("common.cancel")
+                    },
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
+            )
+        })
+        .child(import);
+    let leading = h_stack().min_w(px(0.)).items_center().children(secondary);
+    let row = if stack_actions && show_launch {
+        v_stack()
+            .w_full()
+            .gap(px(6.))
+            .child(leading)
+            .child(confirm_row)
+            .into_any_element()
+    } else {
+        h_stack()
+            .w_full()
+            .items_center()
+            .gap(px(9.))
+            .child(leading.flex_1())
+            .child(confirm_row.flex_none())
+            .into_any_element()
+    };
     div()
         .w_full()
-        .flex_shrink_0()
-        .px(px(if is_overlay { 16.0 } else { 20.0 }))
-        .py(px(if is_overlay { 12.0 } else { 14.0 }))
-        .bg(Hsla {
-            a: 0.94,
-            ..colors.settings_panel_bg
-        })
+        .flex_none()
         .border_t_1()
-        .border_color(Hsla {
-            a: 0.10,
-            ..colors.border
+        .border_color(colors.border)
+        .px(px(24.))
+        .py(px(12.))
+        .min_h(px(60.))
+        .child(row)
+        .when(compact_sheet, |footer| {
+            footer.px(px(16.)).py(px(10.)).min_h(px(56.))
         })
-        .flex()
-        .items_center()
-        .justify_end()
-        .gap(px(12.))
-        .child(
-            secondary_button(colors, import_label, disabled)
-                .flex_1()
-                .min_w(px(0.))
-                .max_w(px(if is_overlay { 156.0 } else { 180.0 }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        if !this.show_conflict_dialog {
-                            this.import_now(ImportOptions::default(), cx);
-                        }
-                    }),
-                ),
-        )
-        .child(
-            primary_button(colors, import_and_launch_label, disabled)
-                .flex_1()
-                .min_w(px(0.))
-                .max_w(px(if is_overlay { 188.0 } else { 220.0 }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        if !this.show_conflict_dialog {
-                            this.import_now(
-                                ImportOptions {
-                                    launch_after_import: true,
-                                    ..ImportOptions::default()
-                                },
-                                cx,
-                            );
-                        }
-                    }),
-                ),
-        )
         .into_any_element()
 }
 
 fn render_conflict_dialog(
     view: &ImportWindowView,
-    conflict: &ImportCheckResult,
+    review: &ImportConflictReview,
     colors: &ThemeColors,
     cx: &mut Context<ImportWindowView>,
 ) -> AnyElement {
-    let _i18n = cx.global::<I18n>();
-    let conflict_type = conflict.conflict_type.clone();
-    let existing_preview = conflict.existing_pack_info.as_ref();
-    let incoming_preview = view.preview();
-    let is_shared_fallback = conflict_type.as_deref() == Some("shared_fallback");
-    let mixed_batch_conflict =
-        view.conflict_requires_overwrite && view.conflict_requires_shared_fallback;
-    let primary_label = if mixed_batch_conflict {
-        t!("Import.conflict.confirmBatch")
-    } else if view.conflict_requires_shared_fallback {
-        t!("Import.conflict.importToShared")
+    use crate::ui::components::{button, dialog};
+    let blocked = review.confirmation_blocked();
+    let overwrite = review.overwrite;
+    let shared = review.shared_fallback;
+    let conflict_count = review.conflicts.len();
+    let (title, primary_label) = if blocked {
+        (t!("Import.conflict.shared_blocked_title"), None)
+    } else if overwrite {
+        (
+            t!("Import.conflict.title"),
+            Some(if review.preflight.files.len() > 1 {
+                t!("Import.conflict.confirmBatch")
+            } else {
+                t!("Import.conflict.overwriteImport")
+            }),
+        )
     } else {
-        t!("Import.conflict.overwriteImport")
+        (
+            t!("Import.conflict.shared_title"),
+            Some(t!("Import.conflict.importToShared")),
+        )
     };
-    div()
-        .absolute()
-        .inset_0()
-        .bg(Hsla {
-            a: 0.96,
-            ..colors.bg
+
+    let mut panel = v_stack()
+        .w_full()
+        .px(px(24.))
+        .py(px(18.))
+        .gap(px(12.))
+        .text_size(px(13.))
+        .line_height(relative(1.45))
+        .text_color(colors.text_secondary)
+        .when(blocked, |panel| {
+            panel.child(div().child(t!("Import.conflict.shared_blocked")))
         })
-        .child(background_layer(colors))
-        .child(
-            div()
-                .size_full()
-                .px(px(24.))
-                .py(px(28.))
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(760.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(18.))
-                        .child({
-                            let mut panel = overlay_panel(colors)
-                                .p(px(24.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(18.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_start()
-                                        .justify_between()
-                                        .gap(px(16.))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(12.))
-                                                .child(icon(
-                                                    lucide_gpui::icon!(triangle_alert),
-                                                    24.0,
-                                                    colors.danger,
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(px(6.))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(19.))
-                                                                .font_weight(FontWeight::BOLD)
-                                                                .text_color(colors.text_primary)
-                                                                .child(t!("Import.conflict.title")),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(12.))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(colors.text_muted)
-                                                                .child(if view.conflict_count > 1 {
-                                                                    t!(
-                                                                        "Import.conflict.batchCount",
-                                                                        count = &view.conflict_count.to_string()
-                                                                    )
-                                                                } else {
-                                                                    SharedString::from(
-                                                                        conflict.target_name.clone(),
-                                                                    )
-                                                                }),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(meta_chip(
-                                            colors,
-                                            if is_shared_fallback {
-                                                t!("Import.conflict.shared")
-                                            } else {
-                                                t!("Import.conflict.overwriteImport")
-                                            },
-                                            !is_shared_fallback,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .line_height(relative(1.45))
-                                        .text_color(colors.text_secondary)
-                                        .child(SharedString::from(conflict.message.clone())),
-                                );
+        .when(!blocked && overwrite, |panel| {
+            panel.child(div().child(t!("Import.conflict.overwriteWarning")))
+        })
+        .when(!blocked && shared, |panel| {
+            panel.child(div().child(t!("Import.conflict.shared_warning")))
+        });
 
-                            if is_shared_fallback {
-                                panel = panel.child(
-                                    div()
-                                        .rounded(px(crate::ui::theme::tokens::radius::MD))
-                                        .bg(Hsla {
-                                            a: 0.42,
-                                            ..colors.surface
-                                        })
-                                        .border_1()
-                                        .border_color(Hsla {
-                                            a: 0.08,
-                                            ..colors.border
-                                        })
-                                        .p(px(16.))
-                                        .flex()
-                                        .gap(px(12.))
-                                        .items_start()
-                                        .child(icon(
-                                            lucide_gpui::icon!(folder_git_2),
-                                            18.0,
-                                            colors.accent,
-                                        ))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(px(0.))
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(6.))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(13.))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(colors.text_primary)
-                                                        .child(t!(
-                                                            "Import.conflict.importToShared"
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.))
-                                                        .line_height(relative(1.45))
-                                                        .text_color(colors.text_secondary)
-                                                        .child(t!(
-                                                            "Import.conflict.overwriteWarning"
-                                                        )),
-                                                ),
-                                        ),
-                                );
-                            } else {
-                                if view.conflict_count <= 1 {
-                                    panel = panel.child(render_conflict_compare_panel(
-                                        colors,
-                                        existing_preview,
-                                        incoming_preview,
-                                        view,
-                                        cx,
-                                    ));
-                                } else {
-                                    panel = panel.child(
-                                        div()
-                                            .rounded(px(crate::ui::theme::tokens::radius::SM))
-                                            .px(px(12.))
-                                            .py(px(10.))
-                                            .bg(Hsla {
-                                                a: 0.08,
-                                                ..colors.danger
-                                            })
-                                            .text_size(px(12.))
-                                            .text_color(colors.text_secondary)
-                                            .child(t!(
-                                                "Import.conflict.batchSummary",
-                                                count = &view.conflict_count.to_string()
-                                            )),
-                                    );
-                                }
-                                panel = panel.child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_center()
-                                            .text_color(colors.danger)
-                                            .child(t!("Import.conflict.overwriteWarning")),
-                                    );
-                            }
-
-                            panel.child(
-                                div()
-                                    .flex()
-                                    .gap(px(12.))
-                                    .child(
-                                        secondary_button(&colors, t!("common.cancel"), false)
-                                            .on_mouse_up(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.show_conflict_dialog = false;
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                    )
-                                    .child(
-                                        primary_button(&colors, primary_label, false).on_mouse_up(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                if !this.show_conflict_dialog || this.is_importing {
-                                                    return;
-                                                }
-                                                let overwrite = this.conflict_requires_overwrite;
-                                                let allow_shared_fallback =
-                                                    this.conflict_requires_shared_fallback;
-                                                let launch_after_import = this.launch_after_import;
-                                                this.import_now(
-                                                    ImportOptions {
-                                                        overwrite,
-                                                        allow_shared_fallback,
-                                                        launch_after_import,
-                                                    },
-                                                    cx,
-                                                );
-                                            }),
-                                        ),
-                                    ),
+    if blocked || conflict_count > 1 {
+        panel = panel
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.text_primary)
+                    .child(if blocked {
+                        t!("Import.conflict.batchCount", count = conflict_count)
+                    } else {
+                        t!("Import.conflict.batchSummary", count = conflict_count)
+                    }),
+            )
+            .children(
+                review.conflicts.iter().map(|entry| {
+                        let fallback = entry.conflict_type.as_deref() == Some("shared_fallback");
+                        let mut action = if fallback {
+                            t!("Import.conflict.importToShared")
+                        } else {
+                            t!("Import.conflict.overwriteImport")
+                        };
+                        if !fallback
+                            && let Some(from) = entry
+                                .existing_pack_info
+                                .as_ref()
+                                .and_then(|pack| pack.version.as_deref())
+                            && let Some(to) = entry
+                                .incoming_pack_info
+                                .as_ref()
+                                .and_then(|pack| pack.version.as_deref())
+                        {
+                            action = SharedString::from(format!("{action} · {from} → {to}"));
+                        }
+                        v_stack()
+                            .pt(px(9.))
+                            .gap(px(3.))
+                            .border_t_1()
+                            .border_color(colors.border)
+                            .child(
+                                MinecraftFormattedText::new(entry.target_name.clone(), colors)
+                                    .text_size(px(13.))
+                                    .color(colors.text_primary),
                             )
-                        }),
-                ),
-        )
-        .into_any_element()
-}
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(if fallback {
+                                        colors.text_secondary
+                                    } else {
+                                        colors.danger
+                                    })
+                                    .child(action),
+                            )
+                    }),
+            );
+    } else if !blocked && let Some(conflict) = review.conflicts.first() {
+        // A package in a compound file, or an arbitrary member of a batch,
+        // must not be compared to the preview of the first imported file.
+        let existing = conflict.existing_pack_info.as_ref();
+        let incoming = conflict.incoming_pack_info.as_ref().or_else(|| {
+            if view.file_paths.len() == 1 {
+                view.preview().filter(|pack| {
+                    pack.sub_packs.as_ref().is_none_or(|parts| parts.is_empty())
+                })
+            } else {
+                None
+            }
+        });
+        if let (true, Some(current), Some(next)) = (overwrite, existing, incoming) {
+            panel = panel
+                .child(conflict_pack_row(colors, t!("Import.conflict.current"), current, cx))
+                .child(conflict_pack_row(colors, t!("Import.conflict.new"), next, cx));
+        } else {
+            panel = panel.child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(
+                        MinecraftFormattedText::new(conflict.target_name.clone(), colors)
+                            .text_size(px(14.))
+                            .color(colors.text_primary),
+                    ),
+            );
+        }
+    }
 
-fn render_conflict_compare_panel(
-    colors: &ThemeColors,
-    existing_preview: Option<&PackagePreview>,
-    incoming_preview: Option<&PackagePreview>,
-    view: &ImportWindowView,
-    cx: &App,
-) -> AnyElement {
-    div()
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .bg(Hsla {
-            a: 0.42,
-            ..colors.surface
-        })
-        .border_1()
-        .border_color(Hsla {
-            a: 0.08,
-            ..colors.border
-        })
-        .p(px(14.))
-        .flex()
-        .gap(px(12.))
-        .child(render_conflict_pack_card(
-            colors,
-            t!("Import.conflict.current"),
-            existing_preview,
-            false,
-            view,
-            cx,
-        ))
+    let dismiss = dialog::confirm_cancel_button(
+        colors,
+        "import-conflict-cancel",
+        if blocked { t!("common.close") } else { t!("common.cancel") },
+    )
+    .on_click(cx.listener(|this, _, _, cx| {
+        cx.stop_propagation();
+        this.dismiss_import_review(cx);
+    }));
+    let footer = if let Some(label) = primary_label {
+        let confirm = if overwrite {
+            dialog::confirm_danger_button(colors, "import-conflict-confirm", label)
+        } else {
+            button::primary_button(&colors.system_actions(), "import-conflict-confirm", label)
+                .h(px(34.))
+                .min_w(px(76.))
+        }
+        .on_click(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.confirm_import_review(cx);
+        }));
+        dialog::actions(colors, dismiss, confirm)
+    } else {
+        dialog::actions(colors, div(), dismiss)
+    };
+
+    let shell = dialog::container(colors, px(490.))
+        .min_h(px(0.))
         .child(
-            div()
-                .w(px(40.))
+            h_stack()
                 .flex_none()
-                .flex()
                 .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(34.))
-                        .h(px(34.))
-                        .rounded_full()
-                        .bg(Hsla {
-                            a: 0.65,
-                            ..colors.settings_field_bg
-                        })
-                        .border_1()
-                        .border_color(Hsla {
-                            a: 0.08,
-                            ..colors.border
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(
-                            lucide_gpui::icon!(arrow_right),
-                            16.0,
-                            colors.text_muted,
-                        )),
-                ),
-        )
-        .child(render_conflict_pack_card(
-            colors,
-            t!("Import.conflict.new"),
-            incoming_preview,
-            true,
-            view,
-            cx,
-        ))
-        .into_any_element()
-}
-
-fn render_conflict_pack_card(
-    colors: &ThemeColors,
-    title: SharedString,
-    preview: Option<&PackagePreview>,
-    emphasize: bool,
-    _view: &ImportWindowView,
-    cx: &App,
-) -> AnyElement {
-    let version_text = preview
-        .and_then(|preview| preview.version.as_ref())
-        .map(|version| SharedString::from(format!("v{version}")))
-        .unwrap_or_else(|| ImportWindowView::kind_label("Import.unknown", cx));
-    let package_name = preview
-        .map(|preview| SharedString::from(preview.name.clone()))
-        .unwrap_or_else(|| ImportWindowView::kind_label("Import.unknown", cx));
-    let description = preview
-        .map(|preview| {
-            if preview.description.is_empty() {
-                t!("Import.noDescription")
-            } else {
-                SharedString::from(preview.description.clone())
-            }
-        })
-        .unwrap_or_else(|| t!("Import.noDescription"));
-    let size_text = preview.map(|preview| format_size(preview.size));
-    let card_background = if emphasize {
-        Hsla {
-            a: 0.64,
-            ..colors.settings_panel_bg
-        }
-    } else {
-        Hsla {
-            a: 0.46,
-            ..colors.settings_field_bg
-        }
-    };
-    let title_tone = if emphasize {
-        colors.accent
-    } else {
-        colors.text_secondary
-    };
-
-    div()
-        .flex_1()
-        .min_w(px(0.))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .bg(card_background)
-        .border_1()
-        .border_color(Hsla {
-            a: if emphasize { 0.16 } else { 0.08 },
-            ..if emphasize {
-                colors.accent
-            } else {
-                colors.border
-            }
-        })
-        .p(px(14.))
-        .flex()
-        .flex_col()
-        .gap(px(12.))
-        .child(
-            div()
-                .flex()
-                .items_start()
-                .justify_between()
                 .gap(px(10.))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(title_tone)
-                        .child(title),
-                )
-                .child(meta_chip(
-                    colors,
-                    preview
-                        .map(|preview| ImportWindowView::kind_label(&preview.kind, cx))
-                        .unwrap_or_else(|| ImportWindowView::kind_label("Import.unknown", cx)),
-                    emphasize,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .items_start()
-                .gap(px(12.))
-                .child(preview_icon(
-                    preview.and_then(|preview| preview.icon.as_ref()),
-                    52.0,
-                    colors,
+                .px(px(24.))
+                .pt(px(22.))
+                .child(icon(
+                    lucide_gpui::icon!(triangle_alert),
+                    20.,
+                    if overwrite && !blocked {
+                        colors.danger
+                    } else {
+                        colors.stat_orange_text
+                    },
                 ))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(
-                            MinecraftFormattedText::new(package_name, colors)
-                                .text_size(px(14.))
-                                .line_height(relative(1.25))
-                                .color(colors.text_primary),
-                        )
-                        .child(
-                            MinecraftFormattedText::new(description, colors)
-                                .text_size(px(12.))
-                                .line_height(relative(1.45))
-                                .color(colors.text_secondary),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(6.))
-                                .flex_wrap()
-                                .child(meta_chip(colors, version_text, false))
-                                .when_some(size_text, |this, size_text| {
-                                    this.child(meta_chip(
-                                        colors,
-                                        SharedString::from(size_text),
-                                        false,
-                                    ))
-                                }),
-                        ),
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(18.))
+                        .text_color(colors.text_primary)
+                        .child(title),
                 ),
         )
-        .into_any_element()
+        .child(
+            div()
+                .id("import-conflict-scroll")
+                .min_h(px(0.))
+                .flex_shrink()
+                .overflow_y_scrollbar()
+                .child(panel),
+        )
+        .child(footer);
+
+    crate::ui::components::modal::layer(shell, colors.backdrop)
 }
 
-fn primary_button(colors: &ThemeColors, label: SharedString, disabled: bool) -> Div {
-    div()
-        .h(px(46.))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .flex()
+fn conflict_pack_row(
+    colors: &ThemeColors,
+    label: SharedString,
+    preview: &PackagePreview,
+    cx: &App,
+) -> Div {
+    let kind = ImportWindowView::kind_label(&preview.kind, cx);
+    let details = match &preview.version {
+        Some(version) => format!("{kind} · v{version} · {}", format_size(preview.size)),
+        None => format!("{kind} · {}", format_size(preview.size)),
+    };
+    h_stack()
         .items_center()
-        .justify_center()
-        .text_size(px(14.))
-        .font_weight(FontWeight::BOLD)
-        .text_color(colors.btn_primary_text)
-        .bg(colors.accent)
-        .border_1()
-        .border_color(Hsla {
-            a: 0.0,
-            ..colors.accent
-        })
-        .when(disabled, |this| this.opacity(0.45))
-        .when(!disabled, |this| {
-            this.cursor_pointer()
-                .hover(|style| style.bg(colors.accent_hover))
-        })
-        .child(label)
-}
-
-fn secondary_button(colors: &ThemeColors, label: SharedString, disabled: bool) -> Div {
-    div()
-        .h(px(46.))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(14.))
-        .font_weight(FontWeight::BOLD)
-        .text_color(colors.text_primary)
-        .bg(Hsla {
-            a: 0.72,
-            ..colors.surface
-        })
-        .border_1()
-        .border_color(Hsla {
-            a: 0.10,
-            ..colors.border
-        })
-        .when(disabled, |this| this.opacity(0.45))
-        .when(!disabled, |this| {
-            this.cursor_pointer()
-                .hover(|style| style.bg(colors.surface_hover))
-        })
-        .child(label)
+        .border_t_1()
+        .border_color(colors.border)
+        .pt(px(12.))
+        .gap(px(12.))
+        .child(preview_icon(preview.icon.as_ref(), 40., colors))
+        .child(
+            v_stack()
+                .min_w(px(0.))
+                .flex_1()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(
+                            MinecraftFormattedText::new(preview.name.clone(), colors)
+                                .text_size(px(14.))
+                                .color(colors.text_primary),
+                        ),
+                )
+                .child(div().text_size(px(12.)).child(details)),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(colors.text_secondary)
+                .child(label),
+        )
 }
 
 fn meta_pill(colors: &ThemeColors, label: SharedString, accent: bool) -> AnyElement {
@@ -3503,7 +3527,7 @@ fn meta_pill(colors: &ThemeColors, label: SharedString, accent: bool) -> AnyElem
         }
     };
     let foreground = if accent {
-        colors.accent
+        colors.accent_text
     } else {
         colors.text_secondary
     };
@@ -3512,15 +3536,11 @@ fn meta_pill(colors: &ThemeColors, label: SharedString, accent: bool) -> AnyElem
         .py(px(4.))
         .rounded(px(crate::ui::theme::tokens::radius::SM))
         .bg(background)
-        .text_size(px(10.))
+        .text_size(px(11.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(foreground)
         .child(label)
         .into_any_element()
-}
-
-fn meta_chip(colors: &ThemeColors, label: SharedString, accent: bool) -> AnyElement {
-    meta_pill(colors, label, accent)
 }
 
 fn format_size(bytes: u64) -> String {
@@ -3539,33 +3559,67 @@ fn format_size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod import_conflict_confirmation_tests {
-    use super::ImportOptions;
+    use super::{BuildType, Edition, ImportPreflight, ImportTargetSignature, blocks_shared_fallback};
+    use std::path::PathBuf;
+
+    fn preflight() -> ImportPreflight {
+        ImportPreflight {
+            target: ImportTargetSignature {
+                folder: "1.26.40".into(),
+                instance_path: "instances/1.26.40".into(),
+                data_root: Some("data/1.26.40".into()),
+                player_id: Some("player-a".into()),
+                build_type: BuildType::Gdk,
+                edition: Edition::Release,
+                isolated: true,
+                catalog_generation: 3,
+                snapshot_revision: 7,
+            },
+            files: vec!["one.mcworld".into()],
+            launch: None,
+        }
+    }
 
     #[test]
-    fn preflight_is_not_repeated_after_batch_confirmation() {
-        assert!(ImportOptions::default().requires_preflight());
-        assert!(
-            !ImportOptions {
-                overwrite: true,
-                ..ImportOptions::default()
-            }
-            .requires_preflight()
-        );
-        assert!(
-            !ImportOptions {
-                allow_shared_fallback: true,
-                ..ImportOptions::default()
-            }
-            .requires_preflight()
-        );
-        assert!(
-            !ImportOptions {
-                overwrite: true,
-                allow_shared_fallback: true,
-                ..ImportOptions::default()
-            }
-            .requires_preflight()
-        );
+    fn import_approval_rejects_missing_changed_or_republished_target() {
+        let review = preflight();
+        assert!(review.matches_current(Some(&review.target), &review.files));
+        assert!(!review.matches_current(None, &review.files));
+
+        let variants = [
+            ImportTargetSignature { folder: "1.26.50".into(), ..review.target.clone() },
+            ImportTargetSignature { instance_path: "instances/replaced".into(), ..review.target.clone() },
+            ImportTargetSignature { data_root: Some("data/moved".into()), ..review.target.clone() },
+            ImportTargetSignature { player_id: Some("player-b".into()), ..review.target.clone() },
+            ImportTargetSignature { catalog_generation: 4, ..review.target.clone() },
+            ImportTargetSignature { snapshot_revision: 8, ..review.target.clone() },
+            ImportTargetSignature { isolated: false, ..review.target.clone() },
+            ImportTargetSignature { edition: Edition::Preview, ..review.target.clone() },
+            ImportTargetSignature { build_type: BuildType::Uwp, ..review.target.clone() },
+        ];
+        for changed in variants {
+            assert!(!review.matches_current(Some(&changed), &review.files));
+        }
+    }
+
+    #[test]
+    fn import_approval_does_not_extend_to_different_source_files() {
+        let review = preflight();
+        let mut files = review.files.clone();
+        files.push(PathBuf::from("two.mcworld"));
+        assert!(!review.matches_current(Some(&review.target), &files));
+        assert!(!review.matches_current(Some(&review.target), &files[1..]));
+        assert!(!review.matches_current(Some(&review.target), &[]));
+    }
+
+    #[test]
+    fn unchecked_shared_fallback_can_never_enable_replacement_or_a_batch() {
+        assert!(!blocks_shared_fallback(1, false, true));
+        assert!(blocks_shared_fallback(0, false, true));
+        assert!(blocks_shared_fallback(2, false, true));
+        assert!(blocks_shared_fallback(1, true, true));
+        assert!(blocks_shared_fallback(2, true, true));
+        assert!(!blocks_shared_fallback(2, true, false));
     }
 }
 

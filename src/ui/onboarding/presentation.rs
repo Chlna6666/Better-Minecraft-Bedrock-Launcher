@@ -1,511 +1,1399 @@
-use std::time::Duration;
+use std::{rc::Rc, sync::Arc, time::Duration};
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
-use super::state::{OnboardingAnchor, OnboardingScene, OnboardingTourState};
-use crate::ui::components::scroll::ScrollableElement as _;
-use crate::ui::state::i18n::I18n;
-use crate::ui::state::theme::ThemeState;
-use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
+use crate::config::settings::{THEME_MODE_DARK, THEME_MODE_LIGHT, THEME_MODE_SYSTEM};
+use crate::i18n::{Locale, LocalizedText, catalog};
+use crate::ui::animation::{self, SectionMotion};
+use crate::ui::components::{
+    button::{command, ghost_button, selectable},
+    dropdown::{Dropdown, DropdownOption},
+    icon::themed_icon,
+    modal,
+    scroll::ScrollableElement as _,
+    tabs::{TabItem, Tabs},
+    toast,
+    toggle_switch::ToggleSwitch,
+};
+use crate::ui::state::{agreement::AgreementState, i18n::I18n, theme::ThemeState};
+use crate::ui::theme::ThemeColors;
+use crate::ui::views::settings::{
+    apply_onboarding_language, onboarding_language_code, state::SettingsPageState,
+    toggle_usage_stats,
+};
 
-const WELCOME_WIDE_WIDTH: f32 = 548.0;
-const WELCOME_REGULAR_WIDTH: f32 = 492.0;
-const WELCOME_TIGHT_WIDTH: f32 = 404.0;
-const WELCOME_WIDE_HEIGHT: f32 = 520.0;
-const WELCOME_REGULAR_HEIGHT: f32 = 492.0;
-const WELCOME_TIGHT_HEIGHT: f32 = 456.0;
+use super::{
+    coach,
+    lesson_copy::{AccountSection, Topic},
+    state::OnboardingTourState,
+};
 
-/// 统一的首次导览呈现入口。
-///
-/// 欢迎页使用更宽、更对称的专用布局；其余步骤继续复用 guided_overlay
-/// 的真实页面 spotlight/演示数据逻辑，再在最外层补充可中断的场景淡入和
-/// 真实锚点呼吸提示。这样视觉改造不会侵入各页面的业务状态。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Page {
+    #[default]
+    Welcome,
+    Agreement,
+    Topics,
+    Lesson(Topic),
+}
+impl Page {
+    fn index(self) -> usize {
+        match self {
+            Self::Welcome => 0,
+            Self::Agreement => 1,
+            Self::Topics => 2,
+            Self::Lesson(topic) => topic as usize + 3,
+        }
+    }
+
+    fn back(self) -> Self {
+        match self {
+            Self::Welcome | Self::Agreement => Self::Welcome,
+            Self::Topics => Self::Agreement,
+            Self::Lesson(_) => Self::Topics,
+        }
+    }
+}
+
+struct Draft {
+    page: Page,
+    greeting_start: Option<std::time::Instant>,
+    account_section: AccountSection,
+    language: &'static str,
+    system_locale: Locale,
+    appearance_override: Option<&'static str>,
+    preview_stats: bool,
+    stats_details: bool,
+    legal_document: Option<Arc<crate::ui::components::markdown::Document>>,
+    legal_scroll: ScrollHandle,
+    legal_unlocked: bool,
+    legal_saving: bool,
+    legal_error: bool,
+}
+impl Draft {
+    fn locale(&self) -> Locale {
+        Locale::from_code(self.language).unwrap_or(self.system_locale)
+    }
+}
+
+#[derive(Clone)]
+struct Session {
+    state: Entity<Draft>,
+    view: EntityId,
+    preview: bool,
+}
+
+impl Session {
+    fn show(&self, page: Page, cx: &mut App) {
+        self.state.update(cx, |state, _| {
+            state.greeting_start = None;
+            state.page = page;
+            state.account_section = AccountSection::Switch;
+            if page == Page::Agreement {
+                state.legal_document = Some(crate::ui::state::agreement::localized_document(
+                    state.locale(),
+                ));
+                state.legal_scroll = ScrollHandle::new();
+                state.legal_unlocked = false;
+                state.legal_error = false;
+            }
+        });
+        cx.notify(self.view);
+    }
+
+    fn check_agreement_scroll(&self, cx: &mut App) {
+        let draft = self.state.read(cx);
+        if draft.page == Page::Agreement
+            && !draft.legal_unlocked
+            && crate::ui::state::agreement::scroll_reached_end(&draft.legal_scroll)
+        {
+            self.state
+                .update(cx, |draft, _| draft.legal_unlocked = true);
+            cx.notify(self.view);
+        }
+    }
+
+    fn accept_agreement(&self, cx: &mut App) {
+        let draft = self.state.read(cx);
+        if draft.page != Page::Agreement || draft.legal_saving {
+            return;
+        }
+        if !self.preview && cx.global::<AgreementState>().accepted {
+            self.show(Page::Topics, cx);
+            return;
+        }
+        if !draft.legal_unlocked {
+            return;
+        }
+        if self.preview {
+            self.show(Page::Topics, cx);
+            return;
+        }
+        self.state.update(cx, |draft, _| {
+            draft.legal_saving = true;
+            draft.legal_error = false;
+        });
+        cx.notify(self.view);
+        let session = self.clone();
+        cx.spawn(async move |cx| {
+            let result = crate::tasks::runtime::blocking::run_io(
+                crate::config::agreement::accept_current_agreement,
+            )
+            .await;
+            let success = matches!(result, Ok(Ok(())));
+            let _ = cx.update(|cx| {
+                session.state.update(cx, |draft, _| {
+                    draft.legal_saving = false;
+                    draft.legal_error = !success;
+                });
+                if success {
+                    cx.update_global(|agreement: &mut AgreementState, _| agreement.accept());
+                    session.show(Page::Topics, cx);
+                } else {
+                    cx.notify(session.view);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn choose(&self, code: &'static str, cx: &mut App) {
+        // Selecting a language is an explicit preference, independent of completing the guide.
+        if !self.preview && onboarding_language_code(cx) != code {
+            apply_onboarding_language(code, cx);
+        }
+        self.state.update(cx, |state, _| {
+            state.greeting_start = None;
+            state.language = code;
+        });
+        cx.notify(self.view);
+    }
+
+    fn choose_appearance(&self, mode: &'static str, cx: &mut App) {
+        if !self.preview {
+            ThemeState::set_mode_global(mode, cx);
+        }
+        self.state.update(cx, |state, _| {
+            state.greeting_start = None;
+            state.appearance_override = Some(mode);
+        });
+        cx.notify(self.view);
+    }
+}
+
+pub(crate) const LANGUAGE_SELECT_ID: &str = "welcome-guide-language";
+
 pub fn render_onboarding_tour(
     state: &OnboardingTourState,
     window: &mut Window,
     cx: &App,
 ) -> AnyElement {
-    if state.scene == OnboardingScene::Welcome {
-        return render_welcome(state, window, cx);
+    let colors = cx.global::<ThemeState>().colors(window.animation_time());
+    if let Some(topic) = state.coach {
+        return coach::render(topic, colors, window, cx);
     }
-
-    let now = window.animation_time();
-    let theme = cx.global::<ThemeState>();
-    let colors = lerp_theme_colors(
-        &LightColors::theme(),
-        &DarkColors::theme(),
-        theme.factor(now),
-        theme.accent,
-    );
-
-    let overlay = super::guided_overlay::render_onboarding_tour(state, window, cx);
-    let scene = state.scene;
-    let mut root = div()
-        .absolute()
-        .inset_0()
-        .child(overlay)
-        .composite_layer()
-        .with_visual_animation(
-            scene_animation_id(scene),
-            crate::ui::animation::ease_out_cubic_motion(Duration::from_millis(190))
-                .with_property(AnimationProperty::opacity(0.55, 1.0)),
-        )
-        .expect("animation declares presentation properties")
-        .into_any_element();
-
-    if let Some(pulse) = render_anchor_pulse(state, &colors) {
-        root = div()
-            .absolute()
-            .inset_0()
-            .child(root)
-            .child(pulse)
-            .into_any_element();
+    Guide {
+        colors,
+        generation: state.generation,
+        preview: false,
+        start_at_topics: state.start_at_topics,
+        exit: Rc::new(super::finish),
+        error: state.error.clone(),
     }
-
-    root
-}
-
-fn render_welcome(state: &OnboardingTourState, window: &mut Window, cx: &App) -> AnyElement {
-    let now = window.animation_time();
-    let theme = cx.global::<ThemeState>();
-    let colors = lerp_theme_colors(
-        &LightColors::theme(),
-        &DarkColors::theme(),
-        theme.factor(now),
-        theme.accent,
-    );
-    let size = window.bounds().size;
-    let width = size.width / px(1.0);
-    let height = size.height / px(1.0);
-    let (card_w, card_h) = welcome_size(width, height);
-    let i18n = cx.global::<I18n>().clone();
-
-    let card = div()
-        .w(px(card_w))
-        .h(px(card_h))
-        .max_w(relative(1.0))
-        .max_h(relative(1.0))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.18,
-            ..colors.border
-        })
-        .bg(Hsla {
-            a: 0.975,
-            ..colors.bg
-        })
-        .shadow(vec![BoxShadow {
-            color: Hsla { a: 0.22, ..black() },
-            blur_radius: px(34.0),
-            spread_radius: px(-6.0),
-            offset: point(px(0.0), px(14.0)),
-        }])
-        .overflow_hidden()
-        .occlude()
-        .flex()
-        .flex_col()
-        .child(render_welcome_header(state, &colors, &i18n))
-        .child(
-            div()
-                .flex_1()
-                .min_h(px(0.0))
-                .overflow_y_scrollbar()
-                .px(px(22.0))
-                .py(px(14.0))
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .w_full()
-                        .text_size(px(12.0))
-                        .line_height(px(19.0))
-                        .text_color(colors.text_secondary)
-                        .child(t!("Onboarding.welcome.intro")),
-                )
-                .child(animated_welcome_feature(
-                    &colors,
-                    0,
-                    lucide_gpui::icon!(download),
-                    t!("Onboarding.welcome.get_game"),
-                    t!("Onboarding.welcome.get_game_detail"),
-                ))
-                .child(animated_welcome_feature(
-                    &colors,
-                    1,
-                    lucide_gpui::icon!(activity),
-                    t!("Onboarding.welcome.tasks"),
-                    t!("Onboarding.welcome.tasks_detail"),
-                ))
-                .child(animated_welcome_feature(
-                    &colors,
-                    2,
-                    lucide_gpui::icon!(settings_2),
-                    t!("Onboarding.welcome.manage"),
-                    t!("Onboarding.welcome.manage_detail"),
-                ))
-                .child(
-                    div()
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(9.0))
-                        .rounded(px(crate::ui::theme::tokens::radius::SM))
-                        .bg(Hsla {
-                            a: 0.055,
-                            ..colors.surface
-                        })
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            svg()
-                                .path(lucide_gpui::icon!(info))
-                                .size(px(15.0))
-                                .text_color(colors.text_muted),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(10.5))
-                                .line_height(px(16.0))
-                                .text_color(colors.text_secondary)
-                                .child(t!("Onboarding.welcome.demo_hint")),
-                        ),
-                ),
-        )
-        .child(render_welcome_footer(&colors, &i18n))
-        .with_animation(
-            "onboarding-welcome-card-enter",
-            crate::ui::animation::spring_motion(crate::ui::animation::spring_snappy()),
-            |this, progress| {
-                this.opacity(progress)
-                    .scale(0.965 + 0.035 * progress)
-                    .mt(px((1.0 - progress) * 14.0))
-            },
-        );
-
-    div()
-        .absolute()
-        .inset_0()
-        .occlude()
-        .bg(Hsla { a: 0.13, ..black() })
-        .flex()
-        .items_center()
-        .justify_center()
-        .p(px(18.0))
-        .child(card)
-        .composite_layer()
-        .with_visual_animation(
-            "onboarding-welcome-backdrop-enter",
-            crate::ui::animation::ease_out_cubic_motion(Duration::from_millis(220))
-                .with_property(AnimationProperty::opacity(0.0, 1.0)),
-        )
-        .expect("animation declares presentation properties")
-        .into_any_element()
-}
-
-fn welcome_size(width: f32, height: f32) -> (f32, f32) {
-    let (ideal_w, ideal_h) = if width >= 1180.0 && height >= 680.0 {
-        (WELCOME_WIDE_WIDTH, WELCOME_WIDE_HEIGHT)
-    } else if width >= 760.0 && height >= 520.0 {
-        (WELCOME_REGULAR_WIDTH, WELCOME_REGULAR_HEIGHT)
-    } else {
-        (WELCOME_TIGHT_WIDTH, WELCOME_TIGHT_HEIGHT)
-    };
-
-    let max_w = (width - 36.0).max(300.0);
-    let max_h = (height - 36.0).max(330.0);
-    (ideal_w.min(max_w), ideal_h.min(max_h))
-}
-
-fn render_welcome_header(state: &OnboardingTourState, colors: &ThemeColors, _i18n: &I18n) -> Div {
-    div()
-        .w_full()
-        .px(px(22.0))
-        .pt(px(18.0))
-        .pb(px(14.0))
-        .border_b_1()
-        .border_color(Hsla {
-            a: 0.14,
-            ..colors.border
-        })
-        .flex()
-        .items_start()
-        .gap(px(12.0))
-        .child(
-            div()
-                .flex_none()
-                .size(px(46.0))
-                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                .bg(Hsla {
-                    a: 0.12,
-                    ..colors.accent
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    svg()
-                        .path(lucide_gpui::icon!(route))
-                        .size(px(21.0))
-                        .text_color(colors.accent),
-                ),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .child(
-                    div()
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(colors.text_primary)
-                        .child(t!("Onboarding.header.welcome")),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .line_height(px(17.0))
-                        .text_color(colors.text_secondary)
-                        .child(t!("Onboarding.header.welcome_detail")),
-                ),
-        )
-        .child(
-            div()
-                .flex_none()
-                .px(px(9.0))
-                .py(px(4.0))
-                .rounded(px(crate::ui::theme::tokens::radius::FULL))
-                .bg(Hsla {
-                    a: 0.10,
-                    ..colors.accent
-                })
-                .text_size(px(10.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.accent)
-                .child(format!(
-                    "{} / {}",
-                    state.scene.index(),
-                    OnboardingScene::COUNT
-                )),
-        )
-}
-
-fn animated_welcome_feature(
-    colors: &ThemeColors,
-    index: usize,
-    icon: &'static str,
-    title: impl Into<SharedString>,
-    detail: impl Into<SharedString>,
-) -> AnyElement {
-    let title = title.into();
-    let detail = detail.into();
-    let row = div()
-        .w_full()
-        .min_h(px(68.0))
-        .px(px(12.0))
-        .py(px(10.0))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .bg(Hsla {
-            a: 0.065,
-            ..colors.accent
-        })
-        .flex()
-        .items_center()
-        .gap(px(12.0))
-        .child(
-            div()
-                .flex_none()
-                .size(px(38.0))
-                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                .bg(Hsla {
-                    a: 0.10,
-                    ..colors.accent
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(svg().path(icon).size(px(17.0)).text_color(colors.accent)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_primary)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .text_size(px(10.5))
-                        .line_height(px(16.0))
-                        .text_color(colors.text_secondary)
-                        .child(detail),
-                ),
-        );
-
-    let (id, delay) = match index {
-        0 => ("onboarding-welcome-feature-0", 30),
-        1 => ("onboarding-welcome-feature-1", 80),
-        _ => ("onboarding-welcome-feature-2", 130),
-    };
-
-    row.with_visual_animation(
-        id,
-        crate::ui::animation::ease_out_cubic_motion(Duration::from_millis(260))
-            .delay(Duration::from_millis(delay))
-            .fill_mode(FillMode::Both)
-            .with_property(AnimationProperty::translation_opacity(
-                point(px(10.0), px(0.0)),
-                Point::default(),
-                0.0,
-                1.0,
-            )),
-    )
-    .expect("feature entrance declares presentation properties")
     .into_any_element()
 }
 
-fn render_welcome_footer(colors: &ThemeColors, _i18n: &I18n) -> Div {
-    div()
-        .w_full()
-        .px(px(22.0))
-        .py(px(12.0))
-        .border_t_1()
-        .border_color(Hsla {
-            a: 0.14,
-            ..colors.border
-        })
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
-            div()
-                .id("onboarding-welcome-skip")
-                .h(px(40.0))
-                .px(px(14.0))
-                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_secondary)
-                .hover(|this| {
-                    this.bg(Hsla {
-                        a: 0.08,
-                        ..colors.surface
-                    })
-                })
-                .active(|this| this.scale(crate::ui::theme::tokens::motion::PRESS_SCALE))
-                .child(t!("Onboarding.skip"))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    crate::ui::onboarding::skip(cx);
-                }),
-        )
-        .child(
-            div()
-                .id("onboarding-welcome-next")
-                .h(px(40.0))
-                .min_w(px(88.0))
-                .px(px(18.0))
-                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                .bg(colors.accent)
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(7.0))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.btn_primary_text)
-                .hover(|this| this.bg(colors.accent_hover))
-                .active(|this| this.scale(crate::ui::theme::tokens::motion::PRESS_SCALE))
-                .child(t!("Onboarding.next"))
-                .child(
-                    svg()
-                        .path(lucide_gpui::icon!(arrow_right))
-                        .size(px(15.0))
-                        .text_color(colors.btn_primary_text),
-                )
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    crate::ui::onboarding::advance(cx);
-                }),
-        )
+pub(crate) fn preview(colors: ThemeColors, close: impl Fn(&mut App) + 'static) -> AnyElement {
+    Guide {
+        colors,
+        generation: 0,
+        preview: true,
+        start_at_topics: false,
+        exit: Rc::new(close),
+        error: None,
+    }
+    .into_any_element()
 }
 
-fn render_anchor_pulse(state: &OnboardingTourState, colors: &ThemeColors) -> Option<AnyElement> {
-    let (anchor, padding) = match state.scene {
-        OnboardingScene::DownloadNavigation => (OnboardingAnchor::DownloadTabs, 8.0),
-        OnboardingScene::GameDownload
-        | OnboardingScene::ResourcePackDownload
-        | OnboardingScene::ModDownload => (OnboardingAnchor::DownloadToolbar, 7.0),
-        OnboardingScene::ImportPackage => (OnboardingAnchor::DownloadImport, 9.0),
-        OnboardingScene::TasksOverview => (OnboardingAnchor::TasksPage, 7.0),
-        OnboardingScene::SettingsOverview | OnboardingScene::PlatformSetup => {
-            (OnboardingAnchor::SettingsTabs, 8.0)
-        }
-        OnboardingScene::ToolsOverview => (OnboardingAnchor::ToolsSidebar, 8.0),
-        _ => return None,
-    };
-    let bounds = state.anchor(anchor)?;
-    let x = bounds.origin.x / px(1.0) - padding;
-    let y = bounds.origin.y / px(1.0) - padding;
-    let w = bounds.size.width / px(1.0) + padding * 2.0;
-    let h = bounds.size.height / px(1.0) + padding * 2.0;
+#[derive(IntoElement)]
+struct Guide {
+    colors: ThemeColors,
+    generation: usize,
+    preview: bool,
+    start_at_topics: bool,
+    exit: Rc<dyn Fn(&mut App)>,
+    error: Option<LocalizedText>,
+}
 
-    Some(
-        div()
-            .absolute()
-            .left(px(x))
-            .top(px(y))
-            .w(px(w))
-            .h(px(h))
-            .rounded(px(crate::ui::theme::tokens::radius::MD))
-            .border_2()
-            .border_color(Hsla {
-                a: 0.72,
-                ..colors.accent
+impl RenderOnce for Guide {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let c = self.colors;
+        let preview = self.preview;
+        let prefix = if preview {
+            "guide-preview-draft"
+        } else {
+            "guide-live-draft"
+        };
+        let view = window.current_view();
+        let now = window.animation_time();
+        let state = window.use_keyed_state((prefix, self.generation), cx, |_, cx| {
+            let system_locale = if preview {
+                cx.global::<I18n>().locale()
+            } else {
+                cx.global::<OnboardingTourState>().system_locale
+            };
+            Draft {
+                greeting_start: (!self.start_at_topics && !crate::core::ui_prefs::reduced_motion())
+                    .then_some(now),
+                page: if self.start_at_topics {
+                    Page::Topics
+                } else {
+                    Page::Welcome
+                },
+                language: if preview {
+                    "system"
+                } else {
+                    onboarding_language_code(cx)
+                },
+                system_locale,
+                appearance_override: None,
+                preview_stats: false,
+                stats_details: false,
+                legal_document: None,
+                legal_scroll: ScrollHandle::new(),
+                legal_unlocked: false,
+                legal_saving: false,
+                legal_error: false,
+                account_section: AccountSection::Switch,
+            }
+        });
+        let draft = state.read(cx);
+        let page = draft.page;
+        let account_section = draft.account_section;
+        let agreement_accepted = !preview && cx.global::<AgreementState>().accepted;
+        let legal_can_accept = (agreement_accepted || draft.legal_unlocked) && !draft.legal_saving;
+        let legal_saving = draft.legal_saving;
+        let legal_error = draft.legal_error;
+        let locale = draft.locale();
+        let system_locale = draft.system_locale;
+        let language = draft.language;
+        let theme = cx.global::<ThemeState>();
+        let appearance = draft.appearance_override.unwrap_or(if theme.follow_system {
+            THEME_MODE_SYSTEM
+        } else if theme.target_dark {
+            THEME_MODE_DARK
+        } else {
+            THEME_MODE_LIGHT
+        });
+        let c = if preview && draft.appearance_override.is_some() {
+            let dark = match appearance {
+                THEME_MODE_DARK => true,
+                THEME_MODE_LIGHT => false,
+                _ => matches!(
+                    window.appearance(),
+                    WindowAppearance::Dark | WindowAppearance::VibrantDark
+                ),
+            };
+            ThemeColors::new(f32::from(dark), theme.accent)
+        } else {
+            c
+        };
+        let full = matches!(page, Page::Welcome | Page::Agreement);
+        let first_welcome = page == Page::Welcome && draft.greeting_start.is_some();
+        let opening =
+            super::greeting::phase(window, draft.greeting_start, preview, self.generation);
+        let welcome_dark = if preview {
+            c.bg.l < 0.5
+        } else {
+            theme.target_dark
+        };
+        let session = Session {
+            state,
+            view,
+            preview,
+        };
+        let narrow = window.viewport_size().width < px(680.);
+        let short = window.viewport_size().height < px(620.);
+        let edge = px(if narrow { 12. } else { 28. });
+        let closer = modal::DismissHandle::default();
+        let brand = h_stack()
+            .gap(px(8.))
+            .items_center()
+            .child(brand_logo(26.))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(14.))
+                    .child("BMCBL"),
+            );
+        let step = match page {
+            Page::Welcome => Some(1),
+            Page::Agreement => Some(2),
+            _ => None,
+        };
+        let header_label = text(locale, if preview { "preview" } else { "guide" });
+        let header = h_stack()
+            .w_full()
+            .min_h(px(50.))
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .px(edge)
+            .when(full && cfg!(target_os = "windows"), |bar| {
+                bar.window_control_area(WindowControlArea::Drag)
             })
-            .with_visual_animation(
-                "onboarding-anchor-pulse",
-                crate::ui::animation::repeating_linear_motion(Duration::from_millis(1500))
-                    .with_easing(|progress| (progress * std::f32::consts::TAU).sin() * 0.5 + 0.5)
-                    .with_property(AnimationProperty::opacity(0.45, 0.90)),
+            .child(brand)
+            .children((preview || step.is_some()).then(|| {
+                div()
+                    .text_size(px(12.))
+                    .text_color(c.text_muted)
+                    .child(if let Some(step) = step {
+                        SharedString::from(format!("{header_label} · {step}/2"))
+                    } else {
+                        header_label
+                    })
+            }));
+        let panel = match page {
+            Page::Welcome => v_stack()
+                .w_full()
+                .items_center()
+                .gap(px(if short { 16. } else { 23. }))
+                .child(welcome(c, locale, short, narrow, opening))
+                .child(language_picker(
+                    c,
+                    locale,
+                    system_locale,
+                    language,
+                    &session,
+                    window.viewport_size().width,
+                ))
+                .child(appearance_picker(
+                    &c,
+                    locale,
+                    welcome_dark,
+                    appearance == THEME_MODE_SYSTEM,
+                    &session,
+                ))
+                .into_any_element(),
+            Page::Agreement => agreement_page(c, locale, &session, narrow, cx),
+            Page::Topics => topics_page(c, locale, &session, narrow, cx),
+            Page::Lesson(topic) => lesson_page(c, locale, topic, account_section, &session, window),
+        };
+        let stage_motion = animation::section_entrance(
+            window,
+            if preview {
+                "guide-preview-motion"
+            } else {
+                "guide-live-motion"
+            },
+            page.index(),
+            SectionMotion {
+                duration: Duration::from_millis(215),
+                travel: 14.,
+                from_opacity: 0.48,
+            },
+        );
+        let footer_actions = match page {
+            Page::Welcome => {
+                let go = session.clone();
+                primary(
+                    &c,
+                    "guide-continue",
+                    text(locale, "continue"),
+                    lucide_gpui::icon!(arrow_right),
+                )
+                .on_click(move |event, _, cx| {
+                    if event.standard_click() {
+                        go.show(Page::Agreement, cx);
+                    }
+                })
+                .into_any_element()
+            }
+            Page::Agreement => {
+                let go = session.clone();
+                let label = if legal_saving {
+                    text(locale, "agreement_saving")
+                } else if agreement_accepted {
+                    text(locale, "continue")
+                } else {
+                    copy(locale, "UserAgreement.accept_button")
+                };
+                if legal_can_accept {
+                    primary(
+                        &c,
+                        "guide-agreement-accept",
+                        label,
+                        lucide_gpui::icon!(arrow_right),
+                    )
+                    .on_click(move |event, _, cx| {
+                        if event.standard_click() {
+                            go.accept_agreement(cx);
+                        }
+                    })
+                    .into_any_element()
+                } else {
+                    div()
+                        .h(px(42.))
+                        .rounded(px(12.))
+                        .px(px(16.))
+                        .flex()
+                        .items_center()
+                        .bg(c.surface)
+                        .text_color(c.text_muted)
+                        .child(label)
+                        .into_any_element()
+                }
+            }
+            Page::Topics => {
+                let finish = closer.clone();
+                command(&c, "guide-enter-launcher", false)
+                    .h(px(38.))
+                    .child(text(locale, "finish"))
+                    .on_click(move |event, window, cx| {
+                        if event.standard_click() {
+                            finish.dismiss(cx);
+                            window.refresh();
+                        }
+                    })
+                    .into_any_element()
+            }
+            Page::Lesson(topic) => {
+                let next_session = session.clone();
+                let next = match topic {
+                    Topic::InstallDirectory => Some((Topic::Game, "install_steps")),
+                    Topic::Mods => Some((Topic::LeviLamina, "loader_steps")),
+                    _ => None,
+                };
+                h_stack()
+                    .items_center()
+                    .gap(px(9.))
+                    .flex_wrap()
+                    .justify_end()
+                    .children(next.map(|(topic, next_label)| {
+                        ghost_button(&c, "guide-next-topic", text(locale, next_label)).on_click(
+                            move |event, _, cx| {
+                                if event.standard_click() {
+                                    next_session.show(Page::Lesson(topic), cx);
+                                }
+                            },
+                        )
+                    }))
+                    .child(
+                        primary(
+                            &c,
+                            "guide-open-destination",
+                            text(locale, "open_page"),
+                            lucide_gpui::icon!(arrow_right),
+                        )
+                        .on_click(move |event, window, cx| {
+                            if !event.standard_click() {
+                                return;
+                            }
+                            if preview {
+                                toast::success(cx, text(locale, "preview_only"));
+                            } else {
+                                coach::begin(topic, window, cx);
+                            }
+                        }),
+                    )
+                    .into_any_element()
+            }
+        };
+        let back_session = session.clone();
+        let footer = h_stack()
+            .w_full()
+            .min_h(px(64.))
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(9.))
+            .border_t_1()
+            .border_color(c.border)
+            .px(edge)
+            .py(px(8.))
+            .child(
+                h_stack()
+                    .gap(px(6.))
+                    .flex_wrap()
+                    .items_center()
+                    .children(
+                        (!legal_saving
+                            && (matches!(page, Page::Agreement | Page::Lesson(_))
+                                || (page == Page::Topics && !self.start_at_topics)))
+                            .then(|| {
+                                ghost_button(&c, "guide-back", "")
+                                    .child(themed_icon(
+                                        lucide_gpui::icon!(chevron_left),
+                                        15.,
+                                        c.text_primary,
+                                    ))
+                                    .child(text(locale, "back"))
+                                    .on_click(move |event, _, cx| {
+                                        if event.standard_click() {
+                                            back_session.show(page.back(), cx);
+                                        }
+                                    })
+                            }),
+                    )
+                    .children((page == Page::Topics).then(|| {
+                        ghost_button(&c, "guide-open-appearance", "")
+                            .h(px(37.))
+                            .child(themed_icon(lucide_gpui::icon!(palette), 15., c.accent_text))
+                            .child(text(locale, "theme_color"))
+                            .on_click(move |event, window, cx| {
+                                if event.standard_click() {
+                                    if preview {
+                                        toast::success(cx, text(locale, "preview_only"));
+                                    } else {
+                                        coach::begin(Topic::Appearance, window, cx);
+                                    }
+                                }
+                            })
+                    })),
             )
-            .expect("opacity is a declared presentation property")
-            .into_any_element(),
+            .children(
+                (page == Page::Agreement && !legal_can_accept && !legal_saving && !legal_error)
+                    .then(|| {
+                        div()
+                            .flex_1()
+                            .text_size(px(12.))
+                            .text_color(c.text_muted)
+                            .child(copy(locale, "AgreementUi.read_to_end"))
+                    }),
+            )
+            .children((page == Page::Agreement && legal_error).then(|| {
+                div()
+                    .flex_1()
+                    .text_size(px(12.))
+                    .text_color(c.danger)
+                    .child(text(locale, "agreement_save_error"))
+            }))
+            .child(footer_actions);
+        let scroll = if page == Page::Agreement {
+            div()
+                .size_full()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .px(px(if narrow { 20. } else { 44. }))
+                .pt(px(if short { 10. } else { 20. }))
+                .pb(px(12.))
+                .child(panel)
+                .into_any_element()
+        } else {
+            div()
+                .id(("guide-scroll", page.index()))
+                .size_full()
+                .min_h(px(0.))
+                .min_w(px(0.))
+                .overflow_y_scrollbar()
+                .child(
+                    div()
+                        .w_full()
+                        .min_h_full()
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .px(edge)
+                        .py(px(if short || !full { 14. } else { 24. }))
+                        .child(
+                            v_stack()
+                                .w_full()
+                                .max_w(px(760.))
+                                .items_center()
+                                .min_w(px(0.))
+                                .children(self.error.map(|err| {
+                                    div()
+                                        .mb(px(12.))
+                                        .text_size(px(13.))
+                                        .text_color(c.danger)
+                                        .child(cx.global::<I18n>().resolve(&err))
+                                }))
+                                .child(panel),
+                        ),
+                )
+                .into_any_element()
+        };
+        let viewport = window.viewport_size();
+        let canvas = v_stack()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .when(full, |canvas| canvas.size_full().bg(c.bg))
+            .when(!full, |canvas| {
+                canvas
+                    .w(px(780.).min((viewport.width - px(32.)).max(px(0.))))
+                    .h(px(match page {
+                        Page::Topics => 620.,
+                        _ => 568.,
+                    })
+                    .min((viewport.height - px(32.)).max(px(0.))))
+                    .rounded(px(22.))
+                    .bg(c.paper)
+                    .border_1()
+                    .border_color(c.border)
+                    .shadow(vec![BoxShadow {
+                        color: black().alpha(0.22),
+                        offset: point(px(0.), px(16.)),
+                        blur_radius: px(44.),
+                        spread_radius: px(-9.),
+                    }])
+            })
+            .text_color(c.text_primary)
+            .overflow_hidden()
+            .pt(px(if full { 2. } else { 9. }))
+            .child(header.flex_none())
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    // The introductory mark and text own their own tracks. A parent
+                    // capture would flatten the moving ink and animate live controls.
+                    .child(if first_welcome || page == Page::Agreement {
+                        scroll
+                    } else {
+                        stage_motion(scroll)
+                    }),
+            )
+            .child(footer);
+        let options = modal::DismissOptions::default()
+            .explicit_close()
+            .with_handle(closer);
+        modal::dismissible_layer(
+            canvas,
+            if full { c.bg } else { c.backdrop },
+            if page == Page::Topics {
+                self.exit
+            } else {
+                Rc::new(|_| {})
+            },
+            if full { options.full_window() } else { options },
+        )
+    }
+}
+
+fn primary(
+    c: &ThemeColors,
+    id: &'static str,
+    title: SharedString,
+    icon: &'static str,
+) -> Stateful<Div> {
+    command(c, id, true)
+        .h(px(42.))
+        .px(px(16.))
+        .rounded(px(12.))
+        .child(title)
+        .child(themed_icon(icon, 15., c.btn_primary_text))
+}
+
+pub(super) fn text(locale: Locale, key: &'static str) -> SharedString {
+    catalog::lookup(locale, &format!("WelcomeGuide.{key}"))
+        .map(|entry| SharedString::new_static(entry.text))
+        .unwrap_or_else(|| key.into())
+}
+
+fn copy(locale: Locale, key: &'static str) -> SharedString {
+    catalog::lookup(locale, key)
+        .map(|entry| SharedString::new_static(entry.text))
+        .unwrap_or_else(|| key.into())
+}
+
+fn title(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(34.))
+        .line_height(relative(1.16))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+
+pub(super) fn paragraph(c: &ThemeColors, text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(15.))
+        .line_height(px(23.))
+        .text_color(c.text_secondary)
+        .child(text.into())
+}
+
+fn brand_logo(size: f32) -> Div {
+    div().size(px(size)).flex_none().child(
+        img("images/logo.png")
+            .size_full()
+            .object_fit(ObjectFit::Contain),
     )
 }
 
-fn scene_animation_id(scene: OnboardingScene) -> &'static str {
-    match scene {
-        OnboardingScene::Welcome => "onboarding-scene-welcome",
-        OnboardingScene::DownloadNavigation => "onboarding-scene-download-navigation",
-        OnboardingScene::GameDownload => "onboarding-scene-game-download",
-        OnboardingScene::ResourcePackDownload => "onboarding-scene-resource-pack-download",
-        OnboardingScene::ModDownload => "onboarding-scene-mod-download",
-        OnboardingScene::ImportPackage => "onboarding-scene-import-package",
-        OnboardingScene::TasksOverview => "onboarding-scene-tasks-overview",
-        OnboardingScene::ManageOverview => "onboarding-scene-manage-overview",
-        OnboardingScene::ManageContent => "onboarding-scene-manage-content",
-        OnboardingScene::SettingsOverview => "onboarding-scene-settings-overview",
-        OnboardingScene::ToolsOverview => "onboarding-scene-tools-overview",
-        OnboardingScene::PlatformSetup => "onboarding-scene-platform-setup",
-        OnboardingScene::Finish => "onboarding-scene-finish",
+fn welcome(
+    c: ThemeColors,
+    locale: Locale,
+    short: bool,
+    narrow: bool,
+    opening: super::greeting::Phase,
+) -> AnyElement {
+    let compact = short || narrow;
+    let logo = brand_logo(if compact { 52. } else { 66. });
+    let title = title(text(locale, "welcome")).text_size(px(if compact { 26. } else { 30. }));
+    let promise = div()
+        .max_w(px(476.))
+        .child(paragraph(&c, text(locale, "promise")));
+    v_stack()
+        .w_full()
+        .items_center()
+        .text_center()
+        .gap(px(if short { 6. } else { 9. }))
+        .child(super::greeting::mark(logo, opening))
+        .child(super::greeting::ink(
+            c,
+            text(locale, "hello"),
+            if compact { 48. } else { 60. },
+            opening,
+        ))
+        .child(super::greeting::line(
+            title,
+            "guide-welcome-title",
+            54,
+            6.,
+            opening,
+        ))
+        .child(super::greeting::line(
+            promise,
+            "guide-welcome-promise",
+            94,
+            8.,
+            opening,
+        ))
+        .into_any_element()
+}
+
+fn language_name(locale: Locale) -> &'static str {
+    match locale {
+        Locale::ZhCn => "简体中文",
+        Locale::ZhTw => "繁體中文",
+        Locale::EnUs => "English",
+        Locale::JaJp => "日本語",
+        Locale::KoKr => "한국어",
+    }
+}
+
+fn language_picker(
+    c: ThemeColors,
+    locale: Locale,
+    system: Locale,
+    current: &'static str,
+    session: &Session,
+    viewport_width: Pixels,
+) -> AnyElement {
+    let options = std::iter::once(("system", text(locale, "system_language")))
+        .chain(
+            Locale::all()
+                .iter()
+                .map(|&language| (language.code(), language_name(language).into())),
+        )
+        .collect::<Vec<(&'static str, SharedString)>>();
+    let index = options
+        .iter()
+        .position(|(code, _)| *code == current)
+        .unwrap_or(0);
+    let shown: SharedString = if index == 0 {
+        format!("{} · {}", options[0].1, language_name(system)).into()
+    } else {
+        options[index].1.clone()
+    };
+    let codes = options.iter().map(|(code, _)| *code).collect::<Vec<_>>();
+    let language_session = session.clone();
+    let width = px(336.).min((viewport_width - px(56.)).max(px(130.)));
+    let control = Dropdown::new(
+        LANGUAGE_SELECT_ID,
+        &c,
+        width,
+        shown,
+        options
+            .into_iter()
+            .map(|(_, name)| DropdownOption::from(name))
+            .collect(),
+        index,
+        true,
+        move |i, _, cx| {
+            if let Some(code) = codes.get(i) {
+                language_session.choose(code, cx);
+            }
+        },
+    )
+    .with_height(px(40.))
+    .rounded(px(11.));
+    v_stack()
+        .items_center()
+        .gap(px(7.))
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(text(locale, "language")),
+        )
+        .child(control)
+        .into_any_element()
+}
+
+fn appearance_picker(
+    c: &ThemeColors,
+    locale: Locale,
+    dark: bool,
+    follows_system: bool,
+    session: &Session,
+) -> Div {
+    // Keep the independent brightness toggle available even while following the OS.
+    let quick = session.clone();
+    let system = session.clone();
+    let (mode, label, icon) = if dark {
+        (THEME_MODE_LIGHT, "switch_light", lucide_gpui::icon!(sun))
+    } else {
+        (THEME_MODE_DARK, "switch_dark", lucide_gpui::icon!(moon))
+    };
+    let system_ink = if follows_system {
+        c.accent_text
+    } else {
+        c.text_secondary
+    };
+    h_stack()
+        .w_full()
+        .items_center()
+        .justify_center()
+        .flex_wrap()
+        .gap(px(8.))
+        .child(
+            ghost_button(c, "guide-quick-mode", "")
+                .h(px(38.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(c.border)
+                .child(themed_icon(icon, 15., c.text_primary))
+                .child(text(locale, label))
+                .on_click(move |event, window, cx| {
+                    if event.standard_click() {
+                        quick.choose_appearance(mode, cx);
+                        window.refresh();
+                    }
+                }),
+        )
+        .child(
+            ghost_button(c, "guide-system-mode", "")
+                .h(px(38.))
+                .rounded(px(10.))
+                .text_color(system_ink)
+                .when(follows_system, |button| button.bg(c.accent_wash))
+                .child(themed_icon(lucide_gpui::icon!(monitor), 15., system_ink))
+                .child(text(locale, "system_appearance"))
+                .child(div().size(px(13.)).flex_none().children(
+                    follows_system.then(|| themed_icon(lucide_gpui::icon!(check), 13., system_ink)),
+                ))
+                .on_click(move |event, window, cx| {
+                    if event.standard_click() {
+                        system.choose_appearance(THEME_MODE_SYSTEM, cx);
+                        window.refresh();
+                    }
+                }),
+        )
+}
+
+fn statistics_row(c: &ThemeColors, locale: Locale, session: &Session, cx: &App) -> Div {
+    let draft = session.state.read(cx);
+    let expanded = draft.stats_details;
+    let preview = session.preview;
+    let enabled = if preview {
+        draft.preview_stats
+    } else {
+        cx.global::<SettingsPageState>().stats_upload
+    };
+    let details = session.clone();
+    let toggle = session.clone();
+    let heading = h_stack()
+        .w_full()
+        .items_center()
+        .gap(px(10.))
+        .child(
+            h_stack()
+                .min_w(px(0.))
+                .flex_1()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(text(locale, "stats")),
+                )
+                .child(
+                    ghost_button(c, "guide-stats-details", text(locale, "stats_more"))
+                        .h(px(30.))
+                        .px(px(6.))
+                        .gap(px(3.))
+                        .text_size(px(12.))
+                        .text_color(c.accent_text)
+                        .child(themed_icon(
+                            if expanded {
+                                lucide_gpui::icon!(chevron_up)
+                            } else {
+                                lucide_gpui::icon!(chevron_down)
+                            },
+                            13.,
+                            c.accent_text,
+                        ))
+                        .on_click(move |event, _, cx| {
+                            if event.standard_click() {
+                                details.state.update(cx, |state, _| {
+                                    state.stats_details = !state.stats_details
+                                });
+                                cx.notify(details.view);
+                            }
+                        }),
+                ),
+        )
+        .child(ToggleSwitch::new(
+            "guide-stats-toggle",
+            c,
+            enabled,
+            move |cx| {
+                if toggle.preview {
+                    toggle
+                        .state
+                        .update(cx, |state, _| state.preview_stats = !state.preview_stats);
+                } else {
+                    toggle_usage_stats(cx);
+                }
+                cx.notify(toggle.view);
+            },
+        ));
+    v_stack()
+        .w_full()
+        .min_w(px(0.))
+        .gap(px(3.))
+        .child(heading)
+        .child(
+            paragraph(c, text(locale, "stats_reason"))
+                .text_size(px(13.))
+                .line_height(px(19.)),
+        )
+        .when(expanded, |row| {
+            row.child(
+                paragraph(c, text(locale, "stats_data"))
+                    .text_size(px(13.))
+                    .line_height(px(19.)),
+            )
+            .child(
+                h_stack().child(
+                    ghost_button(c, "guide-stats-source", text(locale, "stats_source"))
+                        .h(px(30.))
+                        .px(px(0.))
+                        .text_size(px(13.))
+                        .text_color(c.accent_text)
+                        .child(themed_icon(
+                            lucide_gpui::icon!(arrow_up_right),
+                            14.,
+                            c.accent_text,
+                        ))
+                        .on_click(move |event, _, cx| {
+                            if event.standard_click() {
+                                if preview {
+                                    toast::success(cx, text(locale, "preview_only"));
+                                } else {
+                                    cx.open_url("https://github.com/Chlna6666/Sonde");
+                                }
+                            }
+                        }),
+                ),
+            )
+        })
+}
+
+fn agreement_page(
+    c: ThemeColors,
+    locale: Locale,
+    session: &Session,
+    narrow: bool,
+    cx: &App,
+) -> AnyElement {
+    use crate::ui::overlays::user_agreement::{DocumentLayout, document_body};
+
+    let draft = session.state.read(cx);
+    let Some(document) = draft.legal_document.as_ref() else {
+        return div().into_any_element();
+    };
+    let check = session.clone();
+    v_stack()
+        .w_full()
+        .max_w(px(792.))
+        .flex_1()
+        .min_h(px(0.))
+        .gap(px(if narrow { 12. } else { 17. }))
+        .child(
+            title(copy(locale, "UserAgreement.title"))
+                .text_size(px(if narrow { 26. } else { 32. }))
+                .flex_none(),
+        )
+        .child(
+            document_body(
+                document.as_ref(),
+                &c,
+                c.bg.l < 0.5,
+                draft.legal_scroll.clone(),
+                Some(Rc::new(move |_, cx| check.check_agreement_scroll(cx))),
+                DocumentLayout::ReadingPage { narrow },
+            )
+            .flex_1()
+            .border_t_1()
+            .border_color(c.border)
+            .pt(px(12.)),
+        )
+        .into_any_element()
+}
+
+fn other_topics() -> impl Iterator<Item = Topic> {
+    std::iter::once(Topic::InstallDirectory)
+        .chain(Topic::ALL)
+        .filter(|&topic| topic != Topic::Game)
+}
+
+fn topics_page(
+    c: ThemeColors,
+    locale: Locale,
+    session: &Session,
+    narrow: bool,
+    cx: &App,
+) -> AnyElement {
+    // Reading the steps never starts an install, dismisses the guide or changes preferences.
+    let guide = session.clone();
+    let intro = h_stack()
+        .w_full()
+        .gap(px(12.))
+        .when(narrow, |row| row.flex_col().items_start())
+        .when(!narrow, |row| row.items_center())
+        .child(
+            v_stack()
+                .min_w(px(0.))
+                .when(narrow, |body| body.w_full())
+                .when(!narrow, |body| body.flex_1())
+                .gap(px(5.))
+                .child(title(Topic::Game.title(locale)).text_size(px(25.)))
+                .child(
+                    paragraph(&c, Topic::Game.subtitle(locale))
+                        .text_size(px(14.))
+                        .line_height(px(20.)),
+                ),
+        )
+        .child(
+            command(&c, ("guide-topic", Topic::Game as usize), true)
+                .h(px(38.))
+                .child(text(locale, "install_steps"))
+                .child(themed_icon(
+                    lucide_gpui::icon!(arrow_right),
+                    15.,
+                    c.btn_primary_text,
+                ))
+                .on_click(move |event, _, cx| {
+                    if event.standard_click() {
+                        guide.show(Page::Lesson(Topic::Game), cx);
+                    }
+                }),
+        );
+    let help = v_stack()
+        .w_full()
+        .border_b_1()
+        .border_color(c.border)
+        .child(
+            div()
+                .pb(px(5.))
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c.text_secondary)
+                .child(text(locale, "optional_topics")),
+        )
+        .children(other_topics().map(|topic| {
+            let guide = session.clone();
+            let id = if topic == Topic::InstallDirectory {
+                ElementId::from("guide-install-directory")
+            } else {
+                ElementId::from(("guide-topic", topic as usize))
+            };
+            selectable(&c, id)
+                .w_full()
+                .min_h(px(38.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .border_t_1()
+                .border_color(c.border)
+                .py(px(7.))
+                .px(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(14.))
+                        .line_height(px(20.))
+                        .child(topic.title(locale)),
+                )
+                .child(themed_icon(
+                    lucide_gpui::icon!(chevron_right),
+                    14.,
+                    c.text_muted,
+                ))
+                .on_click(move |event, _, cx| {
+                    if event.standard_click() {
+                        guide.show(Page::Lesson(topic), cx);
+                    }
+                })
+        }));
+    v_stack()
+        .w_full()
+        .max_w(px(660.))
+        .gap(px(18.))
+        .child(intro)
+        .child(help)
+        .child(statistics_row(&c, locale, session, cx))
+        .into_any_element()
+}
+
+fn topic_badge(c: &ThemeColors, topic: Topic) -> Div {
+    let icon = match topic {
+        Topic::Account => lucide_gpui::icon!(user_round),
+        Topic::Game => lucide_gpui::icon!(download),
+        Topic::Library | Topic::InstallDirectory => lucide_gpui::icon!(folder_open),
+        Topic::Mods => lucide_gpui::icon!(blocks),
+        Topic::LeviLamina => lucide_gpui::icon!(layers),
+        Topic::Tools => lucide_gpui::icon!(wrench),
+        Topic::Appearance => lucide_gpui::icon!(palette),
+    };
+    center()
+        .size(px(39.))
+        .flex_none()
+        .rounded(px(10.))
+        .bg(c.accent_wash)
+        .child(themed_icon(icon, 19., c.accent_text))
+}
+
+fn account_sections(
+    c: ThemeColors,
+    locale: Locale,
+    active: AccountSection,
+    session: &Session,
+) -> Tabs {
+    let items = [
+        (AccountSection::Switch, "account_switch"),
+        (AccountSection::Compatibility, "account_compatibility"),
+        (AccountSection::Privacy, "account_privacy"),
+    ]
+    .into_iter()
+    .map(|(section, key)| {
+        let session = session.clone();
+        TabItem::new(key, text(locale, key), active == section, move |_, cx| {
+            if session.state.read(cx).account_section != section {
+                session
+                    .state
+                    .update(cx, |state, _| state.account_section = section);
+                cx.notify(session.view);
+            }
+        })
+    })
+    .collect();
+    Tabs::new(
+        "guide-account-sections",
+        &ThemeColors {
+            paper: c.surface,
+            accent_wash: c.paper,
+            ..c
+        },
+        items,
+    )
+    .height(px(36.))
+    .reference_segment()
+    .embedded()
+}
+
+fn lesson_page(
+    c: ThemeColors,
+    locale: Locale,
+    topic: Topic,
+    account_section: AccountSection,
+    session: &Session,
+    window: &mut Window,
+) -> AnyElement {
+    let account = topic == Topic::Account;
+    let steps = if account {
+        account_section.steps(locale)
+    } else {
+        topic.steps(locale)
+    };
+    let rows = v_stack()
+        .w_full()
+        .mt(px(1.))
+        .border_t_1()
+        .border_color(c.border)
+        .children(steps.iter().enumerate().map(|(index, (label, desc))| {
+            h_stack()
+                .w_full()
+                .min_w(px(0.))
+                .gap(px(14.))
+                .items_start()
+                .py(px(if account { 9. } else { 11. }))
+                .border_b_1()
+                .border_color(c.border)
+                .child(
+                    center()
+                        .size(px(26.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(c.surface)
+                        .text_size(px(12.))
+                        .text_color(c.accent_text)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child((index + 1).to_string()),
+                )
+                .child(
+                    v_stack()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(*label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .line_height(px(19.))
+                                .text_color(c.text_secondary)
+                                .child(*desc),
+                        ),
+                )
+        }))
+        .into_any_element();
+    let mut page = v_stack().w_full().max_w(px(660.)).gap(px(12.));
+    if account {
+        let motion = animation::section_entrance(
+            window,
+            if session.preview {
+                "guide-preview-account"
+            } else {
+                "guide-live-account"
+            },
+            account_section as usize,
+            SectionMotion {
+                duration: Duration::from_millis(165),
+                travel: 8.,
+                from_opacity: 0.65,
+            },
+        );
+        page = page
+            .child(
+                h_stack()
+                    .w_full()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(topic_badge(&c, topic))
+                    .child(
+                        v_stack()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .gap(px(2.))
+                            .child(title(topic.title(locale)).text_size(px(25.)))
+                            .child(
+                                paragraph(&c, topic.subtitle(locale))
+                                    .text_size(px(13.))
+                                    .line_height(px(19.)),
+                            ),
+                    ),
+            )
+            .child(account_sections(c, locale, account_section, session))
+            .child(motion(rows));
+    } else {
+        page = page
+            .child(topic_badge(&c, topic))
+            .child(title(topic.title(locale)))
+            .child(paragraph(&c, topic.subtitle(locale)))
+            .child(rows);
+    }
+    page.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn account_help_keeps_compatibility_and_security_in_the_same_topic() {
+        for &locale in Locale::all() {
+            assert_eq!(
+                AccountSection::Switch.steps(locale),
+                Topic::Account.steps(locale)
+            );
+            let compatibility = AccountSection::Compatibility.steps(locale);
+            assert_eq!(compatibility.len(), 3);
+            assert!(compatibility[0].1.contains("1.21.12000.20"));
+            assert!(compatibility[1].0.contains("UWP"));
+            assert!(compatibility[2].1.contains("UMU"));
+            let security = AccountSection::Privacy.steps(locale);
+            assert_eq!(security.len(), 3);
+            assert!(security[0].1.contains("Windows") && security[0].1.contains("Linux"));
+            assert!(security[1].1.contains("Wine"));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn statistics_disclosure_is_available_in_every_guide_language() {
+        for &locale in Locale::all() {
+            for key in [
+                "stats",
+                "stats_reason",
+                "stats_more",
+                "stats_data",
+                "stats_source",
+            ] {
+                assert_ne!(text(locale, key).as_ref(), key);
+            }
+            assert!(text(locale, "stats_reason").contains("BMCBL"));
+            assert!(text(locale, "stats_data").contains("Sonde"));
+            assert!(text(locale, "stats_source").contains("Sonde"));
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn catalog_has_one_game_entry_and_keeps_every_optional_lesson() {
+        let other = other_topics().collect::<Vec<_>>();
+        assert!(!other.contains(&Topic::Game));
+        assert_eq!(other.len(), Topic::ALL.len());
+        for topic in Topic::ALL.into_iter().chain([Topic::InstallDirectory]) {
+            let entries = std::iter::once(Topic::Game).chain(other.iter().copied());
+            assert_eq!(entries.filter(|&entry| entry == topic).count(), 1);
+        }
+        for &locale in Locale::all() {
+            for key in ["install_steps", "optional_topics", "finish"] {
+                assert_ne!(text(locale, key).as_ref(), key);
+            }
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn welcome_leads_directly_to_optional_lessons() {
+        assert_eq!(Page::Agreement.back(), Page::Welcome);
+        assert_eq!(Page::Topics.back(), Page::Agreement);
+        let mut indices = std::collections::BTreeSet::from([
+            Page::Welcome.index(),
+            Page::Agreement.index(),
+            Page::Topics.index(),
+        ]);
+        for topic in Topic::ALL.into_iter().chain([Topic::InstallDirectory]) {
+            assert!(indices.insert(Page::Lesson(topic).index()));
+            assert_eq!(Page::Lesson(topic).back(), Page::Topics);
+            for &locale in Locale::all() {
+                assert_eq!(topic.steps(locale).len(), 3);
+            }
+        }
     }
 }

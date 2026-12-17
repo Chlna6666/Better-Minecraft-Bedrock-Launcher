@@ -518,59 +518,6 @@ impl View {
         .detach();
     }
 
-    pub(super) fn selection_stats(&mut self, cx: &mut Context<Self>) {
-        let Some(bounds) = self.professional_query_bounds() else {
-            self.status = SharedString::from(t!("MapViewer.edit.no_query_scope"));
-            cx.notify();
-            return;
-        };
-        self.context_menu = None;
-        self.status = SharedString::from(t!("MapViewer.edit.stats_running"));
-        cx.notify();
-
-        let generation = self.metadata_generation;
-        let query_generation = self.professional.detail_generation.saturating_add(1);
-        self.professional.detail_generation = query_generation;
-        let world_path = self.world_path.clone();
-        let options = self.overlay_query_options();
-        let query_budget = self.map_query_budget.clone();
-        cx.spawn(async move |handle, cx| {
-            let _query_permit = query_budget.acquire().await;
-            let result = cx
-                .background_spawn(async move {
-                    let world = World::open(&world_path, bedrock_world::OpenOptions::default())
-                        .map_err(|error| error.to_string())?;
-                    let stats = selection_stats(&world, bounds, options)
-                        .map_err(|error| error.to_string())?;
-                    Ok::<_, String>((stats.clone(), selection_stats_panel(stats)))
-                })
-                .await;
-            let Some(view) = handle.upgrade() else {
-                return Ok(());
-            };
-            view.update(cx, move |this, cx| {
-                if this.metadata_generation != generation
-                    || this.professional.detail_generation != query_generation
-                    || this.professional_query_bounds() != Some(bounds)
-                    || this.overlay_query_options() != options
-                {
-                    return;
-                }
-                match result {
-                    Ok((stats, detail)) => {
-                        this.professional.selection_stats = Some(stats);
-                        this.set_professional_detail(Some(detail), cx);
-                        this.status = SharedString::from(t!("MapViewer.edit.stats_done"));
-                    }
-                    Err(error) => this.status = SharedString::from(error),
-                }
-                cx.notify();
-            })?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .detach();
-    }
-
     pub(super) fn delete_selection_chunks(&mut self, cx: &mut Context<Self>) {
         let Some(selection) = self.professional.selection else {
             self.status = SharedString::from(t!("MapViewer.edit.delete_needs_selection"));
@@ -1373,13 +1320,6 @@ pub(super) fn chunk_detail_panel(detail: ChunkDetail) -> ProfessionalDetail {
             },
             "records": records,
         })),
-    }
-}
-
-pub(super) fn selection_stats_panel(stats: SelectionStats) -> ProfessionalDetail {
-    ProfessionalDetail::Selection {
-        title: SharedString::from(t!("MapViewer.edit.title_selection_stats")),
-        json: pretty_json(serde_json::json!(stats)),
     }
 }
 

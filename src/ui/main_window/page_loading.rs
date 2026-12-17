@@ -9,7 +9,7 @@ impl MainWindowView {
         match route {
             AppRoute::Download => self.ensure_download_route_data_loaded(cx),
             AppRoute::Manage => self.ensure_manage_page_loaded(cx),
-            AppRoute::Home | AppRoute::Tasks | AppRoute::Settings => {}
+            AppRoute::Home | AppRoute::Tasks | AppRoute::Settings | AppRoute::Account => {}
         }
     }
 

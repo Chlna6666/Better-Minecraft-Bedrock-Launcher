@@ -10,8 +10,50 @@ struct Input {
     drag: Option<DragState>,
 }
 
+/// Only the inclusive rectangle and center determine the traversal. Never
+/// cache readiness, occupancy, or an image here: those change between batches.
+#[derive(Default)]
+pub(super) struct VisibleTileOrder {
+    key: Option<(TileBounds, (i32, i32))>,
+    coords: Arc<Vec<(i32, i32)>>,
+    // A sub-tile pan alternates between a handful of clipped ring shapes.
+    // Retain at most four relative walks (64 KiB), never a second image cache.
+    walks: Vec<(TileBounds, Vec<(i32, i32)>)>,
+}
+
+impl VisibleTileOrder {
+    pub(super) fn for_view(
+        &mut self,
+        bounds: Option<TileBounds>,
+        center: (i32, i32),
+    ) -> Arc<Vec<(i32, i32)>> {
+        let key = bounds.map(|bounds| (bounds, center));
+        if key != self.key {
+            self.coords = Arc::new(match bounds {
+                Some(rect) if rect.contains(center) && tile_bounds_count(rect) <= 2048 => {
+                    let relative = TileBounds {
+                        min_x: rect.min_x - center.0, max_x: rect.max_x - center.0,
+                        min_z: rect.min_z - center.1, max_z: rect.max_z - center.1,
+                    };
+                    if let Some(index) = self.walks.iter().position(|w| w.0 == relative) {
+                        self.walks.swap(0, index);
+                    } else {
+                        if self.walks.len() == 4 { self.walks.pop(); }
+                        self.walks.insert(0, (relative, center_first_coords(relative, (0, 0))));
+                    }
+                    self.walks[0].1.iter().map(|&(x, z)| (x + center.0, z + center.1)).collect()
+                }
+                Some(rect) => center_first_coords(rect, center),
+                None => Vec::new(),
+            });
+            self.key = key;
+        }
+        Arc::clone(&self.coords)
+    }
+}
+
 pub(super) struct TileWork {
-    pub(super) visible: Vec<(i32, i32)>,
+    pub(super) visible: Arc<Vec<(i32, i32)>>,
     pub(super) visible_bounds: Option<TileBounds>,
     pub(super) prefetch: Vec<(i32, i32)>,
     pub(super) retain_filter: Option<RetainedTileFilter>,
@@ -26,12 +68,10 @@ pub(super) enum TileWorkMode {
     Dragging,
 }
 
-fn build(input: Input) -> TileWork {
+fn build(input: Input, order: &mut VisibleTileOrder) -> TileWork {
     let center = input.viewport.center_tile(input.layout);
     let visible_bounds = visible_tile_bounds(input.viewport, input.layout, center);
-    let visible = visible_bounds
-        .map(|bounds| center_first_coords(bounds, center))
-        .unwrap_or_default();
+    let visible = order.for_view(visible_bounds, center);
 
     let actively_dragging = input.drag.is_some();
     // Wheel zoom is also a camera interaction. Keep a wider retained border while it is
@@ -77,21 +117,20 @@ fn build(input: Input) -> TileWork {
 }
 
 impl View {
-    pub(super) fn tile_work(&self) -> TileWork {
-        build(Input {
+    pub(super) fn tile_work(&mut self) -> TileWork {
+        let input = Input {
             viewport: self.viewport,
             layout: self.active_layout,
             is_interacting: self.viewport_interaction_active(),
             drag: self.drag,
-        })
+        };
+        build(input, &mut self.visible_tile_order)
     }
 
-    pub(super) fn visible_coords(&self) -> Vec<(i32, i32)> {
+    pub(super) fn visible_coords(&mut self) -> Arc<Vec<(i32, i32)>> {
         let center = self.viewport.center_tile(self.active_layout);
-        let Some(visible) = visible_tile_bounds(self.viewport, self.active_layout, center) else {
-            return Vec::new();
-        };
-        center_first_coords(visible, center)
+        let visible = visible_tile_bounds(self.viewport, self.active_layout, center);
+        self.visible_tile_order.for_view(visible, center)
     }
 }
 
@@ -145,28 +184,59 @@ fn coords_within_radius(
 }
 
 pub(super) fn center_first_coords(bounds: TileBounds, center: (i32, i32)) -> Vec<(i32, i32)> {
-    if bounds.min_x > bounds.max_x || bounds.min_z > bounds.max_z {
-        return Vec::new();
-    }
-
-    // Keep one globally ordered queue. The previous 4x4 cluster order was only locally
-    // center-first: when the camera center was near a cluster edge, distant tiles in the
-    // center cluster were submitted before adjacent tiles that were one step from the camera.
-    // A wheel zoom could then cancel the batch and repeatedly skip those near-center holes.
-    let mut coords = Vec::with_capacity(tile_bounds_count(bounds));
-    for z in bounds.min_z..=bounds.max_z {
-        for x in bounds.min_x..=bounds.max_x {
-            coords.push((x, z));
-        }
-    }
-    coords.sort_unstable_by_key(|&coord| tile_distance_sort_key(coord, center));
-    coords
+    // The shared clockwise walk yields exactly tile_distance_sort_key order.
+    collect_circular_tile_coords(bounds, bounds, 0, center)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[::core::prelude::v1::test]
+    fn translated_walk_preserves_order_and_bounds_while_panning() {
+        let mut order = VisibleTileOrder::default();
+        for x in [-1_000, -12, -1, 0, 1, 80, 8_888] {
+            for z in [-3, 0, 5] {
+                for n in 0..7 {
+                    let rect = TileBounds { min_x: x - n, max_x: x + 4,
+                        min_z: z - 2, max_z: z + n };
+                    let expected = center_first_coords(rect, (x,z));
+                    assert_eq!(*order.for_view(Some(rect), (x,z)), expected);
+                    assert!(order.walks.len() <= 4);
+                }
+            }
+        }
+        // Absolute i32 extrema are valid if the *relative* walk is small.
+        let edge = TileBounds { min_x: i32::MIN, max_x: i32::MIN + 2,
+            min_z: i32::MAX - 1, max_z: i32::MAX };
+        let coords = order.for_view(Some(edge), (i32::MIN, i32::MAX));
+        assert_eq!(coords.len(), 6);
+        assert!(coords.iter().all(|&p| edge.contains(p)));
+    }
+
+    #[::core::prelude::v1::test]
+    fn order_reuses_only_the_same_bounds_and_center() {
+        let mut order = VisibleTileOrder::default();
+        let bounds = TileBounds {
+            min_x: -2,
+            max_x: 2,
+            min_z: -1,
+            max_z: 1,
+        };
+        let first = order.for_view(Some(bounds), (0, 0));
+        let next = order.for_view(Some(bounds), (0, 0));
+        assert!(Arc::ptr_eq(&first, &next));
+
+        let moved = order.for_view(Some(bounds), (1, 0));
+        assert_eq!(*moved, center_first_coords(bounds, (1, 0)));
+        assert_eq!(first.first(), Some(&(0, 0)));
+        assert_eq!(moved.first(), Some(&(1, 0)));
+
+        let enlarged = order.for_view(Some(bounds.expand(1)), (1, 0));
+        assert_eq!(*enlarged, center_first_coords(bounds.expand(1), (1, 0)));
+        assert!(order.for_view(None, (1, 0)).is_empty());
+    }
 
     #[::core::prelude::v1::test]
     fn visible_tiles_are_globally_center_first_across_old_cluster_edges() {

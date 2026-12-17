@@ -130,6 +130,17 @@ thread_local! {
     static ENTITY_LOD_SCRATCH: RefCell<EntityLodScratch> = RefCell::new(EntityLodScratch::default());
 }
 
+/// Base map paper and grid are achromatic. Use the interpolated lightness
+/// rather than a light/dark switch so the grid follows theme transitions.
+pub(super) fn neutral_map_color(source: Hsla, opacity: f32) -> Hsla {
+    Hsla {
+        h: 0.0,
+        s: 0.0,
+        l: source.l,
+        a: opacity,
+    }
+}
+
 pub(super) fn draw_map_canvas(
     bounds: Bounds<Pixels>,
     viewport: MapViewport,
@@ -144,11 +155,10 @@ pub(super) fn draw_map_canvas(
         bounds,
         viewport,
         layout,
+        block_bounds,
         tile_step,
-        Hsla {
-            a: 0.20,
-            ..colors.text_primary
-        },
+        None,
+        neutral_map_color(colors.text_primary, 0.21),
         px(1.25),
         window,
     );
@@ -157,18 +167,23 @@ pub(super) fn draw_map_canvas(
         16.0 * layout.pixels_per_block as f32 / layout.blocks_per_pixel as f32 * viewport.scale;
     if overlays.dense_grid || chunk_pixels >= 18.0 {
         let chunk_step = grid_step_for_block_bounds(16, block_bounds, 280);
-        draw_grid_lines(
-            bounds,
-            viewport,
-            layout,
-            chunk_step,
-            Hsla {
-                a: 0.16,
-                ..colors.accent
-            },
-            px(1.0),
-            window,
-        );
+        // Dense grid lines should recede at overview scale. A boundary
+        // already covered by the coarser grid is drawn only once.
+        if chunk_step < tile_step {
+            let spacing = chunk_pixels * (chunk_step as f32 / 16.0);
+            let opacity = (spacing / 128.0).clamp(0.09, 0.14);
+            draw_grid_lines(
+                bounds,
+                viewport,
+                layout,
+                block_bounds,
+                chunk_step,
+                Some(tile_step),
+                neutral_map_color(colors.text_primary, opacity),
+                px(1.0),
+                window,
+            );
+        }
     }
     if overlays.axis {
         draw_axes(bounds, viewport, layout, window);

@@ -623,7 +623,7 @@ impl View {
         let target = WorldNavigationTarget {
             world_key: key.clone(),
             world_path: self.world_path.clone(),
-            world_name: self.asset.display_name.to_string(),
+            world_name: self.world_name.to_string(),
             dimension: self.dimension,
             block_x,
             block_z,

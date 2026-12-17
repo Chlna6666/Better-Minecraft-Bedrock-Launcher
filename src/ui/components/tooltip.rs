@@ -1,8 +1,8 @@
-use crate::ui::{
-    state::theme::ThemeState,
-    theme::{DarkColors, LightColors, lerp_theme_colors, tokens::radius},
-};
+use crate::ui::{state::theme::ThemeState, theme::tokens::radius};
 use gpui::*;
+use std::time::Duration;
+
+const ENTER_DURATION: Duration = Duration::from_millis(125);
 
 /// Controls the semantic indicator while keeping tooltip text on a readable surface.
 #[allow(
@@ -48,15 +48,10 @@ impl Tooltip {
 
 impl Render for Tooltip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let light = LightColors::theme();
-        let colors = cx.try_global::<ThemeState>().map_or(light, |theme| {
-            lerp_theme_colors(
-                &light,
-                &DarkColors::theme(),
-                theme.factor(window.animation_time()),
-                theme.accent,
-            )
-        });
+        let colors = cx.try_global::<ThemeState>().map_or_else(
+            || crate::ui::theme::ThemeColors::new(0., None),
+            |theme| theme.colors(window.animation_time()),
+        );
         let indicator = match self.status {
             TooltipStatus::Neutral => None,
             TooltipStatus::Info => Some(colors.stat_blue_text),
@@ -66,7 +61,7 @@ impl Render for Tooltip {
             TooltipStatus::Disabled => Some(colors.text_muted),
         };
 
-        div()
+        let label = div()
             .max_w((window.viewport_size().width - px(16.)).clamp(px(0.), px(320.)))
             .px(px(10.))
             .py(px(6.))
@@ -76,15 +71,17 @@ impl Render for Tooltip {
             .rounded(px(radius::SM))
             .border_1()
             .border_color(colors.border)
-            .bg(Hsla {
-                a: 1.0,
-                ..colors.surface
-            })
-            .shadow_md()
+            .bg(colors.paper)
+            .shadow(vec![BoxShadow {
+                color: rgba(0x0b17351a).into(),
+                offset: point(px(0.), px(3.)),
+                blur_radius: px(12.),
+                spread_radius: px(0.),
+            }])
             .children(indicator.map(|color| {
                 div()
                     .size(px(6.))
-                    .mt(px(5.))
+                    .mt(px(6.))
                     .flex_none()
                     .rounded_full()
                     .bg(color)
@@ -93,8 +90,25 @@ impl Render for Tooltip {
                 div()
                     .min_w(px(0.))
                     .text_size(px(12.))
+                    .line_height(px(18.))
+                    .line_clamp(6)
                     .text_color(colors.text_primary)
                     .child(self.text.clone()),
+            );
+
+        // The dwell belongs to GPUI. Once a toolbar is active the next label
+        // replaces the previous one at full opacity without a second delay.
+        let id = cx.entity_id();
+        if window.tooltip_is_instant(id) || crate::core::ui_prefs::reduced_motion() {
+            return label.into_any_element();
+        }
+        label
+            .with_visual_animation(
+                ("tooltip-enter", id),
+                crate::ui::animation::ease_out_cubic_motion(ENTER_DURATION)
+                    .with_property(AnimationProperty::opacity(0.18, 1.0)),
             )
+            .expect("opacity is a declared presentation property")
+            .into_any_element()
     }
 }

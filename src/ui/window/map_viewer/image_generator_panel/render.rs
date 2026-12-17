@@ -11,24 +11,6 @@ impl View {
             .flex()
             .flex_wrap()
             .gap(px(8.0))
-            .when(self.image_generator.preview_result_active && !busy, |bar| {
-                bar.child(
-                    crate::ui::components::button::primary_button(
-                        colors,
-                        "image-workspace-place",
-                        t!("MapViewer.generator.image_generator.render.choose_placement"),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_import_workspace_mode(
-                                super::super::state::ImportWorkspaceMode::Placement,
-                                cx,
-                            )
-                        }),
-                    ),
-                )
-            })
             .child(
                 crate::ui::components::button::secondary_button(
                     colors,

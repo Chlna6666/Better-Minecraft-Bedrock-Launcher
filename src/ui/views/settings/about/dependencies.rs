@@ -1,4 +1,7 @@
-use crate::ui::components::modal;
+use crate::ui::components::{
+    button, dialog, icon::themed_icon, input::{Input, InputEvent, InputState}, modal,
+    scroll::ScrollableElement as _, tooltip::Tooltip,
+};
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
 use crate::ui::views::settings::state::SettingsPageState;
@@ -6,14 +9,6 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::rc::Rc;
 
-use super::icon_btn;
-
-const DEPENDENCIES_MODAL_RADIUS: f32 = crate::ui::theme::tokens::radius::MD;
-const DEPENDENCIES_MODAL_OUTER_PADDING: f32 = 18.0;
-const DEPENDENCIES_MODAL_MAX_WIDTH: f32 = 940.0;
-const DEPENDENCIES_MODAL_MAX_HEIGHT: f32 = 720.0;
-const DEPENDENCIES_MODAL_MIN_WIDTH: f32 = 300.0;
-const DEPENDENCIES_MODAL_MIN_HEIGHT: f32 = 300.0;
 const CARGO_MANIFEST: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
 const DEPENDENCY_METADATA: &[DependencyMetadata] =
     include!(concat!(env!("OUT_DIR"), "/dependency_metadata.rs"));
@@ -43,6 +38,44 @@ struct DependencyMetadata {
     source_kind: &'static str,
 }
 
+/// The build manifest and generated metadata are immutable for this process.
+pub(super) fn dependency_count() -> usize {
+    dependency_rows().len()
+}
+
+fn dependency_rows() -> &'static [DependencyItem] {
+    static ROWS: std::sync::OnceLock<Vec<DependencyItem>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| {
+        distinct_dependencies(
+            parse_dependency_groups(CARGO_MANIFEST, DEPENDENCY_METADATA).unwrap_or_default(),
+        )
+    })
+}
+
+fn distinct_dependencies(groups: Vec<DependencyGroup>) -> Vec<DependencyItem> {
+    let mut by_identity = std::collections::HashMap::<_, usize>::new();
+    let mut rows: Vec<DependencyItem> = Vec::new();
+    for item in groups.into_iter().flat_map(|group| group.items) {
+        let identity = (
+            item.name.clone(), item.version.clone(), item.license.clone(),
+            item.source_kind.clone(), item.source_url.clone(),
+        );
+        if let Some(&index) = by_identity.get(&identity) {
+            let description = &mut rows[index].details;
+            if !item.details.is_empty() && !description.lines().any(|line| line == item.details) {
+                if !description.is_empty() {
+                    description.push('\n');
+                }
+                description.push_str(&item.details);
+            }
+        } else {
+            by_identity.insert(identity, rows.len());
+            rows.push(item);
+        }
+    }
+    rows
+}
+
 pub(super) fn open_dependencies_modal(cx: &mut App) {
     cx.update_global(|state: &mut SettingsPageState, _cx| {
         state.open_about_dependencies();
@@ -51,487 +84,201 @@ pub(super) fn open_dependencies_modal(cx: &mut App) {
 
 pub(super) fn render_dependencies_modal(
     colors: &ThemeColors,
-    i18n: &I18n,
+    _i18n: &I18n,
     settings: &SettingsPageState,
     window_width: Pixels,
     window_height: Pixels,
 ) -> AnyElement {
-    let overlay_background = hsla(0., 0., 0., 0.26);
-    let close = Rc::new(|cx: &mut App| {
-        cx.update_global(|state: &mut SettingsPageState, _cx| {
-            state.close_about_dependencies();
-        });
-    });
-    let (card_width, card_height) = dependency_modal_size(window_width, window_height);
-    let scroll_handle = settings.about_dependencies_scroll_handle.clone();
-
-    let groups = parse_dependency_groups(CARGO_MANIFEST, DEPENDENCY_METADATA).unwrap_or_default();
-    let dependency_count: usize = groups.iter().map(|group| group.items.len()).sum();
-    let dependency_count = SharedString::from(dependency_count.to_string());
-    let font_family = SharedString::from(crate::utils::font_settings::DEFAULT_APP_FONT_FAMILY);
-    let close_button = close.clone();
-
-    let header = div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .px(px(18.))
-        .py(px(14.))
-        .rounded_t(px(DEPENDENCIES_MODAL_RADIUS))
-        .bg(colors.settings_panel_bg)
-        .border_b_1()
-        .border_color(Hsla {
-            a: 0.22,
-            ..colors.border
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(
-                    svg()
-                        .path(lucide_gpui::icon!(package))
-                        .w(px(16.))
-                        .h(px(16.))
-                        .text_color(colors.accent),
-                )
-                .child(
-                    div()
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_primary)
-                        .child(t!("AboutSection.dependencies.title")),
-                ),
-        )
-        .child(icon_btn(
-            colors,
-            t!("common.close"),
-            lucide_gpui::icon!(x),
-            true,
-            close_button,
-        ));
-
-    let scroll_handle_for_event = scroll_handle.clone();
-    let scroll_content = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(14.))
-        .pb(px(2.))
-        .child(render_font_info(colors, i18n, font_family))
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_between()
-                .px(px(2.))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_primary)
-                        .child(t!("AboutSection.dependencies.manifest")),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(colors.text_secondary)
-                        .child(t!(
-                            "AboutSection.dependencies.count",
-                            count = dependency_count.as_ref()
-                        )),
-                ),
-        )
-        .children(
-            groups
-                .into_iter()
-                .map(|group| render_dependency_group(colors, i18n, group).into_any_element()),
-        );
-
-    let card = div()
-        .id("about-dependencies-modal")
-        .relative()
-        .w(card_width)
-        .max_w(card_width)
-        .h(card_height)
-        .max_h(card_height)
-        .rounded(px(DEPENDENCIES_MODAL_RADIUS))
-        .overflow_hidden()
-        .border_1()
-        .border_color(Hsla {
-            a: 0.34,
-            ..colors.border
-        })
-        .bg(colors.settings_panel_bg)
-        .shadow(vec![BoxShadow {
-            color: Hsla {
-                a: 0.30,
-                ..rgb(0x000000).into()
-            },
-            blur_radius: px(40.),
-            spread_radius: px(0.),
-            offset: point(px(0.), px(16.)),
-        }])
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .absolute()
-                .inset(px(1.))
-                .rounded(px(DEPENDENCIES_MODAL_RADIUS - 1.0))
-                .border_1()
-                .border_color(Hsla {
-                    a: 0.16,
-                    ..colors.border
-                }),
-        )
-        .child(header)
-        .on_scroll_wheel(|_event, _window, cx| cx.stop_propagation())
-        .child(
-            div().flex_1().min_h(px(0.)).p(px(16.)).child(
-                div()
-                    .id("about-dependencies-body")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .scrollbar_width(px(0.))
-                    .track_scroll(&scroll_handle)
-                    .on_scroll_wheel(move |event, window, cx| {
-                        let offset = scroll_handle_for_event.offset();
-                        let max_offset = scroll_handle_for_event.max_offset();
-                        let delta_y = scroll_event_delta_y(event);
-                        let at_bottom = offset.y <= -max_offset.height;
-                        let at_top = offset.y >= px(0.);
-
-                        if (at_bottom && delta_y < Pixels::ZERO)
-                            || (at_top && delta_y > Pixels::ZERO)
-                        {
-                            scroll_handle_for_event.set_offset(point(
-                                offset.x,
-                                offset.y.clamp(-max_offset.height, px(0.)),
-                            ));
-                            window.prevent_default();
-                        }
-                        cx.stop_propagation();
-                    })
-                    .child(scroll_content),
-            ),
-        );
-
-    modal::dismissible_layer(
-        div()
-            .w_full()
-            .h_full()
-            .p(px(DEPENDENCIES_MODAL_OUTER_PADDING))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(card),
-        overlay_background,
-        close,
-        modal::DismissOptions::default(),
-    )
-}
-
-fn dependency_modal_size(window_width: Pixels, window_height: Pixels) -> (Pixels, Pixels) {
+    let close = |cx: &mut App| cx.update_global(|s: &mut SettingsPageState, _| s.close_about_dependencies());
+    let scroll = settings.about_dependencies_scroll_handle.clone();
+    let handle = settings.about_dependencies_dismiss.clone();
+    let key_dismiss = handle.clone();
+    let title_dismiss = handle.clone();
+    let done_dismiss = handle.clone();
+    let font = match settings.font_source.as_ref() {
+        crate::config::settings::FONT_SOURCE_LOCAL => settings.local_font_family.clone(),
+        crate::config::settings::FONT_SOURCE_SYSTEM => settings.system_font_family.clone(),
+        _ => "".into(),
+    };
+    let font = if font.is_empty() { t!("AboutSection.dependencies.system_default") } else { font };
     let (width, height) = dependency_modal_size_px(window_width / px(1.), window_height / px(1.));
-    (px(width), px(height))
+    let system = colors.system_actions();
+    let card = dialog::container(colors, px(width)).max_h(px(height))
+        .capture_key_down(move |event, window, cx| {
+            if event.keystroke.key.as_str() == "escape" {
+                key_dismiss.dismiss(cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        })
+        .child(dialog::title_bar(colors, t!("AboutPage.fonts_and_dependencies"), move |cx| title_dismiss.dismiss(cx)))
+        .child(
+            div().id("about-dependencies-body").min_h(px(0.)).flex_shrink()
+                .overflow_y_scrollbar().track_scroll(&scroll)
+                .pl(px(24.)).pr(px(32.)).pt(px(6.)).pb(px(18.))
+                .child(DependencyBrowser { colors: *colors, font, scroll }),
+        )
+        .child(dialog::actions(
+            colors,
+            div(),
+            button::primary_button(&system, "about-dependencies-done", t!("AgreementUi.done"))
+                .h(px(34.)).min_w(px(76.))
+                .on_click(move |event, _, cx| { if event.standard_click() { done_dismiss.dismiss(cx); } }),
+        ));
+    modal::dismissible_layer(card, colors.bg, Rc::new(close), modal::DismissOptions::default().with_handle(handle))
 }
 
 fn dependency_modal_size_px(window_width: f32, window_height: f32) -> (f32, f32) {
-    (
-        modal_axis_size_px(
-            window_width,
-            DEPENDENCIES_MODAL_MIN_WIDTH,
-            DEPENDENCIES_MODAL_MAX_WIDTH,
-        ),
-        modal_axis_size_px(
-            window_height,
-            DEPENDENCIES_MODAL_MIN_HEIGHT,
-            DEPENDENCIES_MODAL_MAX_HEIGHT,
-        ),
+    ((window_width * 0.94).min(650.0).max(0.0), (window_height * 0.90).max(0.0))
+}
+
+#[derive(IntoElement)]
+struct DependencyBrowser {
+    colors: ThemeColors,
+    font: SharedString,
+    scroll: ScrollHandle,
+}
+
+struct DependencyResults {
+    colors: ThemeColors,
+    font: SharedString,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+impl RenderOnce for DependencyBrowser {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        window.use_keyed_state("about-dependency-filter", cx, |window, cx| {
+            let input = cx.new(|cx| {
+                let mut input = InputState::new(window, cx);
+                input.set_placeholder(t!("AboutSection.dependencies.search"), cx);
+                input
+            });
+            let focus = input.read(cx).focus_handle(cx);
+            window.on_next_frame(move |window, cx| {
+                if cx.global::<SettingsPageState>().about_dependencies_open {
+                    focus.focus(window, cx);
+                }
+            });
+            let subscription = cx.subscribe(&input, move |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    self.scroll.set_offset(point(px(0.), px(0.)));
+                }
+                if matches!(event, InputEvent::Change | InputEvent::Focus | InputEvent::Blur) {
+                    cx.notify();
+                }
+            });
+            DependencyResults { colors: self.colors, font: self.font, input, _subscription: subscription }
+        })
+    }
+}
+
+impl Render for DependencyResults {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = self.colors;
+        let input = self.input.clone();
+        let query = input.read(cx).value().trim().to_lowercase();
+        let wide = window.viewport_size().width > px(760.);
+        let rows = dependency_rows();
+        let count = rows.len().to_string();
+        let summary = t!("AboutSection.dependencies.summary", font = self.font.as_ref(), count = &count);
+        let mut content = v_stack().w_full().min_w(px(0.))
+            .child(div().text_size(px(13.)).line_height(px(22.)).text_color(c.text_secondary).child(summary))
+            .child(dependency_search_field(&c, &input));
+        let mut any = false;
+        for (index, row) in rows.iter().enumerate().filter(|(_, row)| matches_dependency(row, &query)) {
+            any = true;
+            content = content.child(dependency_row(&c, index, row, wide));
+        }
+        content.when(!any, |panel| panel.child(v_stack().w_full().items_center().py(px(48.)).gap(px(9.))
+            .child(themed_icon(lucide_gpui::icon!(inbox), 30., c.text_secondary))
+            .child(div().text_size(px(13.)).line_height(px(22.75)).py(px(3.)).text_color(c.text_secondary).child(t!("AboutSection.dependencies.empty")))))
+    }
+}
+
+pub(in crate::ui::views::settings) fn dependency_search_field(
+    c: &ThemeColors, input: &Entity<InputState>,
+) -> Div {
+    h_stack().w_full().h(px(39.)).mt(px(16.)).mb(px(8.))
+        .items_center().gap(px(7.)).px(px(11.)).rounded(px(10.))
+        .border_1().border_color(c.border).bg(c.surface)
+        .child(themed_icon(lucide_gpui::icon!(search), 16., c.text_secondary))
+        .child(Input::new(input).min_w(px(0.)).w_full().h(px(37.))
+            .appearance(false).bordered(false).focus_bordered(false).text_size(px(13.)))
+}
+
+fn dependency_name(
+    c: &ThemeColors,
+    id: impl Into<ElementId>,
+    title: SharedString,
+    linked: bool,
+    follow: impl Fn(&mut App) + 'static,
+) -> Stateful<Div> {
+    let title = div().min_w(px(0.)).line_height(px(20.)).text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM).child(title);
+    let ink = c.system_actions().accent_text;
+    h_stack().id(id).min_w(px(0.)).items_center().gap(px(4.)).child(title)
+        .when(linked, |name| {
+            name.tab_index(0).cursor_pointer()
+                .hover(move |style| style.text_color(ink).underline())
+                .focus_visible(move |style| style.text_color(ink).underline())
+                .child(themed_icon(lucide_gpui::icon!(arrow_up_right), 12., c.text_primary))
+                .on_click(move |event, _, cx| {
+                    if event.standard_click() { follow(cx); }
+                })
+        })
+}
+
+fn matches_dependency(item: &DependencyItem, query: &str) -> bool {
+    query.is_empty() || [&item.name, &item.version, &item.license, &item.source_url, &item.source_kind]
+        .iter().any(|value| value.to_lowercase().contains(query))
+}
+
+fn dependency_row(c: &ThemeColors, index: usize, item: &DependencyItem, wide: bool) -> Div {
+    let url = item.source_url.clone();
+    let linked = url.starts_with("https://");
+    dependency_row_contents(
+        c, ("dependency-source", index), item.name.clone().into(), item.version.clone().into(),
+        &item.license, &item.source_kind, linked, Some(&item.details), wide,
+        move |cx| cx.open_url(url.as_str()),
     )
 }
 
-fn modal_axis_size_px(window_size: f32, minimum: f32, maximum: f32) -> f32 {
-    let available = (window_size - DEPENDENCIES_MODAL_OUTER_PADDING * 2.0).max(0.0);
-
-    if available <= minimum {
-        available
-    } else {
-        available.min(maximum)
-    }
-}
-
-fn scroll_event_delta_y(event: &ScrollWheelEvent) -> Pixels {
-    match event.delta {
-        ScrollDelta::Pixels(delta) => delta.y,
-        ScrollDelta::Lines(delta) => px(delta.y * 20.0),
-    }
-}
-
-fn render_font_info(colors: &ThemeColors, _i18n: &I18n, font_family: SharedString) -> Div {
-    div()
-        .flex_none()
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.20,
-            ..colors.border
-        })
-        .bg(colors.settings_card_bg)
-        .p(px(14.))
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(
-            div()
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_primary)
-                .child(t!("AboutSection.dependencies.font_title")),
-        )
-        .child(info_row(
-            colors,
-            t!("AboutSection.dependencies.font_family"),
-            font_family,
-        ))
-}
-
-fn info_row(colors: &ThemeColors, label: SharedString, value: SharedString) -> Div {
-    div()
-        .flex()
-        .items_start()
-        .gap(px(10.))
-        .child(
-            div()
-                .w(px(86.))
-                .flex_none()
-                .text_size(px(12.))
-                .text_color(colors.text_secondary)
-                .child(label),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .text_size(px(12.))
-                .line_height(px(18.))
-                .text_color(colors.text_primary)
-                .whitespace_normal()
-                .child(value),
-        )
-}
-
-fn render_dependency_group(colors: &ThemeColors, i18n: &I18n, group: DependencyGroup) -> Div {
-    let count = group.items.len();
-
-    div()
-        .flex_none()
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.20,
-            ..colors.border
-        })
-        .bg(colors.settings_card_bg)
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .px(px(14.))
-                .py(px(11.))
-                .border_b_1()
-                .border_color(Hsla {
-                    a: 0.16,
-                    ..colors.border
-                })
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_primary)
-                        .child(SharedString::from(group.name)),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(colors.text_secondary)
-                        .child(SharedString::from(count.to_string())),
-                ),
-        )
-        .children(group.items.into_iter().enumerate().map(|(index, item)| {
-            render_dependency_item(colors, i18n, index, item).into_any_element()
-        }))
-}
-
-fn render_dependency_item(
-    colors: &ThemeColors,
-    i18n: &I18n,
-    index: usize,
-    item: DependencyItem,
+pub(in crate::ui::views::settings) fn dependency_row_contents(
+    c: &ThemeColors,
+    id: impl Into<ElementId>,
+    title: SharedString,
+    version: SharedString,
+    license: &str,
+    source: &str,
+    linked: bool,
+    details: Option<&str>,
+    wide: bool,
+    follow: impl Fn(&mut App) + 'static,
 ) -> Div {
-    let border_alpha = if index == 0 { 0.0 } else { 0.12 };
-    let source_url = item.source_url.clone();
-    let source_button = (!source_url.is_empty()).then(|| {
-        dependency_source_button(colors, item.name.clone(), source_url).into_any_element()
-    });
-
-    div()
-        .px(px(14.))
-        .py(px(10.))
-        .flex_none()
-        .border_t_1()
-        .border_color(Hsla {
-            a: border_alpha,
-            ..colors.border
-        })
-        .flex()
-        .items_start()
-        .gap(px(14.))
-        .child(
-            div()
-                .w(px(170.))
-                .flex_none()
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_primary)
-                .child(SharedString::from(item.name)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(7.))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .line_height(px(18.))
-                        .text_color(colors.text_secondary)
-                        .whitespace_normal()
-                        .child(SharedString::from(item.details)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(7.))
-                        .child(metadata_chip(
-                            colors,
-                            t!("AboutSection.dependencies.version"),
-                            SharedString::from(item.version),
-                            i18n,
-                        ))
-                        .child(metadata_chip(
-                            colors,
-                            t!("AboutSection.dependencies.license"),
-                            SharedString::from(item.license),
-                            i18n,
-                        ))
-                        .child(metadata_chip(
-                            colors,
-                            t!("AboutSection.dependencies.source"),
-                            source_kind_label(i18n, &item.source_kind),
-                            i18n,
-                        )),
-                ),
-        )
-        .when_some(source_button, |this, button| this.child(button))
-}
-
-fn metadata_chip(
-    colors: &ThemeColors,
-    label: SharedString,
-    value: SharedString,
-    _i18n: &I18n,
-) -> Div {
-    let value = if value.as_ref().trim().is_empty() {
-        t!("AboutSection.dependencies.unknown")
-    } else {
-        value
-    };
-
-    div()
-        .max_w(px(260.))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.14,
-            ..colors.border
-        })
-        .bg(colors.settings_field_bg)
-        .px(px(8.))
-        .py(px(4.))
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .child(
-            div()
-                .text_size(px(10.))
-                .text_color(colors.text_secondary)
-                .child(label),
-        )
-        .child(
-            div()
-                .min_w(px(0.))
-                .text_size(px(10.))
-                .text_color(colors.text_primary)
-                .whitespace_normal()
-                .child(value),
-        )
-}
-
-fn dependency_source_button(
-    colors: &ThemeColors,
-    dependency_name: String,
-    source_url: String,
-) -> Stateful<Div> {
-    div()
-        .id(SharedString::from(format!(
-            "dependency-source-{}",
-            dependency_name
-        )))
-        .w(px(32.))
-        .h(px(32.))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(Hsla {
-            a: 0.22,
-            ..colors.border
-        })
-        .bg(colors.settings_field_bg)
-        .cursor_pointer()
-        .hover(|this| this.bg(colors.surface_hover))
-        .child(
-            svg()
-                .path(lucide_gpui::icon!(external_link))
-                .w(px(15.))
-                .h(px(15.))
-                .text_color(colors.text_primary),
-        )
-        .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-            cx.open_url(source_url.as_str());
-        })
-}
-
-fn source_kind_label(_i18n: &I18n, source_kind: &str) -> SharedString {
-    match source_kind {
+    let source = match source {
         "registry" => t!("AboutSection.dependencies.source_registry"),
         "git" => t!("AboutSection.dependencies.source_git"),
         "path" => t!("AboutSection.dependencies.source_path"),
-        _ => SharedString::from(source_kind.to_string()),
-    }
+        other => SharedString::from(other.to_owned()),
+    };
+    let license: SharedString = if license.is_empty() {
+        t!("AboutSection.dependencies.unknown")
+    } else { license.to_owned().into() };
+    let text = |label: SharedString| div().min_w(px(0.)).line_height(px(20.)).text_size(px(13.)).child(label);
+    let label = dependency_name(c, id, title, linked, follow);
+    let name = if let Some(details) = details.filter(|details| linked && !details.is_empty()) {
+        Tooltip::new(SharedString::from(details.to_owned())).attach(label).into_any_element()
+    } else {
+        label.into_any_element()
+    };
+    v_stack().w_full().py(px(12.)).gap(px(4.)).border_b_1().border_color(c.border)
+        .child(h_stack().w_full().items_center().gap(px(12.))
+            .child(v_stack().flex_1().min_w(px(0.)).gap(px(3.)).child(name)
+                .child(text(source).text_size(px(12.)).text_color(c.text_secondary)))
+            .child(text(version).w(if wide { relative(0.21) } else { px(80.).into() }))
+            .when(wide, |row| row.child(text(license.clone()).w(relative(0.38)).text_right().text_color(c.text_secondary))))
+        .when(!wide, |row| row.child(text(license).text_color(c.text_secondary)))
 }
 
 fn parse_dependency_groups(
@@ -751,14 +498,31 @@ fn dependency_value(value: &toml::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DependencyMetadata, dependency_modal_size_px, parse_dependency_groups,
+        DependencyItem, DependencyMetadata, dependency_modal_size_px, matches_dependency, parse_dependency_groups,
     };
 
     #[test]
     fn dependency_modal_size_fits_small_windows() {
-        assert_eq!(dependency_modal_size_px(1200.0, 900.0), (940.0, 720.0));
-        assert_eq!(dependency_modal_size_px(420.0, 360.0), (384.0, 324.0));
-        assert_eq!(dependency_modal_size_px(280.0, 240.0), (244.0, 204.0));
+        assert_eq!(dependency_modal_size_px(1200.0, 900.0), (650.0, 810.0));
+        for (w, h, expected_w, expected_h) in [(420., 360., 394.8, 324.), (280., 240., 263.2, 216.)] {
+            let (width, height) = dependency_modal_size_px(w, h);
+            assert!((width - expected_w).abs() < 0.01);
+            assert!((height - expected_h).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn search_uses_real_name_version_license_and_source() {
+        let item = DependencyItem {
+            name: "serde_json".into(), version: "1.2.3".into(), license: "MIT OR Apache-2.0".into(),
+            source_url: "https://github.com/serde-rs/json".into(), source_kind: "registry".into(),
+            details: "features = [\"preserve_order\"]".into(),
+        };
+        for term in ["", "serde", "1.2.3", "apache-2.0", "github.com", "registry"] {
+            assert!(matches_dependency(&item, term), "{term}");
+        }
+        assert!(!matches_dependency(&item, "does-not-exist"));
+        assert!(!matches_dependency(&item, "preserve_order"));
     }
 
     #[test]

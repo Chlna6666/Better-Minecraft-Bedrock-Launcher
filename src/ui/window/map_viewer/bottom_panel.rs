@@ -12,11 +12,7 @@ impl View {
             .min_h(px(BOTTOM_PANEL_MIN_HEIGHT))
             .flex()
             .flex_col()
-            .bg(Hsla {
-                a: CHROME_SURFACE_ALPHA,
-                ..colors.surface
-            })
-            .child(self.render_bottom_dock_header(colors, cx))
+            .bg(colors.paper)
             .child(match self.ui_state.active_bottom_tab {
                 MapViewerBottomTab::ChunkTree => {
                     self.render_db_tree_panel(colors, cx).into_any_element()
@@ -27,92 +23,11 @@ impl View {
                 MapViewerBottomTab::Diagnostics => {
                     self.render_diagnostics_panel(colors, cx).into_any_element()
                 }
+                MapViewerBottomTab::Tasks => self.render_operation_progress_panel(colors, cx).into_any_element(),
                 MapViewerBottomTab::History => {
                     self.render_history_panel(colors, cx).into_any_element()
                 }
             })
-    }
-
-    /// Bottom dock header: iconified tab strip + collapse button.
-    fn render_bottom_dock_header(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> Div {
-        let active = self.ui_state.active_bottom_tab;
-        let _i18n = cx.global::<I18n>().clone();
-        let tabs: [(&'static str, SharedString, MapViewerBottomTab); 4] = [
-            (
-                lucide_gpui::icon!(layers),
-                t!("MapViewer.chunk_tree"),
-                MapViewerBottomTab::ChunkTree,
-            ),
-            (
-                lucide_gpui::icon!(info),
-                t!("MapViewer.details"),
-                MapViewerBottomTab::Details,
-            ),
-            (
-                lucide_gpui::icon!(activity),
-                t!("MapViewer.diagnostics"),
-                MapViewerBottomTab::Diagnostics,
-            ),
-            (
-                lucide_gpui::icon!(history),
-                t!("MapViewer.history"),
-                MapViewerBottomTab::History,
-            ),
-        ];
-        div()
-            .h(px(40.0))
-            .flex_none()
-            .px(px(10.0))
-            .border_b_1()
-            .border_color(Hsla {
-                a: CHROME_HAIRLINE_ALPHA,
-                ..colors.border
-            })
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .children(tabs.into_iter().map(|(icon, label, tab)| {
-                tab_button_with_icon(colors, icon, label, active == tab)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _event, _window, cx| {
-                            this.set_bottom_tab(tab, cx);
-                        }),
-                    )
-                    .into_any_element()
-            }))
-            .child(div().flex_1())
-            .child(
-                div()
-                    .id("bottom-collapse")
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(crate::ui::theme::tokens::radius::XS))
-                    .cursor_pointer()
-                    .text_size(px(12.0))
-                    .text_color(colors.text_secondary)
-                    .hover(|style| {
-                        style.bg(Hsla {
-                            a: CHROME_ELEVATED_ALPHA,
-                            ..colors.surface_hover
-                        })
-                    })
-                    .child(t!("MapViewer.collapse"))
-                    .child(themed_icon(
-                        lucide_gpui::icon!(chevron_down),
-                        CHROME_TAB_ICON_SIZE,
-                        colors.text_muted,
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| {
-                            this.toggle_bottom_panel(cx);
-                        }),
-                    ),
-            )
     }
 
     pub(super) fn refresh_chunk_tree_for_tile(&mut self, tile: (i32, i32)) {
@@ -135,72 +50,21 @@ impl View {
     }
 
     pub(super) fn render_db_tree_panel(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> Div {
-        let _i18n = cx.global::<I18n>().clone();
-        div()
-            .flex_1()
-            .min_h(px(0.0))
-            .flex()
-            .gap(px(10.0))
-            .p(px(10.0))
-            .child(
-                div()
-                    .w(px(380.0))
-                    .flex_none()
-                    .min_h(px(0.0))
-                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                    .border_1()
-                    .border_color(Hsla {
-                        a: 0.24,
-                        ..colors.border
-                    })
-                    .bg(Hsla {
-                        a: 0.42,
-                        ..colors.surface_hover
-                    })
-                    .overflow_y_scrollbar()
-                    .when(self.db_tree.nodes.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .p(px(12.0))
-                                .text_size(px(12.0))
-                                .line_height(px(18.0))
-                                .text_color(colors.text_muted)
-                                .child(t!("MapViewer.chunk_tree_hint")),
-                        )
-                    })
-                    .children(self.db_tree.nodes.iter().map(|node| {
-                        self.render_db_tree_node(colors, node, cx)
-                            .into_any_element()
-                    })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                    .border_1()
-                    .border_color(Hsla {
-                        a: 0.24,
-                        ..colors.border
-                    })
-                    .bg(Hsla {
-                        a: 0.38,
-                        ..colors.surface_hover
-                    })
-                    .p(px(10.0))
-                    .overflow_y_scrollbar()
-                    .text_size(px(12.0))
-                    .line_height(px(18.0))
-                    .text_color(colors.text_secondary)
-                    .child(
-                        self.db_tree
-                            .selection
-                            .detail
-                            .clone()
-                            .unwrap_or_else(|| t!("MapViewer.chunk_detail_hint")),
-                    ),
-            )
-            .child(self.render_operation_progress_panel(colors, cx))
+        let mut tree = div().flex_1().min_h(px(0.)).flex().min_w(px(0.));
+        if self.db_tree.nodes.is_empty() {
+            return tree.items_center().justify_center().gap(px(9.)).text_size(px(13.))
+                .text_color(colors.text_secondary)
+                .child(themed_icon(lucide_gpui::icon!(layers), 18., colors.text_muted))
+                .child(t!("MapViewer.chunk_tree_hint"));
+        }
+        tree = tree.child(div().w(px(280.)).flex_none().min_h(px(0.))
+            .border_r_1().border_color(colors.border).overflow_y_scrollbar()
+            .children(self.db_tree.nodes.iter().map(|node| {
+                self.render_db_tree_node(colors, node, cx).into_any_element()
+            })));
+        tree.child(div().flex_1().min_w(px(0.)).p(px(14.)).overflow_y_scrollbar()
+            .text_size(px(13.)).line_height(px(20.)).text_color(colors.text_secondary)
+            .child(self.db_tree.selection.detail.clone().unwrap_or_else(|| t!("MapViewer.chunk_detail_hint"))))
     }
 
     pub(super) fn render_db_tree_node(
@@ -350,14 +214,7 @@ impl View {
         &self,
         colors: &ThemeColors,
         cx: &mut Context<Self>,
-    ) -> Div {
-        div().flex_1().min_h(px(0.0)).p(px(10.0)).child(
-            self.render_status_bar(colors, cx)
-                .relative()
-                .left(px(0.0))
-                .bottom(px(0.0))
-                .max_w(relative(1.0))
-                .w_full(),
-        )
+    ) -> impl IntoElement {
+        div().flex_1().min_h(px(0.)).overflow_y_scrollbar().child(self.render_status_bar(colors, cx))
     }
 }

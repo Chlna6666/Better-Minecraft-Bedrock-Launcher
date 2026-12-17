@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 mod data;
 mod render;
+pub(crate) use render::preview_task_details;
 
 pub use render::render_overlay;
 
@@ -19,32 +20,58 @@ const DISABLE_TASKS_PAGE_LAYOUT_NOTIFY: bool = false;
 // 动画时长与 render/card.rs 的弹簧窗口对齐（spring_smooth ≈ 640ms 稳定，
 // spring_snappy ≈ 600ms 稳定），清理定时器不能早于弹簧收敛。
 const TASK_CARD_ENTER_ANIMATION_MS: u64 = 640;
-const TASK_CARD_COMPLETE_ANIMATION_MS: u64 = 640;
-const TASK_CARD_WARNING_ANIMATION_MS: u64 = 640;
 const TASK_CARD_EXIT_ANIMATION_MS: u64 = 600;
-const TASK_FINISHED_HOLD_COMPLETED_MS: u64 = 1_200;
-const TASK_FINISHED_HOLD_CANCELLED_BY_USER_MS: u64 = 400;
-const TASK_FINISHED_HOLD_TERMINAL_DEFAULT_MS: u64 = 800;
 
 pub struct TasksPageView {
     _subscriptions: Vec<Subscription>,
     confirm_dialog: Option<TaskConfirmDialog>,
+    details_task: Option<Arc<str>>,
     task_snapshots: HashMap<Arc<str>, Arc<TaskSnapshot>>,
+    dismissed_completed: HashMap<Arc<str>, u64>,
     render_model: TasksPageRenderModel,
+    filter: TaskFilter,
     card_motions: HashMap<Arc<str>, TaskCardMotionState>,
-    finished_hold_until: HashMap<Arc<str>, Instant>,
-    hidden_finished_ids: HashSet<Arc<str>>,
-    user_cancelled_ids: HashSet<Arc<str>>,
     pending_exit_motions: HashMap<Arc<str>, TaskCardMotionKind>,
     transition_cards: HashMap<Arc<str>, TaskTransitionCard>,
     motion_sequence: u64,
     active: bool,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TaskFilter {
+    #[default]
+    All,
+    Running,
+    Paused,
+    Completed,
+    Cancelled,
+}
+
+impl TaskFilter {
+    const OPTIONS: [Self; 5] = [
+        Self::All,
+        Self::Running,
+        Self::Paused,
+        Self::Completed,
+        Self::Cancelled,
+    ];
+
+    fn includes(self, status: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Running => !is_terminal_task_status(status) && status != "paused",
+            Self::Paused => status == "paused",
+            Self::Completed => status == "completed",
+            Self::Cancelled => status == "cancelled",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum TaskConfirmAction {
     CancelTask,
     RemoveTask,
+    ClearCompleted(Vec<(Arc<str>, u64)>),
     DeleteDownloadFile,
 }
 
@@ -59,8 +86,6 @@ struct TaskConfirmDialog {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TaskCardMotionKind {
     Enter,
-    Complete,
-    Warn,
     Exit,
 }
 
@@ -143,11 +168,8 @@ pub(super) struct TaskChildViewModel {
 #[derive(Clone)]
 pub(super) struct TasksPageRenderModel {
     pub(super) loading: bool,
+    filtered_empty: bool,
     pub(super) signature: u64,
-    pub(super) total_count: usize,
-    pub(super) active_total: usize,
-    pub(super) finished_total: usize,
-    pub(super) thread_total: usize,
     pub(super) active: Vec<TaskCardViewModel>,
     pub(super) finished: Vec<TaskCardViewModel>,
 }
@@ -156,11 +178,8 @@ impl TasksPageRenderModel {
     fn loading() -> Self {
         Self {
             loading: true,
+            filtered_empty: false,
             signature: 0,
-            total_count: 0,
-            active_total: 0,
-            finished_total: 0,
-            thread_total: 0,
             active: Vec::new(),
             finished: Vec::new(),
         }
@@ -411,18 +430,12 @@ fn hash_task_card_model(hasher: &mut RenderFingerprint, model: &TaskCardViewMode
 }
 
 fn compute_render_model_signature(
-    loading: bool,
-    active_total: usize,
-    finished_total: usize,
-    thread_total: usize,
+    filtered_empty: bool,
     active: &[TaskCardViewModel],
     finished: &[TaskCardViewModel],
 ) -> u64 {
     let mut hasher = RenderFingerprint::new();
-    loading.hash(&mut hasher);
-    active_total.hash(&mut hasher);
-    finished_total.hash(&mut hasher);
-    thread_total.hash(&mut hasher);
+    filtered_empty.hash(&mut hasher);
     active.len().hash(&mut hasher);
     finished.len().hash(&mut hasher);
     for item in active {
@@ -432,10 +445,6 @@ fn compute_render_model_signature(
         hash_task_card_model(&mut hasher, item);
     }
     hasher.value()
-}
-
-pub(super) fn build_render_model() -> TasksPageRenderModel {
-    build_render_model_from_snapshots(task_manager::snapshot_arcs())
 }
 
 fn append_child_models(
@@ -468,29 +477,22 @@ fn append_child_models(
     }
 }
 
-pub(super) fn build_render_model_from_snapshots(
+fn build_render_model_from_snapshots(
     snapshots: impl IntoIterator<Item = Arc<TaskSnapshot>>,
+    filter: TaskFilter,
 ) -> TasksPageRenderModel {
     let snapshots: Vec<Arc<TaskSnapshot>> = snapshots.into_iter().collect();
     let snapshot_lists = task_manager::render_snapshots_from(
-        snapshots.iter().cloned(),
+        snapshots
+            .iter()
+            .filter(|snapshot| filter.includes(snapshot.status.as_ref()))
+            .cloned(),
         MAX_RENDER_ACTIVE_TASKS,
         MAX_FINISHED_TASKS_IN_LIST,
         MAX_RENDER_FINISHED_TASKS,
     );
 
-    let active_total = snapshot_lists.active_total;
-    let finished_total = snapshot_lists.finished_total;
-    // Worker threads belong to leaf tasks (downloads etc.), not top-level cards.
-    // Count active descendants too, without counting finished task worker pools.
-    let thread_total = snapshots
-        .iter()
-        .filter(|snapshot| {
-            snapshot.visibility == task_manager::TaskVisibility::Visible && !snapshot.is_terminal()
-        })
-        .filter_map(|snapshot| snapshot.visualization.as_ref())
-        .map(|visualization| visualization.worker_total.unwrap_or(0) as usize)
-        .sum();
+    let mut has_visible_root = false;
     let mut by_parent: HashMap<Arc<str>, Vec<&Arc<TaskSnapshot>>> = HashMap::new();
     for snapshot in &snapshots {
         if snapshot.visibility == task_manager::TaskVisibility::Visible {
@@ -499,6 +501,8 @@ pub(super) fn build_render_model_from_snapshots(
                     .entry(parent_id.clone())
                     .or_default()
                     .push(snapshot);
+            } else {
+                has_visible_root = true;
             }
         }
     }
@@ -547,22 +551,15 @@ pub(super) fn build_render_model_from_snapshots(
     };
     let active: Vec<_> = snapshot_lists.active.iter().map(make_model).collect();
     let finished: Vec<_> = snapshot_lists.finished.iter().map(make_model).collect();
-    let signature = compute_render_model_signature(
-        false,
-        active_total,
-        finished_total,
-        thread_total,
-        &active,
-        &finished,
-    );
+    // Show All must reveal a real row. Hidden, dismissed and child tasks don't count.
+    let filtered_empty =
+        filter != TaskFilter::All && has_visible_root && active.is_empty() && finished.is_empty();
+    let signature = compute_render_model_signature(filtered_empty, &active, &finished);
 
     TasksPageRenderModel {
         loading: false,
+        filtered_empty,
         signature,
-        total_count: active_total + finished_total,
-        active_total,
-        finished_total,
-        thread_total,
         active,
         finished,
     }
@@ -572,103 +569,32 @@ fn is_terminal_task_status(status: &str) -> bool {
     matches!(status, "completed" | "cancelled" | "error")
 }
 
-fn terminal_hold_duration_ms(status: &str, user_cancelled: bool) -> Option<u64> {
-    match status {
-        "completed" => Some(TASK_FINISHED_HOLD_COMPLETED_MS),
-        "cancelled" => Some(if user_cancelled {
-            TASK_FINISHED_HOLD_CANCELLED_BY_USER_MS
-        } else {
-            TASK_FINISHED_HOLD_TERMINAL_DEFAULT_MS
-        }),
-        // Failures stay visible until the user removes them so the full error
-        // dialog remains discoverable after a background task finishes.
-        "error" => None,
-        _ => None,
-    }
-}
-
-fn hold_deadline(now: Instant, status: &str, user_cancelled: bool) -> Option<Instant> {
-    terminal_hold_duration_ms(status, user_cancelled)
-        .map(|duration_ms| now + Duration::from_millis(duration_ms))
-}
-
-fn hold_deadline_from_update(
-    now: Instant,
-    now_unix_seconds: u64,
-    last_update_unix: u64,
-    status: &str,
-    user_cancelled: bool,
-) -> Option<Instant> {
-    let duration_ms = terminal_hold_duration_ms(status, user_cancelled)?;
-    let elapsed_ms = now_unix_seconds
-        .saturating_sub(last_update_unix)
-        .saturating_mul(1_000);
-    let remaining_ms = duration_ms.saturating_sub(elapsed_ms);
-    Some(now + Duration::from_millis(remaining_ms))
-}
-
-fn should_hide_finished(deadline: Option<Instant>, now: Instant) -> bool {
-    deadline.is_some_and(|deadline| now >= deadline)
-}
-
-fn terminal_hold_elapsed(
-    now_unix_seconds: u64,
-    last_update_unix: u64,
-    status: &str,
-    user_cancelled: bool,
-) -> bool {
-    let Some(duration_ms) = terminal_hold_duration_ms(status, user_cancelled) else {
-        return false;
-    };
-    now_unix_seconds
-        .saturating_sub(last_update_unix)
-        .saturating_mul(1_000)
-        >= duration_ms
-}
-
-fn current_unix_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-fn prune_terminal_visibility_state(
-    visible_models: &HashMap<Arc<str>, TaskCardViewModel>,
-    finished_hold_until: &mut HashMap<Arc<str>, Instant>,
-    hidden_finished_ids: &mut HashSet<Arc<str>>,
-    user_cancelled_ids: &mut HashSet<Arc<str>>,
-    pending_exit_motions: &mut HashMap<Arc<str>, TaskCardMotionKind>,
-) {
-    finished_hold_until.retain(|task_id, _| {
-        visible_models
-            .get(task_id)
-            .is_some_and(|model| is_terminal_task_status(model.status.as_ref()))
-    });
-    hidden_finished_ids.retain(|task_id| {
-        visible_models
-            .get(task_id)
-            .is_some_and(|model| is_terminal_task_status(model.status.as_ref()))
-    });
-    user_cancelled_ids.retain(|task_id| {
-        visible_models
-            .get(task_id)
-            .is_some_and(|model| model.status.as_ref() == "cancelled")
-    });
-    pending_exit_motions.retain(|task_id, _| {
-        visible_models
-            .get(task_id)
-            .is_some_and(|model| is_terminal_task_status(model.status.as_ref()))
-    });
+fn is_clearable_completion(snapshot: &TaskSnapshot) -> bool {
+    snapshot.visibility == task_manager::TaskVisibility::Visible
+        && snapshot.parent_id.is_none()
+        && snapshot.status.as_ref() == "completed"
 }
 
 impl TasksPageView {
     pub(super) fn local_render_model(&self) -> TasksPageRenderModel {
-        build_render_model_from_snapshots(self.task_snapshots.values().cloned())
+        build_render_model_from_snapshots(
+            self.task_snapshots
+                .values()
+                .filter(|snapshot| {
+                    self.dismissed_completed.get(snapshot.id.as_ref()) != Some(&snapshot.sequence)
+                })
+                .cloned(),
+            self.filter,
+        )
     }
 
     pub(super) fn refresh_task_snapshots(&mut self) {
         self.task_snapshots = task_manager::snapshot_arcs_map();
+        self.dismissed_completed.retain(|id, sequence| {
+            self.task_snapshots.get(id).is_some_and(|snapshot| {
+                is_clearable_completion(snapshot) && snapshot.sequence == *sequence
+            })
+        });
     }
 
     pub(super) fn apply_task_snapshot(&mut self, snapshot: Arc<TaskSnapshot>) -> bool {
@@ -681,10 +607,20 @@ impl TasksPageView {
             return false;
         }
 
-        let affects_render_model = snapshot.parent_id.is_some()
+        let dismissal_expired = self
+            .dismissed_completed
+            .get(snapshot.id.as_ref())
+            .is_some_and(|sequence| *sequence != snapshot.sequence);
+        if dismissal_expired {
+            self.dismissed_completed.remove(snapshot.id.as_ref());
+        }
+        let affects_render_model = dismissal_expired
+            || snapshot.parent_id.is_some()
             || current.is_none_or(|current| {
-                is_terminal_task_status(current.status.as_ref())
-                    != is_terminal_task_status(snapshot.status.as_ref())
+                self.filter.includes(current.status.as_ref())
+                    != self.filter.includes(snapshot.status.as_ref())
+                    || is_terminal_task_status(current.status.as_ref())
+                        != is_terminal_task_status(snapshot.status.as_ref())
                     || self.render_model_contains_task(&snapshot.id)
             });
         self.task_snapshots.insert(snapshot.id.clone(), snapshot);
@@ -692,8 +628,10 @@ impl TasksPageView {
     }
 
     pub(super) fn remove_task_snapshot(&mut self, task_id: &str) -> bool {
+        self.dismissed_completed.remove(task_id);
         let removed = self.task_snapshots.remove(task_id).is_some();
-        removed && self.render_model_contains_task(task_id)
+        // Removing the last filtered-out task also changes the empty view's action.
+        removed && (self.render_model.filtered_empty || self.render_model_contains_task(task_id))
     }
 
     fn render_model_contains_task(&self, task_id: &str) -> bool {
@@ -716,7 +654,6 @@ impl TasksPageView {
         next_render_model: TasksPageRenderModel,
         cx: &mut Context<Self>,
     ) {
-        let next_render_model = self.prepare_render_model(next_render_model);
         if self.render_model.signature == next_render_model.signature {
             return;
         }
@@ -726,15 +663,10 @@ impl TasksPageView {
         let next_visible_ids: HashSet<_> = next_models.keys().cloned().collect();
 
         for (task_id, next_model) in &next_models {
-            if let Some(previous_model) = previous_models.get(task_id.as_ref()) {
-                if previous_model.status.as_ref() != next_model.status.as_ref()
-                    && is_terminal_task_status(next_model.status.as_ref())
-                {
-                    self.schedule_terminal_visibility(task_id.clone(), next_model, cx);
-                }
-            } else if is_terminal_task_status(next_model.status.as_ref()) {
-                self.schedule_terminal_visibility(task_id.clone(), next_model, cx);
-            } else {
+            if is_terminal_task_status(next_model.status.as_ref()) {
+                // Expose the terminal state and retry immediately; no pulse or cleanup timer.
+                self.card_motions.remove(task_id.as_ref());
+            } else if !previous_models.contains_key(task_id.as_ref()) {
                 self.schedule_card_motion(
                     task_id.clone(),
                     TaskCardMotionKind::Enter,
@@ -749,9 +681,7 @@ impl TasksPageView {
                 continue;
             }
 
-            if matches!(previous_model.status.as_ref(), "cancelled" | "cancelling")
-                || self.pending_exit_motions.contains_key(task_id.as_ref())
-            {
+            if self.pending_exit_motions.contains_key(task_id.as_ref()) {
                 let motion = self
                     .pending_exit_motions
                     .remove(task_id.as_ref())
@@ -796,12 +726,15 @@ impl TasksPageView {
         self.transition_cards.values()
     }
 
-    pub(super) fn has_transition_cards(&self) -> bool {
-        !self.transition_cards.is_empty()
-    }
-
-    pub(super) fn mark_user_cancelled(&mut self, task_id: Arc<str>) {
-        self.user_cancelled_ids.insert(task_id);
+    pub(super) fn select_filter(&mut self, filter: TaskFilter, cx: &mut Context<Self>) {
+        if self.filter != filter {
+            self.filter = filter;
+            self.card_motions.clear();
+            self.transition_cards.clear();
+            self.pending_exit_motions.clear();
+            self.render_model = self.local_render_model();
+            self.notify_task_layout(cx);
+        }
     }
 
     fn schedule_card_motion(
@@ -832,12 +765,7 @@ impl TasksPageView {
         .detach_logged(cx);
     }
 
-    pub(super) fn schedule_exit_motion(
-        &mut self,
-        task_id: Arc<str>,
-        _model: TaskCardViewModel,
-        _cx: &mut Context<Self>,
-    ) {
+    pub(super) fn schedule_exit_motion(&mut self, task_id: Arc<str>) {
         self.pending_exit_motions
             .insert(task_id.clone(), TaskCardMotionKind::Exit);
     }
@@ -869,132 +797,6 @@ impl TasksPageView {
         .detach_logged(cx);
     }
 
-    fn prepare_render_model(
-        &mut self,
-        mut render_model: TasksPageRenderModel,
-    ) -> TasksPageRenderModel {
-        let raw_models = visible_task_models(&render_model);
-        prune_terminal_visibility_state(
-            &raw_models,
-            &mut self.finished_hold_until,
-            &mut self.hidden_finished_ids,
-            &mut self.user_cancelled_ids,
-            &mut self.pending_exit_motions,
-        );
-
-        let now_unix_seconds = current_unix_seconds();
-        for model in &render_model.finished {
-            if !is_terminal_task_status(model.status.as_ref())
-                || self.finished_hold_until.contains_key(model.id.as_ref())
-                || self.hidden_finished_ids.contains(model.id.as_ref())
-            {
-                continue;
-            }
-
-            let user_cancelled = self.user_cancelled_ids.contains(model.id.as_ref());
-            if terminal_hold_elapsed(
-                now_unix_seconds,
-                model.last_update_unix,
-                model.status.as_ref(),
-                user_cancelled,
-            ) {
-                self.hidden_finished_ids.insert(model.id.clone());
-                self.user_cancelled_ids.remove(model.id.as_ref());
-                self.pending_exit_motions.remove(model.id.as_ref());
-            }
-        }
-
-        render_model.finished.retain(|model| {
-            !self.hidden_finished_ids.contains(model.id.as_ref())
-                || !is_terminal_task_status(model.status.as_ref())
-        });
-        render_model.finished_total = render_model.finished.len();
-        render_model.total_count = render_model.active_total + render_model.finished_total;
-        render_model.signature = compute_render_model_signature(
-            render_model.loading,
-            render_model.active_total,
-            render_model.finished_total,
-            render_model.thread_total,
-            &render_model.active,
-            &render_model.finished,
-        );
-        render_model
-    }
-
-    fn schedule_terminal_visibility(
-        &mut self,
-        task_id: Arc<str>,
-        model: &TaskCardViewModel,
-        cx: &mut Context<Self>,
-    ) {
-        if self.finished_hold_until.contains_key(task_id.as_ref())
-            || self.hidden_finished_ids.contains(task_id.as_ref())
-        {
-            return;
-        }
-
-        let user_cancelled = self.user_cancelled_ids.contains(task_id.as_ref());
-        let now = Instant::now();
-        let Some(deadline) = hold_deadline_from_update(
-            now,
-            current_unix_seconds(),
-            model.last_update_unix,
-            model.status.as_ref(),
-            user_cancelled,
-        ) else {
-            return;
-        };
-
-        self.finished_hold_until.insert(task_id.clone(), deadline);
-        if deadline <= now {
-            self.schedule_finished_hide(task_id, deadline, cx);
-            return;
-        }
-
-        let (motion_kind, duration_ms) = if model.status.as_ref() == "completed" {
-            (
-                TaskCardMotionKind::Complete,
-                TASK_CARD_COMPLETE_ANIMATION_MS,
-            )
-        } else {
-            (TaskCardMotionKind::Warn, TASK_CARD_WARNING_ANIMATION_MS)
-        };
-        self.schedule_card_motion(task_id.clone(), motion_kind, duration_ms, cx);
-        self.schedule_finished_hide(task_id, deadline, cx);
-    }
-
-    fn schedule_finished_hide(
-        &mut self,
-        task_id: Arc<str>,
-        deadline: Instant,
-        cx: &mut Context<Self>,
-    ) {
-        let wait_duration = deadline.saturating_duration_since(Instant::now());
-        let task_id_for_hide = task_id.clone();
-        cx.spawn(async move |handle, cx| -> anyhow::Result<()> {
-            Timer::after(wait_duration).await;
-            handle.update(cx, move |this, cx| {
-                if !should_hide_finished(
-                    this.finished_hold_until
-                        .get(task_id_for_hide.as_ref())
-                        .copied(),
-                    Instant::now(),
-                ) {
-                    return;
-                }
-
-                this.finished_hold_until.remove(task_id_for_hide.as_ref());
-                this.hidden_finished_ids.insert(task_id_for_hide.clone());
-                this.user_cancelled_ids.remove(task_id_for_hide.as_ref());
-                this.pending_exit_motions
-                    .insert(task_id_for_hide.clone(), TaskCardMotionKind::Exit);
-                this.apply_render_model(this.local_render_model(), cx);
-            })?;
-            Ok(())
-        })
-        .detach_logged(cx);
-    }
-
     fn next_motion_sequence(&mut self) -> u64 {
         self.motion_sequence = self.motion_sequence.saturating_add(1);
         self.motion_sequence
@@ -1020,79 +822,66 @@ fn visible_task_models(
 mod tests {
     use super::*;
 
-    fn test_model(task_id: &str, status: &str) -> TaskCardViewModel {
-        TaskCardViewModel {
-            id: Arc::from(task_id),
-            title: Arc::from("Task"),
+    #[::core::prelude::v1::test]
+    fn status_filters_keep_history_and_errors_distinct() {
+        assert!(TaskFilter::All.includes("error"));
+        assert!(!TaskFilter::Completed.includes("error"));
+        assert!(TaskFilter::Completed.includes("completed"));
+        assert!(TaskFilter::Cancelled.includes("cancelled"));
+        assert!(TaskFilter::Paused.includes("paused"));
+        assert!(TaskFilter::Running.includes("queued"));
+        assert!(TaskFilter::Running.includes("pausing"));
+        assert!(!TaskFilter::Running.includes("paused"));
+        assert!(!TaskFilter::Running.includes("completed"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn filtered_empty_requires_a_row_that_show_all_can_reveal() {
+        let mut task = TaskSnapshot {
+            id: "task".into(),
+            title: "test".into(),
             detail: None,
-            stage: TaskStage::DOWNLOADING,
-            status: Arc::from(status),
-            worker_total: None,
-            worker_active: None,
-            speed_text: None,
-            eta_text: None,
+            stage: TaskStage::RUNNING,
+            total: None,
+            done: 0,
+            speed_bytes_per_sec: 0.,
+            eta: "unknown".into(),
+            percent: None,
+            status: "running".into(),
+            cancel_requested: false,
             message: None,
-            percent_basis_points: Some(5_000),
+            supports_pause: true,
+            visualization: None,
             started_at_unix: 1,
             last_update_unix: 1,
-            can_pause: false,
-            can_cancel: false,
-            can_remove: true,
-            done: 1,
-            total: Some(2),
-            percent: Some(50.0),
-            speed_bytes_per_sec: 0.0,
-            downloaded_segments: None,
-            thread_segments: Vec::new(),
+            sequence: 1,
+            visibility: task_manager::TaskVisibility::Visible,
+            parent_id: None,
             task_type: task_manager::TaskType::Operation,
-            children: Vec::new(),
-        }
+            generic_title: false,
+        };
+        let empty = build_render_model_from_snapshots([], TaskFilter::Paused);
+        let model = |task: &TaskSnapshot, filter| {
+            build_render_model_from_snapshots([Arc::new(task.clone())], filter)
+        };
+        let filtered = model(&task, TaskFilter::Paused);
+        assert!(!empty.filtered_empty);
+        assert!(filtered.filtered_empty);
+        assert_ne!(filtered.signature, empty.signature);
+        assert_eq!(model(&task, TaskFilter::All).active.len(), 1);
+
+        task.parent_id = Some("workflow".into());
+        assert!(!model(&task, TaskFilter::Paused).filtered_empty);
+        task.parent_id = None;
+        task.visibility = task_manager::TaskVisibility::Hidden;
+        assert!(!model(&task, TaskFilter::Paused).filtered_empty);
+        task.visibility = task_manager::TaskVisibility::Visible;
+        task.status = "paused".into();
+        assert!(!model(&task, TaskFilter::Paused).filtered_empty);
+        assert!(model(&task, TaskFilter::Running).filtered_empty);
     }
 
-    #[test]
-    fn stale_terminal_task_deadline_has_no_remaining_hold_time() {
-        let now = Instant::now();
-        let deadline = hold_deadline_from_update(now, 12, 10, "completed", false).unwrap();
-
-        assert_eq!(deadline.saturating_duration_since(now), Duration::ZERO);
-    }
-
-    #[test]
-    fn terminal_hold_elapsed_uses_snapshot_update_time() {
-        assert!(!terminal_hold_elapsed(11, 10, "completed", false));
-        assert!(terminal_hold_elapsed(12, 10, "completed", false));
-    }
-
-    #[test]
-    fn error_task_remains_visible_for_error_dialog() {
-        assert_eq!(terminal_hold_duration_ms("error", false), None);
-        assert!(!terminal_hold_elapsed(60, 10, "error", false));
-    }
-
-    #[test]
-    fn stale_hidden_state_is_cleared_when_task_returns_active() {
-        let task_id: Arc<str> = Arc::from("task-1");
-        let mut finished_hold_until = HashMap::from([(task_id.clone(), Instant::now())]);
-        let mut hidden_finished_ids = HashSet::from([task_id.clone()]);
-        let mut user_cancelled_ids = HashSet::from([task_id.clone()]);
-        let mut pending_exit_motions = HashMap::from([(task_id.clone(), TaskCardMotionKind::Exit)]);
-        let visible_models = HashMap::from([(task_id.clone(), test_model("task-1", "running"))]);
-
-        prune_terminal_visibility_state(
-            &visible_models,
-            &mut finished_hold_until,
-            &mut hidden_finished_ids,
-            &mut user_cancelled_ids,
-            &mut pending_exit_motions,
-        );
-
-        assert!(finished_hold_until.is_empty());
-        assert!(hidden_finished_ids.is_empty());
-        assert!(user_cancelled_ids.is_empty());
-        assert!(pending_exit_motions.is_empty());
-    }
-
-    #[test]
+    #[::core::prelude::v1::test]
     fn unknown_non_terminal_status_remains_visible_as_active() {
         for status in [
             "ready",

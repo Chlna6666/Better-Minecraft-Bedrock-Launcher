@@ -106,7 +106,10 @@ pub struct ImportCheckResult {
     pub conflict_type: Option<String>, // "uuid_match"
     pub target_name: String,
     pub message: String,
-    pub existing_pack_info: Option<PackagePreview>, // [新增]
+    pub existing_pack_info: Option<PackagePreview>,
+    pub incoming_pack_info: Option<PackagePreview>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub related_conflicts: Vec<ImportCheckResult>,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Hash)]
@@ -268,6 +271,57 @@ fn version_to_string(version: &ManifestVersion) -> String {
             .join("."),
         ManifestVersion::String(version) => version.clone(),
     }
+}
+
+fn manifest_version_numbers(version: &ManifestVersion) -> Option<[u32; 3]> {
+    match version {
+        ManifestVersion::Numbers(parts) => parts.as_slice().try_into().ok(),
+        ManifestVersion::String(version) => {
+            let mut parts = version.trim().split('.');
+            let result = [
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?,
+            ];
+            parts.next().is_none().then_some(result)
+        }
+    }
+}
+
+fn select_compound_packs<T>(
+    packages: impl IntoIterator<Item = T>,
+    manifest_of: impl Fn(&T) -> Option<&PartialManifest>,
+) -> Vec<T> {
+    let mut chosen = Vec::<T>::new();
+    let mut by_identity: HashMap<(ImportTargetType, String), usize> = HashMap::new();
+    for package in packages {
+        let Some(manifest) = manifest_of(&package) else {
+            chosen.push(package); // Worlds have no pack UUID and must not be collapsed.
+            continue;
+        };
+        let Some(uuid) = manifest.header.as_ref().and_then(|header| header.uuid.as_ref()) else {
+            chosen.push(package); // Preserve validation of malformed manifests.
+            continue;
+        };
+        let key = (detect_type_from_manifest(manifest), uuid.to_ascii_lowercase());
+        if let Some(&index) = by_identity.get(&key) {
+            let version_of = |manifest: &PartialManifest| {
+                manifest.header.as_ref()?.version.as_ref().and_then(manifest_version_numbers)
+            };
+            // Equal or uncomparable versions keep the first candidate; traversal
+            // presents outer packs before embedded copies.
+            if let Some((incoming, previous)) = version_of(manifest)
+                .zip(manifest_of(&chosen[index]).and_then(version_of))
+                && incoming > previous
+            {
+                chosen[index] = package;
+            }
+        } else {
+            by_identity.insert(key, chosen.len());
+            chosen.push(package);
+        }
+    }
+    chosen
 }
 
 fn world_pack_type_label_key(file_name: &str) -> &'static str {
@@ -482,72 +536,34 @@ pub fn inspect_archive(path: &Path, preferred_lang: Option<&str>) -> Result<Pack
             }
         }
     } else if effective_type == ImportTargetType::Compound {
-        // --- 复合包处理（优先快速预览，避免全量解压）---
         if !scan.has_nested_archive {
-            // 快速路径：外层 zip 已包含包目录
-            let filtered_packs = filter_packs_excluding_template(&scan.packs);
-            let mut seen = std::collections::HashSet::new();
-            for pack in &filtered_packs {
-                if !seen.insert(pack.manifest_path.clone()) {
-                    continue;
-                }
-                if let Ok(preview) = pack_preview_from_zip(&mut archive, pack, preferred_lang) {
+            // No nested archives: only read the source manifests and preview metadata.
+            for pack in filter_packs_excluding_template(&scan.packs) {
+                if let Ok(preview) = pack_preview_from_zip(&mut archive, &pack, preferred_lang) {
                     sub_packs.push(preview);
                 }
             }
-            let filtered_level_roots =
-                filter_level_roots(&scan.level_roots, &scan.packs);
-            for root in &filtered_level_roots {
-                if !root.is_empty() {
-                    if let Ok(preview) = world_preview_from_zip(&mut archive, root) {
-                        sub_packs.push(preview);
-                    }
+            for root in filter_level_roots(&scan.level_roots, &scan.packs) {
+                if !root.is_empty() && let Ok(preview) = world_preview_from_zip(&mut archive, &root) {
+                    sub_packs.push(preview);
                 }
             }
+            sub_packs = select_compound_packs(sub_packs, |preview| preview.manifest.as_ref());
         } else {
-            // 激进路径：直接读取嵌套 zip 的 manifest/icon（避免落盘解压）
-            if let Ok(mut fast_subs) = inspect_nested_archives_quick(&mut archive, preferred_lang) {
-                if !fast_subs.is_empty() {
-                    sub_packs.append(&mut fast_subs);
-                }
-            }
-
-            if sub_packs.is_empty() {
-                // 回退：解压外层 + 并行展开嵌套包到缓存目录
-                let cache_key = compound_cache_key(path).ok();
-
-                let (work_dir, pack_dirs) =
-                    match extract_to_cache_with_nested(&mut archive, "inspect") {
-                        Ok(v) => v,
-                        Err(e) => {
-                            return Err(e)
-                                .context("Failed to extract compound archive for inspection");
-                        }
-                    };
-
-                // 从“目录包”直接生成预览（不再打开子 Zip）
-                for dir in pack_dirs {
-                    if dir.join("manifest.json").is_file() {
-                        if let Ok(preview) =
-                            pack_preview_from_dir(&dir, &ImportTargetType::Unknown, preferred_lang)
-                        {
-                            sub_packs.push(preview);
-                        }
-                    } else if dir.join("level.dat").is_file() {
-                        if let Ok(preview) = world_preview_from_dir(&dir) {
-                            sub_packs.push(preview);
-                        }
-                    }
-                }
-
-                // 将缓存目录放入索引，供 import 复用（避免二次解压）
-                if let Some(k) = cache_key {
-                    cache_put_compound(k, work_dir);
+            // Nested packs must share the same candidate selection as installation;
+            // keep the prepared cache so preflight and install don't re-extract.
+            let (key, work) = take_or_extract_compound(&mut archive, path)?;
+            for dir in &work.pack_dirs {
+                let preview = if dir.join("manifest.json").is_file() {
+                    pack_preview_from_dir(dir, &ImportTargetType::Unknown, preferred_lang)
                 } else {
-                    // key 生成失败，直接清理
-                    let _ = fs::remove_dir_all(&work_dir);
+                    world_preview_from_dir(dir)
+                };
+                if let Ok(preview) = preview {
+                    sub_packs.push(preview);
                 }
             }
+            return_compound_work(key, work);
         }
 
         // 复合包图标：优先使用子包中“第一个有图标的”，否则使用第一个子包的图标（可能为空）
@@ -827,12 +843,22 @@ pub fn check_import_file(file_path: &Path, options: &GamePathOptions) -> Result<
     let (target_type, internal_name, pack_uuid, _scan) = analyze_archive(&mut archive, file_path)?;
 
     if target_type == ImportTargetType::Compound {
+        let (key, work) = take_or_extract_compound(&mut archive, file_path)?;
+        let checked = compound_conflicts(&work.pack_dirs, options);
+        return_compound_work(key, work);
+        let related_conflicts = checked?;
+        // Keep the existing summary contract for callers such as CurseForge.
+        // Any fallback conflict must remain visible to non-interactive callers.
+        let first = related_conflicts.iter().find(|c| c.conflict_type.as_deref() == Some("shared_fallback"))
+            .or_else(|| related_conflicts.first());
         return Ok(ImportCheckResult {
-            has_conflict: false,
-            conflict_type: None,
-            target_name: internal_name,
-            message: "Compound file".into(),
-            existing_pack_info: None,
+            has_conflict: first.is_some(),
+            conflict_type: first.and_then(|c| c.conflict_type.clone()),
+            target_name: first.map(|c| c.target_name.clone()).unwrap_or(internal_name),
+            message: first.map(|c| c.message.clone()).unwrap_or_else(|| "New import".into()),
+            existing_pack_info: first.and_then(|c| c.existing_pack_info.clone()),
+            incoming_pack_info: None,
+            related_conflicts,
         });
     }
 
@@ -843,6 +869,8 @@ pub fn check_import_file(file_path: &Path, options: &GamePathOptions) -> Result<
             target_name: internal_name,
             message: "Unknown type".into(),
             existing_pack_info: None,
+            incoming_pack_info: None,
+            related_conflicts: Vec::new(),
         });
     }
 
@@ -866,9 +894,20 @@ pub fn check_import_file(file_path: &Path, options: &GamePathOptions) -> Result<
                 "New import".into()
             },
             existing_pack_info: None,
+            incoming_pack_info: None,
+            related_conflicts: Vec::new(),
         });
     }
 
+    check_import_target(target_type, internal_name, pack_uuid, options)
+}
+
+fn check_import_target(
+    target_type: ImportTargetType,
+    internal_name: String,
+    pack_uuid: Option<String>,
+    options: &GamePathOptions,
+) -> Result<ImportCheckResult> {
     if !matches!(target_type, ImportTargetType::World) && pack_uuid.is_none() {
         return Err(anyhow::anyhow!("manifest.header.uuid 缺失，无法导入"));
     }
@@ -894,6 +933,8 @@ pub fn check_import_file(file_path: &Path, options: &GamePathOptions) -> Result<
                     target_name: internal_name,
                     message: "目标目录不存在，是否导入到 Shared？".into(),
                     existing_pack_info: None,
+                    incoming_pack_info: None,
+                    related_conflicts: Vec::new(),
                 });
             }
             return Err(anyhow::anyhow!("Target dir not found"));
@@ -910,6 +951,8 @@ pub fn check_import_file(file_path: &Path, options: &GamePathOptions) -> Result<
             target_name: internal_name,
             message: "目标目录不存在，是否导入到 Shared？".into(),
             existing_pack_info: None,
+            incoming_pack_info: None,
+            related_conflicts: Vec::new(),
         });
     }
 
@@ -928,12 +971,14 @@ pub fn check_import_file(file_path: &Path, options: &GamePathOptions) -> Result<
                 target_name: current_name,
                 message: "New import".into(),
                 existing_pack_info: None,
+                incoming_pack_info: None,
+                related_conflicts: Vec::new(),
             });
         }
 
         if let Some(new_uuid) = &pack_uuid {
             if let Some(existing_uuid) = pack_uuid_from_dir(&current_dest) {
-                if existing_uuid == *new_uuid {
+                if existing_uuid.eq_ignore_ascii_case(new_uuid) {
                     let existing_pack_info =
                         pack_preview_from_dir(&current_dest, &target_type, None).ok();
                     let target_name = existing_pack_info
@@ -947,6 +992,8 @@ pub fn check_import_file(file_path: &Path, options: &GamePathOptions) -> Result<
                         target_name,
                         message: "Existing pack with same UUID found".into(),
                         existing_pack_info,
+                        incoming_pack_info: None,
+                        related_conflicts: Vec::new(),
                     });
                 }
             }
@@ -963,6 +1010,8 @@ pub fn check_import_file(file_path: &Path, options: &GamePathOptions) -> Result<
                 target_name: current_name,
                 message: "Renamed".into(),
                 existing_pack_info: None,
+                incoming_pack_info: None,
+                related_conflicts: Vec::new(),
             });
         }
     }
@@ -1200,7 +1249,7 @@ fn process_single_archive(
         let mut allow_overwrite = false;
         if let Some(new_uuid) = &pack_uuid {
             if let Some(existing_uuid) = pack_uuid_from_dir(&final_dest) {
-                if existing_uuid == *new_uuid {
+                if existing_uuid.eq_ignore_ascii_case(new_uuid) {
                     if overwrite {
                         info!(
                             "UUID match ({}), overwriting existing pack at {:?}",
@@ -1617,54 +1666,68 @@ fn process_compound_archive(
     overwrite: bool,
     installed: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    // 高性能策略：
-    // 1) 优先复用 inspect 阶段生成的缓存目录（避免二次解压）。
-    // 2) 若未命中缓存，则一次性解压外层 + 并行展开嵌套包到缓存目录。
-    // 3) 导入阶段只处理“目录包”（manifest.json 或 level.dat），不再逐个打开子 Zip。
-
-    let key = compound_cache_key(original_file_path).ok();
-
-    // 1) 优先复用缓存
-    if let Some(ref k) = key {
-        if let Some(work_dir) = cache_take_compound(k) {
-            if work_dir.exists() {
-                debug!(
-                    "Compound cache hit: {:?} -> {:?}",
-                    original_file_path, work_dir
-                );
-                let mut _inner_archives = Vec::new();
-                let mut pack_dirs = Vec::new();
-                scan_nested_packages(&work_dir, &mut _inner_archives, &mut pack_dirs, 2)?;
-
-                debug!("Compound import (cache): pack_dirs={}", pack_dirs.len());
-                let res = from_cache_dirs(&pack_dirs, options, overwrite, installed);
-                if let Err(error) = fs::remove_dir_all(&work_dir) {
-                    warn!(
-                        "Failed to remove compound cache dir {:?}: {error}",
-                        work_dir
-                    );
-                }
-                return res;
+    let (_key, work) = take_or_extract_compound(archive, original_file_path)?;
+    let result = (|| {
+        if !overwrite || !options.allow_shared_fallback {
+            let unconfirmed = compound_conflicts(&work.pack_dirs, options)?
+                .into_iter()
+                .find(|c| if c.conflict_type.as_deref() == Some("shared_fallback") {
+                    !options.allow_shared_fallback
+                } else {
+                    !overwrite
+                });
+            if let Some(conflict) = unconfirmed {
+                anyhow::bail!("{}: {}", conflict.target_name, conflict.message);
             }
         }
+        from_cache_dirs(&work.pack_dirs, options, overwrite, installed)
+    })();
+    if let Err(error) = fs::remove_dir_all(&work.dir) {
+        warn!("Failed to remove compound cache dir {:?}: {error}", work.dir);
     }
+    result
+}
 
-    // 2) 未命中缓存：自己展开一次
-    let (work_dir, pack_dirs) = extract_to_cache_with_nested(archive, "import")?;
-    debug!(
-        "Compound cache miss: {:?} -> {:?}, pack_dirs={}",
-        original_file_path,
-        work_dir,
-        pack_dirs.len()
-    );
-    let res = from_cache_dirs(&pack_dirs, options, overwrite, installed);
-    if let Err(error) = fs::remove_dir_all(&work_dir) {
-        warn!(
-            "Failed to remove compound cache dir {:?}: {error}",
-            work_dir
-        );
+fn compound_conflicts(
+    pack_dirs: &[PathBuf],
+    options: &GamePathOptions,
+) -> Result<Vec<ImportCheckResult>> {
+    let mut conflicts = Vec::new();
+    for dir in pack_dirs {
+        let path = dir.join("manifest.json");
+        let (kind, name, uuid) = if path.is_file() {
+            let raw = fs::read_to_string(&path)?;
+            let manifest = read_partial_manifest(&raw)?;
+            let kind = detect_type_from_manifest(&manifest);
+            let header = manifest.header.as_ref();
+            (
+                kind,
+                header.and_then(|h| h.name.clone()).unwrap_or_else(|| dir.display().to_string()),
+                header.and_then(|h| h.uuid.clone()),
+            )
+        } else {
+            // Directory-backed worlds use unique folders; only destination
+            // consent can produce a conflict (not a same-name overwrite).
+            (ImportTargetType::World, dir.file_name().unwrap_or_default().to_string_lossy().into_owned(), None)
+        };
+        let mut check = check_import_target(kind.clone(), name, uuid, options)?;
+        if check.has_conflict {
+            if check.conflict_type.as_deref() == Some("uuid_match") {
+                check.incoming_pack_info = pack_preview_from_dir(dir, &kind, None).ok();
+                check.message = match (check.existing_pack_info.as_ref().and_then(|p| p.version.as_deref()),
+                    check.incoming_pack_info.as_ref().and_then(|p| p.version.as_deref())) {
+                    (Some(previous), Some(incoming)) => format!("{previous} → {incoming}"),
+                    _ => check.message,
+                };
+            }
+            conflicts.push(check);
+        }
     }
-    res
+    Ok(conflicts)
+}
+
+fn read_partial_manifest(raw: &str) -> Result<PartialManifest> {
+    Ok(serde_json::from_str(&strip_json_comments(raw.trim_start_matches('\u{feff}')))?)
 }
 
 fn extract_subdir_from_zip(archive: &mut ZipArchive<File>, root: &str, dest: &Path) -> Result<()> {
@@ -1956,8 +2019,13 @@ fn create_bmcbl_cache_workdir(purpose: &str) -> Result<PathBuf> {
 // ================================
 
 #[derive(Debug, Clone)]
-struct CacheEntry {
+struct CompoundWork {
     dir: PathBuf,
+    pack_dirs: Vec<PathBuf>,
+}
+
+struct CacheEntry {
+    work: CompoundWork,
     created_at: SystemTime,
 }
 
@@ -2004,33 +2072,52 @@ fn prune_compound_cache_locked(map: &mut std::collections::HashMap<String, Cache
     for i in 0..remove_count {
         if let Some((k, _)) = items.get(i) {
             if let Some(entry) = map.remove(k) {
-                let _ = fs::remove_dir_all(entry.dir);
+                let _ = fs::remove_dir_all(entry.work.dir);
             }
         }
     }
 }
 
-fn cache_put_compound(key: String, dir: PathBuf) {
+fn cache_put_compound(key: String, work: CompoundWork) {
     let mut map = cache_map().lock().unwrap();
-    map.insert(
-        key,
-        CacheEntry {
-            dir,
-            created_at: SystemTime::now(),
-        },
-    );
+    let replaced = map.insert(key, CacheEntry { work, created_at: SystemTime::now() });
     prune_compound_cache_locked(&mut map);
+    drop(map);
+    if let Some(entry) = replaced {
+        let _ = fs::remove_dir_all(entry.work.dir);
+    }
 }
 
-fn cache_take_compound(key: &str) -> Option<PathBuf> {
-    let mut map = cache_map().lock().unwrap();
-    map.remove(key).map(|e| e.dir)
+fn cache_take_compound(key: &str) -> Option<CompoundWork> {
+    cache_map().lock().unwrap().remove(key).map(|entry| entry.work)
+}
+
+fn take_or_extract_compound(
+    archive: &mut ZipArchive<File>,
+    path: &Path,
+) -> Result<(Option<String>, CompoundWork)> {
+    let key = compound_cache_key(path).ok();
+    if let Some(work) = key.as_deref().and_then(cache_take_compound)
+        && work.dir.is_dir()
+    {
+        return Ok((key, work));
+    }
+    let (dir, pack_dirs) = extract_to_cache_with_nested(archive, "import")?;
+    Ok((key, CompoundWork { dir, pack_dirs }))
+}
+
+fn return_compound_work(key: Option<String>, work: CompoundWork) {
+    if let Some(key) = key {
+        cache_put_compound(key, work);
+    } else {
+        let _ = fs::remove_dir_all(work.dir);
+    }
 }
 
 fn cleanup_compound_cache_for_file(file_path: &Path) {
     if let Ok(key) = compound_cache_key(file_path) {
-        if let Some(dir) = cache_take_compound(&key) {
-            let _ = fs::remove_dir_all(&dir);
+        if let Some(work) = cache_take_compound(&key) {
+            let _ = fs::remove_dir_all(work.dir);
         }
     }
 }
@@ -2159,8 +2246,18 @@ fn extract_to_cache_with_nested(
         }
     }
 
-    pack_dirs.sort();
+    pack_dirs.sort_by(|left, right| {
+        left.starts_with(&nested_root).cmp(&right.starts_with(&nested_root))
+            .then_with(|| left.cmp(right))
+    });
     pack_dirs.dedup();
+    let candidates = pack_dirs.into_iter().map(|dir| {
+        let manifest = fs::read_to_string(dir.join("manifest.json"))
+            .ok().and_then(|raw| read_partial_manifest(&raw).ok());
+        (dir, manifest)
+    });
+    let pack_dirs: Vec<_> = select_compound_packs(candidates, |(_, manifest)| manifest.as_ref())
+        .into_iter().map(|(dir, _)| dir).collect();
 
     if pack_dirs.is_empty() {
         let _ = fs::remove_dir_all(&work_dir);
@@ -2184,7 +2281,7 @@ fn from_cache_dirs(
             let result = if dir.join("manifest.json").is_file() {
                 pack_dir(dir, options, overwrite)
             } else if dir.join("level.dat").is_file() {
-                world_dir(dir, options, overwrite)
+                world_dir(dir, options, false)
             } else {
                 return None;
             };
@@ -2635,7 +2732,7 @@ fn pack_dir(dir: &Path, options: &GamePathOptions, overwrite: bool) -> Result<Pa
         let mut allow_overwrite = false;
         if let Some(new_uuid) = &pack_uuid {
             if let Some(existing_uuid) = pack_uuid_from_dir(&final_dest) {
-                if existing_uuid == *new_uuid {
+                if existing_uuid.eq_ignore_ascii_case(new_uuid) {
                     if overwrite {
                         info!(
                             "UUID match ({}), overwriting existing pack at {:?}",
@@ -3081,40 +3178,6 @@ fn decode_text_bytes(bytes: Vec<u8>) -> Option<String> {
     None
 }
 
-fn list_nested_archives<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Vec<String> {
-    let mut paths = Vec::new();
-    for i in 0..archive.len() {
-        if !entries::scan_candidate(archive, i) {
-            continue;
-        }
-        if let Ok(file) = archive.by_index(i) {
-            if file.is_dir() {
-                continue;
-            }
-            let Ok(name) = file.name() else {
-                continue;
-            };
-            let name = name.to_string();
-            if name.contains("__MACOSX") {
-                continue;
-            }
-            let path = Path::new(&name);
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if matches!(
-                ext.as_str(),
-                "mcpack" | "mcaddon" | "mcworld" | "mctemplate" | "zip"
-            ) {
-                paths.push(name);
-            }
-        }
-    }
-    paths
-}
-
 fn filter_packs_excluding_template(packs: &[PackEntry]) -> Vec<PackEntry> {
     let template_roots: Vec<String> = packs
         .iter()
@@ -3143,60 +3206,6 @@ fn filter_packs_excluding_template(packs: &[PackEntry]) -> Vec<PackEntry> {
         })
         .cloned()
         .collect()
-}
-
-fn inspect_nested_archives_quick(
-    archive: &mut ZipArchive<File>,
-    preferred_lang: Option<&str>,
-) -> Result<Vec<PackagePreview>> {
-    const MAX_NESTED_SIZE: u64 = 200 * 1024 * 1024; // 200 MB
-    let names = list_nested_archives(archive);
-    if names.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut previews = Vec::new();
-
-    for name in names {
-        let mut file = match archive.by_name(&name) {
-            Ok(f) => f,
-            Err(_) => continue,
-        };
-        if file.size() > MAX_NESTED_SIZE {
-            continue;
-        }
-        let mut buf = Vec::with_capacity(file.size() as usize);
-        if file.read_to_end(&mut buf).is_err() {
-            continue;
-        }
-
-        let cursor = Cursor::new(buf);
-        let mut nested = match ZipArchive::new(cursor) {
-            Ok(z) => z,
-            Err(_) => continue,
-        };
-
-        let scan = scan_archive(&mut nested)?;
-        let filtered_packs = filter_packs_excluding_template(&scan.packs);
-        let mut seen = std::collections::HashSet::new();
-        for pack in &filtered_packs {
-            if !seen.insert(pack.manifest_path.clone()) {
-                continue;
-            }
-            if let Ok(p) = pack_preview_from_zip(&mut nested, pack, preferred_lang) {
-                previews.push(p);
-            }
-        }
-        let filtered_level_roots =
-            filter_level_roots(&scan.level_roots, &scan.packs);
-        for root in &filtered_level_roots {
-            if let Ok(p) = world_preview_from_zip(&mut nested, root) {
-                previews.push(p);
-            }
-        }
-    }
-
-    Ok(previews)
 }
 
 fn read_zip_bytes_case_insensitive<R: Read + Seek>(
@@ -3628,6 +3637,83 @@ mod tests {
     use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
     use std::io::Cursor;
     use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn compound_import_prompts_before_writing_and_never_installs_the_nested_older_copy() -> Result<()> {
+        use crate::core::minecraft::paths::{BuildType, Edition};
+        const BP: &str = "9c49a642-c83e-477b-825a-bd27e3249ac6";
+        const RP: &str = "c62bb4f5-d44c-401e-af4d-77b74585e030";
+        let fixture = tempfile::tempdir()?;
+        let instance = fixture.path().join("isolated-instance");
+        fs::create_dir(&instance)?;
+        let options = GamePathOptions {
+            build_type: BuildType::Gdk,
+            edition: Edition::Preview,
+            version_name: instance.to_string_lossy().into_owned(),
+            enable_isolation: true,
+            user_id: None,
+            allow_shared_fallback: false,
+        };
+        let target = resolve_target_parent(&options, "behavior_packs", true).unwrap();
+        assert!(target.starts_with(&instance), "never use real game data for the fixture");
+        let installed_bp = target.join(pack_folder_name(BP));
+        fs::create_dir_all(&installed_bp)?;
+
+        fn manifest(name: &str, id: &str, kind: &str, patch: u32) -> Vec<u8> {
+            serde_json::to_vec(&serde_json::json!({
+                "format_version": 2,
+                "header": { "name": name, "uuid": id, "version": [1, 2, patch] },
+                "modules": [{"type": kind}],
+            })).unwrap()
+        }
+        fn nested(folder: &str, raw: &[u8]) -> Result<Vec<u8>> {
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file(format!("{folder}/manifest.json"), SimpleFileOptions::default())?;
+            zip.write_all(raw)?;
+            Ok(zip.finish()?.into_inner())
+        }
+
+        let old_bp = manifest("Behavior old", BP, "data", 1);
+        let new_bp = manifest("Behavior new", BP, "data", 2);
+        let resources = manifest("Companion resources", RP, "resources", 1);
+        fs::write(installed_bp.join("manifest.json"), &old_bp)?;
+        let rp_parent = resolve_target_parent(&options, "resource_packs", true).unwrap();
+        assert!(rp_parent.starts_with(&instance));
+        let installed_rp = rp_parent.join(pack_folder_name(RP));
+
+        let archive_path = fixture.path().join("explorer.mcaddon");
+        let mut zip = ZipWriter::new(File::create(&archive_path)?);
+        zip.start_file("BP/manifest.json", SimpleFileOptions::default())?;
+        zip.write_all(&new_bp)?;
+        zip.start_file("old-behavior.mcpack", SimpleFileOptions::default())?;
+        zip.write_all(&nested("BP", &old_bp)?)?;
+        zip.start_file("companion.mcpack", SimpleFileOptions::default())?;
+        zip.write_all(&nested("RP", &resources)?)?;
+        zip.finish()?;
+
+        let preview = inspect_archive(&archive_path, None)?;
+        let children = preview.sub_packs.unwrap();
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].version.as_deref(), Some("1.2.2"));
+        let check = check_import_file(&archive_path, &options)?;
+        assert_eq!(check.conflict_type.as_deref(), Some("uuid_match"));
+        assert_eq!(check.related_conflicts.len(), 1);
+        assert_eq!(check.related_conflicts[0].message, "1.2.1 → 1.2.2");
+        assert_eq!(fs::read(installed_bp.join("manifest.json"))?, old_bp);
+        assert!(!installed_rp.exists(), "preflight must not install the non-conflicting child");
+
+        let mut installed = Vec::new();
+        assert!(process_single_archive(&archive_path, &options, false, &mut installed).is_err());
+        assert!(installed.is_empty());
+        assert_eq!(fs::read(installed_bp.join("manifest.json"))?, old_bp);
+        assert!(!installed_rp.exists(), "unconfirmed conflict must block before writing any child");
+
+        process_single_archive(&archive_path, &options, true, &mut installed)?;
+        assert_eq!(installed.len(), 2);
+        assert_eq!(fs::read(installed_bp.join("manifest.json"))?, new_bp);
+        assert_eq!(fs::read(installed_rp.join("manifest.json"))?, resources);
+        Ok(())
+    }
 
     fn write_cape_pack_archive(path: &Path, extension_type: &str) -> Result<()> {
         let cape = RgbaImage::from_pixel(64, 32, Rgba([0, 200, 0, 255]));

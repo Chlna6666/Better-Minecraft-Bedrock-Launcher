@@ -52,7 +52,7 @@ impl Kind {
             ManageTab::Map => Self::World,
             ManageTab::Screenshot => Self::Screenshot,
             ManageTab::Server => Self::Server,
-            ManageTab::Statistics => return None,
+            ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings => return None,
         })
     }
 

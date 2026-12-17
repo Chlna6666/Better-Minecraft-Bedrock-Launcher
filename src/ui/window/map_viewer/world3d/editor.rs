@@ -19,7 +19,7 @@ use super::types::{
 };
 use crate::ui::components::slider::Slider;
 use crate::ui::state::theme::ThemeState;
-use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
+use crate::ui::theme::ThemeColors;
 use crate::ui::views::settings::state::SettingsPageState;
 use crate::ui::window::map_viewer::model::View;
 use bedrock_world::{ChunkPos, Dimension};
@@ -2681,7 +2681,7 @@ impl World3dEditorView {
             .px(px(12.0))
             .border_b_1()
             .border_color(colors.border)
-            .bg(colors.surface)
+            .bg(colors.paper)
             .child(
                 div()
                     .flex()
@@ -2690,13 +2690,16 @@ impl World3dEditorView {
                     .flex_1()
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_size(px(14.))
                             .text_color(colors.text_primary)
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .truncate()
+                            .text_size(px(11.))
                             .text_color(colors.text_muted)
                             .child(camera_summary),
                     ),
@@ -2781,12 +2784,12 @@ impl World3dEditorView {
 
     fn render_left_rail(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> Div {
         let tools = [
-            (World3dTool::Navigate, "移动"),
-            (World3dTool::Select, "选择"),
-            (World3dTool::Import, "导入"),
-            (World3dTool::Place, "放置"),
-            (World3dTool::Fill, "填充"),
-            (World3dTool::Clear, "清除"),
+            (World3dTool::Navigate, "移动", lucide_gpui::icon!(mouse_pointer_2)),
+            (World3dTool::Select, "选择", lucide_gpui::icon!(square_dashed)),
+            (World3dTool::Import, "导入", lucide_gpui::icon!(upload)),
+            (World3dTool::Place, "放置", lucide_gpui::icon!(box)),
+            (World3dTool::Fill, "填充", lucide_gpui::icon!(paint_bucket)),
+            (World3dTool::Clear, "清除", lucide_gpui::icon!(eraser)),
         ];
         let mut rail = div()
             .w(px(LEFT_RAIL_WIDTH))
@@ -2798,36 +2801,28 @@ impl World3dEditorView {
             .px(px(6.0))
             .border_r_1()
             .border_color(colors.border)
-            .bg(colors.surface);
-        for (tool, label) in tools {
+            .bg(colors.paper);
+        for (tool, label, icon) in tools {
             if tool == World3dTool::Import && self.import_preview.is_none() {
                 continue;
             }
             let active = self.tool == tool;
+            let foreground = if active { colors.accent_text } else { colors.text_secondary };
             rail = rail.child(
                 div()
-                    .h(px(44.0))
+                    .h(px(48.))
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(1.0))
-                    .rounded(px(5.0))
+                    .gap(px(3.))
+                    .rounded(px(10.))
                     .cursor_pointer()
-                    .bg(if active {
-                        colors.accent.alpha(0.18)
-                    } else {
-                        colors.surface
-                    })
-                    .border_1()
-                    .border_color(if active { colors.accent } else { colors.border })
-                    .text_size(px(10.5))
-                    .text_color(if active {
-                        colors.accent
-                    } else {
-                        colors.text_secondary
-                    })
-                    .hover(|style| style.bg(colors.surface_hover))
+                    .bg(if active { colors.accent_wash } else { colors.paper })
+                    .text_size(px(11.))
+                    .text_color(foreground)
+                    .hover(|style| if active { style } else { style.bg(colors.surface_hover) })
+                    .child(crate::ui::components::icon::themed_icon(icon, 17., foreground))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _event, _window, cx| {
@@ -2855,13 +2850,13 @@ impl World3dEditorView {
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .p(px(10.0))
+            .gap(px(10.))
+            .p(px(14.))
             .border_l_1()
             .border_color(colors.border)
-            .bg(colors.surface)
+            .bg(colors.paper)
             .overflow_y_scroll()
-            .text_size(px(11.0))
+            .text_size(px(12.))
             .text_color(colors.text_secondary);
         panel = panel.child(section_title(colors, "相机"));
         panel = panel.child(info_row(
@@ -3143,27 +3138,14 @@ impl World3dEditorView {
         for (index, brush) in WORLD3D_BRUSHES.iter().enumerate() {
             let active = self.brush_index == index;
             brushes = brushes.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(if active { colors.accent } else { colors.border })
-                    .bg(if active {
-                        colors.accent.alpha(0.18)
-                    } else {
-                        colors.surface_hover
-                    })
-                    .text_size(px(10.5))
+                crate::ui::components::choice::chip(colors, brush.label, active)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _event, _window, cx| {
                             this.brush_index = index;
                             cx.notify();
                         }),
-                    )
-                    .child(brush.label),
+                    ),
             );
         }
         panel = panel.child(brushes);
@@ -3283,15 +3265,13 @@ impl World3dEditorView {
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .px(px(9.0))
-            .py(px(7.0))
-            .rounded(px(5.0))
-            .bg(Hsla {
-                a: 0.52,
-                ..Hsla::black()
-            })
-            .text_size(px(11.0))
-            .text_color(Hsla::white())
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(12.))
+            .bg(Hsla { a: 0.92, ..colors.paper })
+            .shadow_sm()
+            .text_size(px(11.))
+            .text_color(colors.text_primary)
             .child(format!(
                 "{} · {}",
                 self.world_name,
@@ -3331,10 +3311,6 @@ impl World3dEditorView {
             self.worker_status.loaded_chunks,
             self.worker_status.cache_bytes as f64 / 1048576.0
         ))
-        .text_color(Hsla {
-            a: 0.95,
-            ..colors.text_primary
-        })
     }
 
     fn sample_gpu_diagnostics(&mut self, now: Instant, window: &Window) {
@@ -3508,7 +3484,7 @@ impl World3dEditorView {
             .gap(px(1.5))
             .px(px(9.0))
             .py(px(7.0))
-            .rounded(px(5.0))
+            .rounded(px(12.))
             .bg(Hsla {
                 a: 0.72,
                 ..Hsla::black()
@@ -3708,14 +3684,14 @@ impl World3dEditorView {
                     .absolute()
                     .bottom(px(8.0))
                     .right(px(10.0))
-                    .px(px(7.0))
-                    .py(px(3.0))
-                    .rounded(px(4.0))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(9.))
                     .bg(Hsla {
-                        a: 0.45,
+                        a: 0.66,
                         ..Hsla::black()
                     })
-                    .text_size(px(10.0))
+                    .text_size(px(11.))
                     .text_color(Hsla::white())
                     .child(status_hint(self.tool)),
             )
@@ -3737,8 +3713,8 @@ impl World3dEditorView {
             .px(px(10.0))
             .border_t_1()
             .border_color(colors.border)
-            .bg(colors.surface)
-            .text_size(px(10.5))
+            .bg(colors.paper)
+            .text_size(px(11.))
             .child(
                 div()
                     .flex_1()
@@ -4340,33 +4316,25 @@ mod texture_retention_tests {
 
 fn toolbar_button(colors: &ThemeColors, label: &str, active: bool) -> Div {
     div()
-        .h(px(26.0))
-        .px(px(8.0))
+        .h(px(30.))
+        .flex_none()
+        .px(px(9.))
         .flex()
         .items_center()
-        .rounded(px(4.0))
+        .rounded(px(8.))
         .cursor_pointer()
-        .border_1()
-        .border_color(if active { colors.accent } else { colors.border })
-        .bg(if active {
-            colors.accent.alpha(0.16)
-        } else {
-            colors.surface_hover
-        })
-        .text_size(px(10.5))
-        .text_color(if active {
-            colors.accent
-        } else {
-            colors.text_secondary
-        })
-        .hover(|style| style.bg(colors.surface_hover))
+        .bg(if active { colors.accent_wash } else { colors.surface })
+        .text_size(px(12.))
+        .text_color(if active { colors.accent_text } else { colors.text_primary })
+        .hover(|style| if active { style } else { style.bg(colors.surface_hover) })
         .child(SharedString::from(label))
 }
 
 fn section_title(colors: &ThemeColors, label: &str) -> Div {
     div()
-        .mt(px(3.0))
-        .text_size(px(11.0))
+        .mt(px(6.))
+        .text_size(px(13.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(colors.text_primary)
         .child(SharedString::from(label))
 }
@@ -4451,12 +4419,7 @@ fn sky_color(dimension: Dimension) -> Hsla {
 
 fn theme_colors(now: Instant, cx: &App) -> ThemeColors {
     let theme = cx.global::<ThemeState>();
-    lerp_theme_colors(
-        &LightColors::theme(),
-        &DarkColors::theme(),
-        theme.factor(now),
-        theme.accent,
-    )
+    theme.colors(now)
 }
 
 fn selection_material(alpha_mode: AlphaMode) -> Arc<Material> {

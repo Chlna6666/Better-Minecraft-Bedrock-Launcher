@@ -11,19 +11,11 @@ pub(crate) fn render(colors: &ThemeColors, size: Pixels, image: Option<Img>) -> 
     let Some(image) = image else {
         return placeholder(&colors, size).into_any_element();
     };
-    div()
-        .size(size)
-        .flex_none()
+    image.size(size).flex_none()
         .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .overflow_hidden()
-        .bg(colors.surface)
-        .child(
-            image
-                .size_full()
-                .object_fit(ObjectFit::Contain)
-                .with_loading(move || placeholder(&colors, size).into_any_element())
-                .with_fallback(move || placeholder(&colors, size).into_any_element()),
-        )
+        .object_fit(ObjectFit::Contain)
+        .with_loading(move || placeholder(&colors, size).into_any_element())
+        .with_fallback(move || placeholder(&colors, size).into_any_element())
         .into_any_element()
 }
 

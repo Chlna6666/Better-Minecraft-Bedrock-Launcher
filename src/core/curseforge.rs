@@ -1,8 +1,9 @@
 mod cache;
+pub(crate) mod export;
 pub mod install;
 pub mod queries;
 
-use crate::config::settings::read;
+use crate::config::settings::{CurseForgeSource, read};
 use reqwest::Client;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 // Bedrock Game ID (CurseForge).
-const GAME_ID: &str = "78022";
+const GAME_ID: i32 = 78022;
 const CURSEFORGE_OFFICIAL_BASE: &str = "https://api.curseforge.com";
 const CURSEFORGE_MIRROR_BASE: &str = "https://mod.mcimirror.top/curseforge";
 
@@ -32,53 +33,62 @@ pub struct CurseForgeClient {
     base_v2: String,
     mirror_failover: bool,
     api_key: String,
-    custom_endpoint: bool,
+    api_origin: url::Origin,
 }
 
 impl CurseForgeClient {
     pub fn new() -> Result<Self, String> {
-        let client = build_http_client()?.clone();
-        let (base_v1, base_v2, mirror_failover) = build_base_urls()?;
-        let auth_config = read()
-            .map_err(|error| format!("读取 CurseForge API Key 配置失败：{error}"))?;
-        let api_key = auth_config.launcher.download.curseforge_api_key;
-        let custom_endpoint = auth_config.launcher.download.curseforge_api_source == "custom";
+        // Read the source, endpoint and credential atomically. An edit must
+        // never pair a new personal key with a previously selected host.
+        let config = read().map_err(|error| format!("读取 CurseForge 配置失败：{error}"))?;
+        let download = config.launcher.download;
+        Self::from_source(
+            download.curseforge_api_source,
+            &download.curseforge_api_base,
+            download.curseforge_api_key,
+        )
+    }
+
+    fn from_source(
+        source: CurseForgeSource,
+        custom_base: &str,
+        api_key: String,
+    ) -> Result<Self, String> {
+        let (base_v1, base_v2) = resolve_base_urls(source, custom_base, &api_key)?;
+        let api_origin = Url::parse(&base_v1).map_err(|e| e.to_string())?.origin();
         Ok(Self {
-            client,
+            client: build_http_client()?.clone(),
             base_v1,
             base_v2,
-            mirror_failover,
+            mirror_failover: source == CurseForgeSource::Auto && api_key.trim().is_empty(),
             api_key,
-            custom_endpoint,
+            api_origin,
         })
     }
 
     fn credential_for(&self, url: &Url) -> Option<&str> {
-        // Never send a personally supplied API key to third-party mirrors.
-        // A custom HTTPS endpoint is explicitly chosen by the user.
         if url.scheme() != "https" {
             return None;
         }
-        let host = url.host_str()?;
-        if host == "api.curseforge.com" {
-            return Some(if self.api_key.trim().is_empty() {
-                API_KEY
-            } else {
-                self.api_key.trim()
-            });
-        }
-        if self.custom_endpoint && !self.api_key.trim().is_empty() {
-            return Some(self.api_key.trim());
-        }
+        let host = url.host_str()?.trim_end_matches('.');
+        // An explicit custom URL may itself point at MCIM. Never forward
+        // either a personal key or a custom credential to that mirror.
         if host == "mod.mcimirror.top" {
             return Some(API_KEY);
         }
-        None
+        if host == "mcimirror.top" || host.ends_with(".mcimirror.top") {
+            return None;
+        }
+        let personal = self.api_key.trim();
+        if !personal.is_empty() && url.origin() == self.api_origin {
+            return Some(personal);
+        }
+        // Includes the keyless automatic mirror's official fallback.
+        (host == "api.curseforge.com").then_some(API_KEY)
     }
 
-    // Mirror selection is an automatic two-source policy: preserve the selected
-    // mirror while it is healthy, and try the official API only for mirror errors.
-    // Explicit official/custom sources never silently contact another host.
+    // Only keyless Auto may fall back to the official API. Explicit
+    // official, mirror-only and custom choices never switch hosts.
     async fn get<T>(&self, url: Url) -> Result<T, String>
     where
         T: DeserializeOwned + Send + 'static,
@@ -332,7 +342,7 @@ impl CurseForgeClient {
     pub async fn fetch_categories(&self) -> Result<Vec<Category>, String> {
         let mut url =
             Url::parse(&format!("{}/categories", self.base_v1)).map_err(|e| e.to_string())?;
-        url.query_pairs_mut().append_pair("gameId", GAME_ID);
+        url.query_pairs_mut().append_pair("gameId", &GAME_ID.to_string());
         let response = self.get::<GetCategoriesResponse>(url).await?;
         Ok(response.data)
     }
@@ -525,6 +535,18 @@ fn build_http_client() -> Result<&'static Client, String> {
     CLIENT
         .get_or_init(|| {
             Client::builder()
+                // x-api-key is a custom header. Do not let a redirect carry it
+                // to a different host, port or insecure transport.
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    let same_origin = attempt.previous().first().is_some_and(|first| {
+                        first.origin() == attempt.url().origin()
+                    });
+                    if same_origin && attempt.previous().len() < 10 {
+                        attempt.follow()
+                    } else {
+                        attempt.stop()
+                    }
+                }))
                 .timeout(Duration::from_secs(20))
                 .build()
                 .map_err(|error| error.to_string())
@@ -596,33 +618,13 @@ fn mirror_mark_healthy() {
     }
 }
 
-// Resolve at client construction rather than pinning the first launch setting for
-// the process lifetime. HTTP connection pooling remains shared by build_http_client().
-fn build_base_urls() -> Result<(String, String, bool), String> {
-    let (source, custom_base) = read()
-        .ok()
-        .map(|config| (
-            config.launcher.download.curseforge_api_source,
-            config.launcher.download.curseforge_api_base,
-        ))
-        .unwrap_or_default();
-    let (v1, v2) = resolve_base_urls(&source, &custom_base)?;
-    Ok((v1, v2, mirror_fallback_enabled(&source)))
-}
-
-// Explicit custom URLs never inherit the mirror's automatic fallback policy,
-// even when the supplied URL happens to equal the bundled mirror URL.
-fn mirror_fallback_enabled(source: &str) -> bool {
-    !matches!(
-        source.trim().to_ascii_lowercase().as_str(),
-        "custom" | "official"
-    )
-}
-
-fn resolve_base_urls(source: &str, custom_base: &str) -> Result<(String, String), String> {
-    let base = match source.trim().to_ascii_lowercase().as_str() {
-        "official" => CURSEFORGE_OFFICIAL_BASE,
-        "custom" => {
+fn resolve_base_urls(
+    source: CurseForgeSource,
+    custom_base: &str,
+    key: &str,
+) -> Result<(String, String), String> {
+    let base = match source {
+        CurseForgeSource::Custom => {
             let base = custom_base.trim().trim_end_matches('/');
             let parsed = Url::parse(base)
                 .map_err(|_| "CurseForge 自定义 API 源必须是有效的 HTTP(S) 地址".to_string())?;
@@ -637,6 +639,7 @@ fn resolve_base_urls(source: &str, custom_base: &str) -> Result<(String, String)
             }
             base
         }
+        _ if source.uses_official(!key.trim().is_empty()) => CURSEFORGE_OFFICIAL_BASE,
         _ => CURSEFORGE_MIRROR_BASE,
     };
     Ok((format!("{base}/v1"), format!("{base}/v2")))
@@ -646,7 +649,7 @@ fn resolve_base_urls(source: &str, custom_base: &str) -> Result<(String, String)
 mod api_source_tests {
     use super::{
         CURSEFORGE_MIRROR_BASE, CURSEFORGE_OFFICIAL_BASE,
-        official_fallback_url, mirror_fallback_enabled, resolve_base_urls,
+        CurseForgeClient, CurseForgeSource, official_fallback_url, resolve_base_urls,
         should_fallback_status, should_open_mirror_circuit,
     };
     use reqwest::StatusCode;
@@ -655,15 +658,15 @@ mod api_source_tests {
     #[test]
     fn custom_source_keeps_its_prefix_and_trims_trailing_slash() {
         assert_eq!(
-            resolve_base_urls("custom", " https://example.com/cf/ ").unwrap(),
+            resolve_base_urls(CurseForgeSource::Custom, " https://example.com/cf/ ", "").unwrap(),
             ("https://example.com/cf/v1".to_string(), "https://example.com/cf/v2".to_string()),
         );
         assert_eq!(
-            resolve_base_urls("official", "https://ignored.example").unwrap().0,
+            resolve_base_urls(CurseForgeSource::Official, "https://ignored.example", "").unwrap().0,
             "https://api.curseforge.com/v1"
         );
         assert_eq!(
-            resolve_base_urls("mirror", "").unwrap().0,
+            resolve_base_urls(CurseForgeSource::MirrorOnly, "", "").unwrap().0,
             format!("{CURSEFORGE_MIRROR_BASE}/v1")
         );
     }
@@ -703,12 +706,51 @@ mod api_source_tests {
     }
 
     #[test]
-    fn explicit_custom_and_official_sources_never_use_mirror_fallback() {
-        assert!(mirror_fallback_enabled("mirror"));
-        assert!(mirror_fallback_enabled(""));
-        assert!(!mirror_fallback_enabled("official"));
-        assert!(!mirror_fallback_enabled("custom"));
-        assert!(!mirror_fallback_enabled(" CUSTOM "));
+    fn automatic_route_follows_key_edits_and_legacy_defaults() {
+        for raw in ["auto", "mirror", ""] {
+            let source = CurseForgeSource::from(raw.to_owned());
+            for key in ["", " \t ", "  synthetic-key  ", ""] {
+                let client = CurseForgeClient::from_source(source, "", key.into()).unwrap();
+                let keyless = key.trim().is_empty();
+                let base = if keyless {
+                    CURSEFORGE_MIRROR_BASE
+                } else {
+                    CURSEFORGE_OFFICIAL_BASE
+                };
+                assert_eq!(client.base_v1, format!("{base}/v1"));
+                assert_eq!(client.base_v2, format!("{base}/v2"));
+                let url = Url::parse(&format!("{}/categories", client.base_v1)).unwrap();
+                assert_eq!(client.official_fallback_url(&url).is_some(), keyless);
+                assert_eq!(client.credential_for(&url) == Some("synthetic-key"), !keyless);
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_sources_stay_pinned_and_protect_personal_keys() {
+        for (source, base) in [
+            (CurseForgeSource::Official, CURSEFORGE_OFFICIAL_BASE),
+            (CurseForgeSource::MirrorOnly, CURSEFORGE_MIRROR_BASE),
+            (CurseForgeSource::Custom, CURSEFORGE_MIRROR_BASE),
+            (CurseForgeSource::Custom, "https://mod.mcimirror.top./custom"),
+            (CurseForgeSource::Custom, "https://example.org/prefix"),
+            (CurseForgeSource::Custom, "http://example.org/prefix"),
+        ] {
+            for key in ["", "synthetic-key", ""] {
+                let client = CurseForgeClient::from_source(source, base, key.into()).unwrap();
+                assert_eq!(client.base_v1, format!("{base}/v1"));
+                assert!(!client.mirror_failover);
+                let url = Url::parse(&client.base_v1).unwrap();
+                let allowed = matches!(base, CURSEFORGE_OFFICIAL_BASE | "https://example.org/prefix");
+                assert_eq!(
+                    client.credential_for(&url) == Some("synthetic-key"),
+                    allowed && !key.is_empty()
+                );
+                for other in ["https://other.example", "https://example.org:444", "http://example.org"] {
+                    assert!(client.credential_for(&Url::parse(other).unwrap()).is_none());
+                }
+            }
+        }
     }
 
     #[test]
@@ -744,7 +786,7 @@ mod api_source_tests {
     #[test]
     fn custom_source_rejects_invalid_or_ambiguous_base_urls() {
         for bad in ["", "file:///etc/passwd", "https://a.test/?key=x", "https://a.test/#x", "https://user:pass@a.test", "not a url"] {
-            assert!(resolve_base_urls("custom", bad).is_err(), "{bad}");
+            assert!(resolve_base_urls(CurseForgeSource::Custom, bad, "").is_err(), "{bad}");
         }
     }
 }
@@ -787,9 +829,75 @@ pub struct CurseForgeMod {
     #[serde(default)]
     pub categories: Vec<Category>,
 
+    #[serde(default)]
+    latest_files_indexes: Option<Vec<ProjectVersionIndex>>,
+    #[serde(default)]
+    latest_files: Option<Vec<ProjectVersionFile>>,
+
     pub class_id: Option<i32>,
     pub date_modified: String,
     pub date_created: String,
+}
+
+impl CurseForgeMod {
+    /// For an exact project lookup, use the game-version metadata already in
+    /// the one project response instead of issuing a second catalog request.
+    pub(crate) fn matches_bedrock_catalog(
+        &self,
+        class_id: Option<i32>,
+        category_id: Option<i32>,
+        game_version: &str,
+    ) -> bool {
+        self.game_id == GAME_ID
+            && class_id.is_none_or(|id| self.class_id == Some(id))
+            && category_id.is_none_or(|id| self.categories.iter().any(|category| category.id == id))
+            && (game_version.is_empty()
+                || game_version.eq_ignore_ascii_case("all")
+                || self.latest_files_indexes.iter().flatten().any(|index| index.game_version.eq_ignore_ascii_case(game_version))
+                || self.latest_files.iter().flatten().any(|file| file.game_versions.iter()
+                    .any(|version| version.eq_ignore_ascii_case(game_version))))
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ProjectVersionIndex {
+    game_version: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ProjectVersionFile {
+    #[serde(default)]
+    game_versions: Vec<String>,
+}
+
+#[cfg(test)]
+mod project_lookup_tests {
+    use super::CurseForgeMod;
+    use serde_json::json;
+
+    fn project(game_id: i32) -> CurseForgeMod {
+        serde_json::from_value(json!({
+            "id": 42, "gameId": game_id, "name": "Example", "slug": "example",
+            "downloadCount": 0, "classId": 123, "dateModified": "2026-12-13",
+            "dateCreated": "2026-12-12", "categories": [{ "id": 456, "name": "Maps", "slug": "maps" }],
+            "latestFilesIndexes": [{ "gameVersion": "1.26.60" }],
+            "latestFiles": [{ "gameVersions": ["1.26.70"] }],
+        })).unwrap()
+    }
+
+    #[::core::prelude::v1::test]
+    fn exact_lookup_never_admits_java_and_respects_filters() {
+        let bedrock = project(super::GAME_ID);
+        assert!(bedrock.matches_bedrock_catalog(None, None, ""));
+        assert!(bedrock.matches_bedrock_catalog(Some(123), Some(456), "1.26.60"));
+        assert!(bedrock.matches_bedrock_catalog(Some(123), Some(456), "1.26.70"));
+        assert!(!bedrock.matches_bedrock_catalog(Some(456), Some(456), ""));
+        assert!(!bedrock.matches_bedrock_catalog(Some(123), Some(457), ""));
+        assert!(!bedrock.matches_bedrock_catalog(None, None, "1.25.00"));
+        assert!(!project(432).matches_bedrock_catalog(None, None, ""));
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

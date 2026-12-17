@@ -1,16 +1,16 @@
 use super::layout::{
-    IDE_DIVIDER_WIDTH, IDE_LEFT_DOCK_WIDTH, IDE_LEFT_STRIPE_WIDTH, IDE_SPLITTER_WIDTH,
+    IDE_ACTIVITY_WIDTH, IDE_DIVIDER_WIDTH, IDE_LEFT_DOCK_WIDTH, IDE_SPLITTER_WIDTH,
     IDE_STATUS_BAR_HEIGHT, IDE_TOP_BAR_HEIGHT,
 };
 use bedrock_map_render::{ChunkPos, Dimension};
 use gpui::SharedString;
 use std::sync::Arc;
 
-pub const RIGHT_PANEL_DEFAULT_WIDTH: f32 = 420.0;
+pub const RIGHT_PANEL_DEFAULT_WIDTH: f32 = 344.0;
 pub const RIGHT_PANEL_MIN_WIDTH: f32 = 300.0;
-pub const BOTTOM_PANEL_DEFAULT_HEIGHT: f32 = 260.0;
+pub const BOTTOM_PANEL_DEFAULT_HEIGHT: f32 = 208.0;
 pub const BOTTOM_PANEL_MIN_HEIGHT: f32 = 170.0;
-pub const MIN_CENTER_WIDTH: f32 = 360.0;
+pub const MIN_CENTER_WIDTH: f32 = 340.0;
 pub const MIN_CENTER_HEIGHT: f32 = 240.0;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -26,6 +26,7 @@ pub enum MapViewerBottomTab {
     Details,
     Diagnostics,
     History,
+    Tasks,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -47,6 +48,18 @@ impl MapViewerRightPanel {
             Self::Generator | Self::ImageGenerator | Self::MapImage
         )
     }
+}
+
+/// A user can be in exactly one document workspace. Inspectors and utilities
+/// are not workspaces and must not select extra navigation destinations.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Workspace {
+    #[default]
+    Map,
+    Players,
+    Model,
+    Pixels,
+    MapArt,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -75,6 +88,7 @@ pub struct DockDragState {
 
 #[derive(Clone, Debug)]
 pub struct MapViewerUiState {
+    pub(super) parameters_hidden: bool,
     pub left_panel_open: bool,
     pub right_panel_open: bool,
     pub bottom_panel_open: bool,
@@ -94,6 +108,7 @@ pub struct MapViewerUiState {
 impl Default for MapViewerUiState {
     fn default() -> Self {
         Self {
+            parameters_hidden: false,
             left_panel_open: true,
             right_panel_open: false,
             bottom_panel_open: false,
@@ -114,21 +129,51 @@ impl Default for MapViewerUiState {
 impl MapViewerUiState {
     pub fn clamp_sizes(&mut self, viewport_width: f32, viewport_height: f32) {
         self.right_panel_width = clamp_right_panel_width(self.right_panel_width, viewport_width);
-        if self.left_panel_open
-            && self.right_panel_open
-            && viewport_width
-                < IDE_LEFT_STRIPE_WIDTH
-                    + IDE_DIVIDER_WIDTH
-                    + IDE_LEFT_DOCK_WIDTH
-                    + IDE_DIVIDER_WIDTH
-                    + IDE_SPLITTER_WIDTH
-                    + self.right_panel_width
-                    + MIN_CENTER_WIDTH
-        {
-            self.left_panel_open = false;
+        // Keep the selected player and both panes when resizing. Narrow the
+        // inspector before touching the list; neither pane owns navigation.
+        if self.player_dock_visible() && self.right_panel_open {
+            let remaining = viewport_width - IDE_ACTIVITY_WIDTH - IDE_LEFT_DOCK_WIDTH - IDE_DIVIDER_WIDTH
+                - IDE_SPLITTER_WIDTH - MIN_CENTER_WIDTH;
+            self.right_panel_width = self.right_panel_width.min(remaining.max(RIGHT_PANEL_MIN_WIDTH));
         }
         self.bottom_panel_height =
             clamp_bottom_panel_height(self.bottom_panel_height, viewport_height);
+    }
+
+    pub(super) fn workspace(&self) -> Workspace {
+        if self.right_panel_open {
+            match self.active_right_panel {
+                MapViewerRightPanel::Generator => return Workspace::Model,
+                MapViewerRightPanel::ImageGenerator => return Workspace::Pixels,
+                MapViewerRightPanel::MapImage => return Workspace::MapArt,
+                _ => {}
+            }
+        }
+        if self.left_panel_open && self.active_left_panel == MapViewerLeftPanel::Players {
+            Workspace::Players
+        } else {
+            Workspace::Map
+        }
+    }
+
+    pub fn player_dock_visible(&self) -> bool {
+        self.workspace() == Workspace::Players
+    }
+
+    /// A narrow workspace can still be a player editor without showing both
+    /// docks at once. Rendering and canvas hit testing must agree on this.
+    pub fn player_list_visible(&self, width: f32) -> bool {
+        self.player_dock_visible() && (!self.right_panel_open || self.player_panes_fit(width))
+    }
+
+    pub fn player_panes_fit(&self, width: f32) -> bool {
+        width >= IDE_ACTIVITY_WIDTH + IDE_LEFT_DOCK_WIDTH + IDE_DIVIDER_WIDTH
+            + IDE_SPLITTER_WIDTH + self.right_panel_width + MIN_CENTER_WIDTH
+    }
+
+    pub fn tools_inspector_visible(&self) -> bool {
+        self.left_panel_open && self.active_left_panel == MapViewerLeftPanel::Tools
+            && !self.right_panel_open
     }
 
     pub fn set_right_panel_open(&mut self, open: bool) {
@@ -207,11 +252,7 @@ pub struct DbTreeState {
 }
 
 pub fn clamp_right_panel_width(width: f32, viewport_width: f32) -> f32 {
-    let available_width = viewport_width
-        - IDE_LEFT_STRIPE_WIDTH
-        - IDE_DIVIDER_WIDTH
-        - IDE_SPLITTER_WIDTH
-        - MIN_CENTER_WIDTH;
+    let available_width = viewport_width - IDE_ACTIVITY_WIDTH - IDE_SPLITTER_WIDTH - MIN_CENTER_WIDTH;
     let max_width = (viewport_width * 0.45)
         .min(available_width)
         .max(RIGHT_PANEL_MIN_WIDTH);
@@ -285,21 +326,57 @@ mod tests {
     }
 
     #[test]
-    fn narrow_window_collapses_left_dock_when_right_dock_opens() {
+    fn narrow_window_preserves_player_navigation_and_reserves_the_grid() {
         let mut state = MapViewerUiState {
             left_panel_open: true,
             right_panel_open: true,
             ..MapViewerUiState::default()
         };
 
+        state.active_left_panel = MapViewerLeftPanel::Players;
         state.clamp_sizes(920.0, 720.0);
 
-        assert!(!state.left_panel_open);
-        let reserved = IDE_LEFT_STRIPE_WIDTH
-            + IDE_DIVIDER_WIDTH
-            + IDE_SPLITTER_WIDTH
-            + state.right_panel_width;
+        assert!(state.left_panel_open);
+        let reserved = IDE_ACTIVITY_WIDTH + IDE_LEFT_DOCK_WIDTH + IDE_DIVIDER_WIDTH + IDE_SPLITTER_WIDTH + state.right_panel_width;
         assert!(920.0 - reserved >= MIN_CENTER_WIDTH);
+    }
+
+    #[test]
+    fn player_roster_yields_to_the_inspector_without_changing_documents() {
+        let mut state = MapViewerUiState {
+            active_left_panel: MapViewerLeftPanel::Players,
+            active_right_panel: MapViewerRightPanel::Player,
+            left_panel_open: true,
+            right_panel_open: true,
+            ..Default::default()
+        };
+        state.clamp_sizes(789., 526.);
+        assert!(state.player_dock_visible());
+        assert!(!state.player_list_visible(789.));
+        assert!(state.player_list_visible(1053.));
+        state.set_right_panel_open(false);
+        assert!(state.player_list_visible(789.));
+        assert_eq!(state.workspace(), Workspace::Players);
+    }
+
+    #[test]
+    fn changing_tools_never_keeps_the_player_column_in_a_converter() {
+        let mut state = MapViewerUiState {
+            active_left_panel: MapViewerLeftPanel::Players,
+            active_right_panel: MapViewerRightPanel::Player,
+            right_panel_open: true,
+            ..Default::default()
+        };
+        for (tool, expected) in [
+            (MapViewerRightPanel::Generator, Workspace::Model),
+            (MapViewerRightPanel::ImageGenerator, Workspace::Pixels),
+            (MapViewerRightPanel::MapImage, Workspace::MapArt),
+        ] {
+            state.active_right_panel = tool;
+            assert_eq!(state.workspace(), expected);
+            assert!(!state.player_dock_visible());
+            assert!(!state.tools_inspector_visible());
+        }
     }
 
     #[test]

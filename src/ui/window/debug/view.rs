@@ -1292,14 +1292,9 @@ impl Render for DebugView {
         };
 
         let theme_state = cx.global::<ThemeState>();
-        let colors = crate::ui::theme::lerp_theme_colors(
-            &crate::ui::theme::LightColors::theme(),
-            &crate::ui::theme::DarkColors::theme(),
-            theme_k,
-            theme_state.accent,
-        );
+        let colors = crate::ui::theme::ThemeColors::new(theme_k, theme_state.accent);
         let bg = colors.bg;
-        let card = colors.settings_card_bg;
+        let card = colors.surface;
         let border = colors.border;
         let text = colors.text_primary;
         let muted = colors.text_muted;

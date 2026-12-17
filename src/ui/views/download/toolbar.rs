@@ -1,4 +1,3 @@
-use crate::ui::animation::{apple_spring, settled_animation};
 use crate::ui::components::button::IconButton;
 use crate::ui::components::dropdown::{Dropdown, DropdownOption};
 use crate::ui::components::icon::themed_icon;
@@ -6,367 +5,266 @@ use crate::ui::components::input::Input;
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
 use crate::ui::views::download::state::{
-    DownloadChannelFilter, DownloadLoaderFilter, DownloadPageState, DownloadTab,
+    DownloadChannelFilter, DownloadLoaderFilter, DownloadPageState, DownloadTab, ResourceViewMode,
 };
-use gpui::AnimationExt as _;
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
-const CONTROL_HEIGHT: f32 = 38.0;
-const CONTROL_GAP: f32 = 12.0;
-const SEARCH_WIDTH: f32 = 160.0;
-const PRIMARY_FILTER_WIDTH: f32 = 132.0;
-const SECONDARY_FILTER_WIDTH: f32 = 112.0;
-const RESOURCE_VERSION_WIDTH: f32 = 148.0;
-const RESOURCE_SORT_WIDTH: f32 = 112.0;
-// Reserve the widest control group (Game) for every tab so the wrap
-// breakpoint depends on window width, not on the selected page.
-const TOOLBAR_CONTROLS_MIN_WIDTH: f32 =
-    SEARCH_WIDTH + PRIMARY_FILTER_WIDTH + SECONDARY_FILTER_WIDTH
-        + 2.0 * CONTROL_HEIGHT + 4.0 * CONTROL_GAP;
-const TAB_INSET: f32 = 3.0;
-const TAB_GAP: f32 = 4.0;
-const TAB_HEIGHT: f32 = CONTROL_HEIGHT - 2.0 * (TAB_INSET + 1.0);
+pub(super) const CONTROL_HEIGHT: f32 = 36.;
+const CONTROL_GAP: f32 = 9.;
+const STACK_SEARCH_WIDTH: f32 = 560.;
+const INLINE_TOGGLE_WIDTH: f32 = 540.;
 
-pub(super) fn render_toolbar(colors: &ThemeColors, state: &DownloadPageState, i18n: &I18n) -> Div {
-    let search = div()
-        .relative()
-        .w(px(SEARCH_WIDTH))
-        .flex_none()
-        .h(px(CONTROL_HEIGHT))
-        .child(render_toolbar_search(colors, state, i18n));
+fn search_width(viewport_width: Pixels) -> Pixels {
+    px((viewport_width / px(1.) * 0.23).clamp(164., 276.).round())
+}
+
+const RESOURCE_VERSION_WIDTH: f32 = 126.;
+const RESOURCE_SORT_WIDTH: f32 = 132.;
+
+pub(super) fn render_toolbar(
+    colors: &ThemeColors,
+    state: &DownloadPageState,
+    i18n: &I18n,
+    viewport_width: Pixels,
+    cx: &App,
+) -> Div {
+    let stack_search = viewport_width <= px(STACK_SEARCH_WIDTH);
+    let view_in_heading = viewport_width > px(INLINE_TOGGLE_WIDTH);
+    let search = render_toolbar_search(colors, state, cx)
+        .when(stack_search, |search| search.w_full())
+        .when(!stack_search, |search| search.w(search_width(viewport_width)));
     #[cfg(test)]
     let search = search.child(tests::observe_geometry(true));
 
-    div()
+    v_stack()
         .relative()
         .w_full()
         .flex_none()
-        .px(px(20.))
-        .py(px(8.))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(CONTROL_GAP))
-        .child(render_tabs(colors, state, i18n))
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .gap(px(CONTROL_GAP))
-                .min_w(px(TOOLBAR_CONTROLS_MIN_WIDTH))
-                .child(search)
-                .child(render_toolbar_controls(colors, state, i18n)),
-        )
-        .child(crate::ui::onboarding::anchor::observe(
-            crate::ui::onboarding::state::OnboardingAnchor::DownloadToolbar,
+        .px(crate::ui::components::tabs::section_content_inset(viewport_width))
+        .gap(px(8.))
+        .child(render_tabs(colors, state, view_in_heading))
+        .child(render_toolbar_controls(
+            colors, state, i18n, search, view_in_heading,
         ))
+        .when(cfg!(test), |toolbar| { #[cfg(test)] let toolbar = toolbar.child(tests::observe_shell_bounds("toolbar")); toolbar })
+}
+
+fn search_placeholder(tab: DownloadTab) -> SharedString {
+    match tab {
+        DownloadTab::Game => t!("DownloadPage.search_game"),
+        DownloadTab::ResourcePack => t!("DownloadPage.search_resource"),
+        DownloadTab::Mod => t!("DownloadPage.search_mods"),
+        DownloadTab::Plugin => t!("DownloadPage.search_plugins"),
+    }
 }
 
 fn render_toolbar_search(
     colors: &ThemeColors,
     state: &DownloadPageState,
-    _i18n: &I18n,
-) -> AnyElement {
-    let placeholder = match state.tab {
-        DownloadTab::Game => t!("DownloadPage.search_game"),
-        DownloadTab::ResourcePack => t!("DownloadPage.search_resource"),
-        DownloadTab::Mod => t!("DownloadPage.search_mods"),
-        DownloadTab::Plugin => t!("DownloadPage.search_plugins"),
-    };
-
-    let shell_background = Hsla {
-        a: 0.84,
-        ..colors.settings_field_bg
-    };
-    let shell_border = Hsla {
-        a: 0.24,
-        ..colors.border
-    };
-
-    if let Some(input_state) = state.search_input.as_ref() {
-        div()
-            .id("download-search-input-wrapper")
-            .w_full()
-            .h(px(CONTROL_HEIGHT))
-            .flex()
-            .items_center()
+    cx: &App,
+) -> Stateful<Div> {
+    let search = h_stack()
+        .id("catalog-search")
+        .relative()
+        .flex_none()
+        .min_w(px(0.))
+        .h(px(CONTROL_HEIGHT))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.canvas_field)
+        .items_center()
+        .px(px(11.))
+        .gap(px(7.))
+        .child(themed_icon(
+            lucide_gpui::icon!(search),
+            16.,
+            colors.text_secondary,
+        ));
+    if let Some(input) = state.search_input.as_ref() {
+        let focus = input.read(cx).focus_handle(cx);
+        let ring = colors.accent_text;
+        search
+            .track_focus(&focus)
+            .focus(move |st| {
+                st.border_color(ring).shadow(vec![BoxShadow {
+                    color: ring,
+                    blur_radius: px(0.),
+                    spread_radius: px(1.),
+                    offset: point(px(0.), px(0.)),
+                }])
+            })
             .child(
-                Input::new(input_state)
+                Input::new(input)
+                    .appearance(false)
+                    .bordered(false)
+                    .focus_bordered(false)
                     .cleanable(true)
-                    .prefix(themed_icon(
-                        lucide_gpui::icon!(search),
-                        16.0,
-                        colors.text_secondary,
-                    ))
                     .flex_1()
                     .min_w(px(0.))
-                    .h(px(CONTROL_HEIGHT))
-                    .with_size(crate::ui::components::input::InputSize::Medium),
+                    .h_full()
+                    .with_size(crate::ui::components::input::InputSize::Small),
             )
-            .into_any_element()
     } else {
-        div()
-            .id("download-search-placeholder-wrapper")
-            .w_full()
-            .h(px(CONTROL_HEIGHT))
-            .px(px(8.))
-            .rounded(px(crate::ui::theme::tokens::radius::MD))
-            .bg(shell_background)
-            .border_1()
-            .border_color(shell_border)
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(themed_icon(
-                lucide_gpui::icon!(search),
-                16.0,
-                colors.text_secondary,
-            ))
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(colors.text_muted)
-                    .child(placeholder),
-            )
-            .into_any_element()
+        search.child(
+            div()
+                .text_size(px(13.))
+                .text_color(colors.text_secondary)
+                .truncate()
+                .child(search_placeholder(state.tab)),
+        )
     }
 }
 
-fn render_tabs(colors: &ThemeColors, state: &DownloadPageState, i18n: &I18n) -> Div {
-    let active = state.tab;
-    let from = state.tab_anim_from;
-    let transition_seq = state.tab_anim_seq;
-
-    let item_width = |tab| match tab {
-        DownloadTab::Plugin if i18n.locale().code() == "ja-JP" => 93.0,
-        _ => 79.0,
-    };
-    let offset_before = |tab: DownloadTab| {
-        [
-            DownloadTab::Game,
-            DownloadTab::ResourcePack,
-            DownloadTab::Mod,
-            DownloadTab::Plugin,
-        ]
-        .into_iter()
-        .take(tab.index())
-        .map(|tab| item_width(tab) + TAB_GAP)
-        .sum::<f32>()
-    };
-    let from_x = offset_before(from);
-    let to_x = offset_before(active);
-
-    let tab = |id: &'static str,
-               icon_path: &'static str,
-               label: SharedString,
-               tab: DownloadTab,
-               active: DownloadTab| {
-        let is_active = tab == active;
-        let placeholder = match tab {
-            DownloadTab::Game => t!("DownloadPage.search_game"),
-            DownloadTab::ResourcePack => t!("DownloadPage.search_resource"),
-            DownloadTab::Mod => t!("DownloadPage.search_mods"),
-            DownloadTab::Plugin => t!("DownloadPage.search_plugins"),
-        };
-        let fg = if is_active {
-            colors.text_primary
-        } else {
-            Hsla {
-                a: 0.65,
-                ..colors.text_primary
-            }
-        };
-
-        div()
-            .id(id)
-            .w(px(item_width(tab)))
-            .h(px(TAB_HEIGHT))
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .cursor_pointer()
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(5.))
-            .child(svg().path(icon_path).size(px(16.)).text_color(fg))
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(if is_active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(fg)
-                    .child(label),
-            )
-            .hover(move |s| {
-                if is_active {
-                    s
-                } else {
-                    s.bg(Hsla {
-                        a: 0.08,
-                        ..colors.text_primary
-                    })
-                }
-            })
-            .active(|s| s.scale(0.96))
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.update_global(|s: &mut DownloadPageState, cx| {
-                    if s.tab != tab {
-                        s.tab_anim_from = s.tab;
-                        s.tab_anim_seq = s.tab_anim_seq.wrapping_add(1);
-                    }
-                    s.tab = tab;
-
-                    if let Some(ref search_input) = s.search_input {
-                        let _ = search_input.update(cx, |st, cx| {
-                            st.set_placeholder(placeholder.clone(), cx);
-                        });
-                    }
-
-                    match tab {
-                        DownloadTab::Game => {
-                            s.game_rows_scroll.set_offset(point(px(0.), px(0.)));
-                        }
-                        DownloadTab::ResourcePack => {
-                            s.curseforge_results_scroll
-                                .set_offset(point(px(0.), px(0.)));
-                            s.curseforge_sidebar_scroll
-                                .set_offset(point(px(0.), px(0.)));
-                        }
-                        DownloadTab::Mod => {}
-                        DownloadTab::Plugin => s.page_index = 0,
-                    }
-                });
-
-                // Never start I/O or invalidate a large catalog inside the pointer dispatch that
-                // starts the transition. Let the first visual frame land, then kick the work.
-                window.on_next_frame(move |_window, cx| match tab {
-                    DownloadTab::Game => {
-                        cx.update_global(|s: &mut DownloadPageState, _cx| {
-                            if !s.loaded && !s.loading {
-                                s.force_refresh_next = true;
-                            }
-                        });
-                    }
-                    DownloadTab::ResourcePack => {
-                        cx.update_global(|s: &mut DownloadPageState, _cx| {
-                            if !s.curseforge_loaded && !s.curseforge_loading {
-                                s.curseforge_invalidate_seq =
-                                    s.curseforge_invalidate_seq.wrapping_add(1);
-                            }
-                        });
-                    }
-                    DownloadTab::Mod => {
-                        super::ensure_levilamina_support_loaded(cx);
-                        let native_source = cx.read_global(|state: &DownloadPageState, _cx| {
-                            state.levilauncher_selected_loader == "native"
-                        });
-                        if native_source {
-                            super::ensure_native_mods_loaded(cx);
-                        } else {
-                            super::ensure_levilauncher_loaded(cx);
-                        }
-                    }
-                    DownloadTab::Plugin => super::plugins::load(cx, false),
-                });
-            })
-    };
-
-    // The indicator is laid out at its destination. Nova owns the temporary translation,
-    // so switching tabs no longer turns DownloadPageView into a per-frame layout/render target.
-    let indicator = div()
-        .absolute()
-        .left(px(to_x + TAB_INSET))
-        .top(px(TAB_INSET))
-        .w(px(item_width(active)))
-        .h(px(TAB_HEIGHT))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.20,
-            ..colors.accent
-        })
-        .bg(Hsla {
-            a: 0.14,
-            ..colors.accent
-        });
-    let offset =
-        if transition_seq != 0 && from != active && !crate::core::ui_prefs::reduced_motion() {
-            from_x - to_x
-        } else {
-            0.0
-        };
-    let indicator = if offset == 0.0 {
-        indicator
-            .with_visual_animation(
-                "download-tab-indicator",
-                settled_animation().with_translation(Point::default(), Point::default()),
-            )
-            .expect("indicator uses a visual translation")
-    } else {
-        let spring = apple_spring(0.30, 0.82);
-        indicator.with_animation_group(
-            "download-tab-indicator",
-            AnimationGroup::horizontal_edges(px(offset), px(0.0), spring, spring),
+fn render_tabs(c: &ThemeColors, state: &DownloadPageState, view_in_heading: bool) -> Div {
+    use crate::ui::components::tabs::{TabItem, Tabs};
+    use DownloadTab::*;
+    let items = [
+        (Game, t!("DownloadPage.tab_game")),
+        (ResourcePack, "CurseForge".into()),
+        (Mod, t!("DownloadPage.tab_mods")),
+        (Plugin, t!("DownloadPage.tab_plugins")),
+    ]
+    .into_iter()
+    .map(|(tab, label)| {
+        TabItem::new(
+            format!("catalog-{}", tab.index()),
+            label,
+            state.tab == tab,
+            move |w, cx| select_tab(tab, w, cx),
         )
-    };
-
-    div()
+        .guide_target(match tab {
+            Game => Some(crate::ui::onboarding::targets::Target::GameCatalog),
+            Mod => Some(crate::ui::onboarding::targets::Target::ModCatalog),
+            _ => None,
+        })
+    })
+    .collect();
+    h_stack()
         .relative()
+        .w_full()
         .flex_none()
-        .h(px(CONTROL_HEIGHT))
-        .flex()
-        .items_center()
-        .bg(Hsla {
-            a: if colors.bg.l < 0.5 { 0.65 } else { 0.85 },
-            ..colors.settings_card_bg
+        .min_h(px(44.))
+        .child(
+            Tabs::new("catalog-tabs", &c.system_actions(), items)
+                .section_tabs()
+                .section_spacing(px(24.), px(44.))
+                .interruptible_indicator(),
+        )
+        .when(view_in_heading && state.tab != DownloadTab::Game, |heading| {
+            heading.child(div().absolute().right_0().top(px(5.)).child(view_toggle(c, state)))
         })
-        .p(px(TAB_INSET))
-        .gap(px(TAB_GAP))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.08,
-            ..colors.border
-        })
-        .child(indicator)
-        .child(tab(
-            "download-tab-game",
-            lucide_gpui::icon!(box),
-            t!("DownloadPage.tab_game"),
-            DownloadTab::Game,
-            active,
-        ))
-        .child(tab(
-            "download-tab-resource",
-            lucide_gpui::icon!(package),
-            t!("DownloadPage.tab_resource"),
-            DownloadTab::ResourcePack,
-            active,
-        ))
-        .child(tab(
-            "download-tab-mod",
-            lucide_gpui::icon!(layers),
-            t!("DownloadPage.tab_mods"),
-            DownloadTab::Mod,
-            active,
-        ))
-        .child(tab(
-            "download-tab-plugin",
-            lucide_gpui::icon!(plug),
-            t!("DownloadPage.tab_plugins"),
-            DownloadTab::Plugin,
-            active,
-        ))
-        .child(crate::ui::onboarding::anchor::observe(
-            crate::ui::onboarding::state::OnboardingAnchor::DownloadTabs,
-        ))
+        .when(cfg!(test), |toolbar| { #[cfg(test)] let toolbar = toolbar.child(tests::observe_shell_bounds("tabs")); toolbar })
 }
 
-fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18n: &I18n) -> Div {
+pub(crate) fn select_tab(tab: DownloadTab, window: &mut Window, cx: &mut App) {
+    let placeholder = search_placeholder(tab);
+    if cx.global::<DownloadPageState>().tab == tab {
+        return;
+    }
+    super::page_jump::reset(cx);
+    let draft = {
+        let s = cx.global::<DownloadPageState>();
+        s.search_input
+            .as_ref()
+            .map_or_else(|| s.search_query.clone(), |input| input.read(cx).value())
+    };
+    let revision = cx.update_global(|s: &mut DownloadPageState, cx| {
+        s.tab_switch_revision = s.tab_switch_revision.wrapping_add(1);
+        s.tab_fade_started_at = Some(crate::ui::animation::tab_fade_anchor(
+            s.tab_fade_started_at, std::time::Instant::now(),
+        ));
+        switch_search(s, tab, draft);
+        s.page_turns = [None; 4];
+        if let Some(ref search_input) = s.search_input {
+            let query = s.search_query.clone();
+            let _ = search_input.update(cx, |st, cx| {
+                st.set_placeholder(placeholder.clone(), cx);
+                st.set_text(query.clone(), cx);
+            });
+        }
+        s.tab_switch_revision
+    });
+
+    // Ignore scheduled work from any tap superseded before the next frame.
+    window.on_next_frame(move |_window, cx| {
+        let state = cx.global::<DownloadPageState>();
+        if state.tab != tab || state.tab_switch_revision != revision {
+            return;
+        }
+        match tab {
+            DownloadTab::Game => {
+                cx.update_global(|s: &mut DownloadPageState, _cx| {
+                    if !s.loaded && !s.loading {
+                        s.force_refresh_next = true;
+                    }
+                });
+            }
+            DownloadTab::ResourcePack => {
+                cx.update_global(|s: &mut DownloadPageState, _cx| {
+                    if !s.curseforge_loaded && !s.curseforge_loading {
+                        s.curseforge_invalidate_seq = s.curseforge_invalidate_seq.wrapping_add(1);
+                    }
+                });
+                super::curseforge::ensure_results_loaded(cx);
+            }
+            DownloadTab::Mod => {
+                super::ensure_levilamina_support_loaded(cx);
+                let native_source = cx.read_global(|state: &DownloadPageState, _cx| {
+                    state.levilauncher_selected_loader == "native"
+                });
+                if native_source {
+                    super::ensure_native_mods_loaded(cx);
+                } else {
+                    super::ensure_levilauncher_loaded(cx);
+                }
+            }
+            DownloadTab::Plugin => super::plugins::load(cx, false),
+        }
+    });
+}
+
+fn switch_search(state: &mut DownloadPageState, tab: DownloadTab, draft: SharedString) {
+    state.catalog_searches[state.tab.index()] = draft;
+    if state.tab == DownloadTab::ResourcePack {
+        state.curseforge_share_import = None;
+        state.curseforge_search_commit_task.take();
+        state.curseforge_search_commit_seq = state.curseforge_search_commit_seq.wrapping_add(1);
+    }
+    state.tab = tab;
+    state.mod_catalog_filters_open = false;
+    state.search_query = state.catalog_searches[tab.index()].clone();
+}
+
+fn channel_picker(c: &ThemeColors, state: &DownloadPageState) -> Dropdown {
+    use DownloadChannelFilter::*;
+    let filters = [All, Release, Preview, Beta];
+    let labels = [t!("common.all"), t!("Catalog.channel_release"), t!("Catalog.channel_preview"), "Beta".into()];
+    let selected = filters.iter().position(|filter| *filter == state.channel_filter).unwrap_or(1);
+    Dropdown::new(
+        "catalog-channel", c, px(96.), labels[selected].clone(),
+        labels.into_iter().map(DropdownOption::from).collect(), selected, true,
+        move |index, _, cx| {
+            let Some(&filter) = filters.get(index) else { return; };
+            cx.update_global(|state: &mut DownloadPageState, _| {
+                if state.channel_filter != filter {
+                    state.channel_filter = filter;
+                    state.set_page_index(0);
+                    state.game_rows_scroll.set_offset(point(px(0.), px(0.)));
+                }
+            });
+        },
+    ).with_height(px(CONTROL_HEIGHT)).flat_trigger()
+}
+
+fn render_toolbar_controls(
+    colors: &ThemeColors,
+    state: &DownloadPageState,
+    i18n: &I18n,
+    search: Stateful<Div>,
+    view_in_heading: bool,
+) -> Div {
     let tab = state.tab;
     let refresh_disabled = match tab {
         DownloadTab::Game => state.loading || state.force_refresh_next,
@@ -388,79 +286,23 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
         DownloadTab::Plugin => state.plugin_catalog.loading,
     };
 
-    let _icon_btn = |id: &'static str, icon_path: &'static str, disabled: bool| {
-        IconButton::new(id, icon_path)
-            .icon_size(16.0)
-            .icon_color(colors.text_secondary)
-            .w(px(CONTROL_HEIGHT))
-            .h(px(CONTROL_HEIGHT))
-            .rounded(px(crate::ui::theme::tokens::radius::MD))
-            .bg(Hsla {
-                a: 0.06,
-                ..colors.text_secondary
-            })
-            .disabled(disabled)
-            .into_any_element()
+    let control_colors = ThemeColors {
+        border: transparent_black(),
+        ..*colors
     };
-
-    let channel_filter: AnyElement = if tab == DownloadTab::Game {
-        let (label, selected_index) = match state.channel_filter {
-            DownloadChannelFilter::All => (t!("common.all"), 0usize),
-            DownloadChannelFilter::Release => (t!("common.release"), 1usize),
-            DownloadChannelFilter::Beta => (t!("common.beta"), 2usize),
-            DownloadChannelFilter::Preview => (t!("common.preview"), 3usize),
-        };
-        let options = vec![
-            DropdownOption::from(t!("common.all")),
-            DropdownOption::from(t!("common.release")),
-            DropdownOption::from(t!("common.beta")),
-            DropdownOption::from(t!("common.preview")),
-        ];
-        Dropdown::new(
-            "download-channel-filter",
-            colors,
-            px(SECONDARY_FILTER_WIDTH),
-            label,
-            options,
-            selected_index,
-            true,
-            move |ix, _window, cx| {
-                let filter = match ix {
-                    1 => DownloadChannelFilter::Release,
-                    2 => DownloadChannelFilter::Beta,
-                    3 => DownloadChannelFilter::Preview,
-                    _ => DownloadChannelFilter::All,
-                };
-                cx.update_global(|s: &mut DownloadPageState, _cx| {
-                    if s.channel_filter == filter {
-                        return;
-                    }
-                    s.channel_filter = filter;
-                    s.page_index = 0;
-                    s.game_rows_scroll.set_offset(point(px(0.), px(0.)));
-                });
-            },
-        )
-        .with_height(px(CONTROL_HEIGHT))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .into_any_element()
-    } else {
-        div().into_any_element()
-    };
-
     let loader_filter: AnyElement = if tab == DownloadTab::Game {
         let (label, selected_index) = match state.loader_filter {
-            DownloadLoaderFilter::All => (t!("common.all"), 0usize),
+            DownloadLoaderFilter::All => (t!("Catalog.by_loader"), 0usize),
             DownloadLoaderFilter::Vanilla => (t!("DownloadPage.filter_vanilla"), 1usize),
             DownloadLoaderFilter::LeviLamina => (t!("DownloadPage.filter_levilamina"), 2usize),
         };
         Dropdown::new(
             "download-loader-filter",
-            colors,
-            px(PRIMARY_FILTER_WIDTH),
+            &control_colors,
+            px(122.),
             label,
             vec![
-                DropdownOption::from(t!("common.all")),
+                DropdownOption::from(t!("DownloadPage.filter_all_loaders")),
                 DropdownOption::from(t!("DownloadPage.filter_vanilla")),
                 DropdownOption::from(t!("DownloadPage.filter_levilamina")),
             ],
@@ -477,13 +319,14 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
                         return;
                     }
                     state.loader_filter = filter;
-                    state.page_index = 0;
+                    state.set_page_index(0);
                     state.game_rows_scroll.set_offset(point(px(0.), px(0.)));
                 });
             },
         )
+        .fit_trigger_label()
         .with_height(px(CONTROL_HEIGHT))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
+        .rounded(px(10.))
         .into_any_element()
     } else {
         div().into_any_element()
@@ -491,9 +334,9 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
 
     let refresh = IconButton::new("download-refresh", lucide_gpui::icon!(refresh_cw))
         .icon_color(colors.text_secondary)
-        .w(px(CONTROL_HEIGHT))
-        .h(px(CONTROL_HEIGHT))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
+        .size(px(CONTROL_HEIGHT))
+        .rounded_full()
+        .hover_fill(colors.surface_hover)
         .spinning(refresh_disabled)
         .disabled(refresh_disabled)
         .on_click(|_ev, window, cx: &mut App| {
@@ -522,9 +365,7 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
                     // Retain the committed list until a new catalog succeeds.
                 }
                 DownloadTab::ResourcePack => {
-                    crate::ui::views::download::curseforge::schedule_invalidation(
-                        s, cx,
-                    );
+                    crate::ui::views::download::curseforge::schedule_invalidation(s, cx);
                     s.curseforge_loaded = false;
                     s.curseforge_loading = false;
                     s.curseforge_error = None;
@@ -547,8 +388,7 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
                         s.levilauncher_error = None;
                         s.levilauncher_all_mods.clear();
                     }
-                    s.levilauncher_page_index = 0;
-                    s.levilauncher_scroll.set_offset(point(px(0.), px(0.)));
+                    s.reset_mod_pagination();
                 }
             });
             if refreshed_tab == DownloadTab::Mod {
@@ -568,48 +408,72 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
         .into_any_element();
 
     let mut row = div()
-        .flex_1()
+        .flex_none()
         .min_w(px(0.))
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(CONTROL_GAP));
     let mut actions = div()
         .relative()
-        .ml_auto()
         .flex_none()
         .flex()
         .items_center()
         .gap(px(CONTROL_GAP));
 
     match tab {
-        DownloadTab::Plugin => {}
+        DownloadTab::Plugin => {
+            row = row
+                .child(super::plugins::category_picker(colors, state))
+                .child(super::plugins::publisher_picker(colors, state))
+                .child(sort_control(colors, state));
+        }
         DownloadTab::Game => {
-            row = row.child(loader_filter).child(channel_filter);
+            row = row.child(channel_picker(colors, state)).child(loader_filter);
             actions = actions.child(
-                    div()
-                        .relative()
-                        .w(px(CONTROL_HEIGHT))
-                        .h(px(CONTROL_HEIGHT))
-                        .child(
-                            IconButton::new("download-import", lucide_gpui::icon!(upload))
-                                .icon_size(16.0)
-                                .icon_color(colors.text_secondary)
-                                .w(px(CONTROL_HEIGHT))
-                                .h(px(CONTROL_HEIGHT))
-                                .rounded(px(crate::ui::theme::tokens::radius::MD))
-                                .on_click(|_, window, cx| {
-                                    super::version_import::pick_and_import_local_version(
-                                        window, cx,
-                                    );
-                                }),
+                div()
+                    .relative()
+                    .h(px(CONTROL_HEIGHT))
+                    .child(
+                        crate::ui::components::button::secondary_button(
+                            colors,
+                            "download-import",
+                            "",
                         )
-                        .child(crate::ui::onboarding::anchor::observe(
-                            crate::ui::onboarding::state::OnboardingAnchor::DownloadImport,
-                        )),
-                );
+                        .child(themed_icon(
+                            lucide_gpui::icon!(folder_open),
+                            16.,
+                            colors.text_secondary,
+                        ))
+                        .child(t!("DownloadPage.local_install"))
+                        .h(px(CONTROL_HEIGHT))
+                        .rounded(px(10.))
+                        .on_click(|_, window, cx| {
+                            super::version_import::pick_and_import_local_version(window, cx);
+                        }),
+                    ),
+            );
+            let available = super::game::has_catalog_cdn_sample(state);
+            let cdn = crate::ui::components::button::command(colors, "download-cdn", false)
+                .child(themed_icon(
+                    lucide_gpui::icon!(network),
+                    15.,
+                    colors.text_secondary,
+                ))
+                .child(t!("PreviewGallery.scene_25"))
+                .h(px(CONTROL_HEIGHT))
+                .rounded(px(10.))
+                .when(available, |button| {
+                    button.on_click(|_, _, cx| super::game::open_catalog_cdn(cx))
+                })
+                .when(!available, |button| {
+                    button.cursor_default().opacity(0.60).tab_index(-1)
+                });
+            actions = actions.child(cdn);
         }
         DownloadTab::ResourcePack => {
-            let enabled = state.curseforge_loaded || !state.curseforge_versions.is_empty();
+            let version_enabled = !state.curseforge_versions.is_empty();
+            let sort_enabled = state.curseforge_loaded || !state.curseforge_mods.is_empty();
 
             let mut version_options: Vec<DropdownOption> =
                 Vec::with_capacity(1 + state.curseforge_versions.len());
@@ -618,10 +482,14 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
                 version_options.push(DropdownOption::from(v.clone()));
             }
 
-            let version_label = if !enabled {
-                t!("common.loading")
+            let version_label = if !version_enabled {
+                if state.curseforge_loading {
+                    t!("common.loading")
+                } else {
+                    t!("CurseForge.version_filter_unavailable")
+                }
             } else if state.curseforge_selected_game_version.trim().is_empty() {
-                t!("common.all_versions")
+                t!("DownloadPage.tab_game")
             } else {
                 state.curseforge_selected_game_version.clone()
             };
@@ -638,14 +506,15 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
                     .unwrap_or(0)
             };
 
-            let version_select = Dropdown::new(
+            let version_select = super::curseforge::cf_popup(
                 "download-cf-version",
                 colors,
                 px(RESOURCE_VERSION_WIDTH),
                 version_label,
                 version_options,
                 selected_version_index,
-                enabled,
+                version_enabled,
+                false,
                 move |ix, _window, cx| {
                     let version = if ix == 0 {
                         SharedString::from("")
@@ -658,25 +527,18 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
                         })
                     };
                     cx.update_global(|s: &mut DownloadPageState, cx| {
-                        crate::ui::views::download::curseforge::apply_query_change(
-                            s,
-                            cx,
-                            |s| {
-                                if s.curseforge_selected_game_version.as_ref() == version.as_ref() {
-                                    return false;
-                                }
-                                s.curseforge_selected_game_version = version;
-                                s.curseforge_page_index = 0;
-                                true
-                            },
-                        );
+                        crate::ui::views::download::curseforge::apply_query_change(s, cx, |s| {
+                            if s.curseforge_selected_game_version.as_ref() == version.as_ref() {
+                                return false;
+                            }
+                            s.curseforge_selected_game_version = version;
+                            s.curseforge_page_index = 0;
+                            true
+                        });
                     });
                     crate::ui::views::download::curseforge::ensure_results_loaded(cx);
                 },
-            )
-            .with_height(px(CONTROL_HEIGHT))
-            .rounded(px(crate::ui::theme::tokens::radius::MD))
-            .into_any_element();
+            );
 
             let sort_options = vec![
                 DropdownOption::from(t!("CurseForge.sort_featured")),
@@ -694,18 +556,15 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
                 _ => (t!("CurseForge.sort_featured"), 0usize),
             };
 
-            let sort_select = Dropdown::new(
+            let sort_select = super::curseforge::cf_popup(
                 "download-cf-sort",
                 colors,
                 px(RESOURCE_SORT_WIDTH),
-                if enabled {
-                    sort_label
-                } else {
-                    t!("common.loading")
-                },
+                sort_label,
                 sort_options,
                 sort_selected_index,
-                enabled,
+                sort_enabled,
+                true,
                 move |ix, _window, cx| {
                     let sort_field = match ix {
                         1 => 2,
@@ -715,174 +574,287 @@ fn render_toolbar_controls(colors: &ThemeColors, state: &DownloadPageState, _i18
                         _ => 1,
                     };
                     cx.update_global(|s: &mut DownloadPageState, cx| {
-                        crate::ui::views::download::curseforge::apply_query_change(
-                            s,
-                            cx,
-                            |s| {
-                                if s.curseforge_sort_field == sort_field {
-                                    return false;
-                                }
-                                s.curseforge_sort_field = sort_field;
-                                s.curseforge_page_index = 0;
-                                true
-                            },
-                        );
+                        crate::ui::views::download::curseforge::apply_query_change(s, cx, |s| {
+                            if s.curseforge_sort_field == sort_field {
+                                return false;
+                            }
+                            s.curseforge_sort_field = sort_field;
+                            s.curseforge_page_index = 0;
+                            true
+                        });
                     });
                     crate::ui::views::download::curseforge::ensure_results_loaded(cx);
                 },
-            )
-            .with_height(px(CONTROL_HEIGHT))
-            .rounded(px(crate::ui::theme::tokens::radius::MD))
-            .into_any_element();
+            );
 
-            row = row.child(version_select).child(sort_select);
+            // One compact filter group, but separate checked menus for each field.
+            // Sorting is deliberately outside it: it changes order, not membership.
+            let group = || h_stack().flex_none().items_center().h(px(CONTROL_HEIGHT))
+                .px(px(2.)).gap(px(2.)).rounded(px(10.)).border_1()
+                .border_color(colors.border).bg(colors.surface);
+            let divider = || div().flex_none().w(px(1.)).h(px(15.)).bg(colors.border);
+            row = row
+                .child(group()
+                    .child(super::curseforge::category_dropdown(colors, i18n, state))
+                    .child(divider())
+                    .child(super::curseforge::subcategory_picker(colors, i18n, state))
+                    .child(divider())
+                    .child(version_select))
+                .child(group().child(sort_select));
+            actions = actions.child(super::curseforge::share_button(colors));
         }
         DownloadTab::Mod => {
-            let native_source = state.levilauncher_selected_loader == "native";
-            let catalog_loaded = if native_source {
-                state.native_mods_loaded
-            } else {
-                state.levilauncher_loaded
-            };
-            let source_enabled = state.levilauncher_loaders.len() > 1;
-            let all_label = t!("common.all");
-
-            // 1. 来源选择下拉框 (Source Dropdown: "全部", "LeviLamina", "原生")
-            let mut loader_type_options = Vec::with_capacity(state.levilauncher_loaders.len());
-            for loader_name in &state.levilauncher_loaders {
-                loader_type_options.push(DropdownOption::from(if loader_name == "native" {
-                    t!("DownloadPage.filter_native")
-                } else {
-                    loader_name.clone()
-                }));
+            row = row.child(super::mods::source_picker(colors, state));
+            if state.levilauncher_selected_loader != "native" {
+                row = row
+                    .child(super::mods::version_picker(colors, state))
+                    .child(super::mods::advanced_filter_button(colors, state));
             }
-
-            let loader_type_label = if native_source {
-                t!("DownloadPage.filter_native")
-            } else if state.levilauncher_selected_loader.trim().is_empty() {
-                t!("common.all")
-            } else {
-                state.levilauncher_selected_loader.clone()
-            };
-
-            let selected_loader_type_index = state
-                .levilauncher_loaders
-                .iter()
-                .position(|l| l.as_ref() == state.levilauncher_selected_loader.as_ref())
-                .unwrap_or(0);
-
-            let loader_type_select = Dropdown::new(
-                "download-mod-source",
-                colors,
-                px(PRIMARY_FILTER_WIDTH),
-                loader_type_label,
-                loader_type_options,
-                selected_loader_type_index,
-                source_enabled,
-                move |ix, window, cx| {
-                    let chosen_loader = cx.read_global(|s: &DownloadPageState, _cx| {
-                        s.levilauncher_loaders
-                            .get(ix)
-                            .cloned()
-                            .unwrap_or_else(|| all_label.clone())
-                    });
-                    let changed = cx.update_global(|s: &mut DownloadPageState, _cx| {
-                        if s.levilauncher_selected_loader == chosen_loader {
-                            return false;
-                        }
-                        s.levilauncher_selected_loader = chosen_loader.clone();
-                        s.levilauncher_page_index = 0;
-                        s.levilauncher_scroll.set_offset(point(px(0.), px(0.)));
-                        true
-                    });
-                    if changed {
-                        window.on_next_frame(move |_window, cx| {
-                            super::ensure_levilamina_support_loaded(cx);
-                            if chosen_loader == "native" {
-                                super::ensure_native_mods_loaded(cx);
-                            } else {
-                                super::ensure_levilauncher_loaded(cx);
-                            }
-                        });
-                    }
-                },
-            )
-            .with_height(px(CONTROL_HEIGHT))
-            .rounded(px(crate::ui::theme::tokens::radius::MD))
-            .into_any_element();
-
-            // 2. 加载器版本选择下拉框 (Loader Version Dropdown)
-            let mut ver_options = Vec::with_capacity(1 + state.levilauncher_loader_versions.len());
-            ver_options.push(DropdownOption::from(t!("common.all_versions")));
-            for v in &state.levilauncher_loader_versions {
-                ver_options.push(DropdownOption::from(v.clone()));
-            }
-
-            let ver_label = if native_source {
-                t!("common.all_versions")
-            } else if !catalog_loaded && state.levilauncher_loading {
-                t!("common.loading")
-            } else if state.levilauncher_selected_loader_version.trim().is_empty() {
-                t!("common.all_versions")
-            } else {
-                state.levilauncher_selected_loader_version.clone()
-            };
-            let all_versions_label = t!("common.all_versions");
-
-            let selected_ver_index = if state.levilauncher_selected_loader_version.trim().is_empty()
-                || state.levilauncher_selected_loader_version == "全部版本"
-            {
-                0usize
-            } else {
-                state
-                    .levilauncher_loader_versions
-                    .iter()
-                    .position(|v| v.as_ref() == state.levilauncher_selected_loader_version.as_ref())
-                    .map(|ix| ix + 1)
-                    .unwrap_or(0)
-            };
-
-            let ver_select = Dropdown::new(
-                "download-levilauncher-version",
-                colors,
-                px(SECONDARY_FILTER_WIDTH),
-                ver_label,
-                ver_options,
-                selected_ver_index,
-                catalog_loaded && !native_source,
-                move |ix, _window, cx| {
-                    let version = if ix == 0 {
-                        all_versions_label.clone()
-                    } else {
-                        cx.read_global(|s: &DownloadPageState, _cx| {
-                            s.levilauncher_loader_versions
-                                .get(ix.saturating_sub(1))
-                                .cloned()
-                                .unwrap_or_else(|| all_versions_label.clone())
-                        })
-                    };
-                    cx.update_global(|s: &mut DownloadPageState, _cx| {
-                        if s.levilauncher_selected_loader_version == version {
-                            return;
-                        }
-                        s.levilauncher_selected_loader_version = version;
-                        s.levilauncher_page_index = 0;
-                        s.levilauncher_scroll.set_offset(point(px(0.), px(0.)));
-                    });
-                },
-            )
-            .with_height(px(CONTROL_HEIGHT))
-            .rounded(px(crate::ui::theme::tokens::radius::MD))
-            .into_any_element();
-
-            row = row.child(loader_type_select).child(ver_select);
+            row = row.child(super::mods::sort_control(colors, state));
         }
+
     }
 
-    let actions = actions.child(refresh);
+    let filters = row.when(has_resettable_filters(state), |group| {
+        group.child(clear_button(colors))
+    });
+    // The reference has no always-present refresh button. Keep an explicit
+    // retry in recoverable failure states, not a second default toolbar action.
+    let retry_visible = match tab {
+        DownloadTab::Game => false,
+        DownloadTab::ResourcePack => state.curseforge_error.is_some() || state.curseforge_results_error.is_some(),
+        DownloadTab::Mod => {
+            if state.levilauncher_selected_loader == "native" {
+                state.native_mods_error.is_some()
+            } else {
+                state.levilauncher_error.is_some()
+            }
+        }
+        DownloadTab::Plugin => state.plugin_catalog.has_error(),
+    };
+    let auxiliary = actions
+        .min_h(px(CONTROL_HEIGHT))
+        .ml_auto()
+        .when(tab != DownloadTab::Game && !view_in_heading, |actions| {
+            actions.child(view_toggle(colors, state))
+        })
+        .when(retry_visible, |actions| actions.child(refresh));
     #[cfg(test)]
-    let actions = actions.child(tests::observe_geometry(false));
-    row.child(actions)
+    let auxiliary = auxiliary.child(tests::observe_geometry(false));
+    h_stack()
+        .w_full()
+        .min_w(px(0.))
+        .flex_wrap()
+        .items_center()
+        .gap(px(CONTROL_GAP))
+        .child(search)
+        .child(filters.max_w_full())
+        .child(auxiliary)
+}
+
+fn view_toggle(c: &ThemeColors, state: &DownloadPageState) -> Div {
+    use crate::ui::components::{button::selectable, tooltip::Tooltip};
+    let tab = state.tab;
+    let selected = state.catalog_view_modes[tab.index()];
+    let options = [
+        (
+            ResourceViewMode::List,
+            "catalog-view-list",
+            lucide_gpui::icon!(list),
+            t!("DownloadPage.catalog_list_view"),
+        ),
+        (
+            ResourceViewMode::Grid,
+            "catalog-view-grid",
+            lucide_gpui::icon!(layout_grid),
+            t!("DownloadPage.catalog_grid_view"),
+        ),
+    ];
+    h_stack()
+        .flex_none()
+        .h(px(CONTROL_HEIGHT))
+        .items_center()
+        .gap(px(2.))
+        .p(px(3.))
+        .rounded(px(10.))
+        .bg(c.surface)
+        .children(options.into_iter().map(|(mode, id, icon, label)| {
+            let active = mode == selected;
+            let control_colors = ThemeColors {
+                surface_hover: if active { c.paper } else { c.surface_hover },
+                ..*c
+            };
+            Tooltip::new(label).attach(
+                selectable(&control_colors, id)
+                    .size(px(30.))
+                    .rounded(px(7.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(active, |tab| tab.bg(c.paper))
+                    .child(themed_icon(
+                        icon,
+                        16.,
+                        if active {
+                            c.system_actions().accent_text
+                        } else {
+                            c.text_secondary
+                        },
+                    ))
+                    .on_click(move |_, _, cx| {
+                        cx.update_global(|state: &mut DownloadPageState, _| {
+                            if state.tab != tab || state.catalog_view_modes[tab.index()] == mode {
+                                return;
+                            }
+                            state.catalog_view_modes[tab.index()] = mode;
+                            if tab == DownloadTab::ResourcePack {
+                                state
+                                    .curseforge_results_scroll
+                                    .set_offset(point(px(0.), px(0.)));
+                            } else if tab == DownloadTab::Mod {
+                                state.levilauncher_scroll.set_offset(point(px(0.), px(0.)));
+                            }
+                        });
+                    }),
+            )
+        }))
+}
+
+fn sort_control(colors: &ThemeColors, state: &DownloadPageState) -> Dropdown {
+    let plugins = state.tab == DownloadTab::Plugin;
+    let mut options = vec![
+        DropdownOption::from(if plugins {
+            t!("CurseForge.sort_downloads")
+        } else {
+            t!("Catalog.updated")
+        }),
+        DropdownOption::from(t!("Catalog.version")),
+    ];
+    if plugins {
+        options.push(DropdownOption::from(t!("Catalog.name")));
+    }
+    let selected = if plugins && state.plugin_catalog.sort_by_name {
+        2
+    } else {
+        usize::from(if plugins {
+            state.plugin_catalog.sort_by_version
+        } else {
+            !state.sort_by_date
+        })
+    };
+    let control_colors = ThemeColors {
+        border: transparent_black(),
+        ..*colors
+    };
+    Dropdown::new(
+        "catalog-order",
+        &control_colors,
+        px(if plugins { 108. } else { 114. }),
+        options[selected].label.clone(),
+        options,
+        selected,
+        true,
+        move |i, _, cx| {
+            cx.update_global(|state: &mut DownloadPageState, _| {
+                state.set_page_index(0);
+                if plugins {
+                    state.plugin_catalog.sort_by_version = i == 1;
+                    state.plugin_catalog.sort_by_name = i == 2;
+                } else {
+                    state.sort_by_date = i == 0;
+                    state.game_rows_scroll.set_offset(point(px(0.), px(0.)));
+                }
+            });
+        },
+    )
+    .with_height(px(CONTROL_HEIGHT))
+    .rounded(px(10.))
+    .align_menu_end()
+}
+
+fn has_resettable_filters(state: &DownloadPageState) -> bool {
+    let searching = !state.search_query.trim().is_empty();
+    searching
+        || match state.tab {
+            DownloadTab::Game => {
+                state.channel_filter != DownloadChannelFilter::Release
+                    || state.loader_filter != DownloadLoaderFilter::All
+                    || !state.sort_by_date
+            }
+            DownloadTab::ResourcePack => {
+                state.curseforge_selected_root_id.is_some()
+                    || state.curseforge_selected_sub_id.is_some()
+                    || !state.curseforge_selected_game_version.is_empty()
+                    || state.curseforge_sort_field != 1
+            }
+            DownloadTab::Mod => {
+                !state.levilauncher_selected_loader_version.is_empty()
+                    || state.levilauncher_min_stars > 0
+                    || state.levilauncher_min_downloads > 0
+                    || state.levilauncher_sort
+                        != crate::ui::views::download::state::ModSort::Updated
+                    || !state.levilauncher_sort_descending
+            }
+            DownloadTab::Plugin => state.plugin_catalog.has_filters(),
+        }
+}
+
+fn clear_button(c: &ThemeColors) -> Stateful<Div> {
+    use crate::ui::components::{button::icon_action, tooltip::Tooltip};
+    Tooltip::new(t!("Catalog.reset_filters")).attach(
+        icon_action(c, "catalog-reset", lucide_gpui::icon!(rotate_ccw))
+            .size(px(CONTROL_HEIGHT))
+            .rounded_full()
+            .bg(transparent_black())
+            .border_color(transparent_black())
+            .on_click(|_, _, cx| {
+                let (tab, input) = cx.update_global(|s: &mut DownloadPageState, cx| {
+                    s.search_query = SharedString::default();
+                    s.catalog_searches[s.tab.index()] = SharedString::default();
+                    match s.tab {
+                        DownloadTab::Game => {
+                            s.set_page_index(0);
+                            s.channel_filter = DownloadChannelFilter::Release;
+                            s.loader_filter = DownloadLoaderFilter::All;
+                            s.sort_by_date = true;
+                            s.game_rows_scroll.set_offset(point(px(0.), px(0.)));
+                        }
+                        DownloadTab::ResourcePack => {
+                            s.curseforge_search_commit_task.take();
+                            s.curseforge_search_commit_seq =
+                                s.curseforge_search_commit_seq.wrapping_add(1);
+                            s.curseforge_selected_root_id = None;
+                            s.curseforge_selected_sub_id = None;
+                            s.curseforge_selected_game_version = SharedString::default();
+                            s.curseforge_sort_field = 1;
+                            s.curseforge_page_index = 0;
+                            super::curseforge::invalidate_results_now(s, cx);
+                        }
+                        DownloadTab::Mod => {
+                            s.levilauncher_min_downloads = 0;
+                            s.levilauncher_min_stars = 0;
+                            s.levilauncher_selected_loader_version = SharedString::default();
+                            s.levilauncher_sort =
+                                crate::ui::views::download::state::ModSort::Updated;
+                            s.levilauncher_sort_descending = true;
+                            s.reset_mod_pagination();
+                        }
+                        DownloadTab::Plugin => {
+                            s.plugin_catalog.reset_filters();
+                            s.set_page_index(0);
+                        }
+                    }
+                    (s.tab, s.search_input.clone())
+                });
+                if let Some(input) = input {
+                    input.update(cx, |input, cx| input.set_text("", cx));
+                }
+                if tab == DownloadTab::ResourcePack {
+                    super::curseforge::ensure_results_loaded(cx);
+                }
+            }),
+    )
 }
 
 #[cfg(test)]
@@ -890,11 +862,45 @@ mod tests {
     use super::*;
     use crate::ui::components::dropdown::DropdownOverlayState;
     use crate::ui::components::page_shell::PAGE_INSET_X;
-    use crate::ui::onboarding::state::{OnboardingAnchor, OnboardingScene, OnboardingTourState};
-    use crate::ui::theme::LightColors;
+
+    #[::core::prelude::v1::test]
+    fn reset_only_appears_when_the_current_catalog_can_be_reset() {
+        let mut state = DownloadPageState::default();
+        assert!(!has_resettable_filters(&state));
+        state.set_page_index(3);
+        assert!(!has_resettable_filters(&state));
+        state.channel_filter = DownloadChannelFilter::Preview;
+        assert!(has_resettable_filters(&state));
+        state.channel_filter = DownloadChannelFilter::Release;
+        state.sort_by_date = false;
+        assert!(has_resettable_filters(&state));
+        state.tab = DownloadTab::Plugin;
+        assert!(!has_resettable_filters(&state));
+        state.search_query = "probe".into();
+        assert!(has_resettable_filters(&state));
+        state.tab = DownloadTab::ResourcePack;
+        assert!(has_resettable_filters(&state));
+        state.search_query = SharedString::default();
+        assert!(!has_resettable_filters(&state));
+    }
+
+    #[::core::prelude::v1::test]
+    fn tabs_restore_only_their_own_search_drafts() {
+        let mut state = DownloadPageState::default();
+        switch_search(&mut state, DownloadTab::ResourcePack, "1.26.40".into());
+        assert!(state.search_query.is_empty());
+        switch_search(&mut state, DownloadTab::Mod, "Lucky".into());
+        assert!(state.search_query.is_empty());
+        switch_search(&mut state, DownloadTab::Game, "WorldEdit".into());
+        assert_eq!(state.search_query.as_ref(), "1.26.40");
+        switch_search(&mut state, DownloadTab::ResourcePack, "1.26.50".into());
+        assert_eq!(state.search_query.as_ref(), "Lucky");
+    }
 
     #[derive(Default)]
     struct ToolbarGeometry {
+        toolbar: Option<Bounds<Pixels>>,
+        tabs: Option<Bounds<Pixels>>,
         search: Option<Bounds<Pixels>>,
         actions: Option<Bounds<Pixels>>,
     }
@@ -907,7 +913,11 @@ mod tests {
             let Some(geometry) = cx.try_global::<ToolbarGeometry>() else {
                 return;
             };
-            let previous = if search { geometry.search } else { geometry.actions };
+            let previous = if search {
+                geometry.search
+            } else {
+                geometry.actions
+            };
             if previous != Some(bounds) {
                 let geometry = cx.global_mut::<ToolbarGeometry>();
                 if search {
@@ -921,54 +931,93 @@ mod tests {
         .inset_0()
     }
 
+    pub(super) fn observe_shell_bounds(area: &'static str) -> BoundsObserver {
+        bounds_observer(move |bounds, _, cx| {
+            if cx.try_global::<ToolbarGeometry>().is_some() {
+                let state = cx.global_mut::<ToolbarGeometry>();
+                if area == "toolbar" { state.toolbar = Some(bounds); }
+                else { state.tabs = Some(bounds); }
+            }
+        }).absolute().inset_0()
+    }
+
     struct ToolbarProbe(DownloadPageState);
 
     impl Render for ToolbarProbe {
-        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             div().size_full().px(PAGE_INSET_X).child(render_toolbar(
-                &LightColors::theme(),
+                &crate::ui::theme::ThemeColors::new(0., None),
                 &self.0,
                 cx.global::<I18n>(),
+                window.viewport_size().width,
+                cx,
             ))
         }
     }
 
     #[gpui::test]
-    fn tab_switch_preserves_toolbar_search_and_refresh_geometry(cx: &mut TestAppContext) {
+    fn compact_catalog_toolbar_aligns_search_with_each_tab(cx: &mut TestAppContext) {
         cx.update(|cx| {
             cx.set_global(I18n::new());
             cx.set_global(DropdownOverlayState::default());
             cx.set_global(ToolbarGeometry::default());
-            let mut tour = OnboardingTourState::default();
-            tour.visible = true;
-            tour.scene = OnboardingScene::DownloadNavigation;
-            cx.set_global(tour);
         });
         let (probe, visual) = cx.add_window_view(|_, _| ToolbarProbe(DownloadPageState::default()));
-        for (width, height) in [(972., 62.), (760., 112.), (1200., 62.)] {
+        for (width, scale) in [(972., 1.), (760., 1.25), (1200., 1.5), (972., 2.)] {
             visual.simulate_resize(size(px(width), px(560.)));
+            visual.simulate_scale_factor_change(scale);
+            visual.update(|window, _| assert_eq!(window.scale_factor(), scale));
             let mut reference = None;
-            for tab in [DownloadTab::Game, DownloadTab::Mod, DownloadTab::ResourcePack, DownloadTab::Plugin, DownloadTab::Game] {
+            for tab in [
+                DownloadTab::Game,
+                DownloadTab::Mod,
+                DownloadTab::ResourcePack,
+                DownloadTab::Plugin,
+                DownloadTab::Game,
+            ] {
                 probe.update(visual, |probe, cx| {
                     probe.0.tab = tab;
                     cx.notify();
                 });
                 visual.update(|_, cx| {
-                    let tour = cx.global::<OnboardingTourState>();
-                    let toolbar = tour.anchor(OnboardingAnchor::DownloadToolbar).unwrap();
-                    let tabs = tour.anchor(OnboardingAnchor::DownloadTabs).unwrap();
                     let geometry = cx.global::<ToolbarGeometry>();
+                    let toolbar = geometry.toolbar.unwrap();
+                    let tabs = geometry.tabs.unwrap();
                     let search = geometry.search.unwrap();
                     let actions = geometry.actions.unwrap();
-                    assert_eq!(toolbar.size.height, px(height), "{tab:?} at {width}px");
-                    assert_eq!(tabs.size.height, px(CONTROL_HEIGHT - 2.));
-                    assert_eq!(search.size.width, px(SEARCH_WIDTH));
-                    // Refresh is the last fixed-width child of actions. The
-                    // action group's left edge may move when Import is present.
-                    let refresh_right = actions.origin.x + actions.size.width;
-                    let current = (toolbar, tabs, search, refresh_right, actions.origin.y);
-                    if let Some(expected) = reference {
-                        assert_eq!(current, expected, "{tab:?} at {width}px");
+                    let tolerance = px(1. / scale);
+                    let close = |actual: Pixels, expected: Pixels| {
+                        assert!(
+                            (actual - expected).abs() <= tolerance,
+                            "{tab:?} at {width}px / {scale}: {actual:?} vs {expected:?}"
+                        );
+                    };
+                    close(tabs.size.height, px(44.));
+                    close(search.origin.y, tabs.bottom() + px(8.));
+                    let inset = crate::ui::components::tabs::section_content_inset(px(width));
+                    let compact = width <= STACK_SEARCH_WIDTH;
+                    close(
+                        search.size.width,
+                        if compact {
+                            toolbar.size.width - inset * 2.
+                        } else {
+                            search_width(px(width))
+                        },
+                    );
+                    close(search.origin.x, toolbar.origin.x + inset);
+                    close(actions.right(), toolbar.right() - inset);
+                    if compact {
+                        close(actions.origin.y, search.bottom() + px(CONTROL_GAP));
+                    } else {
+                        assert!(actions.origin.y >= search.origin.y);
+                        if width >= 972. {
+                            close(search.origin.y, actions.origin.y);
+                        }
+                    }
+                    let current = (tabs, search.origin.y);
+                    if let Some((prior_tabs, prior_search_y)) = reference {
+                        assert_eq!(tabs, prior_tabs);
+                        close(current.1, prior_search_y);
                     } else {
                         reference = Some(current);
                     }

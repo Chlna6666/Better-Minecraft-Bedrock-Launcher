@@ -50,6 +50,7 @@ mod selection;
 mod slime_scan_dialog;
 mod state;
 mod status_bar;
+mod studio;
 #[cfg(test)]
 mod r#tests;
 mod tile_cache;
@@ -68,4 +69,4 @@ pub(crate) mod world3d;
 
 pub use actions::init;
 pub use model::Init;
-pub use view::open;
+pub use studio::open;

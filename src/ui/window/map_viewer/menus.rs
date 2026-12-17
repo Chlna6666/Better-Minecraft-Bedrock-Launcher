@@ -693,8 +693,8 @@ impl View {
     pub(super) fn render_top_more_menu(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> Div {
         let placement = place_at_anchor(
             ContextMenuAnchor::RectEdge(Bounds::new(
-                point(px((self.window_width - 116.0).max(8.0)), px(8.0)),
-                size(px(92.0), px(38.0)),
+                point(px((self.window_width - super::layout::IDE_CAPTION_WIDTH - 36.0).max(4.0)), px(3.0)),
+                size(px(30.0), px(30.0)),
             )),
             self.window_width,
             self.window_height,
@@ -725,7 +725,7 @@ impl View {
                 ));
             }
         }
-        if !toolbar_layout.show_y_controls {
+        if !self.top_bar_snapshot().inline_y() {
             for (delta, label) in [
                 (-1, t!("MapViewer.menu.layer_minus")),
                 (1, t!("MapViewer.menu.layer_plus")),
@@ -741,7 +741,7 @@ impl View {
                 ));
             }
         }
-        if !toolbar_layout.show_zoom_controls {
+        if !self.top_bar_snapshot().inline_zoom() {
             for (factor, label) in [
                 (0.87, t!("MapViewer.menu.zoom_out")),
                 (1.15, t!("MapViewer.menu.zoom_in")),
@@ -769,7 +769,7 @@ impl View {
                 vec![
                     ContextMenuEntry::item(
                         ContextMenuItem::new(t!("MapViewer.menu.toggle_left_toolbar"))
-                            .checked(self.ui_state.left_panel_open)
+                            .checked(self.ui_state.tools_inspector_visible())
                             .on_click({
                                 let entity = cx.entity();
                                 move |cx| {
@@ -782,13 +782,13 @@ impl View {
                     ),
                     ContextMenuEntry::item(
                         ContextMenuItem::new(t!("MapViewer.menu.toggle_bottom_chunk_tree"))
-                            .checked(self.ui_state.bottom_panel_open)
+                            .checked(self.ui_state.bottom_panel_open && self.ui_state.active_bottom_tab == super::state::MapViewerBottomTab::ChunkTree)
                             .on_click({
                                 let entity = cx.entity();
                                 move |cx| {
                                     entity.update(cx, |this, cx| {
                                         this.close_top_more();
-                                        this.toggle_bottom_panel(cx);
+                                        this.toggle_bottom_tab(super::state::MapViewerBottomTab::ChunkTree, cx);
                                     })
                                 }
                             }),

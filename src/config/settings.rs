@@ -12,9 +12,10 @@ use super::defaults::{
     default_update_check_interval_minutes,
 };
 pub use super::defaults::{
-    default_background_blur, default_error_report_sentry_dsn, default_font_source,
-    default_glass_effect_enabled, default_gpu_adapter_name,
-    default_telemetry_endpoint, default_telemetry_key, default_theme_mode, default_config,
+    default_background_blur, default_background_opacity, default_config,
+    default_error_report_sentry_dsn, default_font_source,
+    default_glass_effect_enabled, default_gpu_adapter_name, default_telemetry_endpoint,
+    default_telemetry_key, default_theme_mode,
 };
 
 pub(super) const CURRENT_CONFIG_VERSION: u32 = 6;
@@ -32,6 +33,7 @@ pub const FONT_SOURCE_LOCAL: &str = "local";
 pub const FONT_SOURCE_SYSTEM: &str = "system";
 pub const THEME_MODE_LIGHT: &str = "light";
 pub const THEME_MODE_DARK: &str = "dark";
+pub const THEME_MODE_SYSTEM: &str = "system";
 pub const MIN_LOG_RETENTION_DAYS: u32 = 1;
 pub const MAX_LOG_RETENTION_DAYS: u32 = 3_650;
 pub const MIN_LOG_ACTIVE_SIZE_MB: u32 = 1;
@@ -65,6 +67,10 @@ where
 
 pub fn persist_language(code: &str) -> std::io::Result<()> {
     super::storage::persist_language(code)
+}
+
+pub fn persist_stats_upload(enabled: bool) -> std::io::Result<()> {
+    super::storage::persist_preference(|config| config.launcher.stats_upload = enabled)
 }
 
 /// 立即把内存中未落盘的配置写入磁盘（供应用退出路径调用）。
@@ -108,6 +114,14 @@ pub fn error_report_sentry_auto_enabled(launcher: &Launcher) -> bool {
     launcher.error_report_sentry_auto && resolved_error_report_sentry_dsn(launcher).is_some()
 }
 
+pub fn clamp_background_opacity(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        default_background_opacity()
+    }
+}
+
 pub fn clamp_background_blur(value: f32) -> f32 {
     if value.is_finite() {
         value.clamp(0.0, MAX_BACKGROUND_BLUR)
@@ -127,6 +141,7 @@ pub fn normalize_font_source(source: &str) -> String {
 pub fn normalize_theme_mode(mode: &str) -> String {
     match mode.trim().to_ascii_lowercase().as_str() {
         THEME_MODE_DARK => THEME_MODE_DARK.to_string(),
+        THEME_MODE_SYSTEM => THEME_MODE_SYSTEM.to_string(),
         _ => THEME_MODE_LIGHT.to_string(),
     }
 }
@@ -181,6 +196,47 @@ impl LogManagementConfig {
     }
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassMaterial {
+    Blur,
+    #[default]
+    #[serde(alias = "liquid")]
+    Off,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(default)]
+pub struct ChromeBlur {
+    pub standard_px: u8,
+}
+
+impl Default for ChromeBlur {
+    fn default() -> Self {
+        Self { standard_px: 20 }
+    }
+}
+
+impl ChromeBlur {
+    pub(crate) const MAX_PX: u8 = 32;
+
+    pub(crate) fn for_material(self, material: GlassMaterial) -> u8 {
+        match material {
+            GlassMaterial::Blur => self.standard_px,
+            GlassMaterial::Off => 0,
+        }
+        .min(Self::MAX_PX)
+    }
+
+    pub(crate) fn set(&mut self, material: GlassMaterial, px: u8) {
+        let px = px.min(Self::MAX_PX);
+        match material {
+            GlassMaterial::Blur => self.standard_px = px,
+            GlassMaterial::Off => {}
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct CustomStyle {
     pub theme_color: String,
@@ -189,11 +245,17 @@ pub struct CustomStyle {
     pub background_option: String,
     pub local_image_path: String,
     pub network_image_url: String,
+    #[serde(default = "default_background_opacity")]
+    pub background_opacity: f32,
     #[serde(default = "default_background_blur")]
     pub background_blur: f32,
     pub show_launch_animation: bool,
     #[serde(default = "default_glass_effect_enabled")]
     pub glass_effect_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glass_material: Option<GlassMaterial>,
+    #[serde(default)]
+    pub chrome_blur: ChromeBlur,
     #[serde(default = "default_font_source")]
     pub font_source: String,
     #[serde(default)]
@@ -202,6 +264,14 @@ pub struct CustomStyle {
     pub local_font_family: String,
     #[serde(default)]
     pub system_font_family: String,
+}
+
+impl CustomStyle {
+    pub(crate) fn chrome_material(&self) -> GlassMaterial {
+        // Missing material and the legacy boolean used to enable the lens.
+        // Legacy liquid entries now deserialize as Off; only explicit blur remains.
+        self.glass_material.unwrap_or_default()
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -217,7 +287,7 @@ pub struct GameConfig {
     pub(crate) legacy_library_registered: bool,
     #[serde(default, alias = "keep_appx_after_install")]
     pub keep_downloaded_game_package: bool, // 安装完成保留下载的游戏包（默认关闭）
-    pub modify_appx_manifest: bool,  // 是否修改 AppxManifest.xml
+    pub modify_appx_manifest: bool, // 是否修改 AppxManifest.xml
     pub uwp_minimize_fix: bool,
 }
 
@@ -302,6 +372,37 @@ impl FromStr for UpdateChannel {
     }
 }
 
+/// Persist the selection, not the effective endpoint: clearing a personal
+/// key must return Auto to the mirror without changing manual choices.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case", from = "String")]
+pub enum CurseForgeSource {
+    #[default]
+    Auto,
+    Official,
+    MirrorOnly,
+    Custom,
+}
+
+impl From<String> for CurseForgeSource {
+    fn from(value: String) -> Self {
+        // "mirror" was also the default in existing installations. Reserve a
+        // distinct id for a deliberate MCIM-only selection from now on.
+        match value.trim().to_ascii_lowercase().as_str() {
+            "official" => Self::Official,
+            "mirror_only" => Self::MirrorOnly,
+            "custom" => Self::Custom,
+            _ => Self::Auto,
+        }
+    }
+}
+
+impl CurseForgeSource {
+    pub fn uses_official(self, has_personal_key: bool) -> bool {
+        self == Self::Official || (self == Self::Auto && has_personal_key)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct DownloadConfig {
     pub multi_thread: bool,
@@ -311,10 +412,10 @@ pub struct DownloadConfig {
     #[serde(default)]
     pub github: GithubConfig,
     #[serde(default)]
-    pub curseforge_api_source: String,
+    pub curseforge_api_source: CurseForgeSource,
     #[serde(default)]
     pub curseforge_api_base: String,
-    /// Optional personal CurseForge API key; empty uses the built-in key.
+    /// Optional personal key. Auto prefers the official API only when present.
     #[serde(default)]
     pub curseforge_api_key: String,
 }
@@ -331,7 +432,7 @@ impl std::fmt::Debug for DownloadConfig {
             .field("curseforge_api_base", &self.curseforge_api_base)
             .field(
                 "curseforge_api_key_configured",
-                &!self.curseforge_api_key.is_empty(),
+                &!self.curseforge_api_key.trim().is_empty(),
             )
             .finish()
     }
@@ -421,8 +522,9 @@ pub struct Launcher {
     pub renderer_backend: String,
     #[serde(default = "default_gpu_adapter_name")]
     pub gpu_adapter_name: String,
-    #[serde(default = "default_true")]
-    pub stats_upload: bool, // 上传基础统计信息 (默认开启)
+    /// Sonde is opt-in. Missing settings must not start a session before onboarding.
+    #[serde(default)]
+    pub stats_upload: bool,
     #[serde(default = "default_telemetry_endpoint")]
     pub telemetry_endpoint: String,
     #[serde(default = "default_telemetry_key")]

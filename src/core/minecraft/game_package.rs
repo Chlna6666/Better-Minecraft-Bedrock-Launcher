@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::downloads::api::{remove_download_temp, safe_file_name};
 use crate::downloads::manager::{DownloadOptions, DownloadRequest, DownloaderManager};
@@ -108,26 +108,41 @@ pub(crate) enum Acquisition {
 /// source. A refresh transfers a replacement while leaving the cached package
 /// usable until the downloader commits the new file.
 pub(crate) async fn acquire(package: &Package, policy: CachePolicy) -> Result<Acquisition, String> {
+    acquire_with_staging(package, policy, None).await
+}
+
+/// A non-retaining install downloads into its own scratch directory. It can
+/// reuse a valid durable package, but never removes or replaces that package.
+pub(crate) async fn acquire_with_staging(
+    package: &Package,
+    policy: CachePolicy,
+    staging: Option<Arc<tempfile::TempDir>>,
+) -> Result<Acquisition, String> {
     let file_name = safe_file_name(&package.file_name);
     let reservation = Reservation::new(&file_name)?;
-    let directory = game_downloads_dir();
-    tokio::fs::create_dir_all(&directory)
-        .await
-        .map_err(|error| error.to_string())?;
-    let dest = directory.join(&file_name);
+    let cache_dir = game_downloads_dir();
+    if staging.is_none() {
+        tokio::fs::create_dir_all(&cache_dir)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    let cached = cache_dir.join(&file_name);
     if matches!(policy, CachePolicy::Reuse)
-        && tokio::fs::metadata(&dest)
+        && tokio::fs::metadata(&cached)
             .await
             .is_ok_and(|metadata| metadata.is_file() && metadata.len() != 0)
     {
-        match verify_download_integrity(&dest, package.md5.as_deref()).await {
-            Ok(()) => return Ok(Acquisition::Cached(dest)),
+        match verify_download_integrity(&cached, package.md5.as_deref()).await {
+            Ok(()) => return Ok(Acquisition::Cached(cached)),
             Err(error) => {
-                tracing::debug!(path = %dest.display(), %error, "invalid cached game package");
-                let _ = remove_cached_file(&dest).await;
+                tracing::debug!(path = %cached.display(), %error, "invalid cached game package");
+                if staging.is_none() {
+                    let _ = remove_cached_file(&cached).await;
+                }
             }
         }
     }
+    let dest = staging.as_ref().map(|dir| dir.path().join(&file_name)).unwrap_or(cached);
 
     let task_id = create_task(
         TaskOptions::new(
@@ -147,6 +162,7 @@ pub(crate) async fn acquire(package: &Package, policy: CachePolicy) -> Result<Ac
 
     match crate::tasks::runtime::spawn_download_task(task_id.clone(), async move {
         let result = transfer(&transfer_id, &source, dest, md5).await;
+        drop(staging);
         drop(reservation);
         let (status, message) = match result {
             Ok(CoreResult::Success(path)) => (

@@ -12,7 +12,24 @@ const ORIGIN: &str = "https://bmcbl-plugin.chlna6666.com";
 const MAX_PAGE_BYTES: usize = 128 * 1024;
 const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024;
 type ReadmeKey = (String, String, String);
-type CachedReadme = (ReadmeKey, Instant, Option<String>);
+type CachedReadme = (ReadmeKey, Instant, Arc<ProjectPackage>);
+
+#[derive(Debug)]
+pub(crate) enum ProjectError {
+    ApiVersion(String),
+    Unavailable(String),
+}
+
+impl From<String> for ProjectError {
+    fn from(error: String) -> Self { Self::Unavailable(error) }
+}
+
+pub(crate) struct ProjectPackage {
+    pub(crate) manifest: super::manifest::PluginManifest,
+    pub(crate) readme: Option<String>,
+    pub(crate) filename: String,
+    pub(crate) size: u64,
+}
 static READMES: Mutex<VecDeque<CachedReadme>> = Mutex::new(VecDeque::new());
 
 #[derive(Clone, Default)]
@@ -29,6 +46,8 @@ pub(crate) struct Plugin {
     pub(crate) description: String,
     pub(crate) publisher: String,
     pub(crate) status: String,
+    #[serde(default)]
+    pub(crate) category: Option<String>,
     pub(crate) version: String,
     /// Downloads of .bmcblx plugin packages, excluding platform-specific
     /// native libraries. Preserve the existing registry JSON field name.
@@ -190,11 +209,11 @@ pub(crate) async fn catalog(previous: Catalog) -> Result<Catalog, String> {
     })
 }
 
-pub(crate) async fn readme(
+pub(crate) async fn project(
     id: String,
     version: String,
     locale: String,
-) -> Result<Option<String>, String> {
+) -> Result<Arc<ProjectPackage>, ProjectError> {
     let key = (id.clone(), version.clone(), locale.clone());
     {
         let mut cache = READMES.lock().unwrap_or_else(|error| error.into_inner());
@@ -203,40 +222,45 @@ pub(crate) async fn readme(
             return Ok(document.clone());
         }
     }
-    let package = crate::downloads::verified::fetch(package(&id, &version).await?).await?;
-    let document = crate::tasks::runtime::blocking::run_io(move || {
-        super::manifest::read_package_readme(&package, &id, &version, &locale)
+    let request = checked_package(&id, &version).await?;
+    let filename = request.filename.clone();
+    let size = request.size;
+    let path = crate::downloads::verified::fetch(request).await?;
+    let (manifest, readme) = crate::tasks::runtime::blocking::run_io(move || {
+        super::manifest::read_catalog_project(&path, &id, &version, &locale)
             .map_err(|error| error.to_string())
-    })
-    .await??;
-    if document.as_ref().is_none_or(|text| text.len() <= 512 * 1024) {
-        let mut cache = READMES.lock().unwrap_or_else(|error| error.into_inner());
-        cache.retain(|(cached, _, _)| cached != &key);
-        if cache.len() >= 16 {
-            cache.pop_front();
-        }
-        cache.push_back((key, Instant::now(), document.clone()));
-    }
-    Ok(document)
+    }).await??;
+    let project = Arc::new(ProjectPackage { manifest, readme, filename, size });
+    let mut cache = READMES.lock().unwrap_or_else(|error| error.into_inner());
+    cache.retain(|(cached, _, _)| cached != &key);
+    if cache.len() >= 16 { cache.pop_front(); }
+    cache.push_back((key, Instant::now(), project.clone()));
+    Ok(project)
 }
 
 pub(crate) async fn package(id: &str, version: &str) -> Result<Request, String> {
+    checked_package(id, version).await.map_err(|error| match error {
+        ProjectError::ApiVersion(version) => format!("插件 API {version} 不兼容"),
+        ProjectError::Unavailable(error) => error,
+    })
+}
+
+async fn checked_package(id: &str, version: &str) -> Result<Request, ProjectError> {
     super::manifest::validate_plugin_id(id).map_err(|error| error.to_string())?;
     let client = crate::http::proxy::clients::client().map_err(|error| error.to_string())?;
     let detail: Detail =
         decode(&fetch(&client, &format!("/v1/plugins/{id}.json"), MAX_INDEX_BYTES).await?)?;
-    if detail.schema_version != 1
-        || detail.api_version != crate::plugins::manifest::CURRENT_API_VERSION
-        || detail.id != id
-        || detail.version != version
-    {
-        return Err("目录已更新或插件 API 不兼容，请刷新后重试".into());
+    if detail.schema_version != 1 || detail.id != id || detail.version != version {
+        return Err(ProjectError::Unavailable("目录已更新，请刷新后重试".into()));
+    }
+    if detail.api_version != crate::plugins::manifest::CURRENT_API_VERSION {
+        return Err(ProjectError::ApiVersion(detail.api_version));
     }
     let asset = detail
         .assets
         .into_iter()
         .find(|asset| asset.filename.ends_with(".bmcblx"))
-        .ok_or("该版本未发布插件包")?;
+        .ok_or_else(|| ProjectError::Unavailable("该版本未发布插件包".into()))?;
     let mut urls = Vec::new();
     for source in asset.sources {
         match source {

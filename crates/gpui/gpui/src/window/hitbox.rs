@@ -347,13 +347,32 @@ impl TooltipId {
 
 pub(crate) struct TooltipBounds {
     pub(super) id: TooltipId,
+    pub(super) view: EntityId,
     pub(super) bounds: Bounds<Pixels>,
+}
+
+impl HitTest {
+    pub(super) fn hovering_tooltip_source(&self, hitbox: HitboxId) -> bool {
+        self.tooltip_source_rank(hitbox).is_some()
+    }
+
+    pub(super) fn tooltip_source_rank(&self, hitbox: HitboxId) -> Option<usize> {
+        self.ids.iter().take(self.hover_hitbox_count).position(|id| *id == hitbox)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TooltipTrigger {
+    pub(crate) hitbox: HitboxId,
+    pub(crate) passive: Option<TooltipId>,
+    pub(crate) on_leave: Rc<dyn Fn(&mut Window)>,
 }
 
 #[derive(Clone)]
 pub(crate) struct TooltipRequest {
     pub(super) id: TooltipId,
     pub(super) tooltip: AnyTooltip,
+    pub(super) trigger: Option<TooltipTrigger>,
 }
 
 impl Window {

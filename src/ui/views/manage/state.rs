@@ -12,28 +12,21 @@ use crate::ui::components::input::InputState;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ManageTab {
-    Statistics,
+    Overview,
+    Map,
     Mod,
     ResourcePack,
     SkinPack,
     Cape,
-    Map,
-    Screenshot,
     Server,
+    Screenshot,
+    Statistics,
+    VersionSettings,
 }
 
 impl ManageTab {
     pub const fn index(self) -> usize {
-        match self {
-            Self::Statistics => 0,
-            Self::Mod => 1,
-            Self::ResourcePack => 2,
-            Self::SkinPack => 3,
-            Self::Cape => 4,
-            Self::Map => 5,
-            Self::Screenshot => 6,
-            Self::Server => 7,
-        }
+        self as usize
     }
 }
 
@@ -217,8 +210,28 @@ pub enum ManageServerMotdStatus {
     Offline(SharedString),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LibrarySort {
+    #[default]
+    Recent,
+    Name,
+    PlayTime,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum InstanceAction {
+    Settings,
+    Rename,
+    OpenFolder,
+    Shortcut,
+    Remove,
+}
+
 #[derive(Clone)]
 pub struct ManagePageState {
+    pub(crate) pending_instance_action: Option<(SharedString, InstanceAction)>,
+    pub(crate) enter_from_home: bool,
+    pub(crate) library_sort: LibrarySort,
     pub tab: ManageTab,
     pub tab_anim_seq: u64,
     pub tab_anim_from: ManageTab,
@@ -243,6 +256,7 @@ pub struct ManagePageState {
     pub asset_sort_key: ManageAssetSortKey,
     pub asset_sort_desc: bool,
     pub selected_asset_keys: Vec<SharedString>,
+    pub(super) asset_selection_mode: bool,
 
     pub version_config: ManageVersionConfig,
     pub version_config_loading: bool,
@@ -280,12 +294,65 @@ pub struct ManagePageState {
 }
 
 impl ManagePageState {
+    pub(crate) fn select_tab(&mut self, tab: ManageTab) -> bool {
+        if self.tab == tab {
+            return false;
+        }
+
+        self.tab_anim_from = self.tab;
+        self.tab_anim_seq = self.tab_anim_seq.wrapping_add(1);
+        let now = Instant::now();
+        self.tab_anim_started_at = Some(now);
+        self.tab = tab;
+        self.asset_selection_mode = false;
+        self.selected_asset_keys.clear();
+        match tab {
+            ManageTab::Map | ManageTab::Screenshot => {
+                self.asset_sort_key = ManageAssetSortKey::Date;
+                self.asset_sort_desc = true;
+            }
+            ManageTab::Overview
+            | ManageTab::Statistics
+            | ManageTab::Mod
+            | ManageTab::ResourcePack
+            | ManageTab::SkinPack
+            | ManageTab::Cape
+            | ManageTab::Server
+            | ManageTab::VersionSettings => {
+                self.asset_sort_key = ManageAssetSortKey::Name;
+                self.asset_sort_desc = false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn selected(&self) -> Option<&ManagedVersionEntry> {
+        let folder = self.selected_folder.as_ref()?;
+        self.versions.iter().find(|entry| entry.folder == *folder)
+    }
+
+    pub(crate) fn select(&mut self, folder: &SharedString, path: &SharedString) -> bool {
+        if !self
+            .versions
+            .iter()
+            .any(|v| v.folder == *folder && v.path == *path)
+        {
+            return false;
+        }
+        if self.selected_folder.as_ref() != Some(folder) {
+            self.selected_folder = Some(folder.clone());
+            self.asset_selection_mode = false;
+            self.selected_asset_keys.clear();
+            self.tab_anim_from = self.tab;
+            self.tab_anim_started_at = Some(Instant::now());
+            self.pack_subtype_anim_from = self.pack_subtype;
+            self.pack_subtype_anim_started_at = None;
+        }
+        true
+    }
+
     pub(super) fn selected_instance_revision(&self) -> ManagedInstanceRevision {
-        let selected = self.selected_folder.as_ref().and_then(|folder| {
-            self.versions
-                .iter()
-                .find(|version| &version.folder == folder)
-        });
+        let selected = self.selected();
         ManagedInstanceRevision {
             folder: selected.map(|version| version.folder.clone()),
             path: selected.map(|version| version.path.clone()),
@@ -342,6 +409,7 @@ impl ManagePageState {
     pub fn has_releasable_route_state(&self) -> bool {
         self.search_input.is_some()
             || self.has_transient_requests()
+            || self.asset_selection_mode
             || !self.selected_asset_keys.is_empty()
             || self.selected_asset_keys.capacity() != 0
             || !self.gdk_users.is_empty()
@@ -362,6 +430,7 @@ impl ManagePageState {
     pub fn release_route_state(&mut self) {
         self.reset_transient_requests();
         self.selected_asset_keys = Vec::new();
+        self.asset_selection_mode = false;
         self.gdk_users = Arc::from([]);
         self.gdk_users_error = None;
         self.assets = Arc::from([]);
@@ -380,9 +449,12 @@ impl ManagePageState {
 impl Default for ManagePageState {
     fn default() -> Self {
         Self {
-            tab: ManageTab::Mod,
+            pending_instance_action: None,
+            enter_from_home: false,
+            library_sort: LibrarySort::Recent,
+            tab: ManageTab::Overview,
             tab_anim_seq: 0,
-            tab_anim_from: ManageTab::Mod,
+            tab_anim_from: ManageTab::Overview,
             tab_anim_started_at: None,
             versions_revision: 0,
             loaded: false,
@@ -401,6 +473,7 @@ impl Default for ManagePageState {
             asset_sort_key: ManageAssetSortKey::Name,
             asset_sort_desc: false,
             selected_asset_keys: Vec::new(),
+            asset_selection_mode: false,
             version_config: ManageVersionConfig::default(),
             version_config_loading: false,
             version_config_error: None,
@@ -597,6 +670,22 @@ pub struct ManagedVersionEntry {
 }
 
 impl ManagedVersionEntry {
+    pub(crate) fn launch(&self, args: Option<SharedString>, cx: &mut gpui::App) {
+        let descriptor = crate::ui::hooks::launcher::LaunchVersionDescriptor {
+            folder: self.folder.clone(),
+            name: self.name.clone(),
+            version: self.version.clone(),
+            kind: self.kind.clone(),
+            path: self.path.clone(),
+            launch_args: args,
+        };
+        let _ = crate::ui::hooks::launcher::start(descriptor, cx);
+    }
+
+    pub(crate) fn subtitle(&self) -> SharedString {
+        format!("{} · {}", self.version, self.kind.to_ascii_uppercase()).into()
+    }
+
     pub fn build_type(&self) -> BuildType {
         if self.kind.eq_ignore_ascii_case("gdk") {
             BuildType::Gdk

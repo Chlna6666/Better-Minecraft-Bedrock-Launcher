@@ -17,7 +17,10 @@ impl TasksPageView {
             // A resident page may have missed Theme/I18n updates while inactive.
             // Reactivation must refresh its cached visual tree even if tasks are unchanged.
             cx.notify();
-            self.apply_render_model(super::build_render_model(), cx);
+            self.refresh_task_snapshots();
+            self.apply_render_model(self.local_render_model(), cx);
+        } else {
+            self.details_task = None;
         }
     }
 
@@ -67,18 +70,18 @@ impl TasksPageView {
         let mut this = Self {
             _subscriptions: Vec::new(),
             confirm_dialog: None,
+            details_task: None,
             task_snapshots: task_manager::snapshot_arcs_map(),
+            dismissed_completed: Default::default(),
             render_model: super::TasksPageRenderModel::loading(),
+            filter: super::TaskFilter::default(),
             card_motions: Default::default(),
-            finished_hold_until: Default::default(),
-            hidden_finished_ids: Default::default(),
-            user_cancelled_ids: Default::default(),
             pending_exit_motions: Default::default(),
             transition_cards: Default::default(),
             motion_sequence: 0,
             active: true,
         };
-        this.apply_render_model(super::build_render_model(), cx);
+        this.apply_render_model(this.local_render_model(), cx);
 
         this._subscriptions
             .push(
@@ -153,6 +156,16 @@ impl TasksPageView {
         cx.notify();
     }
 
+    pub(super) fn open_task_details(&mut self, id: Arc<str>, cx: &mut Context<Self>) {
+        self.details_task = Some(id);
+        cx.notify();
+    }
+
+    pub(super) fn close_task_details(&mut self, cx: &mut Context<Self>) {
+        self.details_task = None;
+        cx.notify();
+    }
+
     pub(crate) fn close_confirm(&mut self, cx: &mut Context<Self>) {
         self.confirm_dialog = None;
         cx.notify();
@@ -186,6 +199,36 @@ impl TasksPageView {
         cx.notify();
     }
 
+    pub(super) fn has_clearable_completed(&self) -> bool {
+        self.task_snapshots.values().any(|snapshot| {
+            super::is_clearable_completion(snapshot)
+                && self.dismissed_completed.get(snapshot.id.as_ref()) != Some(&snapshot.sequence)
+        })
+    }
+
+    pub(super) fn prompt_clear_completed(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self
+            .task_snapshots
+            .values()
+            .filter(|snapshot| {
+                super::is_clearable_completion(snapshot)
+                    && self.dismissed_completed.get(snapshot.id.as_ref())
+                        != Some(&snapshot.sequence)
+            })
+            .map(|snapshot| (snapshot.id.clone(), snapshot.sequence))
+            .collect::<Vec<_>>();
+        if snapshot.is_empty() {
+            return;
+        }
+        self.open_confirm(
+            Arc::from(""),
+            t!("Tasks.clear_completed_title"),
+            t!("Tasks.clear_completed_description", count = snapshot.len()),
+            TaskConfirmAction::ClearCompleted(snapshot),
+            cx,
+        );
+    }
+
     pub(super) fn perform_confirm_action(
         &mut self,
         task_id: Arc<str>,
@@ -194,11 +237,6 @@ impl TasksPageView {
     ) {
         match action {
             TaskConfirmAction::CancelTask => {
-                self.mark_user_cancelled(task_id.clone());
-                if let Some(snapshot) = task_manager::snapshot_arc(task_id.as_ref()) {
-                    let model = super::build_task_card_model(snapshot.as_ref());
-                    self.schedule_exit_motion(task_id.clone(), model, cx);
-                }
                 let _ = command::apply(&TaskOwner::Core, task_id.as_ref(), TaskCommand::Cancel);
                 if let Some(snapshot) = task_manager::snapshot_arc(task_id.as_ref()) {
                     self.apply_task_snapshot(snapshot);
@@ -207,12 +245,27 @@ impl TasksPageView {
                 self.close_confirm(cx);
             }
             TaskConfirmAction::RemoveTask => {
-                if let Some(snapshot) = task_manager::snapshot_arc(task_id.as_ref()) {
-                    let model = super::build_task_card_model(snapshot.as_ref());
-                    self.schedule_exit_motion(task_id.clone(), model, cx);
+                let terminal = task_manager::snapshot_arc(task_id.as_ref())
+                    .is_some_and(|snapshot| snapshot.is_terminal());
+                if terminal && task_manager::remove_task(task_id.as_ref()) {
+                    if self.render_model_contains_task(task_id.as_ref()) {
+                        self.schedule_exit_motion(task_id.clone());
+                    }
+                    self.remove_task_snapshot(task_id.as_ref());
+                    self.apply_render_model(self.local_render_model(), cx);
                 }
-                task_manager::remove_task(task_id.as_ref());
-                self.remove_task_snapshot(task_id.as_ref());
+                self.close_confirm(cx);
+            }
+            TaskConfirmAction::ClearCompleted(candidates) => {
+                // Only hide this exact reviewed set in this view. The task
+                // manager keeps the original snapshots, results and logs.
+                for (id, sequence) in candidates {
+                    if task_manager::snapshot_arc(id.as_ref()).is_some_and(|snapshot| {
+                        super::is_clearable_completion(&snapshot) && snapshot.sequence == sequence
+                    }) {
+                        self.dismissed_completed.insert(id, sequence);
+                    }
+                }
                 self.apply_render_model(self.local_render_model(), cx);
                 self.close_confirm(cx);
             }

@@ -10,7 +10,7 @@ use super::settings::AppStateConfig;
 /// v3 从新用户实际操作路径重新组织导览，并补齐任务、管理内容、设置与工具页面。
 /// v4 将引导改为自适应聚焦式布局：说明卡根据真实高光区域自动避让，窄窗口
 /// 也保留 spotlight；演示数据只在真实任务/版本为空时出现。
-/// 当后续新增必须再次展示给现有用户的重要功能教学时继续递增。
+/// 新的欢迎流程仍满足 v4 完成契约。已完成的用户可手动重看，不会因界面更新被强制重走。
 pub const CURRENT_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
