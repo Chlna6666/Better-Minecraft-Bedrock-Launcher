@@ -60,6 +60,7 @@ async fn load_statistics(mut versions: Vec<LaunchVersionEntry>) -> Result<Vec<La
             match crate::core::version::game_info::load(Path::new(version.path.as_ref())) {
                 Ok(game_info) => version.game_info = Arc::new(game_info),
                 Err(error) => {
+                    Arc::make_mut(&mut version.game_info).load_failed = true;
                     tracing::warn!(folder = %version.folder, %error, "failed to load game statistics");
                 }
             }

@@ -72,7 +72,7 @@ impl View {
     }
 
     pub(super) fn map_shortcuts_allowed(&self, window: &Window, cx: &App) -> bool {
-        !self.text_input_focused(window, cx) && self.map_focus_handle.is_focused(window)
+        self.map_canvas_visible() && !self.text_input_focused(window, cx) && self.map_focus_handle.is_focused(window)
     }
 
     pub(super) fn set_mode(&mut self, mode: ViewerMode, cx: &mut Context<Self>) {
@@ -216,10 +216,11 @@ impl View {
     }
 
     pub(super) fn close_all_menus(&mut self, cx: &mut Context<Self>) {
-        let changed = self.context_menu.take().is_some()
-            || self.professional.entity_context_target.take().is_some()
-            || self.player_workspace.item_context_menu.take().is_some()
-            || self.players.context_target.take().is_some()
+        // All menu targets must be retired, even if the first one was open.
+        let changed = (self.context_menu.take().is_some()
+            | self.professional.entity_context_target.take().is_some()
+            | self.player_workspace.item_context_menu.take().is_some()
+            | self.players.context_target.take().is_some())
             || self.ui_state.top_more_open
             || self.ui_state.context_more_open
             || self.ui_state.context_paste_open;
@@ -240,7 +241,12 @@ impl View {
             MapViewerAction::ImportStructureFile => self.open_import_structure_dialog(cx),
             MapViewerAction::ShowWorld3dEditor => self.show_world3d_editor_window(cx),
             MapViewerAction::ToggleTopMore => self.toggle_top_more(cx),
-            MapViewerAction::ToggleLeftPanel => self.toggle_left_panel(cx),
+            MapViewerAction::ToggleParameters => {
+                self.ui_state.parameters_hidden = !self.ui_state.parameters_hidden;
+                self.import_canvas_bounds = None;
+                cx.notify();
+            }
+            MapViewerAction::Navigate(target) => self.navigate_workspace(target, cx),
             MapViewerAction::ToggleLeftPanelKind(panel) => self.toggle_left_panel_kind(panel, cx),
             MapViewerAction::ToggleBottomTab(tab) => self.toggle_bottom_tab(tab, cx),
             MapViewerAction::ToggleRightPanel(panel) => self.toggle_right_panel_kind(panel, cx),
@@ -325,35 +331,62 @@ impl View {
         cx.notify();
     }
 
-    pub(super) fn toggle_right_panel(&mut self, cx: &mut Context<Self>) {
-        if self.ui_state.right_panel_open {
-            self.close_right_panel(cx);
-            return;
+    pub(super) fn navigate_workspace(&mut self, destination: Workspace, cx: &mut Context<Self>) {
+        if destination == self.ui_state.workspace() { return; }
+        // Selection changes are synchronous. Do not let a previous editor
+        // receive a late click, a stale menu action or a release from a drag.
+        self.cancel_pointer_captures("workspace change", cx);
+        self.close_all_menus(cx);
+        self.ui_state.bottom_panel_open = false;
+        self.status = SharedString::default();
+        self.ui_state.parameters_hidden = false;
+        self.import_canvas_bounds = None;
+        self.map_image.picking_frame_center = false;
+        if self.player_active() {
+            self.player_workspace.open_first_after_refresh = false;
+            self.player_workspace.pressed_item = None;
+            self.player_workspace.press_generation = self.player_workspace.press_generation.wrapping_add(1);
+            self.players.pending_save_confirmation = None;
+            self.ui_state.close_player_panes();
         }
-        self.ui_state.set_right_panel_open(true);
-        self.update_viewport_after_dock_change(cx);
-        cx.notify();
+        if self.ui_state.right_panel_open {
+            match self.ui_state.active_right_panel {
+                MapViewerRightPanel::Generator | MapViewerRightPanel::ImageGenerator => {
+                    self.release_live_preview(self.ui_state.active_right_panel);
+                    if !self.map_write_busy() { self.clear_live_structure_preview(cx); }
+                }
+                MapViewerRightPanel::MapImage => self.release_map_image_preview(),
+                MapViewerRightPanel::Preview3d => self.clear_preview_3d_resources(false),
+                _ => {}
+            }
+            self.ui_state.set_right_panel_open(false);
+        }
+        self.ui_state.active_left_panel = MapViewerLeftPanel::Tools;
+        self.ui_state.left_panel_open = true;
+        match destination {
+            Workspace::Map => {
+                self.update_viewport_after_dock_change(cx);
+                cx.notify();
+            }
+            Workspace::Players => self.toggle_left_panel_kind(MapViewerLeftPanel::Players, cx),
+            Workspace::Model => self.toggle_right_panel_kind(MapViewerRightPanel::Generator, cx),
+            Workspace::Pixels => self.toggle_right_panel_kind(MapViewerRightPanel::ImageGenerator, cx),
+            Workspace::MapArt => self.toggle_right_panel_kind(MapViewerRightPanel::MapImage, cx),
+        }
     }
 
     pub(super) fn close_right_panel(&mut self, cx: &mut Context<Self>) {
         if !self.ui_state.right_panel_open {
             return;
         }
-        if self.ui_state.active_right_panel == MapViewerRightPanel::Player {
-            self.close_player_workspace(cx);
+        if self.ui_state.active_right_panel.is_import() {
+            self.ui_state.parameters_hidden = true;
+            self.import_canvas_bounds = None;
+            cx.notify();
             return;
         }
         if self.ui_state.active_right_panel == MapViewerRightPanel::Preview3d {
             self.clear_preview_3d_resources(false);
-        }
-        if self.ui_state.active_right_panel == MapViewerRightPanel::MapImage {
-            self.release_map_image_preview();
-        }
-        if matches!(
-            self.ui_state.active_right_panel,
-            MapViewerRightPanel::Generator | MapViewerRightPanel::ImageGenerator
-        ) {
-            self.release_live_preview(self.ui_state.active_right_panel);
         }
         self.ui_state.set_right_panel_open(false);
         self.update_viewport_after_dock_change(cx);
@@ -399,8 +432,17 @@ impl View {
     pub(super) fn update_viewport_after_dock_change(&mut self, cx: &mut Context<Self>) {
         self.ui_state
             .clamp_sizes(self.window_width, self.window_height);
+        if !self.map_canvas_visible() {
+            if self.last_visible_tile_signature.take().is_some() {
+                // Results from the previous map must not publish their status
+                // into the newly selected file, even if I/O finishes late.
+                self.invalidate_overlay_queries();
+                self.cancel_professional_overlay_query();
+            }
+            return;
+        }
         let size = size(px(self.window_width), px(self.window_height));
-        if self.viewport.set_size(self.center_stage_size(size)) {
+        if self.viewport.set_size(self.center_stage_size(size)) || self.last_visible_tile_signature.is_none() {
             self.invalidate_overlay_queries();
             self.ensure_visible_tiles(cx);
             self.refresh_professional_render_caches(cx);
@@ -409,14 +451,12 @@ impl View {
     }
 
     pub(super) fn toggle_left_panel(&mut self, cx: &mut Context<Self>) {
-        self.ui_state.left_panel_open = !self.ui_state.left_panel_open;
-        let size = size(px(self.window_width), px(self.window_height));
-        if self.viewport.set_size(self.center_stage_size(size)) {
-            self.invalidate_overlay_queries();
-            self.ensure_visible_tiles(cx);
-            self.refresh_professional_render_caches(cx);
-            self.refresh_professional_overlays(cx);
+        if self.ui_state.workspace() != Workspace::Map {
+            self.navigate_workspace(Workspace::Map, cx);
+            return;
         }
+        self.ui_state.left_panel_open = !self.ui_state.left_panel_open;
+        self.update_viewport_after_dock_change(cx);
         cx.notify();
     }
 
@@ -425,6 +465,14 @@ impl View {
         panel: MapViewerLeftPanel,
         cx: &mut Context<Self>,
     ) {
+        if panel == MapViewerLeftPanel::Tools && self.ui_state.right_panel_open {
+            self.close_right_panel(cx);
+            self.ui_state.active_left_panel = MapViewerLeftPanel::Tools;
+            self.ui_state.left_panel_open = true;
+            self.update_viewport_after_dock_change(cx);
+            cx.notify();
+            return;
+        }
         if self.ui_state.left_panel_open && self.ui_state.active_left_panel == panel {
             if panel == MapViewerLeftPanel::Players {
                 self.close_player_workspace(cx);
@@ -437,13 +485,13 @@ impl View {
         self.ui_state.left_panel_open = true;
         if panel == MapViewerLeftPanel::Players {
             self.ensure_player_item_catalog(cx);
-            self.player_workspace.center = PlayerWorkspaceCenter::Inventory;
             if self.players.players.is_empty() {
                 self.player_workspace.open_first_after_refresh = true;
-                self.refresh_players(cx);
-            } else if let Some(id) = super::players::preferred_player_id(&self.players.players) {
+                if !self.players.loading { self.refresh_players(cx); }
+            } else if let Some(id) = self.players.selected.clone()
+                .or_else(|| super::players::preferred_player_id(&self.players.players)) {
                 self.player_workspace.open_first_after_refresh = false;
-                self.open_player_workspace(id, PlayerWorkspaceCenter::Inventory, cx);
+                self.open_player_workspace(id, self.player_workspace.center, cx);
                 return;
             }
         } else if self.ui_state.active_right_panel == MapViewerRightPanel::Player {
@@ -456,19 +504,14 @@ impl View {
 
     pub(super) fn toggle_bottom_panel(&mut self, cx: &mut Context<Self>) {
         self.ui_state.bottom_panel_open = !self.ui_state.bottom_panel_open;
-        let size = size(px(self.window_width), px(self.window_height));
-        if self.viewport.set_size(self.center_stage_size(size)) {
-            self.invalidate_overlay_queries();
-            self.ensure_visible_tiles(cx);
-            self.refresh_professional_render_caches(cx);
-            self.refresh_professional_overlays(cx);
-        }
+        self.update_viewport_after_dock_change(cx);
         cx.notify();
     }
 
     pub(super) fn set_bottom_tab(&mut self, tab: MapViewerBottomTab, cx: &mut Context<Self>) {
         self.ui_state.active_bottom_tab = tab;
         self.ui_state.bottom_panel_open = true;
+        self.update_viewport_after_dock_change(cx);
         if tab == MapViewerBottomTab::History {
             self.refresh_history(cx);
         }
@@ -496,12 +539,12 @@ impl View {
             self.close_right_panel(cx);
             return;
         }
-        if self.ui_state.active_right_panel == MapViewerRightPanel::MapImage
+        if self.ui_state.right_panel_open && self.ui_state.active_right_panel == MapViewerRightPanel::MapImage
             && panel != MapViewerRightPanel::MapImage
         {
             self.release_map_image_preview();
         }
-        if self.ui_state.active_right_panel != panel
+        if self.ui_state.right_panel_open && self.ui_state.active_right_panel != panel
             && matches!(
                 self.ui_state.active_right_panel,
                 MapViewerRightPanel::Generator | MapViewerRightPanel::ImageGenerator
@@ -784,9 +827,6 @@ impl View {
             offset_x: self.viewport.offset_x,
             offset_y: self.viewport.offset_y,
             moved: false,
-            last_position: position,
-            last_movement_x: 0.0,
-            last_movement_y: 0.0,
         });
         let colors = self.theme_colors(cx);
         self.sync_interaction_snapshot(colors, cx);
@@ -818,25 +858,16 @@ impl View {
             }
             return;
         };
-        let dx = (position.x - drag.start.x) / px(1.0);
-        let dy = (position.y - drag.start.y) / px(1.0);
-        let mut overlay_invalidated = false;
-        if !drag.moved && dx.hypot(dy) > MAP_CLICK_DRAG_THRESHOLD_PX {
+        let Some((x, y)) = drag.offset_at(position) else { return };
+        let overlay_invalidated = !drag.moved;
+        if overlay_invalidated {
             drag.moved = true;
             self.drag = Some(drag);
             self.mark_viewport_render_dirty();
             self.invalidate_overlay_queries();
-            overlay_invalidated = true;
         }
-        if let Some(active_drag) = self.drag.as_mut() {
-            let movement_x = position.x - active_drag.last_position.x;
-            let movement_y = position.y - active_drag.last_position.y;
-            active_drag.last_position = position;
-            active_drag.last_movement_x = movement_x.into();
-            active_drag.last_movement_y = movement_y.into();
-        }
-        self.viewport.offset_x = drag.offset_x + (position.x - drag.start.x) / px(1.0);
-        self.viewport.offset_y = drag.offset_y + (position.y - drag.start.y) / px(1.0);
+        self.viewport.offset_x = x;
+        self.viewport.offset_y = y;
         self.update_hover_block(position);
         self.mark_viewport_interaction();
         self.pending_viewport_refresh = true;
@@ -867,12 +898,19 @@ impl View {
         }
         if let Some(drag) = self.drag.take() {
             self.mark_viewport_interaction();
-            let dx = (position.x - drag.start.x) / px(1.0);
-            let dy = (position.y - drag.start.y) / px(1.0);
-            if !drag.moved && dx.hypot(dy) <= MAP_CLICK_DRAG_THRESHOLD_PX {
+            let Some((x, y)) = drag.offset_at(position) else {
                 self.select_chunk_tree_tile_at(position, cx);
                 return;
+            };
+            if !drag.moved {
+                self.mark_viewport_render_dirty();
+                self.invalidate_overlay_queries();
             }
+            self.viewport.offset_x = x;
+            self.viewport.offset_y = y;
+            self.update_hover_block(position);
+            self.pending_viewport_refresh = true;
+            self.professional.pending_overlay_refresh = true;
             self.ensure_visible_tiles(cx);
             self.refresh_professional_render_caches(cx);
             self.schedule_viewport_idle_refresh(cx);
@@ -2234,342 +2272,6 @@ impl View {
         cx.notify();
     }
 
-    pub(super) fn export_selection_as_obj(&mut self, cx: &mut Context<Self>) {
-        let Some(selection) = self.professional.selection else {
-            self.status = t!("MapViewer.msg.no_export_selection");
-            cx.notify();
-            return;
-        };
-        let Ok(exact_selection) = ::bedrock_world::ExactChunkSelection::new(selection.chunks())
-        else {
-            self.status = t!("MapViewer.msg.no_export_chunks_in_selection");
-            cx.notify();
-            return;
-        };
-        let default_file_name = format!(
-            "chunk-selection-{}-{}-{}-{}.obj",
-            selection.bounds().min_chunk_x,
-            selection.bounds().min_chunk_z,
-            selection.bounds().max_chunk_x,
-            selection.bounds().max_chunk_z
-        );
-        let Some(path) = pick_save_path("Wavefront OBJ", &["obj"], &default_file_name) else {
-            self.status = t!("MapViewer.msg.obj_cancel");
-            cx.notify();
-            return;
-        };
-        let path = PathBuf::from(path);
-        let chunk_count = exact_selection.len();
-        let task_total = task_progress_units(chunk_count.saturating_add(2));
-        let task_id = task_manager::create_task(
-            task_manager::TaskOptions::new(t!("MapViewer.task.export_obj"), TaskStage::MAP_EXPORT)
-                .detail(
-                    t!(
-                        "MapViewer.msg.task_detail_chunks_file",
-                        count = chunk_count,
-                        file = path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or("selection.obj")
-                    )
-                    .to_string(),
-                )
-                .total(task_total),
-        )
-        .expect("task id must be unique");
-        let cancel = CancelFlag::new();
-        task_manager::register_cooperative_cancel(task_id.clone());
-        task_manager::register_cancel_hook(task_id.clone(), {
-            let cancel = cancel.clone();
-            move || cancel.cancel()
-        });
-        self.context_menu = None;
-        self.set_chunk_transfer_progress(ChunkTransferProgress {
-            phase: TransferPhase::EXPORT_OBJ,
-            completed: 0,
-            total: chunk_count.saturating_add(2),
-        });
-        self.begin_task_toast(
-            &task_id,
-            t!("MapViewer.msg.exporting_obj_chunks", count = chunk_count),
-            cx,
-        );
-        self.status = t!("MapViewer.msg.exporting_obj");
-        let generation = self.metadata_generation;
-        let world_path = self.world_path.clone();
-        let package_paths = preview_3d_resource_package_paths(&world_path, cx);
-        cx.notify();
-
-        cx.spawn(async move |handle, cx| {
-            enum ObjExportEvent {
-                Progress(ChunkTransferProgress),
-                Complete(Result<ObjExportComplete, String>),
-            }
-
-            struct ObjExportComplete {
-                export_dir: PathBuf,
-                material_count: usize,
-                textured_material_count: usize,
-            }
-
-            let (event_sender, mut event_receiver) = unbounded::<ObjExportEvent>();
-            let progress_sender = event_sender.clone();
-            let completion_sender = event_sender.clone();
-            let task_id_for_background = task_id.clone();
-            let cancel_for_background = cancel.clone();
-            let task = cx.background_spawn(async move {
-                let task_id_for_task = task_id_for_background;
-                let cancel_for_task = cancel_for_background;
-                let result = (|| {
-                    check_map_operation_cancelled(&cancel_for_task, &task_id_for_task)?;
-                    // Use the same selected game version as World3d.
-                    let capture_package_paths = package_paths;
-                    let resolver = bedrock_block_model::ObjTextureResolver::try_with_package_roots(
-                        &capture_package_paths,
-                        "textures",
-                    )
-                    .map_err(|error| {
-                        t!(
-                            "MapViewer.msg.resource_load_failed",
-                            error = error.to_string()
-                        )
-                        .to_string()
-                    })?;
-                    let mut block_models = resolver.models().clone();
-                    super::world3d::attach_capture_catalog(
-                        &mut block_models,
-                        &capture_package_paths,
-                    );
-                    let block_models = Arc::new(block_models);
-
-                    let completed_chunks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                    let mesh = super::exact_selection_ops::load_preview_3d_mesh_exact(
-                        super::exact_selection_ops::ExactPreview3dLoadOptions {
-                            world_path: &world_path,
-                            selection: exact_selection,
-                            block_models: Some(block_models),
-                            cancel: Some(cancel_for_task.clone()),
-                            for_export: true,
-                        },
-                        {
-                            let progress_sender = progress_sender.clone();
-                            let completed_chunks = completed_chunks.clone();
-                            let task_id_for_progress = task_id_for_task.clone();
-                            move |mesh, _status| {
-                                let completed = mesh.processed_chunk_count.min(chunk_count);
-                                let previous = completed_chunks
-                                    .swap(completed, std::sync::atomic::Ordering::Relaxed);
-                                task_manager::update_progress(
-                                    &task_id_for_progress,
-                                    ProgressUpdate::advance(task_progress_units(
-                                        completed.saturating_sub(previous),
-                                    ))
-                                    .total(task_total)
-                                    .stage(TaskStage::MAP_EXPORT),
-                                );
-                                if progress_sender
-                                    .unbounded_send(ObjExportEvent::Progress(
-                                        ChunkTransferProgress {
-                                            phase: TransferPhase::BUILD_OBJ_MODEL,
-                                            completed,
-                                            total: chunk_count.saturating_add(2),
-                                        },
-                                    ))
-                                    .is_err()
-                                {
-                                    tracing::debug!("obj export mesh progress receiver dropped");
-                                }
-                            }
-                        },
-                    )
-                    .map_err(|error| error.to_string())?;
-                    check_map_operation_cancelled(&cancel_for_task, &task_id_for_task)?;
-                    if mesh.omitted_face_count != 0 || mesh.truncated_chunk_count != 0 {
-                        return Err(t!(
-                            "MapViewer.msg.mesh_incomplete",
-                            faces = mesh.omitted_face_count,
-                            chunks = mesh.truncated_chunk_count
-                        )
-                        .to_string());
-                    }
-                    let previous =
-                        completed_chunks.swap(chunk_count, std::sync::atomic::Ordering::Relaxed);
-                    task_manager::update_progress(
-                        &task_id_for_task,
-                        ProgressUpdate::advance(task_progress_units(
-                            chunk_count.saturating_sub(previous),
-                        ))
-                        .total(task_total)
-                        .stage(TaskStage::MAP_EXPORT),
-                    );
-                    if progress_sender
-                        .unbounded_send(ObjExportEvent::Progress(ChunkTransferProgress {
-                            phase: TransferPhase::GENERATE_OBJ_TEXT,
-                            completed: chunk_count,
-                            total: chunk_count.saturating_add(2),
-                        }))
-                        .is_err()
-                    {
-                        tracing::debug!("obj export text progress receiver dropped");
-                    }
-                    let export_target = bedrock_block_model::ObjExportTarget::from_path(&path)
-                        .map_err(|error| error.to_string())?;
-                    check_map_operation_cancelled(&cancel_for_task, &task_id_for_task)?;
-                    let texture_directory_name = "textures";
-                    let export = export_preview_3d_obj(
-                        Preview3dObjOptions {
-                            mesh: &mesh,
-                            material_library_name: &export_target.material_library_name,
-                            texture_directory_name,
-                            game_package_paths: &capture_package_paths,
-                        },
-                        |completed, total| {
-                            let scaled = usize::from(total == 0 || completed >= total);
-                            if progress_sender
-                                .unbounded_send(ObjExportEvent::Progress(ChunkTransferProgress {
-                                    phase: TransferPhase::GENERATE_OBJ_TEXT,
-                                    completed: chunk_count.saturating_add(scaled.min(1)),
-                                    total: chunk_count.saturating_add(2),
-                                }))
-                                .is_err()
-                            {
-                                tracing::debug!("obj export text progress receiver dropped");
-                            }
-                        },
-                    )?;
-                    task_manager::update_progress(
-                        &task_id_for_task,
-                        ProgressUpdate::advance(1)
-                            .total(task_total)
-                            .stage(TaskStage::MAP_EXPORT),
-                    );
-                    check_map_operation_cancelled(&cancel_for_task, &task_id_for_task)?;
-                    if progress_sender
-                        .unbounded_send(ObjExportEvent::Progress(ChunkTransferProgress {
-                            phase: TransferPhase::WRITE_OBJ_FILE,
-                            completed: chunk_count.saturating_add(1),
-                            total: chunk_count.saturating_add(2),
-                        }))
-                        .is_err()
-                    {
-                        tracing::debug!("obj export write progress receiver dropped");
-                    }
-                    bedrock_block_model::obj::write_export_files(
-                        &export,
-                        &export_target.obj_path,
-                        &export_target.material_library_path,
-                        &export_target.export_root,
-                    )
-                    .map_err(|error| error.to_string())?;
-                    task_manager::update_progress(
-                        &task_id_for_task,
-                        ProgressUpdate::advance(1)
-                            .total(task_total)
-                            .stage(TaskStage::MAP_EXPORT),
-                    );
-                    Ok::<_, String>(ObjExportComplete {
-                        export_dir: export_target.export_root,
-                        material_count: export.material_count,
-                        textured_material_count: export.textured_material_count,
-                    })
-                })();
-                let status =
-                    map_operation_status_for_result(&result, &cancel_for_task, &task_id_for_task);
-                let message = match (&result, status) {
-                    (Ok(complete), TaskFinishStatus::Completed) => Some(
-                        t!(
-                            "MapViewer.msg.obj_done_path",
-                            path = complete.export_dir.display().to_string()
-                        )
-                        .to_string(),
-                    ),
-                    (Err(error), TaskFinishStatus::Cancelled) => Some(error.clone()),
-                    (Err(error), _) => Some(error.clone()),
-                    _ => None,
-                };
-                task_manager::finish_task(&task_id_for_task, status, message);
-                if completion_sender
-                    .unbounded_send(ObjExportEvent::Complete(result))
-                    .is_err()
-                {
-                    tracing::debug!("obj export completion receiver dropped");
-                }
-            });
-            task.detach();
-            let Some(view) = handle.upgrade() else {
-                return Ok(());
-            };
-            while let Some(event) = event_receiver.next().await {
-                let is_complete = matches!(&event, ObjExportEvent::Complete(_));
-                let task_id_for_ui = task_id.clone();
-                view.update(cx, move |this, cx| {
-                    if this.metadata_generation != generation {
-                        return;
-                    }
-                    match event {
-                        ObjExportEvent::Progress(progress) => {
-                            this.set_chunk_transfer_progress(progress);
-                        }
-                        ObjExportEvent::Complete(result) => match result {
-                            Ok(complete) => {
-                                this.complete_chunk_transfer_progress();
-                                let message = if complete.material_count > 0
-                                    && complete.textured_material_count == 0
-                                {
-                                    t!(
-                                        "MapViewer.msg.obj_done_no_materials",
-                                        path = complete.export_dir.display().to_string()
-                                    )
-                                } else {
-                                    t!(
-                                        "MapViewer.msg.obj_done_materials",
-                                        path = complete.export_dir.display().to_string(),
-                                        found = complete.textured_material_count,
-                                        total = complete.material_count
-                                    )
-                                };
-                                this.status = message.clone();
-                                this.resolve_task_toast(
-                                    &task_id_for_ui,
-                                    toast::ToastKind::Success,
-                                    message,
-                                    cx,
-                                );
-                            }
-                            Err(error) => {
-                                this.finish_chunk_transfer_progress();
-                                if is_map_operation_cancelled_error(&error) {
-                                    let message = t!("MapViewer.msg.obj_cancelled");
-                                    this.status = message.clone();
-                                    this.resolve_task_toast(
-                                        &task_id_for_ui,
-                                        toast::ToastKind::Info,
-                                        message,
-                                        cx,
-                                    );
-                                } else {
-                                    this.status = SharedString::from(error.clone());
-                                    this.resolve_task_toast(
-                                        &task_id_for_ui,
-                                        toast::ToastKind::Error,
-                                        SharedString::from(error),
-                                        cx,
-                                    );
-                                }
-                            }
-                        },
-                    }
-                    cx.notify();
-                })?;
-                if is_complete {
-                    break;
-                }
-            }
-            Ok::<(), anyhow::Error>(())
-        })
-        .detach();
-    }
-
     pub(super) fn export_selection_region_package(&mut self, cx: &mut Context<Self>) {
         let Some(selection) = self.professional.selection else {
             self.status = t!("MapViewer.msg.no_export_selection");
@@ -3573,10 +3275,6 @@ impl View {
             .filter(|chunks| !chunks.is_empty())
             .unwrap_or_else(|| vec![self.active_target_chunk_pos()]);
         self.copy_chunks(chunks, cx);
-    }
-
-    pub(super) fn copy_current_chunk(&mut self, cx: &mut Context<Self>) {
-        self.copy_chunks(vec![self.active_target_chunk_pos()], cx);
     }
 
     pub(super) fn copy_chunks(&mut self, chunks: Vec<ChunkPos>, cx: &mut Context<Self>) {

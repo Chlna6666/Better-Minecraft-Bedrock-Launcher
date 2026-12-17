@@ -186,7 +186,7 @@ impl View {
 
     pub(super) fn create_map_backup(&mut self, cx: &mut Context<Self>) {
         let world_path = self.world_path.clone();
-        let map_name = self.asset.display_name.to_string();
+        let map_name = self.world_name.to_string();
         self.begin_edit_toast(
             t!("MapViewer.history.history_panel.creating_full_map_backup"),
             cx,
@@ -300,6 +300,17 @@ impl View {
             .selected_entry_id
             .as_ref()
             .and_then(|id| self.history.entries.iter().find(|entry| &entry.id == id));
+        if self.history.entries.is_empty() {
+            return div().flex_1().min_h(px(0.)).px(px(14.)).pt(px(8.)).flex().flex_col()
+                .child(self.render_history_toolbar(colors, cx))
+                .child(div().flex_1().flex().items_center().justify_center()
+                    .text_size(px(13.)).text_color(colors.text_secondary)
+                    .child(if let Some(error) = self.history.error.as_ref() {
+                        error.to_string()
+                    } else if self.history.loading {
+                        t!("MapViewer.history.history_panel.loading_history").to_string()
+                    } else { t!("MapViewer.history.history_panel.history_empty").to_string() }));
+        }
         div()
             .flex_1()
             .min_h(px(0.0))
@@ -319,31 +330,7 @@ impl View {
                         div()
                             .flex_1()
                             .min_h(px(0.0))
-                            .rounded(px(crate::ui::theme::tokens::radius::SM))
-                            .border_1()
-                            .border_color(Hsla {
-                                a: 0.24,
-                                ..colors.border
-                            })
-                            .bg(Hsla {
-                                a: 0.42,
-                                ..colors.surface_hover
-                            })
                             .overflow_y_scrollbar()
-                            .when(self.history.entries.is_empty(), |this| {
-                                this.child(
-                                    div()
-                                        .p(px(12.0))
-                                        .text_size(px(12.0))
-                                        .line_height(px(18.0))
-                                        .text_color(colors.text_muted)
-                                        .child(if self.history.loading {
-                                            t!("MapViewer.history.history_panel.loading_history")
-                                        } else {
-                                            t!("MapViewer.history.history_panel.history_empty")
-                                        }),
-                                )
-                            })
                             .children(self.history.entries.iter().map(|entry| {
                                 self.render_history_entry(colors, entry, cx)
                                     .into_any_element()
@@ -354,22 +341,13 @@ impl View {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                    .border_1()
-                    .border_color(Hsla {
-                        a: 0.24,
-                        ..colors.border
-                    })
-                    .bg(Hsla {
-                        a: 0.38,
-                        ..colors.surface_hover
-                    })
+                    .border_l_1().border_color(colors.border)
                     .p(px(12.0))
                     .overflow_y_scrollbar()
                     .text_size(px(12.0))
                     .line_height(px(19.0))
                     .text_color(colors.text_secondary)
-                    .child(history_visualization_legend(colors, &self.history, cx))
+                    .when(selected.is_some(), |panel| panel.child(history_visualization_legend(colors, &self.history, cx)))
                     .child(history_detail_text(
                         selected,
                         self.history.error.as_ref(),
@@ -594,7 +572,7 @@ impl View {
         self.history.applying = true;
         let task_id = task_manager::create_task(
             task_manager::TaskOptions::new(label.clone(), TaskStage::HISTORY_OPERATION)
-                .detail(self.asset.display_name.to_string())
+                .detail(self.world_name.to_string())
                 .total(task_progress_units(1)),
         )
         .expect("task id must be unique");

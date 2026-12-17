@@ -467,8 +467,13 @@ fn collect_missing_uwp_dependencies(
 }
 
 #[cfg(windows)]
+pub(crate) fn inspect_uwp_dependencies() -> Result<Vec<MissingUwpDependency>> {
+    collect_missing_uwp_dependencies(read_installed_uwp_packages())
+}
+
+#[cfg(windows)]
 pub fn compute_missing_uwp_dependencies() -> Vec<MissingUwpDependency> {
-    let missing = match collect_missing_uwp_dependencies(read_installed_uwp_packages()) {
+    let missing = match inspect_uwp_dependencies() {
         Ok(missing) => missing,
         Err(error) => {
             warn!(error = ?error, "读取当前用户的 AppX 包失败，跳过 UWP 依赖检查");

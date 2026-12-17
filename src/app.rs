@@ -46,7 +46,9 @@ pub(crate) struct AppBootstrap {
     gpu_adapter_name: Option<String>,
     startup_check_updates: bool,
     agreement_accepted: bool,
+    agreement_in_onboarding: bool,
     onboarding_completed: bool,
+    onboarding_system_locale: crate::i18n::Locale,
     #[cfg(windows)]
     storage_migration: Option<crate::utils::file_ops::windows::StorageMigration>,
     launch_mode: LaunchMode,
@@ -61,11 +63,15 @@ impl AppBootstrap {
     pub(crate) async fn from_config(
         config: crate::config::settings::Config,
         launch_mode: LaunchMode,
-        #[cfg(windows)] storage_migration: Option<crate::utils::file_ops::windows::StorageMigration>,
+        #[cfg(windows)] storage_migration: Option<
+            crate::utils::file_ops::windows::StorageMigration,
+        >,
     ) -> Self {
+        let system_language = crate::utils::system_info::system_language();
+        let onboarding_system_locale = crate::i18n::Locale::from_code(&system_language).unwrap_or(crate::i18n::Locale::EnUs);
         let lang = config.launcher.language.trim();
         let locale_code = if lang.eq_ignore_ascii_case("auto") || lang.is_empty() {
-            crate::utils::system_info::system_language()
+            system_language
         } else {
             lang.replace('_', "-")
         };
@@ -77,21 +83,24 @@ impl AppBootstrap {
         // Legacy agreement/onboarding migration may read, flush, and remove files. Resolve it on
         // the blocking pool before GPUI takes ownership of the foreground thread; UI globals below
         // then initialize from these in-memory booleans only.
-        let startup_gate_state = crate::tasks::runtime::blocking::run_io(|| {
+        let config_agreement_fallback = config.app_state.agreement_accepted_version;
+        let startup_gate_state = crate::tasks::runtime::blocking::run_io(move || {
             (
-                crate::config::agreement::is_current_agreement_accepted(),
+                crate::config::agreement::accepted_agreement_version().unwrap_or_else(|error| {
+                    warn!(%error, "failed to read the accepted agreement version");
+                    config_agreement_fallback
+                }),
                 crate::config::onboarding::is_complete(),
             )
         });
         let (gpu_adapter_name, startup_gate_state) =
             tokio::join!(gpu_adapter_name, startup_gate_state);
-        let (agreement_accepted, onboarding_completed) = match startup_gate_state {
+        let (agreement_version, onboarding_completed) = match startup_gate_state {
             Ok(state) => state,
             Err(error) => {
                 warn!(%error, "failed to resolve startup agreement/onboarding state");
                 (
-                    config.app_state.agreement_accepted_version
-                        >= crate::config::agreement::CURRENT_AGREEMENT_VERSION,
+                    config.app_state.agreement_accepted_version,
                     config.app_state.onboarding_completed_version
                         >= crate::config::onboarding::CURRENT_VERSION,
                 )
@@ -107,8 +116,11 @@ impl AppBootstrap {
             renderer_backend,
             gpu_adapter_name,
             startup_check_updates: config.launcher.auto_check_updates,
-            agreement_accepted,
+            agreement_accepted: agreement_version >= crate::config::agreement::CURRENT_AGREEMENT_VERSION,
+            agreement_in_onboarding: cfg!(any(target_os = "windows", target_os = "linux"))
+                && agreement_version == 0 && !onboarding_completed,
             onboarding_completed,
+            onboarding_system_locale,
             #[cfg(windows)]
             storage_migration,
             launch_mode,
@@ -321,12 +333,16 @@ pub(crate) fn run(bootstrap: AppBootstrap) -> Result<()> {
 
         gpui_router::init(cx);
         if bootstrap.launch_mode.is_main() {
-            let preloaded_backgrounds = crate::ui::main_window::preload_background_bytes(
-                &bootstrap.config.custom_style.background_option,
-                &bootstrap.config.custom_style.local_image_path,
-                &bootstrap.config.custom_style.network_image_url,
-                cx,
-            );
+            let preloaded_backgrounds = if bootstrap.config.custom_style.background_opacity > 0. {
+                crate::ui::main_window::preload_background_bytes(
+                    &bootstrap.config.custom_style.background_option,
+                    &bootstrap.config.custom_style.local_image_path,
+                    &bootstrap.config.custom_style.network_image_url,
+                    cx,
+                )
+            } else {
+                0
+            };
             if preloaded_backgrounds > 0 {
                 debug!("startup background compressed image bytes preload scheduled");
             }
@@ -356,11 +372,7 @@ pub(crate) fn run(bootstrap: AppBootstrap) -> Result<()> {
                 }
             }
         } else if let LaunchMode::Import(ref import_context) = bootstrap.launch_mode {
-            crate::ui::window::import::open_import_path(
-                import_context.file_path.clone(),
-                crate::ui::window::import::ImportWindowTarget::default(),
-                cx,
-            );
+            crate::ui::interface::open_import(import_context.file_path.clone(), cx);
         }
 
         register_lifecycle(cx);
@@ -442,7 +454,6 @@ fn build_state(cx: &mut App, bootstrap: &AppBootstrap) {
         panic!("application I18n must be registered once");
     }
     cx.default_global::<LanguageController>();
-    cx.default_global::<crate::ui::state::navigation::NavState>();
     cx.default_global::<crate::ui::views::download::state::DownloadPageState>();
     cx.default_global::<crate::ui::state::local_versions::LocalVersionsState>();
     cx.default_global::<crate::ui::state::import::AssetChangeState>();
@@ -458,9 +469,11 @@ fn build_state(cx: &mut App, bootstrap: &AppBootstrap) {
     cx.default_global::<crate::ui::state::update::UpdateState>();
     cx.default_global::<crate::ui::state::agreement::AgreementState>();
     #[cfg(windows)]
-    cx.set_global(crate::ui::overlays::storage_migration::StorageMigrationState::new(
-        bootstrap.storage_migration.clone(),
-    ));
+    cx.set_global(
+        crate::ui::overlays::storage_migration::StorageMigrationState::new(
+            bootstrap.storage_migration.clone(),
+        ),
+    );
     cx.default_global::<crate::ui::onboarding::state::OnboardingTourState>();
     cx.default_global::<crate::ui::state::diagnostics::DiagnosticsState>();
     cx.default_global::<crate::ui::state::game_diagnostics::GameDiagnosticsState>();
@@ -472,6 +485,11 @@ fn build_state(cx: &mut App, bootstrap: &AppBootstrap) {
     cx.default_global::<crate::ui::window::debug::DebugState>();
     cx.default_global::<crate::plugins::runtime::PluginRegistry>();
     cx.default_global::<AppSubscriptions>();
+    crate::ui::interface::initialize(
+        config.app_state.interface,
+        bootstrap.launch_mode.is_main() && bootstrap.launch_mode.direct_launch().is_none(),
+        cx,
+    );
 
     cx.update_global(|i18n: &mut I18n, _cx| {
         i18n.set_locale(bootstrap.initial_locale);
@@ -491,12 +509,12 @@ fn build_state(cx: &mut App, bootstrap: &AppBootstrap) {
 
     cx.update_global(
         |agreement: &mut crate::ui::state::agreement::AgreementState, _cx| {
-            agreement.initialize(bootstrap.agreement_accepted);
+            agreement.initialize(bootstrap.agreement_accepted, bootstrap.agreement_in_onboarding);
         },
     );
     cx.update_global(
         |onboarding: &mut crate::ui::onboarding::state::OnboardingTourState, _cx| {
-            onboarding.initialize(bootstrap.onboarding_completed);
+            onboarding.initialize(bootstrap.onboarding_completed, bootstrap.onboarding_system_locale);
         },
     );
 
@@ -550,38 +568,47 @@ pub(crate) fn show_main_window(cx: &mut App) -> Option<gpui::AnyWindowHandle> {
     Some(window)
 }
 
+#[cfg(windows)]
+mod windows_entrance;
+
 fn open_main_window(
     startup_check_updates: bool,
     style: &crate::config::settings::CustomStyle,
     cx: &mut App,
 ) -> Option<gpui::AnyWindowHandle> {
+    let startup_background_visible = style.background_opacity > 0.;
     let startup_background_option = style.background_option.clone();
     let startup_local_image_path = style.local_image_path.clone();
     let startup_network_image_url = style.network_image_url.clone();
+    #[cfg(windows)]
+    let custom_intro = style.show_launch_animation && !crate::core::ui_prefs::reduced_motion();
     let window_title = crate::utils::app_info::runtime_app_name();
     let window_options = main_window_options(&window_title, cx);
     let main_window = cx.open_window(window_options, move |window, cx| {
         window.set_title(&window_title);
         #[cfg(windows)]
+        if custom_intro {
+            windows_entrance::prepare(window, cx);
+        }
+        #[cfg(windows)]
         window.on_window_should_close(cx, |_, cx| {
             !crate::ui::overlays::storage_migration::working(cx)
         });
-        let preloaded_images = crate::ui::main_window::preload_background_image(
-            &startup_background_option,
-            &startup_local_image_path,
-            &startup_network_image_url,
-            cx,
-        );
+        let preloaded_images = if startup_background_visible {
+            crate::ui::main_window::preload_background_image(
+                &startup_background_option,
+                &startup_local_image_path,
+                &startup_network_image_url,
+                cx,
+            )
+        } else {
+            0
+        };
         if preloaded_images > 0 {
-            debug!("startup background source image preload scheduled");
+            debug!("startup background preload scheduled");
         }
 
-        let view = cx.new(|cx| {
-            let view =
-                crate::ui::main_window::MainWindowView::new(startup_check_updates, window, cx);
-            view
-        });
-        cx.new(|cx| crate::ui::runtime::root_view::RootView::new(view, window, cx))
+        cx.new(|cx| crate::ui::interface::Host::new(startup_check_updates, window, cx))
     });
 
     match main_window {
@@ -815,7 +842,7 @@ fn warmup(cx: &mut App) {
     .detach();
 }
 
-fn open_debug_window(cx: &mut App) {
+pub(crate) fn open_debug_window(cx: &mut App) {
     let already_open = cx.read_global(|state: &crate::ui::window::debug::DebugState, _cx| {
         state.debug_window_id.is_some()
     });
@@ -868,9 +895,9 @@ fn main_window_surface_background() -> WindowBackgroundAppearance {
 
 fn main_window_options(window_title: &str, cx: &mut App) -> WindowOptions {
     let mut options = WindowOptions::default();
-    let fixed_size = crate::ui::main_window::MAIN_WINDOW_INITIAL_SIZE;
-    options.window_bounds = Some(WindowBounds::centered(fixed_size, cx));
-    options.window_min_size = Some(fixed_size);
+    let initial_size = crate::ui::main_window::MAIN_WINDOW_INITIAL_SIZE;
+    options.window_bounds = Some(WindowBounds::centered(initial_size, cx));
+    options.window_min_size = Some(crate::ui::main_window::MAIN_WINDOW_MIN_SIZE);
     options.is_resizable = true;
     options.is_minimizable = true;
     options.is_movable = true;

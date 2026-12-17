@@ -8,7 +8,7 @@ use std::{
 
 use gfx_core::{Error, Result};
 use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Graphics::Direct3D12::ID3D12Fence,
     System::Threading::{
         CloseThreadpoolWait, CreateEventW, CreateThreadpoolWait, PTP_CALLBACK_INSTANCE, PTP_WAIT,
@@ -17,6 +17,19 @@ use windows::Win32::{
 };
 
 type ReadyCallback = Box<dyn FnOnce() + Send + 'static>;
+
+// A missing DXGI wake must not leave the frame producer waiting indefinitely.
+// Normal frames still use the signal, not a timer-driven rendering cadence.
+const FRAME_READY_RECHECK_MS: i64 = 50;
+
+fn frame_ready_recheck_timeout() -> FILETIME {
+    // A negative FILETIME represents a relative timeout in 100 ns units.
+    let ticks = (-FRAME_READY_RECHECK_MS * 10_000) as u64;
+    FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    }
+}
 
 #[derive(Default)]
 struct ReadyState {
@@ -80,9 +93,10 @@ impl FrameLatencyWait {
             state.callback = Some(callback);
             state.armed = true;
         }
+        let recheck_timeout = frame_ready_recheck_timeout();
         // SAFETY: Both wait and handle remain live until cancel drains callbacks.
-        // No timeout: this is a one-shot OS signal wait, not periodic polling.
-        unsafe { SetThreadpoolWait(wait, Some(handle), None) };
+        // Windows copies the relative timeout when arming this one-shot wait.
+        unsafe { SetThreadpoolWait(wait, Some(handle), Some(&raw const recheck_timeout)) };
         Ok(())
     }
 
@@ -141,11 +155,14 @@ unsafe extern "system" fn on_ready(
     let callback = {
         let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
         state.armed = false;
-        if result != WAIT_OBJECT_0.0 {
+        if result == WAIT_OBJECT_0.0 {
+            state.ready = true;
+        } else if result != WAIT_TIMEOUT.0 {
             state.callback = None;
             return;
         }
-        state.ready = true;
+        // Timeout only wakes the owner to recheck the original DXGI handle.
+        // Only a real signal grants permission to submit the next frame.
         state.callback.take()
     };
     if let Some(callback) = callback {
@@ -285,6 +302,34 @@ mod tests {
             // SAFETY: tests drop their waiter before this event.
             unsafe { CloseHandle(self.0) }.unwrap();
         }
+    }
+
+    #[test]
+    fn missing_native_signal_wakes_owner_without_inventing_credit() {
+        let event = Event::new();
+        let mut pacing = FrameLatencyWait::default();
+        for _ in 0..3 {
+            let (sender, receiver) = mpsc::channel();
+            pacing
+                .arm(event.0, Box::new(move || sender.send(()).unwrap()))
+                .unwrap();
+
+            // A missing DXGI signal must not strand the GPU owner in waiting=true.
+            receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(!pacing.ready(event.0).unwrap());
+            assert!(receiver.try_recv().is_err());
+        }
+
+        // Recovery must not steal the next real auto-reset signal.
+        let (sender, receiver) = mpsc::channel();
+        pacing
+            .arm(event.0, Box::new(move || sender.send(()).unwrap()))
+            .unwrap();
+        event.signal();
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(pacing.ready(event.0).unwrap());
+        pacing.consume_ready();
+        assert!(!pacing.ready(event.0).unwrap());
     }
 
     #[test]

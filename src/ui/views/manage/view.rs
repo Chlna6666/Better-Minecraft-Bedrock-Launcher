@@ -1,12 +1,12 @@
 use super::*;
-use crate::ui::animation::{
-    settled_animation, tab_content_animation_key, tab_content_motion, tab_toolbar_motion,
-    tab_transition_direction,
-};
+use super::tab_body::PanelEntrance;
+
+use crate::ui::components::tabs::section_content_inset;
 
 pub struct ManagePageView {
     pub(super) _subscriptions: Vec<Subscription>,
     pub(super) active: bool,
+    pub(super) instance_menu: Option<InstanceMenu>,
     pub(super) tab_body_view: Entity<ManageTabBodyView>,
     pub(super) asset_search_input: Option<Entity<InputState>>,
     pub(super) screenshot_search_input: Option<Entity<InputState>>,
@@ -15,17 +15,18 @@ pub struct ManagePageView {
     pub(super) screenshot_scroll_handle: ScrollHandle,
     pub(super) server_scroll_handle: ScrollHandle,
     pub(super) statistics_scroll_handle: ScrollHandle,
+    pub(super) statistics_range: StatisticsRange,
     pub(super) version_scroll_handle: ScrollHandle,
     pub(super) version_list_cache: VersionListRenderCache,
     pub(super) asset_list_cache: AssetListRenderCache,
-    // A read-only presentation lease; never exposed to selected-instance actions.
-    pub(super) pending_asset_preview: Option<(ManageTab, Arc<[ManageAssetEntry]>, Vec<usize>)>,
     pub(super) screenshot_list_cache: ScreenshotListRenderCache,
     pub(super) server_list_cache: ServerListRenderCache,
     pub(super) version_settings_modal: Option<version_settings::VersionSettingsModalState>,
+    pub(super) loader_dialog_path: Option<SharedString>,
     pub(super) confirm_dialog: Option<ConfirmDialogState>,
     pub(super) value_prompt: Option<ValuePromptDialogState>,
     pub(super) mod_type_dialog: Option<ModTypeDialogState>,
+    pub(super) pack_details: Option<assets_tab::pack_list::PackDetails>,
     pub(super) mod_updates_dialog: Option<SharedString>,
     mod_check_phase: Option<mod_updates::CheckPhase>,
     pub(super) mod_update_instances: HashSet<SharedString>,
@@ -33,10 +34,17 @@ pub struct ManagePageView {
     pub(super) pending_mod_import_dialogs: VecDeque<ModTypeDialogState>,
     pub(super) pending_mod_import_items: Vec<crate::core::native_mods::NativeModImportItem>,
     pub(super) server_editor_dialog: Option<ServerEditorDialogState>,
+    pub(super) screenshot_preview: Option<ScreenshotPreview>,
+    pub(super) appearance_preview: Option<(
+        SharedString,
+        Entity<crate::ui::window::skin_pack::SkinPreviewWindowView>,
+        modal::DismissHandle,
+    )>,
     pub(super) level_dat_editor: Option<level_dat_editor::LevelDatEditorModalState>,
     pub(super) last_selected_instance_revision: ManagedInstanceRevision,
     pub(super) last_version_config_signature: Option<snapshots::Key>,
     pub(super) last_gdk_users_signature: Option<snapshots::Key>,
+    pub(super) player_directory_probe: Option<snapshots::Key>,
     pub(super) last_assets_signature: Option<snapshots::Key>,
     pub(super) last_screenshots_signature: Option<snapshots::Key>,
     pub(super) last_servers_signature: Option<snapshots::Key>,
@@ -44,6 +52,7 @@ pub struct ManagePageView {
     pub(super) game_root: Option<crate::core::minecraft::paths::GameDataRoot>,
     pub(super) last_global_render_signature: ManagePageRenderSignature,
     last_prepared_frame: Option<Instant>,
+    asset_viewport_top: Option<(ManageTab, Pixels)>,
 }
 
 impl ManagePageView {
@@ -62,8 +71,9 @@ impl ManagePageView {
                 if !this.active || state.tab != ManageTab::Mod {
                     return;
                 }
-                let phase = this.selected_version(state).and_then(|version| {
-                    cx.global::<mod_updates::UpdateChecks>().phase(&version.path)
+                let phase = state.selected().and_then(|version| {
+                    cx.global::<mod_updates::UpdateChecks>()
+                        .phase(&version.path)
                 });
                 if this.mod_updates_dialog.is_some() || this.mod_check_phase != phase {
                     this.mod_check_phase = phase;
@@ -108,6 +118,7 @@ impl ManagePageView {
         Self {
             _subscriptions: subscriptions,
             active: false,
+            instance_menu: None,
             tab_body_view,
             asset_search_input: None,
             screenshot_search_input: None,
@@ -116,16 +127,18 @@ impl ManagePageView {
             screenshot_scroll_handle: ScrollHandle::new(),
             server_scroll_handle: ScrollHandle::new(),
             statistics_scroll_handle: ScrollHandle::new(),
+            statistics_range: StatisticsRange::default(),
             version_scroll_handle: ScrollHandle::new(),
             version_list_cache: VersionListRenderCache::default(),
             asset_list_cache: AssetListRenderCache::default(),
-            pending_asset_preview: None,
             screenshot_list_cache: ScreenshotListRenderCache::default(),
             server_list_cache: ServerListRenderCache::default(),
             version_settings_modal: None,
+            loader_dialog_path: None,
             confirm_dialog: None,
             value_prompt: None,
             mod_type_dialog: None,
+            pack_details: None,
             mod_updates_dialog: None,
             mod_check_phase: None,
             mod_update_instances: HashSet::new(),
@@ -133,17 +146,21 @@ impl ManagePageView {
             pending_mod_import_dialogs: VecDeque::new(),
             pending_mod_import_items: Vec::new(),
             server_editor_dialog: None,
+            screenshot_preview: None,
+            appearance_preview: None,
             level_dat_editor: None,
             last_selected_instance_revision: ManagedInstanceRevision::default(),
             game_root: None,
             snapshot_interests: HashMap::new(),
             last_version_config_signature: None,
             last_gdk_users_signature: None,
+            player_directory_probe: None,
             last_assets_signature: None,
             last_screenshots_signature: None,
             last_servers_signature: None,
             last_global_render_signature: initial_render_signature,
             last_prepared_frame: None,
+            asset_viewport_top: None,
         }
     }
 
@@ -153,9 +170,15 @@ impl ManagePageView {
         }
         self.active = active;
         if !active {
+            self.screenshot_preview = None;
+            self.appearance_preview = None;
+        }
+        if !active {
+            self.instance_menu = None;
+            self.loader_dialog_path = None;
+            self.pack_details = None;
             self.hide_mod_updates();
             self.snapshot_interests.clear();
-            self.pending_asset_preview = None;
             cx.update_global(|state: &mut ManagePageState, _| {
                 state.tab_anim_from = state.tab;
                 state.tab_anim_started_at = None;
@@ -199,22 +222,94 @@ impl Render for ManagePageView {
             self.drop_hover = None;
         }
         self.prepare_render(window, cx);
+        if self.active && cx.global::<ManagePageState>().pending_instance_action.is_some() {
+            let request = cx.update_global(|state: &mut ManagePageState, _| {
+                state.pending_instance_action.take()
+            });
+            if let Some((path, command)) = request {
+                cx.defer_in(window, move |this, window, cx| {
+                    use super::state::InstanceAction;
+                    if !this.active || cx.global::<ManagePageState>().selected()
+                        .is_none_or(|entry| entry.path != path)
+                    {
+                        return;
+                    }
+                    match command {
+                        InstanceAction::Settings => this.set_tab(ManageTab::VersionSettings, cx),
+                        InstanceAction::Rename => this.open_rename_version_dialog(window, cx),
+                        InstanceAction::OpenFolder => this.open_selected_version_folder(cx),
+                        InstanceAction::Shortcut => this.create_selected_version_shortcut(cx),
+                        InstanceAction::Remove => this.request_delete_version(cx),
+                    }
+                    cx.notify();
+                });
+            }
+        }
+
 
         let now = window.animation_time();
         let theme = cx.global::<ThemeState>();
-        let colors = lerp_theme_colors(
-            &LightColors::theme(),
-            &DarkColors::theme(),
-            theme.factor(now),
-            theme.accent,
-        );
+        let colors = theme.colors(now);
         let state = cx.global::<ManagePageState>().clone();
-        let page = self.render_page(&colors, &state, window, cx);
-
-        div()
-            .size_full()
-            .relative()
-            .child(page_shell(page, &colors))
+        let editor = is_level_dat_editor_route(cx);
+        // An editor is a separate page; library tabs share a fixed header rail.
+        let entrance = crate::ui::animation::section_entrance(
+            window, "manage-editor-slide", usize::from(editor),
+            crate::ui::animation::SectionMotion {
+                travel: 6., from_opacity: 0.62, duration: std::time::Duration::from_millis(230),
+            },
+        );
+        let width = window.viewport_size().width;
+        let frame = if editor {
+            // A document workspace, unlike the library, has no reading-width cap.
+            // Reuse the library gutter before its centering offset comes into play.
+            use crate::ui::components::page_shell::{
+                PAGE_INSET_BOTTOM, PAGE_INSET_TOP, PAGE_INSET_X, PAGE_MAX_WIDTH,
+            };
+            let gutter = PAGE_INSET_X + section_content_inset(width.min(PAGE_MAX_WIDTH));
+            let available = (width - gutter * 2.).max(px(0.));
+            let page = self.level_dat_editor.as_ref().map_or_else(
+                || {
+                    panel_shell(&colors)
+                        .size_full()
+                        .p(px(20.))
+                        .child(empty_state(
+                            &colors,
+                            "images/manage/empty.svg",
+                            t!("ManagePage.editor_unavailable"),
+                            t!("ManagePage.editor_unavailable_hint"),
+                        ))
+                        .into_any_element()
+                },
+                |editor| {
+                    level_dat_editor::render_page(
+                        editor,
+                        &colors,
+                        cx.global::<I18n>(),
+                        cx.entity().downgrade(),
+                        available,
+                        cx,
+                    )
+                },
+            );
+            div()
+                .absolute()
+                .top(PAGE_INSET_TOP)
+                .bottom(PAGE_INSET_BOTTOM)
+                .left(gutter)
+                .right(gutter)
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .child(entrance(page))
+        } else {
+            let page = self.render_page(&colors, &state, section_content_inset(width), cx);
+            page_shell(entrance(div().size_full().child(page).into_any_element()), &colors)
+                .when(state.tab == ManageTab::VersionSettings, |frame| {
+                    // This page already owns a fixed bottom action row.
+                    frame.bottom(version_settings::PAGE_BOTTOM_INSET)
+                })
+        };
+        div().size_full().relative().child(frame)
     }
 }
 
@@ -237,22 +332,34 @@ impl ManagePageView {
         &mut self,
         colors: &ThemeColors,
         state: &ManagePageState,
-        window: &Window,
+        inset: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
-        if is_level_dat_editor_route(cx) {
-            return div()
-                .size_full()
-                .min_w(px(0.))
-                .min_h(px(0.))
-                .child(self.render_main(colors, state, cx));
-        }
-
-        let page = crate::ui::components::page_shell::split_page(
-            self.render_sidebar(colors, state, window, cx),
-            self.render_main(colors, state, cx),
-        )
-        .relative();
+        let library = state.tab == ManageTab::Overview;
+        let header = match (library, state.selected()) {
+            (false, Some(version)) => div().child(version_header(colors, version, cx)),
+            _ => div().h(px(74.)).pt(px(19.)).child(
+                div()
+                    .h(px(43.))
+                    .child(crate::ui::components::page_shell::RouteHeading(t!("TopNav.library"))),
+            ),
+        };
+        // The instance identity replaces the large overview heading. Keep the tab
+        // rail at the same retained path so selection survives the shell swap.
+        let page = v_stack()
+            .size_full()
+            .min_h(px(0.))
+            .relative()
+            .child(header.flex_none().px(inset))
+            .child(div().flex_none().min_w(px(0.)).px(inset).child(render_tab_bar(colors, state, cx)))
+            .child(
+                v_stack().flex_1().min_h(px(0.)).overflow_hidden()
+                    .when(!library, |body| body.pt(px(12.)))
+                    .when(!library && state.tab != ManageTab::VersionSettings, |body| {
+                        body.pb(px(14.))
+                    })
+                    .child(self.tab_body_view.clone()),
+            );
         if let Some(target) = self.drop_hover.as_ref().map(|preview| preview.target) {
             page.when_some(
                 self.render_drop_hover_overlay(target, colors, cx),
@@ -263,454 +370,25 @@ impl ManagePageView {
         }
     }
 
-    fn render_sidebar(
-        &mut self,
-        colors: &ThemeColors,
-        state: &ManagePageState,
-        _window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let _i18n = cx.global::<I18n>().clone();
-        if matches!(
-            self.version_list_cache.refresh(state),
-            VersionListRefresh::QueryChanged
-        ) {
-            self.version_scroll_handle.set_offset(point(px(0.), px(0.)));
-        }
-        let filtered_version_indices = self.version_list_cache.filtered_indices();
-        let no_versions = filtered_version_indices.is_empty() && !state.loading && state.error.is_none();
-        let row_count = filtered_version_indices.len();
-        let versions = state.versions.clone();
-        let selected_folder = state.selected_folder.clone();
-        let row_colors = *colors;
-        let version_scroll_handle_for_event = self.version_scroll_handle.clone();
-        let list = uniform_list(
-            "manage-version-list",
-            row_count,
-            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
-                let colors = &row_colors;
-                range.map(|row_index| {
-                    let version = &versions[filtered_version_indices[row_index]];
-            let selected = selected_folder
-                .as_ref()
-                .is_some_and(|folder| folder == &version.folder);
-            let folder = version.folder.clone();
-            let version_badge = if version.is_gdk() { "GDK" } else { "UWP" };
-            let is_preview = version.is_preview();
-            let channel_label =
-                crate::ui::hooks::local_versions::channel_label(
-                    cx.global::<I18n>(),
-                    version.name.as_ref(),
-                );
-            let channel_color = if is_preview {
-                colors.danger
-            } else {
-                colors.accent
-            };
-            let icon = icon(
-                version
-                    .icon_path
-                    .as_ref()
-                    .map(|icon_path| icon_path.as_ref()),
-                version.name.as_ref(),
-            );
-            let (badge_bg, badge_fg): (Hsla, Hsla) = if version.is_gdk() {
-                (
-                    Hsla {
-                        a: 0.15,
-                        ..rgb(0x8b5cf6).into()
-                    },
-                    rgb(0x7c3aed).into(),
-                )
-            } else {
-                (
-                    Hsla {
-                        a: 0.15,
-                        ..rgb(0x06b6d4).into()
-                    },
-                    rgb(0x0891b2).into(),
-                )
-            };
-
-            div()
-                .h(px(MANAGE_VERSION_ROW_PITCH_PX))
-                .pb(px(MANAGE_VERSION_ROW_GAP_PX))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("manage-version-{}", folder)))
-                        .w_full()
-                        .h_full()
-                        .px(px(10.))
-                        .py(px(9.))
-                        .rounded(px(crate::ui::theme::tokens::radius::SM))
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(if selected {
-                            Hsla {
-                                a: 0.34,
-                                ..colors.accent
-                            }
-                        } else {
-                            Hsla {
-                                a: 0.0,
-                                ..colors.border
-                            }
-                        })
-                        .bg(if selected {
-                            Hsla {
-                                a: 0.05,
-                                ..colors.accent
-                            }
-                        } else {
-                            Hsla {
-                                a: 0.0,
-                                ..colors.surface
-                            }
-                        })
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w(px(0.))
-                                .overflow_hidden()
-                                .flex()
-                                .gap(px(10.))
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .w(px(46.))
-                                        .h(px(46.))
-                                        .rounded(px(crate::ui::theme::tokens::radius::SM))
-                                        .overflow_hidden()
-                                        .border_1()
-                                        .border_color(Hsla {
-                                            a: 0.22,
-                                            ..colors.border
-                                        })
-                                        .shadow(vec![BoxShadow {
-                                            color: Hsla {
-                                                h: 0.0,
-                                                s: 0.0,
-                                                l: 0.0,
-                                                a: 0.10,
-                                            },
-                                            blur_radius: px(8.0),
-                                            spread_radius: px(-4.0),
-                                            offset: point(px(0.), px(2.)),
-                                        }])
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            img(icon)
-                                                .size_full()
-                                                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                                                .object_fit(ObjectFit::Cover),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .min_w(px(0.))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w(px(0.))
-                                                        .text_size(px(14.))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(colors.text_primary)
-                                                        .overflow_hidden()
-                                                        .text_ellipsis()
-                                                        .child(version.folder.clone()),
-                                                )
-                                                .when(
-                                                    !version.mod_loaders.is_empty(),
-                                                    |this| {
-                                                        this.child(
-                                                            div()
-                                                                .flex_none()
-                                                                .max_w(px(118.))
-                                                                .overflow_hidden()
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap(px(4.))
-                                                                .children(
-                                                                    version.mod_loaders.iter().map(
-                                                                        |loader| {
-                                                                            render_mod_loader_badge(
-                                                                                colors, loader, true,
-                                                                            )
-                                                                        },
-                                                                    ),
-                                                                ),
-                                                        )
-                                                    },
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .min_w(px(0.))
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .overflow_hidden()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w(px(0.))
-                                                        .text_size(px(11.))
-                                                        .text_color(
-                                                            colors.text_secondary,
-                                                        )
-                                                        .overflow_hidden()
-                                                        .text_ellipsis()
-                                                        .child(version.version.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_none()
-                                                        .px(px(5.))
-                                                        .py(px(1.))
-                                                        .rounded(px(crate::ui::theme::tokens::radius::XS))
-                                                        .bg(badge_bg)
-                                                        .text_size(px(9.))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(badge_fg)
-                                                        .child(version_badge),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_none()
-                                                        .px(px(5.))
-                                                        .py(px(1.))
-                                                        .rounded(px(crate::ui::theme::tokens::radius::XS))
-                                                        .bg(Hsla {
-                                                            a: 0.14,
-                                                            ..channel_color
-                                                        })
-                                                        .text_size(px(9.))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(channel_color)
-                                                        .child(channel_label),
-                                                ),
-                                        ),
-                                ),
-                        )
-                        .hover({
-                            let hover = colors.surface_hover;
-                            move |style| if selected { style } else { style.bg(hover) }
-                        })
-                        .on_mouse_down(MouseButton::Left, {
-                            let folder = folder.clone();
-                            cx.listener(move |this, _, _, cx| {
-                                this.select_version(folder.clone(), cx);
-                            })
-                        }),
-                )
-                }).collect()
-            }),
-        )
-        .with_sizing_behavior(ListSizingBehavior::Auto)
-        .with_item_height(px(MANAGE_VERSION_ROW_PITCH_PX))
-        .track_scroll(UniformListScrollHandle::with_base_handle(self.version_scroll_handle.clone()))
-        .flex_1()
-        .min_h(px(0.))
-        .min_w(px(0.))
-        .on_scroll_wheel(move |event, window, cx| {
-            clamp_scroll_at_edges(&version_scroll_handle_for_event, event, window, cx);
-        });
-        crate::ui::components::page_shell::split_sidebar_panel(colors)
-            .p(px(10.))
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .on_drag_move::<ExternalPaths>(cx.listener(
-                |this, event: &DragMoveEvent<ExternalPaths>, _window, cx| {
-                    let paths = event.drag(cx).paths().to_vec();
-                    this.update_drop_hover(ManageDropTarget::Versions, &paths, cx);
-                },
-            ))
-            .on_drop(cx.listener(
-                |this, paths: &ExternalPaths, _window, cx| {
-                    this.import_dropped_versions(paths.paths(), cx);
-                    cx.stop_propagation();
-                },
-            ))
-            .child(state.search_input.as_ref().map_or_else(
-                || div().h(px(32.)).w_full().into_any_element(),
-                |input| {
-                    div()
-                        .w_full()
-                        .min_w(px(0.))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(render_toolbar_search_input(input, colors)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .child(
-                                    sidebar_icon_button(
-                                        "manage-import-version",
-                                        lucide_gpui::icon!(plus),
-                                        colors,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.import_version_package(window, cx);
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    sidebar_icon_button(
-                                        "manage-refresh-version",
-                                        lucide_gpui::icon!(refresh_cw),
-                                        colors,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.refresh_versions(cx);
-                                        }),
-                                    ),
-                                ),
-                        )
-                        .into_any_element()
-                },
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .flex()
-                    .flex_col()
-                    .when(state.loading && state.versions.is_empty(), |this| {
-                        this.child(render_version_loading_rows(colors, 6))
-                    })
-                    .when_some(state.error.clone(), |this, error| {
-                        this.child(
-                            div()
-                                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                                .p(px(10.))
-                                .bg(Hsla {
-                                    a: 0.12,
-                                    ..colors.danger
-                                })
-                                .text_size(px(12.))
-                                .text_color(colors.danger)
-                                .child(error),
-                        )
-                    })
-                    .when(no_versions, |this| {
-                        this.child(
-                            empty_state(
-                                colors,
-                                "images/manage/empty.svg",
-                                t!("ManagePage.no_versions"),
-                                t!("ManagePage.no_versions_hint"),
-                            )
-                            .h(px(220.)),
-                        )
-                    })
-                    .when(row_count != 0, |this| this.child(list)),
-
-            )
-    }
-
     pub(super) fn render_main(
         &mut self,
         colors: &ThemeColors,
         state: &ManagePageState,
+        viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if is_level_dat_editor_route(cx) {
-            return div()
-                .flex_1()
-                .h_full()
-                .min_w(px(0.))
-                .min_h(px(0.))
-                .overflow_hidden()
-                .child(self.level_dat_editor.as_ref().map_or_else(
-                    || {
-                        panel_shell(colors)
-                            .size_full()
-                            .p(px(20.))
-                            .child(empty_state(
-                                colors,
-                                "images/manage/empty.svg",
-                                t!("ManagePage.editor_unavailable"),
-                                t!("ManagePage.editor_unavailable_hint"),
-                            ))
-                            .into_any_element()
-                    },
-                    |editor| {
-                        level_dat_editor::render_page(
-                            editor,
-                            colors,
-                            &cx.global::<I18n>().clone(),
-                            cx.entity().downgrade(),
-                            cx,
-                        )
-                    },
-                ))
+        if state.loading && state.versions.is_empty() {
+            return crate::ui::components::page_shell::split_content_panel(colors)
+                .child(
+                    div()
+                        .p(px(14.))
+                        .size_full()
+                        .child(render_manage_loading_rows(colors, viewport_height, true, cx)),
+                )
                 .into_any_element();
         }
-
-        let Some(version) = self.selected_version(state) else {
-            if state.loading && state.versions.is_empty() {
-                return crate::ui::components::page_shell::split_content_panel(colors)
-                    .child(
-                        div()
-                            .p(px(14.))
-                            .size_full()
-                            .child(render_manage_loading_rows(colors, 6)),
-                    )
-                    .into_any_element();
-            }
-            let drop_tab = state.tab;
-            return crate::ui::components::page_shell::split_content_panel(colors)
-                .on_drag_move::<ExternalPaths>(cx.listener(
-                    move |this, event: &DragMoveEvent<ExternalPaths>, _window, cx| {
-                        let paths = event.drag(cx).paths().to_vec();
-                        this.update_drop_hover(ManageDropTarget::Assets(drop_tab), &paths, cx);
-                    },
-                ))
-                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                    this.import_dropped_assets(paths.paths(), window, cx);
-                    cx.stop_propagation();
-                }))
-                .child(empty_state(
-                    colors,
-                    "images/manage/empty.svg",
-                    t!("ManagePage.select_version"),
-                    t!("ManagePage.select_version_hint"),
-                ))
-                .into_any_element();
-        };
-
         let drop_tab = state.tab;
-        let main_panel = crate::ui::components::page_shell::split_content_panel(colors)
+        crate::ui::components::page_shell::split_content_panel(colors)
             .on_drag_move::<ExternalPaths>(cx.listener(
                 move |this, event: &DragMoveEvent<ExternalPaths>, _window, cx| {
                     let paths = event.drag(cx).paths().to_vec();
@@ -721,116 +399,13 @@ impl ManagePageView {
                 this.import_dropped_assets(paths.paths(), window, cx);
                 cx.stop_propagation();
             }))
-            .child(
-                div()
-                    .px(px(18.))
-                    .pt(px(12.))
-                    .pb(px(0.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(14.))
-                    .child(render_version_header(colors, version, state, cx))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(self.level_dat_editor.as_ref().map_or_else(
-                                || div().into_any_element(),
-                                |_| {
-                                    toolbar_glyph_button(
-                                        "manage-resume-level-dat-editor",
-                                        lucide_gpui::icon!(file_pen_line),
-                                        colors,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.resume_level_dat_editor(cx);
-                                        }),
-                                    )
-                                    .into_any_element()
-                                },
-                            ))
-                            .child(
-                                toolbar_glyph_button(
-                                    "manage-open-folder",
-                                    lucide_gpui::icon!(folder_open),
-                                    colors,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.open_selected_version_folder(cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                toolbar_glyph_button(
-                                    "manage-create-shortcut",
-                                    lucide_gpui::icon!(external_link),
-                                    colors,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.create_selected_version_shortcut(cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                toolbar_glyph_button(
-                                    "manage-version-settings",
-                                    lucide_gpui::icon!(settings),
-                                    colors,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.open_version_settings(cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                toolbar_glyph_button(
-                                    "manage-delete-version",
-                                    lucide_gpui::icon!(trash_2),
-                                    colors,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.request_delete_version(cx);
-                                    }),
-                                ),
-                            )
-                            .child(
-                                toolbar_glyph_button(
-                                    "manage-launch-version",
-                                    lucide_gpui::icon!(play),
-                                    colors,
-                                )
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.launch_selected_version(cx);
-                                    }),
-                                ),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .px(px(18.))
-                    .pt(px(6.))
-                    .child(render_tab_bar(colors, state, cx)),
-            )
-            .child(self.tab_body_view.clone().into_any_element());
-
-        // Keep page-sized content at final geometry and move its text/images together as one
-        // retained subtree during the tab transition.
-        main_panel.into_any_element()
+            .child(empty_state(
+                colors,
+                "images/manage/empty.svg",
+                t!("ManagePage.select_version"),
+                t!("ManagePage.select_version_hint"),
+            ))
+            .into_any_element()
     }
 
     pub(super) fn render_tab_body(
@@ -838,13 +413,69 @@ impl ManagePageView {
         window: &mut Window,
         colors: &ThemeColors,
         state: &ManagePageState,
-        now: Instant,
+        entrance: Option<PanelEntrance>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(version) = self.selected_version(state) else {
-            return div().size_full().into_any_element();
+        let inset = section_content_inset(window.viewport_size().width);
+        if state.tab == ManageTab::Overview {
+            return super::library::render(self, colors, state, inset, window, entrance, cx)
+                .into_any_element();
+        }
+        let paint = |body: AnyElement| match entrance {
+            Some(track) => track.paint(body),
+            None => body,
+        };
+        let frame = |body: AnyElement| {
+            // Keep the clip and padding stationary regardless of the content track.
+            div()
+                .relative()
+                .w_full()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .flex_1()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .h_full()
+                        .min_w(px(0.))
+                        .min_h(px(0.))
+                        .px(inset)
+                        .flex()
+                        .flex_col()
+                        .child(body),
+                )
+                .into_any_element()
+        };
+        // Statistics reads the catalog snapshot directly. It has its own pending,
+        // failed and ready states, and needs neither the asset toolbar nor its probe.
+        if state.tab == ManageTab::Statistics {
+            let body = render_statistics_tab(
+                colors, state, &self.statistics_scroll_handle, self.statistics_range, window, cx,
+            );
+            return frame(paint(body));
+        }
+        let Some(version) = state.selected() else {
+            return paint(self.render_main(colors, state, window.viewport_size().height, cx));
         };
         let i18n = cx.global::<I18n>().clone();
+
+        if state.tab == ManageTab::VersionSettings {
+            if self.version_settings_modal.as_ref().is_some_and(|draft| draft.version.path != version.path) {
+                self.loader_dialog_path = None;
+                self.version_settings_modal = None;
+            }
+            self.ensure_version_settings_draft(cx);
+            let body = if let Some(draft) = self.version_settings_modal.as_ref() {
+                version_settings::render_page(draft, colors, window, cx)
+            } else if let Some(error) = &state.version_config_error {
+                empty_state(colors, "images/manage/empty.svg", t!("common.error"), error.clone())
+                    .into_any_element()
+            } else {
+                version_settings::render_loading(version, colors, window.viewport_size())
+            };
+            return frame(paint(body));
+        }
 
         if is_asset_tab(state.tab) && self.asset_list_cache.refresh(state) {
             self.asset_scroll_handle.set_offset(point(px(0.), px(0.)));
@@ -859,111 +490,67 @@ impl ManagePageView {
         let filtered_assets = self.asset_list_cache.filtered_indices();
         let filtered_screenshots = self.screenshot_list_cache.filtered_indices();
         let filtered_servers = self.server_list_cache.filtered_indices();
-        let active_count = match state.tab {
-            ManageTab::Statistics => 0,
-            ManageTab::Mod => {
-                filtered_assets.len() + super::mod_tab::virtual_mods_for_list(state, cx).len()
-            }
-            ManageTab::ResourcePack | ManageTab::SkinPack | ManageTab::Cape | ManageTab::Map => {
-                filtered_assets.len()
-            }
-            ManageTab::Screenshot => filtered_screenshots.len(),
-            ManageTab::Server => filtered_servers.len(),
+        let input = match state.tab {
+            ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings => None,
+            ManageTab::Screenshot => self.screenshot_search_input.as_ref(),
+            ManageTab::Server => self.server_search_input.as_ref(),
+            _ => self.asset_search_input.as_ref(),
         };
-        let active_count_string = if self.pending_asset_preview.is_some() && !state.assets_loaded {
-            "…".to_string()
+        let scoped = should_render_gdk_dropdown(state, version);
+        let appearance_bulk = (state.tab == ManageTab::SkinPack
+            || (state.tab == ManageTab::Cape && version_settings::supports_capes(version)))
+            .then(|| window.use_keyed_state(
+                (ElementId::from(("manage-appearance-choice", state.tab.index())), version.path.clone()),
+                cx, |_, _| false,
+            ));
+        let appearance_selecting = appearance_bulk.as_ref().is_some_and(|bulk| *bulk.read(cx));
+        let can_restore_skin = state.tab == ManageTab::SkinPack
+            && version.is_gdk()
+            && state.version_config.vanilla_skin_pack_redirect.is_some()
+            && !appearance_selecting;
+        let actions = if let Some(bulk) = appearance_bulk.as_ref() {
+            render_appearance_toolbar(colors, state, bulk, !filtered_assets.is_empty(), cx)
+        } else if state.tab == ManageTab::Cape {
+            h_stack()
         } else {
-            active_count.to_string()
-        };
-
-        let toolbar = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .when(state.tab != ManageTab::Statistics, |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .when(state.tab == ManageTab::ResourcePack, |this| {
-                            this.child(render_pack_subtype_switch(colors, state, cx))
-                        })
-                        .when(should_render_gdk_dropdown(state, version), |this| {
-                            this.child(render_gdk_dropdown(colors, state, cx))
-                        })
-                        .child(
-                            match state.tab {
-                                ManageTab::Statistics => None,
-                                ManageTab::Mod
-                                | ManageTab::ResourcePack
-                                | ManageTab::SkinPack
-                                | ManageTab::Cape
-                                | ManageTab::Map => self.asset_search_input.as_ref(),
-                                ManageTab::Screenshot => self.screenshot_search_input.as_ref(),
-                                ManageTab::Server => self.server_search_input.as_ref(),
-                            }
-                            .map_or_else(
-                                || div().w(px(144.)).h(px(32.)).into_any_element(),
-                                |input| {
-                                    div()
-                                        .w(px(144.))
-                                        .child(render_toolbar_search_input(input, colors))
-                                        .into_any_element()
-                                },
-                            ),
-                        )
-                        .child(subtle_badge(
-                            colors,
-                            t!("ManagePage.active_count", count = &active_count_string),
-                        )),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .children(render_active_toolbar_actions(
-                        colors, state, &version.path, self.mod_update_instances.contains(&version.path), cx,
-                    )),
-            );
-
-        let animating = state.tab_animation_active(now) && !crate::core::ui_prefs::reduced_motion();
-        let direction = tab_transition_direction(state.tab_anim_from.index(), state.tab.index());
-        let toolbar = toolbar
-            .with_visual_animation(
-                tab_content_animation_key("manage-tab-toolbar", state.tab_anim_seq),
-                if animating {
-                    tab_toolbar_motion().with_property(AnimationProperty::clipped_translation(
-                        point(px(8.0 * direction), px(0.0)),
-                        Point::default(),
-                    ))
-                } else {
-                    settled_animation().with_property(AnimationProperty::translation(
-                        Point::default(),
-                        Point::default(),
-                    ))
-                },
+            render_active_toolbar_actions(
+                colors, state, cx,
             )
-            .expect("animation declares presentation properties");
+        };
+        // Match the library rail: search anchors the left edge; category and
+        // account controls never force the trailing commands off a narrow window.
+        let toolbar = h_stack()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                h_stack().flex_1().min_w(px(if scoped { 344. } else { 168. }))
+                    .gap(px(10.)).items_center().flex_wrap()
+                    .when_some(input, |search, input| {
+                        search.child(div().w(px(if scoped && window.viewport_size().width <= px(760.) { 170. } else { 230. })).min_w(px(112.))
+                            .child(render_toolbar_search_input(input, colors, cx)))
+                    })
+                    .when(state.tab == ManageTab::Mod, |row| {
+                        row.child(mod_updates::toolbar_button(
+                            colors, &version.path, self.mod_update_instances.contains(&version.path), cx,
+                        ))
+                    })
+                    .when(can_restore_skin, |row| {
+                        row.child(render_skin_default_restore(colors, cx))
+                    })
+                    .when(state.tab == ManageTab::ResourcePack, |row| {
+                        row.child(render_pack_subtype_switch(colors, state, cx))
+                    })
+                    .when(scoped, |row| row.child(render_gdk_dropdown(colors, state, cx))),
+            )
+            .child(actions.ml_auto());
 
-        if state.assets_loaded
-            || state.assets_error.is_some()
-            || state.version_config_error.is_some()
-            || state.gdk_users_error.is_some()
-        {
-            self.pending_asset_preview = None;
-        }
-        let preview = self
-            .pending_asset_preview
-            .as_ref()
-            .filter(|(tab, _, _)| *tab == state.tab);
-        let content = if let Some((_, assets, indices)) = preview {
-            render_pending_asset_rows(colors, assets, indices).into_any_element()
-        } else if self.game_root.is_none()
-            && !matches!(state.tab, ManageTab::Mod | ManageTab::Statistics)
+        let content = if self.game_root.is_none()
+            && !matches!(
+                state.tab,
+                ManageTab::Mod | ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings
+            )
             && let Some(error) = &state.version_config_error
         {
             empty_state(
@@ -974,31 +561,19 @@ impl ManagePageView {
             )
             .into_any_element()
         } else if (self.game_root.is_none()
-            && !matches!(state.tab, ManageTab::Mod | ManageTab::Statistics)
+            && !matches!(
+                state.tab,
+                ManageTab::Mod | ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings
+            )
             && state.version_config_loading)
             || (version.is_gdk() && is_gdk_user_scoped_tab(state.tab) && state.gdk_users_loading)
         {
-            render_manage_loading_rows(colors, 6).into_any_element()
+            render_tab_loading(colors, state.tab, window.viewport_size(), cx)
         } else {
             match state.tab {
-                ManageTab::Statistics => render_statistics_tab(
-                    colors,
-                    version,
-                    state,
-                    &self.statistics_scroll_handle,
-                    now,
-                    cx,
-                ),
-                ManageTab::Mod => render_asset_list(
-                    colors,
-                    version,
-                    state,
-                    filtered_assets,
-                    &self.asset_scroll_handle,
-                    window,
-                    cx,
-                ),
-                ManageTab::ResourcePack | ManageTab::Map => render_asset_list(
+                ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings =>
+                    unreachable!("handled before rendering the asset toolbar"),
+                ManageTab::Mod | ManageTab::ResourcePack | ManageTab::Map => render_asset_list(
                     colors,
                     version,
                     state,
@@ -1017,21 +592,13 @@ impl ManagePageView {
                     )
                     .into_any_element()
                 }
-                ManageTab::Cape => render_asset_list(
+                ManageTab::Cape | ManageTab::SkinPack => render_skin_pack_management(
                     colors,
                     version,
                     state,
                     filtered_assets,
                     &self.asset_scroll_handle,
-                    window,
-                    cx,
-                ),
-                ManageTab::SkinPack => render_skin_pack_management(
-                    colors,
-                    version,
-                    state,
-                    filtered_assets,
-                    &self.asset_scroll_handle,
+                    appearance_selecting,
                     window,
                     cx,
                 ),
@@ -1057,62 +624,83 @@ impl ManagePageView {
             }
         };
 
-        let content = div()
-            .size_full()
+        // Give the virtual list a definite viewport, even when the toolbar
+        // wraps. The probe reads its real top in window coordinates, not the
+        // list's intrinsic height (which can extend below the painted clip).
+        let tab = state.tab;
+        let viewport = window.viewport_size();
+        let top = self.asset_viewport_top
+            .filter(|(measured_tab, _)| *measured_tab == tab)
+            .map(|(_, top)| top)
+            .unwrap_or(px(230.) + crate::ui::components::page_shell::compact_chrome_extra(viewport.width));
+        let height = (viewport.height - top
+            - crate::ui::components::page_shell::PAGE_INSET_BOTTOM - px(14.)).max(px(0.));
+        let owner = cx.entity().downgrade();
+        let viewport_probe = move || {
+            bounds_observer(move |bounds, _, cx| {
+                let sample = Some((tab, bounds.top()));
+                let Some(parent) = owner.upgrade() else { return; };
+                if parent.read(cx).asset_viewport_top == sample {
+                    return;
+                }
+                cx.defer(move |cx| {
+                    if cx.global::<ManagePageState>().tab != tab {
+                        return;
+                    }
+                    parent.update(cx, |this, cx| {
+                        if this.asset_viewport_top != sample {
+                            this.asset_viewport_top = sample;
+                            this.tab_body_view.update(cx, |_, cx| cx.notify());
+                        }
+                    });
+                });
+            }).absolute().inset_0()
+        };
+        let content = v_stack()
+            .w_full()
             .min_w(px(0.))
             .min_h(px(0.))
-            .child(content)
-            .with_visual_animation(
-                tab_content_animation_key("manage-tab-content", state.tab_anim_seq),
-                tab_content_motion(
-                    if animating {
-                        state.tab_anim_from.index()
-                    } else {
-                        state.tab.index()
-                    },
-                    state.tab.index(),
-                ),
-            )
-            .expect("animation declares presentation properties");
+            .flex_none()
+            .h(height)
+            .overflow_hidden()
+            .child(content);
 
-        div()
+        frame(v_stack()
             .flex_1()
             .min_h(px(0.))
-            .mt(px(8.))
-            .rounded_b(px(12.))
             .overflow_hidden()
-            .border_t_1()
-            .border_color(Hsla {
-                a: 0.10,
-                ..colors.border
-            })
-            .bg(Hsla {
-                a: 0.55,
-                ..colors.surface
-            })
-            .p(px(14.))
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(div().relative().child(toolbar).when(
-                preview.is_some()
-                    || (self.game_root.is_none()
-                        && !matches!(state.tab, ManageTab::Mod | ManageTab::Statistics))
-                    || (version.is_gdk()
-                        && is_gdk_user_scoped_tab(state.tab)
-                        && state.gdk_users_loading),
-                |this| this.child(div().absolute().inset_0().occlude()),
-            ))
+            .gap(px(8.))
+            .when(
+                !matches!(state.tab, ManageTab::Overview | ManageTab::Statistics),
+                |container| {
+                    container.child(div().relative().child(toolbar).when(
+                        (self.game_root.is_none()
+                                && !matches!(
+                                    state.tab,
+                                    ManageTab::Mod | ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings
+                                ))
+                            || (version.is_gdk()
+                                && is_gdk_user_scoped_tab(state.tab)
+                                && state.gdk_users_loading),
+                        |this| this.child(div().absolute().inset_0().occlude()),
+                    ))
+                },
+            )
+            .when(
+                state.tab == ManageTab::Mod && !state.selected_asset_keys.is_empty(),
+                |container| container.child(render_mod_batch_actions(colors, state, cx)),
+            )
             .child(
-                div()
+                v_stack()
                     .flex_1()
                     .min_h(px(0.))
                     .min_w(px(0.))
-                    .when(state.tab == ManageTab::Statistics, |this| {
-                        this.overflow_hidden()
-                    })
-                    .child(content),
+                    .id("manage-content")
+                    .relative()
+                    .overflow_hidden()
+                    .child(viewport_probe())
+                    .child(paint(content.into_any_element())),
             )
-            .into_any_element()
+            .into_any_element())
     }
 }

@@ -14,7 +14,7 @@ use super::prelude::*;
 use super::query_cache::*;
 use super::render_support::{
     default_backend, default_gpu_backend, gpu_backend_status_zh, gpu_status_text,
-    tile_count_for_viewport, ui_tile_memory_budget_bytes, visible_batch_size,
+    ui_tile_memory_budget_bytes, visible_batch_size,
 };
 use super::selection::{RightSelectionIntent, SelectionResizeHandle};
 use super::slime_scan_dialog::*;
@@ -597,18 +597,28 @@ fn canvas_tile_budget_has_no_image_limit_for_low_zoom_viewport_size() {
 }
 
 #[::core::prelude::v1::test]
-fn low_zoom_ui_tile_memory_budget_covers_all_retained_tiles() {
+fn low_zoom_bounds_warm_cache_but_protects_every_visible_tile() {
     let mut viewport = test_viewport(4096.0, 4096.0, 1920.0, 1080.0);
-    viewport.scale = MIN_VIEWPORT_SCALE;
-    let retained_tiles = tile_count_for_viewport(viewport, RETAIN_RADIUS).expect("tile count");
-    let texture_layout = tile_texture_render_layout(web_relief_render_layout(), viewport.scale);
-    let texture_tile_size = texture_layout.tile_size().expect("texture tile size") as usize;
-    let retained_bytes = retained_tiles
-        .saturating_mul(texture_tile_size)
-        .saturating_mul(texture_tile_size)
-        .saturating_mul(4);
+    let layout = web_relief_render_layout();
+    let near_budget = ui_tile_memory_budget_bytes(viewport, layout);
+    assert!(
+        (MIN_UI_TILE_MEMORY_BUDGET_BYTES..MAX_UI_TILE_MEMORY_BUDGET_BYTES).contains(&near_budget)
+    );
 
-    assert!(ui_tile_memory_budget_bytes(viewport, texture_layout) >= retained_bytes);
+    viewport.scale = MIN_VIEWPORT_SCALE;
+    let texture = tile_texture_render_layout(layout, viewport.scale);
+    let visible = visible_tile_bounds(viewport, layout, viewport.center_tile(layout)).unwrap();
+    let filter = retained_filter(viewport, layout, RETAIN_RADIUS).unwrap();
+    let bytes_per_tile = (texture.tile_size().unwrap() as usize).pow(2) * 4;
+    let budget = ui_tile_memory_budget_bytes(viewport, texture);
+    assert_eq!(budget, MAX_UI_TILE_MEMORY_BUDGET_BYTES);
+    assert!(tile_bounds_count(visible) * bytes_per_tile > budget);
+    for z in visible.min_z..=visible.max_z {
+        for x in visible.min_x..=visible.max_x {
+            assert!(filter.contains((x, z)));
+        }
+    }
+    assert!(!filter.contains((visible.max_x + RETAIN_RADIUS + 1, visible.min_z)));
 }
 
 #[::core::prelude::v1::test]
@@ -682,16 +692,19 @@ fn selection_cursor_uses_canvas_local_coordinates_and_tight_edge_tolerance() {
         },
     };
 
+    let (east, center_y) = screen_position(snapshot.viewport, snapshot.layout, 16, 8).expect("chunk east edge");
+    let east = east + 100.;
+    let center_y = center_y + 50.;
     assert_eq!(
-        selection_cursor_at(point(px(164.0), px(82.0)), snapshot, None),
+        selection_cursor_at(point(px(east), px(center_y)), snapshot, None),
         CursorStyle::ResizeLeftRight
     );
     assert_eq!(
-        selection_cursor_at(point(px(95.0), px(82.0)), snapshot, None),
+        selection_cursor_at(point(px(95.), px(center_y)), snapshot, None),
         CursorStyle::Arrow
     );
     assert_eq!(
-        selection_cursor_at(point(px(169.0), px(82.0)), snapshot, None),
+        selection_cursor_at(point(px(east + 8.), px(center_y)), snapshot, None),
         CursorStyle::Arrow
     );
 }
@@ -1480,15 +1493,29 @@ fn chunk_transfer_progress_ratio_is_clamped() {
 }
 
 #[::core::prelude::v1::test]
+fn pan_release_follows_anchor_even_when_windows_coalesces_motion() {
+    let mut drag = DragState {
+        start: point(px(480.), px(380.)),
+        offset_x: -392.25,
+        offset_y: 255.5,
+        moved: false,
+    };
+    assert_eq!(drag.offset_at(point(px(482.), px(377.))), None);
+    // Release may be the only event after button-down.
+    assert_eq!(drag.offset_at(point(px(565.), px(340.))), Some((-307.25, 215.5)));
+    drag.moved = true;
+    assert_eq!(drag.offset_at(point(px(497.), px(372.))), Some((-375.25, 247.5)));
+    // Last mouse move may be lost. A completed return trip must land exactly.
+    assert_eq!(drag.offset_at(drag.start), Some((drag.offset_x, drag.offset_y)));
+}
+
+#[::core::prelude::v1::test]
 fn pointer_capture_release_clears_all_drag_state() {
     let mut drag = Some(DragState {
         start: point(px(1.0), px(2.0)),
         offset_x: 3.0,
         offset_y: 4.0,
         moved: true,
-        last_position: point(px(1.0), px(2.0)),
-        last_movement_x: 0.0,
-        last_movement_y: 0.0,
     });
     let chunk = ChunkPos {
         x: 1,
@@ -1985,22 +2012,23 @@ fn top_toolbar_moves_low_priority_commands_to_overflow() {
 }
 
 #[::core::prelude::v1::test]
-fn center_stage_layout_accounts_for_stripe_and_docks() {
+fn center_stage_layout_accounts_for_the_player_column_and_utility_tray() {
     let rect = center_stage_rect(
         1280.0,
         860.0,
         true,
         true,
         420.0,
+        false,
         true,
         260.0,
         MIN_CENTER_WIDTH,
         MIN_CENTER_HEIGHT,
     );
-    assert_eq!(rect.left(), px(318.0));
-    assert_eq!(rect.top(), px(54.0));
-    assert_eq!(rect.size.width, px(536.0));
-    assert_eq!(rect.size.height, px(516.0));
+    assert_eq!(rect.left(), px(273.0));
+    assert_eq!(rect.top(), px(76.0));
+    assert_eq!(rect.size.width, px(581.0));
+    assert_eq!(rect.size.height, px(488.0));
 
     let collapsed = center_stage_rect(
         920.0,
@@ -2009,12 +2037,20 @@ fn center_stage_layout_accounts_for_stripe_and_docks() {
         false,
         0.0,
         false,
+        false,
         0.0,
         MIN_CENTER_WIDTH,
         MIN_CENTER_HEIGHT,
     );
-    assert_eq!(collapsed.left(), px(53.0));
+    assert_eq!(collapsed.left(), px(48.0));
     assert!(collapsed.size.width >= px(MIN_CENTER_WIDTH));
+}
+
+#[::core::prelude::v1::test]
+fn layers_inspector_leaves_editor_aligned_with_activity_bar() {
+    let rect = center_stage_rect(1069., 660., false, false, 0., true, false, 0., MIN_CENTER_WIDTH, MIN_CENTER_HEIGHT);
+    assert_eq!(rect.left(), px(48.));
+    assert_eq!(rect.size.width, px(720.));
 }
 
 #[::core::prelude::v1::test]
@@ -2972,11 +3008,44 @@ fn render_tile_plan_reuses_normalized_chunk_positions() {
 }
 
 #[::core::prelude::v1::test]
+fn canvas_paper_and_grid_keep_lightness_but_never_use_the_accent_hue() {
+    for source in [rgb(0xf4f5f7), rgb(0x28292d), rgb(0x673ab7), rgb(0x0677fe)] {
+        let source = Hsla::from(source);
+        for opacity in [0.09, 0.14, 0.21, 1.0] {
+            let neutral = neutral_map_color(source, opacity);
+            assert_eq!(neutral.s, 0.0);
+            assert_eq!(neutral.l, source.l);
+            assert_eq!(neutral.a, opacity);
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
+fn decoded_tile_capacity_is_independent_of_sparse_manifest_size() {
+    let layout = web_relief_render_layout();
+    let side = layout.tile_size().unwrap() as usize;
+    let limit = super::render_support::session_tile_capacity(layout);
+    assert_eq!(limit * side * side * 4, 64 * 1024 * 1024);
+    assert!(limit < super::render_support::tile_manifest_capacity(RenderCpuBudget::default()));
+    assert_eq!(
+        super::render_support::session_tile_capacity(RenderLayout {
+            pixels_per_block: layout.pixels_per_block * 2,
+            ..layout
+        }),
+        limit / 4,
+    );
+}
+
+#[::core::prelude::v1::test]
 fn interactive_session_config_culls_missing_chunks() {
     let world_path = std::path::Path::new("world");
     let config = render_session_config(world_path, RenderGpuBackend::Auto);
 
     assert!(config.cull_missing_chunks);
+    assert_eq!(
+        config.tile_cache_memory_limit,
+        super::render_support::session_tile_capacity(web_relief_render_layout())
+    );
     assert_eq!(
         config.world_signature,
         bedrock_map_render::cache::world_cache_identity(world_path).world_signature
@@ -3054,6 +3123,28 @@ fn low_zoom_visible_work_detects_tiles_beyond_first_registration_slice() {
 }
 
 #[::core::prelude::v1::test]
+fn sparse_world_empty_tiles_are_ready_and_queued_edits_keep_precedence() {
+    let mut manager = RegionManager::default();
+    let visible = [(1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0)];
+    manager.ensure_tiles(&visible, TilePriority::Visible);
+    manager.ensure_tiles(&[(3, 0), (5, 0)], TilePriority::EditRefresh);
+    manager.mark_empty((4, 0));
+    assert!(super::view::visible_tile_frontend_ready(&manager, (4, 0)));
+    assert!(!super::view::visible_tile_frontend_ready(&manager, (1, 0)));
+    for coord in [(1, 0), (3, 0)] {
+        manager.mark_failed(coord, "retry".into());
+        manager.entries.get_mut(&coord).unwrap().retry_after = None;
+    }
+    manager.entries.get_mut(&(3, 0)).unwrap().priority = TilePriority::EditRefresh;
+    let processing = BTreeSet::from([(2, 0)]);
+    let expected = [(5, 0), (3, 0), (6, 0), (1, 0)];
+    for limit in 0..=6 {
+        assert_eq!(manager.queued_visible_coords_in_order(&visible, &processing, limit),
+            &expected[..limit.min(expected.len())]);
+    }
+}
+
+#[::core::prelude::v1::test]
 fn visible_queue_uses_camera_membership_and_skips_processing_before_batch_limit() {
     let mut manager = RegionManager::default();
     let visible_tiles = vec![(0, 0), (1, 0), (2, 0)];
@@ -3068,12 +3159,43 @@ fn visible_queue_uses_camera_membership_and_skips_processing_before_batch_limit(
 }
 
 #[::core::prelude::v1::test]
+fn panning_and_repeating_a_view_preserve_edit_priority_after_insertion() {
+    let mut manager = RegionManager::default();
+    for x in -10..=10 {
+        for z in -4..=4 {
+            manager.ensure_tiles(&[(x, z)], TilePriority::Prefetch);
+        }
+    }
+    manager.ensure_tiles(&[(0, 0)], TilePriority::EditRefresh);
+    for (x, z) in [(0, 0), (1, 0), (-1, 0), (-2, 2), (2, -1), (15, -1), (0, 0)] {
+        let visible = TileBounds { min_x: x - 2, max_x: x + 2, min_z: z - 1, max_z: z + 1 };
+        manager.reconcile_viewport_priorities(visible);
+        manager.ensure_tiles(&[(x + 4, z)], TilePriority::Visible);
+        manager.reconcile_viewport_priorities(visible);
+        for (&coord, entry) in &manager.entries {
+            let expected = if coord == (0, 0) {
+                TilePriority::EditRefresh
+            } else if visible.contains(coord) {
+                TilePriority::Visible
+            } else {
+                TilePriority::Prefetch
+            };
+            assert_eq!(entry.priority, expected, "tile {coord:?} around {x},{z}");
+        }
+    }
+}
+
+#[::core::prelude::v1::test]
 fn viewport_priority_reconciliation_downgrades_tiles_left_behind() {
     let mut manager = RegionManager::default();
     manager.ensure_tiles(&[(0, 0), (1, 0)], TilePriority::Visible);
-    let visible_tiles = BTreeSet::from([(1, 0)]);
-
-    manager.reconcile_viewport_priorities(&visible_tiles);
+    let visible = TileBounds {
+        min_x: 1,
+        max_x: 1,
+        min_z: 0,
+        max_z: 0,
+    };
+    manager.reconcile_viewport_priorities(visible);
 
     assert_eq!(
         manager.entries.get(&(0, 0)).map(|entry| entry.priority),

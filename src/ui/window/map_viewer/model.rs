@@ -107,9 +107,9 @@ pub(super) const MAP_CLICK_DRAG_THRESHOLD_PX: f32 = 4.0;
 
 #[derive(Clone)]
 pub struct Init {
-    pub version: ManagedVersionEntry,
-    pub asset: ManageAssetEntry,
-    pub world_path: SharedString,
+    pub version: Option<ManagedVersionEntry>,
+    pub world_name: SharedString,
+    pub world_path: PathBuf,
     pub initial_mode: RenderMode,
 }
 
@@ -301,9 +301,17 @@ pub(super) struct DragState {
     pub(super) offset_x: f32,
     pub(super) offset_y: f32,
     pub(super) moved: bool,
-    pub(super) last_position: Point<Pixels>,
-    pub(super) last_movement_x: f32,
-    pub(super) last_movement_y: f32,
+}
+
+impl DragState {
+    /// A mouse-up may arrive without its last move on a busy renderer. Both
+    /// events must resolve against the original anchor, not the last frame.
+    pub(super) fn offset_at(&self, position: Point<Pixels>) -> Option<(f32, f32)> {
+        let dx = (position.x - self.start.x) / px(1.);
+        let dy = (position.y - self.start.y) / px(1.);
+        (self.moved || dx.hypot(dy) > MAP_CLICK_DRAG_THRESHOLD_PX)
+            .then_some((self.offset_x + dx, self.offset_y + dy))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -679,9 +687,9 @@ impl PasteRotation {
     pub(super) const fn rotate_delta(self, delta_x: i32, delta_z: i32) -> (i32, i32) {
         match self {
             Self::NoRotation => (delta_x, delta_z),
-            Self::Clockwise90 => (-delta_z, delta_x),
-            Self::Rotate180 => (-delta_x, -delta_z),
-            Self::CounterClockwise90 => (delta_z, -delta_x),
+            Self::Clockwise90 => (delta_z.saturating_neg(), delta_x),
+            Self::Rotate180 => (delta_x.saturating_neg(), delta_z.saturating_neg()),
+            Self::CounterClockwise90 => (delta_z, delta_x.saturating_neg()),
         }
     }
 
@@ -1395,7 +1403,7 @@ pub(super) struct PlayerDetail {
     pub(super) position: Option<[f64; 3]>,
     pub(super) dimension_id: Option<i32>,
     pub(super) item_count: usize,
-    pub(super) items: Vec<bedrock_world::ItemStack>,
+    pub(super) items: Arc<[PlayerInventoryEntry]>,
     pub(super) nbt: NbtTag,
     pub(super) json: SharedString,
 }
@@ -1967,8 +1975,10 @@ pub(super) enum ImportNumericAxis {
 
 pub struct View {
     pub(super) owner_window: AnyWindowHandle,
-    pub(super) version: ManagedVersionEntry,
-    pub(super) asset: ManageAssetEntry,
+    pub(super) version: Option<ManagedVersionEntry>,
+    pub(super) world_name: SharedString,
+    pub(super) studio: WeakEntity<super::studio::Studio>,
+    pub(super) document_active: bool,
     pub(super) world_path: PathBuf,
     pub(super) mode: ViewerMode,
     pub(super) dimension: Dimension,
@@ -1994,7 +2004,7 @@ pub struct View {
     pub(super) history: MapHistoryState,
     pub(super) players: PlayerPanelState,
     pub(super) player_workspace: PlayerWorkspaceState,
-    pub(super) player_item_catalog: Arc<Vec<PlayerItemTexture>>,
+    pub(super) player_item_catalog: Arc<PlayerCatalog>,
     pub(super) player_item_catalog_loading: bool,
     pub(super) player_item_catalog_loaded: bool,
     pub(super) preview_3d: Preview3dState,
@@ -2077,6 +2087,7 @@ pub struct View {
     pub(super) last_memory_snapshot_record: Option<Instant>,
     pub(super) pending_image_evictions: Vec<(Instant, Arc<RenderImage>)>,
     pub(super) image_eviction_generation: u64,
+    pub(super) visible_tile_order: super::viewport_tiles::VisibleTileOrder,
     pub(super) last_visible_tile_signature: Option<ViewportTileSignature>,
     pub(super) tile_work_generation: u64,
     pub(super) viewport_composite_signature: Option<ViewportCompositeSignature>,
@@ -2096,8 +2107,8 @@ pub struct View {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct ViewportTileSignature {
-    pub(super) visible: Vec<(i32, i32)>,
-    pub(super) prefetch: Vec<(i32, i32)>,
+    pub(super) visible_bounds: TileBounds,
+    pub(super) prefetch_radius: i32,
     pub(super) retain_filter: Option<RetainedTileFilter>,
     pub(super) center: (i32, i32),
     pub(super) metadata_loading: bool,

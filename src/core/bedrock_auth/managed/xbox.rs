@@ -129,29 +129,7 @@ pub(super) async fn authenticate(
     client: &reqwest::Client,
     msa_access_token: &SecretString,
 ) -> Result<XboxPreauth, AuthError> {
-    let identity = load_or_create_device_identity().await?;
-    let proof_key = proof_key(&identity.signing_key)?;
-
-    let device_response: TokenResponse = post_signed_json(
-        client,
-        &identity.signing_key,
-        DEVICE_AUTH_ENDPOINT,
-        "",
-        &json!({
-            "RelyingParty": "http://auth.xboxlive.com",
-            "TokenType": "JWT",
-            "Properties": {
-                "AuthMethod": "ProofOfPossession",
-                "Id": identity.id,
-                "DeviceType": "Win32",
-                "Version": "10.0.22631",
-                "ProofKey": proof_key,
-            }
-        }),
-        "device-auth",
-    )
-    .await?;
-    let device = token_from_response(device_response)?;
+    let (identity, proof_key, device) = device_context(client).await?;
 
     let user_response: TokenResponse = post_signed_json(
         client,
@@ -186,16 +164,6 @@ pub(super) async fn authenticate(
     })
     .ok();
 
-    let profile_token = sisu(
-        client,
-        &identity.signing_key,
-        msa_access_token,
-        &device,
-        &proof_key,
-        PROFILE_RELYING_PARTY,
-        "sisu-profile",
-    )
-    .await?;
     let playfab = sisu(
         client,
         &identity.signing_key,
@@ -242,13 +210,8 @@ pub(super) async fn authenticate(
     })
     .ok();
 
-    let xuid = profile_token
-        .claims
-        .xuid
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .ok_or(AuthError::InvalidResponse("Xbox profile token 缺少 XUID"))?;
-    let profile = fetch_profile(client, &identity.signing_key, xuid, &profile_token).await?;
+    let (profile, profile_token) =
+        profile_context(client, &identity, &proof_key, &device, msa_access_token).await?;
     let private_key_blob = SecretSlice::from(bcrypt_private_blob(&identity.signing_key)?);
 
     Ok(XboxPreauth {
@@ -264,6 +227,72 @@ pub(super) async fn authenticate(
         realms,
         licensing,
     })
+}
+
+async fn device_context(
+    client: &reqwest::Client,
+) -> Result<(DeviceIdentity, Value, Token), AuthError> {
+    let identity = load_or_create_device_identity().await?;
+    let proof_key = proof_key(&identity.signing_key)?;
+
+    let device_response: TokenResponse = post_signed_json(
+        client,
+        &identity.signing_key,
+        DEVICE_AUTH_ENDPOINT,
+        "",
+        &json!({
+            "RelyingParty": "http://auth.xboxlive.com",
+            "TokenType": "JWT",
+            "Properties": {
+                "AuthMethod": "ProofOfPossession",
+                "Id": identity.id,
+                "DeviceType": "Win32",
+                "Version": "10.0.22631",
+                "ProofKey": proof_key,
+            }
+        }),
+        "device-auth",
+    )
+    .await?;
+    Ok((identity, proof_key, token_from_response(device_response)?))
+}
+
+// Account verification needs the Xbox profile, not game-service tokens.
+// The full pre-authentication path remains in use for game launch.
+pub(super) async fn authenticate_profile(
+    client: &reqwest::Client,
+    msa_access_token: &SecretString,
+) -> Result<XboxProfile, AuthError> {
+    let (identity, proof_key, device) = device_context(client).await?;
+    let (profile, _) = profile_context(client, &identity, &proof_key, &device, msa_access_token).await?;
+    Ok(profile)
+}
+
+async fn profile_context(
+    client: &reqwest::Client,
+    identity: &DeviceIdentity,
+    proof_key: &Value,
+    device: &Token,
+    msa_access_token: &SecretString,
+) -> Result<(XboxProfile, TokenWithClaims), AuthError> {
+    let profile_token = sisu(
+        client,
+        &identity.signing_key,
+        msa_access_token,
+        device,
+        proof_key,
+        PROFILE_RELYING_PARTY,
+        "sisu-profile",
+    )
+    .await?;
+    let xuid = profile_token
+        .claims
+        .xuid
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .ok_or(AuthError::InvalidResponse("Xbox profile token 缺少 XUID"))?;
+    let profile = fetch_profile(client, &identity.signing_key, xuid, &profile_token).await?;
+    Ok((profile, profile_token))
 }
 
 async fn load_or_create_device_identity() -> Result<DeviceIdentity, AuthError> {

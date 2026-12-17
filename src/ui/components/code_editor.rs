@@ -8,26 +8,29 @@ use gpui::{
     Style, Styled, TextAlign, TextRun, UnderlineStyle, Utf16Selection, Window, actions, black, div, fill,
     hsla, point, px, relative, size,
 };
+use std::cell::RefCell;
 use std::collections::BinaryHeap;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
 
-const HORIZONTAL_PADDING: f32 = 14.0;
-const VERTICAL_PADDING: f32 = 12.0;
-const GUTTER_GAP: f32 = 12.0;
-const MIN_EDITOR_WIDTH: f32 = 420.0;
-const MONO_ADVANCE_PX: f32 = 7.3;
+const HORIZONTAL_PADDING: f32 = 12.0;
+const VERTICAL_PADDING: f32 = 10.0;
+const GUTTER_GAP: f32 = 10.0;
+const NUMBER_PADDING: f32 = 10.0;
+const NUMBER_FONT_SIZE: f32 = 12.0;
+const CODE_FONT_SIZE: f32 = 14.0;
+const CODE_LINE_HEIGHT: f32 = 21.0;
 const INDENT_TEXT: &str = "  ";
 const CURSOR_BLINK_HALF_PERIOD: Duration = Duration::from_millis(500);
 const MAX_EDIT_HISTORY: usize = 128;
-const FOLD_MARKER_WIDTH: f32 = 14.0;
-const FOLD_NUMBER_GAP: f32 = 8.0;
-const SCROLLBAR_THICKNESS: f32 = 10.0;
+const FOLD_MARKER_WIDTH: f32 = 18.0;
+const FOLD_NUMBER_GAP: f32 = 3.0;
+// The hit lane is wider than the drawn thumb. Reserve it only on overflowing axes.
+const SCROLLBAR_LANE: f32 = 12.0;
 const SCROLLBAR_MARGIN: f32 = 4.0;
-const SCROLLBAR_MIN_THUMB: f32 = 36.0;
-const SCROLLBAR_VISIBLE_WINDOW: Duration = Duration::from_millis(1250);
+const SCROLLBAR_MIN_THUMB: f32 = 32.0;
 
 actions!(
     code_editor,
@@ -63,6 +66,7 @@ pub enum CodeEditorLanguage {
     Auto,
     JsonNbt,
     GenericCode,
+    PlainText,
 }
 
 #[derive(Clone)]
@@ -164,6 +168,7 @@ pub struct CodeEditorState {
     last_layout_value: SharedString,
     last_layout_language: CodeEditorLanguage,
     last_layout_colors: Option<ThemeColors>,
+    code_typeface: RefCell<CodeTypeface>,
     last_layout_font: Option<Font>,
     last_layout_font_size: Pixels,
     last_content_width: Pixels,
@@ -171,16 +176,16 @@ pub struct CodeEditorState {
     last_gutter_width: Pixels,
     is_selecting: bool,
     cursor_generation: u64,
-    preferred_column: Option<usize>,
+    preferred_x: Option<Pixels>,
     undo_stack: Vec<EditSnapshot>,
     redo_stack: Vec<EditSnapshot>,
     collapsed_lines: Vec<usize>,
     scroll_offset: Point<Pixels>,
     content_size: Size<Pixels>,
     viewport_size: Size<Pixels>,
-    scrollbar_visible_until: Option<Instant>,
+    pending_cursor_reveal: bool,
     scrollbar_drag: Option<ScrollbarDrag>,
-    mouse_over: bool,
+    hovered_scrollbar: Option<ScrollbarAxis>,
     hovered_gutter_line: Option<usize>,
 }
 
@@ -235,24 +240,40 @@ impl CodeEditorState {
             last_layout_value: SharedString::default(),
             last_layout_language: CodeEditorLanguage::Auto,
             last_layout_colors: None,
+            code_typeface: RefCell::default(),
             last_layout_font: None,
             last_layout_font_size: px(0.0),
-            last_content_width: px(MIN_EDITOR_WIDTH),
+            last_content_width: px(0.),
             last_line_height: px(20.0),
-            last_gutter_width: px(40.0),
+            last_gutter_width: px(0.0),
             is_selecting: false,
             cursor_generation: 0,
-            preferred_column: None,
+            preferred_x: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             collapsed_lines: Vec::new(),
             scroll_offset: point(px(0.0), px(0.0)),
-            content_size: size(px(MIN_EDITOR_WIDTH), px(0.0)),
+            content_size: size(px(0.), px(0.0)),
             viewport_size: size(px(0.0), px(0.0)),
-            scrollbar_visible_until: None,
+            pending_cursor_reveal: false,
             scrollbar_drag: None,
-            mouse_over: false,
+            hovered_scrollbar: None,
             hovered_gutter_line: None,
+        }
+    }
+
+    pub fn plain_text(cx: &mut Context<Self>) -> Self {
+        let mut state = Self::new(cx);
+        state.language = CodeEditorLanguage::PlainText;
+        state.last_gutter_width = px(0.);
+        state
+    }
+
+    fn text_inset(&self, gutter: Pixels) -> Pixels {
+        if self.language == CodeEditorLanguage::PlainText {
+            px(11.)
+        } else {
+            gutter + px(GUTTER_GAP)
         }
     }
 
@@ -276,14 +297,16 @@ impl CodeEditorState {
         self.selected_range = end..end;
         self.selection_reversed = false;
         self.marked_range = None;
-        self.preferred_column = None;
+        self.preferred_x = None;
         self.cursor_generation = self.cursor_generation.wrapping_add(1);
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.collapsed_lines.clear();
         self.invalidate_layout();
-        self.clamp_scroll_offset();
-        self.ensure_cursor_visible();
+        // Replacing the document starts at its first line, never at a stale caret
+        // geometry left by the previous document.
+        self.pending_cursor_reveal = false;
+        self.scroll_offset = point(px(0.), px(0.));
         cx.notify();
     }
 
@@ -303,7 +326,7 @@ impl CodeEditorState {
         let offset = offset.min(self.value.len());
         self.selected_range = offset..offset;
         self.selection_reversed = false;
-        self.preferred_column = None;
+        self.preferred_x = None;
         self.cursor_generation = self.cursor_generation.wrapping_add(1);
         self.ensure_cursor_visible();
         cx.notify();
@@ -353,9 +376,7 @@ impl CodeEditorState {
         let local_index = offset.saturating_sub(line.start).min(line.end - line.start);
 
         Some(point(
-            self.last_gutter_width
-                + px(GUTTER_GAP)
-                + px(HORIZONTAL_PADDING)
+            self.text_inset(self.last_gutter_width)
                 + layout.x_for_index(local_index),
             px(VERTICAL_PADDING) + self.last_line_height * line_index as f32,
         ))
@@ -379,28 +400,29 @@ impl CodeEditorState {
         self.scroll_offset.y += delta.y;
         self.clamp_scroll_offset();
         if self.scroll_offset != previous {
-            self.show_scrollbars();
             cx.notify();
         }
     }
 
-    fn show_scrollbars(&mut self) {
-        self.scrollbar_visible_until = Some(Instant::now() + SCROLLBAR_VISIBLE_WINDOW);
-    }
-
-    fn scrollbars_visible(&self) -> bool {
-        self.mouse_over
-            || self.scrollbar_drag.is_some()
-            || self
-                .scrollbar_visible_until
-                .is_some_and(|deadline| Instant::now() <= deadline)
-    }
-
     fn ensure_cursor_visible(&mut self) {
+        // Text edits and IME composition arrive before layout. Reveal once using
+        // the same shaped lines that will paint this revision, not the old text.
+        if self.last_layout_revision != self.layout_revision {
+            self.pending_cursor_reveal = true;
+            return;
+        }
         let Some(cursor_position) = self.cursor_content_position(self.cursor_offset()) else {
             return;
         };
+        self.reveal_cursor_position(cursor_position, self.last_gutter_width, self.last_line_height);
+    }
 
+    fn reveal_cursor_position(
+        &mut self,
+        cursor_position: Point<Pixels>,
+        gutter_width: Pixels,
+        line_height: Pixels,
+    ) {
         let viewport = self.viewport_size;
         if viewport.width <= px(0.0) || viewport.height <= px(0.0) {
             return;
@@ -410,10 +432,10 @@ impl CodeEditorState {
         let mut target_x = current_offset.x;
         let mut target_y = current_offset.y;
         let max_offset = self.max_scroll_offset();
-        let text_left = self.last_gutter_width + px(GUTTER_GAP + HORIZONTAL_PADDING);
-        let vertical_padding = px(28.0);
+        let text_left = self.text_inset(gutter_width);
+        let vertical_padding = line_height.min(((viewport.height - line_height) * 0.5).max(px(0.)));
         let cursor_right = cursor_position.x + px(2.0);
-        let cursor_bottom = cursor_position.y + self.last_line_height;
+        let cursor_bottom = cursor_position.y + line_height;
 
         let revealed_x = reveal_cursor_left(cursor_position.x, target_x, text_left);
         if revealed_x != target_x {
@@ -433,7 +455,6 @@ impl CodeEditorState {
 
         if target_x != current_offset.x || target_y != current_offset.y {
             self.scroll_offset = point(target_x, target_y);
-            self.show_scrollbars();
         }
     }
 
@@ -455,16 +476,7 @@ impl CodeEditorState {
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8_offset = 0;
-        let mut utf16_count = 0;
-        for character in self.value.chars() {
-            if utf16_count >= offset {
-                break;
-            }
-            utf16_count += character.len_utf16();
-            utf8_offset += character.len_utf8();
-        }
-        utf8_offset
+        utf8_offset_for_utf16(&self.value, offset)
     }
 
     fn offset_to_utf16(&self, offset: usize) -> usize {
@@ -518,7 +530,7 @@ impl CodeEditorState {
         self.selected_range = snapshot.selected_range;
         self.selection_reversed = snapshot.selection_reversed;
         self.marked_range = None;
-        self.preferred_column = None;
+        self.preferred_x = None;
         self.cursor_generation = self.cursor_generation.wrapping_add(1);
         self.invalidate_layout();
         self.ensure_cursor_visible();
@@ -560,7 +572,7 @@ impl CodeEditorState {
         self.selected_range = end..end;
         self.selection_reversed = false;
         self.marked_range = None;
-        self.preferred_column = None;
+        self.preferred_x = None;
         self.cursor_generation = self.cursor_generation.wrapping_add(1);
         self.invalidate_layout();
         self.ensure_cursor_visible();
@@ -598,7 +610,7 @@ impl CodeEditorState {
     }
 
     fn move_left(&mut self, selecting: bool, cx: &mut Context<Self>) {
-        self.preferred_column = None;
+        self.preferred_x = None;
         if self.selected_range.is_empty() {
             let offset = self.previous_boundary(self.cursor_offset());
             if selecting {
@@ -617,7 +629,7 @@ impl CodeEditorState {
     }
 
     fn move_right(&mut self, selecting: bool, cx: &mut Context<Self>) {
-        self.preferred_column = None;
+        self.preferred_x = None;
         if self.selected_range.is_empty() {
             let offset = self.next_boundary(self.cursor_offset());
             if selecting {
@@ -643,7 +655,7 @@ impl CodeEditorState {
             let line_index = line_index_for_offset(&lines, self.cursor_offset());
             lines[line_index].start
         };
-        self.preferred_column = None;
+        self.preferred_x = None;
         if selecting {
             self.select_to(target, cx);
         } else {
@@ -659,7 +671,7 @@ impl CodeEditorState {
             let line_index = line_index_for_offset(&lines, self.cursor_offset());
             lines[line_index].end
         };
-        self.preferred_column = None;
+        self.preferred_x = None;
         if selecting {
             self.select_to(target, cx);
         } else {
@@ -668,43 +680,46 @@ impl CodeEditorState {
     }
 
     fn move_vertical(&mut self, selecting: bool, direction: isize, cx: &mut Context<Self>) {
-        let lines = collect_line_ranges(self.value.as_ref());
-        if lines.is_empty() {
+        let offset = self.cursor_offset();
+        let fresh = self.last_layout_revision == self.layout_revision && !self.last_line_ranges.is_empty();
+        let fallback;
+        let lines = if fresh {
+            self.last_line_ranges.as_slice()
+        } else {
+            // Input can run ahead of the next layout. Never index the current text
+            // using the preceding revision's UTF-8 boundaries.
+            fallback = collect_line_ranges(&self.value);
+            fallback.as_slice()
+        };
+        let row = line_index_for_offset(lines, offset);
+        let next = row.saturating_add_signed(direction).min(lines.len() - 1);
+        if next == row && !selecting && self.selected_range.is_empty() {
             return;
         }
-
-        let current_offset = self.cursor_offset();
-        let current_line = line_index_for_offset(&lines, current_offset);
-        let target_line = current_line.saturating_add_signed(direction);
-        let target_line = target_line.min(lines.len().saturating_sub(1));
-        if target_line == current_line && !selecting && self.selected_range.is_empty() {
-            return;
-        }
-
-        let preferred_column = self.preferred_column.unwrap_or_else(|| {
-            grapheme_column(
-                self.value.as_ref(),
-                lines[current_line].start,
-                current_offset,
-            )
-        });
-        let target = offset_for_grapheme_column(
-            self.value.as_ref(),
-            lines[target_line].start,
-            lines[target_line].end,
-            preferred_column,
-        );
-
-        self.preferred_column = Some(preferred_column);
+        let from = lines[row];
+        let to = lines[next];
+        let (target, preferred_x) = if fresh {
+            let x = self.preferred_x.unwrap_or_else(|| {
+                let local = offset.saturating_sub(from.start).min(from.end - from.start);
+                self.last_line_layouts[row].x_for_index(local)
+            });
+            let col = self.last_line_layouts[next].closest_index_for_x(x);
+            (to.start + col.min(to.end - to.start), Some(x))
+        } else {
+            let column = grapheme_column(&self.value, from.start, offset);
+            (offset_for_grapheme_column(&self.value, to.start, to.end, column), None)
+        };
         if selecting {
             self.select_to(target, cx);
         } else {
             self.move_to(target, cx);
         }
+        // Moving across a short row should not lose the column on the next long row.
+        self.preferred_x = preferred_x;
     }
 
     fn backspace(&mut self, cx: &mut Context<Self>) {
-        self.preferred_column = None;
+        self.preferred_x = None;
         if self.selected_range.is_empty() {
             let offset = self.previous_boundary(self.cursor_offset());
             self.replace_range(offset..self.cursor_offset(), "", cx);
@@ -714,7 +729,7 @@ impl CodeEditorState {
     }
 
     fn delete(&mut self, cx: &mut Context<Self>) {
-        self.preferred_column = None;
+        self.preferred_x = None;
         if self.selected_range.is_empty() {
             let offset = self.next_boundary(self.cursor_offset());
             self.replace_range(self.cursor_offset()..offset, "", cx);
@@ -772,7 +787,7 @@ impl CodeEditorState {
         let content_y = (local_y - px(VERTICAL_PADDING)).max(px(0.0));
         let line_index =
             ((content_y / self.last_line_height) as usize).min(self.last_line_ranges.len() - 1);
-        let x = (local_x - self.last_gutter_width - px(GUTTER_GAP) - px(HORIZONTAL_PADDING))
+        let x = (local_x - self.text_inset(self.last_gutter_width))
             .max(px(0.0));
         let layout = &self.last_line_layouts[line_index];
         let line = self.last_line_ranges[line_index];
@@ -784,20 +799,8 @@ impl CodeEditorState {
 
     fn position_for_offset(&self, offset: usize) -> Option<Point<Pixels>> {
         let bounds = self.last_bounds?;
-        let line_index = line_index_for_offset(&self.last_line_ranges, offset);
-        let layout = self.last_line_layouts.get(line_index)?;
-        let line = self.last_line_ranges.get(line_index)?;
-        let local_index = offset.saturating_sub(line.start).min(line.end - line.start);
-        Some(point(
-            bounds.left()
-                + self.last_gutter_width
-                + px(GUTTER_GAP)
-                + px(HORIZONTAL_PADDING)
-                + layout.x_for_index(local_index)
-                - self.scroll_offset.x,
-            bounds.top() + px(VERTICAL_PADDING) + self.last_line_height * line_index as f32
-                - self.scroll_offset.y,
-        ))
+        let cursor = self.cursor_content_position(offset)?;
+        Some(bounds.origin + cursor - self.scroll_offset)
     }
 
     fn bounds_for_utf8_range(&self, range: &Range<usize>) -> Option<Bounds<Pixels>> {
@@ -939,16 +942,24 @@ impl CodeEditorState {
         cx.emit(CodeEditorEvent::PointerInteractionStarted);
         self.cursor_generation = self.cursor_generation.wrapping_add(1);
         self.focus_handle.focus(window, cx);
-        self.mouse_over = self
-            .last_bounds
-            .is_some_and(|bounds| bounds.contains(&event.position));
+
         if self.start_scrollbar_interaction(event.position, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        // Scroll lanes have a margin and a shared corner. These spaces are
+        // outside the text viewport; clicking them must not move the caret.
+        if self.last_bounds.is_some_and(|bounds| {
+            !Bounds::new(bounds.origin, self.viewport_size).contains(&event.position)
+        }) {
+            cx.emit(CodeEditorEvent::PointerInteractionEnded);
             cx.stop_propagation();
             return;
         }
         self.is_selecting = true;
         if self.toggle_fold_for_mouse_position(event.position, cx) {
             self.is_selecting = false;
+            cx.emit(CodeEditorEvent::PointerInteractionEnded);
             cx.stop_propagation();
             return;
         }
@@ -967,13 +978,19 @@ impl CodeEditorState {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.mouse_over = self
-            .last_bounds
-            .is_some_and(|bounds| bounds.contains(&event.position));
-        let hovered_gutter_line = self.last_bounds.and_then(|bounds| {
+        let hovered_scrollbar = scrollbar_axis_at_position(
+            event.position,
+            self.scrollbar_track_bounds(ScrollbarAxis::Vertical),
+            self.scrollbar_track_bounds(ScrollbarAxis::Horizontal),
+        );
+        if self.hovered_scrollbar != hovered_scrollbar {
+            self.hovered_scrollbar = hovered_scrollbar;
+            cx.notify();
+        }
+        let hovered_gutter_line = self.last_bounds.filter(|_| self.language != CodeEditorLanguage::PlainText).and_then(|bounds| {
             if !bounds.contains(&event.position)
                 || event.position.x
-                    >= bounds.left() + self.last_gutter_width + px(HORIZONTAL_PADDING)
+                    >= bounds.left() + self.last_gutter_width
             {
                 return None;
             }
@@ -993,9 +1010,6 @@ impl CodeEditorState {
             event.pressed_button,
         );
         if release.interaction {
-            if release.scrollbar_drag {
-                self.show_scrollbars();
-            }
             cx.emit(CodeEditorEvent::PointerInteractionEnded);
             cx.notify();
             cx.stop_propagation();
@@ -1022,7 +1036,6 @@ impl CodeEditorState {
         }
         self.is_selecting = false;
         if self.scrollbar_drag.take().is_some() {
-            self.show_scrollbars();
             cx.notify();
         }
         cx.emit(CodeEditorEvent::PointerInteractionEnded);
@@ -1031,7 +1044,7 @@ impl CodeEditorState {
     fn handle_scroll_wheel(
         &mut self,
         event: &ScrollWheelEvent,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(bounds) = self.last_bounds else {
@@ -1041,10 +1054,12 @@ impl CodeEditorState {
             return;
         }
 
-        self.mouse_over = true;
-        let delta = event.delta.pixel_delta(window.line_height());
+        let delta = event.delta.pixel_delta(self.last_line_height);
         let scroll_delta = scroll_offset_delta(delta, event.modifiers.shift);
-        self.is_selecting = false;
+        if self.is_selecting {
+            self.is_selecting = false;
+            cx.emit(CodeEditorEvent::PointerInteractionEnded);
+        }
         self.scroll_by(scroll_delta, cx);
         cx.stop_propagation();
     }
@@ -1056,19 +1071,35 @@ impl CodeEditorState {
     ) -> bool {
         let Some(axis) = scrollbar_axis_at_position(
             position,
-            self.scrollbar_thumb_bounds(ScrollbarAxis::Vertical),
-            self.scrollbar_thumb_bounds(ScrollbarAxis::Horizontal),
+            self.scrollbar_track_bounds(ScrollbarAxis::Vertical),
+            self.scrollbar_track_bounds(ScrollbarAxis::Horizontal),
         ) else {
             return false;
         };
-
+        let Some(thumb) = self.scrollbar_thumb_bounds(axis) else {
+            return false;
+        };
+        // A click beside the thumb pages the viewport, never the text selection.
+        if !thumb.contains(&position) {
+            match axis {
+                ScrollbarAxis::Vertical => {
+                    let direction = if position.y < thumb.top() { -1. } else { 1. };
+                    self.scroll_offset.y += self.viewport_size.height * direction;
+                }
+                ScrollbarAxis::Horizontal => {
+                    let direction = if position.x < thumb.left() { -1. } else { 1. };
+                    let extent = self.viewport_size.width - self.text_inset(self.last_gutter_width);
+                    self.scroll_offset.x += extent * direction;
+                }
+            }
+            self.clamp_scroll_offset();
+        }
         self.is_selecting = false;
         self.scrollbar_drag = Some(ScrollbarDrag {
             axis,
             pointer_origin: position,
             scroll_origin: self.scroll_offset,
         });
-        self.show_scrollbars();
         cx.notify();
         true
     }
@@ -1108,7 +1139,6 @@ impl CodeEditorState {
             }
         }
         self.clamp_scroll_offset();
-        self.show_scrollbars();
         if self.scroll_offset != previous {
             cx.notify();
         }
@@ -1117,72 +1147,48 @@ impl CodeEditorState {
 
     fn scrollbar_track_bounds(&self, axis: ScrollbarAxis) -> Option<Bounds<Pixels>> {
         let bounds = self.last_bounds?;
-        let thickness = px(SCROLLBAR_THICKNESS);
         let margin = px(SCROLLBAR_MARGIN);
+        let lane = px(SCROLLBAR_LANE);
+        let max = self.max_scroll_offset();
+        let text_left = self.text_inset(self.last_gutter_width);
         match axis {
-            ScrollbarAxis::Vertical => {
-                if self.content_size.height <= self.viewport_size.height {
-                    return None;
-                }
-                Some(Bounds::new(
-                    point(bounds.right() - thickness - margin, bounds.top() + margin),
-                    size(
-                        thickness,
-                        (bounds.size.height - margin * 2.0 - thickness).max(thickness),
-                    ),
+            ScrollbarAxis::Vertical if max.y > px(0.) => {
+                let length = self.viewport_size.height - margin * 2.;
+                (length > px(0.) && bounds.size.width >= lane).then(|| Bounds::new(
+                    point(bounds.right() - lane, bounds.top() + margin),
+                    size(lane, length),
                 ))
             }
-            ScrollbarAxis::Horizontal => {
-                if self.content_size.width <= self.viewport_size.width {
-                    return None;
-                }
-                Some(Bounds::new(
-                    point(bounds.left() + margin, bounds.bottom() - thickness - margin),
-                    size(
-                        (bounds.size.width - margin * 2.0 - thickness).max(thickness),
-                        thickness,
-                    ),
+            ScrollbarAxis::Horizontal if max.x > px(0.) => {
+                let length = self.viewport_size.width - text_left - margin;
+                (length > px(0.) && bounds.size.height >= lane).then(|| Bounds::new(
+                    point(bounds.left() + text_left, bounds.bottom() - lane),
+                    size(length, lane),
                 ))
             }
+            _ => None,
         }
     }
 
     fn scrollbar_thumb_bounds(&self, axis: ScrollbarAxis) -> Option<Bounds<Pixels>> {
         let track = self.scrollbar_track_bounds(axis)?;
-        match axis {
+        let max = self.max_scroll_offset();
+        Some(match axis {
             ScrollbarAxis::Vertical => {
-                let max_scroll = self.max_scroll_offset().y;
-                if max_scroll <= px(0.0) {
-                    return None;
-                }
-                let ratio = (self.viewport_size.height / self.content_size.height).clamp(0.0, 1.0);
-                let thumb_height = (track.size.height * ratio)
-                    .max(px(SCROLLBAR_MIN_THUMB))
-                    .min(track.size.height);
-                let travel = (track.size.height - thumb_height).max(px(0.0));
-                let top = track.top() + travel * (self.scroll_offset.y / max_scroll);
-                Some(Bounds::new(
-                    point(track.left(), top),
-                    size(track.size.width, thumb_height),
-                ))
+                let (top, height) = thumb_span(
+                    track.size.height, self.viewport_size.height, max.y, self.scroll_offset.y,
+                );
+                Bounds::new(point(track.left(), track.top() + top), size(track.size.width, height))
             }
             ScrollbarAxis::Horizontal => {
-                let max_scroll = self.max_scroll_offset().x;
-                if max_scroll <= px(0.0) {
-                    return None;
-                }
-                let ratio = (self.viewport_size.width / self.content_size.width).clamp(0.0, 1.0);
-                let thumb_width = (track.size.width * ratio)
-                    .max(px(SCROLLBAR_MIN_THUMB))
-                    .min(track.size.width);
-                let travel = (track.size.width - thumb_width).max(px(0.0));
-                let left = track.left() + travel * (self.scroll_offset.x / max_scroll);
-                Some(Bounds::new(
-                    point(left, track.top()),
-                    size(thumb_width, track.size.height),
-                ))
+                // Line numbers do not scroll; they are not part of either side of the ratio.
+                let (left, width) = thumb_span(
+                    track.size.width, self.viewport_size.width - self.text_inset(self.last_gutter_width),
+                    max.x, self.scroll_offset.x,
+                );
+                Bounds::new(point(track.left() + left, track.top()), size(width, track.size.height))
             }
-        }
+        })
     }
 
     fn toggle_fold_for_mouse_position(
@@ -1229,7 +1235,6 @@ impl CodeEditorState {
         }
         self.invalidate_layout();
         self.clamp_scroll_offset();
-        self.show_scrollbars();
         cx.notify();
         true
     }
@@ -1285,9 +1290,10 @@ impl EntityInputHandler for CodeEditorState {
             .map(|range| self.range_to_utf16(range))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.marked_range = None;
-        self.invalidate_layout();
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn replace_text_in_range(
@@ -1303,7 +1309,13 @@ impl EntityInputHandler for CodeEditorState {
             .or(self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
-        self.replace_range_with_history(range, new_text, self.marked_range.is_none(), cx);
+        let composing = self.marked_range.take().is_some();
+        if composing && &self.value[range.clone()] == new_text {
+            // The final IME commit can repeat the last preedit verbatim.
+            self.move_to(range.end, cx);
+        } else {
+            self.replace_range_with_history(range, new_text, !composing, cx);
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -1320,16 +1332,15 @@ impl EntityInputHandler for CodeEditorState {
             .or(self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
+        if self.marked_range.is_none() && (!new_text.is_empty() || !range.is_empty()) {
+            self.push_undo_snapshot();
+        }
         self.value = self.build_replaced_value(&range, new_text);
         self.marked_range =
             (!new_text.is_empty()).then_some(range.start..range.start + new_text.len());
-        self.selected_range = new_selected_range_utf16
-            .as_ref()
-            .map(|value| self.range_from_utf16(value))
-            .map(|selected| selected.start + range.start..selected.end + range.start)
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        self.selected_range = composition_selection(range.start, new_text, new_selected_range_utf16);
         self.selection_reversed = false;
-        self.preferred_column = None;
+        self.preferred_x = None;
         self.cursor_generation = self.cursor_generation.wrapping_add(1);
         self.invalidate_layout();
         self.ensure_cursor_visible();
@@ -1365,6 +1376,7 @@ impl Focusable for CodeEditorState {
 }
 
 struct EditorElement {
+    placeholder: SharedString,
     editor: Entity<CodeEditorState>,
     colors: ThemeColors,
 }
@@ -1377,6 +1389,7 @@ struct PrepaintState {
     diagnostics: Vec<PaintQuad>,
     gutter_background: Option<PaintQuad>,
     divider: Option<PaintQuad>,
+    placeholder: Option<ShapedLine>,
     gutter_width: Pixels,
     line_height: Pixels,
     line_ranges: Arc<Vec<LineRange>>,
@@ -1485,64 +1498,54 @@ impl Element for EditorElement {
                 layout_snapshot.content_width,
                 layout_snapshot.content_height,
             );
-            editor.viewport_size = bounds.size;
+            editor.viewport_size = editor_viewport(bounds.size, editor.content_size);
             editor.last_bounds = Some(bounds);
+            editor.last_gutter_width = gutter_width;
             editor.clamp_scroll_offset();
+            if editor.pending_cursor_reveal {
+                editor.pending_cursor_reveal = false;
+                let offset = editor.cursor_offset();
+                let index = line_index_for_offset(&line_ranges, offset);
+                if let Some((line, layout)) = line_ranges.get(index).zip(line_layouts.get(index)) {
+                    let local = offset.saturating_sub(line.start).min(line.end - line.start);
+                    let position = point(
+                        editor.text_inset(gutter_width) + layout.x_for_index(local),
+                        px(VERTICAL_PADDING) + line_height * index as f32,
+                    );
+                    editor.reveal_cursor_position(position, gutter_width, line_height);
+                }
+            }
         });
         let editor = self.editor.read(cx);
         let visible_lines = visible_line_range(
             editor.scroll_offset.y,
-            bounds.size.height,
+            editor.viewport_size.height,
             line_height,
             line_ranges.len(),
         );
         let diagnostic_ranges = layout_snapshot.diagnostic_ranges;
         let highlights = layout_snapshot.highlights;
         let scroll_offset = editor.scroll_offset;
-        let content_x = bounds.left() + gutter_width + px(GUTTER_GAP) + px(HORIZONTAL_PADDING)
-            - scroll_offset.x;
+        let plain = editor.language == CodeEditorLanguage::PlainText;
+        let content_x = bounds.left() + editor.text_inset(gutter_width) - scroll_offset.x;
         let content_y = bounds.top() + px(VERTICAL_PADDING) - scroll_offset.y;
 
-        let gutter_background = Some(fill(
-            Bounds::new(
-                bounds.origin,
-                size(gutter_width + px(HORIZONTAL_PADDING), bounds.size.height),
-            ),
-            hsla(
-                self.colors.surface.h,
-                self.colors.surface.s,
-                self.colors.surface.l,
-                if self.colors.bg.l < 0.5 { 0.84 } else { 0.96 },
-            ),
+        let gutter_background = (!plain).then(|| fill(
+            Bounds::new(bounds.origin, size(gutter_width, editor.viewport_size.height)),
+            self.colors.surface.alpha(0.70),
         ));
-        let divider = Some(fill(
+        let divider = (!plain).then(|| fill(
             Bounds::new(
-                point(
-                    bounds.left() + gutter_width + px(HORIZONTAL_PADDING * 0.5),
-                    bounds.top(),
-                ),
-                size(px(1.0), bounds.size.height),
+                point(bounds.left() + gutter_width - px(1.), bounds.top()),
+                size(px(1.), editor.viewport_size.height),
             ),
-            hsla(
-                self.colors.border.h,
-                self.colors.border.s,
-                self.colors.border.l,
-                0.42,
-            ),
+            self.colors.border,
         ));
 
         let mut visible_decorations = Vec::new();
         let mut visible_decoration_ranges = Vec::with_capacity(visible_lines.len());
         // The document retains only native layout geometry. Decorations
         // are constructed for the current materialization range.
-        let mut next_highlight = 0;
-        let mut line_highlights = Vec::new();
-        if let Some(first) = line_ranges.get(visible_lines.start) {
-            let before = highlights.partition_point(|range| range.start < first.start);
-            line_highlights.extend(highlights[..before].iter().copied()
-                .filter(|range| range.end > first.start));
-            next_highlight = before;
-        }
         let mut line_numbers = Vec::with_capacity(visible_lines.len());
         let mut fold_markers = Vec::new();
         let mut selection = Vec::new();
@@ -1556,16 +1559,11 @@ impl Element for EditorElement {
             let line = line_ranges[index];
             let visual_line = visual_lines[index];
             let layout = &line_layouts[index];
-            line_highlights.retain(|range| range.end > line.start);
-            while let Some(highlight) = highlights.get(next_highlight).copied() {
-                if highlight.start >= line.end { break; }
-                if highlight.end > line.start { line_highlights.push(highlight); }
-                next_highlight += 1;
-            }
+            let line_highlights = tokens_on_line(&highlights, line);
             let len = line.end - line.start + if visual_line.folded { "  ...".len() } else { 0 };
             let start = visible_decorations.len();
             append_line_decorations(len, line.start, editor.marked_range.as_ref(),
-                &line_highlights, text_style.color, &mut visible_decorations);
+                line_highlights, text_style.color, &mut visible_decorations);
             visible_decoration_ranges.push(start..visible_decorations.len());
             if !selection_range.is_empty() {
                 let overlap_start = selection_range.start.max(line.start);
@@ -1578,11 +1576,7 @@ impl Element for EditorElement {
                             point(content_x + start_x, content_y + line_height * index as f32),
                             size((end_x - start_x).max(px(1.0)), line_height),
                         ),
-                        if self.colors.bg.l < 0.5 {
-                            hsla(215.0, 0.92, 0.62, 0.22)
-                        } else {
-                            hsla(215.0, 0.92, 0.56, 0.16)
-                        },
+                        self.colors.accent.alpha(if self.colors.bg.l < 0.5 { 0.30 } else { 0.17 }),
                     ));
                 }
             }
@@ -1612,30 +1606,19 @@ impl Element for EditorElement {
                 ));
             }
 
-            let number_text = SharedString::from((visual_line.source_line + 1).to_string());
-            let number_len = number_text.len();
-            line_numbers.push((
-                index,
-                window.text_system().shape_line(
-                    number_text,
-                    font_size,
-                    &[TextRun {
-                        len: number_len,
-                        font: text_style.font(),
-                        color: if index == cursor_line {
-                            self.colors.text_primary
-                        } else {
-                            self.colors.text_muted
-                        },
-                        background_color: None,
-                        background_corner_radius: None,
-                        background_padding: None,
-                        underline: None,
-                        strikethrough: None,
-                    }],
-                    None,
-                ),
-            ));
+            if !plain {
+                let text = SharedString::from((visual_line.source_line + 1).to_string());
+                let color = if cursor_visible && index == cursor_line {
+                    self.colors.text_primary
+                } else {
+                    self.colors.text_secondary
+                };
+                let run = editor_text_run(text.len(), text_style.font(), color);
+                line_numbers.push((
+                    index,
+                    window.text_system().shape_line(text, px(NUMBER_FONT_SIZE), &[run], None),
+                ));
+            }
             if visual_line.foldable
                 && (editor.hovered_gutter_line == Some(index) || visual_line.folded)
             {
@@ -1665,17 +1648,13 @@ impl Element for EditorElement {
             }
         }
 
-        let current_line = Some(fill(
+        let current_line = (!plain && cursor_visible && selection_range.is_empty()
+            && visible_lines.contains(&cursor_line)).then(|| fill(
             Bounds::new(
                 point(bounds.left(), content_y + line_height * cursor_line as f32),
                 size(bounds.size.width, line_height),
             ),
-            hsla(
-                self.colors.accent.h,
-                self.colors.accent.s,
-                self.colors.accent.l,
-                if self.colors.bg.l < 0.5 { 0.08 } else { 0.05 },
-            ),
+            self.colors.accent.alpha(if self.colors.bg.l < 0.5 { 0.09 } else { 0.05 }),
         ));
 
         let cursor = if editor.selected_range.is_empty() && cursor_visible && visible_lines.contains(&cursor_line) {
@@ -1697,7 +1676,23 @@ impl Element for EditorElement {
             None
         };
 
+        let placeholder = (editor.value.is_empty() && !self.placeholder.is_empty()).then(|| {
+            window.text_system().shape_line(
+                self.placeholder.clone(), font_size,
+                &[TextRun {
+                    len: self.placeholder.len(),
+                    font: text_style.font(),
+                    color: self.colors.text_muted,
+                    background_color: None,
+                    background_corner_radius: None,
+                    background_padding: None,
+                    underline: None,
+                    strikethrough: None,
+                }], None,
+            )
+        });
         PrepaintState {
+            placeholder,
             current_line,
             cursor,
             cursor_generation: editor.cursor_generation,
@@ -1750,19 +1745,29 @@ impl Element for EditorElement {
             window.paint_quad(divider);
         }
 
-        let content_x =
-            bounds.left() + prepaint.gutter_width + px(GUTTER_GAP) + px(HORIZONTAL_PADDING)
-                - self.editor.read(cx).scroll_offset.x;
+        let editor = self.editor.read(cx);
+        let plain = editor.language == CodeEditorLanguage::PlainText;
+        let content_x = bounds.left() + editor.text_inset(prepaint.gutter_width)
+            - editor.scroll_offset.x;
         let scroll_y = self.editor.read(cx).scroll_offset.y;
         let content_y = bounds.top() + px(VERTICAL_PADDING) - scroll_y;
         let number_x = line_number_right(bounds, prepaint.gutter_width);
 
-        let text_bounds = editor_text_bounds(bounds, prepaint.gutter_width);
-        window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
+        let viewport = Bounds::new(bounds.origin, editor.viewport_size);
+        let text_bounds = if plain { viewport } else { editor_text_bounds(viewport, prepaint.gutter_width) };
+        window.with_content_mask(Some(ContentMask::new(viewport)), |window| {
             for (index, number) in &prepaint.line_numbers {
                 let origin_y = content_y + prepaint.line_height * *index as f32;
+                let line = &prepaint.line_layouts[*index];
+                // Both runs are vertically centered by GPUI. Shift the smaller
+                // number by the baseline difference before device-pixel snapping.
+                let baseline_delta = if line.len == 0 {
+                    px(0.)
+                } else {
+                    (line.ascent - line.descent - number.ascent + number.descent) * 0.5
+                };
                 let _ = number.paint(
-                    point(number_x - number.width, origin_y),
+                    point(number_x - number.width, origin_y + baseline_delta),
                     prepaint.line_height,
                     window,
                     cx,
@@ -1776,7 +1781,7 @@ impl Element for EditorElement {
                     prepaint.line_height,
                 );
                 let _ = marker.paint(
-                    point(marker_bounds.left() + px(4.0), marker_bounds.top()),
+                    point(marker_bounds.left() + (marker_bounds.size.width - marker.width) * 0.5, marker_bounds.top()),
                     prepaint.line_height,
                     window,
                     cx,
@@ -1803,6 +1808,9 @@ impl Element for EditorElement {
                     TextAlign::default(), None, &prepaint.visible_decorations[decorations.clone()], window, cx);
             }
 
+            if let Some(placeholder) = prepaint.placeholder.take() {
+                let _ = placeholder.paint(point(content_x, content_y), prepaint.line_height, window, cx);
+            }
             if let Some(cursor) = prepaint.cursor.take() {
                 window.with_global_id(ElementId::View(self.editor.entity_id()), |_, window| {
                     window.paint_blinking_quad(("editor-caret", prepaint.cursor_generation),
@@ -1836,38 +1844,40 @@ impl Element for EditorElement {
 impl EditorElement {
     fn paint_scrollbars(&self, _bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let editor = self.editor.read(cx);
-        if !editor.scrollbars_visible() {
-            return;
-        }
-
-        let track_color = hsla(
-            self.colors.border.h,
-            self.colors.border.s,
-            self.colors.border.l,
-            if self.colors.bg.l < 0.5 { 0.20 } else { 0.16 },
-        );
-        let thumb_color = hsla(
-            self.colors.accent.h,
-            self.colors.accent.s,
-            self.colors.accent.l,
-            if self.colors.bg.l < 0.5 { 0.58 } else { 0.42 },
-        );
-
         for axis in [ScrollbarAxis::Vertical, ScrollbarAxis::Horizontal] {
-            let Some(track) = editor.scrollbar_track_bounds(axis) else {
+            let Some(hitbox) = editor.scrollbar_thumb_bounds(axis) else {
                 continue;
             };
-            let Some(thumb) = editor.scrollbar_thumb_bounds(axis) else {
-                continue;
+            let dragging = editor.scrollbar_drag.is_some_and(|drag| drag.axis == axis);
+            let hovered = editor.hovered_scrollbar == Some(axis);
+            let (thickness, opacity) = if dragging {
+                (7., 0.56)
+            } else if hovered {
+                (6., 0.42)
+            } else {
+                (4., 0.24)
             };
-            window.paint_quad(fill(track, track_color).corner_radii(px(SCROLLBAR_THICKNESS / 2.0)));
-            window.paint_quad(fill(thumb, thumb_color).corner_radii(px(SCROLLBAR_THICKNESS / 2.0)));
+            let inset = px((SCROLLBAR_LANE - thickness) * 0.5);
+            let thumb = match axis {
+                ScrollbarAxis::Vertical => Bounds::new(
+                    point(hitbox.left() + inset, hitbox.top()),
+                    size(px(thickness), hitbox.size.height),
+                ),
+                ScrollbarAxis::Horizontal => Bounds::new(
+                    point(hitbox.left(), hitbox.top() + inset),
+                    size(hitbox.size.width, px(thickness)),
+                ),
+            };
+            window.paint_quad(
+                fill(thumb, self.colors.text_primary.alpha(opacity)).corner_radii(px(thickness * 0.5)),
+            );
         }
     }
 }
 
 #[derive(IntoElement)]
 pub struct CodeEditor {
+    placeholder: SharedString,
     state: Entity<CodeEditorState>,
     colors: ThemeColors,
     base: gpui::Div,
@@ -1876,10 +1886,18 @@ pub struct CodeEditor {
 impl CodeEditor {
     pub fn new(state: &Entity<CodeEditorState>, colors: &ThemeColors) -> Self {
         Self {
+            placeholder: SharedString::default(),
             state: state.clone(),
             colors: *colors,
             base: div(),
         }
+    }
+}
+
+impl CodeEditor {
+    pub fn placeholder(mut self, value: impl Into<SharedString>) -> Self {
+        self.placeholder = value.into();
+        self
     }
 }
 
@@ -1900,17 +1918,30 @@ impl gpui::RenderOnce for CodeEditor {
         let state_for_scroll = self.state.clone();
         let state_for_hover = self.state.clone();
 
-        self.base
-            .id(("code-editor", self.state.entity_id()))
+        let plain = self.state.read(cx).language == CodeEditorLanguage::PlainText;
+        let base = if plain {
+            // PlainText is also used by the CurseForge share dialog; keep its field style.
+            self.base
+        } else {
+            let family = self.state.read(cx).code_typeface.borrow_mut()
+                .resolve(cx.text_system().font_names());
+            self.base
+                .font_family(family)
+                .text_size(px(CODE_FONT_SIZE))
+                .line_height(px(CODE_LINE_HEIGHT))
+                .text_color(self.colors.text_primary)
+                .bg(self.colors.paper)
+        };
+        base.id(("code-editor", self.state.entity_id()))
             .key_context("CodeEditor")
             .track_focus(&focus_handle)
             .cursor(CursorStyle::IBeam)
             .on_hover(move |hovered, _window, cx| {
                 if !*hovered {
                     state_for_hover.update(cx, |editor, cx| {
-                        if editor.hovered_gutter_line.is_some() || editor.mouse_over {
+                        if editor.hovered_gutter_line.is_some() || editor.hovered_scrollbar.is_some() {
                             editor.hovered_gutter_line = None;
-                            editor.mouse_over = false;
+                            editor.hovered_scrollbar = None;
                             cx.notify();
                         }
                     });
@@ -2004,14 +2035,14 @@ impl gpui::RenderOnce for CodeEditor {
             })
             .on_action({
                 let state = self.state.clone();
-                move |_: &EditorIndent, _window, cx| {
-                    state.update(cx, |editor, cx| editor.insert_indent(cx));
+                move |_: &EditorIndent, window, cx| {
+                    if plain { window.focus_next(cx); } else { state.update(cx, |editor, cx| editor.insert_indent(cx)); }
                 }
             })
             .on_action({
                 let state = self.state.clone();
-                move |_: &EditorOutdent, _window, cx| {
-                    state.update(cx, |editor, cx| editor.remove_indent(cx));
+                move |_: &EditorOutdent, window, cx| {
+                    if plain { window.focus_prev(cx); } else { state.update(cx, |editor, cx| editor.remove_indent(cx)); }
                 }
             })
             .on_action({
@@ -2056,8 +2087,6 @@ impl gpui::RenderOnce for CodeEditor {
                     state.update(cx, |_editor, cx| cx.emit(CodeEditorEvent::FormatRequested));
                 }
             })
-            .text_size(px(12.5))
-            .line_height(px(20.0))
             .on_key_down(move |event, window, cx| {
                 state_for_key.update(cx, |editor, cx| {
                     editor.handle_key_down(event, window, cx);
@@ -2090,10 +2119,57 @@ impl gpui::RenderOnce for CodeEditor {
             })
             .overflow_hidden()
             .child(EditorElement {
+                placeholder: self.placeholder,
                 editor: self.state,
                 colors: self.colors,
             })
     }
+}
+
+// GPUI shares its catalog until deferred system-font discovery publishes
+// another snapshot. Resolve once per snapshot rather than once per frame.
+#[derive(Default)]
+struct CodeTypeface {
+    catalog: Option<Arc<[String]>>,
+    family: &'static str,
+}
+
+impl CodeTypeface {
+    fn resolve(&mut self, available: Arc<[String]>) -> &'static str {
+        if !self.catalog.as_ref().is_some_and(|old| Arc::ptr_eq(old, &available)) {
+            self.family = code_font_family(&available);
+            self.catalog = Some(available);
+        }
+        self.family
+    }
+}
+
+fn code_font_family(available: &[String]) -> &'static str {
+    ["Cascadia Mono", "Consolas", "Menlo", "DejaVu Sans Mono", "Liberation Mono", "Droid Sans Mono"]
+        .into_iter()
+        .find(|candidate| available.iter().any(|name| name.eq_ignore_ascii_case(candidate)))
+        .unwrap_or("monospace")
+}
+
+fn editor_text_run(len: usize, font: Font, color: Hsla) -> TextRun {
+    TextRun {
+        len,
+        font,
+        color,
+        background_color: None,
+        background_corner_radius: None,
+        background_padding: None,
+        underline: None,
+        strikethrough: None,
+    }
+}
+
+// Measure the same digit and font size used by the line-number painter.
+// Folding must not shrink the gutter, so count source lines, not visual lines.
+fn measured_gutter_width(source_lines: usize, digit_advance: Pixels) -> Pixels {
+    let digits = (source_lines.max(1).ilog10() + 1).max(2);
+    px(NUMBER_PADDING + FOLD_NUMBER_GAP + FOLD_MARKER_WIDTH)
+        + (digit_advance * digits as f32).ceil()
 }
 
 fn build_layout_snapshot(
@@ -2127,8 +2203,10 @@ fn build_layout_snapshot(
         };
     }
     let all_line_ranges = collect_line_ranges(editor.value.as_ref());
-    let fold_regions =
-        collect_fold_regions(editor.value.as_ref(), &all_line_ranges, editor.language);
+    let plain = editor.language == CodeEditorLanguage::PlainText;
+    let fold_regions = if plain { Vec::new() } else {
+        collect_fold_regions(editor.value.as_ref(), &all_line_ranges, editor.language)
+    };
     let visual_lines =
         collect_visual_lines(&all_line_ranges, &fold_regions, &editor.collapsed_lines);
     let line_ranges = visual_lines
@@ -2136,18 +2214,21 @@ fn build_layout_snapshot(
         .map(|line| line.range)
         .collect::<Vec<_>>();
     let line_count = line_ranges.len().max(1);
-    let digits = all_line_ranges.len().to_string().len().max(2);
-    let gutter_width = px(18.0
-        + FOLD_MARKER_WIDTH
-        + FOLD_NUMBER_GAP
-        + digits as f32 * MONO_ADVANCE_PX
-        + HORIZONTAL_PADDING);
+    let gutter_width = if plain {
+        px(0.)
+    } else {
+        let run = editor_text_run(1, font.clone(), colors.text_secondary);
+        let digit = window.text_system().layout_line(
+            &SharedString::from("0"), px(NUMBER_FONT_SIZE), &[run], None,
+        );
+        measured_gutter_width(all_line_ranges.len(), digit.width)
+    };
     let palette = syntax_palette(colors);
     let language = resolved_language(editor.value.as_ref(), editor.language);
     let reuse_syntax = editor.last_layout_colors == Some(*colors)
         && editor.last_layout_language == language;
     let same_text = reuse_syntax && editor.last_layout_value == editor.value;
-    let highlights = if same_text {
+    let highlights = if plain { Arc::new(Vec::new()) } else if same_text {
         editor.last_highlights.clone()
     } else if reuse_syntax {
         Arc::new(incremental_highlights(
@@ -2157,7 +2238,7 @@ fn build_layout_snapshot(
     } else {
         Arc::new(code_highlights(editor.value.as_ref(), language, &palette))
     };
-    let diagnostic_ranges = if same_text {
+    let diagnostic_ranges = if plain { Arc::new(Vec::new()) } else if same_text {
         editor.last_diagnostic_ranges.clone()
     } else {
         Arc::new(format_diagnostics(editor.value.as_ref(), language, &palette))
@@ -2184,16 +2265,7 @@ fn build_layout_snapshot(
         let text = editor_line_text(editor.value.as_ref(), line, visual_line.folded);
         // Syntax and IME runs use the same font, and GPUI coalesces
         // adjacent equal font IDs. Exact geometry does not need decorations.
-        let run = TextRun {
-            len: text.len(),
-            font: font.clone(),
-            color: text_style.color,
-            background_color: None,
-            background_corner_radius: None,
-            background_padding: None,
-            underline: None,
-            strikethrough: None,
-        };
+        let run = editor_text_run(text.len(), font.clone(), text_style.color);
         window.text_system().layout_line(&text, font_size, &[run], None)
     }).collect::<Vec<_>>();
     let widest_line_width = line_layouts
@@ -2210,10 +2282,8 @@ fn build_layout_snapshot(
         highlights,
         gutter_width,
         line_height,
-        content_width: (widest_line_width
-            + gutter_width
-            + px(GUTTER_GAP + HORIZONTAL_PADDING * 2.0))
-        .max(px(MIN_EDITOR_WIDTH)),
+        content_width: widest_line_width + editor.text_inset(gutter_width)
+            + if plain { px(11.) } else { px(HORIZONTAL_PADDING) },
         content_height: line_height * line_count as f32 + px(VERTICAL_PADDING * 2.0),
     }
 }
@@ -2293,6 +2363,51 @@ fn offset_for_grapheme_column(
     }
 }
 
+// A vertical lane can cause horizontal overflow and vice versa. Solve both
+// axes together, independent of hover state, to avoid resizing on pointer entry.
+fn editor_viewport(bounds: Size<Pixels>, content: Size<Pixels>) -> Size<Pixels> {
+    let lane = px(SCROLLBAR_LANE);
+    let vertical = content.height > bounds.height;
+    let horizontal = content.width > bounds.width - if vertical { lane } else { px(0.) };
+    let height = if horizontal { (bounds.height - lane).max(px(0.)) } else { bounds.height };
+    let width = if content.height > height { (bounds.width - lane).max(px(0.)) } else { bounds.width };
+    size(width, height)
+}
+
+fn thumb_span(track: Pixels, viewport: Pixels, max_scroll: Pixels, scroll: Pixels) -> (Pixels, Pixels) {
+    if max_scroll <= px(0.) || track <= px(0.) {
+        return (px(0.), track.max(px(0.)));
+    }
+    let ratio = viewport / (viewport + max_scroll);
+    let length = (track * ratio).max(px(SCROLLBAR_MIN_THUMB).min(track * 0.5)).min(track);
+    let origin = (track - length) * (scroll / max_scroll).clamp(0., 1.);
+    (origin, length)
+}
+
+fn utf8_offset_for_utf16(text: &str, offset: usize) -> usize {
+    let mut units = 0;
+    for (i, ch) in text.char_indices() {
+        if units >= offset {
+            return i;
+        }
+        units += ch.len_utf16();
+    }
+    text.len()
+}
+
+// The IME specifies a UTF-16 selection relative to the new preedit string,
+// not relative to the start of the document.
+fn composition_selection(start: usize, preedit: &str, selection: Option<Range<usize>>) -> Range<usize> {
+    if let Some(range) = selection {
+        let first = start + utf8_offset_for_utf16(preedit, range.start);
+        let last = start + utf8_offset_for_utf16(preedit, range.end);
+        first.min(last)..first.max(last)
+    } else {
+        let end = start + preedit.len();
+        end..end
+    }
+}
+
 fn clamp_scroll_offset(
     offset: Point<Pixels>,
     content_size: Size<Pixels>,
@@ -2315,7 +2430,7 @@ fn reveal_cursor_left(cursor_x: Pixels, scroll_x: Pixels, text_left: Pixels) -> 
 }
 
 fn editor_text_bounds(bounds: Bounds<Pixels>, gutter_width: Pixels) -> Bounds<Pixels> {
-    let left = bounds.left() + gutter_width + px(HORIZONTAL_PADDING);
+    let left = (bounds.left() + gutter_width).min(bounds.right());
     Bounds::new(
         point(left, bounds.top()),
         size((bounds.right() - left).max(px(0.0)), bounds.size.height),
@@ -2330,15 +2445,15 @@ fn fold_marker_bounds(
 ) -> Bounds<Pixels> {
     Bounds::new(
         point(
-            bounds.left() + gutter_width - px(FOLD_MARKER_WIDTH + 4.0),
+            bounds.left() + gutter_width - px(FOLD_MARKER_WIDTH),
             line_top,
         ),
-        size(px(FOLD_MARKER_WIDTH + 8.0), line_height),
+        size(px(FOLD_MARKER_WIDTH), line_height),
     )
 }
 
 fn line_number_right(bounds: Bounds<Pixels>, gutter_width: Pixels) -> Pixels {
-    bounds.left() + gutter_width - px(FOLD_MARKER_WIDTH + 4.0 + FOLD_NUMBER_GAP)
+    bounds.left() + gutter_width - px(FOLD_MARKER_WIDTH + FOLD_NUMBER_GAP)
 }
 
 fn visible_line_range(
@@ -2479,28 +2594,17 @@ fn brackets_match(open: char, close: char) -> bool {
 }
 
 fn syntax_palette(colors: &ThemeColors) -> SyntaxPalette {
-    if colors.bg.l < 0.5 {
-        SyntaxPalette {
-            key: hsla(0.56, 0.78, 0.72, 1.0),
-            string: colors.badge_stable_text,
-            number: colors.badge_beta_text,
-            keyword: hsla(colors.accent.h + 0.16, 0.68, 0.74, 1.0),
-            function: hsla(colors.accent.h + 0.08, 0.78, 0.70, 1.0),
-            punctuation: hsla(colors.text_secondary.h, 0.30, 0.74, 1.0),
-            comment: hsla(colors.text_muted.h, 0.18, 0.58, 1.0),
-            diagnostic: hsla(colors.danger.h, 0.78, 0.66, 1.0),
-        }
-    } else {
-        SyntaxPalette {
-            key: hsla(0.58, 0.72, 0.42, 1.0),
-            string: hsla(colors.stat_green_text.h, 0.56, 0.36, 1.0),
-            number: hsla(colors.stat_orange_text.h, 0.78, 0.46, 1.0),
-            keyword: hsla(colors.accent.h + 0.18, 0.58, 0.52, 1.0),
-            function: hsla(colors.badge_beta_text.h, 0.72, 0.40, 1.0),
-            punctuation: hsla(colors.text_secondary.h, 0.24, 0.46, 1.0),
-            comment: hsla(colors.text_muted.h, 0.14, 0.52, 1.0),
-            diagnostic: hsla(colors.danger.h, 0.78, 0.54, 1.0),
-        }
+    // Keep token roles stable even when the user picks a custom accent.
+    let dark = colors.bg.l < 0.5;
+    SyntaxPalette {
+        key: colors.stat_blue_text,
+        string: colors.stat_green_text,
+        number: colors.stat_orange_text,
+        keyword: hsla(0.76, 0.50, if dark { 0.78 } else { 0.43 }, 1.),
+        function: hsla(0.52, 0.66, if dark { 0.69 } else { 0.30 }, 1.),
+        punctuation: colors.text_primary.alpha(0.78),
+        comment: colors.text_secondary,
+        diagnostic: colors.danger,
     }
 }
 
@@ -2511,6 +2615,7 @@ fn code_highlights(
 ) -> Vec<HighlightRange> {
     let mut ranges = match resolved_language(text, language) {
         CodeEditorLanguage::JsonNbt => syntax_highlights(text, true, false, palette),
+        CodeEditorLanguage::PlainText => Vec::new(),
         CodeEditorLanguage::GenericCode | CodeEditorLanguage::Auto => {
             syntax_highlights(text, false, true, palette)
         }
@@ -2892,6 +2997,14 @@ fn is_identifier_continue(character: char) -> bool {
     is_identifier_start(character) || character.is_ascii_digit()
 }
 
+// Lexical tokens are non-overlapping and sorted. Seek directly into the
+// visible row even after a large fold, retaining any multiline comment.
+fn tokens_on_line(tokens: &[HighlightRange], line: LineRange) -> &[HighlightRange] {
+    let first = tokens.partition_point(|token| token.end <= line.start);
+    let rest = &tokens[first..];
+    &rest[..rest.partition_point(|token| token.start < line.end)]
+}
+
 fn append_line_decorations(
     line_len: usize,
     line_start: usize,
@@ -2996,7 +3109,7 @@ mod tests {
 
     #[test]
     fn incremental_highlights_match_full_scanner_across_token_boundaries() {
-        let palette = syntax_palette(&crate::ui::theme::LightColors::theme());
+        let palette = syntax_palette(&crate::ui::theme::ThemeColors::new(0., None));
         let documents = [
             (CodeEditorLanguage::GenericCode, "fn main() {\nlet x = 1e; /* β */\nfoo (x); // note\n}"),
             (CodeEditorLanguage::JsonNbt, r#"{"β": 1e2, "nested": ["x", true, null]}"#),
@@ -3026,7 +3139,7 @@ mod tests {
     #[test]
     fn json_nbt_highlights_keys_and_literals() {
         let text = r#"{"Name": true, "Count": 3}"#;
-        let colors = crate::ui::theme::LightColors::theme();
+        let colors = crate::ui::theme::ThemeColors::new(0., None);
         let highlights =
             code_highlights(text, CodeEditorLanguage::JsonNbt, &syntax_palette(&colors));
 
@@ -3062,7 +3175,7 @@ mod tests {
     #[test]
     fn comments_keep_their_color_and_do_not_create_folds() {
         let text = "// fn hidden() {\nfn visible() {\n  /* } */\n}\n";
-        let palette = syntax_palette(&crate::ui::theme::LightColors::theme());
+        let palette = syntax_palette(&crate::ui::theme::ThemeColors::new(0., None));
         let highlights = code_highlights(text, CodeEditorLanguage::GenericCode, &palette);
         assert_eq!(highlights[0].color, palette.comment);
         assert!(!highlights.iter().any(|range| {
@@ -3139,7 +3252,7 @@ mod tests {
     #[test]
     fn diagnostics_mark_unclosed_string_and_bad_bracket() {
         let text = r#"{"Name": "Steve]"#;
-        let colors = crate::ui::theme::LightColors::theme();
+        let colors = crate::ui::theme::ThemeColors::new(0., None);
         let diagnostics =
             format_diagnostics(text, CodeEditorLanguage::JsonNbt, &syntax_palette(&colors));
 
@@ -3149,7 +3262,7 @@ mod tests {
     #[test]
     fn json_highlights_use_multiple_colors() {
         let text = r#"{"Name": true, "Count": 3}"#;
-        let colors = crate::ui::theme::LightColors::theme();
+        let colors = crate::ui::theme::ThemeColors::new(0., None);
         let highlights =
             code_highlights(text, CodeEditorLanguage::JsonNbt, &syntax_palette(&colors));
 
@@ -3175,8 +3288,8 @@ mod tests {
 
     #[test]
     fn syntax_palette_changes_between_light_and_dark_themes() {
-        let light = syntax_palette(&crate::ui::theme::LightColors::theme());
-        let dark = syntax_palette(&crate::ui::theme::DarkColors::theme());
+        let light = syntax_palette(&crate::ui::theme::ThemeColors::new(0., None));
+        let dark = syntax_palette(&crate::ui::theme::ThemeColors::new(1., None));
 
         assert_ne!(light.key, dark.key);
         assert_ne!(light.string, dark.string);
@@ -3240,10 +3353,88 @@ mod tests {
         let marker = fold_marker_bounds(editor, px(60.0), px(200.0), px(20.0));
 
         assert_eq!(marker.left(), px(72.0));
-        assert_eq!(marker.left() - line_number_right(editor, px(60.0)), px(8.0));
+        assert_eq!(marker.left() - line_number_right(editor, px(60.0)), px(FOLD_NUMBER_GAP));
+        assert_eq!(marker.right(), editor.left() + px(60.));
         assert_eq!(marker.top(), px(200.0));
         assert!(marker.contains(&point(px(80.0), px(210.0))));
         assert!(!marker.contains(&point(px(45.0), px(210.0))));
+    }
+
+    #[test]
+    fn code_font_prefers_local_fixed_pitch_face_over_ui_font() {
+        let families = ["Segoe UI", "Consolas", "Cascadia Mono"].map(String::from);
+        assert_eq!(code_font_family(&families), "Cascadia Mono");
+        assert_eq!(code_font_family(&families[..2]), "Consolas");
+        assert_eq!(code_font_family(&[]), "monospace");
+    }
+
+    #[test]
+    fn deferred_font_catalog_replaces_the_initial_fallback() {
+        let mut typeface = CodeTypeface::default();
+        let initial: Arc<[String]> = Arc::from(["Segoe UI".to_owned()]);
+        assert_eq!(typeface.resolve(initial.clone()), "monospace");
+        assert_eq!(typeface.resolve(initial), "monospace");
+        let prepared = Arc::from(["Segoe UI".to_owned(), "Consolas".to_owned()]);
+        assert_eq!(typeface.resolve(prepared), "Consolas");
+    }
+
+    #[test]
+    fn gutter_tracks_source_digits_and_real_font_advance() {
+        assert_eq!(measured_gutter_width(1, px(7.)), measured_gutter_width(99, px(7.)));
+        assert_eq!(measured_gutter_width(100, px(7.)), px(52.));
+        assert_eq!(measured_gutter_width(999, px(7.25)), px(53.));
+        assert_eq!(measured_gutter_width(1000, px(7.25)), px(60.));
+    }
+
+    #[test]
+    fn scroll_lanes_never_cover_text_or_create_phantom_narrow_window_overflow() {
+        let bounds = size(px(295.), px(220.));
+        assert_eq!(editor_viewport(bounds, size(px(290.), px(218.))), bounds);
+        assert_eq!(editor_viewport(bounds, size(px(275.), px(280.))), size(px(283.), px(220.)));
+        assert_eq!(editor_viewport(bounds, size(px(305.), px(189.))), size(px(295.), px(208.)));
+        // Both the X-first and Y-first paths can make the other axis overflow.
+        let both = size(px(283.), px(208.));
+        assert_eq!(editor_viewport(bounds, size(px(290.), px(260.))), both);
+        assert_eq!(editor_viewport(bounds, size(px(300.), px(212.))), both);
+        assert_eq!(editor_viewport(size(px(6.), px(5.)), size(px(300.), px(212.))), size(px(0.), px(0.)));
+    }
+
+    #[test]
+    fn scrollbar_drags_reach_both_edges_and_leave_travel_on_short_tracks() {
+        for length in [20., 72., 820.] {
+            let track = px(length);
+            let start = thumb_span(track, px(300.), px(2200.), px(0.));
+            let end = thumb_span(track, px(300.), px(2200.), px(2200.));
+            assert_eq!(start.0, px(0.));
+            assert_eq!(start.1, end.1);
+            assert!(end.0 > px(0.));
+            assert_eq!(end.0 + end.1, track);
+        }
+    }
+
+    #[test]
+    fn composition_tracks_relative_utf16_after_non_ascii_prefix() {
+        let start = "世界：".len();
+        let preedit = "汉😀字";
+        let selected = composition_selection(start, preedit, Some(1..3));
+        assert_eq!(&"世界：汉😀字"[selected], "😀");
+        let end = start + preedit.len();
+        assert_eq!(composition_selection(start, preedit, None), end..end);
+        assert_eq!(composition_selection(start, preedit, Some(10..100)), end..end);
+        assert_eq!(composition_selection(start, "", Some(1..1)), start..start);
+    }
+
+    #[test]
+    fn visible_tokens_retain_multiline_comment_across_folded_gap() {
+        let text = "let name = 1;\n/* folded\ncontinued */\nreturn true;";
+        let colors = ThemeColors::new(0., None);
+        let tokens = code_highlights(text, CodeEditorLanguage::GenericCode, &syntax_palette(&colors));
+        let lines = collect_line_ranges(text);
+        let middle = tokens_on_line(&tokens, lines[2]);
+        assert_eq!(middle.len(), 1);
+        assert_eq!(&text[middle[0].start..middle[0].end], "/* folded\ncontinued */");
+        let last = tokens_on_line(&tokens, lines[3]);
+        assert_eq!(&text[last[0].start..last[0].end], "return");
     }
 
     #[test]
@@ -3275,7 +3466,7 @@ mod tests {
         let bounds = Bounds::new(point(px(30.0), px(160.0)), size(px(900.0), px(400.0)));
         let text_bounds = editor_text_bounds(bounds, px(60.0));
 
-        assert_eq!(text_bounds.left(), px(104.0));
+        assert_eq!(text_bounds.left(), px(90.0));
         assert_eq!(text_bounds.right(), bounds.right());
     }
 

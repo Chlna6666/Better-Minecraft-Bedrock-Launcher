@@ -1,5 +1,6 @@
+use crate::ui::components::dropdown::{self, DropdownOverlayState};
 use gpui::{
-    AnyView, Context, InteractiveElement as _, IntoElement, ParentElement, Render, Styled,
+    AnyView, Context, IntoElement, ParentElement, Render, Styled,
     Subscription, Window, div,
 };
 
@@ -18,6 +19,9 @@ impl RootView {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         let subscriptions = {
             cx.default_global::<crate::ui::onboarding::state::OnboardingTourState>();
+            cx.default_global::<crate::ui::onboarding::targets::ActiveTarget>();
+            let mut guide_dropdown_revision = cx.try_global::<DropdownOverlayState>()
+                .and_then(|state| state.revision_for_id(window_id, crate::ui::onboarding::LANGUAGE_SELECT_ID));
             let mut main_window_id = cx
                 .global::<crate::ui::window::debug::DebugState>()
                 .main_window_id;
@@ -28,6 +32,15 @@ impl RootView {
                     // from the language revision during the next render.
                     cx.notify();
                 }),
+                cx.observe_global::<DropdownOverlayState>(move |_, cx| {
+                    let next = cx.global::<DropdownOverlayState>()
+                        .revision_for_id(window_id, crate::ui::onboarding::LANGUAGE_SELECT_ID);
+                    if next != guide_dropdown_revision {
+                        guide_dropdown_revision = next;
+                        cx.notify();
+                    }
+                }),
+                cx.observe_global::<crate::ui::onboarding::targets::ActiveTarget>(|_, cx| cx.notify()),
                 cx.observe_global::<crate::ui::onboarding::state::OnboardingTourState>(
                     |this, cx| {
                         if cx
@@ -72,6 +85,19 @@ impl RootView {
                     }
                 }));
                 cx.default_global::<crate::ui::onboarding::uwp_safety::UwpSafetyGuideState>();
+                cx.default_global::<crate::ui::onboarding::uwp_backup_tools::UwpBackupToolsState>();
+                subscriptions.push(
+                    cx.observe_global::<crate::ui::onboarding::uwp_backup_tools::UwpBackupToolsState>(
+                        |this, cx| {
+                            if cx.global::<crate::ui::window::debug::DebugState>().main_window_id
+                                == Some(this.window_id)
+                                && cx.global::<crate::ui::onboarding::uwp_safety::UwpSafetyGuideState>().visible
+                            {
+                                cx.notify();
+                            }
+                        },
+                    ),
+                );
                 subscriptions.push(
                     cx.observe_global::<crate::ui::onboarding::uwp_safety::UwpSafetyGuideState>(
                         |this, cx| {
@@ -200,15 +226,13 @@ impl Render for RootView {
                 .global::<crate::ui::state::agreement::AgreementState>()
                 .is_visible();
             #[cfg(windows)]
-            if !agreement_visible && main_window_id == Some(current_window_id)
+            if !agreement_visible
+                && main_window_id == Some(current_window_id)
                 && let Some(overlay) = crate::ui::overlays::storage_migration::render(window, cx)
             {
                 return root.child(overlay);
             }
-            let (tour_visible, tour_scene) = {
-                let tour = cx.global::<crate::ui::onboarding::state::OnboardingTourState>();
-                (tour.visible, tour.scene)
-            };
+            let tour_visible = cx.global::<crate::ui::onboarding::state::OnboardingTourState>().visible;
 
             #[cfg(target_os = "windows")]
             let platform_blocker_visible = {
@@ -223,15 +247,11 @@ impl Render for RootView {
                         == crate::ui::state::linux_runtime::LinuxRuntimeStatus::Installing
             };
 
-            if !agreement_visible
+            if !cx.global::<crate::ui::state::agreement::AgreementState>().shows_standalone()
                 && !platform_blocker_visible
                 && tour_visible
                 && main_window_id == Some(current_window_id)
             {
-                if tour_scene == crate::ui::onboarding::state::OnboardingScene::ManageOverview {
-                    root = root.child(div().absolute().inset_0().occlude());
-                }
-
                 let tour_state = cx.global::<crate::ui::onboarding::state::OnboardingTourState>();
                 root = root.child(crate::ui::onboarding::render_onboarding_tour(
                     tour_state, window, cx,
@@ -254,6 +274,13 @@ impl Render for RootView {
             }
         }
 
+        if !cx.global::<crate::ui::state::agreement::AgreementState>().shows_standalone()
+            && let Some(menu) = cx.try_global::<DropdownOverlayState>()
+            && menu.revision_for_id(window.window_handle().window_id().as_u64(),
+                crate::ui::onboarding::LANGUAGE_SELECT_ID).is_some()
+        {
+            root = root.child(div().absolute().inset_0().child(dropdown::render_overlay(window, menu)));
+        }
         root
     }
 }

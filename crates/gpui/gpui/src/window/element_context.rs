@@ -79,11 +79,21 @@ impl Window {
     /// Sets a tooltip to be rendered for the upcoming frame. This method should only be called
     /// during the paint phase of element drawing.
     pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
+        self.set_tooltip_for_trigger(tooltip, None)
+    }
+
+    pub(crate) fn set_tooltip_for_trigger(
+        &mut self,
+        tooltip: AnyTooltip,
+        trigger: Option<TooltipTrigger>,
+    ) -> TooltipId {
         self.invalidator.debug_assert_prepaint();
         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
-        self.next_frame
-            .tooltip_requests
-            .push(Some(TooltipRequest { id, tooltip }));
+        self.next_frame.tooltip_requests.push(Some(TooltipRequest {
+            id,
+            tooltip,
+            trigger,
+        }));
         id
     }
 

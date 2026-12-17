@@ -459,6 +459,12 @@ impl ManagePageView {
         cx.notify();
     }
 
+    pub(super) fn open_map_workbench_from_level(&self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.level_dat_editor {
+            super::maps_tab::open_map_workbench(editor.version.clone(), editor.asset.clone(), window, cx);
+        }
+    }
+
     pub fn launch_level_map_from_editor(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.level_dat_editor.as_ref() else {
             return;
@@ -565,7 +571,7 @@ impl ManagePageView {
         cx: &mut Context<Self>,
     ) {
         let state = cx.global::<ManagePageState>();
-        let Some(version) = self.selected_version(state).cloned() else {
+        let Some(version) = state.selected().cloned() else {
             return;
         };
         let folder_path = asset.file_path.to_string();

@@ -2,7 +2,6 @@ use crate::ui::components::input::{Input, InputState};
 use crate::ui::theme::{ThemeColors, parse_hex_color};
 use crate::ui::views::settings::state::SettingsPageState;
 use gpui::*;
-use std::{cell::Cell, rc::Rc};
 
 const SATURATION_VALUE_WIDTH: f32 = 240.0;
 const SATURATION_VALUE_HEIGHT: f32 = 160.0;
@@ -13,7 +12,7 @@ const HUE_SEGMENTS: usize = 12;
 const ALPHA_CHECKER_SEGMENTS: usize = 24;
 const PRESET_CHIP_SIZE: f32 = 22.0;
 const POPUP_GAP: f32 = 8.0;
-const POPUP_EXPECTED_HEIGHT: f32 = 284.0;
+const POPUP_EXPECTED_HEIGHT: f32 = 306.0;
 const TRIGGER_HEIGHT: f32 = 32.0;
 const BAR_HANDLE_WIDTH: f32 = 12.0;
 const BAR_HANDLE_HEIGHT: f32 = 18.0;
@@ -24,11 +23,6 @@ enum ColorDragKind {
     Hue,
     Alpha,
 }
-
-pub const DEFAULT_THEME_COLOR_PRESETS: &[&str] = &[
-    "#a0d9b6", "#3b82f6", "#f97316", "#22c55e", "#ec4899", "#f59e0b", "#14b8a6", "#8b5cf6",
-    "#ef4444", "#0ea5e9", "#84cc16", "#f43f5e",
-];
 
 pub fn normalize_hex_color(value: &str) -> Option<String> {
     let trimmed = value.trim();
@@ -309,206 +303,108 @@ pub fn control(
     id: &'static str,
     colors: &ThemeColors,
     current_hex: &str,
-    input_state: Option<&Entity<InputState>>,
     presets: &'static [&'static str],
     on_pick: impl Fn(&str, &mut Window, &mut App) + Clone + 'static,
 ) -> Stateful<Div> {
     let normalized = normalize_hex_color(current_hex).unwrap_or_else(|| "#a0d9b6".to_string());
-    let preview = parse_hex_color(&normalized).unwrap_or(colors.accent);
-    let preview_swatch = Hsla { a: 1.0, ..preview };
-    let input_control: AnyElement = if let Some(state) = input_state {
-        Input::new(state)
-            .appearance(false)
-            .bordered(false)
-            .focus_bordered(false)
-            .cleanable(false)
-            .w_full()
-            .h(px(32.0))
-            .px(px(0.0))
-            .text_size(px(13.0))
-            .into_any_element()
-    } else {
-        div()
-            .w_full()
-            .h(px(32.0))
-            .flex()
-            .items_center()
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(colors.text_secondary)
-                    .child(SharedString::from(normalized.clone())),
-            )
-            .into_any_element()
-    };
-
-    let input = div()
-        .w(px(180.0))
-        .h(px(36.0))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .text_color(colors.text_primary)
-        .bg(Hsla {
-            a: 0.82,
-            ..colors.settings_field_bg
-        })
-        .border_1()
-        .border_color(Hsla {
-            a: 0.28,
-            ..colors.border
-        })
-        .px(px(5.0))
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .child(
-            div()
-                .w(px(12.0))
-                .h(px(12.0))
-                .rounded(px(crate::ui::theme::tokens::radius::XS))
-                .bg(preview_swatch)
-                .border_1()
-                .border_color(Hsla {
-                    a: 0.42,
-                    ..colors.border
-                }),
-        )
-        .child(div().flex_1().min_w(px(0.0)).h_full().child(input_control));
-
-    let mut presets_row = div().flex().flex_wrap().items_center().gap(px(8.0));
-    for preset in presets {
-        let on_pick = on_pick.clone();
-        let normalized_preset = normalize_hex_color(preset).unwrap_or_else(|| preset.to_string());
-        let active = normalized_preset.eq_ignore_ascii_case(&normalized);
-        let swatch = parse_hex_color(&normalized_preset).unwrap_or(colors.accent);
-        let mut chip = div()
-            .w(px(PRESET_CHIP_SIZE))
-            .h(px(PRESET_CHIP_SIZE))
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .bg(swatch)
-            .border_1()
-            .border_color(if active {
-                Hsla {
-                    a: 0.70,
-                    ..colors.border
-                }
-            } else {
-                Hsla {
-                    a: 0.26,
-                    ..colors.border
-                }
-            });
-        chip = chip
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                on_pick(normalized_preset.as_str(), window, cx);
-            });
-        presets_row = presets_row.child(chip);
-    }
-
-    let trigger_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
-    let popup_toggle = div()
-        .relative()
-        .h(px(TRIGGER_HEIGHT))
-        .px(px(6.0))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .bg(colors.settings_field_bg)
-        .border_1()
-        .border_color(Hsla {
-            a: 0.40,
-            ..colors.border
-        })
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, {
-            let trigger_bounds = trigger_bounds.clone();
-            move |event, _window, cx| {
-                let anchor = trigger_bounds.get().map_or(event.position, |bounds| {
-                    point(bounds.left(), bounds.bottom())
-                });
-                cx.stop_propagation();
-                cx.update_global(|state: &mut SettingsPageState, _cx| {
-                    state.theme_color_picker_popup_open = !state.theme_color_picker_popup_open;
-                    state.theme_color_picker_popup_anchor_x = pixels_to_number(anchor.x);
-                    state.theme_color_picker_popup_anchor_y = pixels_to_number(anchor.y);
-                    if !state.theme_color_picker_popup_open {
-                        state.theme_color_picker_drag_target = SharedString::from("");
-                    }
-                });
-            }
-        })
-        .child(
-            canvas(
-                move |bounds, window, cx| {
-                    trigger_bounds.set(Some(bounds));
-                    let state = cx.global::<SettingsPageState>();
-                    if !state.theme_color_picker_popup_open {
-                        return;
-                    }
-                    let clip = window.content_mask().bounds;
-                    let visible = bounds.bottom() > clip.top()
-                        && bounds.top() < clip.bottom()
-                        && bounds.right() > clip.left()
-                        && bounds.left() < clip.right();
-                    let x = pixels_to_number(bounds.left());
-                    let y = pixels_to_number(bounds.bottom());
-                    if !visible
-                        || state.theme_color_picker_popup_anchor_x != x
-                        || state.theme_color_picker_popup_anchor_y != y
-                    {
-                        cx.update_global(|s: &mut SettingsPageState, _| {
-                            if visible {
-                                s.theme_color_picker_popup_anchor_x = x;
-                                s.theme_color_picker_popup_anchor_y = y;
-                            } else {
-                                s.theme_color_picker_popup_open = false;
-                                s.theme_color_picker_drag_target = "".into();
-                            }
-                        });
-                    }
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .inset_0(),
-        )
-        .child(
-            div()
-                .w(px(PRESET_CHIP_SIZE))
-                .h(px(PRESET_CHIP_SIZE))
-                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                .bg(preview_swatch)
-                .border_1()
-                .border_color(Hsla {
-                    a: 0.36,
-                    ..colors.border
-                }),
-        );
-
-    div()
+    let mut strip = h_stack()
         .id(id)
-        .w(px(360.0))
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(
-            div()
-                .w_full()
-                .h(px(40.0))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(popup_toggle)
-                .child(input)
-                .justify_end(),
-        )
-        .child(presets_row)
+        .flex_wrap()
+        .justify_end()
+        .items_center()
+        .gap(px(6.));
+    for (index, hex) in presets.iter().copied().enumerate() {
+        let pick = on_pick.clone();
+        let swatch = parse_hex_color(hex).unwrap_or(colors.accent);
+        let active = hex.eq_ignore_ascii_case(&normalized);
+        let check_color = ThemeColors::new(0., Some(colors.paper.blend(swatch))).btn_primary_text;
+        let value = hex.to_owned();
+        let chip = center()
+            .id(("preset", index))
+            .size(px(28.))
+            .rounded_full()
+            .tab_index(0)
+            .cursor_pointer()
+            .hover(|s| s.scale(1.04))
+            .active(|s| s.scale(0.94))
+            .focus_visible(|s| {
+                s.shadow(vec![BoxShadow {
+                    color: colors.text_primary.alpha(0.8),
+                    spread_radius: px(1.5),
+                    blur_radius: px(0.),
+                    offset: point(px(0.), px(0.)),
+                }])
+            })
+            .child(
+                center()
+                    .size_full()
+                    .rounded_full()
+                    .bg(swatch)
+                    .children(active.then(|| {
+                        crate::ui::components::icon::themed_icon(
+                            lucide_gpui::icon!(check),
+                            15.,
+                            check_color,
+                        )
+                    })),
+            )
+            .on_click(move |_, w, cx| {
+                if !active {
+                    pick(&value, w, cx);
+                }
+            });
+        strip =
+            strip.child(crate::ui::components::tooltip::Tooltip::new(hex.to_owned()).attach(chip));
+    }
+    let custom_color = parse_hex_color(&normalized).unwrap_or(colors.accent);
+    let actions = colors.system_actions();
+    let custom_chip = center()
+        .id("custom-accent")
+        .size(px(28.))
+        .flex_none()
+        .rounded_full()
+        .border_1()
+        .border_color(colors.border)
+        .bg(custom_color)
+        .tab_index(0)
+        .cursor_pointer()
+        .hover(|chip| chip.scale(1.04))
+        .active(|chip| chip.scale(0.94))
+        .focus_visible(|chip| chip.border_color(actions.accent_text))
+        .on_click(move |event, _, cx| {
+            if !event.standard_click() { return; }
+            cx.update_global(|state: &mut SettingsPageState, _| {
+                state.theme_color_picker_popup_open = true;
+                state.theme_color_picker_popup_anchor_x = pixels_to_number(event.position().x);
+                state.theme_color_picker_popup_anchor_y =
+                    pixels_to_number(event.position().y) + 14.;
+            });
+        });
+    strip.child(
+        crate::ui::components::tooltip::Tooltip::new(t!("Settings.pick_color")).attach(custom_chip),
+    )
 }
+
 /// Render from the window overlay, not from the clipping settings row.
+/// Dismisses the anchored color editor without committing any additional edit.
+pub(crate) fn dismiss_active(cx: &mut App) -> bool {
+    if !cx.try_global::<SettingsPageState>()
+        .is_some_and(|state| state.theme_color_picker_popup_open)
+    {
+        return false;
+    }
+    cx.update_global(|state: &mut SettingsPageState, _| {
+        state.theme_color_picker_popup_open = false;
+        state.theme_color_picker_drag_target = SharedString::from("");
+    });
+    true
+}
+
 pub(crate) fn popup(
     id: &'static str,
     colors: &ThemeColors,
     current_hex: &str,
+    input_state: Option<&Entity<InputState>>,
     anchor: Point<Pixels>,
     viewport_height: Pixels,
     on_pick: impl Fn(&str, &mut Window, &mut App) + Clone + 'static,
@@ -635,7 +531,7 @@ pub(crate) fn popup(
         .rounded(px(crate::ui::theme::tokens::radius::SM))
         .bg(Hsla {
             a: 0.97,
-            ..colors.settings_panel_bg
+            ..colors.paper
         })
         .border_1()
         .border_color(Hsla {
@@ -658,11 +554,9 @@ pub(crate) fn popup(
         .flex_col()
         .gap(px(8.0))
         .on_mouse_down_out(|_event, _window, cx| {
-            cx.stop_propagation();
-            cx.update_global(|state: &mut SettingsPageState, _cx| {
-                state.theme_color_picker_popup_open = false;
-                state.theme_color_picker_drag_target = SharedString::from("");
-            });
+            if dismiss_active(cx) {
+                cx.stop_propagation();
+            }
         })
         .child(
             div()
@@ -912,12 +806,18 @@ pub(crate) fn popup(
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                .child(
+                .child(if let Some(input) = input_state {
+                    Input::new(input)
+                        .cleanable(false)
+                        .w(px(208.))
+                        .h(px(32.))
+                        .into_any_element()
+                } else {
                     div()
-                        .text_size(px(12.0))
                         .text_color(colors.text_secondary)
-                        .child(SharedString::from(normalized.clone())),
-                )
+                        .child(normalized.clone())
+                        .into_any_element()
+                })
                 .child(
                     div()
                         .w(px(PRESET_CHIP_SIZE))

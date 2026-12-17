@@ -2,86 +2,164 @@ use super::*;
 
 pub(super) const LEVEL_DAT_EDITOR_ROUTE_PATH: &str = "/manage/level-dat-editor";
 pub(super) const MANAGE_ASSET_ROW_HEIGHT_PX: f32 = 58.0;
-pub(super) const MANAGE_ASSET_ROW_GAP_PX: f32 = 10.0;
+pub(super) const MANAGE_ASSET_ROW_GAP_PX: f32 = 0.;
 pub(super) const MANAGE_ASSET_ROW_PITCH_PX: f32 =
     MANAGE_ASSET_ROW_HEIGHT_PX + MANAGE_ASSET_ROW_GAP_PX;
-pub(super) const MANAGE_VERSION_ROW_HEIGHT_PX: f32 = 66.0;
-pub(super) const MANAGE_VERSION_ROW_GAP_PX: f32 = 4.0;
+pub(super) const MANAGE_VERSION_ROW_HEIGHT_PX: f32 = super::library::ROW_HEIGHT;
+pub(super) const MANAGE_VERSION_ROW_GAP_PX: f32 = 0.0;
 pub(super) const MANAGE_VERSION_ROW_PITCH_PX: f32 =
     MANAGE_VERSION_ROW_HEIGHT_PX + MANAGE_VERSION_ROW_GAP_PX;
 
-pub(super) fn render_manage_loading_rows(colors: &ThemeColors, count: usize) -> Div {
-    let row_bg = Hsla {
-        a: 0.42,
-        ..colors.surface
-    };
-    let block = Hsla {
-        a: 0.10,
-        ..colors.text_secondary
-    };
-
+pub(super) fn asset_row(c: &ThemeColors, id: String) -> Stateful<Div> {
     div()
-        .size_full()
-        .min_h(px(0.))
-        .flex()
-        .flex_col()
-        .children((0..count.max(1)).map(|index| {
-            let title_width = 138.0 - (index % 3) as f32 * 16.0;
-            let detail_width = 92.0 + (index % 2) as f32 * 22.0;
-            div()
-                .w_full()
-                .h(px(MANAGE_ASSET_ROW_PITCH_PX))
-                .pb(px(MANAGE_ASSET_ROW_GAP_PX))
-                .flex_none()
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(MANAGE_ASSET_ROW_HEIGHT_PX))
-                        .px(px(10.))
-                        .rounded(px(crate::ui::theme::tokens::radius::SM))
-                        .bg(row_bg)
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .w(px(32.))
-                                .h(px(32.))
-                                .rounded(px(MANAGE_LIST_THUMBNAIL_RADIUS_PX))
-                                .bg(block),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(7.))
-                                .child(
-                                    div()
-                                        .w(px(title_width))
-                                        .h(px(9.))
-                                        .rounded(px(4.5))
-                                        .bg(block),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(detail_width))
-                                        .h(px(7.))
-                                        .rounded(px(3.5))
-                                        .bg(Hsla { a: 0.07, ..block }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(px(56.))
-                                .h(px(8.))
-                                .rounded(px(4.))
-                                .bg(Hsla { a: 0.06, ..block }),
-                        ),
-                )
-        }))
+        .id(SharedString::from(id))
+        .w_full()
+        .h(px(MANAGE_ASSET_ROW_HEIGHT_PX))
+        .flex_none()
+        .border_b_1()
+        .border_color(c.border)
+        .px(px(8.))
+        .hover(|s| s.bg(c.surface))
 }
+
+pub(super) fn asset_content_width(viewport: Pixels) -> f32 {
+    use crate::ui::components::page_shell::{PAGE_INSET_X, PAGE_MAX_WIDTH};
+    let width = (viewport - PAGE_INSET_X * 2.).min(PAGE_MAX_WIDTH)
+        - crate::ui::components::tabs::section_content_inset(viewport) * 2.
+        - px(6.);
+    (width / px(1.)).max(1.)
+}
+
+/// Use the window only as a safe upper bound; UniformList materializes the
+/// range that actually fits in the content viewport below the live toolbar.
+pub(super) fn loading_viewport(
+    id: &'static str,
+    viewport: Pixels,
+    pitch: f32,
+    cx: &mut Context<ManagePageView>,
+    row: impl Fn(usize) -> Div + 'static,
+) -> AnyElement {
+    let count = ((viewport / px(pitch)).ceil() as usize).max(1);
+    uniform_list(
+        id,
+        count,
+        cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
+            range.map(|index| row(index).into_any_element()).collect()
+        }),
+    )
+    .with_sizing_behavior(ListSizingBehavior::Auto)
+    .with_item_height(px(pitch))
+    .size_full()
+    .flex_1()
+    .min_h(px(0.))
+    .min_w(px(0.))
+    .into_any_element()
+}
+
+pub(super) fn render_manage_loading_rows(
+    colors: &ThemeColors,
+    viewport: Pixels,
+    version: bool,
+    cx: &mut Context<ManagePageView>,
+) -> AnyElement {
+    use crate::ui::components::skeleton::{skeleton_text, static_block, text_lines};
+    let colors = *colors;
+    let (id, pitch, icon, inset) = if version {
+        ("library-loading", MANAGE_VERSION_ROW_PITCH_PX, 40., 7.)
+    } else {
+        ("assets-loading", MANAGE_ASSET_ROW_PITCH_PX, 32., 8.)
+    };
+    loading_viewport(id, viewport, pitch, cx, move |index| {
+        h_stack()
+            .w_full()
+            .h(px(pitch))
+            .items_center()
+            .gap(px(12.))
+            .px(px(inset))
+            .border_b_1()
+            .border_color(colors.border)
+            .child(static_block(px(icon), px(icon), px(8.), colors.text_secondary, 0.10).flex_none())
+            .child(div().flex_1().min_w(px(0.)).child(skeleton_text(
+                format!("{id}-{index}").into(),
+                text_lines(&colors, &[(104. - (index % 3) as f32 * 14., 10.), (68., 8.)], px(7.)),
+            )))
+            .child(static_block(px(36.), px(28.), px(9.), colors.text_secondary, 0.07).flex_none())
+    })
+}
+
+
+fn grouped_skeleton(
+    colors: &ThemeColors,
+    viewport_height: Pixels,
+    tab: ManageTab,
+    cx: &mut Context<ManagePageView>,
+) -> AnyElement {
+    use crate::ui::components::skeleton::{skeleton_text, static_block, text_lines};
+    let (id, pitch, icon, inset, gap, switch) = match tab {
+        ManageTab::Mod => ("manage-mod-loading", super::mod_tab::ROW_HEIGHT, 40., 19., 15., true),
+        ManageTab::ResourcePack => ("manage-pack-loading", super::pack_list::ROW_HEIGHT, 32., 14., 12., false),
+        _ => unreachable!("only grouped list tabs can use grouped skeleton"),
+    };
+    let c = *colors;
+    let list = loading_viewport(id, viewport_height, pitch, cx, move |index| {
+        h_stack().w_full().h(px(pitch)).flex_none().items_center().px(px(inset)).gap(px(gap))
+            .when(index > 0, |row| row.border_t_1().border_color(c.border))
+            .child(static_block(px(icon), px(icon), px(7.), c.text_secondary, 0.10).flex_none())
+            .child(div().flex_1().min_w(px(0.)).child(skeleton_text(
+                format!("{id}-{index}").into(), text_lines(&c, &[(118., 10.), (74., 8.)], px(7.)),
+            )))
+            .when(switch, |row| {
+                row.child(static_block(px(42.), px(25.), px(12.), c.text_secondary, 0.10).flex_none())
+                    .child(static_block(px(19.), px(16.), px(5.), c.text_secondary, 0.08).flex_none())
+            })
+            .child(static_block(px(32.), px(32.), px(8.), c.text_secondary, 0.08).flex_none())
+    });
+    div().size_full().min_h(px(0.)).min_w(px(0.)).rounded(px(17.))
+        .border_1().border_color(c.border).bg(c.paper).overflow_hidden()
+        .child(list).into_any_element()
+}
+
+pub(super) fn render_tab_loading(
+    colors: &ThemeColors,
+    tab: ManageTab,
+    viewport: Size<Pixels>,
+    cx: &mut Context<ManagePageView>,
+) -> AnyElement {
+    match tab {
+        ManageTab::Map => maps_tab::render_map_loading(colors, viewport, cx),
+        ManageTab::Screenshot => screenshots_tab::render_screenshot_loading(colors, viewport, cx),
+        ManageTab::Mod | ManageTab::ResourcePack => grouped_skeleton(colors, viewport.height, tab, cx),
+        ManageTab::SkinPack | ManageTab::Cape => skin_pack_data::render_appearance_loading(colors, viewport, tab, cx),
+        _ => render_manage_loading_rows(colors, viewport.height, tab == ManageTab::Overview, cx),
+    }
+}
+
+pub(super) fn render_manage_loading_grid(
+    colors: &ThemeColors,
+    viewport: Pixels,
+    columns: usize,
+    width: f32,
+    pitch: f32,
+    gap: f32,
+    thumbnail: f32,
+    cx: &mut Context<ManagePageView>,
+) -> AnyElement {
+    use crate::ui::components::skeleton::{skeleton_text, text_lines};
+    let colors = *colors;
+    loading_viewport("asset-grid-loading", viewport, pitch, cx, move |row| {
+        h_stack().w_full().h(px(pitch)).gap(px(gap)).children((0..columns).map(|col| {
+            v_stack()
+                .w(px(width)).h(px(pitch - gap)).flex_none().rounded(px(16.))
+                .border_1().border_color(colors.border).overflow_hidden()
+                .child(div().w_full().h(px(thumbnail)).flex_none().bg(colors.surface))
+                .child(div().px(px(18.)).pt(px(18.)).child(skeleton_text(
+                    format!("asset-grid-loading-{row}-{col}").into(),
+                    text_lines(&colors, &[(98., 10.), (65., 8.)], px(7.)),
+                )))
+        }))
+    })
+}
+
 pub(super) fn create_text_input(
     window: &mut Window,
     cx: &mut Context<ManagePageView>,
@@ -225,8 +303,9 @@ pub(super) fn watch_version_mutation_task(
                             VersionMutationUiCompletion::Deleted => {}
                             VersionMutationUiCompletion::Renamed { new_name } => {
                                 cx.update_global(|state: &mut ManagePageState, _cx| {
-                                    state.selected_folder =
-                                        Some(SharedString::from(new_name.clone()));
+                                    if state.selected().is_some_and(|v| v.path == instance) {
+                                        state.selected_folder = Some(new_name.clone().into());
+                                    }
                                 });
                             }
                         }
@@ -482,17 +561,10 @@ pub(super) fn launch_map_version(
     cx: &mut Context<ManagePageView>,
 ) {
     let encoded_folder: String = byte_serialize(asset.folder_name.as_ref().as_bytes()).collect();
-    let descriptor = LaunchVersionDescriptor {
-        folder: version.folder.clone(),
-        name: version.name.clone(),
-        version: version.version.clone(),
-        kind: version.kind.clone(),
-        path: version.path.clone(),
-        launch_args: Some(SharedString::from(format!(
-            "minecraft://?load={encoded_folder}"
-        ))),
-    };
-    let _ = launcher::start(descriptor, cx);
+    version.launch(
+        Some(format!("minecraft://?load={encoded_folder}").into()),
+        cx,
+    );
 }
 pub(super) fn selected_asset_folder_names(state: &ManagePageState) -> Vec<String> {
     let selected_keys = state
@@ -513,6 +585,7 @@ pub(super) struct VersionListSignature {
     versions_revision: u64,
     versions_len: usize,
     query: SharedString,
+    sort: super::state::LibrarySort,
 }
 
 impl VersionListSignature {
@@ -521,6 +594,7 @@ impl VersionListSignature {
             versions_revision: state.versions_revision,
             versions_len: state.versions.len(),
             query: SharedString::from(state.search_query.trim().to_string()),
+            sort: state.library_sort,
         }
     }
 }
@@ -547,7 +621,7 @@ impl VersionListRenderCache {
         let query_changed = self
             .signature
             .as_ref()
-            .is_some_and(|previous| previous.query != signature.query);
+            .is_some_and(|previous| previous.query != signature.query || previous.sort != signature.sort);
         self.filtered_indices = build_filtered_version_indices(state, &signature).into();
         self.signature = Some(signature);
         if query_changed {
@@ -567,12 +641,8 @@ pub(super) fn build_filtered_version_indices(
     signature: &VersionListSignature,
 ) -> Vec<usize> {
     let query = signature.query.as_ref();
-    if query.is_empty() {
-        return (0..state.versions.len()).collect();
-    }
-
     let needle = query.to_ascii_lowercase();
-    state
+    let mut indices = state
         .versions
         .iter()
         .enumerate()
@@ -595,7 +665,14 @@ pub(super) fn build_filtered_version_indices(
                     .contains(&needle)
         })
         .map(|(index, _)| index)
-        .collect()
+        .collect::<Vec<_>>();
+    use super::state::LibrarySort;
+    match signature.sort {
+        LibrarySort::Recent => indices.sort_by_cached_key(|&i| std::cmp::Reverse(state.versions[i].game_info.last_play_time)),
+        LibrarySort::Name => indices.sort_by_cached_key(|&i| state.versions[i].display_name().to_lowercase()),
+        LibrarySort::PlayTime => indices.sort_by_cached_key(|&i| std::cmp::Reverse(state.versions[i].game_info.total_play_time)),
+    }
+    indices
 }
 pub(super) fn resolve_asset_by_key(
     state: &ManagePageState,
@@ -652,28 +729,6 @@ pub(super) fn mini_icon_button(
     icon_action(colors, id, icon_path)
 }
 
-pub(super) fn sidebar_icon_button(
-    id: impl Into<ElementId>,
-    icon_path: &'static str,
-    colors: &ThemeColors,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .w(px(18.))
-        .h(px(18.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .child(
-            svg()
-                .path(icon_path)
-                .w(px(15.))
-                .h(px(15.))
-                .text_color(colors.text_secondary),
-        )
-}
-
 pub(super) fn toolbar_glyph_button(
     id: impl Into<ElementId>,
     icon_path: &'static str,
@@ -704,30 +759,34 @@ pub(super) fn compact_icon_button(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .w(px(28.))
-        .h(px(28.))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
+        .size(px(32.))
+        .flex_none()
+        .rounded(px(7.))
         .flex()
         .items_center()
         .justify_center()
-        .bg(Hsla {
-            a: 0.72,
-            ..colors.surface
-        })
         .border_1()
-        .border_color(Hsla {
-            a: 0.24,
-            ..colors.border
-        })
+        .border_color(transparent_black())
+        .hover(|style| style.bg(colors.surface_hover))
+        .focus_visible(|style| style.border_color(colors.accent_text))
         .cursor_pointer()
-        .active(|style| style.scale(0.94))
+        .active(|style| style.opacity(0.8))
         .child(
             svg()
                 .path(icon_path)
-                .w(px(13.))
-                .h(px(13.))
-                .text_color(colors.text_secondary),
+                .size(px(16.))
+                .text_color(colors.text_primary),
         )
+}
+
+pub(super) fn labelled_compact_icon_button(
+    colors: &ThemeColors,
+    id: impl Into<ElementId>,
+    icon_path: &'static str,
+    label: SharedString,
+) -> Stateful<Div> {
+    crate::ui::components::tooltip::Tooltip::new(label)
+        .attach(compact_icon_button(colors, id, icon_path).tab_index(0))
 }
 
 pub(super) fn icon_badge(colors: &ThemeColors, icon_path: &'static str) -> Div {
@@ -837,45 +896,4 @@ pub(super) fn mod_type_label(raw: &str, i18n: &crate::ui::state::i18n::I18n) -> 
         value if !value.is_empty() => SharedString::from(value.to_string()),
         _ => SharedString::from("Unknown"),
     }
-}
-
-/// Initial discovery placeholder aligned to installed-version row geometry.
-pub(super) fn render_version_loading_rows(colors: &ThemeColors, count: usize) -> Div {
-    let block = Hsla {
-        a: 0.10,
-        ..colors.text_secondary
-    };
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .children((0..count).map(|_| {
-            div()
-                .w_full()
-                .h(px(MANAGE_VERSION_ROW_PITCH_PX))
-                .pb(px(MANAGE_VERSION_ROW_GAP_PX))
-                .flex_none()
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(MANAGE_VERSION_ROW_HEIGHT_PX))
-                        .px(px(10.))
-                        .py(px(9.))
-                        .rounded(px(crate::ui::theme::tokens::radius::SM))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(div().size(px(46.)).flex_none().rounded(px(5.)).bg(block))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(7.))
-                                .child(div().w(px(76.)).h(px(12.)).rounded(px(5.)).bg(block))
-                                .child(div().w(px(58.)).h(px(9.)).rounded(px(4.)).bg(block)),
-                        ),
-                )
-        }))
 }

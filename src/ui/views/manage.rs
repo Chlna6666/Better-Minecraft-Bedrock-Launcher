@@ -1,4 +1,4 @@
-use crate::core::minecraft::local_package::{LOCAL_GAME_PACKAGE_EXTENSIONS, start_import};
+use crate::core::minecraft::local_package::LOCAL_GAME_PACKAGE_EXTENSIONS;
 use crate::core::version::api::{start_delete_version_task, start_rename_version_task};
 use crate::tasks::task_manager;
 use crate::ui::components::code_editor::{CodeEditorEvent, CodeEditorLanguage};
@@ -7,24 +7,22 @@ use crate::ui::components::input::{Input, InputEvent, InputSize, InputState};
 use crate::ui::components::minecraft_text::MinecraftFormattedText;
 use crate::ui::components::modal;
 use crate::ui::components::scroll::ScrollableElement as _;
-use crate::ui::components::tabs::{AnimatedSegmentTabs, TabItem, UnderlineTabs};
+use crate::ui::components::tabs::{TabItem, Tabs};
 use crate::ui::components::toast;
-use crate::ui::hooks::launcher;
-use crate::ui::hooks::launcher::LaunchVersionDescriptor;
-use crate::ui::hooks::local_versions::{VersionRefresh, ensure_loaded, icon};
+use crate::ui::hooks::local_versions::{VersionRefresh, ensure_loaded};
 use crate::ui::navigation::AppRoute;
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::import::AssetChangeState;
 use crate::ui::state::theme::ThemeState;
-use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
+use crate::ui::theme::ThemeColors;
 use crate::ui::views::manage::common::{
-    empty_state, ghost_button, icon_action, page_shell, panel_shell, primary_button, subtle_badge,
-    tonal_badge,
+    empty_state, ghost_button, icon_action, page_shell, panel_shell, primary_button,
+    subtle_badge,
 };
 use crate::ui::views::manage::state::{
-    ManageAssetEntry, ManageAssetSortKey, ManageGdkUser, ManagePackSubtype, ManagePageState,
+    ManageAssetEntry, ManageAssetSortKey, ManagePackSubtype, ManagePageState,
     ManageScreenshotEntry, ManageServerEntry, ManageServerMotdStatus, ManageServerMotdTarget,
-    ManageTab, ManageVersionConfig, ManagedInstanceRevision, ManagedModLoader, ManagedVersionEntry,
+    ManageTab, ManageVersionConfig, ManagedInstanceRevision, ManagedVersionEntry,
     preferred_gdk_user,
 };
 use crate::utils::file_picker::{pick_file_path, pick_file_paths, pick_save_path};
@@ -43,7 +41,9 @@ mod common;
 pub(crate) mod data;
 mod dialogs;
 mod imports;
+pub(crate) use imports::pick_version_package;
 mod layout;
+mod library;
 mod level_dat_bridge;
 pub(crate) mod level_dat_editor;
 mod level_dat_schema;
@@ -70,7 +70,6 @@ use layout::*;
 use level_dat_bridge::*;
 use lifecycle::*;
 use maps_tab::*;
-use mod_tab::*;
 use screenshots_tab::*;
 use servers_tab::*;
 use shared::*;

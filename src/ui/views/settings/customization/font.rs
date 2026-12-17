@@ -1,14 +1,15 @@
-use crate::ui::components::dropdown::{Dropdown, DropdownOption};
 use crate::ui::components::toast::{self, ToastKind};
+use crate::ui::components::{
+    button::command,
+    dropdown::DropdownOption,
+    icon::themed_icon,
+    tooltip::Tooltip,
+};
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
-use crate::ui::views::settings::common::{
-    action_button, badge, card, card_header,
-    option_row_shell, value_box, snapshot_from_state, spawn_persist_settings,
-};
+use crate::ui::views::settings::common::{snapshot_from_state, spawn_persist_settings};
 use crate::ui::views::settings::state::SettingsPageState;
 use crate::utils::file_picker::pick_font_path;
-use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::rc::Rc;
 use tracing::warn;
@@ -28,221 +29,174 @@ pub(super) fn render_font_card(
         .cloned()
         .map(|font| DropdownOption::from(SharedString::from(font)))
         .collect::<Vec<_>>();
-    let font_desc = SharedString::from(format!(
-        "{} {}",
-        t!("CustomizationSettings.font_desc").as_ref(),
-        crate::utils::font_settings::default_app_font_display()
-    ));
-
-    card(colors, "settings-custom-font")
-        .child(
-            card_header(colors, t!("CustomizationSettings.font"), font_desc)
-                .child(badge(colors, current_font_label(i18n, state))),
-        )
+    v_stack()
+        .w_full()
         .child(system_font_row(
             colors,
-            t!("CustomizationSettings.system_font"),
-            t!("CustomizationSettings.system_font_desc"),
-            selected_label,
+            if selected_index == 0 {
+                t!("Settings.default_font")
+            } else {
+                selected_label
+            },
             options,
             selected_index,
             font_names,
             custom_option_label,
-            state.font_source.as_ref() != crate::config::settings::FONT_SOURCE_LOCAL,
         ))
-        .when(
-            state.font_source.as_ref() == crate::config::settings::FONT_SOURCE_LOCAL,
-            |this| {
-                this.child(local_font_row(
-                    colors,
-                    t!("CustomizationSettings.local_font"),
-                    t!("CustomizationSettings.local_font_desc"),
-                    local_font_display(i18n, state),
-                    t!("CustomizationSettings.select_font"),
-                    state.font_source.as_ref() == crate::config::settings::FONT_SOURCE_LOCAL,
-                ))
-            },
+        .child(local_font_row(colors, local_font_display(i18n, state)))
+}
+
+fn local_font_row(colors: &ThemeColors, display: SharedString) -> Div {
+    super::appearance_row(colors, false)
+        .child(t!("CustomizationSettings.local_font"))
+        .child(
+            h_stack()
+                .min_w(px(0.))
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(8.))
+                .child(
+                    Tooltip::new(display.clone()).attach(
+                        div()
+                            .id("appearance-local-font-selected")
+                            .max_w(px(200.))
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(colors.text_secondary)
+                            .child(display),
+                    ),
+                )
+                .child(
+                    command(colors, "appearance-pick-local-font", false)
+                        .child(themed_icon(
+                            lucide_gpui::icon!(upload),
+                            15.,
+                            colors.text_secondary,
+                        ))
+                        .child(t!("CustomizationSettings.select_font"))
+                        .on_click(|_, window, cx| select_local_font(window, cx)),
+                ),
         )
 }
 
-fn local_font_row(
-    colors: &ThemeColors,
-    label: SharedString,
-    desc: SharedString,
-    display: SharedString,
-    button_label: SharedString,
-    active: bool,
-) -> Div {
-    option_row_shell(colors, label, desc, active).child(
-        div()
-            .w(px(420.))
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap(px(8.))
-            .child(value_box(colors, display, active, px(300.)))
-            .child(
-                action_button(colors, button_label, true).on_mouse_up(
-                    MouseButton::Left,
-                    move |_, window, cx| {
-                        window.defer(cx, |_window, cx| {
-                            cx.spawn(async move |cx| {
-                                let settings_loaded = cx
-                                    .read_global(|state: &SettingsPageState, _cx| state.loaded)
-                                    .unwrap_or(false);
-                                if !settings_loaded {
-                                    warn!(
-                                        "skip picking font before settings page finishes loading"
-                                    );
-                                    return;
-                                }
-
-                                let selected =
-                                    crate::tasks::runtime::blocking::run_io(pick_font_path).await;
-                                let path = match selected {
-                                    Ok(Some(path)) => path,
-                                    Ok(None) => return,
-                                    Err(error) => {
-                                        warn!("pick font join error: {error}");
-                                        return;
-                                    }
-                                };
-
-                                let font_family = crate::tasks::runtime::blocking::run_io({
-                                    let path = path.clone();
-                                    move || {
-                                        crate::utils::font_settings::read_local_font_family(&path)
-                                    }
-                                })
-                                .await;
-                                let family = match font_family {
-                                    Ok(Ok(family)) => family,
-                                    Ok(Err(error)) => {
-                                        toast::async_app::push(
-                                            cx,
-                                            ToastKind::Error,
-                                            t!(
-                                                "CustomizationSettings.font_read_failed",
-                                                error = format!("{error:#}")
-                                            ),
-                                        );
-                                        return;
-                                    }
-                                    Err(error) => {
-                                        warn!("read font join error: {error}");
-                                        return;
-                                    }
-                                };
-
-                                let snapshot = cx.update({
-                                    let path = path.clone();
-                                    let family = family.clone();
-                                    move |cx| {
-                                        cx.update_global(|state: &mut SettingsPageState, _cx| {
-                                            state.font_source = SharedString::from(
-                                                crate::config::settings::FONT_SOURCE_LOCAL,
-                                            );
-                                            state.local_font_path = SharedString::from(path);
-                                            state.local_font_family = SharedString::from(family);
-                                            snapshot_from_state(state)
-                                        })
-                                    }
-                                });
-
-                                let snapshot = match snapshot {
-                                    Ok(snapshot) => snapshot,
-                                    Err(error) => {
-                                        warn!("update picked font state failed: {error:?}");
-                                        return;
-                                    }
-                                };
-
-                                if let Err(error) = cx.update(move |cx| {
-                                    persist_font_settings_and_apply(snapshot, cx);
-                                }) {
-                                    warn!("persist picked font schedule failed: {error:?}");
-                                }
-                            })
-                            .detach();
-                        });
-                    },
-                ),
-            ),
-    )
+fn select_local_font(window: &mut Window, cx: &mut App) {
+    window.defer(cx, |_window, cx| {
+        cx.spawn(async move |cx| {
+            if !cx
+                .read_global(|state: &SettingsPageState, _| state.loaded)
+                .unwrap_or(false)
+            {
+                return;
+            }
+            let path = match crate::tasks::runtime::blocking::run_io(pick_font_path).await {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(error) => {
+                    warn!("pick font join error: {error}");
+                    return;
+                }
+            };
+            let read_path = path.clone();
+            let family = match crate::tasks::runtime::blocking::run_io(move || {
+                crate::utils::font_settings::read_local_font_family(&read_path)
+            })
+            .await
+            {
+                Ok(Ok(family)) => family,
+                Ok(Err(error)) => {
+                    toast::async_app::push(
+                        cx,
+                        ToastKind::Error,
+                        t!(
+                            "CustomizationSettings.font_read_failed",
+                            error = format!("{error:#}")
+                        ),
+                    );
+                    return;
+                }
+                Err(error) => {
+                    warn!("read font join error: {error}");
+                    return;
+                }
+            };
+            let _ = cx.update(move |cx| {
+                let snapshot = cx.update_global(|s: &mut SettingsPageState, _| {
+                    s.font_source = SharedString::from(crate::config::settings::FONT_SOURCE_LOCAL);
+                    s.local_font_path = SharedString::from(path);
+                    s.local_font_family = SharedString::from(family);
+                    snapshot_from_state(s)
+                });
+                persist_font_settings_and_apply(snapshot, cx);
+            });
+        })
+        .detach();
+    });
 }
 
 fn system_font_row(
     colors: &ThemeColors,
-    label: SharedString,
-    desc: SharedString,
     selected_label: SharedString,
     options: Vec<DropdownOption>,
     selected_index: usize,
     font_names: Vec<String>,
     custom_option_label: SharedString,
-    active: bool,
 ) -> Div {
-    option_row_shell(colors, label, desc, active).child(
-        div()
-            .w(px(420.))
-            .flex()
-            .items_center()
-            .justify_end()
-            .child(Dropdown::new(
-                SharedString::from("settings-system-font-dropdown"),
+    super::appearance_row(colors, true)
+        .child(t!("CustomizationSettings.font"))
+        .child(
+            super::super::rows::setting_select(
+                "settings-system-font-dropdown",
                 colors,
-                px(300.),
+                if selected_index == 0 {
+                    px(106.)
+                } else {
+                    px(230.)
+                },
                 selected_label,
                 options,
                 selected_index,
                 true,
-                move |index, _window, cx| {
-                    let Some(selected) = font_names.get(index).cloned() else {
+                move |index, window, cx| {
+                    let Some(selected) = font_names.get(index) else {
                         return;
                     };
-
-                    if selected == crate::utils::font_settings::default_app_font_display() {
-                        let snapshot = cx.update_global(|state: &mut SettingsPageState, _cx| {
-                            state.font_source =
-                                SharedString::from(crate::config::settings::FONT_SOURCE_DEFAULT);
-                            snapshot_from_state(state)
+                    if selected == custom_option_label.as_ref() {
+                        if cx
+                            .global::<SettingsPageState>()
+                            .local_font_path
+                            .as_ref()
+                            .trim()
+                            .is_empty()
+                        {
+                            select_local_font(window, cx);
+                            return;
+                        }
+                        let snapshot = cx.update_global(|s: &mut SettingsPageState, _| {
+                            s.font_source =
+                                SharedString::from(crate::config::settings::FONT_SOURCE_LOCAL);
+                            snapshot_from_state(s)
                         });
                         persist_font_settings_and_apply(snapshot, cx);
                         return;
                     }
-
-                    if selected == custom_option_label.as_ref() {
-                        let (local_font_path, _local_font_family) =
-                            cx.read_global(|state: &SettingsPageState, _cx| {
-                                (
-                                    state.local_font_path.to_string(),
-                                    state.local_font_family.to_string(),
-                                )
-                            });
-
-                        let has_local_font = !local_font_path.trim().is_empty();
-
-                        let snapshot = cx.update_global(|state: &mut SettingsPageState, _cx| {
-                            state.font_source =
-                                SharedString::from(crate::config::settings::FONT_SOURCE_LOCAL);
-                            snapshot_from_state(state)
-                        });
-                        if has_local_font {
-                            persist_font_settings_and_apply(snapshot, cx);
+                    let snapshot = cx.update_global(|s: &mut SettingsPageState, _| {
+                        if selected == &crate::utils::font_settings::default_app_font_display() {
+                            s.font_source =
+                                SharedString::from(crate::config::settings::FONT_SOURCE_DEFAULT);
+                        } else {
+                            s.font_source =
+                                SharedString::from(crate::config::settings::FONT_SOURCE_SYSTEM);
+                            s.system_font_family = SharedString::from(selected.clone());
                         }
-                        return;
-                    }
-
-                    let snapshot = cx.update_global(|state: &mut SettingsPageState, _cx| {
-                        state.font_source =
-                            SharedString::from(crate::config::settings::FONT_SOURCE_SYSTEM);
-                        state.system_font_family = SharedString::from(selected.clone());
-                        snapshot_from_state(state)
+                        snapshot_from_state(s)
                     });
                     persist_font_settings_and_apply(snapshot, cx);
                 },
-            )),
-    )
+            ),
+        )
 }
 
 fn persist_font_settings_and_apply(
@@ -325,36 +279,6 @@ fn dropdown_label(font_names: &[String], selected_index: usize) -> SharedString 
         .unwrap_or_else(|| {
             SharedString::from(crate::utils::font_settings::default_app_font_display())
         })
-}
-
-fn current_font_label(_i18n: &I18n, state: &SettingsPageState) -> SharedString {
-    match state.font_source.as_ref() {
-        crate::config::settings::FONT_SOURCE_LOCAL => {
-            let family = state.local_font_family.as_ref().trim();
-            if !family.is_empty() {
-                SharedString::from(format!(
-                    "{}: {}",
-                    t!("CustomizationSettings.local_font").as_ref(),
-                    family
-                ))
-            } else {
-                t!("CustomizationSettings.local_font")
-            }
-        }
-        crate::config::settings::FONT_SOURCE_SYSTEM => {
-            let family = state.system_font_family.as_ref().trim();
-            if !family.is_empty() {
-                SharedString::from(format!(
-                    "{}: {}",
-                    t!("CustomizationSettings.system_font").as_ref(),
-                    family
-                ))
-            } else {
-                t!("CustomizationSettings.system_font")
-            }
-        }
-        _ => SharedString::from(crate::utils::font_settings::default_app_font_display()),
-    }
 }
 
 fn local_font_display(_i18n: &I18n, state: &SettingsPageState) -> SharedString {

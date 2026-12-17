@@ -1,20 +1,22 @@
 use super::ManagePageView;
-use crate::ui::components::modal;
-use crate::ui::components::scroll::ScrollableElement as _;
 use crate::ui::components::toggle_switch::ToggleSwitch;
-use crate::ui::state::i18n::I18n;
-use crate::ui::theme::ThemeColors;
-use crate::ui::views::manage::common::{
-    card_title, ghost_button, panel_shell, primary_button, secondary_button,
+use crate::ui::components::{
+    button::command,
+    dropdown::{Dropdown, DropdownOption},
+    icon::themed_icon,
+    scroll::ScrollableElement as _,
 };
+use crate::ui::theme::ThemeColors;
+use crate::ui::views::manage::common::{ghost_button, primary_button};
 use crate::ui::views::manage::state::{ManageVersionConfig, ManagedVersionEntry};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use std::rc::Rc;
 
 mod compatibility;
 mod icon;
 mod levilamina;
+
+pub(super) use levilamina::render_dialog as render_loader_dialog;
 
 const HOTKEY_OPTIONS: [&str; 5] = ["ALT", "CTRL", "SHIFT", "LWIN", "RWIN"];
 
@@ -42,426 +44,591 @@ pub enum VersionSettingsToggle {
     ShortcutSilentLaunch,
 }
 
-pub fn render(
+const TWO_COLUMN_BREAKPOINT: Pixels = px(940.);
+pub(super) const PAGE_BOTTOM_INSET: Pixels = px(7.);
+const ACTION_BAR_HEIGHT: Pixels = px(42.);
+
+// Match the loading and live layouts without adding a second divider below
+// the grouped controls. The scroll viewport never draws behind the actions.
+fn settings_action_bar() -> Div {
+    h_stack()
+        .w_full()
+        .h(ACTION_BAR_HEIGHT)
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .justify_end()
+}
+
+pub(super) fn render_page(
     state: &VersionSettingsModalState,
     colors: &ThemeColors,
-    i18n: &I18n,
-    view_handle: WeakEntity<ManagePageView>,
+    window: &mut Window,
+    cx: &mut Context<ManagePageView>,
 ) -> AnyElement {
-    let can_use_editor = supports_editor_mode(&state.version);
+    use crate::core::version::platform::{BloaderSupport, bloader_support};
+    use crate::ui::views::manage::state::ManagePageState;
+
+    let view_handle = cx.entity().downgrade();
+    let wide = window.viewport_size().width > TWO_COLUMN_BREAKPOINT;
     let is_gdk = state.version.is_gdk();
-    let modal_dismiss_handle = modal::DismissHandle::new();
-    let dismiss_handle = view_handle.clone();
-    let dismiss = Rc::new(move |cx: &mut App| {
-        let _ = dismiss_handle.update(cx, |this, cx| {
-            this.close_version_settings(cx);
-        });
-    });
-
-    let cancel_dismiss = modal_dismiss_handle.clone();
-    modal::dismissible_layer(
-        div()
-            .w(px(640.))
-            .max_w(relative(1.0))
-            .min_w(px(0.))
-            .max_h(px(540.))
-            .rounded(px(crate::ui::theme::tokens::radius::MD))
-            .border_1()
-            .border_color(Hsla {
-                a: 0.22,
-                ..colors.border
+    let detected_version = if state.version.manifest_version.is_empty() {
+        state.version.version.as_ref()
+    } else {
+        state.version.manifest_version.as_ref()
+    };
+    let physical_bloader = cfg!(windows)
+        && !is_gdk
+        && bloader_support(detected_version) == BloaderSupport::PhysicalModOnly;
+    let busy = state.saving || state.levilamina_busy;
+    let different_draft = state.config != cx.global::<ManagePageState>().version_config;
+    let mut instance = Vec::with_capacity(3);
+    let rename = view_handle.clone();
+    let rename_path = state.version.path.clone();
+    let name = state.version.display_name();
+    let name_button = command(&colors.system_actions(), "instance-settings-rename", false)
+        .max_w(relative(0.58))
+        .h(px(34.))
+        .px(px(7.))
+        .bg(transparent_black())
+        .border_color(transparent_black())
+        .text_color(colors.system_actions().accent_text)
+        .child(div().min_w(px(0.)).truncate().child(name))
+        .child(themed_icon(
+            lucide_gpui::icon!(chevron_right),
+            14.,
+            colors.text_secondary,
+        ))
+        .tab_stop(!busy && !different_draft)
+        .opacity(if busy || different_draft { 0.55 } else { 1. })
+        .when(!busy && !different_draft, |button| {
+            button.on_click(move |_, window, cx| {
+                if cx
+                    .global::<ManagePageState>()
+                    .selected()
+                    .is_some_and(|entry| entry.path == rename_path)
+                {
+                    let _ =
+                        rename.update(cx, |this, cx| this.open_rename_version_dialog(window, cx));
+                }
             })
-            .bg(colors.settings_panel_bg)
-            .shadow(vec![BoxShadow {
-                color: Hsla {
-                    a: 0.20,
-                    ..gpui::black()
+        });
+    instance.push(row(colors, t!("Catalog.name"), None, name_button).into_any_element());
+    let live = cx
+        .global::<ManagePageState>()
+        .selected()
+        .filter(|entry| entry.path == state.version.path)
+        .unwrap_or(&state.version);
+    instance.push(icon::render_row(state, live, colors, !busy).into_any_element());
+    let files = view_handle.clone();
+    let path = state.version.path.clone();
+    instance.push(
+        row(
+            colors,
+            t!("Library.path"),
+            None,
+            link_action(colors, "instance-settings-files", t!("Html.open")).on_click(
+                move |_, _, cx| {
+                    let _ = files.update(cx, |this, cx| {
+                        this.instance_menu = Some(super::InstanceMenu::Locations(path.clone()));
+                        cx.notify();
+                    });
                 },
-                blur_radius: px(30.),
-                spread_radius: px(-10.),
-                offset: point(px(0.), px(16.)),
-            }])
-            .flex()
-            .flex_col()
-            .child(render_header(state, colors, i18n))
-            .child(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .max_h(px(340.))
-                    .overflow_y_scrollbar()
-                    .p(px(16.))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .items_stretch()
-                            .gap(px(10.))
-                            .child(icon::render_icon_card(
-                                state,
-                                colors,
-                                i18n,
-                                view_handle.clone(),
-                            ))
-                            .children(compatibility::render_cards(
-                                state,
-                                colors,
-                                i18n,
-                                view_handle.clone(),
-                            ))
-                            .when(!is_gdk, |this| {
-                                this.child(render_mouse_lock_card(
-                                    state,
-                                    colors,
-                                    i18n,
-                                    view_handle.clone(),
-                                ))
-                            })
-                            .child(render_toggle_card(
-                                "settings-shortcut-silent-launch",
-                                colors,
-                                t!("VersionSettingsModal.shortcut_silent_launch_label"),
-                                t!("VersionSettingsModal.shortcut_silent_launch_desc"),
-                                state.config.shortcut_silent_launch,
-                                VersionSettingsToggle::ShortcutSilentLaunch,
-                                view_handle.clone(),
-                            ))
-                            .child(render_toggle_card(
-                                "settings-disable-mod-loading",
-                                colors,
-                                t!("VersionSettingsModal.disable_mod_loading_label"),
-                                t!("VersionSettingsModal.disable_mod_loading_desc"),
-                                state.config.disable_mod_loading,
-                                VersionSettingsToggle::DisableModLoading,
-                                view_handle.clone(),
-                            ))
-                            .child(render_toggle_card(
-                                "settings-enable-cosmetics",
-                                colors,
-                                t!("VersionSettingsModal.enable_cosmetics_label"),
-                                t!("VersionSettingsModal.enable_cosmetics_desc"),
-                                state.config.enable_cosmetics,
-                                VersionSettingsToggle::EnableCosmetics,
-                                view_handle.clone(),
-                            ))
-                            .when(can_use_editor, |this| {
-                                this.child(render_toggle_card(
-                                    "settings-editor-mode",
-                                    colors,
-                                    t!("VersionSettingsModal.editor_label"),
-                                    t!("VersionSettingsModal.editor_desc"),
-                                    state.config.editor_mode,
-                                    VersionSettingsToggle::EditorMode,
-                                    view_handle.clone(),
-                                ))
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .px(px(18.))
-                    .py(px(14.))
-                    .border_t_1()
-                    .border_color(Hsla {
-                        a: 0.16,
-                        ..colors.border
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(10.))
-                    .child({
-                        ghost_button(colors, "manage-settings-cancel", t!("common.cancel"))
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                cancel_dismiss.dismiss(cx);
-                            })
-                    })
-                    .child({
-                        let view_handle = view_handle.clone();
-                        primary_button(
-                            colors,
-                            "manage-settings-save",
-                            if state.saving {
-                                t!("common.saving")
-                            } else {
-                                t!("VersionSettingsModal.save_changes")
-                            },
-                        )
-                        .opacity(if state.saving { 0.75 } else { 1.0 })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |_, _, cx| {
-                                let _ = view_handle.update(cx, |this, cx| {
-                                    this.save_version_settings(cx);
-                                });
-                            },
-                        )
-                    }),
             ),
-        colors.backdrop,
-        dismiss,
-        modal::DismissOptions::default().with_handle(modal_dismiss_handle),
-    )
-    .into_any_element()
-}
-
-fn render_header(
-    state: &VersionSettingsModalState,
-    colors: &ThemeColors,
-    _i18n: &I18n,
-) -> impl IntoElement {
-    div()
-        .px(px(22.))
-        .pt(px(22.))
-        .pb(px(12.))
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .child(
-            div()
-                .text_size(px(18.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(colors.text_primary)
-                .child(t!("ManagePage.version_settings")),
         )
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(colors.text_secondary)
-                .child(state.version.display_name()),
-        )
-}
+        .into_any_element(),
+    );
 
-fn render_toggle_card(
-    id: &'static str,
-    colors: &ThemeColors,
-    title: SharedString,
-    description: SharedString,
-    enabled: bool,
-    field: VersionSettingsToggle,
-    view_handle: WeakEntity<ManagePageView>,
-) -> Div {
-    panel_shell(colors).w_full().p(px(14.)).child(
-        div()
-            .id(id)
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(
+    let mut launch = Vec::new();
+    if cfg!(windows) && is_gdk {
+        launch.extend(compatibility::data_rows(
+            state,
+            colors,
+            view_handle.clone(),
+            !busy,
+        ));
+        launch.push(
+            toggle_row(
+                "settings-debug-console",
+                colors,
+                t!("InstanceSettings.debug_console"),
+                state.config.enable_debug_console,
+                VersionSettingsToggle::DebugConsole,
+                view_handle.clone(),
+                !busy,
+            )
+            .into_any_element(),
+        );
+    }
+    if cfg!(windows) && supports_editor_mode(&state.version) {
+        launch.push(
+            toggle_row(
+                "settings-editor-mode",
+                colors,
+                t!("VersionSettingsModal.editor_label"),
+                state.config.editor_mode,
+                VersionSettingsToggle::EditorMode,
+                view_handle.clone(),
+                !busy,
+            )
+            .into_any_element(),
+        );
+    }
+    launch.push(
+        toggle_row(
+            "settings-shortcut-silent-launch",
+            colors,
+            t!("VersionSettingsModal.shortcut_silent_launch_label"),
+            state.config.shortcut_silent_launch,
+            VersionSettingsToggle::ShortcutSilentLaunch,
+            view_handle.clone(),
+            !busy,
+        )
+        .into_any_element(),
+    );
+
+    let mut loader = Vec::new();
+    if is_gdk || physical_bloader {
+        loader.push(
+            toggle_row(
+                "settings-disable-mod-loading",
+                colors,
+                t!("VersionSettingsModal.disable_mod_loading_label"),
+                state.config.disable_mod_loading,
+                VersionSettingsToggle::DisableModLoading,
+                view_handle.clone(),
+                !busy,
+            )
+            .into_any_element(),
+        );
+        if cfg!(windows) && supports_capes(&state.version) {
+            loader.push(
+                toggle_row(
+                    "settings-enable-cosmetics",
+                    colors,
+                    t!("VersionSettingsModal.enable_cosmetics_label"),
+                    state.config.enable_cosmetics,
+                    VersionSettingsToggle::EnableCosmetics,
+                    view_handle.clone(),
+                    !busy,
+                )
+                .into_any_element(),
+            );
+        }
+    }
+    if is_gdk {
+        loader
+            .push(levilamina::settings_row(state, colors, view_handle.clone()).into_any_element());
+    }
+
+    let left = v_stack()
+        .w_full()
+        .min_w(px(0.))
+        .gap(px(24.))
+        .child(group(
+            colors,
+            t!("InstanceSettings.group_instance"),
+            instance,
+        ))
+        .when(cfg!(windows), |column| {
+            column.child(group(
+                colors,
+                t!("InstanceSettings.group_mouse"),
+                mouse_rows(state, colors, view_handle.clone(), !busy),
+            ))
+        });
+    let right = v_stack()
+        .w_full()
+        .min_w(px(0.))
+        .gap(px(24.))
+        .child(group(colors, t!("InstanceSettings.group_launch"), launch))
+        .when(!loader.is_empty(), |column| {
+            column.child(group(
+                colors,
+                if is_gdk {
+                    t!("InstanceSettings.group_loader")
+                } else {
+                    "BLoader".into()
+                },
+                loader,
+            ))
+        });
+    let content = columns(left, right, wide);
+    let cancel = view_handle.clone();
+    let save = view_handle.clone();
+    let dirty = different_draft || state.icon_source_path.is_some();
+    let actions = settings_action_bar()
+        .when(dirty && !state.saving, |bar| {
+            bar.child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(card_title(colors, title))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(relative(1.45))
-                            .text_color(colors.text_secondary)
-                            .child(description),
-                    ),
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(colors.text_secondary)
+                    .child(t!("VersionSettingsModal.unsaved_changes")),
             )
-            .child(ToggleSwitch::new(
-                SharedString::from(format!("toggle-{id}")),
-                colors,
-                enabled,
-                move |cx| {
-                    let _ = view_handle.update(cx, |this, cx| {
-                        this.toggle_version_setting(field, cx);
-                    });
+        })
+        .child(
+            ghost_button(colors, "instance-settings-cancel", t!("common.cancel"))
+                .tab_stop(!busy)
+                .when(!busy, |button| {
+                    button.on_click(move |_, _, cx| {
+                        let _ = cancel.update(cx, |this, cx| this.close_version_settings(cx));
+                    })
+                }),
+        )
+        .child(
+            primary_button(
+                &colors.system_actions(),
+                "instance-settings-save",
+                if state.saving {
+                    t!("common.saving")
+                } else {
+                    t!("VersionSettingsModal.save_changes")
                 },
-            )),
+            )
+            .tab_stop(!busy)
+            .opacity(if busy { 0.65 } else { 1. })
+            .when(!busy, |button| {
+                button.on_click(move |_, _, cx| {
+                    let _ = save.update(cx, |this, cx| this.save_version_settings(cx));
+                })
+            }),
+        );
+    v_stack()
+        .size_full()
+        .min_h(px(0.))
+        .child(
+            div()
+                .id("instance-settings-page-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scrollbar()
+                .child(content),
+        )
+        .child(actions)
+        .into_any_element()
+}
+
+fn columns(left: Div, right: Div, wide: bool) -> Div {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .items_start()
+        .gap(px(24.))
+        .pb(px(22.))
+        .when(!wide, |grid| grid.flex_col())
+        .child(left.when(wide, |column| column.flex_1().w(px(0.))))
+        .child(right.when(wide, |column| column.flex_1().w(px(0.))))
+}
+
+pub(super) fn render_loading(
+    version: &ManagedVersionEntry,
+    c: &ThemeColors,
+    viewport: Size<Pixels>,
+) -> AnyElement {
+    use crate::core::version::platform::{BloaderSupport, bloader_support};
+    use crate::ui::components::skeleton::{skeleton_text, static_block, text_lines};
+
+    let platform = version.is_gdk();
+    let version_text = if version.manifest_version.is_empty() {
+        version.version.as_ref()
+    } else {
+        version.manifest_version.as_ref()
+    };
+    let has_native_loader = platform
+        || (cfg!(windows) && bloader_support(version_text) == BloaderSupport::PhysicalModOnly);
+    let make_row = |key: &'static str, index: usize, control_width: f32| {
+        h_stack()
+            .w_full()
+            .min_w(px(0.))
+            .min_h(px(61.))
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .px(px(19.))
+            .py(px(9.))
+            .child(skeleton_text(
+                format!("instance-config-{key}-{index}").into(),
+                text_lines(c, &[(88. + (index % 3) as f32 * 17., 10.)], px(0.)),
+            ))
+            .child(static_block(
+                px(control_width),
+                px(24.),
+                px(9.),
+                c.text_secondary,
+                0.08,
+            ))
+            .into_any_element()
+    };
+    let rows = |key: &'static str, widths: &[f32]| {
+        widths
+            .iter()
+            .enumerate()
+            .map(|(i, width)| make_row(key, i, *width))
+            .collect::<Vec<_>>()
+    };
+    let left = v_stack()
+        .w_full()
+        .min_w(px(0.))
+        .gap(px(24.))
+        .child(group(
+            c,
+            t!("InstanceSettings.group_instance"),
+            rows("instance", &[78., 120., 56.]),
+        ))
+        .when(cfg!(windows), |column| {
+            column.child(group(
+                c,
+                t!("InstanceSettings.group_mouse"),
+                rows("mouse", &[42., 120., 120.]),
+            ))
+        });
+    let mut launch = Vec::new();
+    if cfg!(windows) && platform {
+        launch.extend([140., 164., 42.]);
+    }
+    if cfg!(windows) && supports_editor_mode(version) {
+        launch.push(42.);
+    }
+    launch.push(42.);
+    let mut loader = Vec::new();
+    if has_native_loader {
+        loader.push(42.);
+        if cfg!(windows) && supports_capes(version) {
+            loader.push(42.);
+        }
+    }
+    if platform {
+        loader.push(104.);
+    }
+    let right = v_stack()
+        .w_full()
+        .min_w(px(0.))
+        .gap(px(24.))
+        .child(group(
+            c,
+            t!("InstanceSettings.group_launch"),
+            rows("launch", &launch),
+        ))
+        .when(!loader.is_empty(), |column| {
+            column.child(group(
+                c,
+                if platform {
+                    t!("InstanceSettings.group_loader")
+                } else {
+                    "BLoader".into()
+                },
+                rows("loader", &loader),
+            ))
+        });
+    v_stack()
+        .size_full()
+        .min_h(px(0.))
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_hidden()
+                .child(columns(left, right, viewport.width > TWO_COLUMN_BREAKPOINT)),
+        )
+        .child(
+            settings_action_bar()
+                .child(static_block(
+                    px(58.),
+                    px(34.),
+                    px(10.),
+                    c.text_secondary,
+                    0.08,
+                ))
+                .child(static_block(
+                    px(76.),
+                    px(34.),
+                    px(10.),
+                    c.text_secondary,
+                    0.12,
+                )),
+        )
+        .into_any_element()
+}
+
+fn group(c: &ThemeColors, title: SharedString, rows: Vec<AnyElement>) -> Div {
+    v_stack()
+        .w_full()
+        .min_w(px(0.))
+        .gap(px(11.))
+        .child(
+            div()
+                .text_size(px(17.))
+                .line_height(px(23.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(
+            v_stack()
+                .w_full()
+                .min_w(px(0.))
+                .rounded(px(16.))
+                .border_1()
+                .border_color(c.border)
+                .bg(c.paper)
+                .children(rows.into_iter().enumerate().map(|(index, row)| {
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .when(index > 0, |line| line.border_t_1().border_color(c.border))
+                        .child(row)
+                })),
+        )
+}
+
+fn row(
+    c: &ThemeColors,
+    title: SharedString,
+    description: Option<SharedString>,
+    control: impl IntoElement,
+) -> Div {
+    h_stack()
+        .w_full()
+        .min_w(px(0.))
+        .min_h(px(61.))
+        .items_center()
+        .gap(px(12.))
+        .px(px(19.))
+        .py(px(9.))
+        .child(
+            v_stack()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .text_size(px(14.))
+                        .line_height(px(19.))
+                        .child(title),
+                )
+                .when_some(description, |label, description| {
+                    label.child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(c.text_secondary)
+                            .child(description),
+                    )
+                }),
+        )
+        .child(control)
+}
+
+fn link_action(c: &ThemeColors, id: &'static str, label: SharedString) -> Stateful<Div> {
+    command(&c.system_actions(), id, false)
+        .h(px(34.))
+        .px(px(7.))
+        .rounded(px(8.))
+        .bg(transparent_black())
+        .border_color(transparent_black())
+        .text_color(c.system_actions().accent_text)
+        .child(label)
+        .child(themed_icon(
+            lucide_gpui::icon!(chevron_right),
+            14.,
+            c.text_secondary,
+        ))
+}
+
+fn toggle_row(
+    id: &'static str,
+    c: &ThemeColors,
+    title: SharedString,
+    checked: bool,
+    field: VersionSettingsToggle,
+    view: WeakEntity<ManagePageView>,
+    editable: bool,
+) -> Div {
+    row(
+        c,
+        title,
+        None,
+        ToggleSwitch::new(id, c, checked, move |cx| {
+            if editable {
+                let _ = view.update(cx, |this, cx| this.toggle_version_setting(field, cx));
+            }
+        }),
     )
 }
 
-fn render_mouse_lock_card(
+fn mouse_rows(
     state: &VersionSettingsModalState,
-    colors: &ThemeColors,
-    _i18n: &I18n,
-    view_handle: WeakEntity<ManagePageView>,
-) -> Div {
-    let hotkey_group = div()
-        .flex()
-        .gap(px(8.))
-        .flex_wrap()
-        .children(HOTKEY_OPTIONS.iter().map(|hotkey| {
-            let is_active = state.config.unlock_mouse_hotkey.as_ref() == *hotkey;
-            {
-                let hotkey_value = SharedString::from(*hotkey);
-                let view_handle = view_handle.clone();
-                div()
-                    .id(SharedString::from(format!("mouse-hotkey-{hotkey}")))
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                    .border_1()
-                    .border_color(if is_active {
-                        colors.accent
-                    } else {
-                        colors.border
-                    })
-                    .bg(if is_active {
-                        Hsla {
-                            a: 0.14,
-                            ..colors.accent
-                        }
-                    } else {
-                        colors.surface
-                    })
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if is_active {
-                                colors.accent
-                            } else {
-                                colors.text_secondary
-                            })
-                            .child(*hotkey),
-                    )
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        let hotkey = hotkey_value.clone();
-                        let _ = view_handle.update(cx, |this, cx| {
-                            this.set_version_hotkey(hotkey, cx);
-                        });
-                    })
+    c: &ThemeColors,
+    view: WeakEntity<ManagePageView>,
+    editable: bool,
+) -> Vec<AnyElement> {
+    let current = HOTKEY_OPTIONS
+        .iter()
+        .position(|key| *key == state.config.unlock_mouse_hotkey.as_ref())
+        .unwrap_or(0);
+    let select = view.clone();
+    let picker = Dropdown::new(
+        "instance-settings-unlock-hotkey",
+        c,
+        px(116.),
+        SharedString::from(HOTKEY_OPTIONS[current]),
+        HOTKEY_OPTIONS
+            .into_iter()
+            .map(|key| DropdownOption::from(SharedString::from(key)))
+            .collect(),
+        current,
+        editable,
+        move |index, _, cx| {
+            if let Some(key) = HOTKEY_OPTIONS.get(index) {
+                let _ = select.update(cx, |this, cx| {
+                    this.set_version_hotkey(SharedString::from(*key), cx)
+                });
             }
-        }));
-
-    panel_shell(colors)
-        .w_full()
-        .p(px(14.))
-        .flex()
-        .flex_col()
-        .gap(px(12.))
-        .child({
-            let toggle_view_handle = view_handle.clone();
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(14.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(card_title(
-                            colors,
-                            t!("VersionSettingsModal.mouse_lock_label"),
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .line_height(relative(1.45))
-                                .text_color(colors.text_secondary)
-                                .child(t!("VersionSettingsModal.mouse_lock_desc")),
-                        ),
-                )
-                .child(ToggleSwitch::new(
-                    SharedString::from("toggle-lock-mouse"),
-                    colors,
-                    state.config.lock_mouse_on_launch,
-                    move |cx| {
-                        let _ = toggle_view_handle.update(cx, |this, cx| {
-                            this.toggle_version_setting(
-                                VersionSettingsToggle::LockMouseOnLaunch,
-                                cx,
-                            );
-                        });
-                    },
-                ))
-        })
-        .when(state.config.lock_mouse_on_launch, |this: Div| {
-            this.child(
-                panel_shell(colors).w_full().p(px(14.)).child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(14.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.))
-                                        .child(card_title(
-                                            colors,
-                                            t!("VersionSettingsModal.mouse_lock_reduce_label"),
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(colors.text_secondary)
-                                                .child(t!(
-                                                    "VersionSettingsModal.mouse_lock_reduce_desc"
-                                                )),
-                                        ),
-                                )
-                                .child({
-                                    let view_handle = view_handle.clone();
-                                    secondary_button(
-                                        colors,
-                                        "manage-settings-reduce-pixels",
-                                        SharedString::from(format!(
-                                            "{} px",
-                                            state.config.reduce_pixels
-                                        )),
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        move |_, window, cx| {
-                                            let _ = view_handle.update(cx, |this, cx| {
-                                                this.open_reduce_pixels_prompt(window, cx);
-                                            });
-                                        },
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.))
-                                .child(card_title(
-                                    colors,
-                                    t!("VersionSettingsModal.mouse_lock_hotkey_label"),
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(colors.text_secondary)
-                                        .child(t!("VersionSettingsModal.mouse_lock_hotkey_desc")),
-                                )
-                                .child(hotkey_group)
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(colors.text_muted)
-                                        .child(t!("VersionSettingsModal.mouse_lock_hotkey_tip")),
-                                ),
-                        ),
-                ),
+        },
+    )
+    .with_height(px(34.));
+    vec![
+        toggle_row(
+            "toggle-lock-mouse",
+            c,
+            t!("InstanceSettings.lock_mouse"),
+            state.config.lock_mouse_on_launch,
+            VersionSettingsToggle::LockMouseOnLaunch,
+            view.clone(),
+            editable,
+        )
+        .into_any_element(),
+        row(
+            c,
+            t!("VersionSettingsModal.mouse_lock_hotkey_label"),
+            None,
+            picker,
+        )
+        .into_any_element(),
+        row(
+            c,
+            t!("ManagePage.reduce_pixels"),
+            None,
+            link_action(
+                c,
+                "manage-settings-reduce-pixels",
+                format!("{} px", state.config.reduce_pixels).into(),
             )
-        })
+            .tab_stop(editable)
+            .when(editable, |button| {
+                button.on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| this.open_reduce_pixels_prompt(window, cx));
+                })
+            }),
+        )
+        .into_any_element(),
+    ]
 }
 
 pub fn supports_editor_mode(version: &ManagedVersionEntry) -> bool {

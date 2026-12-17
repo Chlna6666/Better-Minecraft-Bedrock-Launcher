@@ -3,12 +3,16 @@ use std::time::SystemTime;
 use gpui::SharedString;
 
 use super::ManageTab;
+use crate::core::minecraft::player_directory::Evidence;
+#[cfg(test)]
+use crate::core::minecraft::player_directory::RecordedXuid;
 
 /// GPUI-owned metadata snapshot used by Manage's GDK user picker.
 #[derive(Clone, Debug)]
 pub struct ManageGdkUser {
     /// GDK user directory name, including `Shared` when present.
     pub folder_name: SharedString,
+    pub(crate) directory_evidence: Evidence,
     /// Whether this user has a world folder with a regular `level.dat`.
     pub has_worlds: bool,
     /// Whether this user's screenshot directory contains a regular file.
@@ -65,6 +69,7 @@ mod tests {
     fn user(name: &str, seconds: Option<u64>) -> ManageGdkUser {
         ManageGdkUser {
             folder_name: name.into(),
+            directory_evidence: Evidence::new(name, RecordedXuid::Missing),
             has_worlds: false,
             has_screenshots: false,
             has_servers: false,

@@ -1,7 +1,7 @@
 //! Minecraft Bedrock chunk records and SubChunk payloads.
 
 mod block_entities;
-mod encoding;
+pub(crate) mod encoding;
 mod heightmap;
 mod legacy_encoding;
 mod legacy_extra;

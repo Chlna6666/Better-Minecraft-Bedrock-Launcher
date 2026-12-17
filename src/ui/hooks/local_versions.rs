@@ -1,6 +1,5 @@
 use crate::core::version::game_info::GameInfo;
-use gpui::{App, AppContext, BorrowAppContext, Context, ImageSource, SharedString, Subscription};
-use gpui_hooks::hooks::{UseRefHook, UseStateHook};
+use gpui::{App, AppContext, BorrowAppContext, ImageSource, SharedString};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -124,49 +123,6 @@ fn managed_versions_from_snapshot(state: &LocalVersionsSnapshot) -> Vec<ManagedV
         .collect()
 }
 
-fn local_versions_snapshot_changed(
-    previous: &LocalVersionsSnapshot,
-    current: &LocalVersionsSnapshot,
-) -> bool {
-    // versions 只随 revision 递增而变化，比较 revision 即可避免逐元素深比较。
-    previous.revision != current.revision
-        || previous.loaded != current.loaded
-        || previous.loading != current.loading
-        || previous.error != current.error
-}
-
-pub fn use_versions<Hooks, View>(hooks: &Hooks, cx: &mut Context<View>) -> LocalVersionsSnapshot
-where
-    Hooks: UseStateHook + UseRefHook,
-    View: 'static,
-{
-    let snapshot_state = hooks.use_state(|| snapshot(cx));
-    let subscription = hooks.use_ref(|| None::<Subscription>);
-
-    if subscription.borrow().is_none() {
-        let snapshot_state = snapshot_state.clone();
-        let observer = cx.observe_global::<LocalVersionsState>(move |_, cx| {
-            let current = snapshot(cx);
-            if snapshot_state.with(|value| local_versions_snapshot_changed(value, &current)) {
-                snapshot_state.set(current);
-                cx.notify();
-            }
-        });
-        *subscription.borrow_mut() = Some(observer);
-    }
-
-    let current = snapshot(cx);
-    if snapshot_state.with(|value| local_versions_snapshot_changed(value, &current)) {
-        snapshot_state.set(current.clone());
-    }
-
-    if !current.loaded && !current.loading && current.versions.is_empty() {
-        ensure_loaded(VersionRefresh::IfNeeded, cx);
-    }
-
-    current
-}
-
 pub(crate) fn update_game_info(path: PathBuf, info: Arc<GameInfo>, cx: &mut App) {
     let changed = cx.update_global(|state: &mut LocalVersionsState, _| {
         if state.loading {
@@ -246,58 +202,6 @@ fn sync_manage_page_state(cx: &mut App) {
             state.selected_folder = state.versions.first().map(|version| version.folder.clone());
         }
     });
-}
-
-pub fn seed(versions: &[LaunchVersionEntry], cx: &mut App) {
-    if cx.read_global(|state: &LocalVersionsState, _| {
-        state.loaded || state.loading || !state.versions.is_empty()
-    }) {
-        return;
-    }
-
-    let mut sorted = versions.to_vec();
-    launch_versions::sort(&mut sorted);
-    let versions: Arc<[LaunchVersionEntry]> = Arc::from(sorted);
-    let catalog_generation = crate::core::version::catalog_events::local_version_generation();
-
-    let versions_for_cache = versions.clone();
-    let prime_generation = NEXT_LOCAL_VERSION_REFRESH_ID.fetch_add(1, Ordering::Relaxed);
-    cx.update_global(|state: &mut LocalVersionsState, _cx| {
-        if state.loaded || state.loading || !state.versions.is_empty() {
-            return;
-        }
-        state.versions = versions;
-        state.catalog_generation = catalog_generation;
-        state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
-        state.loaded = true;
-        state.loading = false;
-        state.error = None;
-    });
-    sync_manage_page_state(cx);
-
-    let cache_task = gpui_tokio::Tokio::spawn_result(cx, async move {
-        crate::tasks::runtime::blocking::run_io(move || {
-            prime_version_runtime_cache(&versions_for_cache, prime_generation);
-        })
-        .await
-        .map_err(anyhow::Error::msg)?;
-        Ok::<(), anyhow::Error>(())
-    });
-    cx.spawn(async move |cx| {
-        if let Err(error) = cache_task.await {
-            warn!(
-                ?error,
-                "prefetched local-version isolation cache prime failed"
-            );
-            return Ok::<(), anyhow::Error>(());
-        }
-        cx.update_global(|state: &mut LocalVersionsState, _cx| {
-            state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
-        })?;
-        cx.update(sync_manage_page_state)?;
-        Ok::<(), anyhow::Error>(())
-    })
-    .detach_logged(cx);
 }
 
 fn request_local_versions_refresh(
@@ -678,6 +582,7 @@ pub(crate) fn update_instance_settings(path: &str, settings: SavedInstanceSettin
         sync_manage_page_state(cx);
     }
 }
+
 
 fn apply_settings(version: &mut LaunchVersionEntry, settings: &SavedInstanceSettings) {
     if settings.icon.is_some() {

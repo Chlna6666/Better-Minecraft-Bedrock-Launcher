@@ -5,10 +5,17 @@ use crate::ui::views::settings::state::{SettingsPageState, SettingsTab};
 use std::hash::{Hash, Hasher};
 
 pub(super) fn settings_visible(state: &SettingsPageState) -> bool {
-    state.font_restart_confirm_open
-        || (state.tab == SettingsTab::Customization && state.theme_color_picker_popup_open)
-        || (state.tab == SettingsTab::Game && state.directory_editor.is_some())
-        || (state.tab == SettingsTab::Launcher && state.launcher_connectivity_open)
+    state.preview_dialog_open()
+        || state.font_restart_confirm_open
+        || (state.tab == SettingsTab::Plugins
+            && (state.plugin_list_actions_open || state.plugin_uninstall_confirmation.is_some()))
+        || (state.tab == SettingsTab::Customization
+            && (state.background_dialog_open || state.theme_color_picker_popup_open))
+        || (matches!(state.tab, SettingsTab::Game | SettingsTab::Storage)
+            && state.directory_editor.is_some())
+        || (state.tab == SettingsTab::Storage && state.storage_directories_open)
+        || (state.tab == SettingsTab::Launcher
+            && (state.launcher_connectivity_open || state.launcher_panel.is_some()))
         || (state.tab == SettingsTab::About
             && (state.about_sponsors_open
                 || state.about_dependencies_open
@@ -16,12 +23,14 @@ pub(super) fn settings_visible(state: &SettingsPageState) -> bool {
 }
 
 pub(super) fn download_visible(state: &DownloadPageState) -> bool {
-    state.plugin_details_open()
-        || state.game_dialog.is_some()
-        || (state.levilauncher_modal_open && state.levilauncher_selected_mod.is_some())
+    state.game_dialog.is_some()
+        || state.plugin_install_review_revision().is_some()
+        || state.game_catalog_cdn_sample.is_some()
+        || (state.levilauncher_modal_open
+            && state.levilauncher_targets_started
+            && state.levilauncher_selected_mod.is_some())
         || (state.native_mod_modal_open && state.native_mod_selected.is_some())
-        || (state.tab == DownloadTab::ResourcePack
-            && (state.curseforge_install_open || state.curseforge_mod_page_open))
+        || (state.tab == DownloadTab::ResourcePack && (state.curseforge_install_open || state.curseforge_share_import.is_some()))
 }
 
 pub(super) struct PageOverlayView {
@@ -133,16 +142,73 @@ impl PageOverlayView {
 fn settings_projection(state: &SettingsPageState, agreement: &AgreementState) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (state.tab as u8).hash(&mut hasher);
+    state.preview_dialog_projection().hash(&mut hasher);
     if state.tab == SettingsTab::Customization {
+        state.background_dialog_open.hash(&mut hasher);
+        if state.background_dialog_open {
+            state.background_option.hash(&mut hasher);
+            state.background_opacity_preview.to_bits().hash(&mut hasher);
+            state.background_blur_preview.to_bits().hash(&mut hasher);
+            state.local_image_path.hash(&mut hasher);
+            state.network_image_url_input.is_some().hash(&mut hasher);
+            state.network_image_url.trim().is_empty().hash(&mut hasher);
+            state.network_image_refreshing.hash(&mut hasher);
+        }
         state.theme_color_picker_popup_open.hash(&mut hasher);
         if state.theme_color_picker_popup_open {
-            state.theme_color_picker_popup_anchor_x.to_bits().hash(&mut hasher);
-            state.theme_color_picker_popup_anchor_y.to_bits().hash(&mut hasher);
+            state
+                .theme_color_picker_popup_anchor_x
+                .to_bits()
+                .hash(&mut hasher);
+            state
+                .theme_color_picker_popup_anchor_y
+                .to_bits()
+                .hash(&mut hasher);
             state.theme_color.hash(&mut hasher);
         }
     }
     state.font_restart_confirm_open.hash(&mut hasher);
+    if state.tab == SettingsTab::Plugins {
+        state.plugin_uninstall_confirmation.hash(&mut hasher);
+        state.plugin_list_actions_open.hash(&mut hasher);
+    }
     state.directory_editor.is_some().hash(&mut hasher);
+    state.storage_directories_open.hash(&mut hasher);
+    if state.storage_directories_open {
+        state.directory_revision.hash(&mut hasher);
+    }
+    state.launcher_panel.hash(&mut hasher);
+    match state.launcher_panel.filter(|_| state.tab == SettingsTab::Launcher) {
+        Some(crate::ui::views::settings::state::LauncherPanel::Downloads) => {
+            state.download_multi_thread.hash(&mut hasher);
+            state.download_auto_thread_count.hash(&mut hasher);
+            state.download_max_threads.hash(&mut hasher);
+            state.download_proxy_type.hash(&mut hasher);
+            state.download_github_source.hash(&mut hasher);
+            state.download_github_key_configured.hash(&mut hasher);
+            state.download_curseforge_api_source.hash(&mut hasher);
+            state.download_curseforge_key_configured.hash(&mut hasher);
+        }
+        Some(crate::ui::views::settings::state::LauncherPanel::Logs) => {
+            state.log_storage_loading.hash(&mut hasher);
+            state.log_cleanup_running.hash(&mut hasher);
+            state.log_retention_days.hash(&mut hasher);
+            state.log_active_file_size_mb.hash(&mut hasher);
+            state.log_max_archive_files.hash(&mut hasher);
+            state.log_max_total_size_mb.hash(&mut hasher);
+            state.log_compression_level.hash(&mut hasher);
+            state.log_advanced_open.hash(&mut hasher);
+            state.log_file_count.hash(&mut hasher);
+            state.log_archive_count.hash(&mut hasher);
+            state.log_archive_bytes.hash(&mut hasher);
+            state.log_pending_count.hash(&mut hasher);
+            state.log_total_bytes.hash(&mut hasher);
+            state.log_active_bytes.hash(&mut hasher);
+            state.log_previous_bytes.hash(&mut hasher);
+            state.log_oldest_archive.hash(&mut hasher);
+        }
+        None => {}
+    }
     state.launcher_connectivity_open.hash(&mut hasher);
     if state.launcher_connectivity_open && state.tab == SettingsTab::Launcher {
         state.launcher_connectivity_running.hash(&mut hasher);
@@ -165,7 +231,7 @@ fn settings_projection(state: &SettingsPageState, agreement: &AgreementState) ->
         state.about_sponsors_page.hash(&mut hasher);
         state.about_sponsors_page_size.hash(&mut hasher);
         state.about_sponsors_skeleton_phase.hash(&mut hasher);
-        for sponsor in &state.about_sponsors {
+        for sponsor in state.about_sponsors.iter() {
             sponsor.user_id.hash(&mut hasher);
             sponsor.name.hash(&mut hasher);
             sponsor.avatar_url.hash(&mut hasher);
@@ -194,11 +260,24 @@ fn download_projection(
     local_versions: &LocalVersionsState,
 ) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    if state.plugin_details_open() {
-        5_u8.hash(&mut hasher);
-        state.hash_plugin_details(&mut hasher);
+    if let Some(revision) = state.plugin_install_review_revision() {
+        7_u8.hash(&mut hasher);
+        revision.hash(&mut hasher);
+    } else if let Some(sample) = &state.game_catalog_cdn_sample {
+        6_u8.hash(&mut hasher);
+        sample.hash(&mut hasher);
+        state.game_preferred_cdn_base.hash(&mut hasher);
+        state.game_dialog_cdn_loading.hash(&mut hasher);
+        state.game_dialog_cdn_request_id.hash(&mut hasher);
+        state.game_dialog_cdn_error.hash(&mut hasher);
+        for result in &state.game_dialog_cdn_results {
+            result.base.hash(&mut hasher);
+            result.latency_ms.hash(&mut hasher);
+            result.error.hash(&mut hasher);
+        }
     } else if let Some(dialog) = &state.game_dialog {
         1_u8.hash(&mut hasher);
+        state.game_detail.is_some().hash(&mut hasher);
         (dialog.kind as u8).hash(&mut hasher);
         dialog.version.hash(&mut hasher);
         dialog.package_id.hash(&mut hasher);
@@ -224,15 +303,15 @@ fn download_projection(
             result.latency_ms.hash(&mut hasher);
             result.error.hash(&mut hasher);
         }
-    } else if state.levilauncher_modal_open {
+    } else if state.levilauncher_modal_open && state.levilauncher_targets_started {
         2_u8.hash(&mut hasher);
         if let Some(mod_entry) = &state.levilauncher_selected_mod {
             mod_entry.package_id.hash(&mut hasher);
             mod_entry.name.hash(&mut hasher);
             mod_entry.description.hash(&mut hasher);
         }
-        // The detail response can leave the index summary unchanged. Include
-        // the phase so Ready/Error is published even in that case.
+        // The install configuration response can leave the index summary
+        // unchanged. Publish its phase independently.
         hash_levilamina_detail_phase(state, &mut hasher);
         state.levilauncher_selected_version.hash(&mut hasher);
         state.levilauncher_install_target_path.hash(&mut hasher);
@@ -253,6 +332,10 @@ fn download_projection(
         state.native_mod_target_path.hash(&mut hasher);
         state.native_mod_install_busy.hash(&mut hasher);
         state.native_mod_install_error.hash(&mut hasher);
+        state.native_mod_versions.render_signature().hash(&mut hasher);
+    } else if state.tab == DownloadTab::ResourcePack && state.curseforge_share_import.is_some() {
+        5_u8.hash(&mut hasher);
+        state.curseforge_share_import.as_ref().map(Entity::entity_id).hash(&mut hasher);
     } else if state.tab == DownloadTab::ResourcePack
         && (state.curseforge_install_open || state.curseforge_mod_page_open)
     {
@@ -273,7 +356,9 @@ fn download_projection(
         state.curseforge_mod_page_request_id.hash(&mut hasher);
         state.curseforge_mod_page_mod_id.hash(&mut hasher);
         state.curseforge_mod_page_error.hash(&mut hasher);
-        state.curseforge_mod_page_document_revision.hash(&mut hasher);
+        state
+            .curseforge_mod_page_document_revision
+            .hash(&mut hasher);
         if let Some(mod_entry) = &state.curseforge_mod_page_mod {
             mod_entry.id.hash(&mut hasher);
             mod_entry.name.hash(&mut hasher);
@@ -296,7 +381,7 @@ impl Render for PageOverlayView {
         let theme = cx.global::<ThemeState>();
         let factor = theme.factor(now);
         let accent = theme.accent;
-        let colors = lerp_theme_colors(&LightColors::theme(), &DarkColors::theme(), factor, accent);
+        let colors = crate::ui::theme::ThemeColors::new(factor, accent);
         if theme.is_animating(now) {
             crate::ui::animation::request_layout_frame(window);
         }
@@ -326,8 +411,9 @@ impl Render for PageOverlayView {
 
 #[cfg(test)]
 mod levilamina_projection_tests {
-    use super::*;
+    use super::{DownloadPageState, hash_levilamina_detail_phase};
     use crate::ui::views::download::state::ModDetailState;
+    use std::hash::Hasher;
 
     fn phase_signature(state: &DownloadPageState) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();

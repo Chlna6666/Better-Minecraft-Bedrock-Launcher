@@ -1,9 +1,12 @@
 //! Minecraft game diagnostics UI. Launcher/Sentry crashes have a separate overlay.
-use crate::core::minecraft::diagnostics::{self, CrashExportOptions, ExitKind, GameSessionReport, CrashFinding, CrashReason, Confidence, EvidenceSource};
-use crate::ui::state::game_diagnostics::GameDiagnosticsState;
+use crate::core::minecraft::diagnostics::{
+    self, Confidence, CrashExportOptions, CrashFinding, CrashReason, EvidenceSource, ExitKind,
+    GameSessionReport,
+};
 use crate::ui::components::modal;
-use crate::ui::theme::ThemeColors;
 use crate::ui::components::scroll::ScrollableElement as _;
+use crate::ui::state::game_diagnostics::GameDiagnosticsState;
+use crate::ui::theme::ThemeColors;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::path::PathBuf;
@@ -71,7 +74,9 @@ fn reason_title(reason: CrashReason) -> SharedString {
         CrashReason::ArithmeticFault => t!("GameCrash.reason.ArithmeticFault.title"),
         CrashReason::HeapCorruption => t!("GameCrash.reason.HeapCorruption.title"),
         CrashReason::UnhandledCppException => t!("GameCrash.reason.UnhandledCppException.title"),
-        CrashReason::LoaderInitializationFailure => t!("GameCrash.reason.LoaderInitializationFailure.title"),
+        CrashReason::LoaderInitializationFailure => {
+            t!("GameCrash.reason.LoaderInitializationFailure.title")
+        }
         CrashReason::ModDependencyFailure => t!("GameCrash.reason.ModDependencyFailure.title"),
         CrashReason::LoaderSymbolFailure => t!("GameCrash.reason.LoaderSymbolFailure.title"),
         CrashReason::LoaderHookFailure => t!("GameCrash.reason.LoaderHookFailure.title"),
@@ -102,7 +107,9 @@ fn reason_detail(reason: CrashReason) -> SharedString {
         CrashReason::ArithmeticFault => t!("GameCrash.reason.ArithmeticFault.detail"),
         CrashReason::HeapCorruption => t!("GameCrash.reason.HeapCorruption.detail"),
         CrashReason::UnhandledCppException => t!("GameCrash.reason.UnhandledCppException.detail"),
-        CrashReason::LoaderInitializationFailure => t!("GameCrash.reason.LoaderInitializationFailure.detail"),
+        CrashReason::LoaderInitializationFailure => {
+            t!("GameCrash.reason.LoaderInitializationFailure.detail")
+        }
         CrashReason::ModDependencyFailure => t!("GameCrash.reason.ModDependencyFailure.detail"),
         CrashReason::LoaderSymbolFailure => t!("GameCrash.reason.LoaderSymbolFailure.detail"),
         CrashReason::LoaderHookFailure => t!("GameCrash.reason.LoaderHookFailure.detail"),
@@ -133,7 +140,9 @@ fn reason_action(reason: CrashReason) -> SharedString {
         CrashReason::ArithmeticFault => t!("GameCrash.reason.ArithmeticFault.action"),
         CrashReason::HeapCorruption => t!("GameCrash.reason.HeapCorruption.action"),
         CrashReason::UnhandledCppException => t!("GameCrash.reason.UnhandledCppException.action"),
-        CrashReason::LoaderInitializationFailure => t!("GameCrash.reason.LoaderInitializationFailure.action"),
+        CrashReason::LoaderInitializationFailure => {
+            t!("GameCrash.reason.LoaderInitializationFailure.action")
+        }
         CrashReason::ModDependencyFailure => t!("GameCrash.reason.ModDependencyFailure.action"),
         CrashReason::LoaderSymbolFailure => t!("GameCrash.reason.LoaderSymbolFailure.action"),
         CrashReason::LoaderHookFailure => t!("GameCrash.reason.LoaderHookFailure.action"),
@@ -169,50 +178,82 @@ fn finding_card(finding: CrashFinding, colors: &ThemeColors) -> impl IntoElement
         .border_color(colors.border)
         .bg(colors.surface)
         .p(px(12.))
-        .flex().flex_col().gap(px(7.))
+        .flex()
+        .flex_col()
+        .gap(px(7.))
         .child(
-            div().min_w(px(0.)).flex().flex_wrap().items_center().gap(px(8.))
+            div()
+                .min_w(px(0.))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
                 .child(
-                    div().min_w(px(0.)).text_size(px(14.))
+                    div()
+                        .min_w(px(0.))
+                        .text_size(px(14.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(colors.text_primary)
                         .whitespace_normal()
-                        .child(reason_title(finding.reason))
+                        .child(reason_title(finding.reason)),
                 )
                 .child(
-                    div().text_size(px(10.)).text_color(colors.text_secondary)
-                        .rounded(px(6.)).border_1().border_color(colors.border)
-                        .px(px(6.)).py(px(3.))
-                        .child(confidence_label(finding.confidence))
-                )
+                    div()
+                        .text_size(px(10.))
+                        .text_color(colors.text_secondary)
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(colors.border)
+                        .px(px(6.))
+                        .py(px(3.))
+                        .child(confidence_label(finding.confidence)),
+                ),
         )
         .child(
-            div().min_w(px(0.)).text_size(px(12.)).line_height(px(18.))
-                .whitespace_normal().text_color(colors.text_secondary)
-                .child(reason_detail(finding.reason))
+            div()
+                .min_w(px(0.))
+                .text_size(px(12.))
+                .line_height(px(18.))
+                .whitespace_normal()
+                .text_color(colors.text_secondary)
+                .child(reason_detail(finding.reason)),
         )
         .child(
-            div().min_w(px(0.)).text_size(px(11.)).whitespace_normal()
+            div()
+                .min_w(px(0.))
+                .text_size(px(11.))
+                .whitespace_normal()
                 .text_color(colors.text_secondary)
                 .child(format!(
                     "{} · {}",
-                    t!("GameCrash.ui.evidence"), evidence_label(finding.source),
-                ))
+                    t!("GameCrash.ui.evidence"),
+                    evidence_label(finding.source),
+                )),
         )
         .child(
-            div().min_w(px(0.)).rounded(px(7.))
-                .bg(opaque(colors.settings_field_bg)).p(px(10.))
-                .flex().flex_col().gap(px(4.))
+            div()
+                .min_w(px(0.))
+                .rounded(px(7.))
+                .bg(opaque(colors.paper))
+                .p(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
                 .child(
-                    div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD)
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(colors.text_primary)
-                        .child(t!("GameCrash.ui.next"))
+                        .child(t!("GameCrash.ui.next")),
                 )
                 .child(
-                    div().text_size(px(12.)).line_height(px(18.))
-                        .whitespace_normal().text_color(colors.text_primary)
-                        .child(reason_action(finding.reason))
-                )
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .whitespace_normal()
+                        .text_color(colors.text_primary)
+                        .child(reason_action(finding.reason)),
+                ),
         )
 }
 
@@ -236,8 +277,16 @@ fn option_row(
         .p(px(10.))
         .rounded(px(9.))
         .border_1()
-        .border_color(if selected { colors.accent } else { colors.border })
-        .bg(if selected { colors.surface_hover } else { colors.settings_field_bg })
+        .border_color(if selected {
+            colors.accent
+        } else {
+            colors.border
+        })
+        .bg(if selected {
+            colors.surface_hover
+        } else {
+            colors.paper
+        })
         .cursor_pointer()
         .hover(|this| this.bg(colors.surface_hover))
         .child(
@@ -247,8 +296,16 @@ fn option_row(
                 .h(px(19.))
                 .rounded(px(5.))
                 .border_1()
-                .border_color(if selected { colors.accent } else { colors.border })
-                .bg(if selected { colors.accent } else { colors.surface })
+                .border_color(if selected {
+                    colors.accent
+                } else {
+                    colors.border
+                })
+                .bg(if selected {
+                    colors.accent
+                } else {
+                    colors.surface
+                })
                 .flex()
                 .items_center()
                 .justify_center()
@@ -264,14 +321,16 @@ fn option_row(
                 .flex_col()
                 .gap(px(3.))
                 .child(
-                    div().text_size(px(13.))
+                    div()
+                        .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(colors.text_primary)
                         .whitespace_normal()
                         .child(title),
                 )
                 .child(
-                    div().text_size(px(11.))
+                    div()
+                        .text_size(px(11.))
                         .line_height(px(16.))
                         .text_color(colors.text_secondary)
                         .whitespace_normal()
@@ -302,13 +361,27 @@ fn action(
         .id(id)
         .rounded(px(8.))
         .border_1()
-        .border_color(if primary { colors.accent } else { colors.border })
-        .bg(if primary { colors.accent } else { colors.surface })
+        .border_color(if primary {
+            colors.accent
+        } else {
+            colors.border
+        })
+        .bg(if primary {
+            colors.accent
+        } else {
+            colors.surface
+        })
         .px(px(13.))
         .py(px(9.))
         .min_w(px(0.))
         .cursor_pointer()
-        .hover(|this| this.bg(if primary { colors.accent_hover } else { colors.surface_hover }))
+        .hover(|this| {
+            this.bg(if primary {
+                colors.accent_hover
+            } else {
+                colors.surface_hover
+            })
+        })
         .text_size(px(12.))
         .text_color(if !enabled {
             colors.text_muted
@@ -324,7 +397,8 @@ fn action(
 /// Export is tracked by report identity and a monotonically increasing ticket.
 fn start_export(cx: &mut App, id: String, options: CrashExportOptions) {
     let ticket = cx.update_global(|state: &mut GameDiagnosticsState, _| {
-        if state.exporting || !options.includes_any()
+        if state.exporting
+            || !options.includes_any()
             || state.pending.as_ref().is_none_or(|r| r.id != id)
         {
             return None;
@@ -343,7 +417,9 @@ fn start_export(cx: &mut App, id: String, options: CrashExportOptions) {
         let filename = format!("BMCBL-Game-Crash-{id}.zip");
         let outcome = crate::tasks::runtime::blocking::run_io(move || {
             let chosen = crate::utils::file_picker::pick_save_path(
-                &t!("GameCrash.ui.zipFilter"), &["zip"], &filename,
+                &t!("GameCrash.ui.zipFilter"),
+                &["zip"],
+                &filename,
             );
             let Some(chosen) = chosen else {
                 return Ok::<Option<String>, String>(None);
@@ -351,7 +427,8 @@ fn start_export(cx: &mut App, id: String, options: CrashExportOptions) {
             let path = PathBuf::from(chosen);
             diagnostics::export_zip(&identity, &path, options)?;
             Ok(Some(path.to_string_lossy().into_owned()))
-        }).await;
+        })
+        .await;
 
         let _ = cx.update_global(|state: &mut GameDiagnosticsState, _| {
             if state.export_generation != ticket {
@@ -371,11 +448,13 @@ fn start_export(cx: &mut App, id: String, options: CrashExportOptions) {
                     state.export_status = Some(t!("GameCrash.ui.exportCancel").to_string());
                 }
                 Ok(Err(error)) | Err(error) => {
-                    state.export_status = Some(t!("GameCrash.ui.exportFail", error = error).to_string());
+                    state.export_status =
+                        Some(t!("GameCrash.ui.exportFail", error = error).to_string());
                 }
             }
         });
-    }).detach();
+    })
+    .detach();
 }
 
 fn request_export(cx: &mut App, id: String) {
@@ -399,8 +478,9 @@ fn request_export(cx: &mut App, id: String) {
     }
 }
 
-
-fn loader_kind_label(kind: crate::core::minecraft::diagnostics::forensics::LoaderIssueKind) -> SharedString {
+fn loader_kind_label(
+    kind: crate::core::minecraft::diagnostics::forensics::LoaderIssueKind,
+) -> SharedString {
     use crate::core::minecraft::diagnostics::forensics::LoaderIssueKind;
     match kind {
         LoaderIssueKind::NativeException => t!("GameCrash.loader.NativeException"),
@@ -418,8 +498,13 @@ fn loader_kind_label(kind: crate::core::minecraft::diagnostics::forensics::Loade
 fn forensic_lines(report: &GameSessionReport) -> Vec<String> {
     let evidence = &report.forensics;
     let mut lines = Vec::new();
-    lines.push(t!("GameCrash.forensics.logsAnalyzed",
-        count = evidence.log_sources_analyzed).to_string());
+    lines.push(
+        t!(
+            "GameCrash.forensics.logsAnalyzed",
+            count = evidence.log_sources_analyzed
+        )
+        .to_string(),
+    );
     if evidence.log_sources_analyzed == 0 {
         lines.push(t!("GameCrash.forensics.noLogEvidence").to_string());
     }
@@ -432,16 +517,20 @@ fn forensic_lines(report: &GameSessionReport) -> Vec<String> {
                 LoaderFamily::LeviLamina => "LeviLamina",
                 LoaderFamily::LiteLoader => "LiteLoader",
                 LoaderFamily::Other => "Mod Loader",
-            }.to_string();
+            }
+            .to_string();
             let mut details = Vec::<String>::new();
             if let Some(module) = &issue.module {
                 details.push(module.clone());
             }
             if let Some(phase) = issue.phase {
-                details.push(match phase {
-                    NativeExceptionPhase::Seh => "SEH",
-                    NativeExceptionPhase::Veh => "VEH",
-                }.to_string());
+                details.push(
+                    match phase {
+                        NativeExceptionPhase::Seh => "SEH",
+                        NativeExceptionPhase::Veh => "VEH",
+                    }
+                    .to_string(),
+                );
             }
             if let Some(code) = issue.exception_code {
                 details.push(format!("NTSTATUS 0x{code:08X}"));
@@ -454,27 +543,39 @@ fn forensic_lines(report: &GameSessionReport) -> Vec<String> {
             } else {
                 format!(" · {}", details.join(" · "))
             };
-            lines.push(t!(
-                "GameCrash.forensics.loaderIssue",
-                loader = loader,
-                kind = loader_kind_label(issue.kind),
-                detail = suffix
-            ).to_string());
+            lines.push(
+                t!(
+                    "GameCrash.forensics.loaderIssue",
+                    loader = loader,
+                    kind = loader_kind_label(issue.kind),
+                    detail = suffix
+                )
+                .to_string(),
+            );
         }
         lines.push(t!("GameCrash.forensics.loaderWarning").to_string());
-        if evidence.loader_issues.iter().any(|issue|
-            issue.phase == Some(NativeExceptionPhase::Veh))
+        if evidence
+            .loader_issues
+            .iter()
+            .any(|issue| issue.phase == Some(NativeExceptionPhase::Veh))
         {
             lines.push(t!("GameCrash.forensics.vehWarning").to_string());
         }
-        if evidence.loader_issues.iter().any(|issue| !issue.session_private) {
+        if evidence
+            .loader_issues
+            .iter()
+            .any(|issue| !issue.session_private)
+        {
             lines.push(t!("GameCrash.forensics.shared").to_string());
         }
     }
     if !evidence.missing_dependencies.is_empty() {
-        let libraries = evidence.missing_dependencies.iter()
+        let libraries = evidence
+            .missing_dependencies
+            .iter()
             .map(|issue| issue.identifier.as_str())
-            .collect::<Vec<_>>().join(", ");
+            .collect::<Vec<_>>()
+            .join(", ");
         lines.push(t!("GameCrash.forensics.libraries", libraries = libraries).to_string());
     }
     if let Some(wer) = &report.wer_fault {
@@ -485,13 +586,19 @@ fn forensic_lines(report: &GameSessionReport) -> Vec<String> {
             "{}: {} (0x{})",
             t!("GameCrash.ui.wer"),
             module,
-            wer.exception_code.trim_start_matches("0x")
-                .trim_start_matches("0X").to_ascii_uppercase(),
+            wer.exception_code
+                .trim_start_matches("0x")
+                .trim_start_matches("0X")
+                .to_ascii_uppercase(),
         ));
     }
     if !evidence.failed_mods.is_empty() {
-        let mods = evidence.failed_mods.iter().map(|m| m.identifier.as_str())
-            .collect::<Vec<_>>().join(", ");
+        let mods = evidence
+            .failed_mods
+            .iter()
+            .map(|m| m.identifier.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
         lines.push(t!("GameCrash.forensics.mods", mods = mods).to_string());
         if evidence.failed_mods.iter().any(|m| !m.session_private) {
             lines.push(t!("GameCrash.forensics.shared").to_string());
@@ -500,20 +607,38 @@ fn forensic_lines(report: &GameSessionReport) -> Vec<String> {
         }
     }
     if let Some(stack) = &evidence.wine_stack {
-        let module = stack.module.as_deref().map(str::to_owned)
+        let module = stack
+            .module
+            .as_deref()
+            .map(str::to_owned)
             .unwrap_or_else(|| t!("GameCrash.forensics.unknown").to_string());
-        lines.push(t!(
-            "GameCrash.forensics.wine", module = module, frames = stack.frames
-        ).to_string());
+        lines.push(
+            t!(
+                "GameCrash.forensics.wine",
+                module = module,
+                frames = stack.frames
+            )
+            .to_string(),
+        );
     }
     if !evidence.minidumps.is_empty() {
-        let code = evidence.minidumps.iter().find_map(|dump| dump.exception_code)
+        let code = evidence
+            .minidumps
+            .iter()
+            .find_map(|dump| dump.exception_code)
             .map(|value| format!("0x{value:08X}"))
             .unwrap_or_else(|| t!("GameCrash.forensics.unknown").to_string());
-        lines.push(t!(
-            "GameCrash.forensics.dump", count = evidence.minidumps.len(), code = code
-        ).to_string());
-        if let Some(module) = evidence.minidumps.iter()
+        lines.push(
+            t!(
+                "GameCrash.forensics.dump",
+                count = evidence.minidumps.len(),
+                code = code
+            )
+            .to_string(),
+        );
+        if let Some(module) = evidence
+            .minidumps
+            .iter()
             .find_map(|dump| dump.fault_module.as_deref())
         {
             lines.push(t!("GameCrash.forensics.module", module = module).to_string());
@@ -525,26 +650,48 @@ fn forensic_lines(report: &GameSessionReport) -> Vec<String> {
 
 fn details(report: &GameSessionReport) -> String {
     let compatibility = report.compatibility_prefix.is_some();
-    let pid_label = if compatibility { t!("GameCrash.ui.runnerPid") } else { t!("GameCrash.ui.nativePid") };
-    let exit_label = if compatibility { t!("GameCrash.ui.runnerExit") } else { t!("GameCrash.ui.nativeExit") };
+    let pid_label = if compatibility {
+        t!("GameCrash.ui.runnerPid")
+    } else {
+        t!("GameCrash.ui.nativePid")
+    };
+    let exit_label = if compatibility {
+        t!("GameCrash.ui.runnerExit")
+    } else {
+        t!("GameCrash.ui.nativeExit")
+    };
     let unknown = t!("GameCrash.ui.statusNone").to_string();
     let mut result = format!(
         "{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}: {}\n{}",
-        t!("GameCrash.ui.session"), report.id,
-        t!("GameCrash.ui.version"), report.version,
-        t!("GameCrash.ui.platform"), report.platform,
-        pid_label, report.pid,
-        t!("GameCrash.ui.start"), report.started_at.format("%Y-%m-%d %H:%M:%S UTC"),
-        t!("GameCrash.ui.end"), report.ended_at.map_or_else(
-            || unknown.clone(), |date| date.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+        t!("GameCrash.ui.session"),
+        report.id,
+        t!("GameCrash.ui.version"),
+        report.version,
+        t!("GameCrash.ui.platform"),
+        report.platform,
+        pid_label,
+        report.pid,
+        t!("GameCrash.ui.start"),
+        report.started_at.format("%Y-%m-%d %H:%M:%S UTC"),
+        t!("GameCrash.ui.end"),
+        report.ended_at.map_or_else(
+            || unknown.clone(),
+            |date| date.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
         ),
-        exit_label, report.exit_code.map_or_else(
-            || unknown.clone(), |code| format!("0x{code:08X}"),
-        ),
+        exit_label,
+        report
+            .exit_code
+            .map_or_else(|| unknown.clone(), |code| format!("0x{code:08X}"),),
         t!("GameCrash.ui.analysis"),
     );
     for finding in &report.findings {
-        result.push_str(&format!("\n{}", t!("GameCrash.ui.detectedReason", reason = reason_title(finding.reason))));
+        result.push_str(&format!(
+            "\n{}",
+            t!(
+                "GameCrash.ui.detectedReason",
+                reason = reason_title(finding.reason)
+            )
+        ));
     }
     if compatibility {
         result.push_str(&format!("\n{}", t!("GameCrash.ui.runnerNote")));
@@ -559,7 +706,12 @@ fn details(report: &GameSessionReport) -> String {
         result.push_str(&format!("\n{}: {fault:?}", t!("GameCrash.ui.fault")));
     }
     if let Some(wer) = &report.wer_fault {
-        result.push_str(&format!("\n{}: {} ({})", t!("GameCrash.ui.wer"), wer.module, wer.exception_code));
+        result.push_str(&format!(
+            "\n{}: {} ({})",
+            t!("GameCrash.ui.wer"),
+            wer.module,
+            wer.exception_code
+        ));
     }
     let evidence = forensic_lines(report);
     if !evidence.is_empty() {
@@ -595,17 +747,16 @@ fn shareable_diagnosis(report: &GameSessionReport, findings: &[CrashFinding]) ->
 struct DialogGeometry {
     card_width: Pixels,
     card_height: Pixels,
-    compact: bool,
     inset: f32,
     available_width: Pixels,
     option_width: Pixels,
 }
 
 fn dialog_geometry(window_width: Pixels, window_height: Pixels) -> DialogGeometry {
-    let card_width = (window_width - px(24.)).max(px(0.)).min(px(760.));
-    let card_height = (window_height - px(24.)).max(px(0.)).min(px(690.));
+    let card_width = (window_width - px(32.)).max(px(0.)).min(px(650.));
+    let card_height = (window_height - px(32.)).max(px(0.));
     let compact = window_width < px(560.) || window_height < px(460.);
-    let inset = if compact { 12. } else { 20. };
+    let inset = if compact { 12. } else { 24. };
     let available_width = (card_width - px(inset * 2. + 8.)).max(px(0.));
     let option_width = if compact {
         available_width
@@ -613,7 +764,11 @@ fn dialog_geometry(window_width: Pixels, window_height: Pixels) -> DialogGeometr
         (available_width - px(10.)).max(px(0.)) * 0.5
     };
     DialogGeometry {
-        card_width, card_height, compact, inset, available_width, option_width,
+        card_width,
+        card_height,
+        inset,
+        available_width,
+        option_width,
     }
 }
 
@@ -627,7 +782,11 @@ pub fn render(
     // Constrain all layout dimensions to the current viewport, including tiny
     // floating windows and mid-animation resizes.
     let DialogGeometry {
-        card_width, card_height, compact, inset, available_width, option_width,
+        card_width,
+        card_height,
+        inset,
+        available_width,
+        option_width,
     } = dialog_geometry(window_width, window_height);
     let selection = state.options;
     let exporting = state.exporting;
@@ -662,51 +821,30 @@ pub fn render(
         t!("GameCrash.ui.riskDump")
     };
 
-    let body = modal::surface(
-        opaque(colors.settings_panel_bg),
-        colors.border,
-        card_width,
-        card_height,
-        px(14.),
-    )
+    let body = crate::ui::components::dialog::container(colors, card_width)
+        .w(card_width)
+        .max_h(card_height)
         .min_w(px(0.))
         .min_h(px(0.))
+        .bg(opaque(colors.paper))
+        .overflow_hidden()
+        .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
-            div()
-                .flex_none()
-                .px(px(inset))
-                .py(px(if compact { 12. } else { 16. }))
-                .border_b_1()
-                .border_color(colors.border)
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div().min_w(px(0.))
-                        .text_size(px(if compact { 17. } else { 20. }))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(colors.text_primary)
-                        .whitespace_normal()
-                        .child(title),
-                )
-                .child(
-                    div().min_w(px(0.))
-                        .text_size(px(11.))
-                        .text_color(colors.text_secondary)
-                        .whitespace_normal()
-                        .child(format!(
-                            "{} · {} · PID {}",
-                            report.version, report.platform, report.pid,
-                        )),
-                ),
+            crate::ui::components::dialog::header(
+                colors,
+                title,
+                Some(format!("{} · {} · PID {}", report.version, report.platform, report.pid)),
+            )
+            .px(px(inset))
+            .flex_none(),
         )
         // The *whole* body including confirmation and actions is scrollable,
         // so even a very short window cannot clip the export confirmation.
         .child(
             div()
                 .id("game-diagnostics-scroll")
-                .flex_1()
+                .flex_shrink()
                 .min_h(px(0.))
                 .overflow_y_scrollbar()
                 .child(
@@ -858,7 +996,7 @@ pub fn render(
                                         .rounded(px(8.))
                                         .border_1()
                                         .border_color(colors.border)
-                                        .bg(opaque(colors.settings_field_bg))
+                                        .bg(opaque(colors.paper))
                                         .p(px(12.))
                                         .overflow_hidden()
                                         .text_size(px(11.))
@@ -1073,14 +1211,13 @@ pub fn render(
         );
 
     // Use the shared modal backdrop and surface instead of a custom transparent overlay.
-    let backdrop = hsla(0., 0., 0., 0.60);
+    let backdrop = rgba(0x11182036).into();
     if crate::core::ui_prefs::reduced_motion() {
         Some(modal::animated_layer(body, backdrop, 1.0, true).into_any_element())
     } else {
         Some(modal::layer(body, backdrop))
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1101,7 +1238,7 @@ mod tests {
             let metrics = dialog_geometry(px(width), px(height));
             assert!(metrics.card_width >= px(0.));
             assert!(metrics.card_height >= px(0.));
-            assert!(metrics.card_width <= px(width));
+            assert!(metrics.card_width <= px(width).min(px(650.)));
             assert!(metrics.card_height <= px(height));
             assert!(metrics.option_width >= px(0.));
             assert!(metrics.option_width <= metrics.available_width);

@@ -14,6 +14,19 @@ use std::{
 type Callback = Box<dyn FnOnce() + Send + 'static>;
 const MAX_PENDING: usize = 8;
 const WAIT_NS: i32 = 16_000_000;
+// An unsignaled sync must not hold the sole waiter forever. Return ownership
+// after a bounded wait, so the producer can check the sync in its own context.
+const MAX_WAIT_SLICES: usize = 3;
+
+fn wait_until_recheck(mut wait: impl FnMut() -> u32) -> u32 {
+    for _ in 0..MAX_WAIT_SLICES {
+        let status = wait();
+        if status != glow::TIMEOUT_EXPIRED {
+            return status;
+        }
+    }
+    glow::TIMEOUT_EXPIRED
+}
 
 #[derive(Default)]
 struct State {
@@ -94,18 +107,22 @@ impl Wakes {
                 display.get_proc_address(&CString::new(name).expect("GL procedure name"))
             }) };
             for task in receiver {
-                while !worker_stop.load(Ordering::Acquire) && !disabled.load(Ordering::Acquire) {
+                let status = wait_until_recheck(|| {
+                    if worker_stop.load(Ordering::Acquire) || disabled.load(Ordering::Acquire) {
+                        return glow::WAIT_FAILED;
+                    }
                     // The producer already flushed when creating this sync;
                     // a flush from this other context cannot replace that.
-                    let status = unsafe { gl.client_wait_sync(task.fence.0, 0, WAIT_NS) };
-                    if status == glow::TIMEOUT_EXPIRED {
-                        continue;
-                    }
-                    if status != glow::ALREADY_SIGNALED && status != glow::CONDITION_SATISFIED {
-                        disabled.store(true, Ordering::Release);
-                    }
-                    break;
+                    unsafe { gl.client_wait_sync(task.fence.0, 0, WAIT_NS) }
+                });
+                if status != glow::TIMEOUT_EXPIRED
+                    && status != glow::ALREADY_SIGNALED
+                    && status != glow::CONDITION_SATISFIED
+                {
+                    disabled.store(true, Ordering::Release);
                 }
+                // A timeout releases the registration, not the GPU fence.
+                // The owner still determines actual completion.
                 // After this publication the worker never references the fence.
                 finish(&task.state, !worker_stop.load(Ordering::Acquire));
             }
@@ -169,6 +186,35 @@ impl Wakes {
         // remains after join. The owner can reclaim all retired syncs.
         for record in &self.registrations {
             finish(&record.state, false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsignaled_sync_yields_to_owner_and_next_task() {
+        let mut attempts = 0;
+        let status = wait_until_recheck(|| {
+            attempts += 1;
+            glow::TIMEOUT_EXPIRED
+        });
+        assert_eq!(status, glow::TIMEOUT_EXPIRED);
+        assert_eq!(attempts, MAX_WAIT_SLICES);
+    }
+
+    #[test]
+    fn signal_and_failure_return_without_retrying() {
+        for result in [glow::ALREADY_SIGNALED, glow::CONDITION_SATISFIED, glow::WAIT_FAILED] {
+            let mut attempts = 0;
+            let status = wait_until_recheck(|| {
+                attempts += 1;
+                if attempts == 1 { glow::TIMEOUT_EXPIRED } else { result }
+            });
+            assert_eq!(status, result);
+            assert_eq!(attempts, 2);
         }
     }
 }

@@ -18,7 +18,7 @@ use crate::fast::interactivity::{LazyVec, Rare};
 use crate::{
     App, Bounds, ElementId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior,
     InspectorElementId, KeyContext, LayoutId, Pixels, Point, SharedString, Size, Style,
-    StyleRefinement, TooltipId, Visibility, Window, WindowControlArea,
+    StyleRefinement, Visibility, Window, WindowControlArea,
 };
 use std::{
     any::{Any, TypeId},
@@ -51,10 +51,10 @@ pub struct Interactivity {
     pub active: Option<bool>,
     /// Whether the element was hovered. This will only be present after paint if an hitbox was created for the interactive element.
     pub hovered: Option<bool>,
-    pub(crate) tooltip_id: Option<TooltipId>,
     pub(crate) content_size: Size<Pixels>,
     pub(crate) key_context: Option<KeyContext>,
     pub(crate) focusable: bool,
+    pub(crate) keyboard_focus_only: bool,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
     pub(crate) scroll_anchor: Rare<ScrollAnchor>,
@@ -200,7 +200,6 @@ impl Interactivity {
                             .as_ref()
                             .is_some_and(|state| state.borrow().element),
                     );
-                    self.sync_active_tooltip(element_state, window);
                 }
 
                 window.with_element_scale(bounds, style.scale, style.transform_origin, |window| {
@@ -214,6 +213,13 @@ impl Interactivity {
                                     None
                                 };
 
+                                if let Some(element_state) = element_state.as_mut() {
+                                    self.sync_active_tooltip(
+                                        element_state,
+                                        hitbox.as_ref().map(|h| h.id),
+                                        window,
+                                    );
+                                }
                                 let scroll_offset =
                                     self.clamp_scroll_position(bounds, &style, window, cx);
                                 let input_start = window.next_frame.hitboxes.len();

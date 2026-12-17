@@ -9,7 +9,7 @@ use tracing::{debug, warn};
 
 use crate::core::minecraft::paths::{GameDataRoot, GameTargetDir};
 use crate::core::minecraft::resource_packs::{Header, Module, load_lang_map_for_pack};
-use crate::core::minecraft::skin_pack_preview::generate;
+use crate::core::minecraft::skin_pack_preview::{ArmModel, generate};
 
 mod fallback;
 
@@ -275,11 +275,6 @@ fn skin_info_from_json(
         .as_ref()
         .map(|texture| folder_path.join(texture))
         .filter(|path| path.is_file());
-    let model_label = skin
-        .geometry
-        .as_deref()
-        .map(model_label_from_geometry)
-        .unwrap_or_else(|| "Steve".to_string());
     let geometry_identifier = skin
         .geometry
         .as_deref()
@@ -289,13 +284,8 @@ fn skin_info_from_json(
     let geometry_path = geometry_identifier
         .as_ref()
         .and_then(|_| skin_geometry_path(folder_path));
-    let preview_path = texture_path.as_ref().and_then(|path| match generate(path) {
-        Ok(path) => Some(path.to_string_lossy().to_string()),
-        Err(error) => {
-            warn!("generate skin preview failed {}: {error:?}", path.display());
-            None
-        }
-    });
+    let (preview_path, model_label) =
+        preview_info(texture_path.as_deref(), geometry_identifier.as_deref());
 
     McSkinPackSkinInfo {
         display_name,
@@ -349,17 +339,22 @@ fn skin_display_name(
         .unwrap_or_else(|| "Skin".to_string())
 }
 
-fn model_label_from_geometry(geometry: &str) -> String {
-    let geometry = geometry.to_ascii_lowercase();
-    if geometry.contains("slim") {
-        "Alex".to_string()
-    } else if geometry.contains("custom")
-        || (!geometry.contains("humanoid") && !geometry.contains("player"))
-    {
-        "自定义".to_string()
-    } else {
-        "Steve".to_string()
+/// Stock arm width is a fallback only. The preview still tries the authored
+/// geometry first if the pack contains a matching rig.
+fn preview_info(texture: Option<&Path>, geometry: Option<&str>) -> (Option<String>, String) {
+    let declared = geometry.and_then(ArmModel::declared);
+    if let Some(path) = texture {
+        match generate(path, declared) {
+            Ok((preview, model)) => {
+                return (
+                    Some(preview.to_string_lossy().into_owned()),
+                    model.label().into(),
+                );
+            }
+            Err(error) => warn!("generate skin preview failed {}: {error:?}", path.display()),
+        }
     }
+    (None, declared.unwrap_or_default().label().into())
 }
 
 fn skin_geometry_path(folder_path: &Path) -> Option<String> {

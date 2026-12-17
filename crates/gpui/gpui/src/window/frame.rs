@@ -169,6 +169,7 @@ pub(crate) struct Frame {
     /// Records exist only for non-empty source slots.
     pub(crate) replayed_input_handlers: Vec<(usize, usize)>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
+    pub(super) painted_tooltip: Option<(EntityId, Bounds<ScaledPixels>)>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
     pub(crate) retained_scene_segments: RecordPages<RetainedSceneSegment>,
     pub(super) retained_scene_index: FxHashMap<EntityId, Entry>,
@@ -1273,6 +1274,7 @@ impl Frame {
             input_handlers: InputHandlerStore::default(),
             replayed_input_handlers: Vec::new(),
             tooltip_requests: Vec::new(),
+            painted_tooltip: None,
             cursor_styles: Vec::new(),
             retained_scene_segments: RecordPages::default(),
             retained_scene_index: FxHashMap::default(),
@@ -1315,6 +1317,7 @@ impl Frame {
         self.input_handlers.clear();
         self.replayed_input_handlers.clear();
         self.tooltip_requests.clear();
+        self.painted_tooltip = None;
         self.cursor_styles.clear();
         self.retained_scene_segments.clear();
         self.retained_scene_index.clear();

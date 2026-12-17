@@ -347,6 +347,9 @@ impl Window {
                     .spawn(async move {
                         let _ = ignore_window_not_found(handle.update(&mut cx, |_, window, cx| {
                             window.active.set(active);
+                            if !active {
+                                window.dismiss_passive_tooltip(false);
+                            }
                             if !active && window.trim_memory_on_hidden {
                                 // Trimming immediately would force a full redecode and atlas
                                 // re-upload on a quick refocus, so defer it until the window has
@@ -571,6 +574,9 @@ impl Window {
             next_hitbox_id: HitboxId(0),
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
+            tooltip_source: None,
+            passive_tooltip: None,
+            passive_tooltip_binding: Default::default(),
             dirty_views: FxHashSet::default(),
             direct_dirty_views: FxHashSet::default(),
             focus_listeners: SingleSubscriberSet::new(),

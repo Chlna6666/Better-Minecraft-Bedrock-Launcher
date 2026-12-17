@@ -266,12 +266,14 @@ impl Interactivity {
                 let long_press_tooltip_active = element_state.ensure_long_press_tooltip_active();
 
                 let tooltip_is_hoverable = tooltip_builder.hoverable;
+                let anchor = (!tooltip_is_hoverable)
+                    .then(|| hitbox.bounds.intersect(&hitbox.content_mask.bounds));
                 let build_tooltip = Rc::new(move |window: &mut Window, cx: &mut App| {
                     Some(((tooltip_builder.build)(window, cx), tooltip_is_hoverable))
                 });
                 let check_is_hovered_during_prepaint = Rc::new({
                     let pending_mouse_down = pending_mouse_down.clone();
-                    let source_bounds = hitbox.bounds;
+                    let source_bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
                     move |window: &Window| {
                         pending_mouse_down.borrow().is_none()
                             && source_bounds.contains(&window.mouse_position())
@@ -285,7 +287,8 @@ impl Interactivity {
                 });
                 register_tooltip_mouse_handlers(
                     &active_tooltip,
-                    self.tooltip_id,
+                    anchor,
+                    (!tooltip_is_hoverable).then_some(hitbox.id),
                     build_tooltip,
                     check_is_hovered,
                     check_is_hovered_during_prepaint,

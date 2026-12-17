@@ -305,12 +305,21 @@ impl HitboxStore {
     /// Only the matching rectangle needs projection, not every preceding
     /// hitbox. Returning a value also ends the frame borrow before paint.
     pub(in crate::window) fn bounds_for_id(&self, id: HitboxId) -> Option<Bounds<Pixels>> {
+        self.geometry_for_id(id).map(|(bounds, _)| bounds)
+    }
+
+    pub(in crate::window) fn clipped_bounds_for_id(&self, id: HitboxId) -> Option<Bounds<Pixels>> {
+        self.geometry_for_id(id).map(|(bounds, clip)| bounds.intersect(&clip))
+    }
+
+    fn geometry_for_id(&self, id: HitboxId) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
         for (_, span) in self.spans.range(0..self.spans.weight()) {
             if let Some(hitbox) = span.owner.find(span.start, span.len, id) {
-                return Some(span.translation.bounds(hitbox.bounds));
+                return Some((span.translation.bounds(hitbox.bounds), hitbox.content_mask.bounds));
             }
         }
-        self.pending.iter().find(|hitbox| hitbox.id == id).map(|hitbox| hitbox.bounds)
+        self.pending.iter().find(|hitbox| hitbox.id == id)
+            .map(|hitbox| (hitbox.bounds, hitbox.content_mask.bounds))
     }
 
     pub(in crate::window) fn any_at(&self, range: Range<usize>, position: Point<Pixels>, delta: Point<Pixels>) -> bool {

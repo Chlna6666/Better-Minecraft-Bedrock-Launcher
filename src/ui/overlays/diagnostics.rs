@@ -1,7 +1,7 @@
-use crate::ui::components::button::Button;
-use crate::ui::components::modal;
+use crate::ui::components::button;
 use crate::ui::components::scroll::ScrollableElement as _;
 use crate::ui::components::toast;
+use crate::ui::components::{dialog, modal};
 use crate::ui::state::diagnostics::DiagnosticsState;
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
@@ -29,9 +29,9 @@ pub fn render_diagnostics_overlay(
         .clone()
         .or_else(|| state.active_operation_report().cloned())?;
     let share_payload = share_payload(&report);
-    let card_width = (window_width - px(48.)).max(px(360.)).min(px(760.));
-    let card_height = (window_height - px(72.)).max(px(420.)).min(px(720.));
-    let overlay_bg = hsla(0.0, 0.0, 0.0, 0.34);
+    let card_width = (window_width - px(32.)).max(px(0.)).min(px(650.));
+    let card_height = (window_height - px(32.)).max(px(0.));
+    let overlay_bg = colors.backdrop;
 
     let title = if crash_report {
         t!("Diagnostics.modal.title")
@@ -73,7 +73,15 @@ pub fn render_diagnostics_overlay(
     } else {
         t!("Diagnostics.modal.sentry_status_unsent").to_string()
     };
-    let dismiss_label = t!("Diagnostics.modal.dismiss");
+    let dismiss_label = if persisted_report { t!("Diagnostics.modal.dismiss") } else { t!("common.close") };
+    let header = if persisted_report {
+        dialog::header(colors, title, Some(description)).into_any_element()
+    } else {
+        v_stack().child(dialog::title_bar(colors, title, close_operation_report))
+            .child(div().px(px(24.)).pb(px(14.)).text_size(px(13.)).line_height(px(19.))
+                .text_color(colors.text_secondary).child(description))
+            .into_any_element()
+    };
 
     let detail_text = crate::utils::log_privacy::redact_log_text(
         &serde_json::to_string_pretty(&report.detail).unwrap_or_else(|_| "{}".to_string()),
@@ -120,42 +128,28 @@ pub fn render_diagnostics_overlay(
         crate::utils::log_privacy::redact_log_text(report_detail_summary(&report).as_ref())
             .into_owned(),
     );
-    let modal_body = div()
+    let modal_body = dialog::container(colors, card_width)
+        .min_w(px(0.))
+        .min_h(px(0.))
         .w(card_width)
-        .max_w(card_width)
         .max_h(card_height)
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.18,
-            ..colors.border
-        })
-        .bg(colors.settings_panel_bg)
-        .p(px(22.))
-        .flex()
-        .flex_col()
-        .gap(px(16.))
+        .overflow_hidden()
+        .occlude()
         .on_mouse_down(MouseButton::Left, |_event, _window, cx| cx.stop_propagation())
+        .child(div().flex_none().child(header))
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
+                .id("diagnostics-report-scroll")
+                .min_h(px(0.))
+                .flex_shrink()
+                .overflow_y_scrollbar()
                 .child(
-                    div()
-                        .text_size(px(22.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(colors.text_primary)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .line_height(px(20.))
-                        .text_color(colors.text_secondary)
-                        .child(description),
-                ),
-        )
+                    v_stack()
+                        .w_full()
+                        .min_w(px(0.))
+                        .gap(px(14.))
+                        .px(px(24.))
+                        .pb(px(18.))
         .child(
             div()
                 .rounded(px(crate::ui::theme::tokens::radius::MD))
@@ -212,9 +206,7 @@ pub fn render_diagnostics_overlay(
         )
         .child(
             div()
-                .flex_1()
-                .min_h(px(0.))
-                .overflow_y_scrollbar()
+                .min_w(px(0.))
                 .flex()
                 .flex_col()
                 .gap(px(14.))
@@ -231,12 +223,13 @@ pub fn render_diagnostics_overlay(
         .child(
             div()
                 .flex()
-                .items_center()
+                .items_start()
+                .flex_wrap()
                 .justify_between()
                 .gap(px(10.))
                 .child(
                     div()
-                        .flex_1()
+                        .w_full()
                         .min_w(px(0.))
                         .text_size(px(11.))
                         .line_height(px(16.))
@@ -394,8 +387,8 @@ pub fn render_diagnostics_overlay(
                                 "diagnostics-dismiss",
                                 dismiss_label,
                                 colors,
-                                false,
-                                true,
+                                !persisted_report,
+                                !state.exporting_bundle,
                             )
                             .on_click(move |_event, _window, cx| {
                                 if persisted_report {
@@ -429,18 +422,25 @@ pub fn render_diagnostics_overlay(
                                         }
                                     }
                                 } else {
-                                    cx.update_global(
-                                        |state: &mut DiagnosticsState, _cx| {
-                                            state.close_operation_report();
-                                        },
-                                    );
+                                    close_operation_report(cx);
                                 }
                             }),
                         ),
                 ),
+        ),
+                ),
         );
 
     Some(modal::layer(modal_body, overlay_bg).into_any_element())
+}
+
+/// Closing a recoverable detail is not the same as acknowledging a persisted crash.
+pub(crate) fn close_operation_report(cx: &mut App) {
+    cx.update_global(|state: &mut DiagnosticsState, _| {
+        if state.pending_report.is_none() && !state.exporting_bundle {
+            state.close_operation_report();
+        }
+    });
 }
 
 pub fn trigger_auto_sentry_submit(cx: &mut App) {
@@ -557,39 +557,12 @@ fn action_button(
     colors: &ThemeColors,
     primary: bool,
     enabled: bool,
-) -> Button {
-    let mut button = Button::new(id)
-        .h(px(38.))
-        .px(px(16.))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1()
-        .text_size(px(13.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .label(label);
-
-    button = if primary {
-        button
-            .bg(colors.accent)
-            .border_color(colors.accent)
-            .text_color(colors.btn_primary_text)
-    } else {
-        button
-            .bg(Hsla {
-                a: 0.08,
-                ..colors.text_secondary
-            })
-            .border_color(Hsla {
-                a: 0.18,
-                ..colors.border
-            })
-            .text_color(colors.text_primary)
-    };
-
-    if !enabled {
-        button = button.opacity(0.58);
-    }
-
-    button
+) -> Stateful<Div> {
+    button::command(&colors.system_actions(), id, primary)
+        .h(px(34.))
+        .tab_stop(enabled)
+        .opacity(if enabled { 1. } else { 0.58 })
+        .child(label)
 }
 
 fn report_detail_summary(report: &DiagnosticsReport) -> SharedString {

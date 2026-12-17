@@ -210,6 +210,7 @@ bedrock-map-render = { path = "crates/bedrock-map-render", default-features = fa
 keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
 windows = { version = "0.62.2", features = ["ApplicationModel", "ApplicationModel_Activation", "Foundation", "Foundation_Collections", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11", "Management", "Management_Deployment", "Security_Authentication_Web_Core", "Security_Credentials", "Storage_Search", "System", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_ApplicationInstallationAndServicing", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WinRT", "Win32_System_WinRT_Direct3D11", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 winreg = "0.56.0"
+raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
@@ -231,7 +232,6 @@ gfx-vulkan = { path = "crates/nova-gfx/gfx-vulkan" }
 gfx-dx11 = { path = "crates/nova-gfx/gfx-dx11" }
 gfx-dx12 = { path = "crates/nova-gfx/gfx-dx12" }
 gfx-opengl = { path = "crates/nova-gfx/gfx-opengl" }
-raw-window-handle = "0.6"
 
 [patch.crates-io]
 gpui = { path = "crates/gpui/gpui" }

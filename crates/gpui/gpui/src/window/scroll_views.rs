@@ -403,7 +403,7 @@ impl Window {
         if !self.dirty_views.is_empty() || !self.direct_dirty_views.is_empty() {
             return Err(Outcome::DirtyViews);
         }
-        if self.prompt.is_some() || self.tooltip_bounds.is_some()
+        if self.prompt.is_some() || self.tooltip_bounds.is_some() || self.passive_tooltip.is_some()
             || !self.rendered_frame.deferred_draws.is_empty()
             || self.rendered_frame.tooltip_requests.iter().any(Option::is_some)
             || cx.has_active_drag()

@@ -1,128 +1,156 @@
-use super::{VersionSettingsModalState, VersionSettingsToggle, levilamina, render_toggle_card};
-use crate::ui::state::i18n::I18n;
+use super::{VersionSettingsModalState, link_action, row};
+use crate::config::game_directories::same_path;
+use crate::core::minecraft::paths::GameDataLocation;
+use crate::ui::components::{
+    button::command,
+    dropdown::{Dropdown, DropdownOption},
+};
+use crate::ui::components::game_directory_picker::directory_option;
 use crate::ui::theme::ThemeColors;
 use crate::ui::views::manage::ManagePageView;
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 
-pub(super) fn render_cards(
+pub(super) fn data_rows(
     state: &VersionSettingsModalState,
-    colors: &ThemeColors,
-    i18n: &I18n,
-    view_handle: WeakEntity<ManagePageView>,
+    c: &ThemeColors,
+    view: WeakEntity<ManagePageView>,
+    editable: bool,
 ) -> Vec<AnyElement> {
-    if !state.version.is_gdk() {
-        return vec![render_uwp_notice(colors).into_any_element()];
+    let current = GameDataLocation::from_redirection(
+        state.config.enable_redirection,
+        state.config.game_data_directory.clone(),
+    );
+    let custom = match &current {
+        GameDataLocation::Custom(path) => Some(path.clone()),
+        _ => None,
+    };
+    let mut choices = vec![
+        (
+            GameDataLocation::Instance,
+            DropdownOption::from(t!("VersionSettingsModal.data_instance")),
+        ),
+        (
+            GameDataLocation::System,
+            DropdownOption::from(t!("VersionSettingsModal.data_system")),
+        ),
+    ];
+    if let Ok(config) = crate::config::settings::read() {
+        choices.extend(config.game.data_directories.into_iter().map(|entry| {
+            let option = directory_option(entry.name.into(), &entry.path);
+            (GameDataLocation::Custom(entry.path), option)
+        }));
     }
+    if let Some(path) = custom.as_deref()
+        && !choices.iter().any(|(location, _)| {
+            matches!(location, GameDataLocation::Custom(saved) if same_path(saved, path))
+        })
+    {
+        choices.push((
+            GameDataLocation::Custom(path.to_path_buf()),
+            directory_option(t!("GameDirectories.temporary"), path),
+        ));
+    }
+    let index = match &current {
+        GameDataLocation::Instance => 0,
+        GameDataLocation::System => 1,
+        GameDataLocation::Custom(path) => choices.iter().position(|(item, _)| {
+            matches!(item, GameDataLocation::Custom(saved) if same_path(saved, path))
+        }).unwrap_or(usize::MAX),
+    };
+    let label = choices
+        .get(index)
+        .map(|(_, option)| option.label.clone())
+        .unwrap_or_else(|| t!("VersionSettingsModal.data_custom"));
+    let mut options: Vec<_> = choices.iter().map(|(_, option)| option.clone()).collect();
+    options.push(DropdownOption::from(t!("GameDirectories.browse")));
+    let select = view.clone();
+    let location_selector = Dropdown::new(
+        "game-data-location-selection",
+        c,
+        px(230.),
+        label,
+        options,
+        index,
+        editable,
+        move |index, window, cx| {
+            let location = choices
+                .get(index)
+                .map(|(location, _)| location.clone())
+                .or_else(|| {
+                    if index != choices.len() {
+                        return None;
+                    }
+                    crate::utils::file_picker::pick_directory_path(window)
+                        .map(|path| GameDataLocation::Custom(path.into()))
+                });
+            if let Some(location) = location {
+                let _ = select.update(cx, |this, cx| this.set_game_data_location(location, cx));
+            }
+        },
+    )
+    .fit_trigger_label()
+    .with_height(px(39.))
+    .with_menu_width_limit(px(560.));
 
-    let mut cards = vec![
-        levilamina::render_card(state, colors, i18n, view_handle.clone()),
-        render_toggle_card(
-            "settings-debug-console",
-            colors,
-            t!("VersionSettingsModal.debug_console_label"),
-            t!("VersionSettingsModal.debug_console_desc"),
-            state.config.enable_debug_console,
-            VersionSettingsToggle::DebugConsole,
-            view_handle.clone(),
+    let mut rows = vec![
+        row(
+            c,
+            t!("VersionSettingsModal.data_location"),
+            None,
+            location_selector,
         )
+        .min_h(px(66.))
         .into_any_element(),
     ];
-    if cfg!(windows) {
-        cards.push(render_data_location(state, colors, view_handle).into_any_element());
-    }
-    cards
-}
-
-fn render_data_location(
-    state: &VersionSettingsModalState,
-    colors: &ThemeColors,
-    view_handle: WeakEntity<ManagePageView>,
-) -> Div {
-    use crate::core::minecraft::paths::{GameDataLocation, GamePathOptions, game_root_at};
-    use std::path::Path;
-
-    let config = &state.config;
-    let location = GameDataLocation::from_redirection(
-        config.enable_redirection,
-        config.game_data_directory.clone(),
-    );
-    let options = GamePathOptions {
-        build_type: state.version.build_type(),
-        edition: state.version.edition(),
-        version_name: state.version.folder.to_string(),
-        enable_isolation: config.enable_redirection,
-        user_id: None,
-        allow_shared_fallback: false,
-    };
-    let directory = game_root_at(
-        &options,
-        Path::new(state.version.path.as_ref()),
-        config.game_data_directory.as_deref(),
-    );
-    let open_handle = view_handle.clone();
-    super::panel_shell(colors)
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .p(px(12.))
-        .child(crate::ui::components::game_data_location::render(
-            colors,
-            &location,
-            directory.as_deref(),
-            move |location, cx| {
-                let _ =
-                    view_handle.update(cx, |this, cx| this.set_game_data_location(location, cx));
-            },
-        ))
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(colors.text_secondary)
-                .child(t!("VersionSettingsModal.data_location_desc")),
-        )
-        .children(directory.map(|path| {
-            let path = SharedString::from(path.to_string_lossy().into_owned());
-            crate::ui::components::button::secondary_button(
-                colors,
-                "open-game-data-directory",
-                t!("VersionSettingsModal.open_data_location"),
-            )
-            .on_click(move |_, _, cx| {
-                let _ =
-                    open_handle.update(cx, |this, cx| this.open_path_background(path.clone(), cx));
+    let browse = view.clone();
+    let path_label: SharedString = custom
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned().into())
+        .unwrap_or_else(|| t!("GameDirectories.browse"));
+    let field = command(c, "manage-settings-custom-directory", false)
+        .w(px(210.))
+        .max_w(relative(0.56))
+        .h(px(39.))
+        .rounded(px(10.))
+        .px(px(11.))
+        .justify_start()
+        .bg(c.canvas_field)
+        .border_color(c.border)
+        .text_color(if custom.is_some() { c.text_primary } else { c.text_secondary })
+        .text_size(px(13.))
+        .child(div().min_w(px(0.)).truncate().child(path_label))
+        .tab_stop(editable)
+        .when(editable, |button| {
+            button.on_click(move |_, window, cx| {
+                if let Some(path) = crate::utils::file_picker::pick_directory_path(window) {
+                    let _ = browse.update(cx, |this, cx| {
+                        this.set_game_data_location(GameDataLocation::Custom(path.into()), cx)
+                    });
+                }
             })
-        }))
-}
-
-fn render_uwp_notice(colors: &ThemeColors) -> Div {
-    div()
-        .w_full()
-        .p(px(14.))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.28,
-            ..colors.accent
-        })
-        .bg(Hsla {
-            a: 0.08,
-            ..colors.accent
-        })
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .child(
-            div()
-                .text_size(px(14.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_primary)
-                .child(t!("VersionSettingsModal.uwp_compatibility_label")),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .line_height(relative(1.45))
-                .text_color(colors.text_secondary)
-                .child(t!("VersionSettingsModal.uwp_compatibility_desc")),
-        )
+        });
+    rows.push(
+        row(c, t!("InstanceSettings.custom_directory"), None, field)
+            .min_h(px(66.))
+            .into_any_element(),
+    );
+    if let Some(path) = custom {
+        let path: SharedString = path.to_string_lossy().into_owned().into();
+        rows.push(
+            row(
+                c,
+                t!("VersionSettingsModal.open_data_location"),
+                None,
+                link_action(c, "open-game-data-directory", t!("Html.open")).on_click(
+                    move |_, _, cx| {
+                        let _ =
+                            view.update(cx, |this, cx| this.open_path_background(path.clone(), cx));
+                    },
+                ),
+            )
+            .into_any_element(),
+        );
+    }
+    rows
 }

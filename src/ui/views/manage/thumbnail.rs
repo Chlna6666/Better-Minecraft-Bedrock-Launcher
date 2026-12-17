@@ -10,58 +10,37 @@ pub(super) fn rounded_manage_thumbnail(
     background: Hsla,
 ) -> AnyElement {
     let radius = px(MANAGE_LIST_THUMBNAIL_RADIUS_PX);
-    let border_color = Hsla {
-        a: 0.18,
-        ..colors.border
-    };
-
-    let mut thumbnail = div()
-        .relative()
-        .w(px(32.))
-        .h(px(32.))
+    let ink = colors.text_secondary;
+    img(PathBuf::from(image_path.as_ref()))
+        .size(px(32.))
         .flex_none()
         .rounded(radius)
-        .bg(background)
-        .overflow_hidden();
-
-    thumbnail = thumbnail.child(
-        img(PathBuf::from(image_path.as_ref()))
-            .absolute()
-            .inset_0()
-            .size_full()
-            .rounded(radius)
-            .object_fit(ObjectFit::Cover)
-            .render_to_bounds()
-            .with_fallback({
-                let colors = colors.clone();
-                let placeholder_icon = placeholder_icon.clone();
-                move || {
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg()
-                                .path(placeholder_icon.clone())
-                                .w(px(16.))
-                                .h(px(16.))
-                                .text_color(colors.text_secondary),
-                        )
-                        .into_any_element()
-                }
-            }),
-    );
-
-    thumbnail
-        .child(
-            div()
-                .absolute()
-                .inset_0()
+        .object_fit(ObjectFit::Cover)
+        .render_to_bounds()
+        .with_fallback(move || {
+            center()
+                .size(px(32.))
                 .rounded(radius)
-                .border_1()
-                .border_color(border_color),
-        )
+                .bg(background)
+                .child(
+                    svg()
+                        .path(placeholder_icon.clone())
+                        .size(px(16.))
+                        .text_color(ink),
+                )
+                .into_any_element()
+        })
+        .into_any_element()
+}
+
+pub(super) fn placeholder(c: &ThemeColors, icon: &'static str) -> AnyElement {
+    center()
+        .size(px(32.))
+        .flex_none()
+        .child(crate::ui::components::icon::themed_icon(
+            icon,
+            17.,
+            c.text_secondary,
+        ))
         .into_any_element()
 }

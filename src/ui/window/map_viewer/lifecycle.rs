@@ -12,7 +12,7 @@ use super::players::cached_item_catalog_snapshot;
 use super::prelude::*;
 use super::render_support::{
     default_backend, default_gpu_backend, gpu_status_text, probe_blocking_pool,
-    request_system_memory_refresh, tile_cache_memory_limit, ui_tile_memory_budget_bytes,
+    request_system_memory_refresh, tile_manifest_capacity, ui_tile_memory_budget_bytes,
     visible_batch_size,
 };
 use super::tile_cache::decoded_tile_byte_len;
@@ -168,33 +168,11 @@ impl View {
         self.pending_viewport_refresh = true;
     }
 
-    pub(super) fn prepare_viewport_images_for_zoom(&mut self, _cx: &mut Context<Self>) -> bool {
-        if !VIEWPORT_COMPOSITE_ENABLED {
-            return false;
-        }
-        self.viewport_zoom_transition = true;
-        // Invalidate the old request before the debounce window can deliver a
-        // stale tile. Its event is dropped instead of being painted at the new
-        // zoom level; the previous frame remains visible until replacement.
-        self.viewport_composite_signature = None;
-        self.pending_viewport_refresh = true;
-        true
-    }
-
     pub(super) fn viewport_recently_interacted(&self) -> bool {
         self.last_viewport_interaction
             .is_some_and(|last_interaction| {
                 last_interaction.elapsed() < VIEWPORT_INTERACTION_IDLE_DELAY
             })
-    }
-
-    fn delay_image_drop(&mut self, image: Arc<RenderImage>, cx: &mut Context<Self>) {
-        let was_empty = self.pending_image_evictions.is_empty();
-        self.pending_image_evictions
-            .push((Instant::now() + DRAG_RENDER_IMAGE_EVICTION_DELAY, image));
-        if was_empty {
-            self.schedule_image_evictions(cx);
-        }
     }
 
     fn schedule_image_evictions(&mut self, cx: &mut Context<Self>) {
@@ -293,8 +271,8 @@ impl View {
         }
     }
 
-    pub fn new(init: Init, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let world_path = PathBuf::from(init.world_path.as_ref());
+    pub(super) fn new(init: Init, studio: WeakEntity<super::studio::Studio>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let world_path = init.world_path;
         let window_size = window.viewport_size();
         let viewport = MapViewport::new(window_size);
         let input_fields = InputFields::new(window, cx);
@@ -357,11 +335,12 @@ impl View {
             cx,
             u32::from(obj_defaults.longest_side_blocks),
         );
-        let player_item_catalog_root = PathBuf::from(init.version.path.as_ref());
-        let cached_player_item_catalog = cached_item_catalog_snapshot(&player_item_catalog_root);
+        let cached_player_item_catalog = init.version.as_ref().and_then(|v| {
+            cached_item_catalog_snapshot(Path::new(v.path.as_ref()))
+        });
         let player_item_catalog_loaded = cached_player_item_catalog.is_some();
         let player_item_catalog =
-            cached_player_item_catalog.unwrap_or_else(|| Arc::new(Vec::new()));
+            cached_player_item_catalog.unwrap_or_default();
         let mut subscriptions = vec![cx.observe_window_bounds(window, |this, window, cx| {
             if this.update_viewport_size(window) {
                 this.invalidate_overlay_queries();
@@ -372,7 +351,8 @@ impl View {
             }
         })];
         subscriptions.push(cx.observe_global_in::<I18n>(window, |this, window, cx| {
-            let title = t!("MapViewer.window_title", name = &this.asset.display_name);
+            if !this.document_active {return;}
+            let title = t!("MapViewer.window_title", name = &this.world_name);
             window.set_title(title.as_ref());
             cx.notify();
         }));
@@ -452,7 +432,9 @@ impl View {
         let mut this = Self {
             owner_window: window.window_handle(),
             version: init.version,
-            asset: init.asset,
+            world_name: init.world_name,
+            studio,
+            document_active: true,
             world_path,
             mode: viewer_mode(init.initial_mode),
             dimension: Dimension::Overworld,
@@ -561,6 +543,7 @@ impl View {
             last_memory_snapshot_record: None,
             pending_image_evictions: Vec::new(),
             image_eviction_generation: 0,
+            visible_tile_order: VisibleTileOrder::default(),
             last_visible_tile_signature: None,
             tile_work_generation: 0,
             viewport_composite_signature: None,
@@ -587,12 +570,7 @@ impl View {
 
     pub(super) fn theme_colors_at(&self, now: Instant, cx: &App) -> ThemeColors {
         let theme = cx.global::<ThemeState>();
-        lerp_theme_colors(
-            &LightColors::theme(),
-            &DarkColors::theme(),
-            theme.factor(now),
-            theme.accent,
-        )
+        theme.colors(now)
     }
 
     pub(super) fn theme_colors(&self, cx: &App) -> ThemeColors {
@@ -605,11 +583,51 @@ impl View {
         self.window_height = window_size.height / px(1.0);
         self.ui_state
             .clamp_sizes(self.window_width, self.window_height);
+        if !self.map_canvas_visible() {
+            self.last_visible_tile_signature = None;
+            return false;
+        }
         self.viewport.set_size(self.center_stage_size(window_size))
     }
 
+    pub(super) fn set_document_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.document_active = active;
+        self.last_visible_tile_signature = None;
+        if !active {
+            self.cancel_pointer_captures("world document changed", cx);
+            // Preserve edits, selection, and per-world history. A suspended
+            // document has no active canvas, in-flight frame or resident tiles.
+            if !self.map_write_busy() && self.pending_paste_task_completion.is_none() {
+                self.render_generation = self.render_generation.saturating_add(1);
+                self.cancel_active_render();
+                Self::drop_render_images(self.tile_manager.clear(), cx);
+                self.drop_pending_image_evictions(cx);
+                self.clear_canvas_tile_snapshot(cx);
+                self.pending_viewport_refresh = false;
+                self.last_synced_tile_layer_snapshot_key = None;
+                self.last_synced_canvas_snapshot_key = None;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn map_canvas_visible(&self) -> bool {
+        if !self.document_active { return false; }
+        match self.ui_state.workspace() {
+            Workspace::Map => true,
+            Workspace::Players => self.player_workspace.center == PlayerWorkspaceCenter::Map
+                && self.players.detail.is_some(),
+            _ => self.import_canvas_stage_active(),
+        }
+    }
+
+    // Never abandon the completion of a write just because its editor is hidden.
+    fn can_defer_tiles(&self) -> bool {
+        !self.map_canvas_visible() && self.pending_paste_task_completion.is_none() && !self.map_write_busy()
+    }
+
     pub(super) fn import_canvas_stage_active(&self) -> bool {
-        self.import_active()
+        self.import_active() && self.import_has_source()
             && self.ui_state.import_workspace_mode == super::state::ImportWorkspaceMode::Placement
             && !(self.ui_state.active_right_panel == MapViewerRightPanel::MapImage
                 && self.installing_to_player())
@@ -624,9 +642,10 @@ impl View {
         center_stage_rect(
             window_size.width / px(1.0),
             window_size.height / px(1.0),
-            self.ui_state.left_panel_open,
+            self.ui_state.player_list_visible(window_size.width / px(1.)),
             self.ui_state.right_panel_open,
             self.ui_state.right_panel_width,
+            self.ui_state.tools_inspector_visible(),
             self.ui_state.bottom_panel_open,
             self.ui_state.bottom_panel_height,
             MIN_CENTER_WIDTH,
@@ -644,9 +663,10 @@ impl View {
         center_stage_rect(
             self.window_width,
             self.window_height,
-            self.ui_state.left_panel_open,
+            self.ui_state.player_list_visible(self.window_width),
             self.ui_state.right_panel_open,
             self.ui_state.right_panel_width,
+            self.ui_state.tools_inspector_visible(),
             self.ui_state.bottom_panel_open,
             self.ui_state.bottom_panel_height,
             MIN_CENTER_WIDTH,
@@ -665,6 +685,7 @@ impl View {
     }
 
     pub(super) fn sync_canvas_snapshot(&mut self, colors: ThemeColors, cx: &mut Context<Self>) {
+        if !self.map_canvas_visible() { return; }
         if !self.viewport_interaction_active() {
             self.flush_interaction_ready_tiles(colors, cx);
             self.refresh_viewport_tiles(cx);
@@ -1401,12 +1422,14 @@ impl View {
                 match result {
                     Ok(session) => {
                         this.render_session = Some(Arc::new(session));
-                        this.status = if this.metadata_loading {
-                            t!("MapViewer.world3d.lifecycle.session_ready_verifying_cache")
-                        } else {
-                            t!("MapViewer.world3d.lifecycle.session_ready_loading_viewport")
-                        };
-                        this.clear_visible_error();
+                        if this.ui_state.workspace() == Workspace::Map {
+                            this.status = if this.metadata_loading {
+                                t!("MapViewer.world3d.lifecycle.session_ready_verifying_cache")
+                            } else {
+                                t!("MapViewer.world3d.lifecycle.session_ready_loading_viewport")
+                            };
+                            this.clear_visible_error();
+                        }
                         tracing::debug!(generation, "map_viewer session_open_ok");
                         this.ensure_visible_tiles(cx);
                         this.refresh_metadata_views(cx);
@@ -1534,179 +1557,6 @@ impl View {
         self.reload_metadata(Some(affected_tiles), cx);
     }
 
-    pub(super) fn schedule_chunk_patch_refresh(
-        &mut self,
-        requests: Vec<ChunkPatchRefreshPlan>,
-        tile_priority: TilePriority,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(render_session) = self.render_session.clone() else {
-            let fallback_tiles = requests
-                .iter()
-                .map(|request| request.coord)
-                .collect::<Vec<_>>();
-            self.tile_manager
-                .force_refresh_tiles(&fallback_tiles, tile_priority);
-            return;
-        };
-        if requests.is_empty() {
-            return;
-        }
-        if !self.has_render_batch_capacity() {
-            let fallback_tiles = requests
-                .iter()
-                .map(|request| request.coord)
-                .collect::<Vec<_>>();
-            Self::drop_render_images(
-                self.tile_manager
-                    .force_refresh_tiles(&fallback_tiles, tile_priority),
-                cx,
-            );
-            self.last_visible_tile_signature = None;
-            self.pending_viewport_refresh = true;
-            self.schedule_next_tile_batch(cx);
-            return;
-        }
-        let request_id = self.request_id.saturating_add(1);
-        self.request_id = request_id;
-        let render_generation = self.render_generation;
-        let mode = self.current_render_mode();
-        let layout = self.render_texture_layout;
-        let cpu_budget = self.cpu_budget;
-        let render_backend = self.render_backend;
-        let render_gpu_backend = self.render_gpu_backend;
-        let requested_tiles = requests
-            .iter()
-            .map(|request| request.coord)
-            .collect::<Vec<_>>();
-        let total_chunks = requests
-            .iter()
-            .map(|request| request.chunks.len())
-            .sum::<usize>();
-        let render_cancel = RenderCancelFlag::new();
-        let render_cancel_for_task = render_cancel.clone();
-        self.track_render_request(
-            request_id,
-            render_cancel,
-            &requested_tiles,
-            self.viewport.center_tile(self.active_layout),
-        );
-        self.pending_viewport_refresh = false;
-        self.status = t!(
-            "MapViewer.world3d.lifecycle.partial_refresh_started",
-            tile_count = requests.len(),
-            chunk_count = total_chunks
-        );
-        cx.notify();
-        let requested_tiles_for_finish = requested_tiles.clone();
-
-        cx.spawn(async move |handle, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let mut results = Vec::new();
-                    let mut failed_tiles = BTreeSet::new();
-                    let mut cancelled = false;
-                    for plan in requests {
-                        if render_cancel_for_task.is_cancelled() {
-                            render_cancel_for_task.cancel();
-                            cancelled = true;
-                            break;
-                        }
-                        let coord = plan.coord;
-                        let request = ChunkPatchRenderRequest {
-                            render_session: render_session.clone(),
-                            mode,
-                            layout,
-                            tile_coord: coord,
-                            chunks: plan.chunks,
-                            base_tile: plan.base_tile,
-                            cpu_budget,
-                            render_backend,
-                            render_gpu_backend,
-                            render_cancel: render_cancel_for_task.clone(),
-                        };
-                        match render_chunk_patches(request) {
-                            Ok(result) => {
-                                results.push(result);
-                            }
-                            Err(error) => {
-                                if render_cancel_for_task.is_cancelled() {
-                                    cancelled = true;
-                                    break;
-                                }
-                                tracing::debug!(
-                                    tile = ?coord,
-                                    %error,
-                                    "map_viewer chunk_patch_refresh_failed"
-                                );
-                                failed_tiles.insert(coord);
-                            }
-                        }
-                    }
-                    (results, failed_tiles, cancelled)
-                })
-                .await;
-
-            let Some(view) = handle.upgrade() else {
-                return Ok(());
-            };
-            view.update(cx, move |this, cx| {
-                if !this.render_request_is_current(request_id, render_generation, "chunk_patch") {
-                    return;
-                }
-                this.finish_render_request(request_id, &requested_tiles_for_finish);
-                let colors = this.theme_colors(cx);
-                let (results, failed_tiles, cancelled) = result;
-                if cancelled {
-                    this.status = t!("MapViewer.world3d.lifecycle.partial_refresh_cancelled");
-                    this.schedule_next_tile_batch(cx);
-                    cx.notify();
-                    return;
-                }
-                let fallback_count = failed_tiles.len();
-                let mut changed_tiles = Vec::with_capacity(results.len());
-                let mut refreshed_chunks = 0usize;
-                for result in results {
-                    refreshed_chunks =
-                        refreshed_chunks.saturating_add(result.refreshed_chunks.len());
-                    this.diagnostics.add(result.diagnostics);
-                    this.render_stats = result.stats;
-                    Self::drop_render_image(
-                        this.tile_manager.mark_loaded(result.coord, result.tile),
-                        cx,
-                    );
-                    this.available_tiles.insert(result.coord);
-                    changed_tiles.push(result.coord);
-                }
-                if !failed_tiles.is_empty() {
-                    let fallback_tiles = failed_tiles.into_iter().collect::<Vec<_>>();
-                    Self::drop_render_images(
-                        this.tile_manager
-                            .force_refresh_tiles(&fallback_tiles, tile_priority),
-                        cx,
-                    );
-                    this.last_visible_tile_signature = None;
-                    this.pending_viewport_refresh = true;
-                }
-                this.partial_refreshed_chunks = this
-                    .partial_refreshed_chunks
-                    .saturating_add(refreshed_chunks);
-                if !changed_tiles.is_empty() {
-                    this.refresh_canvas_tiles_if_changed(&changed_tiles, colors, cx);
-                }
-                this.finish_paste_preview_tile_refresh(cx);
-                this.status = t!(
-                    "MapViewer.world3d.lifecycle.partial_refresh_done",
-                    chunk_count = refreshed_chunks,
-                    fallback_count = fallback_count
-                );
-                this.schedule_next_tile_batch(cx);
-                cx.notify();
-            })?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .detach();
-    }
     pub(super) fn refresh_metadata(&mut self, cx: &mut Context<Self>) {
         self.reload_metadata(None, cx);
     }
@@ -1813,20 +1663,22 @@ impl View {
                         }
                         this.tile_occupancy_index = Some(result.index);
                         this.metadata_index_ready = true;
-                        this.status = t!(
-                            "MapViewer.world3d.lifecycle.occupancy_index_ready",
-                            tile_count = tile_count,
-                            chunk_count = chunk_count,
-                            source = match result.source {
-                                bedrock_map_render::cache::occupancy::LoadSource::DiskCache => {
-                                    t!("MapViewer.world3d.lifecycle.load_source_disk_cache")
+                        if this.ui_state.workspace() == Workspace::Map {
+                            this.status = t!(
+                                "MapViewer.world3d.lifecycle.occupancy_index_ready",
+                                tile_count = tile_count,
+                                chunk_count = chunk_count,
+                                source = match result.source {
+                                    bedrock_map_render::cache::occupancy::LoadSource::DiskCache => {
+                                        t!("MapViewer.world3d.lifecycle.load_source_disk_cache")
+                                    }
+                                    bedrock_map_render::cache::occupancy::LoadSource::KeySpaceScan => {
+                                        t!("MapViewer.world3d.lifecycle.load_source_keyspace_scan")
+                                    }
                                 }
-                                bedrock_map_render::cache::occupancy::LoadSource::KeySpaceScan => {
-                                    t!("MapViewer.world3d.lifecycle.load_source_keyspace_scan")
-                                }
-                            }
-                        );
-                        this.clear_visible_error();
+                            );
+                            this.clear_visible_error();
+                        }
                         tracing::debug!(
                             generation,
                             tile_count,
@@ -1843,10 +1695,14 @@ impl View {
                     }
                 }
                 this.last_visible_tile_signature = None;
-                this.ensure_visible_tiles(cx);
-                this.refresh_metadata_views(cx);
-                let colors = this.theme_colors(cx);
-                this.sync_canvas_snapshot(colors, cx);
+                // A late LevelDB scan may complete in a different document.
+                // Keep the index, but never repaint a hidden map over that document.
+                if !this.can_defer_tiles() {
+                    this.ensure_visible_tiles(cx);
+                    this.refresh_metadata_views(cx);
+                    let colors = this.theme_colors(cx);
+                    this.sync_canvas_snapshot(colors, cx);
+                }
                 cx.notify();
             })?;
             Ok::<(), anyhow::Error>(())
@@ -1855,7 +1711,7 @@ impl View {
     }
 
     fn refresh_metadata_views(&mut self, cx: &mut Context<Self>) {
-        if self.render_session.is_none() || self.metadata_loading {
+        if self.can_defer_tiles() || self.render_session.is_none() || self.metadata_loading {
             return;
         }
         self.refresh_professional_render_caches(cx);
@@ -1882,6 +1738,11 @@ impl View {
     }
 
     pub(super) fn ensure_visible_tiles(&mut self, cx: &mut Context<Self>) {
+        if self.can_defer_tiles() {
+            self.pending_viewport_refresh = false;
+            self.last_visible_tile_signature = None;
+            return;
+        }
         self.last_viewport_tile_sync = Some(Instant::now());
         if self.render_session.is_none() {
             if !self.session_loading {
@@ -1903,17 +1764,17 @@ impl View {
         }
 
         let tiles = self.tile_work();
-        if tiles.visible.is_empty() {
+        let Some(visible_bounds) = tiles.visible_bounds else {
             self.status = if self.metadata_loading {
                 t!("MapViewer.world3d.lifecycle.waiting_viewport_size_or_index")
             } else {
                 t!("MapViewer.world3d.lifecycle.no_renderable_tiles_in_viewport")
             };
             return;
-        }
+        };
         let visible_signature = ViewportTileSignature {
-            visible: tiles.visible.clone(),
-            prefetch: tiles.prefetch.clone(),
+            visible_bounds,
+            prefetch_radius: tiles.prefetch_radius,
             retain_filter: tiles.retain_filter,
             center: tiles.center,
             metadata_loading: self.metadata_loading,
@@ -1961,9 +1822,7 @@ impl View {
             return;
         }
         self.last_visible_tile_signature = Some(visible_signature);
-        let visible_tile_set = tiles.visible.iter().copied().collect::<BTreeSet<_>>();
-        self.tile_manager
-            .reconcile_viewport_priorities(&visible_tile_set);
+        self.tile_manager.reconcile_viewport_priorities(visible_bounds);
         let work_limit = visible_work_limit(tiles.mode);
         let mut visible_candidates = tiles
             .visible
@@ -2054,6 +1913,11 @@ impl View {
     }
 
     pub(super) fn schedule_viewport_work_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.can_defer_tiles() {
+            self.pending_viewport_refresh = false;
+            self.last_visible_tile_signature = None;
+            return;
+        }
         if self.viewport_work_refresh_scheduled {
             return;
         }
@@ -2121,14 +1985,8 @@ impl View {
         else {
             return;
         };
-        let visible_tiles = center_first_coords(visible_bounds, center);
-        if visible_tiles.is_empty() {
-            return;
-        }
-
-        let visible_tile_set = visible_tiles.iter().copied().collect::<BTreeSet<_>>();
-        self.tile_manager
-            .reconcile_viewport_priorities(&visible_tile_set);
+        let visible_tiles = self.visible_tile_order.for_view(Some(visible_bounds), center);
+        self.tile_manager.reconcile_viewport_priorities(visible_bounds);
 
         let work_limit = visible_work_limit(TileWorkMode::Dragging);
         let mut visible_candidates = visible_tiles
@@ -2155,9 +2013,8 @@ impl View {
             self.schedule_viewport_work_refresh(cx);
         }
         if !self.has_render_batch_capacity() && self.tile_manager.has_visible_work() {
-            let active_bounds = tile_bounds_from_coords(&visible_tiles).unwrap_or(visible_bounds);
             let cancelled_batches =
-                self.cancel_stale_render_batches(Some(active_bounds), None, center);
+                self.cancel_stale_render_batches(Some(visible_bounds), None, center);
             if cancelled_batches > 0 {
                 self.pending_viewport_refresh = true;
             }
@@ -2165,7 +2022,7 @@ impl View {
         self.schedule_next_tile_batch(cx);
     }
 
-    fn has_current_viewport_work(&self) -> bool {
+    fn has_current_viewport_work(&mut self) -> bool {
         let visible_tiles = self.visible_coords();
         self.tile_manager.has_queued_work_for_tiles(&visible_tiles)
             || has_unregistered_visible_tile_work(
@@ -2215,7 +2072,7 @@ impl View {
         retain_filter: Option<RetainedTileFilter>,
         cx: &mut Context<Self>,
     ) {
-        let capacity = tile_cache_memory_limit(self.cpu_budget).max(
+        let capacity = tile_manifest_capacity(self.cpu_budget).max(
             retain_filter
                 .map(RetainedTileFilter::maximum_tile_count)
                 .unwrap_or(0),
@@ -2672,6 +2529,11 @@ impl View {
     }
 
     pub(super) fn schedule_next_tile_batch(&mut self, cx: &mut Context<Self>) {
+        if self.can_defer_tiles() {
+            self.pending_viewport_refresh = false;
+            self.last_visible_tile_signature = None;
+            return;
+        }
         let viewport_dragging = self.viewport_drag_active();
         let viewport_interacting = self.viewport_interaction_active();
         if self.right_selection_drag.is_some() {
@@ -2695,7 +2557,7 @@ impl View {
             return;
         }
         let tiles = self.tile_work();
-        let visible_tiles = tiles.visible.clone();
+        let visible_tiles = tiles.visible;
         let center_tile = tiles.center;
         let paint_resource_failure = take_sustained_paint_resource_failure();
         if paint_resource_failure {
@@ -2717,25 +2579,13 @@ impl View {
             cx.notify();
             return;
         }
-        let visible_ready_count = visible_tiles
-            .iter()
-            .filter(|coord| {
-                self.tile_manager.entries.get(coord).is_some_and(|entry| {
-                    matches!(entry.state, TileLoadState::Loaded | TileLoadState::Invalid)
-                })
-            })
-            .count();
-        let visible_reveal_incomplete =
-            !visible_tiles.is_empty() && visible_ready_count < visible_tiles.len();
-        let quick_reveal_initial_load = visible_reveal_incomplete && !viewport_interacting;
-        let has_batch_capacity = if quick_reveal_initial_load {
-            self.has_render_batch_capacity()
-        } else {
-            self.has_render_batch_capacity()
-        };
-        if !has_batch_capacity {
+        if !self.has_render_batch_capacity() {
             return;
         }
+        let visible_reveal_incomplete = visible_tiles.iter().any(|&coord| {
+            !super::view::visible_tile_frontend_ready(&self.tile_manager, coord)
+        });
+        let quick_reveal_initial_load = visible_reveal_incomplete && !viewport_interacting;
         let batch_size = visible_batch_size(
             interactive_tile_batch_size(self.cpu_budget),
             visible_tiles.len(),
@@ -2746,7 +2596,7 @@ impl View {
             && prefetch_radius() > 0
             && !self.pending_viewport_refresh
             && !visible_reveal_incomplete;
-        let visible_bounds = tile_bounds_from_coords(&visible_tiles);
+        let visible_bounds = tiles.visible_bounds;
         let visible_candidate_tiles = self.tile_manager.queued_visible_coords_in_order(
             &visible_tiles,
             &self.active_render_tiles,
@@ -2870,20 +2720,17 @@ impl View {
             RenderCachePolicy::Use
         };
         if requested_tiles.is_empty() {
-            if self.tile_manager.queued_count() == 0
-                && self.tile_manager.loading_count() == 0
-                && self.tile_manager.empty_count() == 0
-            {
+            // Known empty tiles are complete. They must not keep a sparse
+            // world in bypass mode after a manual rebuild.
+            if self.tile_manager.queued_count() == 0 && self.tile_manager.loading_count() == 0
+                && !visible_reveal_incomplete {
                 self.bypass_cache_active = false;
             }
-            let visible_loaded = visible_tiles
-                .iter()
-                .filter(|coord| {
-                    self.tile_manager.entries.get(coord).is_some_and(|entry| {
-                        matches!(entry.state, TileLoadState::Loaded | TileLoadState::Invalid)
-                    })
-                })
-                .count();
+            let visible_loaded = if visible_reveal_incomplete {
+                visible_tiles.iter().filter(|&&coord| {
+                    super::view::visible_tile_frontend_ready(&self.tile_manager, coord)
+                }).count()
+            } else { visible_tiles.len() };
             self.status = if visible_tiles.is_empty() {
                 t!("MapViewer.world3d.lifecycle.no_renderable_tiles_in_viewport")
             } else if visible_loaded == visible_tiles.len() {

@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use anyhow::{Context as _, Result};
 
 const PORTABLE_MARKER: &str = "BMCBL.portable";
+const MANUAL_MIGRATION: &str = "BMCBL.migrate-to-user";
 const LEGACY_VERSIONS: &str = "legacy-versions.json";
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -30,6 +31,28 @@ pub(crate) fn initialize() -> Result<Option<StorageMigration>> {
     let legacy = executable_dir.join("BMCBL");
     let portable_marker = executable_dir.join(PORTABLE_MARKER);
     if portable_marker.is_file() {
+        // Explicitly armed portable migration does not change the live root.
+        // Only at startup, and only for the exact same source/target, may it
+        // pass through the existing pre-service confirmation.
+        if let Ok(standard) = standard_dir() {
+            let intent = executable_dir.join(MANUAL_MIGRATION);
+            if manual_intent_matches(&intent, &legacy, &standard) {
+                if portable_record_matches(&legacy, &standard) {
+                    let _ = DATA_DIR.set(standard);
+                    return Ok(None);
+                }
+                if safe_manual_paths(&legacy, &standard).is_ok() {
+                    let _ = DATA_DIR.set(legacy.clone());
+                    return Ok(Some(StorageMigration {
+                        source: legacy,
+                        destination: standard,
+                        uses_existing_destination: false,
+                        portable_marker,
+                        manual_intent: Some(intent),
+                    }));
+                }
+            }
+        }
         let _ = DATA_DIR.set(legacy);
         return Ok(None);
     }
@@ -66,6 +89,7 @@ pub(crate) struct StorageMigration {
     pub(crate) destination: PathBuf,
     pub(crate) uses_existing_destination: bool,
     portable_marker: PathBuf,
+    manual_intent: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,10 +125,19 @@ impl StorageMigration {
             destination,
             uses_existing_destination,
             portable_marker,
+            manual_intent: None,
         }
     }
 
     pub(crate) fn migrate(&self, progress: impl FnMut(MigrationProgress)) -> Result<()> {
+        if let Some(intent) = self.manual_intent.as_ref() {
+            anyhow::ensure!(
+                manual_intent_matches(intent, &self.source, &self.destination),
+                "迁移预约已取消或数据路径已改变"
+            );
+            safe_manual_paths(&self.source, &self.destination)?;
+            return migrate_impl(&self.source, &self.destination, false, true, progress);
+        }
         migrate(
             &self.source,
             &self.destination,
@@ -114,6 +147,13 @@ impl StorageMigration {
     }
 
     pub(crate) fn keep_portable(&self) -> Result<()> {
+        if let Some(intent) = self.manual_intent.as_ref() {
+            // Only clear our own scheduling marker. Never remove either data directory.
+            if manual_intent_matches(intent, &self.source, &self.destination) {
+                fs::remove_file(intent).context("无法取消迁移预约")?;
+            }
+            return Ok(());
+        }
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -131,10 +171,173 @@ impl StorageMigration {
     }
 }
 
+/// A read-only plan for the current process. Enabling it only creates a
+/// marker beside the executable; the next process re-checks the plan.
+#[derive(Clone)]
+pub(crate) struct ManualMigration {
+    pub(crate) source: PathBuf,
+    pub(crate) destination: PathBuf,
+    pub(crate) pending: bool,
+    intent: PathBuf,
+}
+
+impl ManualMigration {
+    pub(crate) fn for_current_process() -> Result<Self> {
+        let executable_dir = super::exe_dir();
+        let source = executable_dir.join("BMCBL");
+        let destination = standard_dir()?;
+        anyhow::ensure!(
+            DATA_DIR.get() == Some(&source) && plain_file(&executable_dir.join(PORTABLE_MARKER)),
+            "当前未使用便携数据目录"
+        );
+        let intent = executable_dir.join(MANUAL_MIGRATION);
+        let pending = manual_intent_matches(&intent, &source, &destination);
+        if !pending {
+            safe_manual_paths(&source, &destination)?;
+        }
+        Ok(Self {
+            source,
+            destination,
+            pending,
+            intent,
+        })
+    }
+
+    pub(crate) fn schedule(&self) -> Result<()> {
+        let plan = Self::for_current_process()?;
+        anyhow::ensure!(
+            self.source == plan.source
+                && self.destination == plan.destination
+                && self.intent == plan.intent,
+            "迁移路径已改变"
+        );
+        if plan.pending {
+            return Ok(());
+        }
+        safe_manual_paths(&self.source, &self.destination)?;
+        let payload = serde_json::to_vec(&manual_identity(&self.source, &self.destination)?)?;
+        let parent = self.intent.parent().context("缺少程序目录")?;
+        let mut flag = tempfile::NamedTempFile::new_in(parent)?;
+        std::io::Write::write_all(&mut flag, &payload)?;
+        flag.as_file().sync_all()?;
+        flag.persist_noclobber(&self.intent)
+            .context("未写入迁移预约文件")?;
+        Ok(())
+    }
+
+    pub(crate) fn cancel(&self) -> Result<()> {
+        let plan = Self::for_current_process()?;
+        anyhow::ensure!(
+            plan.pending
+                && self.source == plan.source
+                && self.destination == plan.destination
+                && self.intent == plan.intent,
+            "没有匹配的迁移预约"
+        );
+        fs::remove_file(&self.intent).context("无法取消迁移预约")
+    }
+}
+
+fn plain_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !is_reparse_point(&meta))
+}
+
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+}
+
+fn read_small_file(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    if !plain_file(path) {
+        return None;
+    }
+    let mut value = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(256 * 1024)
+        .read_to_end(&mut value)
+        .ok()?;
+    Some(value)
+}
+
+fn manual_identity(source: &Path, destination: &Path) -> Result<(PathBuf, PathBuf)> {
+    fn named_directory(path: &Path) -> Result<PathBuf> {
+        // Canonicalize the parent, not the leaf: the target is allowed not to
+        // exist, and removing an already-migrated portable tree must not
+        // accidentally switch a completed setup back into portable mode.
+        let parent = fs::canonicalize(path.parent().context("缺少数据目录的父目录")?)?;
+        Ok(parent.join(path.file_name().context("缺少数据目录名称")?))
+    }
+    Ok((named_directory(source)?, named_directory(destination)?))
+}
+
+fn manual_intent_matches(marker: &Path, source: &Path, destination: &Path) -> bool {
+    let Ok(expected) = manual_identity(source, destination) else {
+        return false;
+    };
+    read_small_file(marker)
+        .and_then(|bytes| serde_json::from_slice::<(PathBuf, PathBuf)>(&bytes).ok())
+        .is_some_and(|record| record == expected)
+}
+
+fn portable_record_matches(source: &Path, destination: &Path) -> bool {
+    fs::symlink_metadata(destination).is_ok_and(|meta| meta.is_dir() && !is_reparse_point(&meta))
+        && read_small_file(&destination.join(LEGACY_VERSIONS))
+            .and_then(|bytes| serde_json::from_slice::<PathBuf>(&bytes).ok())
+            .is_some_and(|versions| versions == source.join("versions"))
+}
+
+fn safe_manual_paths(source: &Path, destination: &Path) -> Result<()> {
+    let opened_source = fs::symlink_metadata(source)?;
+    anyhow::ensure!(
+        opened_source.is_dir() && !is_reparse_point(&opened_source) && has_legacy_data(source),
+        "未找到可迁移的便携数据"
+    );
+    let (canonical_source, candidate) = manual_identity(source, destination)?;
+    fn path_begins_with_case_insensitive(path: &Path, prefix: &Path) -> bool {
+        let mut path = path.components();
+        prefix.components().all(|part| {
+            path.next()
+                .is_some_and(|check| check.as_os_str().eq_ignore_ascii_case(part.as_os_str()))
+        })
+    }
+    anyhow::ensure!(
+        !path_begins_with_case_insensitive(&candidate, &canonical_source)
+            && !path_begins_with_case_insensitive(&canonical_source, &candidate),
+        "原位置与目标相同或互相包含"
+    );
+    match fs::symlink_metadata(destination) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                meta.is_dir() && !is_reparse_point(&meta),
+                "目标目录不是普通目录"
+            );
+            anyhow::ensure!(
+                fs::read_dir(destination)?.next().is_none(),
+                "目标目录已有文件；手动迁移不会使用或覆盖现有数据"
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("无法验证迁移目标"),
+    }
+    Ok(())
+}
+
 fn migrate(
     legacy: &Path,
     standard: &Path,
     use_existing: bool,
+    progress: impl FnMut(MigrationProgress),
+) -> Result<()> {
+    migrate_impl(legacy, standard, use_existing, false, progress)
+}
+
+fn migrate_impl(
+    legacy: &Path,
+    standard: &Path,
+    use_existing: bool,
+    strict_target: bool,
     mut progress: impl FnMut(MigrationProgress),
 ) -> Result<()> {
     let roots = serde_json::to_vec(&legacy.join("versions"))?;
@@ -156,6 +359,11 @@ fn migrate(
     copy_migration_data(legacy, staging.path(), &mut progress)?;
     progress(MigrationProgress::Finishing);
     fs::write(staging.path().join(LEGACY_VERSIONS), roots)?;
+    if strict_target {
+        // Long copies leave time for another process to initialize the target.
+        // The manual path must not merge into such a destination.
+        safe_manual_paths(legacy, standard)?;
+    }
     if standard.exists() {
         commit_into_existing(staging.path(), standard)
     } else {
@@ -242,10 +450,8 @@ fn collect_copy_entries(
     target: PathBuf,
     plan: &mut Vec<(PathBuf, PathBuf, Option<u64>)>,
 ) -> io::Result<()> {
-    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-
     let metadata = fs::symlink_metadata(source)?;
-    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+    if is_reparse_point(&metadata) {
         return Err(io::Error::other(format!(
             "迁移目录包含链接：{}",
             source.display()
@@ -276,6 +482,42 @@ pub(crate) fn legacy_versions() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_plan_rejects_nested_and_initialized_destinations() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("portable");
+        fs::create_dir_all(source.join("versions/instance")).unwrap();
+        let valid = temporary.path().join("user");
+        assert!(safe_manual_paths(&source, &valid).is_ok());
+        assert!(safe_manual_paths(&source, &source.join("user")).is_err());
+        fs::create_dir(&valid).unwrap();
+        assert!(safe_manual_paths(&source, &valid).is_ok());
+        fs::write(valid.join("existing.txt"), b"unchanged").unwrap();
+        assert!(safe_manual_paths(&source, &valid).is_err());
+        assert_eq!(fs::read(valid.join("existing.txt")).unwrap(), b"unchanged");
+    }
+
+    #[test]
+    fn manual_marker_does_not_accept_a_different_destination() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("portable");
+        let destination = temporary.path().join("user");
+        let marker = temporary.path().join(MANUAL_MIGRATION);
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            &marker,
+            serde_json::to_vec(&manual_identity(&source, &destination).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(manual_intent_matches(&marker, &source, &destination));
+        assert!(!manual_intent_matches(
+            &marker,
+            &source,
+            &temporary.path().join("other")
+        ));
+        assert!(!portable_record_matches(&source, &destination));
+    }
 
     #[test]
     fn migration_keeps_instances_and_copies_backup() {

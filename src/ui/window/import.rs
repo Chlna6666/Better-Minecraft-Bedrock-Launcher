@@ -1,4 +1,6 @@
 mod compatibility;
+mod version_package;
+pub(crate) use version_package::{PackageSheet, open_version_package_sheet, open_version_package_sheet_with_paths};
 pub mod view;
 
 use std::cell::RefCell;
@@ -23,6 +25,7 @@ pub struct ImportWindowTarget {
     pub instance_name: Option<SharedString>,
     pub game_version: Option<SharedString>,
     pub user_id: Option<SharedString>,
+    pub(crate) player_label: Option<SharedString>,
     pub lock_version: bool,
 }
 
@@ -32,32 +35,41 @@ impl ImportWindowTarget {
         instance_name: SharedString,
         game_version: SharedString,
         user_id: Option<SharedString>,
+        player_label: Option<SharedString>,
     ) -> Self {
         Self {
             version_folder: Some(version_folder),
             instance_name: Some(instance_name),
             game_version: Some(game_version),
             user_id,
+            player_label,
             lock_version: true,
         }
     }
 }
 
-pub fn pick_and_open_import_window(
+#[derive(Clone, Copy)]
+pub(crate) struct AssetImportPicker {
+    pub filter_name: &'static str,
+    pub extensions: &'static [&'static str],
+}
+
+pub(super) fn file_drop_surface(colors: &ThemeColors, id: &'static str, height: Pixels) -> Stateful<Div> {
+    crate::ui::components::button::command(colors, id, false)
+        .w_full().h(height).border_1().border_dashed().border_color(colors.border)
+        .rounded(px(16.)).bg(colors.surface)
+}
+
+pub(crate) fn open_import_picker_sheet(
     window: &mut Window,
-    filter_name: &str,
-    extensions: &[&str],
+    filter_name: &'static str,
+    extensions: &'static [&'static str],
     target: ImportWindowTarget,
     cx: &mut App,
 ) {
-    let file_paths = crate::utils::file_picker::pick_file_paths(window, filter_name, extensions)
-        .into_iter()
-        .map(PathBuf::from)
-        .collect::<Vec<_>>();
-    if file_paths.is_empty() {
-        return;
-    }
-    open_import_overlay_batch(file_paths, target, window, cx);
+    crate::ui::state::import::show_import_picker_sheet(
+        AssetImportPicker { filter_name, extensions }, target, window, cx,
+    );
 }
 
 pub fn open_dropped_import(
@@ -139,32 +151,41 @@ pub fn open_import_overlay_batch(
 
 /// Renders the active import modal only in its owning window.
 /// Import content remains owned by its existing Entity while the shared shell handles dismissal.
+const IMPORT_SHEET_WIDTH_PX: f32 = 530.;
+
 pub fn render_import_overlay(
     colors: &ThemeColors,
     window: &Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
-    let entry = cx
-        .try_global::<crate::ui::state::import::ImportOverlayState>()?
-        .active
-        .as_ref()
-        .filter(|entry| entry.owner_window_id == window.window_handle().window_id().as_u64())
-        .cloned()?;
+    let owner = window.window_handle().window_id().as_u64();
+    let state = cx.try_global::<crate::ui::state::import::ImportOverlayState>()?;
+    let (body, handle, active_view) = if let Some(entry) = state.version.as_ref().filter(|entry| entry.owner_window_id == owner) {
+        (entry.view.clone().into_any_element(), entry.dismiss.clone(), None)
+    } else {
+        let entry = state.active.as_ref().filter(|entry| entry.owner_window_id == owner)?;
+        (entry.view.clone().into_any_element(), entry.dismiss.clone(), Some(entry.view.downgrade()))
+    };
     let dismiss = Rc::new(crate::ui::state::import::clear_import_overlay);
-    let surface = modal::surface(
-        colors.settings_panel_bg,
-        colors.border,
-        px(900.0),
-        px(560.0),
-        px(crate::ui::theme::tokens::radius::XL),
-    )
-    .shadow_lg()
-    .child(entry.view);
+    let surface = div()
+        .size_full()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .rounded_l(px(22.))
+        .bg(colors.paper)
+        .overflow_hidden()
+        .child(body);
     Some(modal::dismissible_layer(
         surface,
         colors.backdrop,
         dismiss,
-        modal::DismissOptions::default().with_handle(entry.dismiss),
+        modal::DismissOptions::default()
+            .right_sheet(px(IMPORT_SHEET_WIDTH_PX))
+            .guard_sheet_scrim(move |cx| {
+                active_view.as_ref().and_then(|view| view.upgrade())
+                    .is_none_or(|view| !view.read(cx).conflict_dialog_visible())
+            })
+            .with_handle(handle),
     ))
 }
 
@@ -232,7 +253,7 @@ fn has_supported_extension(path: &Path, extensions: &[&str]) -> bool {
 
 fn options(cx: &mut App) -> WindowOptions {
     let mut options = WindowOptions::default();
-    let initial_size = size(px(980.), px(720.));
+    let initial_size = size(px(640.), px(540.));
     options.window_bounds = Some(WindowBounds::centered(initial_size, cx));
     options.window_min_size = Some(size(px(600.), px(460.)));
     options.is_resizable = true;

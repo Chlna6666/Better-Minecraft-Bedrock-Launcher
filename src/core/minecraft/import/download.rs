@@ -28,7 +28,8 @@ fn select_target(
             }
             let source = GamePackageSource::catalog(&remote.package_id, remote.is_gdk).ok()?;
             // The public release label can omit the build: 26.65 ships as 1.26.6501.0.
-            let packaged_version = source.gdk_version()
+            let packaged_version = source
+                .gdk_version()
                 .and_then(|version| Version::installed(&version, ""));
             let version = packaged_version.or_else(|| Version::installed(&remote.version, ""))?;
             let matches_last_release = packaged_version.is_none()
@@ -59,6 +60,8 @@ mod tests {
     #[test]
     fn prefers_the_saved_build_even_when_the_catalog_label_omits_it() {
         let gdk = |version: &str, package_version: &str| RemoteMinecraftVersion {
+            date: None,
+            package_version: None,
             version: version.to_owned(),
             package_id: format!("https://example.com/Minecraft_{package_version}_x64.msixvc"),
             version_type: 0,

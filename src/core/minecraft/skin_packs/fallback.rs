@@ -1,10 +1,9 @@
 use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tracing::warn;
 
-use super::McSkinPackSkinInfo;
-use crate::core::minecraft::skin_pack_preview::{generate, skin_texture_dimensions};
+use super::{McSkinPackSkinInfo, preview_info};
+use crate::core::minecraft::skin_pack_preview::skin_texture_dimensions;
 
 const SKIN_MIN_TEXTURE_WIDTH: u32 = 64;
 const SKIN_MIN_TEXTURE_HEIGHT: u32 = 32;
@@ -47,23 +46,14 @@ fn skin_texture_paths(folder_path: &Path) -> Vec<PathBuf> {
 }
 
 fn skin_info_from_texture_path(texture_path: &Path) -> McSkinPackSkinInfo {
-    let preview_path = match generate(texture_path) {
-        Ok(path) => Some(path.to_string_lossy().to_string()),
-        Err(error) => {
-            warn!(
-                "generate fallback skin preview failed {}: {error:?}",
-                texture_path.display()
-            );
-            None
-        }
-    };
+    let (preview_path, model_label) = preview_info(Some(texture_path), None);
 
     McSkinPackSkinInfo {
         display_name: display_name_from_texture_path(texture_path),
         localization_name: None,
         full_texture_path: Some(texture_path.to_string_lossy().to_string()),
         preview_path,
-        model_label: model_label_from_texture_path(texture_path),
+        model_label,
         geometry_path: None,
         geometry_identifier: None,
     }
@@ -107,18 +97,6 @@ fn display_name_from_texture_path(path: &Path) -> String {
         })
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "Skin".to_string())
-}
-
-fn model_label_from_texture_path(path: &Path) -> String {
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if stem.contains("alex") || stem.contains("slim") {
-        "Alex".to_string()
-    } else {
-        "Steve".to_string()
-    }
 }
 
 #[cfg(test)]

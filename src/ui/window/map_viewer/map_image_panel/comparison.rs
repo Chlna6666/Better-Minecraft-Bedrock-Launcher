@@ -50,9 +50,6 @@ impl View {
                     .flex_1()
                     .min_h(px(0.0))
                     .min_w(px(0.0))
-                    .p(px(16.0))
-                    .rounded(px(8.0))
-                    .bg(colors.surface)
                     .overflow_hidden()
                     .when_some(inventory_image, |pane, preview| {
                         pane.child(
@@ -204,7 +201,6 @@ impl View {
                             div()
                                 .flex_1()
                                 .min_h(px(0.0))
-                                .p(px(12.0))
                                 .overflow_hidden()
                                 .flex()
                                 .items_start()
@@ -239,7 +235,6 @@ impl View {
                             div()
                                 .flex_1()
                                 .min_h(px(0.0))
-                                .p(px(12.0))
                                 .overflow_hidden()
                                 .flex()
                                 .items_start()

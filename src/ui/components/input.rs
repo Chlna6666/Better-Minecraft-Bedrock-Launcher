@@ -1,7 +1,6 @@
 use crate::ui::state::theme::ThemeState;
-use crate::ui::theme::{DarkColors, LightColors, lerp_theme_colors};
 use gpui::{
-    App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
     GlobalElementId, Hsla, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels,
@@ -120,9 +119,9 @@ impl InputSize {
         match self {
             Self::Small => InputMetrics {
                 height: 28.0,
-                radius: crate::ui::theme::tokens::radius::SM,
+                radius: 9.0,
                 gap: 2.0,
-                padding_x: 6.0,
+                padding_x: 11.0,
                 clear_slot: 14.0,
                 clear_button: 14.0,
                 clear_text_size: 11.5,
@@ -130,9 +129,9 @@ impl InputSize {
             },
             Self::Medium => InputMetrics {
                 height: 38.0,
-                radius: crate::ui::theme::tokens::radius::MD,
+                radius: 10.0,
                 gap: 3.0,
-                padding_x: 6.0,
+                padding_x: 11.0,
                 clear_slot: 16.0,
                 clear_button: 14.0,
                 clear_text_size: 12.5,
@@ -144,6 +143,7 @@ impl InputSize {
 
 pub struct InputState {
     focus_handle: FocusHandle,
+    neutral_focus_frame: bool,
     value: SharedString,
     placeholder: SharedString,
     selected_range: Range<usize>,
@@ -159,6 +159,9 @@ pub struct InputState {
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     cursor_blink_generation: u64,
+    cursor_blink_started: Instant,
+    cursor_blink_fallback: Option<gpui::Task<()>>,
+    _focus_subscriptions: [gpui::Subscription; 2],
     undo_stack: Vec<InputEditSnapshot>,
     redo_stack: Vec<InputEditSnapshot>,
     last_edit_checkpoint_at: Option<Instant>,
@@ -175,21 +178,21 @@ impl InputState {
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle().tab_stop(true);
-        let _ = cx.on_focus(&focus_handle, window, |this, _, cx| {
+        let focus_subscription = cx.on_focus(&focus_handle, window, |this, _, cx| {
             this.reset_cursor_blink();
             cx.emit(InputEvent::Focus);
             cx.notify();
-            let _ = this;
         });
-        let _ = cx.on_blur(&focus_handle, window, |this, _, cx| {
+        let blur_subscription = cx.on_blur(&focus_handle, window, |this, _, cx| {
             this.is_selecting = false;
-            this.cursor_blink_generation = this.cursor_blink_generation.wrapping_add(1);
+            this.reset_cursor_blink();
             cx.emit(InputEvent::Blur);
             cx.notify();
         });
 
         Self {
             focus_handle,
+            neutral_focus_frame: false,
             value: SharedString::from(""),
             placeholder: SharedString::from(""),
             selected_range: 0..0,
@@ -205,6 +208,9 @@ impl InputState {
             last_bounds: None,
             is_selecting: false,
             cursor_blink_generation: 0,
+            cursor_blink_started: Instant::now(),
+            cursor_blink_fallback: None,
+            _focus_subscriptions: [focus_subscription, blur_subscription],
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_edit_checkpoint_at: None,
@@ -469,6 +475,8 @@ impl InputState {
 
     fn reset_cursor_blink(&mut self) {
         self.cursor_blink_generation = self.cursor_blink_generation.wrapping_add(1);
+        self.cursor_blink_started = Instant::now();
+        self.cursor_blink_fallback = None;
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
@@ -998,12 +1006,7 @@ impl Element for TextElement {
         let text_bounds = centered_text_bounds(bounds, line_height);
         let now = window.animation_time();
         let theme = cx.global::<ThemeState>();
-        let theme_colors = lerp_theme_colors(
-            &LightColors::theme(),
-            &DarkColors::theme(),
-            theme.factor(now),
-            theme.accent,
-        );
+        let theme_colors = theme.colors(now);
         let text_color = theme_colors.text_primary;
 
         let content_is_empty = content.is_empty();
@@ -1137,6 +1140,25 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
+        if self.input.read(cx).neutral_focus_frame && focus_handle.is_focused(window) {
+            // Paint the neutral shell's outline alongside the caret so it
+            // follows actual focus on retained text without invalidating
+            // the enclosing modal or adding layout work.
+            let focus = cx.global::<ThemeState>().colors(window.animation_time()).accent;
+            let inset = px(11.);
+            let frame = Bounds::new(
+                point(bounds.origin.x - inset, bounds.origin.y),
+                size(bounds.size.width + inset * 2., bounds.size.height),
+            );
+            window.paint_quad(gpui::quad(
+                frame,
+                px(9.),
+                gpui::transparent_black(),
+                gpui::Edges { top: px(1.25), right: px(1.25), bottom: px(1.25), left: px(1.25) },
+                focus.alpha(0.75),
+                gpui::BorderStyle::Solid,
+            ));
+        }
         if let Some(selection) = prepaint.selection.take() {
             window.paint_quad(selection);
         }
@@ -1152,10 +1174,41 @@ impl Element for TextElement {
         if focus_handle.is_focused(window)
             && let Some(cursor) = prepaint.cursor.take()
         {
-            window.with_global_id(ElementId::View(self.input.entity_id()), |_, window| {
-                window.paint_blinking_quad(("input-caret", prepaint.cursor_generation),
-                    cursor, CURSOR_BLINK_HALF_PERIOD);
-            });
+            if window.supports_blinking_quad() {
+                if self.input.read(cx).cursor_blink_fallback.is_some() {
+                    self.input.update(cx, |state, _| state.cursor_blink_fallback = None);
+                }
+                window.with_global_id(ElementId::View(self.input.entity_id()), |_, window| {
+                    window.paint_blinking_quad(("input-caret", prepaint.cursor_generation),
+                        cursor, CURSOR_BLINK_HALF_PERIOD);
+                });
+            } else {
+                // Captured paints cannot carry a scene track. Wake only the
+                // focused input at a blink edge, not at the display rate.
+                let state = self.input.read(cx);
+                let elapsed_ms = state.cursor_blink_started.elapsed().as_millis();
+                let half_ms = CURSOR_BLINK_HALF_PERIOD.as_millis();
+                if (elapsed_ms / half_ms) % 2 == 0 {
+                    window.paint_quad(cursor);
+                }
+                if state.cursor_blink_fallback.is_none() {
+                    let delay = Duration::from_millis((half_ms - elapsed_ms % half_ms) as u64);
+                    let generation = prepaint.cursor_generation;
+                    let task = cx.spawn({
+                        let weak = self.input.downgrade();
+                        async move |cx| {
+                            cx.background_executor().timer(delay).await;
+                            let _ = weak.update(cx, |state, cx| {
+                                if state.cursor_blink_generation == generation {
+                                    state.cursor_blink_fallback = None;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    });
+                    self.input.update(cx, |state, _| state.cursor_blink_fallback = Some(task));
+                }
+            }
         }
         if layout_changed || bounds_changed {
             self.input.update(cx, |input, _cx| {
@@ -1220,6 +1273,7 @@ pub struct Input {
     base: gpui::Div,
     prefix: Option<gpui::AnyElement>,
     appearance: bool,
+    neutral_shell: bool,
     bordered: bool,
     focus_bordered: bool,
     cleanable: bool,
@@ -1233,6 +1287,7 @@ impl Input {
             base: div(),
             prefix: None,
             appearance: true,
+            neutral_shell: false,
             bordered: true,
             focus_bordered: true,
             cleanable: false,
@@ -1242,6 +1297,13 @@ impl Input {
 
     pub fn appearance(mut self, appearance: bool) -> Self {
         self.appearance = appearance;
+        self
+    }
+
+    /// Matte field from the HTML dialogs: same padding and focus treatment
+    /// whether this is a wide rename field or an inline settings value.
+    pub(crate) fn neutral_shell(mut self) -> Self {
+        self.neutral_shell = true;
         self
     }
 
@@ -1287,32 +1349,10 @@ impl RenderOnce for Input {
 
         let metrics = self.size.metrics();
         let theme = cx.global::<ThemeState>();
-        let theme_colors = lerp_theme_colors(
-            &LightColors::theme(),
-            &DarkColors::theme(),
-            theme.factor(window.animation_time()),
-            theme.accent,
-        );
+        let theme_colors = theme.colors(window.animation_time());
         let dark_mode = theme_colors.bg.l < 0.5;
-        let shell_background = Hsla {
-            a: 0.84,
-            ..theme_colors.settings_field_bg
-        };
-        let shell_hover_background = if dark_mode {
-            Hsla {
-                a: 0.95,
-                ..theme_colors.settings_field_bg
-            }
-        } else {
-            Hsla {
-                a: 1.0,
-                ..theme_colors.settings_field_bg
-            }
-        };
-        let shell_border = Hsla {
-            a: 0.24,
-            ..theme_colors.border
-        };
+        let shell_background = theme_colors.canvas_field;
+        let shell_border = theme_colors.border;
         let focus_border = Hsla {
             a: 0.45,
             ..theme_colors.accent
@@ -1330,6 +1370,12 @@ impl RenderOnce for Input {
         };
         let show_shell = self.appearance || self.bordered || (self.focus_bordered && is_focused);
         let state = self.state.clone();
+        let neutral_focus = (self.neutral_shell
+            || (self.appearance && self.prefix.is_none() && !self.cleanable))
+            && self.focus_bordered;
+        if state.read(cx).neutral_focus_frame != neutral_focus {
+            state.update(cx, |state, _| state.neutral_focus_frame = neutral_focus);
+        }
 
         let mut input = self
             .base
@@ -1344,56 +1390,37 @@ impl RenderOnce for Input {
             input = input.relative();
         }
 
-        if self.appearance {
+        if self.neutral_shell {
+            input = input
+                .h(px(38.))
+                .px(px(11.))
+                .rounded(px(10.))
+                .text_size(px(13.))
+                .bg(theme_colors.canvas_field)
+                .border_1()
+                .border_color(theme_colors.border);
+        } else if self.appearance {
             // The full-height text slot needs a definite default height.
             input
                 .style()
                 .size
                 .height
                 .get_or_insert(px(metrics.height).into());
-            let right_padding = if self.cleanable && has_value {
+            let right_padding = metrics.padding_x + if self.cleanable && has_value {
                 metrics.clear_slot
-            } else {
-                0.0
-            };
-
-            let mut shadows = vec![BoxShadow {
-                color: if dark_mode {
-                    hsla(0.0, 0.0, 0.0, 0.16)
-                } else {
-                    hsla(220.0, 0.30, 0.24, 0.06)
-                },
-                blur_radius: px(14.0),
-                spread_radius: px(-10.0),
-                offset: point(px(0.0), px(3.0)),
-            }];
-
-            if is_focused && self.focus_bordered {
-                shadows.push(BoxShadow {
-                    color: Hsla {
-                        a: if dark_mode { 0.22 } else { 0.15 },
-                        ..focus_border
-                    },
-                    blur_radius: px(8.0),
-                    spread_radius: px(0.0),
-                    offset: point(px(0.0), px(0.0)),
-                });
-            }
-
+            } else { 0.0 };
             input = input
                 .min_h(px(metrics.height))
                 .px(px(metrics.padding_x))
                 .pr(px(right_padding))
                 .py(px(0.0))
                 .rounded(px(metrics.radius))
-                .bg(shell_background)
-                .hover(|style| style.bg(shell_hover_background))
-                .shadow(shadows);
+                .bg(shell_background);
         } else if show_shell {
             input = input.rounded(px(metrics.radius));
         }
 
-        if self.bordered || (self.focus_bordered && is_focused) {
+        if !self.neutral_shell && (self.bordered || (self.focus_bordered && is_focused)) {
             input = input
                 .border_1()
                 .border_color(if is_focused && self.focus_bordered {

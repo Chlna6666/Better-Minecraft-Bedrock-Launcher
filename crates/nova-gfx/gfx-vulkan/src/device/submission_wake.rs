@@ -11,6 +11,7 @@ use std::{
 
 type Callback = Box<dyn FnOnce() + Send + 'static>;
 const MAX_PENDING_WAKES_PER_QUEUE: usize = 8;
+const SUBMISSION_RECHECK_NS: u64 = 50_000_000;
 
 #[derive(Default)]
 struct WakeState {
@@ -44,9 +45,15 @@ impl Wake {
     }
 
     fn finish(&self) {
+        self.publish(true);
+    }
+
+    fn publish(&self, done: bool) {
         let callback = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.done = true;
+            // A timeout wakes the owner but does not release the host wait
+            // or claim the fence is ready to destroy.
+            state.done |= done;
             state.callback.take()
         };
         if let Some(callback) = callback {
@@ -75,17 +82,26 @@ impl Worker {
         let (sender, receiver) = mpsc::channel::<Task>();
         let thread = thread::Builder::new().name("nova-vulkan-fence".into()).spawn(move || {
             while let Ok(task) = receiver.recv() {
-                // SAFETY: The owner retains this dedicated fence until this
-                // wait has returned. It is never reset or reused.
-                let result = match task.target {
-                    WaitTarget::Fence(fence) => unsafe { device.wait_for_fences(&[fence], true, u64::MAX) },
-                    WaitTarget::Timeline(point) => point.wait(),
-                };
-                if let Err(error) = result {
-                    log::warn!("Vulkan submission wake wait failed: {error:?}");
+                loop {
+                    // SAFETY: The owner retains the dedicated fence/semaphore
+                    // for the lifetime of the native wait. Neither is reused.
+                    let result = match &task.target {
+                        WaitTarget::Fence(fence) => unsafe {
+                            device.wait_for_fences(&[*fence], true, SUBMISSION_RECHECK_NS)
+                        },
+                        WaitTarget::Timeline(point) => point.wait_with_timeout(SUBMISSION_RECHECK_NS),
+                    };
+                    match result {
+                        Err(vk::Result::TIMEOUT) => task.wake.publish(false),
+                        result => {
+                            if let Err(error) = result {
+                                log::warn!("Vulkan submission wake wait failed: {error:?}");
+                            }
+                            break;
+                        }
+                    }
                 }
-                // Wake is a hint even on error; the owner polls real status.
-                // No further use of the fence is made after finish begins.
+                // No further use of the native target after finish begins.
                 task.wake.finish();
             }
         }).map_err(|error| Error::Backend(format!("Vulkan wake worker: {error}")))?;
@@ -182,5 +198,29 @@ impl SubmissionWakes {
                 unsafe { device.destroy_fence(record.fence, None) };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_notifies_without_completing_the_wait() {
+        let wake = Wake::default();
+        let (sender, receiver) = mpsc::channel();
+        let first = sender.clone();
+        wake.arm(Box::new(move || first.send(1).unwrap()));
+        wake.publish(false);
+        assert_eq!(receiver.try_recv().unwrap(), 1);
+        assert!(!wake.done());
+        wake.publish(false);
+        assert!(receiver.try_recv().is_err());
+
+        wake.arm(Box::new(move || sender.send(2).unwrap()));
+        assert!(receiver.try_recv().is_err());
+        wake.finish();
+        assert_eq!(receiver.try_recv().unwrap(), 2);
+        assert!(wake.done());
     }
 }

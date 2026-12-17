@@ -1,7 +1,4 @@
 use super::*;
-use crate::ui::animation::{
-    settled_animation, tab_list_item_motion, tab_list_stagger_active, tab_stale_content_motion,
-};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct AssetListSignature {
@@ -28,7 +25,7 @@ pub(super) struct AssetSortEntry {
 }
 
 impl ManagePageView {
-    pub(super) fn open_skin_preview_asset(&mut self, asset: ManageAssetEntry, cx: &mut App) {
+    pub(super) fn open_skin_preview_asset(&mut self, asset: ManageAssetEntry, cx: &mut Context<Self>) {
         let skins = asset
             .skin_previews
             .as_ref()
@@ -70,7 +67,7 @@ impl ManagePageView {
             return;
         };
 
-        crate::ui::window::skin_pack::open_skin_preview_window(
+        self.open_appearance_preview(
             crate::ui::window::skin_pack::SkinPreviewWindowInit {
                 title: asset.display_name,
                 skins: Arc::from(skins.into_boxed_slice()),
@@ -80,7 +77,7 @@ impl ManagePageView {
         );
     }
 
-    pub(super) fn open_cape_preview_asset(&mut self, asset: ManageAssetEntry, cx: &mut App) {
+    pub(super) fn open_cape_preview_asset(&mut self, asset: ManageAssetEntry, cx: &mut Context<Self>) {
         let Some(capes) = asset.cape_previews.as_ref() else {
             toast::error(cx, t!("AssetManager.cape_preview_unavailable"));
             return;
@@ -98,7 +95,7 @@ impl ManagePageView {
                 cape_elytra_texture_path: cape.elytra_texture_path.clone(),
             })
             .collect::<Vec<_>>();
-        crate::ui::window::skin_pack::open_skin_preview_window(
+        self.open_appearance_preview(
             crate::ui::window::skin_pack::SkinPreviewWindowInit {
                 title: asset.display_name,
                 skins: Arc::from(skins),
@@ -106,6 +103,17 @@ impl ManagePageView {
             },
             cx,
         );
+    }
+
+    fn open_appearance_preview(
+        &mut self,
+        init: crate::ui::window::skin_pack::SkinPreviewWindowInit,
+        cx: &mut Context<Self>,
+    ) {
+        let title = init.title.clone();
+        let preview = cx.new(|cx| crate::ui::window::skin_pack::SkinPreviewWindowView::embedded(init, cx));
+        self.appearance_preview = Some((title, preview, modal::DismissHandle::new()));
+        cx.notify();
     }
 
     pub(super) fn set_pack_subtype(
@@ -129,19 +137,6 @@ impl ManagePageView {
             return;
         }
         self.sync_data_requests(cx);
-        cx.notify();
-    }
-
-    pub(super) fn set_asset_sort(&mut self, key: ManageAssetSortKey, cx: &mut Context<Self>) {
-        cx.update_global(|state: &mut ManagePageState, _cx| {
-            if state.asset_sort_key == key {
-                state.asset_sort_desc = !state.asset_sort_desc;
-            } else {
-                state.asset_sort_key = key;
-                state.asset_sort_desc = !matches!(key, ManageAssetSortKey::Name);
-            }
-        });
-        self.reset_asset_list_view();
         cx.notify();
     }
 
@@ -169,7 +164,7 @@ impl ManagePageView {
     }
     pub(super) fn request_delete_selected_assets(&mut self, cx: &mut Context<Self>) {
         let state = cx.global::<ManagePageState>();
-        let Some(version) = self.selected_version(state).cloned() else {
+        let Some(version) = state.selected().cloned() else {
             return;
         };
         let folder_names = selected_asset_folder_names(state);
@@ -322,7 +317,7 @@ fn is_default_skin_pack_asset(state: &ManagePageState, asset: &ManageAssetEntry)
         .is_some_and(|target| asset_path_matches(&asset.open_path, target))
 }
 
-fn asset_path_matches(left: &SharedString, right: &SharedString) -> bool {
+pub(super) fn asset_path_matches(left: &SharedString, right: &SharedString) -> bool {
     normalize_asset_path(left.as_ref()) == normalize_asset_path(right.as_ref())
 }
 
@@ -470,7 +465,7 @@ mod tests {
                 .h(px(self.height))
                 .child(self.manager.update(cx, |_, cx| {
                     render_asset_list(
-                        &LightColors::theme(),
+                        &crate::ui::theme::ThemeColors::new(0., None),
                         &self.version,
                         &self.state,
                         &self.indices,
@@ -534,10 +529,13 @@ mod tests {
                 probe.height = height;
                 cx.notify();
             });
-            assert_eq!(scroll.bounds().size.height, px(height));
+            // The grouped card's one-pixel outer border does not belong to
+            // the list viewport; its available rows follow the current frame.
+            let viewport = height - 2.;
+            assert_eq!(scroll.bounds().size.height, px(viewport));
             assert_eq!(
                 scroll.max_offset().height,
-                px(100. * MANAGE_ASSET_ROW_PITCH_PX - height)
+                px(100. * pack_list::ROW_HEIGHT - viewport)
             );
             scroll.set_offset(point(px(0.), -scroll.max_offset().height));
         }
@@ -549,6 +547,7 @@ mod tests {
         });
         assert_eq!(scroll.offset().y, px(0.));
         assert_eq!(scroll.max_offset().height, px(0.));
+        assert_eq!(scroll.bounds().size.height, px(2. * pack_list::ROW_HEIGHT));
     }
 }
 impl AssetListSignature {
@@ -687,6 +686,8 @@ pub(super) fn text_contains_query(text: &SharedString, query: &str) -> bool {
             .windows(needle.len())
             .any(|window| window.eq_ignore_ascii_case(needle))
 }
+pub(super) mod pack_list;
+
 pub(super) fn render_asset_list(
     colors: &ThemeColors,
     version: &ManagedVersionEntry,
@@ -696,45 +697,12 @@ pub(super) fn render_asset_list(
     window: &mut Window,
     cx: &mut Context<ManagePageView>,
 ) -> AnyElement {
-    let i18n = cx.global::<I18n>().clone();
     // Plugin-owned native modules are shown as ordinary Mod rows, not as a
     // separate section with its own enable button.
     let virtual_mods = if state.tab == ManageTab::Mod {
         super::mod_tab::virtual_mods_for_list(state, cx)
     } else {
         Vec::new()
-    };
-    let frame_now = window.animation_time();
-    let reduced_motion = crate::core::ui_prefs::reduced_motion();
-    let stale_transition = if !state.assets_loaded && !state.assets.is_empty() {
-        if state.tab == ManageTab::ResourcePack
-            && state.pack_subtype_anim_seq != 0
-            && state.pack_subtype_anim_from != state.pack_subtype
-        {
-            Some((
-                state.pack_subtype_anim_from.index(),
-                state.pack_subtype.index(),
-                state.pack_subtype_anim_seq,
-                "manage-pack-subtype-stale",
-                !reduced_motion && state.pack_subtype_animation_active(frame_now),
-            ))
-        } else if state.tab_anim_seq != 0
-            && state.tab_anim_from != state.tab
-            && is_asset_tab(state.tab_anim_from)
-            && is_asset_tab(state.tab)
-        {
-            Some((
-                state.tab_anim_from.index(),
-                state.tab.index(),
-                state.tab_anim_seq,
-                "manage-asset-tab-stale",
-                !reduced_motion && state.tab_animation_active(frame_now),
-            ))
-        } else {
-            None
-        }
-    } else {
-        None
     };
     let missing_gdk_user =
         version.is_gdk() && is_gdk_user_scoped_tab(state.tab) && state.selected_gdk_user.is_none();
@@ -781,8 +749,10 @@ pub(super) fn render_asset_list(
         .into_any_element();
     }
 
-    if !state.assets_loaded && stale_transition.is_none() && state.assets_error.is_none() {
-        return render_manage_loading_rows(colors, 6).into_any_element();
+    // Keep the normal tab entrance animation, but never reinterpret the
+    // previous category's content as rows from the newly selected category.
+    if !state.assets_loaded && state.assets_error.is_none() {
+        return render_tab_loading(colors, state.tab, window.viewport_size(), cx);
     }
 
     if let Some(error) = state.assets_error.clone() {
@@ -824,7 +794,7 @@ pub(super) fn render_asset_list(
                 t!("AssetManager.empty_map"),
                 t!("AssetManager.empty_map_hint"),
             ),
-            ManageTab::Statistics => (
+            ManageTab::Overview | ManageTab::Statistics | ManageTab::VersionSettings => (
                 t!("AssetManager.empty_statistics"),
                 t!("AssetManager.empty_statistics_hint"),
             ),
@@ -841,28 +811,22 @@ pub(super) fn render_asset_list(
             .into_any_element();
     }
 
-    let primary_rows_animating = state.assets_loaded
-        && state.tab_anim_seq != 0
-        && state.tab_anim_from != state.tab
-        && !reduced_motion
-        && tab_list_stagger_active(window.animation_time(), state.tab_anim_started_at);
-    let subtype_rows_animating = state.assets_loaded
-        && !primary_rows_animating
-        && state.pack_subtype_anim_seq != 0
-        && state.pack_subtype_anim_from != state.pack_subtype
-        && !reduced_motion
-        && tab_list_stagger_active(window.animation_time(), state.pack_subtype_anim_started_at);
-    let (animate_rows, animation_from, animation_to) = if primary_rows_animating {
-        (true, state.tab_anim_from.index(), state.tab.index())
-    } else if subtype_rows_animating {
-        (
-            true,
-            state.pack_subtype_anim_from.index(),
-            state.pack_subtype.index(),
-        )
-    } else {
-        (false, state.tab.index(), state.tab.index())
-    };
+    if state.tab == ManageTab::Map {
+        return render_map_grid(
+            colors, version, state, filtered_asset_indices, asset_scroll_handle,
+            asset_content_width(window.viewport_size().width), cx,
+        );
+    }
+
+    if state.tab == ManageTab::ResourcePack {
+        return pack_list::render(colors, state, filtered_asset_indices, asset_scroll_handle, cx);
+    }
+
+    if state.tab == ManageTab::Mod {
+        return super::mod_tab::render_mod_list(
+            colors, version, state, filtered_asset_indices, virtual_mods, asset_scroll_handle, cx,
+        );
+    }
 
     // Build rows from this frame's viewport during prepaint, rather than the previous
     // frame's ScrollHandle bounds. Offscreen rows do not enter the root flex layout.
@@ -870,8 +834,7 @@ pub(super) fn render_asset_list(
     let version = version.clone();
     let state = state.clone();
     let indices = filtered_asset_indices.to_vec();
-    let virtual_count = virtual_mods.len();
-    let total_rows = virtual_count + indices.len();
+    let total_rows = indices.len();
     let selected_asset_keys = state
         .selected_asset_keys
         .iter()
@@ -883,90 +846,24 @@ pub(super) fn render_asset_list(
         "manage-asset-list-scroll",
         total_rows,
         cx.processor(move |_, range: std::ops::Range<usize>, _window, cx| {
-            let first_visible = range.start;
-            let animate = |key: String, virtual_index: usize, row: Div| -> AnyElement {
-                let direction = crate::ui::animation::tab_transition_direction(
-                    animation_from,
-                    animation_to,
-                );
-                row.with_visual_animation(
-                    SharedString::from(key),
-                    if animate_rows {
-                        tab_list_item_motion(
-                            animation_from,
-                            animation_to,
-                            virtual_index.saturating_sub(first_visible),
-                        )
-                        .with_property(AnimationProperty::clipped_translation(
-                            point(px(12.0 * direction), px(0.0)),
-                            Point::default(),
-                        ))
-                    } else {
-                        settled_animation().with_property(AnimationProperty::translation(
-                            Point::default(),
-                            Point::default(),
-                        ))
-                    },
-                )
-                .expect("animation declares presentation properties")
-                .into_any_element()
-            };
             range
                 .filter_map(|virtual_index| {
-                    if virtual_index < virtual_count {
-                        let game_mod = virtual_mods.get(virtual_index)?;
-                        let row = div()
-                            .w_full()
-                            .h(px(MANAGE_ASSET_ROW_PITCH_PX))
-                            .pb(px(MANAGE_ASSET_ROW_GAP_PX))
-                            .flex_none()
-                            .child(super::mod_tab::render_virtual_mod_row(
-                                &colors,
-                                &version,
-                                &state,
-                                game_mod,
-                                cx,
-                            ));
-                        Some(animate(
-                            format!(
-                                "manage-virtual-mod-row-{}-{}-{}",
-                                state.tab_anim_seq,
-                                state.pack_subtype_anim_seq,
-                                game_mod.key
-                            ),
-                            virtual_index,
-                            row,
-                        ))
-                    } else {
-                        let asset = state
-                            .assets
-                            .get(*indices.get(virtual_index - virtual_count)?)?;
-                        let row = div()
-                            .w_full()
-                            .h(px(MANAGE_ASSET_ROW_PITCH_PX))
-                            .pb(px(MANAGE_ASSET_ROW_GAP_PX))
-                            .flex_none()
-                            .child(render_asset_row(
-                                &colors,
-                                &state,
-                                &version,
-                                asset,
-                                selected_asset_keys.contains(&asset.key),
-                                true,
-                                &i18n,
-                                cx,
-                            ));
-                        Some(animate(
-                            format!(
-                                "manage-asset-row-{}-{}-{}",
-                                state.tab_anim_seq,
-                                state.pack_subtype_anim_seq,
-                                asset.key.as_ref()
-                            ),
-                            virtual_index,
-                            row,
-                        ))
-                    }
+                    let asset = state.assets.get(*indices.get(virtual_index)?)?;
+                    let row = div()
+                        .w_full()
+                        .h(px(MANAGE_ASSET_ROW_PITCH_PX))
+                        .pb(px(MANAGE_ASSET_ROW_GAP_PX))
+                        .flex_none()
+                        .child(render_asset_row(
+                            &colors,
+                            &state,
+                            &version,
+                            asset,
+                            selected_asset_keys.contains(&asset.key),
+                            true,
+                            cx,
+                        ));
+                    Some(row)
                 })
                 .collect()
         }),
@@ -991,35 +888,7 @@ pub(super) fn render_asset_list(
         }
     });
 
-    if let Some((from_index, to_index, sequence, scope, animating)) = stale_transition {
-        let direction = crate::ui::animation::tab_transition_direction(from_index, to_index);
-        let stale = if animating {
-            list.with_visual_animation(
-                SharedString::from(format!("{scope}-{sequence}")),
-                tab_stale_content_motion(from_index, to_index).with_property(
-                    AnimationProperty::clipped_translation(
-                        Point::default(),
-                        point(px(-4.0 * direction), px(0.0)),
-                    ),
-                ),
-            )
-            .expect("animation declares presentation properties")
-            .into_any_element()
-        } else {
-            list.relative()
-                .left(px(-4.0 * direction))
-                .into_any_element()
-        };
-
-        div()
-            .relative()
-            .size_full()
-            .child(stale)
-            .child(div().absolute().inset_0().occlude())
-            .into_any_element()
-    } else {
-        list.into_any_element()
-    }
+    list.into_any_element()
 }
 pub(super) fn render_asset_row(
     colors: &ThemeColors,
@@ -1028,74 +897,27 @@ pub(super) fn render_asset_row(
     asset: &ManageAssetEntry,
     is_selected: bool,
     render_heavy: bool,
-    i18n: &I18n,
     cx: &mut Context<ManagePageView>,
 ) -> Stateful<Div> {
     let selection_key = asset.key.clone();
     let select_only_key = asset.key.clone();
     let action_key = asset.key.clone();
     let asset_for_folder = asset.open_path.clone();
-    let row_background = if is_selected {
-        Hsla {
-            a: 0.12,
-            ..colors.accent
-        }
-    } else {
-        Hsla {
-            a: 0.55,
-            ..colors.surface
-        }
+    let icon = match asset.kind {
+        state::ManageAssetKind::Mod => lucide_gpui::icon!(layers),
+        state::ManageAssetKind::ResourcePack => lucide_gpui::icon!(package),
+        state::ManageAssetKind::SkinPack => lucide_gpui::icon!(user),
+        state::ManageAssetKind::Cape => lucide_gpui::icon!(wind),
+        state::ManageAssetKind::Map => lucide_gpui::icon!(map),
     };
-    let thumbnail_background = colors.surface.blend(row_background).alpha(1.0);
-
-    let leading = if render_heavy {
-        asset.icon_path.clone()
-    } else {
-        None
-    }
-    .map_or_else(
-        || {
-            let icon = match asset.kind {
-                state::ManageAssetKind::Mod => lucide_gpui::icon!(layers),
-                state::ManageAssetKind::ResourcePack => lucide_gpui::icon!(package),
-                state::ManageAssetKind::SkinPack => lucide_gpui::icon!(user),
-                state::ManageAssetKind::Cape => lucide_gpui::icon!(wind),
-                state::ManageAssetKind::Map => lucide_gpui::icon!(map),
-            };
-
-            div()
-                .w(px(32.))
-                .h(px(32.))
-                .rounded(px(MANAGE_LIST_THUMBNAIL_RADIUS_PX))
-                .bg(Hsla {
-                    a: 0.10,
-                    ..colors.surface
-                })
-                .border_1()
-                .border_color(colors.border)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    svg()
-                        .path(icon)
-                        .w(px(16.))
-                        .h(px(16.))
-                        .text_color(colors.text_secondary),
-                )
-                .into_any_element()
-        },
-        |icon_path| {
-            let icon = match asset.kind {
-                state::ManageAssetKind::Mod => lucide_gpui::icon!(layers),
-                state::ManageAssetKind::ResourcePack => lucide_gpui::icon!(package),
-                state::ManageAssetKind::SkinPack => lucide_gpui::icon!(user),
-                state::ManageAssetKind::Cape => lucide_gpui::icon!(wind),
-                state::ManageAssetKind::Map => lucide_gpui::icon!(map),
-            };
-            rounded_manage_thumbnail(colors, &icon_path, icon.into(), thumbnail_background)
-        },
-    );
+    let leading = asset
+        .icon_path
+        .as_ref()
+        .filter(|_| render_heavy)
+        .map_or_else(
+            || placeholder(colors, icon),
+            |path| rounded_manage_thumbnail(colors, path, icon.into(), colors.surface),
+        );
 
     let title = if render_heavy {
         formatted_single_line(
@@ -1177,14 +999,6 @@ pub(super) fn render_asset_row(
             t!("AssetManager.skin_count", count = &count),
         ));
     }
-    if let Some(mod_type) = asset.mod_type.clone() {
-        meta = meta.child(
-            div()
-                .text_size(px(11.))
-                .text_color(colors.text_secondary)
-                .child(mod_type_label(mod_type.as_ref(), i18n)),
-        );
-    }
     if let Some(enabled) = asset.enabled {
         meta = meta.child(
             div()
@@ -1202,13 +1016,14 @@ pub(super) fn render_asset_row(
         );
     }
 
-    let mut actions = div().flex().items_center().justify_end().gap(px(6.)).child(
-        compact_icon_button(
+    let actions = div().flex().items_center().justify_end().gap(px(2.)).child(
+        labelled_compact_icon_button(
             colors,
             SharedString::from(format!("manage-open-asset-{}", asset.key)),
             lucide_gpui::icon!(folder_open),
+            t!("LauncherSettings.logs.open"),
         )
-        .on_mouse_down(MouseButton::Left, {
+        .on_click({
             let path = asset_for_folder.clone();
             cx.listener(move |this, _, _, cx| {
                 this.open_asset_folder(path.clone(), cx);
@@ -1216,10 +1031,8 @@ pub(super) fn render_asset_row(
         }),
     );
 
-    actions = match asset.kind {
-        state::ManageAssetKind::Mod => {
-            append_mod_asset_actions(actions, colors, asset, &action_key, cx)
-        }
+    let actions = match asset.kind {
+        state::ManageAssetKind::Mod => unreachable!("mod rows have their own action group"),
         state::ManageAssetKind::ResourcePack => actions,
         state::ManageAssetKind::Cape => actions.child(
             compact_icon_button(
@@ -1230,7 +1043,8 @@ pub(super) fn render_asset_row(
             .on_mouse_down(MouseButton::Left, {
                 let key = action_key.clone();
                 cx.listener(move |this, _, _, cx| {
-                    if let Some(asset) = resolve_asset_by_key(cx.global::<ManagePageState>(), &key)
+                    if let Some(asset) =
+                        resolve_asset_by_key(cx.global::<ManagePageState>(), &key)
                     {
                         this.open_cape_preview_asset(asset, cx);
                     }
@@ -1246,34 +1060,11 @@ pub(super) fn render_asset_row(
             version.is_gdk(),
             cx,
         ),
-        state::ManageAssetKind::Map => {
-            append_map_asset_actions(actions, colors, version, asset, &action_key, cx)
-        }
+        state::ManageAssetKind::Map => actions,
     };
 
-    div()
-        .id(SharedString::from(format!(
-            "manage-asset-row-{}",
-            asset.key
-        )))
-        .w_full()
-        .h(px(MANAGE_ASSET_ROW_HEIGHT_PX))
-        .flex_none()
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1()
-        .border_color(if is_selected {
-            Hsla {
-                a: 0.55,
-                ..colors.accent
-            }
-        } else {
-            Hsla {
-                a: 0.16,
-                ..colors.border
-            }
-        })
-        .bg(row_background)
-        .px(px(10.))
+    asset_row(colors, format!("manage-asset-row-{}", asset.key))
+        .when(is_selected, |s| s.bg(colors.accent_wash))
         .py(px(8.))
         .child(
             div()
@@ -1293,6 +1084,7 @@ pub(super) fn render_asset_row(
                                 .w(px(18.))
                                 .h(px(18.))
                                 .rounded(px(crate::ui::theme::tokens::radius::MD))
+                                .flex_none()
                                 .border_1()
                                 .border_color(if is_selected {
                                     colors.accent
@@ -1343,15 +1135,20 @@ pub(super) fn render_asset_row(
                                         .gap(px(6.))
                                         .min_w(px(0.))
                                         .child(div().flex_1().min_w(px(0.)).child(title))
-                                        .when_some(asset.enabled, |this, enabled| {
-                                            this.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(
-                                                if enabled {
-                                                    colors.stat_green_text
-                                                } else {
-                                                    colors.danger
-                                                },
-                                            ))
-                                        }),
+                                        .when_some(
+                                            asset.enabled,
+                                            |this, enabled| {
+                                                this.child(
+                                                    div().w(px(6.)).h(px(6.)).rounded_full().bg(
+                                                        if enabled {
+                                                            colors.stat_green_text
+                                                        } else {
+                                                            colors.danger
+                                                        },
+                                                    ),
+                                                )
+                                            },
+                                        ),
                                 )
                                 .child(meta)
                                 .on_mouse_down(MouseButton::Left, {
@@ -1364,39 +1161,4 @@ pub(super) fn render_asset_row(
                 )
                 .child(div().flex_shrink_0().child(actions)),
         )
-}
-
-/// Previous instance's visible metadata while the selected instance is being
-/// resolved. These rows deliberately have no event handlers or mutable keys.
-pub(super) fn render_pending_asset_rows(colors: &ThemeColors, assets: &[ManageAssetEntry], indices: &[usize]) -> Div {
-    let rows = indices.iter().filter_map(|index| assets.get(*index)).map(|asset| {
-        let icon = match asset.kind {
-            state::ManageAssetKind::Mod => lucide_gpui::icon!(layers),
-            state::ManageAssetKind::ResourcePack => lucide_gpui::icon!(package),
-            state::ManageAssetKind::SkinPack => lucide_gpui::icon!(user),
-            state::ManageAssetKind::Cape => lucide_gpui::icon!(wind),
-            state::ManageAssetKind::Map => lucide_gpui::icon!(map),
-        };
-        let leading = asset.icon_path.as_ref().map_or_else(
-            || div().size(px(32.)).flex_none().rounded(px(5.)).bg(colors.surface)
-                .flex().items_center().justify_center()
-                .child(svg().path(icon).size(px(16.)).text_color(colors.text_secondary)).into_any_element(),
-            |path| rounded_manage_thumbnail(colors, path, icon.into(), colors.surface),
-        );
-        div().w_full().h(px(MANAGE_ASSET_ROW_PITCH_PX)).pb(px(MANAGE_ASSET_ROW_GAP_PX)).flex_none()
-            .child(div().w_full().h(px(MANAGE_ASSET_ROW_HEIGHT_PX)).px(px(10.))
-                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                .bg(Hsla { a: 0.55, ..colors.surface }).border_1()
-                .border_color(Hsla { a: 0.16, ..colors.border })
-                .flex().items_center().gap(px(12.))
-                .child(div().size(px(18.)).flex_none().rounded(px(9.)).border_1().border_color(colors.border))
-                .child(leading)
-                .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(3.))
-                    .child(div().text_size(px(13.)).text_ellipsis().child(asset.display_name.clone()))
-                    .child(div().text_size(px(11.)).text_color(colors.text_secondary).text_ellipsis()
-                        .child(asset.detail.clone().unwrap_or_default()))))
-    });
-    div().relative().size_full().overflow_hidden().child(div().size_full().flex().flex_col().children(rows))
-        .child(div().absolute().top_0().right_0().px(px(10.)).py(px(5.)).rounded(px(6.))
-            .bg(colors.surface).text_color(colors.text_secondary).text_size(px(12.)).child(t!("common.loading")))
 }

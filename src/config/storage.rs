@@ -1,7 +1,8 @@
 use super::settings::{
     CURRENT_CONFIG_VERSION, Config, DEFAULT_APPX_API, FONT_SOURCE_DEFAULT, FONT_SOURCE_LOCAL,
     FONT_SOURCE_SYSTEM, INCORRECT_MIRROR_APPX_API, LEGACY_DEFAULT_APPX_API,
-    RETIRED_DEFAULT_APPX_API, clamp_background_blur, default_error_report_sentry_dsn,
+    RETIRED_DEFAULT_APPX_API, clamp_background_blur, clamp_background_opacity,
+    default_error_report_sentry_dsn,
     default_glass_effect_enabled, default_gpu_adapter_name,
     default_config, normalize_font_source, normalize_gpu_adapter_name, normalize_language_code,
     normalize_renderer_backend, normalize_theme_mode,
@@ -97,17 +98,18 @@ fn flush_cached_to_disk() {
     }
 }
 
-/// Persist only the language preference with an observable disk result.
-///
-/// The in-memory cache is committed after the atomic file replacement. This
-/// keeps a failed language save from making the cache disagree with disk while
-/// leaving unrelated in-memory settings untouched.
 pub fn persist_language(code: &str) -> io::Result<()> {
+    persist_preference(|config| config.launcher.language = code.to_string())
+}
+
+/// Save a single preference against the latest cached settings. Commit the cache
+/// only after atomic replacement so a failed save can be reflected in the UI.
+pub(super) fn persist_preference(change: impl FnOnce(&mut Config)) -> io::Result<()> {
     let _sync_guard = SYNC_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut candidate = read_cached().ok_or_else(cache_not_initialized_error)?;
-    candidate.launcher.language = code.to_string();
+    change(&mut candidate);
     persist_to_disk(&candidate)?;
     store_cached(&candidate);
 
@@ -209,6 +211,23 @@ fn cache_not_initialized_error() -> io::Error {
     io::Error::other("configuration cache is not initialized; initialize it during startup")
 }
 
+/// The unreleased UI branch already saved both display controls. Check
+/// structured keys, not comments or strings in arbitrary settings. A persisted
+/// pending invitation always wins, including after settings normalization.
+fn used_ui_preview(content: &str) -> bool {
+    let Ok(table) = toml::from_str::<toml::Table>(content) else {
+        return false;
+    };
+    if table.get("app_state").and_then(|v| v.get("interface")).is_some() {
+        return false;
+    }
+    table.get("custom_style").is_some_and(|style| {
+        style.get("background_opacity").and_then(toml::Value::as_float).is_some()
+            && style.get("chrome_blur").and_then(|v| v.get("standard_px"))
+                .and_then(toml::Value::as_integer).is_some()
+    })
+}
+
 fn load_from_disk() -> io::Result<Config> {
     ensure_dir()?;
     ensure_file()?;
@@ -242,7 +261,11 @@ fn load_from_disk() -> io::Result<Config> {
             if let Ok(toml::Value::Table(existing_table)) = toml::from_str::<toml::Value>(&content)
             {
                 if let Ok(toml::Value::Table(default_table)) =
-                    toml::Value::try_from(&default_config())
+                    // Repairing an incomplete pre-upgrade config is not a fresh install.
+                    toml::Value::try_from(&Config {
+                        app_state: Default::default(),
+                        ..default_config()
+                    })
                 {
                     let merged_config = merge_tables(default_table, existing_table);
                     match toml::ser::to_string(&toml::Value::Table(merged_config)) {
@@ -269,6 +292,12 @@ fn load_from_disk() -> io::Result<Config> {
 
     let mut config = config;
     let mut migrated = super::game_directories::register_previous_default(&mut config.game);
+    if config.app_state.interface == super::settings::Interface::PendingUpgrade
+        && used_ui_preview(&content)
+    {
+        config.app_state.interface = super::settings::Interface::Ui;
+        migrated = true;
+    }
     #[cfg(windows)]
     if !config.game.legacy_library_registered
         && let Some(root) = file_ops::windows::legacy_versions()
@@ -332,7 +361,12 @@ fn load_from_disk() -> io::Result<Config> {
         config.custom_style.background_blur = normalized_background_blur;
         migrated = true;
     }
-    if !has_background_blur {
+    let opacity = clamp_background_opacity(config.custom_style.background_opacity);
+    if config.custom_style.background_opacity != opacity {
+        config.custom_style.background_opacity = opacity;
+        migrated = true;
+    }
+    if !has_background_blur || !content.contains("background_opacity") {
         migrated = true;
     }
     if !has_glass_effect_enabled {
@@ -550,4 +584,16 @@ where
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod interface_tests {
+    #[test]
+    fn recognize_preview_settings_without_overriding_a_pending_invitation() {
+        let controls = "[custom_style]\nbackground_opacity = 0.22\n[custom_style.chrome_blur]\nstandard_px = 10";
+        assert!(super::used_ui_preview(controls));
+        assert!(!super::used_ui_preview(&format!("{controls}\n[app_state]\ninterface = 'pending_upgrade'")));
+        assert!(!super::used_ui_preview("[custom_style]\n# background_opacity chrome_blur"));
+        assert!(!super::used_ui_preview("invalid syntax..."));
+    }
 }

@@ -12,7 +12,7 @@ use crate::i18n::LocalizedText;
 use crate::ui::components::scroll::ScrollableElement as _;
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::theme::ThemeState;
-use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
+use crate::ui::theme::ThemeColors;
 
 #[derive(Default)]
 pub struct UwpBackupToolsState {
@@ -36,8 +36,9 @@ impl UwpBackupToolsState {
         self.summary = None;
         self.user_data_path = None;
         self.error = None;
-        self.export_task_id = None;
-        self.export_status = None;
+        if self.export_task_id.is_none() {
+            self.export_status = None;
+        }
     }
 
     fn begin_scan(&mut self, family_name: SharedString) -> Option<(u64, String)> {
@@ -52,8 +53,9 @@ impl UwpBackupToolsState {
         self.summary = None;
         self.user_data_path = None;
         self.error = None;
-        self.export_task_id = None;
-        self.export_status = None;
+        if self.export_task_id.is_none() {
+            self.export_status = None;
+        }
         Some((self.request_id, family_name.to_string()))
     }
 
@@ -168,6 +170,9 @@ fn open_directory(path: &Path) -> Result<(), String> {
 }
 
 fn start_export(window: &mut Window, cx: &mut App) {
+    if cx.global::<UwpBackupToolsState>().export_task_id.is_some() {
+        return;
+    }
     let (family_name, has_data) = {
         let state = cx.global::<UwpBackupToolsState>();
         (
@@ -389,12 +394,7 @@ pub fn render_uwp_backup_tools(
     let now = window.animation_time();
     let i18n = cx.global::<I18n>().clone();
     let theme = cx.global::<ThemeState>();
-    let colors = lerp_theme_colors(
-        &LightColors::theme(),
-        &DarkColors::theme(),
-        theme.factor(now),
-        theme.accent,
-    );
+    let colors = theme.colors(now);
     let bounds = window.bounds().size;
     let width = bounds.width / px(1.0);
     let height = bounds.height / px(1.0);
@@ -656,4 +656,138 @@ pub fn render_uwp_backup_tools(
             )
         })
         .into_any_element()
+}
+
+/// Centered manual surface; this has no install, import or launch action.
+pub(super) fn render_manual_release_backup(
+    registration_checking: bool,
+    registration_failed: bool,
+    registration: Option<&crate::core::minecraft::uwp_registration::SystemUwpRegistration>,
+    window: &mut Window,
+    cx: &App,
+) -> AnyElement {
+    use crate::ui::components::{button::command, dialog, modal};
+    let colors = cx.global::<ThemeState>().colors(window.animation_time());
+    let i18n = cx.global::<I18n>();
+    let state = cx.global::<UwpBackupToolsState>();
+    let registration_title = t!("UwpSafety.registration_release");
+    let mut note = if registration_checking {
+        t!("UwpSafety.checking_title")
+    } else if registration_failed {
+        t!("UwpBackup.registration_check_failed")
+    } else if registration.is_none() {
+        t!("UwpBackup.no_store_release")
+    } else {
+        t!("UwpBackup.scanning")
+    };
+    if let Some(summary) = state.summary.as_ref().filter(|_| registration.is_some()) {
+        note = if summary.data_present && summary.file_count > 0 {
+            t!(
+                "UwpBackup.files_summary",
+                files = summary.file_count,
+                size = format(summary.total_size),
+                worlds = summary.worlds,
+                resource_packs = summary.resource_packs,
+                behavior_packs = summary.behavior_packs,
+                skin_packs = summary.skin_packs,
+                screenshots = summary.screenshots
+            )
+        } else {
+            t!("UwpBackup.no_files")
+        };
+    }
+    if let Some(error) = state.error.as_ref().filter(|_| registration.is_some()) {
+        let error = i18n.resolve(error);
+        note = t!("UwpBackup.error_detail", detail = error);
+    }
+    let exporting = state.export_task_id.is_some();
+    let can_export = registration.is_some()
+        && state
+            .summary
+            .as_ref()
+            .is_some_and(|summary| summary.data_present && summary.file_count > 0)
+        && !exporting;
+    let can_open_data = registration.is_some() && state.user_data_path.is_some();
+    let dismiss = super::uwp_safety::close_manual_release_backup;
+    let actions = colors.system_actions();
+    let mut body = v_stack()
+        .gap(px(8.))
+        .px(px(24.))
+        .pt(px(10.))
+        .pb(px(20.))
+        .child(
+            div()
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(registration_title),
+        )
+        .when_some(
+            registration.and_then(|value| value.version.as_ref()),
+            |body, value| {
+                body.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(colors.text_muted)
+                        .child(value.clone()),
+                )
+            },
+        )
+        .child(
+            div()
+                .text_size(px(13.))
+                .line_height(px(19.))
+                .text_color(colors.text_secondary)
+                .whitespace_normal()
+                .child(note),
+        )
+        .when(can_open_data, |body| {
+            body.child(
+                command(&actions, "manual-uwp-data-directory", false)
+                    .child(t!("UwpBackup.data_directory"))
+                    .on_click(|_, _, cx| open_user_data(cx)),
+            )
+        });
+    if let Some(status) = state.export_status.as_ref() {
+        body = body.child(
+            div()
+                .text_size(px(12.))
+                .text_color(colors.text_secondary)
+                .whitespace_normal()
+                .child(i18n.resolve(status)),
+        );
+    }
+    let panel = dialog::container(&colors, px(472.))
+        .child(dialog::title_bar(
+            &colors,
+            t!("UwpBackup.tool_title"),
+            dismiss,
+        ))
+        .child(body)
+        .child(dialog::actions(
+            &colors,
+            command(&actions, "manual-uwp-close", false)
+                .child(t!("common.close"))
+                .on_click(move |_, _, cx| dismiss(cx)),
+            div().when(registration.is_some(), |slot| {
+                slot.child(
+                    command(&actions, "manual-uwp-export", true)
+                        .child(if exporting {
+                            t!("UwpBackup.exporting")
+                        } else {
+                            t!("UwpBackup.export_backup")
+                        })
+                        .tab_stop(can_export)
+                        .opacity(if can_export { 1. } else { 0.55 })
+                        .when(can_export, |button| {
+                            button.on_click(|_, window, cx| start_export(window, cx))
+                        }),
+                )
+            }),
+        ));
+    modal::dismissible_layer(
+        panel,
+        colors.backdrop,
+        std::rc::Rc::new(dismiss),
+        modal::DismissOptions::default(),
+    )
 }

@@ -32,6 +32,12 @@ impl Render for DropdownOverlayView {
             component = "dropdown-overlay",
             "dropdown overlay render"
         );
+        let overlay = cx.global::<DropdownOverlayState>();
+        let owner = window.window_handle().window_id().as_u64();
+        if overlay.revision_for_id(owner, crate::ui::onboarding::LANGUAGE_SELECT_ID).is_some() {
+            // The onboarding dropdown belongs above the first-run surface in RootView.
+            return div();
+        }
         div().absolute().inset_0().child(dropdown::render_overlay(
             window,
             cx.global::<DropdownOverlayState>(),

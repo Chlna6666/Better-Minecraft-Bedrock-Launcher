@@ -26,6 +26,9 @@ static AUTH_STATE: Lazy<(watch::Sender<AuthSnapshot>, watch::Receiver<AuthSnapsh
 static ACCOUNT_LOCK: Lazy<std::sync::Mutex<()>> = Lazy::new(|| std::sync::Mutex::new(()));
 static PREAUTH_CACHE: Lazy<std::sync::Mutex<Option<(String, Vec<u8>, std::time::Instant)>>> =
     Lazy::new(|| std::sync::Mutex::new(None));
+static VERIFIED_PROFILE: std::sync::Mutex<Option<(String, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+const PROFILE_REUSE_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 static FLOW_GENERATION: AtomicU64 = AtomicU64::new(0);
 static FLOW_RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -210,6 +213,44 @@ pub(crate) fn start_login() -> Result<(), String> {
 pub(crate) fn cancel_login() {
     FLOW_GENERATION.fetch_add(1, Ordering::AcqRel);
     publish(AuthSnapshot::stable_from_current());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AccountReadiness {
+    Ready,
+    Verifying,
+    Cold,
+}
+
+fn account_readiness_for(
+    snapshot: &AuthSnapshot,
+    account_id: &str,
+    fresh: bool,
+) -> AccountReadiness {
+    if snapshot.active_account_id.as_deref() != Some(account_id) {
+        return AccountReadiness::Cold;
+    }
+    match snapshot.phase {
+        AuthPhase::SignedIn if fresh
+            && snapshot.profile.as_ref().is_some_and(|profile| profile.xuid == account_id) =>
+        {
+            AccountReadiness::Ready
+        }
+        AuthPhase::Restoring | AuthPhase::AuthenticatingXbox => AccountReadiness::Verifying,
+        _ => AccountReadiness::Cold,
+    }
+}
+
+pub(super) fn account_readiness(account_id: &str) -> AccountReadiness {
+    // Startup already warms the committed managed account while Windows probes
+    // its local user. Briefly reuse that exact identity, not a saved profile or
+    // another account's credentials. Do not refresh dormant accounts on timers.
+    let fresh = VERIFIED_PROFILE.lock().is_ok_and(|cache| {
+        cache.as_ref().is_some_and(|(xuid, checked)| {
+            xuid == account_id && checked.elapsed() < PROFILE_REUSE_WINDOW
+        })
+    });
+    account_readiness_for(&current_snapshot(), account_id, fresh)
 }
 
 pub(crate) fn switch_account(account_id: String) -> Result<(), String> {
@@ -553,6 +594,7 @@ async fn restore_session(generation: u64) -> Result<AuthSnapshot, AuthError> {
         expected_account_id,
         AuthenticationCleanup {
             delete_legacy_token: candidate.legacy,
+            profile_only: !candidate.legacy,
             ..AuthenticationCleanup::default()
         },
     )
@@ -563,6 +605,7 @@ async fn restore_session(generation: u64) -> Result<AuthSnapshot, AuthError> {
 struct AuthenticationCleanup {
     delete_legacy_token: bool,
     clear_prefix_credentials: bool,
+    profile_only: bool,
 }
 
 async fn finish_authentication(
@@ -572,29 +615,24 @@ async fn finish_authentication(
     expected_account_id: Option<String>,
     cleanup: AuthenticationCleanup,
 ) -> Result<AuthSnapshot, AuthError> {
-    let preauth = xbox::authenticate(&client, &token.access_token).await?;
+    let (profile, device_json) = if cleanup.profile_only {
+        (xbox::authenticate_profile(&client, &token.access_token).await?, None)
+    } else {
+        let preauth = xbox::authenticate(&client, &token.access_token).await?;
+        let device_json = preauth.winegdk_json().ok();
+        (preauth.profile, device_json)
+    };
     if !current_generation(generation) {
         return Err(AuthError::Cancelled);
     }
     if expected_account_id
         .as_deref()
-        .is_some_and(|account_id| account_id != preauth.profile.xuid)
+        .is_some_and(|account_id| account_id != profile.xuid)
     {
         return Err(AuthError::Protocol(
             "Microsoft 刷新凭证返回了不匹配的 Xbox 账号".to_string(),
         ));
     }
-    if let Ok(device_json) = preauth.winegdk_json() {
-        if let Ok(mut cache) = PREAUTH_CACHE.lock() {
-            *cache = Some((
-                preauth.profile.xuid.clone(),
-                device_json,
-                std::time::Instant::now(),
-            ));
-        }
-    }
-
-    let profile = preauth.profile;
 
     let profile_for_storage = profile.clone();
     let catalog = crate::tasks::runtime::blocking::run_io(move || {
@@ -618,6 +656,18 @@ async fn finish_authentication(
     .map_err(AuthError::Runtime)?
     .map_err(AuthError::Storage)?
     .ok_or(AuthError::Cancelled)?;
+    if !current_generation(generation) {
+        return Err(AuthError::Cancelled);
+    }
+    let checked_at = std::time::Instant::now();
+    if let Ok(mut cache) = VERIFIED_PROFILE.lock() {
+        *cache = Some((profile.xuid.clone(), checked_at));
+    }
+    if let Some(device_json) = device_json
+        && let Ok(mut cache) = PREAUTH_CACHE.lock()
+    {
+        *cache = Some((profile.xuid.clone(), device_json, checked_at));
+    }
     Ok(AuthSnapshot::from_catalog(
         AuthPhase::SignedIn,
         &catalog,
@@ -629,7 +679,7 @@ async fn switch_account_flow(
     account_id: String,
     generation: u64,
 ) -> Result<AuthSnapshot, AuthError> {
-    let (mut catalog, profile, refresh_token) = crate::tasks::runtime::blocking::run_io(move || {
+    let (profile, refresh_token) = crate::tasks::runtime::blocking::run_io(move || {
         let _guard = ACCOUNT_LOCK
             .lock()
             .map_err(|_| "Microsoft 登录凭证锁已损坏".to_string())?;
@@ -640,16 +690,14 @@ async fn switch_account_flow(
             .ok_or_else(|| "要切换的 Xbox 账号不存在".to_string())?;
         let refresh_token = secret_store::load_account_refresh_token(&account_id)?
             .ok_or_else(|| format!("账号 {} 的加密登录凭证不存在", profile.gamertag))?;
-        Ok((catalog, profile, refresh_token))
+        Ok((profile, refresh_token))
     })
     .await
     .map_err(AuthError::Runtime)?
     .map_err(AuthError::Storage)?;
-    catalog.active_account_id = Some(profile.xuid.clone());
-    if !publish_for(
-        generation,
-        AuthSnapshot::from_catalog(AuthPhase::SwitchingAccount, &catalog, Some(profile.clone())),
-    ) {
+    // Leave the committed account selected throughout verification. If the
+    // network or identity check fails, the error snapshot still refers to it.
+    if !current_generation(generation) {
         return Err(AuthError::Cancelled);
     }
     let client = msa::client()?;
@@ -661,6 +709,7 @@ async fn switch_account_flow(
         Some(profile.xuid),
         AuthenticationCleanup {
             clear_prefix_credentials: true,
+            profile_only: true,
             ..AuthenticationCleanup::default()
         },
     )
@@ -739,7 +788,7 @@ async fn remove_account_flow(
     .await
 }
 
-fn current_snapshot() -> AuthSnapshot {
+pub(super) fn current_snapshot() -> AuthSnapshot {
     AUTH_STATE.1.borrow().clone()
 }
 
@@ -757,4 +806,34 @@ fn current_generation(generation: u64) -> bool {
 
 fn publish(snapshot: AuthSnapshot) {
     AUTH_STATE.0.send_replace(snapshot);
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+
+    #[test]
+    fn account_readiness_reuses_only_the_fresh_verified_identity() {
+        let mut snapshot = AuthSnapshot::signed_out();
+        let profile = XboxProfile {
+            xuid: "100".into(),
+            gamertag: "Test".into(),
+            display_name: String::new(),
+            gamerscore: None,
+            avatar_url: None,
+        };
+        snapshot.accounts.push(profile.clone());
+        snapshot.profile = Some(profile);
+        snapshot.active_account_id = Some("100".into());
+        snapshot.phase = AuthPhase::Restoring;
+        assert_eq!(account_readiness_for(&snapshot, "100", true), AccountReadiness::Verifying);
+        assert_eq!(account_readiness_for(&snapshot, "200", true), AccountReadiness::Cold);
+        snapshot.phase = AuthPhase::SignedIn;
+        assert_eq!(account_readiness_for(&snapshot, "100", true), AccountReadiness::Ready);
+        assert_eq!(account_readiness_for(&snapshot, "100", false), AccountReadiness::Cold);
+        snapshot.profile.as_mut().unwrap().xuid = "200".into();
+        assert_eq!(account_readiness_for(&snapshot, "100", true), AccountReadiness::Cold);
+        snapshot.phase = AuthPhase::Error;
+        assert_eq!(account_readiness_for(&snapshot, "100", true), AccountReadiness::Cold);
+    }
 }

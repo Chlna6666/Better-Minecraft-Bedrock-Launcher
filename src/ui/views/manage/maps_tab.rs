@@ -33,8 +33,7 @@ impl ManagePageView {
     ) {
         window.defer(cx, move |_window, cx| {
             let default_file_name = format!("{}.mcworld", asset.display_name);
-            let Some(target) =
-                pick_save_path("Minecraft World", &["mcworld"], &default_file_name)
+            let Some(target) = pick_save_path("Minecraft World", &["mcworld"], &default_file_name)
             else {
                 return;
             };
@@ -63,103 +62,345 @@ impl ManagePageView {
     }
 }
 
-pub(super) fn append_map_asset_actions(
-    actions: Div,
+const MAP_CARD_MIN_WIDTH: f32 = 265.;
+pub(super) const MAP_CARD_GAP: f32 = 18.;
+pub(super) const MAP_CARD_ROW_PITCH: f32 = 300.;
+pub(super) const MAP_CARD_THUMBNAIL_HEIGHT: f32 = 170.;
+
+pub(super) fn map_grid_geometry(width: f32) -> (usize, f32) {
+    // The grid has stable columns: search results do not stretch a single map
+    // or the final incomplete row into a full-width banner.
+    let columns = (((width + MAP_CARD_GAP) / (MAP_CARD_MIN_WIDTH + MAP_CARD_GAP)).floor() as usize)
+        .clamp(1, 3);
+    let card_width = ((width - MAP_CARD_GAP * (columns - 1) as f32) / columns as f32).max(1.);
+    (columns, card_width)
+}
+
+pub(super) fn render_map_loading(
+    colors: &ThemeColors,
+    viewport: Size<Pixels>,
+    cx: &mut Context<ManagePageView>,
+) -> AnyElement {
+    let (columns, width) = map_grid_geometry(asset_content_width(viewport.width));
+    render_manage_loading_grid(
+        colors, viewport.height, columns, width,
+        MAP_CARD_ROW_PITCH, MAP_CARD_GAP, MAP_CARD_THUMBNAIL_HEIGHT, cx,
+    )
+}
+
+pub(super) fn render_map_grid(
     colors: &ThemeColors,
     version: &ManagedVersionEntry,
-    asset: &ManageAssetEntry,
-    action_key: &SharedString,
+    state: &ManagePageState,
+    indices: &[usize],
+    scroll: &ScrollHandle,
+    width: f32,
     cx: &mut Context<ManagePageView>,
-) -> Div {
-    actions
-        .child(
-            compact_icon_button(
-                colors,
-                SharedString::from(format!("manage-map-preview-{}", asset.key)),
-                lucide_gpui::icon!(eye),
-            )
-            .on_mouse_down(MouseButton::Left, {
-                let version = version.clone();
-                let key = action_key.clone();
-                cx.listener(move |_this, _, _, cx| {
-                    let asset = resolve_asset_by_key(cx.global::<ManagePageState>(), &key);
-                    if let Some(asset) = asset {
-                        crate::ui::window::map_viewer::open(
-                            crate::ui::window::map_viewer::Init {
-                                version: version.clone(),
-                                world_path: asset.file_path.clone(),
-                                asset,
-                                initial_mode: bedrock_map_render::RenderMode::SurfaceBlocks,
-                            },
-                            cx,
-                        );
-                    }
+) -> AnyElement {
+    let (columns, column_width) = map_grid_geometry(width);
+    let count = indices.len().div_ceil(columns);
+    let indices = indices.to_vec();
+    let assets = state.assets.clone();
+    let selecting = state.asset_selection_mode;
+    let selected: HashSet<_> = state.selected_asset_keys.iter().cloned().collect();
+    let colors = colors.clone();
+    let version = version.clone();
+    uniform_list(
+        "manage-map-grid",
+        count,
+        cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+            range
+                .map(|row| {
+                    let start = row * columns;
+                    h_stack()
+                        .w_full()
+                        .h(px(MAP_CARD_ROW_PITCH))
+                        .pb(px(MAP_CARD_GAP))
+                        .gap(px(MAP_CARD_GAP))
+                        .children(
+                            indices[start..(start + columns).min(indices.len())]
+                                .iter()
+                                .filter_map(|index| assets.get(*index))
+                                .filter(|asset| matches!(asset.kind, state::ManageAssetKind::Map))
+                                .map(|asset| {
+                                    div().w(px(column_width)).flex_none().h_full().child(
+                                        render_map_card(
+                                            &colors,
+                                            &version,
+                                            asset,
+                                            selecting,
+                                            selecting && selected.contains(&asset.key),
+                                            cx,
+                                        ),
+                                    )
+                                }),
+                        )
                 })
-            }),
+                .collect()
+        }),
+    )
+    .with_sizing_behavior(ListSizingBehavior::Auto)
+    .with_item_height(px(MAP_CARD_ROW_PITCH))
+    .track_scroll(UniformListScrollHandle::with_base_handle(scroll.clone()))
+    .size_full()
+    .min_h(px(0.))
+    .min_w(px(0.))
+    .into_any_element()
+}
+
+pub(super) fn open_map_workbench(version: ManagedVersionEntry, asset: ManageAssetEntry, window: &Window, cx: &mut App) {
+    crate::ui::window::map_viewer::open(
+        Some(crate::ui::window::map_viewer::Init {
+            version: Some(version),
+            world_path: std::path::PathBuf::from(asset.file_path.as_ref()),
+            world_name: asset.display_name,
+            initial_mode: bedrock_map_render::RenderMode::SurfaceBlocks,
+        }),
+        window,
+        cx,
+    );
+}
+
+fn render_map_card(
+    c: &ThemeColors,
+    version: &ManagedVersionEntry,
+    asset: &ManageAssetEntry,
+    selecting: bool,
+    selected: bool,
+    cx: &mut Context<ManagePageView>,
+) -> AnyElement {
+    use crate::ui::components::icon::themed_icon;
+    let map_id = asset.key.clone();
+    let ink = c.text_secondary;
+    let fallback = move || {
+        center()
+            .size_full()
+            .child(themed_icon(lucide_gpui::icon!(map), 38., ink))
+            .into_any_element()
+    };
+    let preview = asset.icon_path.as_ref().map_or_else(fallback, |path| {
+        img(std::path::PathBuf::from(path.as_ref()))
+            .size_full()
+            .object_fit(ObjectFit::Cover)
+            .render_to_bounds()
+            .with_fallback(fallback)
+            .into_any_element()
+    });
+    let open = {
+        let key = map_id.clone();
+        let version = version.clone();
+        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            if let Some(asset) = resolve_asset_by_key(cx.global::<ManagePageState>(), &key) {
+                open_map_workbench(version.clone(), asset, window, cx);
+            }
+        }
+    };
+
+    let crumbs = [
+        asset.detail.as_ref(),
+        asset.size_label.as_ref(),
+        asset.modified_label.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|text| text.as_ref())
+    .collect::<Vec<&str>>()
+    .join(" · ");
+    let menu_view = cx.entity().downgrade();
+    let menu_key = map_id.clone();
+    let edit_view = cx.entity().downgrade();
+    let edit_key = map_id.clone();
+    let workbench_label = t!("Dock.workspace");
+    let more = Dropdown::with_trigger(
+        (ElementId::from("manage-map-more"), map_id.clone()),
+        c,
+        px(32.),
+        px(32.),
+        t!("Library.more"),
+        vec![
+            DropdownOption::from(t!("LauncherSettings.logs.open")),
+            DropdownOption::from(t!("MapViewer.menu.create_full_backup")),
+            DropdownOption::from(t!("MapViewer.export")),
+        ],
+        usize::MAX,
+        true,
+        |colors, _, _, _, _, _| {
+            center()
+                .size_full()
+                .cursor_pointer()
+                .child(themed_icon(
+                    lucide_gpui::icon!(ellipsis),
+                    16.,
+                    colors.text_primary,
+                ))
+                .into_any_element()
+        },
+        move |index, window, cx| {
+            let Some(asset) = resolve_asset_by_key(cx.global::<ManagePageState>(), &menu_key)
+            else {
+                return;
+            };
+            let _ = menu_view.update(cx, |this, cx| match index {
+                0 => this.open_asset_folder(asset.open_path, cx),
+                1 => this.backup_map_asset(asset, cx),
+                2 => this.export_map_asset(asset, window, cx),
+                _ => {}
+            });
+        },
+    )
+    .flat_trigger()
+    .rounded(px(7.))
+    .align_menu_end();
+
+    v_stack()
+        .size_full()
+        .rounded(px(16.))
+        .border_1()
+        .border_color(if selected { c.accent } else { c.border })
+        .bg(c.paper)
+        .overflow_hidden()
+        .child(
+            div()
+                .id((ElementId::from("manage-map-preview"), map_id.clone()))
+                .w_full()
+                .h(px(MAP_CARD_THUMBNAIL_HEIGHT))
+                .flex_none()
+                .bg(c.surface)
+                .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|s| s.border_2().border_color(c.accent))
+                .child(preview)
+                .on_click(open.clone()),
         )
         .child(
-            compact_icon_button(
-                colors,
-                SharedString::from(format!("manage-map-edit-{}", asset.key)),
-                lucide_gpui::icon!(file_pen_line),
-            )
-            .on_mouse_down(MouseButton::Left, {
-                let key = action_key.clone();
-                cx.listener(move |this, _, window, cx| {
-                    let asset = resolve_asset_by_key(cx.global::<ManagePageState>(), &key);
-                    if let Some(asset) = asset {
-                        this.open_level_dat_editor(asset, window, cx);
-                    }
-                })
-            }),
+            h_stack()
+                .items_center()
+                .gap(px(7.))
+                .px(px(12.))
+                .pt(px(7.))
+                .when(selecting, |row| row.child(
+                    labelled_compact_icon_button(
+                        c,
+                        (ElementId::from("manage-map-check"), map_id.clone()),
+                        if selected {
+                            lucide_gpui::icon!(square_check)
+                        } else {
+                            lucide_gpui::icon!(square)
+                        },
+                        if selected {
+                            t!("ManagePage.mod_clear_selection")
+                        } else {
+                            asset.display_name.clone()
+                        },
+                    )
+                    .text_color(if selected {
+                        c.accent_text
+                    } else {
+                        c.text_secondary
+                    })
+                    .tab_index(0)
+                    .on_click({
+                        let key = map_id.clone();
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_asset_selection(key.clone(), cx)
+                        })
+                    }),
+                ))
+                .child(
+                    v_stack()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(1.))
+                        .child(formatted_single_line(
+                            asset.display_name.clone(),
+                            c,
+                            px(14.),
+                            c.text_primary,
+                        ))
+                        .when(!crumbs.is_empty(), |meta| {
+                            meta.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(c.text_secondary)
+                                    .child(crumbs),
+                            )
+                        }),
+                )
+                .child(
+                    labelled_compact_icon_button(
+                        c,
+                        (ElementId::from("manage-map-edit"), map_id.clone()),
+                        lucide_gpui::icon!(file_pen_line),
+                        t!("LevelDat.title"),
+                    )
+                    .tab_index(0)
+                    .on_click(move |_, window, cx| {
+                        if let Some(asset) =
+                            resolve_asset_by_key(cx.global::<ManagePageState>(), &edit_key)
+                        {
+                            let _ = edit_view.update(cx, |this, cx| {
+                                this.open_level_dat_editor(asset, window, cx)
+                            });
+                        }
+                    }),
+                )
+                .child(more),
         )
         .child(
-            compact_icon_button(
-                colors,
-                SharedString::from(format!("manage-map-backup-{}", asset.key)),
-                lucide_gpui::icon!(archive),
-            )
-            .on_mouse_down(MouseButton::Left, {
-                let key = action_key.clone();
-                cx.listener(move |this, _, _, cx| {
-                    let asset = resolve_asset_by_key(cx.global::<ManagePageState>(), &key);
-                    if let Some(asset) = asset {
-                        this.backup_map_asset(asset, cx);
-                    }
-                })
-            }),
+            h_stack()
+                .items_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .pt(px(8.))
+                .pb(px(10.))
+                .child(
+                    flat_action(
+                        c,
+                        (ElementId::from("manage-map-workbench"), map_id.clone()),
+                        false,
+                    )
+                    .flex_1()
+                    .child(themed_icon(lucide_gpui::icon!(map), 15., c.text_secondary))
+                    .child(div().truncate().child(workbench_label))
+                    .on_click(open),
+                )
+                .child(
+                    flat_action(
+                        c,
+                        (ElementId::from("manage-map-launch"), map_id.clone()),
+                        false,
+                    )
+                    .flex_1()
+                    .child(filled_play(15., c.text_primary))
+                    .child(div().truncate().child(t!("Sidebar.launch")))
+                    .on_click({
+                        let version = version.clone();
+                        let view = cx.entity().downgrade();
+                        move |_, _, cx| {
+                            if let Some(asset) =
+                                resolve_asset_by_key(cx.global::<ManagePageState>(), &map_id)
+                            {
+                                let _ = view
+                                    .update(cx, |_, cx| launch_map_version(&version, &asset, cx));
+                            }
+                        }
+                    }),
+                ),
         )
-        .child(
-            compact_icon_button(
-                colors,
-                SharedString::from(format!("manage-map-export-{}", asset.key)),
-                lucide_gpui::icon!(share_2),
-            )
-            .on_mouse_down(MouseButton::Left, {
-                let key = action_key.clone();
-                cx.listener(move |this, _, window, cx| {
-                    let asset = resolve_asset_by_key(cx.global::<ManagePageState>(), &key);
-                    if let Some(asset) = asset {
-                        this.export_map_asset(asset, window, cx);
-                    }
-                })
-            }),
-        )
-        .child(
-            compact_icon_button(
-                colors,
-                SharedString::from(format!("manage-map-launch-{}", asset.key)),
-                lucide_gpui::icon!(play),
-            )
-            .on_mouse_down(MouseButton::Left, {
-                let version = version.clone();
-                let key = action_key.clone();
-                cx.listener(move |_this, _, _, cx| {
-                    let asset = resolve_asset_by_key(cx.global::<ManagePageState>(), &key);
-                    if let Some(asset) = asset {
-                        launch_map_version(&version, &asset, cx);
-                    }
-                })
-            }),
-        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_grid_geometry;
+
+    #[test]
+    fn map_columns_respond_only_to_width_not_result_count() {
+        assert_eq!(map_grid_geometry(240.), (1, 240.));
+        assert_eq!(map_grid_geometry(547.), (1, 547.));
+        assert_eq!(map_grid_geometry(548.), (2, 265.));
+        assert_eq!(map_grid_geometry(972.), (3, 312.));
+        assert_eq!(map_grid_geometry(1125.), (3, 363.));
+    }
 }

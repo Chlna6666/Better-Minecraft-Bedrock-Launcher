@@ -13,6 +13,15 @@ impl View {
         self.ui_state.right_panel_open && self.ui_state.active_right_panel.is_import()
     }
 
+    pub(super) fn import_has_source(&self) -> bool {
+        match self.ui_state.active_right_panel {
+            MapViewerRightPanel::Generator => self.generator.source.is_some(),
+            MapViewerRightPanel::ImageGenerator => self.image_generator.source.is_some(),
+            MapViewerRightPanel::MapImage => self.map_image.source.is_some() || self.map_image.pending_bundle.is_some(),
+            _ => false,
+        }
+    }
+
     /// Switch central content, rebuilding cancelled placement from the decoded result.
     /// This changes UI state only; confirmation owns the world write.
     pub(super) fn set_import_workspace_mode(
@@ -41,6 +50,7 @@ impl View {
             self.map_image.picking_frame_center = false;
         }
         self.ui_state.import_workspace_mode = mode;
+        self.update_viewport_after_dock_change(cx);
         let colors = self.theme_colors(cx);
         self.sync_canvas_snapshot(colors, cx);
         cx.notify();
@@ -117,19 +127,12 @@ impl View {
         let preview = self.ui_state.import_workspace_mode == ImportWorkspaceMode::Preview;
         let inventory_target = self.ui_state.active_right_panel == MapViewerRightPanel::MapImage
             && self.installing_to_player();
-        let source_missing = match self.ui_state.active_right_panel {
-            MapViewerRightPanel::Generator => self.generator.source.is_none(),
-            MapViewerRightPanel::ImageGenerator => self.image_generator.source.is_none(),
-            MapViewerRightPanel::MapImage => {
-                self.map_image.source.is_none() && self.map_image.pending_bundle.is_none()
-            }
-            _ => false,
-        };
-        let shows_world_canvas = !source_missing && !preview && !inventory_target;
-        let body = if source_missing {
-            self.render_import_source_empty_state(colors, cx)
-                .into_any_element()
-        } else if preview {
+        let source_missing = !self.import_has_source();
+        if source_missing {
+            return self.render_import_source_empty_state(colors, cx);
+        }
+        let shows_world_canvas = !preview && !inventory_target;
+        let body = if preview {
             self.render_import_result(colors, cx).into_any_element()
         } else if inventory_target {
             self.render_map_inventory_workspace(colors)
@@ -148,16 +151,7 @@ impl View {
             .flex_col()
             // Commands are part of layout, above the preview; never overlay the world.
             .child(self.render_import_workspace_toolbar(colors, cx))
-            .when(
-                (preview && self.ui_state.active_right_panel != MapViewerRightPanel::Generator)
-                    || self.ui_state.active_right_panel == MapViewerRightPanel::MapImage
-                    || self.import_task_snapshot().is_some()
-                    || matches!(
-                        self.ui_state.active_right_panel,
-                        MapViewerRightPanel::Generator | MapViewerRightPanel::ImageGenerator
-                    ),
-                |workspace| workspace.child(self.render_import_actions(colors, cx)),
-            )
+            .child(self.render_import_actions(colors, cx))
             .child(
                 div()
                     .flex()
@@ -229,32 +223,12 @@ impl View {
     fn render_import_workspace_toolbar(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> Div {
         let preview = self.ui_state.import_workspace_mode == ImportWorkspaceMode::Preview;
         let is_map_image = self.ui_state.active_right_panel == MapViewerRightPanel::MapImage;
-        let (workspace_kind, workspace_title) = match self.ui_state.active_right_panel {
-            MapViewerRightPanel::Generator => {
-                ("3D MODEL", t!("MapViewer.import.workspace.model_to_blocks"))
-            }
-            MapViewerRightPanel::ImageGenerator => {
-                ("IMAGE / BLOCK", t!("MapViewer.import.workspace.pixel_art"))
-            }
-            MapViewerRightPanel::MapImage => {
-                ("IMAGE / MAP", t!("MapViewer.import.workspace.map_art"))
-            }
-            _ => ("IMPORT", t!("MapViewer.import.workspace.import_editor")),
-        };
-        let source_available = match self.ui_state.active_right_panel {
-            MapViewerRightPanel::Generator => self.generator.source.is_some(),
-            MapViewerRightPanel::ImageGenerator => self.image_generator.source.is_some(),
-            MapViewerRightPanel::MapImage => self.map_image.source.is_some(),
-            _ => false,
-        };
         div()
             .flex_none()
-            .mx(px(8.0))
-            .mt(px(4.0))
             .occlude()
-            .p(px(6.0))
-            .rounded(px(8.0))
-            .bg(colors.surface)
+            .px(px(9.))
+            .py(px(4.))
+            .bg(colors.paper)
             .flex()
             .flex_wrap()
             .items_center()
@@ -263,63 +237,27 @@ impl View {
                 cx.stop_propagation()
             })
             .child(
-                div()
-                    .min_w(px(104.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(colors.text_secondary)
-                            .child(workspace_kind),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors.text_primary)
-                            .child(workspace_title),
-                    ),
-            )
-            .child(div().w(px(1.0)).h(px(28.0)).bg(colors.border))
-            .children(
-                [
-                    (
-                        ImportWorkspaceMode::Preview,
-                        "01",
-                        if is_map_image {
+                div().flex().items_center().gap(px(2.))
+                    .children([
+                        (ImportWorkspaceMode::Preview, if is_map_image {
                             t!("MapViewer.import.workspace.stage_tile_preview")
                         } else {
                             t!("MapViewer.import.workspace.stage_conversion_preview")
-                        },
-                    ),
-                    (
-                        ImportWorkspaceMode::Placement,
-                        "02",
-                        if is_map_image {
+                        }),
+                        (ImportWorkspaceMode::Placement, if is_map_image {
                             t!("MapViewer.import.workspace.stage_position_and_write")
                         } else {
                             t!("MapViewer.import.workspace.stage_world_placement")
-                        },
-                    ),
-                ]
-                .into_iter()
-                .map(|(mode, number, label)| {
-                    crate::ui::components::inspector::stage_tab(
-                        colors,
-                        number,
-                        label,
-                        self.ui_state.import_workspace_mode == mode,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _event, _window, cx| {
-                            this.set_import_workspace_mode(mode, cx);
-                            cx.stop_propagation();
                         }),
-                    )
-                }),
+                    ].into_iter().map(|(mode, label)| {
+                        super::panels::mode_button(colors, label, self.ui_state.import_workspace_mode == mode)
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                                if this.ui_state.import_workspace_mode != mode {
+                                    this.set_import_workspace_mode(mode, cx);
+                                }
+                                cx.stop_propagation();
+                            }))
+                    })),
             )
             // Source replacement lives in the dedicated right inspector card.
             // Avoid duplicating the same action in a cramped central toolbar.
@@ -328,6 +266,8 @@ impl View {
                 preview && self.ui_state.active_right_panel == MapViewerRightPanel::Generator,
                 |toolbar| toolbar.child(self.obj_import_actions(colors, cx)),
             )
+            .when(preview && self.ui_state.active_right_panel == MapViewerRightPanel::ImageGenerator,
+                |bar| bar.child(self.image_import_actions(colors, cx)))
             .when(is_map_image, |bar| {
                 bar.child(
                     div()
@@ -359,9 +299,7 @@ impl View {
                 },
             )
             .when(
-                preview
-                    && source_available
-                    && self.ui_state.active_right_panel != MapViewerRightPanel::MapImage,
+                preview && !is_map_image,
                 |bar| {
                     bar.child(
                         choice::chip(colors, t!("MapViewer.import.workspace.reset_view"), false)
@@ -394,10 +332,18 @@ impl View {
             .child(body)
     }
 
+    pub(super) fn stack_source_and_result(&self) -> bool {
+        let width = self.window_width - super::layout::IDE_ACTIVITY_WIDTH
+            - if self.ui_state.parameters_hidden { 0. } else { self.ui_state.right_panel_width + super::layout::IDE_SPLITTER_WIDTH };
+        // Prefer side-by-side when stacking would leave two tiny letterboxes.
+        let free_height = self.window_height - if self.ui_state.bottom_panel_open { self.ui_state.bottom_panel_height } else { 0. };
+        width < 520. && free_height > 650.
+    }
+
     /// Real OBJ source geometry versus the generated block mesh. Both consume
     /// immutable GPU scene snapshots; no triangulation or file IO occurs in Paint.
     fn render_obj_source_comparison(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> Div {
-        let narrow = self.viewport.width < 680.0;
+        let narrow = self.stack_source_and_result();
         div()
             .flex_1()
             .min_w(px(0.0))
@@ -425,7 +371,7 @@ impl View {
                             // to the voxel result (no independent orbit camera).
                             let (camera, transform) = super::preview_3d_source::viewport_parameters(
                                 [0.0; 3],
-                                0.91,
+                                0.72,
                                 self.preview_3d.camera,
                                 self.preview_3d.model_rotation,
                             );
@@ -435,9 +381,8 @@ impl View {
                                 .unwrap_or(source);
                             panel
                                 .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(colors.text_secondary)
+                                    div().h(px(25.)).flex_none().px(px(9.)).line_height(px(25.))
+                                        .truncate().text_size(px(11.5)).text_color(colors.text_secondary)
                                         .child(t!(
                                             "MapViewer.import.workspace.source_model_stats",
                                             triangles = original.total_triangles,
@@ -453,94 +398,8 @@ impl View {
                                         )),
                                 )
                                 .child(
-                                    div()
-                                        .relative()
-                                        .flex_1()
-                                        .min_h(px(0.0))
-                                        .rounded(px(7.0))
-                                        .overflow_hidden()
-                                        .child(gpui_3d::scene_view::element(Arc::new(scene)))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(
-                                                |this, event: &MouseDownEvent, _window, cx| {
-                                                    this.preview_3d_begin_drag(
-                                                        Preview3dDragMode::RotateModel,
-                                                        event.position,
-                                                        cx,
-                                                    );
-                                                    cx.stop_propagation();
-                                                },
-                                            ),
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Right,
-                                            cx.listener(
-                                                |this, event: &MouseDownEvent, _window, cx| {
-                                                    this.preview_3d_begin_drag(
-                                                        Preview3dDragMode::OrbitCamera,
-                                                        event.position,
-                                                        cx,
-                                                    );
-                                                    cx.stop_propagation();
-                                                },
-                                            ),
-                                        )
-                                        .on_mouse_move(cx.listener(
-                                            |this, event: &MouseMoveEvent, _window, cx| {
-                                                match event.pressed_button {
-                                                    Some(MouseButton::Left) => {
-                                                        this.preview_3d_rotate_model_to(
-                                                            event.position,
-                                                            cx,
-                                                        );
-                                                    }
-                                                    Some(MouseButton::Right) => {
-                                                        this.preview_3d_orbit_camera_to(
-                                                            event.position,
-                                                            cx,
-                                                        );
-                                                    }
-                                                    _ => {
-                                                        this.release_preview_3d_pointer_capture(
-                                                            "source obj mouse leave",
-                                                            cx,
-                                                        );
-                                                    }
-                                                }
-                                                cx.stop_propagation();
-                                            },
-                                        ))
-                                        .on_mouse_up(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.release_preview_3d_pointer_capture(
-                                                    "source obj mouse up",
-                                                    cx,
-                                                );
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .on_mouse_up(
-                                            MouseButton::Right,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.release_preview_3d_pointer_capture(
-                                                    "source obj right mouse up",
-                                                    cx,
-                                                );
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .on_scroll_wheel(cx.listener(
-                                            |this, event: &ScrollWheelEvent, _, cx| {
-                                                let delta = event.delta.pixel_delta(px(48.0));
-                                                this.preview_3d_zoom_by(
-                                                    if delta.y > px(0.0) { 1.12 } else { 0.90 },
-                                                    cx,
-                                                );
-                                                cx.stop_propagation();
-                                            },
-                                        )),
+                                    self.preview_pointer_surface(colors, cx)
+                                        .child(gpui_3d::scene_view::element(Arc::new(scene))),
                                 )
                         },
                     )
@@ -698,37 +557,25 @@ impl View {
         }
     }
 
-    /// Empty source is an actionable editor state, not a centered splash screen.
-    /// Keep the import call-to-action near the workflow controls at the top.
+    /// A single drop target: no source inspector, disabled exports or inactive
+    /// placement commands until there is a document to operate on.
     fn render_import_source_empty_state(
         &self,
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
-        let (title, description, action, drop_hint) = match self.ui_state.active_right_panel {
-            MapViewerRightPanel::Generator => (
-                t!("MapViewer.import.workspace.empty_obj_title"),
-                t!("MapViewer.import.workspace.empty_obj_description"),
-                t!("MapViewer.import.workspace.empty_obj_action"),
-                t!("MapViewer.import.workspace.empty_obj_drop_hint"),
+        let (icon, title, description, action) = match self.ui_state.workspace() {
+            Workspace::Model => (
+                lucide_gpui::icon!(blocks), t!("MapViewer.studio.model"),
+                t!("MapViewer.studio.drop_model"), t!("MapViewer.studio.choose_model"),
             ),
-            MapViewerRightPanel::ImageGenerator => (
-                t!("MapViewer.import.workspace.empty_image_block_title"),
-                t!("MapViewer.import.workspace.empty_image_block_description"),
-                t!("MapViewer.import.workspace.choose_image_action"),
-                t!("MapViewer.import.workspace.empty_image_drop_hint"),
-            ),
-            MapViewerRightPanel::MapImage => (
-                t!("MapViewer.import.workspace.empty_map_title"),
-                t!("MapViewer.import.workspace.empty_map_description"),
-                t!("MapViewer.import.workspace.choose_image_action"),
-                t!("MapViewer.import.workspace.empty_image_drop_hint"),
+            Workspace::Pixels => (
+                lucide_gpui::icon!(image), t!("MapViewer.import.workspace.empty_image_block_title"),
+                t!("MapViewer.studio.drop_image"), t!("MapViewer.import.workspace.choose_image_action"),
             ),
             _ => (
-                t!("MapViewer.import.workspace.empty_generic_title"),
-                t!("MapViewer.import.workspace.empty_generic_description"),
-                t!("MapViewer.import.workspace.empty_generic_action"),
-                t!("MapViewer.import.workspace.empty_generic_drop_hint"),
+                lucide_gpui::icon!(layers), t!("MapViewer.import.workspace.empty_map_title"),
+                t!("MapViewer.studio.drop_image"), t!("MapViewer.import.workspace.choose_image_action"),
             ),
         };
         div()
@@ -736,56 +583,45 @@ impl View {
             .flex_1()
             .min_w(px(0.0))
             .min_h(px(0.0))
-            .pt(px(16.0))
-            .pb(px(12.0))
+            .px(px(16.))
             .flex()
             .flex_col()
             .items_center()
-            .justify_start()
+            .justify_center()
             .child(
                 div()
-                    .max_w(px(560.0))
                     .w_full()
-                    .mx(px(20.0))
-                    .p(px(22.0))
-                    .rounded(px(11.0))
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.surface)
+                    .max_w(px(480.))
+                    .max_h_full()
+                    .overflow_y_scrollbar()
+                    .py(px(12.))
                     .flex()
                     .flex_col()
-                    .items_start()
-                    .gap(px(12.0))
+                    .items_center()
+                    .text_center()
+                    .gap(px(10.))
+                    .child(div().flex_none().size(px(68.)).rounded(px(18.))
+                        .bg(colors.accent.alpha(0.09)).flex().items_center().justify_center().mb(px(6.))
+                        .child(crate::ui::components::icon::themed_icon(icon, 34., colors.accent)))
                     .child(
                         div()
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .rounded(px(5.0))
-                            .bg(colors.surface_hover)
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors.accent)
-                            .child("01 / SOURCE"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(19.0))
+                            .text_size(px(21.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors.text_primary)
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(13.0))
                             .line_height(px(20.0))
-                            .text_color(colors.text_secondary)
+                            .text_color(colors.text_secondary).mb(px(10.))
                             .child(description),
                     )
-                    .child(div().w_full().h(px(1.0)).bg(colors.border))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
+                            .justify_center()
                             .items_center()
                             .gap(px(10.0))
                             .child(
@@ -797,11 +633,11 @@ impl View {
                                         }),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(colors.text_secondary)
-                                    .child(drop_hint),
+                            .when(
+                                self.ui_state.active_right_panel == MapViewerRightPanel::MapImage
+                                    && !self.map_image_operation_busy()
+                                    && !self.map_write_busy(),
+                                |row| row.child(self.map_bundle_button(colors, cx)),
                             ),
                     ),
             )
@@ -817,7 +653,6 @@ impl View {
             MapViewerRightPanel::ImageGenerator => self.image_generator.preview_result_active,
             _ => false,
         };
-        let view = cx.entity();
         div()
             .flex_1()
             .min_w(px(0.0))
@@ -832,13 +667,12 @@ impl View {
                     t!("MapViewer.import.workspace.block_result_empty_hint")
                 },
             ))
-            .when(owner_ready, |panel| {
+            .when(owner_ready && (self.ui_state.active_right_panel == MapViewerRightPanel::Generator
+                || self.preview_3d.mesh.is_none()), |panel| {
                 panel.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(import_preview_label(colors, self.preview_3d_status_label()))
+                    div().flex_none().px(px(9.)).min_h(px(25.)).flex().items_center()
+                        .gap(px(8.0)).text_size(px(11.5)).text_color(colors.text_secondary)
+                        .child(self.preview_3d_status_label())
                         .when(
                             self.preview_3d.mesh.is_none() && !self.preview_3d.render_in_flight,
                             |row| {
@@ -865,7 +699,6 @@ impl View {
                     self.preview_3d.mesh.clone(),
                     self.preview_3d.camera,
                     self.preview_3d.model_rotation,
-                    view,
                     cx,
                 ))
             })
@@ -873,30 +706,10 @@ impl View {
 }
 
 pub(super) fn import_preview_label(colors: &ThemeColors, text: impl Into<SharedString>) -> Div {
-    div()
-        .px(px(10.0))
-        .py(px(9.0))
-        .min_w(px(0.0))
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .border_b_1()
-        .border_color(colors.border)
-        .child(
-            div()
-                .w(px(3.0))
-                .h(px(13.0))
-                .rounded(px(2.0))
-                .bg(colors.accent),
-        )
-        .child(
-            div()
-                .min_w(px(0.0))
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_primary)
-                .child(text.into()),
-        )
+    div().px(px(9.)).py(px(7.)).min_w(px(0.)).flex_none()
+        .border_b_1().border_color(colors.border).bg(colors.paper)
+        .text_size(px(12.)).line_height(px(17.)).font_weight(FontWeight::SEMIBOLD)
+        .text_color(colors.text_primary).child(text.into())
 }
 
 pub(super) fn is_import_source_path_for_panel(

@@ -1,5 +1,269 @@
 use super::*;
-use crate::ui::animation::{settled_animation, tab_list_item_motion, tab_list_stagger_active};
+use crate::ui::components::{dialog, icon::themed_icon, tooltip::Tooltip};
+use std::path::PathBuf;
+
+impl ManagePageView {
+    pub(super) fn open_screenshots_directory(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.game_root.clone() else {
+            toast::error(cx, t!("ManagePage.screenshot_directory_missing"));
+            return;
+        };
+        let user = cx.global::<ManagePageState>().selected_gdk_user.clone();
+        cx.spawn(async move |_, cx| {
+            let lookup = gpui_tokio::Tokio::spawn_result(cx, async move {
+                let directory = crate::tasks::runtime::blocking::run_io(move || {
+                    root.scan_dirs(crate::core::minecraft::paths::GameTargetDir::Screenshots,
+                        user.as_deref()).into_iter().find(|path| path.is_dir())
+                }).await.map_err(anyhow::Error::msg)?;
+                Ok::<_, anyhow::Error>(directory)
+            }).await;
+            match lookup {
+                Ok(Some(path)) => {
+                    if let Err(error) = crate::utils::open_path::open(
+                        path.to_string_lossy().into_owned()
+                    ).await {
+                        let _ = cx.update(|cx| toast::error(cx, SharedString::from(error)));
+                    }
+                }
+                Ok(None) => {
+                    let _ = cx.update(|cx| toast::error(cx, t!("ManagePage.screenshot_directory_missing")));
+                }
+                Err(error) => {
+                    let _ = cx.update(|cx| toast::error(cx, SharedString::from(error.to_string())));
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        }).detach();
+    }
+}
+
+const GRID_GAP: f32 = 18.;
+const CARD_MIN_WIDTH: f32 = 265.;
+const THUMB_HEIGHT: f32 = 170.;
+const CAPTION_HEIGHT: f32 = 76.;
+const CARD_HEIGHT: f32 = THUMB_HEIGHT + CAPTION_HEIGHT + 2.;
+const ROW_PITCH: f32 = CARD_HEIGHT + GRID_GAP;
+
+fn grid_geometry(width: f32) -> (usize, f32) {
+    let columns = (((width + GRID_GAP) / (CARD_MIN_WIDTH + GRID_GAP)).floor() as usize).clamp(1, 3);
+    let card_width = ((width - GRID_GAP * (columns - 1) as f32) / columns as f32).max(1.);
+    (columns, card_width)
+}
+
+#[derive(Clone)]
+struct ScreenshotGallery {
+    entries: Arc<[ManageScreenshotEntry]>,
+    visible: Rc<[usize]>,
+}
+
+impl ScreenshotGallery {
+    fn entry(&self, index: usize) -> Option<&ManageScreenshotEntry> {
+        self.entries.get(*self.visible.get(index)?)
+    }
+}
+
+pub(super) struct ScreenshotPreview {
+    gallery: ScreenshotGallery,
+    index: usize,
+    dismiss: modal::DismissHandle,
+}
+
+fn step_photo(index: usize, count: usize, next: bool) -> Option<usize> {
+    if index >= count {
+        return None;
+    }
+    Some(if next {
+        (index + 1) % count
+    } else if index == 0 {
+        count - 1
+    } else {
+        index - 1
+    })
+}
+
+fn open_preview(
+    view: &mut ManagePageView,
+    gallery: &ScreenshotGallery,
+    index: usize,
+    cx: &mut Context<ManagePageView>,
+) {
+    if gallery.entry(index).is_some() {
+        view.screenshot_preview = Some(ScreenshotPreview {
+            gallery: gallery.clone(),
+            index,
+            dismiss: modal::DismissHandle::new(),
+        });
+        cx.notify();
+    }
+}
+
+fn move_preview(view: &WeakEntity<ManagePageView>, next: bool, cx: &mut App) {
+    let _ = view.update(cx, |view, cx| {
+        let Some(photo) = view.screenshot_preview.as_mut() else {
+            return;
+        };
+        if let Some(index) = step_photo(photo.index, photo.gallery.visible.len(), next)
+            && index != photo.index
+        {
+            photo.index = index;
+            cx.notify();
+        }
+    });
+}
+
+pub(super) fn render_screenshot_preview(
+    photo: &ScreenshotPreview,
+    colors: &ThemeColors,
+    view: WeakEntity<ManagePageView>,
+) -> AnyElement {
+    let Some(image) = photo.gallery.entry(photo.index).cloned() else {
+        return Empty.into_any_element();
+    };
+    let close = photo.dismiss.clone();
+    let cleanup = view.clone();
+    let keys = view.clone();
+    modal::dismissible_layer(
+        PhotoDialog {
+            colors: *colors,
+            image,
+            index: photo.index,
+            count: photo.gallery.visible.len(),
+            close: close.clone(),
+            view,
+        },
+        colors.backdrop,
+        Rc::new(move |cx| {
+            let _ = cleanup.update(cx, |view, cx| {
+                view.screenshot_preview = None;
+                cx.notify();
+            });
+        }),
+        modal::DismissOptions::default()
+            .right_sheet(px(530.))
+            .on_sheet_key(Rc::new(move |key, cx| {
+                if key.modifiers.modified() {
+                    return false;
+                }
+                match key.key.as_str() {
+                    "left" => move_preview(&keys, false, cx),
+                    "right" => move_preview(&keys, true, cx),
+                    _ => return false,
+                }
+                true
+            }))
+            .with_handle(close),
+    )
+}
+
+#[derive(IntoElement)]
+struct PhotoDialog {
+    colors: ThemeColors,
+    image: ManageScreenshotEntry,
+    index: usize,
+    count: usize,
+    close: modal::DismissHandle,
+    view: WeakEntity<ManagePageView>,
+}
+
+impl RenderOnce for PhotoDialog {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let Self {
+            colors,
+            image,
+            index,
+            count,
+            close,
+            view,
+        } = self;
+        let next = view.clone();
+        let previous = view.clone();
+        let fallback_theme = colors;
+        let fallback_label = t!("Import.preview_unavailable");
+        let image_height = (window.viewport_size().height * 0.49).clamp(px(120.), px(550.));
+
+        v_stack()
+            .id("manage-screenshot-preview")
+            .size_full()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .rounded_l(px(22.))
+            .bg(colors.paper)
+            .shadow(vec![BoxShadow {
+                color: rgba(0x121b2933).into(),
+                blur_radius: px(65.),
+                spread_radius: px(0.),
+                offset: point(px(0.), px(18.)),
+            }])
+            .overflow_hidden()
+            .child(dialog::title_bar(&colors, image.file_name, move |cx| {
+                close.dismiss(cx)
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .px(px(24.))
+                    .pt(px(6.))
+                    .pb(px(18.))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(image_height)
+                            .rounded(px(14.))
+                            .overflow_hidden()
+                            .bg(colors.surface)
+                            .child(
+                                img(PathBuf::from(image.image_path.as_ref()))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain)
+                                    .render_to_bounds()
+                                    .with_fallback(move || {
+                                        center()
+                                            .size_full()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .text_color(fallback_theme.text_secondary)
+                                                    .child(fallback_label.clone()),
+                                            )
+                                            .into_any_element()
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                h_stack()
+                    .px(px(24.))
+                    .py(px(12.))
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.))
+                            .text_color(colors.text_secondary)
+                            .child(format!("{} / {count}", index + 1)),
+                    )
+                    .when(count > 1, |footer| {
+                        footer
+                            .child(
+                                flat_action(&colors, "screenshot-previous", false)
+                                    .child(t!("ManagePage.previous_screenshot"))
+                                    .on_click(move |_, _, cx| move_preview(&previous, false, cx)),
+                            )
+                            .child(
+                                flat_action(&colors, "screenshot-next", false)
+                                    .child(t!("ManagePage.next_screenshot"))
+                                    .on_click(move |_, _, cx| move_preview(&next, true, cx)),
+                            )
+                    }),
+            )
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ScreenshotListSignature {
@@ -19,6 +283,36 @@ impl ManagePageView {
     pub(super) fn refresh_screenshots(&mut self, cx: &mut Context<Self>) {
         self.refresh_snapshot(snapshots::Kind::Screenshot, cx);
     }
+    pub(super) fn request_delete_selected_screenshots(&mut self, cx: &mut Context<Self>) {
+        let state = cx.global::<ManagePageState>();
+        if state.tab != ManageTab::Screenshot || !state.asset_selection_mode || state.screenshots_loading {
+            return;
+        }
+        let Some(instance) = state.selected().map(|entry| entry.path.clone()) else { return; };
+        let mut entries = state.selected_asset_keys.iter().filter_map(|key| {
+            resolve_screenshot_by_key(state, key)
+        }).collect::<Vec<_>>();
+        entries.sort_unstable_by(|a,b| a.image_path.cmp(&b.image_path));
+        entries.dedup_by(|a,b| a.image_path == b.image_path);
+        if entries.is_empty() {
+            return;
+        }
+        let count = entries.len().to_string();
+        self.confirm_dialog = Some(ConfirmDialogState {
+            title: t!("AssetManager.delete_title_bulk"),
+            description: t!("AssetManager.delete_confirm", count = &count),
+            confirm_label: t!("AssetManager.delete_with_count", count = &count),
+            danger: true,
+            pending: false,
+            action: ConfirmAction::DeleteScreenshots {
+                instance,
+                user: state.selected_gdk_user.clone(),
+                entries,
+            },
+        });
+        cx.notify();
+    }
+
     pub(super) fn request_delete_screenshot(
         &mut self,
         entry: ManageScreenshotEntry,
@@ -113,6 +407,17 @@ pub(super) fn build_filtered_screenshot_indices(
     });
     indices
 }
+pub(super) fn render_screenshot_loading(
+    colors: &ThemeColors,
+    viewport: Size<Pixels>,
+    cx: &mut Context<ManagePageView>,
+) -> AnyElement {
+    let (columns, width) = grid_geometry(asset_content_width(viewport.width));
+    render_manage_loading_grid(
+        colors, viewport.height, columns, width, ROW_PITCH, GRID_GAP, THUMB_HEIGHT, cx,
+    )
+}
+
 pub(super) fn render_screenshot_list(
     colors: &ThemeColors,
     _i18n: &I18n,
@@ -144,7 +449,7 @@ pub(super) fn render_screenshot_list(
     }
 
     if state.screenshots_loading && state.screenshots.is_empty() {
-        return render_manage_loading_rows(colors, 6).into_any_element();
+        return render_screenshot_loading(colors, window.viewport_size(), cx);
     }
 
     if let Some(error) = state.screenshots_error.clone() {
@@ -161,60 +466,55 @@ pub(super) fn render_screenshot_list(
         .into_any_element();
     }
 
-    let animate_rows = state.screenshots_loaded
-        && state.tab_anim_seq != 0
-        && state.tab_anim_from != state.tab
-        && !crate::core::ui_prefs::reduced_motion()
-        && tab_list_stagger_active(window.animation_time(), state.tab_anim_started_at);
-    let animation_from = state.tab_anim_from.index();
-    let animation_to = state.tab.index();
-    let animation_seq = state.tab_anim_seq;
-    let direction = crate::ui::animation::tab_transition_direction(animation_from, animation_to);
-    let colors = colors.clone();
-    let entries = state.screenshots.clone();
-    let count = filtered_indices.len();
+    let (columns, card_width) = grid_geometry(asset_content_width(window.viewport_size().width));
+    let colors = *colors;
+    let selecting = state.asset_selection_mode;
+    let selected = state.selected_asset_keys.iter().cloned().collect::<std::collections::HashSet<_>>();
+    let rows = filtered_indices.len().div_ceil(columns);
+    let gallery = ScreenshotGallery {
+        entries: state.screenshots.clone(),
+        visible: filtered_indices,
+    };
     let handle = UniformListScrollHandle::with_base_handle(scroll_handle.clone());
     let scroll_handle_for_event = scroll_handle.clone();
 
-    // GPUI supplies the materialization range from the current viewport.
-    // The factory owns only the immutable data it actually needs.
+    // GPUI only materializes the visible rows. Photos request a sized decode
+    // from the shared image cache, not a synchronous full-size decode per tile.
     uniform_list(
-        "manage-screenshot-list-scroll",
-        count,
+        "manage-screenshot-grid-scroll",
+        rows,
         cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
-            let first = range.start;
-            range.map(|virtual_index| {
-                let entry = &entries[filtered_indices[virtual_index]];
-                let row = div()
-                    .w_full()
-                    .h(px(MANAGE_ASSET_ROW_PITCH_PX))
-                    .pb(px(MANAGE_ASSET_ROW_GAP_PX))
-                    .flex_none()
-                    .child(render_screenshot_row(&colors, entry, true, cx));
-                row.with_visual_animation(
-                    SharedString::from(format!(
-                        "manage-screenshot-row-enter-{}-{}",
-                        animation_seq, entry.key.as_ref()
-                    )),
-                    if animate_rows {
-                        tab_list_item_motion(
-                            animation_from, animation_to, virtual_index.saturating_sub(first),
-                        ).with_property(AnimationProperty::clipped_translation(
-                            point(px(12.0 * direction), px(0.0)), Point::default(),
-                        ))
-                    } else {
-                        settled_animation().with_property(AnimationProperty::translation(
-                            Point::default(), Point::default(),
-                        ))
-                    },
-                )
-                .expect("animation declares presentation properties")
-                .into_any_element()
-            }).collect()
+            range
+                .map(|row| {
+                    let start = row * columns;
+                    h_stack()
+                        .w_full()
+                        .h(px(ROW_PITCH))
+                        .gap(px(GRID_GAP))
+                        .children(
+                            (start..(start + columns).min(gallery.visible.len())).filter_map(
+                                |index| {
+                                    let entry = gallery.entry(index)?;
+                                    Some(render_screenshot_card(
+                                        &colors,
+                                        entry,
+                                        &gallery,
+                                        index,
+                                        px(card_width),
+                                        selecting,
+                                        selecting && selected.contains(&entry.key),
+                                        cx,
+                                    ))
+                                },
+                            ),
+                        )
+                        .into_any_element()
+                })
+                .collect()
         }),
     )
     .with_sizing_behavior(ListSizingBehavior::Auto)
-    .with_item_height(px(MANAGE_ASSET_ROW_PITCH_PX))
+    .with_item_height(px(ROW_PITCH))
     .track_scroll(handle)
     .w_full()
     .h_full()
@@ -225,147 +525,203 @@ pub(super) fn render_screenshot_list(
     })
     .into_any_element()
 }
-pub(super) fn render_screenshot_row(
+fn render_screenshot_card(
     colors: &ThemeColors,
     entry: &ManageScreenshotEntry,
-    render_heavy: bool,
+    gallery: &ScreenshotGallery,
+    index: usize,
+    width: Pixels,
+    selecting: bool,
+    selected: bool,
     cx: &mut Context<ManagePageView>,
-) -> Stateful<Div> {
+) -> Div {
     let key = entry.key.clone();
-    let row_background = colors.surface;
-    let thumbnail_background = colors.surface.blend(row_background).alpha(1.0);
-    let leading = if render_heavy {
-        rounded_manage_thumbnail(
-            colors,
-            &entry.image_path,
-            lucide_gpui::icon!(image).into(),
-            thumbnail_background,
-        )
-    } else {
-        div()
-            .w(px(32.))
-            .h(px(32.))
-            .rounded(px(MANAGE_LIST_THUMBNAIL_RADIUS_PX))
-            .bg(colors.surface_hover)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                svg()
-                    .path(lucide_gpui::icon!(image))
-                    .w(px(16.))
-                    .h(px(16.))
-                    .text_color(colors.text_secondary),
-            )
-            .into_any_element()
-    };
-
-    let mut meta = div().flex().items_center().gap(px(8.)).overflow_hidden();
-    if let Some(label) = entry
-        .capture_time_label
-        .clone()
-        .or(entry.modified_label.clone())
-    {
-        meta = meta.child(
-            div()
-                .text_size(px(11.))
-                .text_color(colors.text_secondary)
-                .child(label),
-        );
-    }
-    if let Some(size) = entry.size_label.clone() {
-        meta = meta.child(
-            div()
-                .text_size(px(11.))
-                .text_color(colors.text_secondary)
-                .child(size),
-        );
-    }
-    if let Some(user) = entry.gdk_user.clone() {
-        meta = meta.child(subtle_badge(colors, user));
-    }
-
-    let actions = div()
-        .flex()
-        .items_center()
-        .justify_end()
-        .gap(px(6.))
-        .child(
-            compact_icon_button(
-                colors,
-                SharedString::from(format!("manage-screenshot-open-folder-{}", entry.key)),
-                lucide_gpui::icon!(folder_open),
-            )
-            .on_mouse_down(MouseButton::Left, {
-                let folder = entry.folder_path.clone();
-                cx.listener(move |this, _, _, cx| {
-                    this.open_path_background(folder.clone(), cx);
-                })
-            }),
-        )
-        .child(
-            compact_icon_button(
-                colors,
-                SharedString::from(format!("manage-screenshot-preview-{}", entry.key)),
-                lucide_gpui::icon!(eye),
-            )
-            .on_mouse_down(MouseButton::Left, {
-                let image = entry.image_path.clone();
-                cx.listener(move |this, _, _, cx| {
-                    this.open_path_background(image.clone(), cx);
-                })
-            }),
-        )
-        .child(
-            compact_icon_button(
-                colors,
-                SharedString::from(format!("manage-screenshot-delete-{}", entry.key)),
-                lucide_gpui::icon!(trash_2),
-            )
-            .on_mouse_down(MouseButton::Left, {
-                cx.listener(move |this, _, _, cx| {
-                    let entry = resolve_screenshot_by_key(cx.global::<ManagePageState>(), &key);
-                    if let Some(entry) = entry {
-                        this.request_delete_screenshot(entry, cx);
-                    }
-                })
-            }),
-        );
-
-    div()
-        .id(SharedString::from(format!(
-            "manage-screenshot-row-{}",
-            entry.key
-        )))
-        .w_full()
-        .h(px(MANAGE_ASSET_ROW_HEIGHT_PX))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1()
-        .border_color(colors.border)
-        .bg(row_background)
-        .px(px(10.))
-        .flex()
-        .items_center()
-        .gap(px(12.))
-        .child(leading)
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_primary)
-                        .child(entry.file_name.clone()),
+    let check_key = key.clone();
+    let click_key = key.clone();
+    let keyboard_key = key.clone();
+    let folder = entry.folder_path.clone();
+    let gallery = gallery.clone();
+    let view = cx.entity().downgrade();
+    let meta = [
+        entry
+            .capture_time_label
+            .as_ref()
+            .or(entry.modified_label.as_ref()),
+        entry.size_label.as_ref(),
+        entry.gdk_user.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(SharedString::as_ref)
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let actions = Dropdown::with_trigger(
+        (ElementId::from("screenshot-more"), entry.key.clone()),
+        colors,
+        px(32.),
+        px(32.),
+        t!("Library.more"),
+        vec![
+            DropdownOption::from(t!("LauncherSettings.logs.open")),
+            DropdownOption::from(t!("ManagePage.delete_screenshot_title")),
+        ],
+        usize::MAX,
+        true,
+        |c, width, height, open, _, label| {
+            Tooltip::new(label.clone())
+                .attach(
+                    center()
+                        .id("screenshot-more-icon")
+                        .w(width)
+                        .h(height)
+                        .rounded(px(7.))
+                        .when(open, |s| s.bg(c.surface_hover))
+                        .hover(|s| s.bg(c.surface_hover))
+                        .child(themed_icon(
+                            lucide_gpui::icon!(ellipsis),
+                            17.,
+                            c.text_primary,
+                        )),
                 )
-                .child(meta),
+                .into_any_element()
+        },
+        move |choice, _, cx| {
+            let _ = view.update(cx, |view, cx| match choice {
+                0 => view.open_path_background(folder.clone(), cx),
+                1 => {
+                    if let Some(entry) =
+                        resolve_screenshot_by_key(cx.global::<ManagePageState>(), &key)
+                    {
+                        view.request_delete_screenshot(entry, cx);
+                    }
+                }
+                _ => (),
+            });
+        },
+    )
+    .flat_trigger()
+    .align_menu_end();
+    let keys_gallery = gallery.clone();
+    let placeholder_color = colors.text_secondary;
+    v_stack()
+        .w(width)
+        .h(px(CARD_HEIGHT))
+        .flex_none()
+        .rounded(px(17.))
+        .border_1()
+        .border_color(if selected { colors.accent } else { colors.border })
+        .bg(colors.paper)
+        .overflow_hidden()
+        .child(
+            div()
+                .id((ElementId::from("screenshot-preview"), entry.key.clone()))
+                .w_full()
+                .h(px(THUMB_HEIGHT))
+                .flex_none()
+                .bg(colors.surface)
+                .cursor_pointer()
+                .tab_index(0)
+                .focus_visible(|s| s.border_2().border_color(colors.accent_text))
+                .child(
+                    img(PathBuf::from(entry.image_path.as_ref()))
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .render_to_bounds()
+                        .with_fallback(move || {
+                            center()
+                                .size_full()
+                                .child(themed_icon(
+                                    lucide_gpui::icon!(image),
+                                    22.,
+                                    placeholder_color,
+                                ))
+                                .into_any_element()
+                        }),
+                )
+                .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                    if !event.keystroke.modifiers.modified()
+                        && matches!(event.keystroke.key.as_str(), "enter" | "space")
+                    {
+                        if selecting {
+                            view.toggle_asset_selection(keyboard_key.clone(), cx);
+                        } else {
+                            open_preview(view, &keys_gallery, index, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_click(
+                    cx.listener(move |view, event: &ClickEvent, _, cx| {
+                        if !event.standard_click() { return; }
+                        if selecting {
+                            view.toggle_asset_selection(click_key.clone(), cx);
+                        } else {
+                            open_preview(view, &gallery, index, cx);
+                        }
+                    }),
+                ),
         )
-        .child(actions)
+        .child(
+            h_stack()
+                .w_full()
+                .h(px(CAPTION_HEIGHT))
+                .items_center()
+                .px(px(19.))
+                .gap(px(15.))
+                .when(selecting, |caption| caption.child(
+                    Tooltip::new(entry.file_name.clone()).attach(
+                        center().id((ElementId::from("screenshot-check"), check_key.clone()))
+                            .size(px(26.)).tab_stop(true).cursor_pointer()
+                            .child(super::layout::asset_selection_mark(colors, selected))
+                            .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+                                if event.standard_click() { view.toggle_asset_selection(check_key.clone(), cx); }
+                            })),
+                    ),
+                ))
+                .child(
+                    v_stack()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(13.))
+                                .line_height(px(17.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(entry.file_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .line_height(px(15.))
+                                .text_color(colors.text_secondary)
+                                .child(meta),
+                        ),
+                )
+                .child(actions),
+        )
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::{grid_geometry, step_photo};
+
+    #[test]
+    fn screenshot_grid_keeps_stable_responsive_tracks() {
+        assert_eq!(grid_geometry(250.), (1, 250.));
+        assert_eq!(grid_geometry(548.), (2, 265.));
+        assert_eq!(grid_geometry(996.), (3, 320.));
+    }
+
+    #[test]
+    fn screenshot_viewer_wraps_both_ways_without_invalid_indices() {
+        assert_eq!(step_photo(0, 0, true), None);
+        assert_eq!(step_photo(3, 3, false), None);
+        assert_eq!(step_photo(0, 1, true), Some(0));
+        assert_eq!(step_photo(0, 3, false), Some(2));
+        assert_eq!(step_photo(2, 3, true), Some(0));
+        assert_eq!(step_photo(1, 3, true), Some(2));
+    }
 }

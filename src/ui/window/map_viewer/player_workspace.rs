@@ -16,15 +16,6 @@ pub(super) enum PlayerWorkspaceCenter {
 }
 
 impl PlayerWorkspaceCenter {
-    pub(super) fn label(self) -> SharedString {
-        match self {
-            Self::Map => t!("MapViewer.player.player_workspace.map"),
-            Self::Inventory => t!("MapViewer.player.player_workspace.inventory"),
-            Self::EnderChest => t!("MapViewer.player.player_workspace.ender_chest"),
-            Self::Equipment => t!("MapViewer.player.player_workspace.equipment"),
-        }
-    }
-
     pub(super) fn localized_label(self, _i18n: &I18n) -> SharedString {
         match self {
             Self::Map => t!("MapViewer.map"),
@@ -246,28 +237,11 @@ struct PlayerWorkspaceMetrics {
 
 fn metrics_for_width(available: f32) -> PlayerWorkspaceMetrics {
     let available = available.max(1.0);
-    let compact = available < 620.0;
-    let tight = available < 470.0;
-    let outer_padding = if tight {
-        6.0
-    } else if compact {
-        10.0
-    } else {
-        18.0
-    };
-    let panel_padding = if tight {
-        7.0
-    } else if compact {
-        11.0
-    } else {
-        18.0
-    };
-    let slot_gap = if tight {
-        2.0
-    } else if compact {
-        3.0
-    } else {
-        4.0
+    let compact = available < 590.;
+    let (outer_padding, panel_padding, slot_gap) = match available {
+        w if w < 470. => (8., 2., 3.),
+        w if w < 590. => (14., 4., 5.),
+        _ => (22., 6., 7.),
     };
     let available_grid = (available - outer_padding * 2.0 - panel_padding * 2.0 - 2.0).max(1.0);
     let natural_slot = ((available_grid - slot_gap * 8.0) / 9.0).floor();
@@ -275,7 +249,7 @@ fn metrics_for_width(available: f32) -> PlayerWorkspaceMetrics {
     // a nine-slot row never invents width beyond its parent. Extremely small stages become
     // horizontally dense instead of offsetting the hotbar outside the inventory card.
     let slot_size = natural_slot
-        .clamp(22.0, 52.0)
+        .clamp(22.0, 60.0)
         .min((available_grid / 9.0).max(1.0));
     let grid_width = (slot_size * 9.0 + slot_gap * 8.0)
         .min(available_grid)
@@ -313,7 +287,8 @@ impl PlayerItemDrag {
 }
 
 impl Render for PlayerItemDrag {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = cx.global::<ThemeState>().colors(window.animation_time());
         let size = 48.0;
         div()
             .pl(self.position.x - px(size * 0.5))
@@ -323,22 +298,17 @@ impl Render for PlayerItemDrag {
                     .relative()
                     .w(px(size))
                     .h(px(size))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(rgb(0xffffff))
-                    .bg(rgb(0xf3efe8))
-                    .shadow_md()
                     .flex()
                     .items_center()
                     .justify_center()
                     .when_some(self.texture.clone(), |this, texture| {
-                        this.child(img(texture).w(px(36.0)).h(px(36.0)))
+                        this.child(img(texture).size_full())
                     })
                     .when(self.texture.is_none(), |this| {
                         this.child(themed_icon(
                             lucide_gpui::icon!(package),
                             24.0,
-                            rgb(0x6f675c).into(),
+                            c.text_muted,
                         ))
                     })
                     .when(self.count > 1, |this| {
@@ -349,7 +319,7 @@ impl Render for PlayerItemDrag {
                                 .bottom(px(1.0))
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(0x2b2620))
+                                .text_color(c.text_primary)
                                 .child(self.count.to_string()),
                         )
                     })
@@ -365,10 +335,10 @@ impl Render for PlayerItemDrag {
                             .rounded(px(4.0))
                             .bg(Hsla {
                                 a: 0.92,
-                                ..rgb(0xf3efe8).into()
+                                ..c.paper
                             })
                             .text_size(px(10.0))
-                            .text_color(rgb(0x2b2620))
+                            .text_color(c.text_primary)
                             .child(self.label.clone()),
                     ),
             )
@@ -389,8 +359,7 @@ impl View {
     }
 
     pub(super) fn player_active(&self) -> bool {
-        self.ui_state.active_left_panel == MapViewerLeftPanel::Players
-            && self.ui_state.left_panel_open
+        self.ui_state.player_dock_visible()
     }
 
     pub(super) fn close_player_workspace(&mut self, cx: &mut Context<Self>) {
@@ -423,270 +392,98 @@ impl View {
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
-        let _i18n = cx.global::<I18n>().clone();
-        let query = self
-            .player_workspace
-            .search
-            .read(cx)
-            .value()
-            .to_string()
-            .trim()
-            .to_ascii_lowercase();
-        let visible = self
-            .players
-            .players
-            .iter()
-            .filter(|player| {
-                if query.is_empty() {
-                    return true;
-                }
-                player.label.as_ref().to_ascii_lowercase().contains(&query)
-                    || player_id_label(&player.id)
-                        .to_ascii_lowercase()
-                        .contains(&query)
-                    || player.quality.search_text().contains(&query)
-            })
-            .collect::<Vec<_>>();
-
-        div()
-            .w(px(IDE_LEFT_DOCK_WIDTH))
-            .flex_none()
-            .h_full()
-            .min_h(px(0.0))
-            .flex()
-            .flex_col()
-            .bg(colors.surface)
-            .child(
-                div()
-                    .flex_none()
-                    .p(px(12.0))
-                    .pb(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(panel_title(colors, t!("MapViewer.player_resources")))
-                            .child(status_badge(
-                                colors,
-                                format!("{} / {}", visible.len(), self.players.players.len()),
-                            ))
-                            .child(div().flex_1())
-                            .child(toolbar_button(colors, t!("common.refresh")).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _event, _window, cx| this.refresh_players(cx)),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .h(px(32.0))
-                            .px(px(8.0))
-                            .rounded(px(crate::ui::theme::tokens::radius::MD))
-                            .border_1()
-                            .border_color(Hsla {
-                                a: CHROME_HAIRLINE_ALPHA,
-                                ..colors.border
-                            })
-                            .bg(Hsla {
-                                a: CHROME_ELEVATED_ALPHA,
-                                ..colors.surface_hover
-                            })
-                            .child(
-                                Input::new(&self.player_workspace.search)
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .focus_bordered(false)
-                                    .cleanable(true)
-                                    .w_full()
-                                    .h_full()
-                                    .px(px(0.0))
-                                    .text_size(px(12.0)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .line_height(px(15.0))
-                            .text_color(colors.text_muted)
-                            .child(t!("MapViewer.player_quality_hint")),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scrollbar()
-                    .px(px(8.0))
-                    .pb(px(10.0))
-                    .when(
-                        self.players.loading && self.players.players.is_empty(),
-                        |this| {
-                            this.child(
-                                div()
-                                    .p(px(8.0))
-                                    .text_size(px(11.0))
-                                    .text_color(colors.text_muted)
-                                    .child(t!("MapViewer.players_loading")),
-                            )
-                        },
-                    )
-                    .when(visible.is_empty() && !self.players.loading, |this| {
-                        this.child(
-                            div()
-                                .p(px(10.0))
-                                .text_size(px(11.0))
-                                .text_color(colors.text_muted)
-                                .child(t!("MapViewer.no_matching_players")),
-                        )
-                    })
-                    .children(visible.into_iter().map(|player| {
-                        self.render_player_resource_row(colors, player, cx)
-                            .into_any_element()
-                    })),
-            )
+        use crate::ui::components::tooltip::Tooltip;
+        let query = self.player_workspace.search.read(cx).value().trim().to_ascii_lowercase();
+        let players = &self.players.players;
+        // No filtered allocation, label formatting, icon creation or GPUI
+        // handlers for offscreen rows when browsing the unfiltered list.
+        let filter = (!query.is_empty()).then(|| {
+            players.iter().enumerate().filter_map(|(i, p)| {
+                (p.label.as_ref().to_ascii_lowercase().contains(&query)
+                    || player_id_label(&p.id).to_ascii_lowercase().contains(&query)
+                    || p.quality.search_text().contains(&query)).then_some(i)
+            }).collect::<Vec<_>>()
+        });
+        let count = filter.as_ref().map_or(players.len(), Vec::len);
+        let label = if filter.is_some() { format!("{count} / {}", players.len()) } else { count.to_string() };
+        let c = *colors;
+        let list = uniform_list("map-player-resources", count, cx.processor(
+            move |this, range: std::ops::Range<usize>, _, cx| {
+                range.filter_map(|i| {
+                    let index = if let Some(ids) = filter.as_ref() { *ids.get(i)? } else { i };
+                    let player = this.players.players.get(index)?;
+                    Some(this.render_player_resource_row(&c, player, cx))
+                }).collect()
+            },
+        )).with_sizing_behavior(ListSizingBehavior::Auto).with_item_height(px(60.))
+            .w_full().flex_1().min_h(px(0.));
+        div().w(px(IDE_LEFT_DOCK_WIDTH)).flex_none().h_full().min_h(px(0.)).flex().flex_col()
+            .bg(colors.surface.alpha(0.72)).px(px(9.)).pb(px(8.))
+            .child(div().h(px(45.)).flex_none().px(px(5.)).flex().items_center().gap(px(8.))
+                .child(panel_title(colors, t!("MapViewer.players")))
+                .child(Tooltip::new(t!("MapViewer.player_quality_hint")).attach(
+                    div().id("map-player-info").text_size(px(12.)).text_color(colors.text_secondary).child(label)))
+                .child(div().flex_1())
+                .child(div().cursor_pointer().text_size(px(12.)).text_color(colors.accent)
+                    .child(t!("common.refresh"))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this,_,_,cx| {
+                        if !this.players.loading && !this.players.saving { this.refresh_players(cx); }
+                    }))))
+            .child(div().h(px(34.)).mb(px(9.)).flex_none().flex().items_center().gap(px(6.)).px(px(10.))
+                .rounded(px(9.)).bg(colors.paper).border_1().border_color(colors.border)
+                .child(themed_icon(lucide_gpui::icon!(search), 15., colors.text_muted))
+                .child(Input::new(&self.player_workspace.search).appearance(false).bordered(false)
+                    .focus_bordered(false).cleanable(true).flex_1().min_w(px(0.)).h_full().px(px(0.)).text_size(px(12.5))))
+            .when(count == 0, |dock| dock.child(div().px(px(6.)).py(px(12.)).text_size(px(12.))
+                .text_color(colors.text_secondary).child(if self.players.loading {
+                    t!("MapViewer.players_loading")
+                } else { t!("MapViewer.no_matching_players") })))
+            .child(list)
     }
 
     fn render_player_resource_row(
-        &self,
-        colors: &ThemeColors,
-        player: &PlayerSummary,
-        cx: &mut Context<Self>,
+        &self, c: &ThemeColors, player: &PlayerSummary, cx: &mut Context<Self>,
     ) -> Div {
-        let i18n = cx.global::<I18n>().clone();
-        let selected = self
-            .players
-            .selected
-            .as_ref()
-            .is_some_and(|selected| selected == &player.id);
+        let i18n = cx.global::<I18n>();
         let id = player.id.clone();
-        let raw = player_id_label(&player.id);
-        let stable_label = stable_middle_ellipsis(
-            localized_player_friendly_label(
-                &i18n,
-                &player.id,
-                player.quality.health != PlayerRecordHealth::Invalid,
-            )
-            .as_ref(),
-            30,
-        );
-        let stable_raw = stable_middle_ellipsis(&raw, 34);
-        let quality_label = player.quality.health.localized_label(&i18n);
-        let quality_color = match player.quality.health {
-            PlayerRecordHealth::Complete => colors.accent,
-            PlayerRecordHealth::Partial => colors.stat_orange_text,
-            PlayerRecordHealth::Stub | PlayerRecordHealth::Invalid => colors.danger,
+        let selected = self.players.selected.as_ref() == Some(&id);
+        let health = player.quality.health;
+        let title = localized_player_friendly_label(i18n, &id, health != PlayerRecordHealth::Invalid);
+        // Keep the distinguishing part of long server IDs in the column.
+        // The full localized title stays available to hover / the inspector.
+        let compact_title = match &id {
+            PlayerId::Xuid(uid) => stable_middle_ellipsis(uid.to_string().trim_start_matches("server_"), 16),
+            PlayerId::Unknown(_) => stable_middle_ellipsis(
+                player_id_label(&id).trim_start_matches("player_").trim_start_matches("server_"), 16),
+            _ => title.to_string(),
         };
-        div()
-            .mb(px(4.0))
-            .h(px(72.0))
-            .flex_none()
-            .p(px(7.0))
-            .overflow_hidden()
-            .rounded(px(crate::ui::theme::tokens::radius::MD))
-            .cursor_pointer()
-            .bg(if selected {
-                Hsla {
-                    a: 0.18,
-                    ..colors.accent
+        let summary = t!("MapViewer.studio.item_summary", items = player.quality.item_count, ender = player.quality.ender_item_count);
+        let details = t!("MapViewer.player.player_workspace.resource_stats", items = player.quality.item_count,
+            ender = player.quality.ender_item_count, score = player.quality.score);
+        let hint = format!("{}\n{} · {}", title, health.localized_label(i18n), details);
+        let line = div().flex().h(px(56.)).items_center().gap(px(10.)).px(px(9.)).rounded(px(9.))
+            .cursor_pointer().when(selected, |row| row.bg(c.accent.alpha(0.12)))
+            .when(!selected, |row| row.hover(|h| h.bg(c.surface_hover)))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                if this.players.saving { return; }
+                if this.players.detail.as_ref().is_some_and(|p| p.id == id) && !this.players.loading {
+                    if this.ui_state.active_right_panel != MapViewerRightPanel::Player || !this.ui_state.right_panel_open {
+                        this.open_right_player_panel(cx);
+                    }
+                    return;
                 }
-            } else {
-                transparent_black()
-            })
-            .hover(|style| {
-                style.bg(Hsla {
-                    a: 0.56,
-                    ..colors.surface_hover
-                })
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _event, _window, cx| {
-                    this.open_player_workspace(id.clone(), PlayerWorkspaceCenter::Inventory, cx)
-                }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .w(px(34.0))
-                            .h(px(34.0))
-                            .flex_none()
-                            .rounded(px(crate::ui::theme::tokens::radius::SM))
-                            .overflow_hidden()
-                            .bg(Hsla {
-                                a: 0.42,
-                                ..colors.surface_hover
-                            })
-                            .child(img("images/map/entity/player.png").w(px(34.0)).h(px(34.0))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors.text_primary)
-                                    .child(stable_label),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(px(9.0))
-                                    .text_color(colors.text_muted)
-                                    .child(stable_raw),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(9.0))
-                                    .text_color(colors.text_muted)
-                                    .child(t!(
-                                        "MapViewer.player.player_workspace.resource_stats",
-                                        items = player.quality.item_count,
-                                        ender = player.quality.ender_item_count,
-                                        score = player.quality.score
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(34.0))
-                            .flex_none()
-                            .flex()
-                            .justify_center()
-                            .px(px(4.0))
-                            .py(px(2.0))
-                            .rounded_full()
-                            .bg(Hsla {
-                                a: 0.14,
-                                ..quality_color
-                            })
-                            .text_size(px(9.0))
-                            .text_color(quality_color)
-                            .child(quality_label),
-                    ),
-            )
+                this.open_player_workspace(id.clone(), this.player_workspace.center, cx)
+            }))
+            .child(div().size(px(32.)).flex_none().rounded(px(7.)).overflow_hidden()
+                .child(img("images/map/entity/player.png").size_full()))
+            .child(div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(4.))
+                .child(div().truncate().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if selected { c.accent } else { c.text_primary }).child(compact_title))
+                .child(div().truncate().text_size(px(11.5)).text_color(c.text_secondary).child(summary)))
+            .when(health != PlayerRecordHealth::Complete, |row| row.child(themed_icon(
+                lucide_gpui::icon!(info), 14., c.stat_orange_text)));
+        div().h(px(60.)).pb(px(4.)).w_full().child(crate::ui::components::tooltip::Tooltip::new(hint).attach(
+            line.id(SharedString::from(format!("player-resource-{:?}", player.id)))))
     }
 
     pub(super) fn open_player_workspace(
@@ -716,7 +513,9 @@ impl View {
         self.player_workspace.inspector_mode = PlayerInspectorMode::Visual;
         self.player_workspace.item_editor_error = None;
         self.ui_state.active_right_panel = MapViewerRightPanel::Player;
-        self.ui_state.set_right_panel_open(true);
+        let inspect = self.ui_state.player_panes_fit(self.window_width);
+        let dock_changed = dock_changed || inspect != self.ui_state.right_panel_open;
+        self.ui_state.set_right_panel_open(inspect);
         if dock_changed {
             self.update_viewport_after_dock_change(cx);
         }
@@ -728,7 +527,14 @@ impl View {
         center: PlayerWorkspaceCenter,
         cx: &mut Context<Self>,
     ) {
+        if self.player_workspace.center == center { return; }
         self.player_workspace.center = center;
+        self.player_workspace.selected_item = None;
+        self.player_workspace.multi_selected_items.clear();
+        self.player_workspace.item_context_menu = None;
+        self.players.pending_save_confirmation = None;
+        self.clear_player_map_preview(cx);
+        self.update_viewport_after_dock_change(cx);
         cx.notify();
     }
 
@@ -753,7 +559,12 @@ impl View {
                     t!("MapViewer.select_player")
                 });
         };
-        let entries = player_inventory_entries(&detail.nbt);
+        if self.player_workspace.center == PlayerWorkspaceCenter::Map {
+            return div().size_full().min_h(px(0.)).flex().flex_col()
+                .child(self.render_player_workspace_header(colors, detail, &i18n, cx))
+                .child(self.render_world_stage(colors, cx));
+        }
+        let entries = detail.items.as_ref();
         let metrics = self.player_workspace_metrics();
         div()
             .size_full()
@@ -772,13 +583,13 @@ impl View {
                     .child(match self.player_workspace.center {
                         PlayerWorkspaceCenter::Map => div().into_any_element(),
                         PlayerWorkspaceCenter::Inventory => self
-                            .render_inventory_workspace(colors, &entries, &i18n, cx)
+                            .render_inventory_workspace(colors, entries, &i18n, cx)
                             .into_any_element(),
                         PlayerWorkspaceCenter::EnderChest => self
-                            .render_ender_chest_workspace(colors, &entries, &i18n, cx)
+                            .render_ender_chest_workspace(colors, entries, &i18n, cx)
                             .into_any_element(),
                         PlayerWorkspaceCenter::Equipment => self
-                            .render_equipment_workspace(colors, &entries, &i18n, cx)
+                            .render_equipment_workspace(colors, entries, &i18n, cx)
                             .into_any_element(),
                     }),
             )
@@ -791,108 +602,40 @@ impl View {
         i18n: &I18n,
         cx: &mut Context<Self>,
     ) -> Div {
-        let title = self
-            .players
-            .players
-            .iter()
-            .find(|player| player.id == detail.id)
-            .map(|player| player.label.clone())
-            .unwrap_or_else(|| SharedString::from(player_id_label(&detail.id)));
-        let title = SharedString::from(stable_middle_ellipsis(title.as_ref(), 38));
-        let delete_player_id = detail.id.clone();
-        div()
-            .min_h(px(50.0))
-            .flex_none()
-            .px(px(12.0))
-            .py(px(6.0))
-            .border_b_1()
-            .border_color(Hsla {
-                a: CHROME_HAIRLINE_ALPHA,
-                ..colors.border
+        let in_map = self.player_workspace.center == PlayerWorkspaceCenter::Map;
+        let tabs = [PlayerWorkspaceCenter::Map, PlayerWorkspaceCenter::Inventory,
+                    PlayerWorkspaceCenter::EnderChest, PlayerWorkspaceCenter::Equipment];
+        div().flex_none().flex().items_center().gap(px(7.))
+            .h(px(super::layout::IDE_COMMAND_HEIGHT)).px(px(8.))
+            .border_b_1().border_color(colors.border)
+            .when(!self.ui_state.player_list_visible(self.window_width), |bar| {
+                let roster = crate::ui::components::button::icon_action(
+                    colors, "world-show-roster", lucide_gpui::icon!(panel_left),
+                ).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.close_right_panel(cx);
+                    cx.stop_propagation();
+                }));
+                bar.child(crate::ui::components::tooltip::Tooltip::new(t!("MapViewer.players")).attach(roster))
             })
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(7.0))
-            .child(
-                div()
-                    .w(px(30.0))
-                    .h(px(30.0))
-                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                    .overflow_hidden()
-                    .child(img("images/map/entity/player.png").w(px(30.0)).h(px(30.0))),
-            )
-            .child(
-                div()
-                    .min_w(px(120.0))
-                    .max_w(px(280.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors.text_primary)
-                    .child(title),
-            )
-            .children(
-                [
-                    PlayerWorkspaceCenter::Map,
-                    PlayerWorkspaceCenter::Inventory,
-                    PlayerWorkspaceCenter::EnderChest,
-                    PlayerWorkspaceCenter::Equipment,
-                ]
-                .into_iter()
-                .map(|center| {
-                    workspace_tab_button(
-                        colors,
-                        center.localized_label(i18n),
-                        self.player_workspace.center == center,
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _event, _window, cx| {
-                            this.set_player_workspace_center(center, cx)
-                        }),
-                    )
-                    .into_any_element()
-                }),
-            )
-            .child(div().flex_1())
-            .when(
-                !self.player_workspace.multi_selected_items.is_empty(),
-                |this| {
-                    this.child(status_badge(
-                        colors,
-                        t!(
-                            "MapViewer.selected_items",
-                            count = self.player_workspace.multi_selected_items.len()
-                        ),
-                    ))
-                },
-            )
-            .child(status_badge(
-                colors,
-                t!("MapViewer.item_count", count = detail.item_count),
-            ))
-            .child(
-                toolbar_button(colors, t!("MapViewer.player_nbt")).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| {
-                        this.open_selected_player_in_editor(cx)
-                    }),
-                ),
-            )
-            .child(
-                danger_button(colors, t!("MapViewer.delete_player")).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _event, _window, cx| {
-                        this.confirm_or_run_edit(
-                            EditTarget::Player(delete_player_id.clone()),
-                            EditAction::Delete,
-                            cx,
-                        )
-                    }),
-                ),
-            )
+            .child(div().flex().items_center().gap(px(2.))
+                .children(tabs.into_iter().map(|target| mode_button(colors, target.localized_label(i18n),
+                    self.player_workspace.center == target)
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        this.set_player_workspace_center(target, cx); cx.stop_propagation();
+                    })))))
+            .when(!in_map, |bar| {
+                let selected = self.player_workspace.multi_selected_items.len();
+                bar.child(div().flex_1())
+                    .when(!self.player_workspace_metrics().compact, |bar| bar.child(
+                        div().text_size(px(12.)).text_color(colors.text_secondary)
+                        .child(if selected > 0 { t!("MapViewer.selected_items", count = selected) }
+                            else { t!("MapViewer.item_count", count = detail.item_count) })))
+                    .child(toolbar_button(colors, "NBT").on_mouse_down(MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.open_selected_player_in_editor(cx))))
+                    .when(!self.ui_state.right_panel_open || self.ui_state.active_right_panel != MapViewerRightPanel::Player, |bar|
+                        bar.child(crate::ui::components::button::icon_action(colors, "inspect-player", lucide_gpui::icon!(panel_right))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this,_,_,cx| this.open_right_player_panel(cx)))))
+            })
     }
 
     fn render_inventory_workspace(
@@ -907,16 +650,6 @@ impl View {
             .w_full()
             .max_w(px(metrics.grid_width + metrics.panel_padding * 2.0 + 2.0))
             .mx_auto()
-            .rounded(px(crate::ui::theme::tokens::radius::LG))
-            .border_1()
-            .border_color(Hsla {
-                a: 0.28,
-                ..colors.border
-            })
-            .bg(Hsla {
-                a: 0.72,
-                ..colors.surface
-            })
             .p(px(metrics.panel_padding))
             .flex()
             .flex_col()
@@ -933,7 +666,7 @@ impl View {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(metrics.slot_gap))
                     .children((0..3).map(|row| {
                         self.render_slot_row(
                             colors,
@@ -980,16 +713,6 @@ impl View {
             .w_full()
             .max_w(px(metrics.grid_width + metrics.panel_padding * 2.0 + 2.0))
             .mx_auto()
-            .rounded(px(crate::ui::theme::tokens::radius::LG))
-            .border_1()
-            .border_color(Hsla {
-                a: 0.32,
-                ..colors.border
-            })
-            .bg(Hsla {
-                a: 0.72,
-                ..colors.surface
-            })
             .p(px(metrics.panel_padding))
             .flex()
             .flex_col()
@@ -1029,16 +752,6 @@ impl View {
             .w_full()
             .max_w(px(metrics.grid_width + metrics.panel_padding * 2.0 + 2.0))
             .mx_auto()
-            .rounded(px(crate::ui::theme::tokens::radius::LG))
-            .border_1()
-            .border_color(Hsla {
-                a: 0.28,
-                ..colors.border
-            })
-            .bg(Hsla {
-                a: 0.72,
-                ..colors.surface
-            })
             .p(px(metrics.panel_padding))
             .flex()
             .flex_col()
@@ -1167,14 +880,16 @@ impl View {
             vec![selection]
         };
         let drag_payload = entry.map(|entry| {
-            let base = entry
-                .item
-                .name
-                .clone()
-                .unwrap_or_else(|| t!("MapViewer.player.player_workspace.unknown_item").to_string());
+            let base = entry.item.name.clone().unwrap_or_else(|| {
+                t!("MapViewer.player.player_workspace.unknown_item").to_string()
+            });
             let label = if drag_sources.len() > 1 {
-                t!("MapViewer.player.player_workspace.drag_multi_items", item = base, count = drag_sources.len() - 1)
-                    .to_string()
+                t!(
+                    "MapViewer.player.player_workspace.drag_multi_items",
+                    item = base,
+                    count = drag_sources.len() - 1
+                )
+                .to_string()
             } else {
                 base
             };
@@ -1202,34 +917,12 @@ impl View {
             .w(px(metrics.slot_size))
             .h(px(metrics.slot_size))
             .flex_none()
-            .rounded(px(3.0))
+            .rounded(px(if metrics.compact { 7. } else { 10. }))
             .border_1()
-            .border_color(if selected {
-                colors.accent
-            } else {
-                Hsla {
-                    a: 0.42,
-                    ..colors.border
-                }
-            })
-            .bg(if selected {
-                Hsla {
-                    a: 0.16,
-                    ..colors.accent
-                }
-            } else {
-                Hsla {
-                    a: 0.72,
-                    ..colors.surface_hover
-                }
-            })
+            .border_color(if selected { colors.accent } else { colors.border })
+            .bg(if selected { colors.accent.alpha(0.12) } else { colors.surface.alpha(0.85) })
             .cursor_pointer()
-            .hover(|style| {
-                style.bg(Hsla {
-                    a: 0.92,
-                    ..colors.surface_hover
-                })
-            })
+            .hover(|style| style.bg(if selected { colors.accent.alpha(0.17) } else { colors.surface_hover }))
             .flex()
             .items_center()
             .justify_center()
@@ -1333,7 +1026,11 @@ impl View {
 
     fn render_workspace_quick_catalog(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> Div {
         let _i18n = cx.global::<I18n>().clone();
-        let catalog = self.player_quick_item_catalog();
+        let catalog = &self.player_item_catalog.quick;
+        if catalog.is_empty() {
+            return div().py(px(8.)).text_size(px(12.)).text_color(colors.text_secondary)
+                .child(t!("MapViewer.studio.empty_catalog"));
+        }
         div()
             .pt(px(10.0))
             .border_t_1()
@@ -1365,9 +1062,7 @@ impl View {
             )
             .child(
                 div().w_full().flex().flex_wrap().gap(px(4.0)).children(
-                    catalog
-                        .into_iter()
-                        .take(20)
+                    catalog.iter()
                         .enumerate()
                         .map(|(index, entry)| {
                             let id = entry.id.to_string();
@@ -1384,16 +1079,8 @@ impl View {
                                 .id(("player-quick-catalog", index))
                                 .w(px(42.0))
                                 .h(px(42.0))
-                                .rounded(px(3.0))
-                                .border_1()
-                                .border_color(Hsla {
-                                    a: 0.28,
-                                    ..colors.border
-                                })
-                                .bg(Hsla {
-                                    a: 0.58,
-                                    ..colors.surface_hover
-                                })
+                                .rounded(px(8.)).bg(colors.surface)
+                                .hover(|h| h.bg(colors.surface_hover))
                                 .cursor_move()
                                 .flex()
                                 .items_center()
@@ -1495,12 +1182,11 @@ impl View {
         selection: PlayerItemSelection,
     ) -> Option<PlayerInventoryEntry> {
         let detail = self.players.detail.as_ref()?;
-        player_inventory_entries(&detail.nbt)
-            .into_iter()
+        detail.items.iter()
             .find(|entry| {
                 entry.kind == selection.kind
                     && entry.slot.unwrap_or(entry.list_index as i32) == selection.slot
-            })
+            }).cloned()
     }
 
     pub(super) fn selected_workspace_entry(&self) -> Option<PlayerInventoryEntry> {
@@ -1616,14 +1302,7 @@ impl View {
                 })
                 .into_any_element();
         };
-        let title = self
-            .players
-            .players
-            .iter()
-            .find(|player| player.id == detail.id)
-            .map(|player| player.label.clone())
-            .unwrap_or_else(|| SharedString::from(player_id_label(&detail.id)));
-        let title = SharedString::from(stable_middle_ellipsis(title.as_ref(), 42));
+        let title = t!("MapViewer.studio.info");
         div()
             .size_full()
             .min_w(px(0.0))
@@ -1632,9 +1311,9 @@ impl View {
             .flex_col()
             .child(
                 div()
-                    .h(px(40.0))
+                    .h(px(54.0))
                     .flex_none()
-                    .px(px(12.0))
+                    .px(px(14.0))
                     .border_b_1()
                     .border_color(Hsla {
                         a: CHROME_HAIRLINE_ALPHA,
@@ -1688,71 +1367,30 @@ impl View {
             .map(|player| player.label.to_string())
             .unwrap_or_else(|| record_id.clone());
         let uid = detail.unique_id.map(|value| value.to_string());
-        let copy_name = display_name.clone();
-        let copy_record = record_id.clone();
-        let copy_uid = uid.clone();
-        div()
-            .size_full()
-            .overflow_y_scrollbar()
-            .p(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
+        let delete_id = detail.id.clone();
+        let copies = [
+            (t!("MapViewer.copy_name"), Some(display_name), t!("MapViewer.player.player_workspace.copied_player_name")),
+            (t!("MapViewer.copy_record_id"), Some(record_id), t!("MapViewer.player.player_workspace.copied_record_id")),
+            (t!("MapViewer.copy_uid"), uid, t!("MapViewer.player.player_workspace.copied_uid")),
+        ];
+        div().size_full().overflow_y_scrollbar().p(px(15.)).flex().flex_col().gap(px(13.))
             .child(player_detail_grid(colors, detail))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(6.0))
-                    .child(
-                        toolbar_button(colors, t!("MapViewer.copy_name")).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, _window, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_name.clone()));
-                                this.status = t!("MapViewer.player.player_workspace.copied_player_name");
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        toolbar_button(colors, t!("MapViewer.copy_record_id")).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _event, _window, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    copy_record.clone(),
-                                ));
-                                this.status = t!("MapViewer.player.player_workspace.copied_record_id");
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .when_some(copy_uid, |this, uid| {
-                        this.child(
-                            toolbar_button(colors, t!("MapViewer.copy_uid")).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _event, _window, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(uid.clone()));
-                                    this.status = t!("MapViewer.player.player_workspace.copied_uid");
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                    }),
-            )
+            .child(div().flex().flex_wrap().items_center().gap(px(7.))
+                .children(copies.into_iter().filter_map(|(label, text, copied)| {
+                    let value = text?;
+                    Some(toolbar_button(colors, label).on_mouse_down(MouseButton::Left,
+                        cx.listener(move |this,_,_,cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                            this.status = copied.clone();
+                            cx.notify();
+                        })))
+                })))
             .child(self.render_player_quick_actions(colors, i18n, cx))
-            .child(
-                div()
-                    .p(px(10.0))
-                    .rounded(px(crate::ui::theme::tokens::radius::MD))
-                    .bg(Hsla {
-                        a: 0.34,
-                        ..colors.surface_hover
-                    })
-                    .text_size(px(11.0))
-                    .line_height(px(17.0))
-                    .text_color(colors.text_muted)
-                    .child(t!("MapViewer.player_inspector_hint")),
-            )
+            .child(div().pt(px(12.)).border_t_1().border_color(colors.border).flex().items_center()
+                .child(danger_button(colors, t!("MapViewer.delete_player")).on_mouse_down(MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.confirm_or_run_edit(EditTarget::Player(delete_id.clone()), EditAction::Delete, cx)
+                    }))))
             .into_any_element()
     }
 
@@ -2240,7 +1878,12 @@ impl View {
             cx.notify();
             return;
         }
-        self.write_player_workspace_slot(selection, Some(tag), t!("MapViewer.player.player_workspace.action_visual_edit"), cx);
+        self.write_player_workspace_slot(
+            selection,
+            Some(tag),
+            t!("MapViewer.player.player_workspace.action_visual_edit"),
+            cx,
+        );
     }
 
     pub(super) fn save_selected_player_item_raw(&mut self, cx: &mut Context<Self>) {
@@ -2256,14 +1899,17 @@ impl View {
         let mut tag = match serde_json::from_str::<NbtTag>(&text) {
             Ok(NbtTag::Compound(compound)) => NbtTag::Compound(compound),
             Ok(_) => {
-                self.player_workspace.item_editor_error =
-                    Some(t!("MapViewer.player.player_workspace.item_nbt_root_compound"));
+                self.player_workspace.item_editor_error = Some(t!(
+                    "MapViewer.player.player_workspace.item_nbt_root_compound"
+                ));
                 cx.notify();
                 return;
             }
             Err(error) => {
-                self.player_workspace.item_editor_error =
-                    Some(t!("MapViewer.player.player_workspace.nbt_json_parse_failed", error = error));
+                self.player_workspace.item_editor_error = Some(t!(
+                    "MapViewer.player.player_workspace.nbt_json_parse_failed",
+                    error = error
+                ));
                 cx.notify();
                 return;
             }
@@ -2273,7 +1919,12 @@ impl View {
             cx.notify();
             return;
         }
-        self.write_player_workspace_slot(selection, Some(tag), t!("MapViewer.player.player_workspace.action_raw_nbt_edit"), cx);
+        self.write_player_workspace_slot(
+            selection,
+            Some(tag),
+            t!("MapViewer.player.player_workspace.action_raw_nbt_edit"),
+            cx,
+        );
     }
 
     pub(super) fn format_selected_player_item_raw(&mut self, cx: &mut Context<Self>) {
@@ -2293,8 +1944,10 @@ impl View {
                 self.player_workspace.item_editor_error = None;
             }
             Err(error) => {
-                self.player_workspace.item_editor_error =
-                    Some(t!("MapViewer.player.player_workspace.nbt_json_format_failed", error = error));
+                self.player_workspace.item_editor_error = Some(t!(
+                    "MapViewer.player.player_workspace.nbt_json_format_failed",
+                    error = error
+                ));
             }
         }
         cx.notify();
@@ -2323,14 +1976,15 @@ impl View {
             cx.notify();
             return;
         }
-        self.write_player_workspace_slot(selection, Some(tag), t!("MapViewer.player.player_workspace.action_clipboard_import"), cx);
+        self.write_player_workspace_slot(
+            selection,
+            Some(tag),
+            t!("MapViewer.player.player_workspace.action_clipboard_import"),
+            cx,
+        );
     }
 
-    pub(super) fn replace_selected_item(
-        &mut self,
-        id: &str,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn replace_selected_item(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(selection) = self.player_workspace.selected_item else {
             self.status = t!("MapViewer.player.player_workspace.select_slot_or_drag");
             cx.notify();
@@ -2348,14 +2002,24 @@ impl View {
         let mut tag = simple_workspace_item(id, selection.slot);
         let _ = set_workspace_item_slot(&mut tag, selection.slot);
         self.player_workspace.selected_item = Some(selection);
-        self.write_player_workspace_slot(selection, Some(tag), t!("MapViewer.player.player_workspace.action_add_from_catalog"), cx);
+        self.write_player_workspace_slot(
+            selection,
+            Some(tag),
+            t!("MapViewer.player.player_workspace.action_add_from_catalog"),
+            cx,
+        );
     }
 
     pub(super) fn clear_selected_player_item_slot(&mut self, cx: &mut Context<Self>) {
         let Some(selection) = self.player_workspace.selected_item else {
             return;
         };
-        self.write_player_workspace_slot(selection, None, t!("MapViewer.player.player_workspace.action_clear_slot"), cx);
+        self.write_player_workspace_slot(
+            selection,
+            None,
+            t!("MapViewer.player.player_workspace.action_clear_slot"),
+            cx,
+        );
     }
 
     pub(super) fn add_enchantment_to_selected_item(&mut self, cx: &mut Context<Self>) {
@@ -2406,11 +2070,16 @@ impl View {
             cx.notify();
             return;
         }
-        self.write_player_workspace_slot(selection, Some(tag), t!("MapViewer.player.player_workspace.action_modify_enchant"), cx);
+        self.write_player_workspace_slot(
+            selection,
+            Some(tag),
+            t!("MapViewer.player.player_workspace.action_modify_enchant"),
+            cx,
+        );
     }
 
     fn sync_inventory_summary(&mut self, detail: &PlayerDetail) {
-        let entries = player_inventory_entries(&detail.nbt);
+        let entries = detail.items.as_ref();
         let item_count = entries.len();
         let ender_item_count = entries
             .iter()
@@ -2469,7 +2138,10 @@ impl View {
         let generation = self.players.generation;
         let world_path = self.world_path.clone();
         let count = sources.len();
-        self.status = t!("MapViewer.player.player_workspace.batch_move_status", count = count);
+        self.status = t!(
+            "MapViewer.player.player_workspace.batch_move_status",
+            count = count
+        );
         cx.notify();
         cx.spawn(async move |handle, cx| {
             let result = cx
@@ -2480,12 +2152,19 @@ impl View {
                     let history = capture_player_history(
                         &world_path,
                         &id,
-                        t!("MapViewer.player.player_workspace.batch_move_history", count = count).to_string(),
+                        t!(
+                            "MapViewer.player.player_workspace.batch_move_history",
+                            count = count
+                        )
+                        .to_string(),
                     );
-                    let mut data = world
-                        .player(&id)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| t!("MapViewer.player.player_workspace.record_missing").to_string())?;
+                    let mut data =
+                        world
+                            .player(&id)
+                            .map_err(|e| e.to_string())?
+                            .ok_or_else(|| {
+                                t!("MapViewer.player.player_workspace.record_missing").to_string()
+                            })?;
                     let mut items = Vec::new();
                     for source in sources.iter().copied() {
                         if let Some(item) = player_slot_item(&data.nbt, source) {
@@ -2493,7 +2172,9 @@ impl View {
                         }
                     }
                     if items.is_empty() {
-                        return Err(t!("MapViewer.player.player_workspace.selected_items_gone").to_string());
+                        return Err(
+                            t!("MapViewer.player.player_workspace.selected_items_gone").to_string()
+                        );
                     }
                     for (source, _) in &items {
                         replace_player_slot(&mut data.nbt, *source, None)?;
@@ -2532,7 +2213,14 @@ impl View {
                     world.save_player(&data).map_err(|e| e.to_string())?;
                     let detail = player_detail_from_data(data)?;
                     if let Ok(capture) = history {
-                        complete_after(capture, t!("MapViewer.player.player_workspace.batch_move_history", count = count).to_string())?;
+                        complete_after(
+                            capture,
+                            t!(
+                                "MapViewer.player.player_workspace.batch_move_history",
+                                count = count
+                            )
+                            .to_string(),
+                        )?;
                     }
                     Ok::<_, String>((detail, last))
                 })
@@ -2615,9 +2303,12 @@ impl View {
                     let mut data = world
                         .player(&id)
                         .map_err(|error| error.to_string())?
-                        .ok_or_else(|| t!("MapViewer.player.player_workspace.record_missing").to_string())?;
-                    let source_item = player_slot_item(&data.nbt, source)
-                        .ok_or_else(|| t!("MapViewer.player.player_workspace.drag_source_gone").to_string())?;
+                        .ok_or_else(|| {
+                            t!("MapViewer.player.player_workspace.record_missing").to_string()
+                        })?;
+                    let source_item = player_slot_item(&data.nbt, source).ok_or_else(|| {
+                        t!("MapViewer.player.player_workspace.drag_source_gone").to_string()
+                    })?;
                     let target_item = player_slot_item(&data.nbt, target);
                     replace_player_slot(&mut data.nbt, source, target_item)?;
                     replace_player_slot(&mut data.nbt, target, Some(source_item))?;
@@ -2627,7 +2318,10 @@ impl View {
                         .map_err(|error| error.to_string())?;
                     let detail = player_detail_from_data(data)?;
                     if let Ok(capture) = history_capture {
-                        complete_after(capture, t!("MapViewer.player.player_workspace.drag_history").to_string())?;
+                        complete_after(
+                            capture,
+                            t!("MapViewer.player.player_workspace.drag_history").to_string(),
+                        )?;
                     }
                     Ok::<_, String>(detail)
                 })
@@ -2699,7 +2393,9 @@ impl View {
                     let mut data = world
                         .player(&id)
                         .map_err(|error| error.to_string())?
-                        .ok_or_else(|| t!("MapViewer.player.player_workspace.record_missing").to_string())?;
+                        .ok_or_else(|| {
+                            t!("MapViewer.player.player_workspace.record_missing").to_string()
+                        })?;
                     replace_player_slot(&mut data.nbt, selection, replacement)?;
                     data.refresh_saved_items();
                     world
@@ -3062,7 +2758,8 @@ fn simple_workspace_item(id: &str, slot: i32) -> NbtTag {
 }
 
 pub(super) fn set_workspace_item_slot(item: &mut NbtTag, slot: i32) -> Result<(), String> {
-    let slot = i8::try_from(slot).map_err(|_| t!("MapViewer.player.player_workspace.slot_out_of_byte_range").to_string())?;
+    let slot = i8::try_from(slot)
+        .map_err(|_| t!("MapViewer.player.player_workspace.slot_out_of_byte_range").to_string())?;
     nbt_compound_mut_ref(item)?.insert("Slot".to_string(), NbtTag::Byte(slot));
     Ok(())
 }
@@ -3106,9 +2803,11 @@ fn replace_player_slot(
     let list = match root.get_mut(&key) {
         Some(NbtTag::List(list)) => list,
         _ => {
-            return Err(
-                t!("MapViewer.player.player_workspace.not_nbt_list", kind = selection.kind.nbt_key()).to_string(),
-            );
+            return Err(t!(
+                "MapViewer.player.player_workspace.not_nbt_list",
+                kind = selection.kind.nbt_key()
+            )
+            .to_string());
         }
     };
     let index = selection
@@ -3149,8 +2848,7 @@ fn upsert_workspace_enchant(item: &mut NbtTag, id: i16, level: i16) -> Result<()
         unreachable!();
     };
     if let Some(existing) = ench.iter_mut().find(|entry| {
-        nbt_compound_ref(entry)
-            .and_then(|compound| compound.get("id").and_then(NbtTag::as_i32))
+        nbt_compound_ref(entry).and_then(|compound| compound.get("id").and_then(NbtTag::as_i32))
             == Some(i32::from(id))
     }) {
         let compound = nbt_compound_mut_ref(existing)?;
@@ -3204,17 +2902,26 @@ pub(super) fn parse_workspace_item_import(text: &str, slot: i32) -> Result<NbtTa
     }
     if let Ok(mut tag) = serde_json::from_str::<NbtTag>(text) {
         if !matches!(tag, NbtTag::Compound(_)) {
-            return Err(t!("MapViewer.player.player_workspace.nbt_import_root_compound").to_string());
+            return Err(
+                t!("MapViewer.player.player_workspace.nbt_import_root_compound").to_string(),
+            );
         }
         set_workspace_item_slot(&mut tag, slot)?;
         return Ok(tag);
     }
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
         if let Some(item) = value.get("item") {
-            let mut tag = serde_json::from_value::<NbtTag>(item.clone())
-                .map_err(|error| t!("MapViewer.player.player_workspace.config_item_parse_failed", error = error).to_string())?;
+            let mut tag = serde_json::from_value::<NbtTag>(item.clone()).map_err(|error| {
+                t!(
+                    "MapViewer.player.player_workspace.config_item_parse_failed",
+                    error = error
+                )
+                .to_string()
+            })?;
             if !matches!(tag, NbtTag::Compound(_)) {
-                return Err(t!("MapViewer.player.player_workspace.config_item_compound").to_string());
+                return Err(
+                    t!("MapViewer.player.player_workspace.config_item_compound").to_string()
+                );
             }
             set_workspace_item_slot(&mut tag, slot)?;
             return Ok(tag);
@@ -3223,8 +2930,9 @@ pub(super) fn parse_workspace_item_import(text: &str, slot: i32) -> Result<NbtTa
             return simplified_json_item(object, slot);
         }
     }
-    let id = find_item_id_in_text(text)
-        .ok_or_else(|| t!("MapViewer.player.player_workspace.clipboard_unrecognized").to_string())?;
+    let id = find_item_id_in_text(text).ok_or_else(|| {
+        t!("MapViewer.player.player_workspace.clipboard_unrecognized").to_string()
+    })?;
     Ok(simple_workspace_item(&id, slot))
 }
 
@@ -3236,7 +2944,9 @@ fn simplified_json_item(
         .get("id")
         .or_else(|| object.get("name"))
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| t!("MapViewer.player.player_workspace.simplified_json_missing_id").to_string())?;
+        .ok_or_else(|| {
+            t!("MapViewer.player.player_workspace.simplified_json_missing_id").to_string()
+        })?;
     let mut item = simple_workspace_item(id, slot);
     let compound = nbt_compound_mut_ref(&mut item)?;
     if let Some(count) = object.get("count").and_then(serde_json::Value::as_i64) {
@@ -3351,7 +3061,7 @@ fn workspace_pretty_json(value: serde_json::Value) -> SharedString {
     SharedString::from(serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()))
 }
 
-fn stable_middle_ellipsis(value: &str, max_chars: usize) -> String {
+pub(super) fn stable_middle_ellipsis(value: &str, max_chars: usize) -> String {
     let count = value.chars().count();
     if count <= max_chars || max_chars < 5 {
         return value.to_string();

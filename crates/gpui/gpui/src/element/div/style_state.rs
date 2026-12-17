@@ -140,6 +140,7 @@ impl Interactivity {
 
             if let Some(focus_style) = self.focus_style.as_ref()
                 && focus_handle.is_focused(window)
+                && (!self.keyboard_focus_only || window.last_input_was_keyboard())
             {
                 record_style_refine(1);
                 style.refine(focus_style);

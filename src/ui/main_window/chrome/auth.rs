@@ -1,12 +1,15 @@
 use crate::core::bedrock_auth::{AuthPhase, AuthSnapshot, XboxProfile};
+use crate::ui::components::page_shell::{page_frame, page_title};
 use crate::ui::components::scroll::ScrollableElement as _;
+use crate::ui::components::tooltip::Tooltip;
+use crate::ui::navigation::{self, AppRoute};
 use crate::ui::state::bedrock_auth::BedrockAuthState;
-use crate::ui::theme::{ThemeColors, glass_backdrop_blur_style, tokens::motion};
-use gpui::AnimationExt as _;
+use crate::ui::state::i18n::I18n;
+use crate::ui::state::theme::ThemeState;
+use crate::ui::theme::{ThemeColors, tokens::motion};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::time::Instant;
-use std::{cell::Cell, rc::Rc};
 
 mod accounts;
 mod actions;
@@ -14,112 +17,203 @@ mod login;
 
 use actions::{Action, button};
 
-pub(in crate::ui::main_window) struct Row {
+struct Row {
     profile: XboxProfile,
     opacity: f32,
     opacity_animating: bool,
-    selection: f32,
-    selection_animating: bool,
     present: bool,
 }
 
-pub(in crate::ui::main_window) struct RenderState {
+struct RenderState {
     snapshot: AuthSnapshot,
+    device_login_dialog_open: bool,
     rows: Vec<Row>,
-    open: bool,
-    progress: f32,
-    dialog_animating: bool,
     reduced_motion: bool,
     pending_delete: Option<String>,
+    switching_to: Option<String>,
     feedback: Option<String>,
     copied: Option<&'static str>,
-    trigger_focus: FocusHandle,
-    panel_focus: FocusHandle,
-    trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    available: bool,
+    page_focus: FocusHandle,
 }
 
 impl RenderState {
-    pub(in crate::ui::main_window) fn new(
+    fn new(
         state: &BedrockAuthState,
         now: Instant,
         reduced_motion: bool,
-        focus: (FocusHandle, FocusHandle),
-        trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+        page_focus: FocusHandle,
     ) -> Self {
         let immediate = reduced_motion || state.keyboard_navigation;
-        let sample = state.dialog_motion.sample(now);
-        let rows: Vec<_> = state
+        let rows = state
             .rows
             .iter()
-            .map(|row| Row {
-                profile: row.profile.clone(),
-                opacity: if immediate {
+            .filter_map(|row| {
+                let present = row.presence.target() > 0.;
+                let opacity = if immediate {
                     row.presence.target()
                 } else {
-                    row.presence.value(now).clamp(0.0, 1.0)
-                },
-                opacity_animating: !immediate && row.presence.is_animating(now),
-                selection: if immediate {
-                    row.selection.target()
-                } else {
-                    row.selection.value(now).clamp(0.0, 1.0)
-                },
-                selection_animating: !immediate && row.selection.is_animating(now),
-                present: row.presence.target() > 0.0,
+                    row.presence.value(now).clamp(0., 1.)
+                };
+                (present || opacity > 0.001).then(|| Row {
+                    profile: row.profile.clone(),
+                    opacity,
+                    opacity_animating: !immediate && row.presence.is_animating(now),
+                    present,
+                })
             })
-            .filter(|row| row.present || row.opacity > 0.001)
             .collect();
-        let dialog_animating = !immediate && !sample.done;
         Self {
             snapshot: state.snapshot.clone(),
+            device_login_dialog_open: state.device_login_dialog_open,
             rows,
-            open: state.dialog_open,
-            progress: if immediate {
-                f32::from(state.dialog_open)
-            } else {
-                sample.value
-            },
-            dialog_animating,
             reduced_motion: immediate,
             pending_delete: state.pending_delete_account_id.clone(),
+            switching_to: (state.snapshot.phase == AuthPhase::SwitchingAccount)
+                .then(|| state.retry_account_id.clone())
+                .flatten(),
             feedback: state.feedback.clone(),
             copied: state.copied,
-            trigger_focus: focus.0,
-            panel_focus: focus.1,
-            trigger_bounds,
-            available: true,
+            page_focus,
         }
-    }
-
-    pub(in crate::ui::main_window) fn blocked(mut self, blocked: bool) -> Self {
-        if blocked {
-            self.available = false;
-            self.open = false;
-            self.progress = 0.0;
-            self.dialog_animating = false;
-        }
-        self
-    }
-
-    pub(in crate::ui::main_window) fn visible(&self) -> bool {
-        popover_should_render(self.open, self.progress, self.dialog_animating)
     }
 
     fn interactive(&self) -> bool {
-        self.open
-            && matches!(
-                self.snapshot.phase,
-                AuthPhase::SignedOut | AuthPhase::SignedIn | AuthPhase::Error
-            )
+        matches!(
+            self.snapshot.phase,
+            AuthPhase::SignedOut | AuthPhase::SignedIn | AuthPhase::Error
+        )
     }
 }
 
-fn popover_should_render(open: bool, progress: f32, dialog_animating: bool) -> bool {
-    // Keep the popover mounted until the spring has fully settled. A damped close can
-    // overshoot below zero before bouncing back; unmounting on that intermediate sample would
-    // remove and recreate the backdrop-blur primitive across adjacent frames.
-    open || dialog_animating || progress > 0.001
+pub(in crate::ui::main_window) struct AccountPage {
+    _subscriptions: Vec<Subscription>,
+    focus: FocusHandle,
+    active: bool,
+    launcher_hover: Option<AppRoute>,
+}
+
+impl AccountPage {
+    pub(in crate::ui::main_window) fn new(cx: &mut Context<Self>) -> Self {
+        let subscriptions = vec![
+            cx.observe_global::<BedrockAuthState>(|this, cx| {
+                if this.active {
+                    cx.notify();
+                }
+            }),
+            cx.observe_global::<ThemeState>(|this, cx| {
+                if this.active {
+                    cx.notify();
+                }
+            }),
+            cx.observe_global::<I18n>(|this, cx| {
+                if this.active {
+                    cx.notify();
+                }
+            }),
+        ];
+        Self {
+            _subscriptions: subscriptions,
+            focus: cx.focus_handle(),
+            active: false,
+            launcher_hover: None,
+        }
+    }
+
+    pub(in crate::ui::main_window) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub(in crate::ui::main_window) fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.active != active {
+            self.active = active;
+            self.launcher_hover = None;
+            cx.update_global(|state: &mut BedrockAuthState, _| {
+                state.clear_account_deletion();
+                state.keyboard_navigation = false;
+                state.account_page_active = active;
+            });
+            cx.notify();
+        }
+    }
+}
+
+impl Render for AccountPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = window.animation_time();
+        let theme = cx.global::<ThemeState>();
+        let c = theme.colors(now);
+        if theme.is_animating(now) {
+            crate::ui::animation::request_layout_frame(window);
+        }
+        let state = RenderState::new(
+            cx.global::<BedrockAuthState>(),
+            now,
+            crate::core::ui_prefs::reduced_motion(),
+            self.focus.clone(),
+        );
+        let title = page_title(t!("Auth.manage_accounts"))
+            .mx(px(16.))
+            .mt(px(16.));
+        let groups = v_stack()
+            .w_full()
+            .max_w(px(880.))
+            .min_w(px(0.))
+            .gap(px(24.))
+            .child(accounts::microsoft(&state, &c))
+            .child(accounts::launcher(
+                &c,
+                self.launcher_hover,
+                cx.entity().downgrade(),
+            ));
+        let scroll = div()
+            .id("account-management-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .px(px(16.))
+            .pt(px(12.))
+            .pb(px(20.))
+            .overflow_y_scrollbar()
+            .child(h_stack().w_full().justify_center().child(groups));
+        page_frame(
+            v_stack()
+                .id("account-management-page")
+                .size_full()
+                .track_focus(&self.focus)
+                .on_key_down(|event, _, cx| {
+                    if event.keystroke.key == "escape"
+                        && cx
+                            .global::<BedrockAuthState>()
+                            .pending_delete_account_id
+                            .is_some()
+                    {
+                        cx.update_global(|state: &mut BedrockAuthState, _| {
+                            state.clear_account_deletion()
+                        });
+                        cx.stop_propagation();
+                    }
+                })
+                .child(title)
+                .child(scroll),
+        )
+    }
+}
+
+pub(in crate::ui::main_window) fn render_login_overlay(
+    c: &ThemeColors,
+    page: &Entity<AccountPage>,
+    now: Instant,
+    cx: &App,
+) -> Option<AnyElement> {
+    let auth = cx.global::<BedrockAuthState>();
+    auth.device_login_dialog_open.then(|| {
+        let state = RenderState::new(
+            auth,
+            now,
+            crate::core::ui_prefs::reduced_motion(),
+            page.read(cx).focus.clone(),
+        );
+        login::overlay(&state, c)
+    })
 }
 
 fn icon(path: &'static str, color: Hsla, size: f32) -> Svg {
@@ -130,29 +224,28 @@ fn avatar(profile: Option<&XboxProfile>, color: Hsla, size: f32) -> AnyElement {
     let frame = div()
         .size(px(size))
         .flex_shrink_0()
-        .rounded_full()
+        .rounded(if size <= 27. { px(size / 2.) } else { px(7.) })
         .overflow_hidden()
-        .bg(color.opacity(0.08))
         .flex()
         .items_center()
         .justify_center();
+    let fallback = frame.relative().bg(color.opacity(0.08)).child(icon(
+        lucide_gpui::icon!(user_round),
+        color,
+        size * 0.6,
+    ));
     if let Some(url) = profile.and_then(|profile| profile.avatar_url.as_ref()) {
-        frame
+        fallback
             .child(
-                img(SharedString::from(url.clone()))
+                img(std::path::PathBuf::from(url))
+                    .absolute()
+                    .inset_0()
                     .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .render_to_bounds(),
+                    .object_fit(ObjectFit::Cover),
             )
             .into_any_element()
     } else {
-        frame
-            .child(icon(
-                lucide_gpui::icon!(circle_user_round),
-                color,
-                size * 0.6,
-            ))
-            .into_any_element()
+        fallback.into_any_element()
     }
 }
 
@@ -185,262 +278,92 @@ fn status_label(snapshot: &AuthSnapshot) -> SharedString {
         AuthPhase::SwitchingAccount => t!("Auth.switching_account"),
         AuthPhase::SigningOut => t!("Auth.signing_out"),
         AuthPhase::Error => t!("Auth.login_failed"),
-        AuthPhase::SignedOut => t!("Auth.xbox_login"),
+        AuthPhase::SignedOut => t!("Dock.local_account"),
     }
 }
 
-fn status_hint(phase: AuthPhase) -> SharedString {
-    match phase {
-        AuthPhase::SignedOut => t!("Auth.signed_out_hint"),
-        AuthPhase::Restoring => t!("Auth.restoring_hint"),
-        AuthPhase::RequestingCode => t!("Auth.requesting_code_hint"),
-        AuthPhase::WaitingForUser => t!("Auth.waiting_confirmation_hint"),
-        AuthPhase::AuthenticatingXbox => t!("Auth.authenticating_hint"),
-        AuthPhase::SwitchingAccount => t!("Auth.switching_account_hint"),
-        AuthPhase::SigningOut => t!("Auth.signing_out_hint"),
-        AuthPhase::SignedIn | AuthPhase::Error => SharedString::default(),
-    }
-}
+const HEADER_AVATAR_DIAMETER: f32 = 27.;
+const HEADER_STATUS_DIAMETER: f32 = 8.;
 
-pub(in crate::ui::main_window) fn trigger(state: &RenderState, colors: &ThemeColors) -> AnyElement {
-    let trigger_bounds = state.trigger_bounds.clone();
-    let chevron = icon(lucide_gpui::icon!(chevron_down), colors.text_secondary, 12.)
-        .with_stable_sampled_animation(
-            "xbox-auth-chevron-motion",
-            AnimationProperty::rotation(radians(0.0), radians(std::f32::consts::PI)),
-            state.progress,
-            state.dialog_animating,
-        );
-
-    button(
-        "xbox-auth-status",
-        Action::Toggle {
-            panel: state.panel_focus.clone(),
-            trigger: state.trigger_focus.clone(),
-        },
-        state,
-        colors,
-        state.available,
-        1.0,
-    )
-    .relative()
-    .when(state.available, |trigger| {
-        trigger.track_focus(&state.trigger_focus)
-    })
-    .h(px(38.))
-    .max_w(px(178.))
-    .px(px(7.))
-    .pr(px(11.))
-    .rounded(px(19.))
-    .border_1()
-    .border_color(colors.border.opacity(0.55))
-    .bg(colors
-        .text_primary
-        .opacity(if state.open { 0.07 } else { 0.035 }))
-    .window_control_area(WindowControlArea::Client)
-    .child(avatar(
-        active_profile(&state.snapshot),
-        colors.text_primary,
-        28.,
-    ))
-    .child(
-        div()
-            .min_w(px(0.))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .text_size(px(12.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(status_label(&state.snapshot)),
-    )
-    .child(chevron)
-    .child(
-        canvas(
-            move |bounds, _, _| trigger_bounds.set(Some(bounds)),
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .inset_0(),
-    )
-    .into_any_element()
-}
-
-fn header(state: &RenderState, colors: &ThemeColors) -> AnyElement {
-    let selected_profile = active_profile(&state.snapshot);
-    let title = selected_profile.map_or_else(
-        || t!("Auth.microsoft_xbox"),
-        |profile| profile.display_name.clone().into(),
-    );
-    let subtitle = selected_profile.map_or_else(
-        || status_hint(state.snapshot.phase),
-        |profile| {
-            profile
-                .gamerscore
-                .as_ref()
-                .map_or_else(
-                    || format!("@{}", profile.gamertag),
-                    |score| format!("@{} · {score} G", profile.gamertag),
-                )
-                .into()
-        },
+fn header_avatar(snapshot: &AuthSnapshot, colors: &ThemeColors) -> Div {
+    // The badge center intersects the portrait outline at 45 degrees.
+    let radius = HEADER_AVATAR_DIAMETER * 0.5;
+    let badge_inset = radius * (1. - std::f32::consts::FRAC_1_SQRT_2)
+        - HEADER_STATUS_DIAMETER * 0.5;
+    let verifying = matches!(
+        snapshot.phase,
+        AuthPhase::Restoring | AuthPhase::AuthenticatingXbox | AuthPhase::SwitchingAccount
     );
     div()
+        .debug_selector(|| "titlebar-avatar".into())
+        .relative()
+        .size(px(HEADER_AVATAR_DIAMETER))
+        .flex_none()
+        .group_hover("titlebar-avatar-hit-target", |style| style.opacity(0.82))
+        .child(avatar(
+            active_profile(snapshot),
+            colors.text_primary,
+            HEADER_AVATAR_DIAMETER,
+        ))
+        .when(verifying, |frame| {
+            // Anchor to the portrait, not to the larger title bar hit target.
+            frame.child(
+                div()
+                    .debug_selector(|| "titlebar-avatar-status".into())
+                    .absolute()
+                    .right(px(badge_inset))
+                    .bottom(px(badge_inset))
+                    .size(px(HEADER_STATUS_DIAMETER))
+                    .rounded_full()
+                    .bg(colors.accent)
+                    .border_1()
+                    .border_color(colors.paper),
+            )
+        })
+}
+
+pub(in crate::ui::main_window) fn trigger(
+    snapshot: &AuthSnapshot,
+    colors: &ThemeColors,
+    blocked: bool,
+    focus: FocusHandle,
+) -> AnyElement {
+    let base = div()
+        .id("xbox-auth-status")
+        .relative()
+        .size(px(36.))
+        .flex_none()
         .flex()
         .items_center()
-        .gap(px(12.))
-        .child(avatar(selected_profile, colors.text_primary, 40.))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .child(
-                    div()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .line_height(px(16.))
-                        .text_color(colors.text_secondary)
-                        .child(subtitle),
-                ),
-        )
-        .child(
-            button(
-                "close-xbox-panel",
-                Action::Close(state.trigger_focus.clone()),
-                state,
-                colors,
-                state.open,
-                0.45,
-            )
-            .size(px(30.))
-            .child(icon(lucide_gpui::icon!(x), colors.text_secondary, 15.)),
-        )
-        .into_any_element()
-}
-
-pub(in crate::ui::main_window) fn panel(
-    state: &RenderState,
-    colors: &ThemeColors,
-    viewport: Size<Pixels>,
-    glass_effect_enabled: bool,
-) -> AnyElement {
-    let close_focus = state.trigger_focus.clone();
-    let trigger_bounds = state.trigger_bounds.clone();
-    let width = px(340.).min((viewport.width - px(32.)).max(px(0.)));
-    let origin = trigger_bounds.get().map_or(0.5, |bounds| {
-        ((bounds.center().x - (viewport.width - px(16.) - width)) / width).clamp(0.0, 1.0)
-    });
-    let progress = state.progress;
-    let material_progress = progress.clamp(0.0, 1.0);
-    let content_progress = progress.max(0.0);
-
-    // Backdrop filters must keep stable sampling geometry while a popover spring is running.
-    // Animate only the material opacity; the text/content subtree may still use the intentional
-    // spring scale overshoot. This avoids turning every overshoot sample into a different blur
-    // capture region and prevents stale blur rectangles when the close spring crosses below zero.
-    let material = div()
-        .absolute()
-        .inset_0()
-        .rounded(px(16.))
-        .bg(colors
-            .surface
-            .opacity(if glass_effect_enabled { 0.92 } else { 1.0 }))
-        .when(glass_effect_enabled, |material| {
-            material.background_blur(glass_backdrop_blur_style())
-        })
+        .justify_center()
+        .rounded_full()
         .border_1()
-        .border_color(colors.border.opacity(0.65))
-        .shadow_lg()
-        .with_stable_sampled_animation(
-            "xbox-auth-panel-material-opacity",
-            AnimationProperty::opacity(0.0, 1.0),
-            material_progress,
-            state.dialog_animating,
-        );
-
-    let content = div()
-        .relative()
-        .w_full()
-        .max_h((viewport.height - px(82.)).max(px(0.)))
-        .p(px(16.))
-        .rounded(px(16.))
-        .overflow_y_scrollbar()
-        .text_color(colors.text_primary)
-        .child(header(state, colors))
-        .when(!state.rows.is_empty(), |panel| {
-            panel.child(accounts::list(state, colors))
-        })
-        .child(login::body(state, colors))
-        .when_some(state.feedback.as_ref(), |panel, message| {
-            panel.child(
-                div()
-                    .mt(px(12.))
-                    .text_size(px(12.))
-                    .text_color(rgb(0xdc2626))
-                    .child(message.clone()),
-            )
-        })
-        .with_stable_sampled_animation(
-            "xbox-auth-panel-content-motion",
-            AnimationProperty::scale_opacity(
-                motion::POPOVER_SCALE,
-                1.0,
-                0.0,
-                1.0,
-                TransformOrigin::new(origin, 0.0),
-            ),
-            content_progress,
-            state.dialog_animating,
-        );
-
-    div()
-        .absolute()
-        .top(px(66.))
-        .right(px(16.))
-        .w(width)
-        .max_h((viewport.height - px(82.)).max(px(0.)))
-        .id("xbox-auth-panel")
-        .rounded(px(16.))
-        .occlude()
-        .tab_group()
-        .track_focus(&state.panel_focus)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down_out(move |event, _, cx| {
-            if !trigger_bounds
-                .get()
-                .is_some_and(|bounds| bounds.contains(&event.position))
-            {
-                cx.update_global(|state: &mut BedrockAuthState, _| state.close_dialog());
-            }
-        })
-        .on_key_down(move |event, window, cx| {
-            if event.keystroke.key == "escape" {
-                cx.stop_propagation();
-                cx.update_global(|state: &mut BedrockAuthState, _| {
-                    state.keyboard_navigation = true;
-                    state.close_dialog();
-                });
-                window.focus(&close_focus, cx);
-            }
-        })
-        .child(material)
-        .child(content)
+        .border_color(transparent_black())
+        .window_control_area(WindowControlArea::Client)
+        .child(header_avatar(snapshot, colors))
+        .when(!blocked, |view| {
+            view.group("titlebar-avatar-hit-target")
+                .track_focus(&focus)
+                .tab_index(0)
+                .cursor_pointer()
+                .focus_visible(|style| style.border_color(colors.accent))
+                .on_click(|event, _, cx| {
+                    if event.standard_click() {
+                        cx.stop_propagation();
+                        if navigation::current_route(cx) != AppRoute::Account {
+                            navigation::set_route(cx, AppRoute::Account);
+                        }
+                    }
+                })
+        });
+    Tooltip::new(t!("Auth.manage_accounts"))
+        .attach(base)
         .into_any_element()
 }
 
 #[cfg(test)]
 mod panel_state_tests {
-    use super::{active_profile, popover_should_render};
+    use super::active_profile;
     use crate::core::bedrock_auth::{AuthPhase, AuthSnapshot, XboxProfile};
 
     fn profile(xuid: &str, avatar: &str) -> XboxProfile {
@@ -451,6 +374,52 @@ mod panel_state_tests {
             gamerscore: None,
             avatar_url: Some(avatar.to_owned()),
         }
+    }
+
+    struct HeaderAvatarProbe(AuthSnapshot);
+
+    impl gpui::Render for HeaderAvatarProbe {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{ParentElement as _, Styled as _, px};
+            gpui::div().size(px(36.)).flex().justify_center().items_center()
+                .child(super::header_avatar(&self.0, &crate::ui::theme::ThemeColors::new(0., None)))
+        }
+    }
+
+    #[gpui::test]
+    fn avatar_status_center_is_on_the_45_degree_portrait_edge(cx: &mut gpui::TestAppContext) {
+        use gpui::px;
+        let (probe, visual) = cx.add_window_view(|_, _| HeaderAvatarProbe(AuthSnapshot::signed_out()));
+        assert!(visual.debug_bounds("titlebar-avatar-status").is_none());
+        probe.update(visual, |probe, cx| {
+            probe.0.phase = AuthPhase::SwitchingAccount;
+            cx.notify();
+        });
+        for scale in [1., 1.25, 1.5, 2.] {
+            visual.simulate_scale_factor_change(scale);
+            let avatar = visual.debug_bounds("titlebar-avatar").expect("avatar visible");
+            let badge = visual.debug_bounds("titlebar-avatar-status").expect("status visible");
+            let dx = (badge.center().x - avatar.center().x) / px(1.);
+            let dy = (badge.center().y - avatar.center().y) / px(1.);
+            let radius = avatar.size.width / px(2.);
+            let tolerance = 0.75 / scale;
+            assert!(dx > 0. && dy > 0., "badge is in the lower right");
+            assert!((dx - dy).abs() <= tolerance, "badge must follow the 45-degree diagonal");
+            assert!(
+                (dx.hypot(dy) - radius).abs() <= tolerance,
+                "badge {badge:?} must straddle avatar {avatar:?} at {scale}x"
+            );
+            assert!(badge.right() > avatar.right() - px(1.) && badge.bottom() > avatar.bottom() - px(1.));
+        }
+        probe.update(visual, |probe, cx| {
+            probe.0.phase = AuthPhase::SignedIn;
+            cx.notify();
+        });
+        assert!(visual.debug_bounds("titlebar-avatar-status").is_none());
     }
 
     #[test]
@@ -490,12 +459,5 @@ mod panel_state_tests {
             active_profile(&snapshot).and_then(|profile| profile.avatar_url.as_deref()),
             Some("new-avatar.png"),
         );
-    }
-
-    #[test]
-    fn closing_popover_remains_mounted_during_negative_spring_overshoot() {
-        assert!(popover_should_render(false, -0.08, true));
-        assert!(popover_should_render(false, 0.25, true));
-        assert!(!popover_should_render(false, 0.0, false));
     }
 }

@@ -62,7 +62,7 @@ pub(crate) fn dropdown(
     .with_menu_width_limit(px(560.))
 }
 
-pub(super) fn directory_option(label: SharedString, path: &Path) -> DropdownOption {
+pub(crate) fn directory_option(label: SharedString, path: &Path) -> DropdownOption {
     DropdownOption {
         label,
         detail: Some(path.display().to_string().into()),

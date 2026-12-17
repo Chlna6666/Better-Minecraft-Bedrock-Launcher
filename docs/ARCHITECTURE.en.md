@@ -165,6 +165,19 @@ installations do not contribute cross-version overlays. The application owns ima
 generation: color images filter alpha coverage, while normal and MER/MERS maps filter linear data
 channels. MERS alpha represents subsurface scattering, not opacity, and must not erase roughness.
 
+### UI animation paths
+
+Use GPUI's retained presentation lanes when only pixels change and layout and hit targets stay
+fixed. Sample page and section position and opacity together; do not animate `left`, `top` or
+margins on every frame. Move text, SVG, images and clipping in one composite for complex panels.
+Switch to the new content immediately without waiting for the animation, and skip the slide
+when reduced motion is enabled.
+
+Use the layout lane for interactions that actually change size, layout, visible content or hit
+targets, such as a dragged sheet, a collapsing list, scroll position or a changing counter.
+Verify migrations with frame-by-frame displacement, frame intervals and a quick reversal.
+Removing unused compatibility APIs alone is not a measured performance improvement.
+
 ## 5. Backend selection
 
 - Windows default build: DX11 (target dependency) + DX12 + Vulkan + OpenGL; the application
@@ -191,7 +204,8 @@ channels. MERS alpha represents subsurface scattering, not opacity, and must not
 
 | Path | Responsibility |
 | --- | --- |
-| `src/ui` | Pages, components, windows, theme; rendering and UI coordination only |
+| `src/ui` | Current UI pages, components, windows and theme; rendering and UI coordination only |
+| `src/old_ui` | Old UI pages, components and transient presentation state, backed by the same application services |
 | `src/cli` | Terminal subcommands, output format and exit codes |
 | `src/startup_args` | Program-startup arguments for shortcuts, file associations, the updater and legacy aliases |
 | `src/core` | Minecraft/GDK, versions, accounts, CurseForge, maps, networking |
@@ -203,6 +217,14 @@ channels. MERS alpha represents subsurface scattering, not opacity, and must not
 | `src/tasks`, `src/utils`, `src/http`, `src/archive` | Supporting task, utility, HTTP and archive modules |
 | `src/ui/window/map_viewer` | Map window: streaming tiles, chunk/record editing, structure import/export, 3D preview |
 | `assets` | Build-time embedded resources and localization |
+
+The main window host in `src/ui/interface.rs` mounts UI and Old UI on demand in a single
+native window. They retain separate page state and share accounts, tasks, the plugin registry,
+game instances and the independent map workspace. Both expose `app_state.interface` under
+Settings → Appearance. New installations default to `ui`. Existing legacy configurations
+without a selection open Old UI and offer the change after mandatory setup. Switching waits
+for a successful write of `ui` or `old_ui`; keeping Old UI is an explicit choice. Reduced
+motion bypasses the whole-window transition.
 
 The map window streams visible tiles from the current viewport with cancellable generation,
 decoding and caching; world writes require explicit confirmation and history capture.

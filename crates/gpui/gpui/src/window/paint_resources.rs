@@ -615,7 +615,7 @@ impl Window {
         &mut self,
         bounds: Bounds<Pixels>,
         corner_radii: Corners<Pixels>,
-        style: BackdropBlurStyle,
+        mut style: BackdropBlurStyle,
     ) {
         use crate::PaintBackdropBlur;
 
@@ -623,6 +623,50 @@ impl Window {
 
         if style.radius <= Pixels::ZERO && style.tint.is_none() && style.lens.displacement <= 0.0 {
             return;
+        }
+
+        if style.follow_pointer && style.lens.displacement > 0.0 {
+            let owner = self.current_view();
+            let visual_bounds = self.visual_bounds(bounds);
+            let mask = self.visual_content_mask().bounds;
+            let sample = move |position: Point<Pixels>| {
+                if !visual_bounds.contains(&position) || !mask.contains(&position) {
+                    return None;
+                }
+                let local = position - visual_bounds.origin;
+                // Coalesce tiny moves before invalidating the chrome paint region.
+                let relative = |offset: Pixels, extent: Pixels| {
+                    let step = (f32::from(offset) / 3.0).round() * 3.0;
+                    (step / f32::from(extent).max(1.0)).clamp(0.0, 1.0)
+                };
+                Some([
+                    relative(local.x, visual_bounds.size.width),
+                    relative(local.y, visual_bounds.size.height),
+                ])
+            };
+            let mut previous = if self.pointer_outside || !self.is_window_active() {
+                None
+            } else {
+                sample(self.mouse_position)
+            };
+            if let Some(pointer) = previous {
+                style.lens.pointer = pointer;
+                style.lens.response = 1.0;
+                self.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        window.notify_interactive_region(owner, visual_bounds, cx);
+                    }
+                });
+            }
+            self.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && window.is_window_active() {
+                    let next = sample(event.position);
+                    if previous != next {
+                        previous = next;
+                        window.notify_interactive_region(owner, visual_bounds, cx);
+                    }
+                }
+            });
         }
 
         let scale_factor = self.scale_factor();

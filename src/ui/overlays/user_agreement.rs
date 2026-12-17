@@ -1,9 +1,8 @@
 use crate::config::agreement;
 use crate::ui::components::markdown::{Document, render_document};
-use crate::ui::components::modal;
 use crate::ui::components::scroll::Scrollbar;
+use crate::ui::components::{button::command, dialog, modal};
 use crate::ui::state::agreement::AgreementState;
-use crate::ui::theme::{DarkColors, LightColors, lerp_theme_colors};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::rc::Rc;
@@ -14,6 +13,9 @@ pub struct UserAgreementModalOptions {
     pub show_close_button: bool,
     pub show_accept_button: bool,
     pub on_close: Option<Rc<dyn Fn(&mut App)>>,
+    check_acceptance: fn(&mut Window, &mut App),
+    on_accept: fn(&mut App),
+    preview_dismiss: Option<Rc<dyn Fn(&mut App)>>,
 }
 
 impl UserAgreementModalOptions {
@@ -22,6 +24,9 @@ impl UserAgreementModalOptions {
             show_close_button: false,
             show_accept_button: true,
             on_close: None,
+            check_acceptance,
+            on_accept: persist_acceptance,
+            preview_dismiss: None,
         }
     }
 
@@ -30,6 +35,24 @@ impl UserAgreementModalOptions {
             show_close_button: true,
             show_accept_button: false,
             on_close: Some(on_close),
+            check_acceptance,
+            on_accept: persist_acceptance,
+            preview_dismiss: None,
+        }
+    }
+
+    pub(crate) fn preview(
+        require_acceptance: bool,
+        dismiss: fn(&mut App),
+        check_acceptance: fn(&mut Window, &mut App),
+    ) -> Self {
+        Self {
+            show_close_button: !require_acceptance,
+            show_accept_button: require_acceptance,
+            on_close: Some(Rc::new(dismiss)),
+            check_acceptance,
+            on_accept: dismiss,
+            preview_dismiss: Some(Rc::new(dismiss)),
         }
     }
 }
@@ -52,232 +75,156 @@ pub fn render(
     accept_unlocked: bool,
     options: UserAgreementModalOptions,
 ) -> impl IntoElement {
-    let colors = lerp_theme_colors(
-        &LightColors::theme(),
-        &DarkColors::theme(),
-        theme_factor,
-        accent_override,
-    );
-    let card_w = (window_width - px(40.)).max(px(360.)).min(px(560.));
-    let card_h = px(((window_height / px(1.)) * 0.82).clamp(420.0, 700.0));
-    let content = render_document(markdown_document.as_ref(), &colors, theme_factor > 0.5);
-    let overlay_bg = hsla(0., 0., 0.12, 0.30);
+    let colors = crate::ui::theme::ThemeColors::new(theme_factor, accent_override);
+    let card_w = (window_width - px(32.)).max(px(1.)).min(px(628.));
+    let card_h = (window_height * 0.82).max(px(1.));
+    let overlay_bg = colors.backdrop;
+    let quiet_close = options.on_close.clone();
+    let header = if let (true, Some(on_close)) = (options.show_close_button, quiet_close) {
+        dialog::title_bar(&colors, title, move |cx| on_close(cx))
+    } else {
+        h_stack()
+            .h(px(59.))
+            .flex_none()
+            .px(px(24.))
+            .items_center()
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(18.))
+                    .line_height(px(26.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+    }
+    .border_b_1()
+    .border_color(colors.border);
 
-    let mut header = div()
-        .px(px(24.))
-        .pt(px(22.))
-        .pb(px(14.))
-        .flex()
+    let check = options.check_acceptance;
+    let body = document_body(
+        markdown_document.as_ref(),
+        &colors,
+        theme_factor > 0.5,
+        agreement_scroll_handle,
+        options
+            .show_accept_button
+            .then(|| Rc::new(check) as ScrollCheck),
+        DocumentLayout::Dialog,
+    )
+    .flex_1()
+    .px(px(24.))
+    .pt(px(12.))
+    .pb(px(10.));
+
+    let on_accept = options.on_accept;
+    let preview = options.preview_dismiss.is_some();
+    let footer_note = if options.show_accept_button {
+        if accept_unlocked && preview {
+            t!("AgreementUi.preview_not_saved")
+        } else if !accept_unlocked {
+            t!("AgreementUi.read_to_end")
+        } else {
+            SharedString::default()
+        }
+    } else {
+        t!(
+            "AgreementUi.version",
+            version = agreement::CURRENT_AGREEMENT_VERSION
+        )
+    };
+    let footer = h_stack()
+        .w_full()
+        .min_h(px(55.))
+        .flex_none()
+        .px(px(22.))
+        .py(px(10.))
+        .gap(px(10.))
         .items_center()
-        .gap(px(12.))
-        .border_b_1()
+        .justify_between()
+        .border_t_1()
         .border_color(colors.border)
         .child(
             div()
-                .w(px(38.))
-                .h(px(38.))
-                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                .bg(Hsla {
-                    h: colors.accent.h,
-                    s: colors.accent.s,
-                    l: colors.accent.l,
-                    a: 0.16,
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    svg()
-                        .path(lucide_gpui::icon!(shield_check))
-                        .w(px(20.))
-                        .h(px(20.))
-                        .text_color(colors.accent),
-                ),
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(px(12.))
+                .line_height(px(17.))
+                .text_color(colors.text_secondary)
+                .child(footer_note),
         )
-        .child(
-            div()
-                .text_size(px(20.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(colors.text_primary)
-                .child(title),
-        );
-
-    if options.show_close_button {
-        if let Some(on_close) = options.on_close.clone() {
-            header = header.child(div().flex_1()).child(
-                div()
-                    .id("agreement-close")
-                    .w(px(34.))
+        .when(options.show_accept_button && accept_unlocked, |footer| {
+            footer.child(
+                command(&colors, "user-agreement-accept-button", true)
                     .h(px(34.))
-                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.surface)
-                    .cursor_pointer()
-                    .hover(|this| this.bg(colors.surface_hover))
-                    .child(
-                        svg()
-                            .path(lucide_gpui::icon!(x))
-                            .w(px(16.))
-                            .h(px(16.))
-                            .text_color(colors.text_primary),
-                    )
-                    .on_mouse_down(MouseButton::Left, move |_ev, _window, cx| {
-                        (on_close)(cx);
-                    }),
-            );
-        }
-    }
-
-    let scroll_area = div()
-        .id("agreement-scroll")
-        .flex_1()
-        .min_w(px(0.))
-        .h_full()
-        .overflow_y_scroll()
-        .track_scroll(&agreement_scroll_handle)
-        .when(options.show_accept_button, |this| {
-            this.on_scroll_wheel(|_, window, _cx| {
-                window.on_next_frame(check_acceptance);
-            })
-            .child(
-                canvas(
-                    |_, window, cx| {
-                        let agreement = cx.global::<AgreementState>();
-                        let handle = &agreement.agreement_scroll_handle;
-                        if !agreement.accept_unlocked
-                            && handle.bounds().size.height > px(1.)
-                            && handle.max_offset().height <= px(1.)
-                        {
-                            window.on_next_frame(check_acceptance);
+                    .flex_none()
+                    .child(accept_label.clone())
+                    .on_click(move |event, _, cx| {
+                        if event.standard_click() {
+                            on_accept(cx);
                         }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
+                    }),
             )
         })
-        .child(
-            div()
-                .pr(px(4.0))
-                .text_size(px(14.))
-                .line_height(px(22.))
-                .text_color(colors.text_secondary)
-                .pb(px(12.))
-                .child(content),
+        .when(options.show_accept_button && !accept_unlocked, |footer| {
+            footer.child(
+                div()
+                    .h(px(34.))
+                    .flex_none()
+                    .px(px(13.))
+                    .rounded(px(10.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(13.))
+                    .bg(colors.surface)
+                    .text_color(colors.text_muted)
+                    .child(accept_label),
+            )
+        })
+        .when_some(
+            options
+                .on_close
+                .clone()
+                .filter(|_| !options.show_accept_button),
+            |footer, on_close| {
+                footer.child(
+                    command(&colors, "agreement-done", true)
+                        .h(px(34.))
+                        .child(t!("AgreementUi.done"))
+                        .on_click(move |event, _, cx| {
+                            if event.standard_click() {
+                                on_close(cx);
+                            }
+                        }),
+                )
+            },
         );
 
-    let scrollbar = Scrollbar::new("agreement-scrollbar", &agreement_scroll_handle, &colors)
-        .when(options.show_accept_button, |this| {
-            this.on_scroll(check_acceptance)
-        });
-
-    let body = div()
-        .flex_1()
-        .min_h(px(0.))
-        .flex()
-        .px(px(24.))
-        .pt(px(12.))
-        .pb(px(10.))
-        .child(scroll_area)
-        .child(scrollbar);
-
-    let accept_button = if accept_unlocked {
-        div()
-            .id("user-agreement-accept-button")
-            .w_full()
-            .h(px(48.))
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .bg(colors.accent)
-            .border_1()
-            .border_color(colors.accent)
-            .cursor_pointer()
-            .hover(|s| s.bg(colors.accent_hover))
-            .active(|s| s.scale(crate::ui::theme::tokens::motion::PRESS_SCALE))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(15.))
-            .font_weight(FontWeight::BOLD)
-            .text_color(colors.btn_primary_text)
-            .child(accept_label)
-            .on_mouse_down(MouseButton::Left, |_, _window, cx| {
-                cx.update_global(|agreement: &mut AgreementState, _cx| {
-                    agreement.accept();
-                });
-
-                if let Err(error) = crate::tasks::runtime::spawn_io(async {
-                    let result =
-                        crate::tasks::runtime::blocking::run_io(agreement::accept_current_agreement)
-                            .await;
-
-                    match result {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => {
-                            eprintln!("persist agreement version failed: {error}");
-                        }
-                        Err(join_error) => {
-                            eprintln!("persist agreement version join error: {join_error}");
-                        }
-                    }
-                }) {
-                    tracing::error!(%error, "failed to schedule agreement version persistence");
-                }
-            })
-            .into_any_element()
-    } else {
-        div()
-            .w_full()
-            .h(px(48.))
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .bg(colors.surface)
-            .border_1()
-            .border_color(colors.border)
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(15.))
-            .font_weight(FontWeight::BOLD)
-            .text_color(colors.text_muted)
-            .child(accept_label)
-            .into_any_element()
-    };
-
-    let footer = div()
-        .px(px(24.))
-        .pt(px(14.))
-        .pb(px(22.))
-        .child(accept_button);
-
-    let card = div()
+    let card = dialog::container(&colors, px(628.))
         .w(card_w)
         .h(card_h)
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .overflow_hidden()
+        .max_h(card_h)
         .occlude()
-        .bg(colors.bg)
-        .border_1()
-        .border_color(colors.border)
-        .shadow(vec![BoxShadow {
-            color: Hsla {
-                h: 0.,
-                s: 0.,
-                l: 0.,
-                a: 0.16,
-            },
-            blur_radius: px(24.),
-            spread_radius: px(0.),
-            offset: point(px(0.), px(12.)),
-        }])
-        .flex()
-        .flex_col()
         .child(header)
         .child(body)
-        .when(options.show_accept_button, |this| this.child(footer));
+        .child(footer);
+
+    // Only the optional read-only view can dismiss without accepting.
+    let optional_dismiss = options.preview_dismiss.or_else(|| {
+        if options.show_close_button && !options.show_accept_button {
+            options.on_close
+        } else {
+            None
+        }
+    });
+    if let Some(on_dismiss) = optional_dismiss {
+        return modal::dismissible_layer(
+            card,
+            overlay_bg,
+            on_dismiss,
+            modal::DismissOptions::default(),
+        );
+    }
 
     div()
         .absolute()
@@ -292,4 +239,86 @@ pub fn render(
                 .justify_center()
                 .child(card),
         )
+        .into_any_element()
+}
+
+type ScrollCheck = Rc<dyn Fn(&mut Window, &mut App)>;
+
+pub(crate) enum DocumentLayout {
+    Dialog,
+    ReadingPage { narrow: bool },
+}
+
+pub(crate) fn document_body(
+    document: &Document,
+    colors: &crate::ui::theme::ThemeColors,
+    dark: bool,
+    handle: ScrollHandle,
+    check: Option<ScrollCheck>,
+    layout: DocumentLayout,
+) -> Div {
+    let reading_page = matches!(layout, DocumentLayout::ReadingPage { .. });
+    let gutter = match layout {
+        DocumentLayout::Dialog => 0.,
+        DocumentLayout::ReadingPage { narrow: true } => 18.,
+        DocumentLayout::ReadingPage { narrow: false } => 28.,
+    };
+    let content = render_document(document, colors, dark);
+    let area = div()
+        .id("agreement-scroll")
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .overflow_y_scroll()
+        .track_scroll(&handle)
+        .when_some(check.clone(), |area, check| {
+            area.on_scroll_wheel(move |_, window, _| {
+                let check = check.clone();
+                window.on_next_frame(move |window, cx| check(window, cx));
+            })
+        })
+        .child(
+            div()
+                .pr(px(4.))
+                .text_size(px(if reading_page { 15. } else { 14. }))
+                .line_height(px(if reading_page { 24. } else { 22. }))
+                .text_color(colors.text_secondary)
+                .pb(px(12.))
+                .child(content),
+        );
+    let scrollbar = Scrollbar::new("agreement-scrollbar", &handle, colors)
+        .when(reading_page, |bar| bar.compact())
+        .when_some(check, |bar, check| {
+            bar.on_scroll(move |window, cx| check(window, cx))
+        });
+    div()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .flex()
+        .gap(px(gutter))
+        .child(area)
+        .child(scrollbar)
+}
+
+fn persist_acceptance(cx: &mut App) {
+    cx.update_global(|agreement: &mut AgreementState, _cx| {
+        agreement.accept();
+    });
+
+    if let Err(error) = crate::tasks::runtime::spawn_io(async {
+        let result =
+            crate::tasks::runtime::blocking::run_io(agreement::accept_current_agreement).await;
+
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                eprintln!("persist agreement version failed: {error}");
+            }
+            Err(join_error) => {
+                eprintln!("persist agreement version join error: {join_error}");
+            }
+        }
+    }) {
+        tracing::error!(%error, "failed to schedule agreement version persistence");
+    }
 }

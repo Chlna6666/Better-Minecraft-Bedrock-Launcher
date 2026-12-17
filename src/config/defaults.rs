@@ -80,6 +80,10 @@ pub fn default_gpu_adapter_name() -> String {
     "auto".to_string()
 }
 
+pub fn default_background_opacity() -> f32 {
+    0.22
+}
+
 pub fn default_background_blur() -> f32 {
     0.0
 }
@@ -89,21 +93,24 @@ pub fn default_font_source() -> String {
 }
 
 pub fn default_theme_mode() -> String {
-    super::settings::THEME_MODE_LIGHT.to_string()
+    super::settings::THEME_MODE_SYSTEM.to_string()
 }
 
 pub fn default_config() -> Config {
     Config {
         config_version: CURRENT_CONFIG_VERSION,
         custom_style: CustomStyle {
-            theme_color: "#a0d9b6".to_string(),
+            theme_color: "#0877ec".to_string(),
             theme_mode: default_theme_mode(),
             background_option: "default".to_string(),
             local_image_path: "".to_string(),
             network_image_url: "".to_string(),
+            background_opacity: default_background_opacity(),
             background_blur: default_background_blur(),
             show_launch_animation: true,
             glass_effect_enabled: default_glass_effect_enabled(),
+            glass_material: None,
+            chrome_blur: Default::default(),
             font_source: default_font_source(),
             local_font_path: "".to_string(),
             local_font_family: "".to_string(),
@@ -118,7 +125,7 @@ pub fn default_config() -> Config {
             language: "auto".to_string(),
             renderer_backend: default_renderer_backend(),
             gpu_adapter_name: default_gpu_adapter_name(),
-            stats_upload: true,
+            stats_upload: false,
             telemetry_endpoint: default_telemetry_endpoint(),
             telemetry_key: default_telemetry_key(),
             error_report_sentry_enabled: true,
@@ -135,7 +142,7 @@ pub fn default_config() -> Config {
                     socks_proxy_url: "".to_string(),
                 },
                 github: GithubConfig::default(),
-                curseforge_api_source: "mirror".to_string(),
+                curseforge_api_source: Default::default(),
                 curseforge_api_base: "https://mod.mcimirror.top/curseforge".to_string(),
                 curseforge_api_key: String::new(),
             },
@@ -161,7 +168,10 @@ pub fn default_config() -> Config {
         },
         login: LoginConfig::default(),
         bedrock_auth: BedrockAuthConfig::default(),
-        app_state: AppStateConfig::default(),
+        app_state: AppStateConfig {
+            interface: super::settings::Interface::Ui,
+            ..AppStateConfig::default()
+        },
         agreement_accepted: false,
     }
 }

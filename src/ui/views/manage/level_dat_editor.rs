@@ -5,7 +5,7 @@ use crate::ui::components::input::{Input, InputState};
 use crate::ui::components::minecraft_text::MinecraftFormattedText;
 use crate::ui::components::modal;
 use crate::ui::components::scroll::ScrollableElement as _;
-use crate::ui::components::tabs::{AnimatedSegmentTabs, TabItem};
+use crate::ui::components::tabs::{Tabs, TabItem};
 use crate::ui::components::toggle_switch::ToggleSwitch;
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
@@ -68,11 +68,253 @@ pub fn render(
 pub fn render_page(
     state: &LevelDatEditorModalState,
     colors: &ThemeColors,
-    _i18n: &I18n,
+    i18n: &I18n,
     view_handle: WeakEntity<ManagePageView>,
+    width: Pixels,
     cx: &App,
 ) -> AnyElement {
-    render_surface(state, colors, view_handle, cx, true)
+    use crate::ui::components::{
+        button::{command, icon_action_with_hover},
+        dropdown::{Dropdown, DropdownOption},
+        icon::themed_icon,
+    };
+    let back = view_handle.clone();
+    let map = view_handle.clone();
+    let save = view_handle.clone();
+    let more = view_handle.clone();
+    let json = state.mode == LevelDatEditorMode::Json;
+    let dirty = if json {
+        state.json_editor.read(cx).value() != state.saved_text
+    } else {
+        state.visual_dirty
+    };
+    let tabs = Tabs::new(
+        "level-dat-page-tabs",
+        &super::layout::library_segmented_colors(colors),
+        [
+            (
+                "level-page-form",
+                t!("LevelDat.page_form"),
+                LevelDatEditorMode::Visual,
+            ),
+            (
+                "level-page-json",
+                SharedString::from("JSON"),
+                LevelDatEditorMode::Json,
+            ),
+        ]
+        .into_iter()
+        .map(|(id, label, mode)| {
+            let handle = view_handle.clone();
+            TabItem::new(id, label, state.mode == mode, move |window, cx| {
+                let _ = handle.update(cx, |this, cx| {
+                    this.set_level_dat_editor_mode(mode, window, cx);
+                });
+            })
+        })
+        .collect(),
+    )
+    .reference_segment()
+    .embedded()
+    .height(px(36.))
+    .item_width(px(64.));
+
+    let mut options = vec![
+        DropdownOption::from(t!("LevelDat.new_code_window")),
+        DropdownOption::from(t!("LevelDat.launch_map")),
+    ];
+    if json {
+        options.push(DropdownOption::from(t!("LevelDat.format")));
+    }
+    let more = Dropdown::with_trigger(
+        "level-dat-page-more",
+        colors,
+        px(36.),
+        px(36.),
+        t!("Library.more"),
+        options,
+        usize::MAX,
+        !state.saving,
+        |c, _, _, _, _, _| {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(themed_icon(
+                    lucide_gpui::icon!(ellipsis),
+                    16.,
+                    c.text_primary,
+                ))
+                .into_any_element()
+        },
+        move |index, _, cx| {
+            let _ = more.update(cx, |this, cx| match index {
+                0 => this.open_code_window(cx),
+                1 => this.launch_level_map_from_editor(cx),
+                2 if json => this.format_level_dat_editor(cx),
+                _ => {}
+            });
+        },
+    )
+    .flat_trigger()
+    .rounded(px(8.))
+    .align_menu_end();
+    let actions = colors.system_actions();
+    let map = command(colors, "level-dat-page-map", false)
+        .gap(px(6.))
+        .child(themed_icon(
+            lucide_gpui::icon!(map),
+            16.,
+            colors.text_primary,
+        ))
+        .child(t!("LevelDat.page_map"))
+        .on_click(move |_, window, cx| {
+            let _ = map.update(cx, |this, cx| this.open_map_workbench_from_level(window, cx));
+        });
+    let save = command(&actions, "level-dat-page-save", true)
+        .gap(px(6.))
+        .child(themed_icon(
+            lucide_gpui::icon!(save),
+            15.,
+            actions.btn_primary_text,
+        ))
+        .child(if state.saving {
+            t!("common.saving")
+        } else {
+            t!("common.save")
+        })
+        .tab_stop(!state.saving)
+        .opacity(if state.saving { 0.65 } else { 1. })
+        .when(!state.saving, |button| {
+            button.on_click(move |_, _, cx| {
+                let _ = save.update(cx, |this, cx| this.save_level_dat_editor(cx));
+            })
+        });
+
+    let title = h_stack()
+        .min_w(px(0.))
+        .items_center()
+        .gap(px(8.))
+        .child(
+            icon_action_with_hover(
+                colors,
+                "level-dat-page-back",
+                lucide_gpui::icon!(chevron_left),
+                Some(colors.surface_hover),
+            )
+            .on_click(move |_, _, cx| {
+                let _ = back.update(cx, |this, cx| this.return_from_level_dat_editor(cx));
+            }),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(18.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("level.dat"),
+        )
+        .child(
+            div()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(14.))
+                .text_color(colors.text_secondary)
+                .child(state.asset.display_name.clone()),
+        );
+    let actions = h_stack()
+        .items_center()
+        .justify_end()
+        .gap(px(7.))
+        .child(more)
+        .child(map)
+        .child(save);
+    // Equal side tracks keep the mode switch stationary even with a long world
+    // name or a changing Save caption. Stack only the header at small widths.
+    let toolbar = if width >= px(700.) {
+        h_stack()
+            .h(px(48.))
+            .items_center()
+            .gap(px(12.))
+            .child(title.flex_1())
+            .child(tabs)
+            .child(actions.flex_1().min_w(px(0.)))
+    } else {
+        v_stack().gap(px(6.)).child(title).child(
+            h_stack()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(tabs)
+                .child(actions),
+        )
+    };
+    v_stack()
+        .size_full()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .text_color(colors.text_primary)
+        .child(toolbar.flex_none().mb(px(10.)))
+        .child(if json {
+            render_json_body(state, colors, view_handle, true)
+        } else {
+            render_form(state, colors, i18n, view_handle, width)
+        })
+        .child(page_status(state, colors, dirty))
+        .into_any_element()
+}
+
+// Reserve the same line while editing, validating and saving. Otherwise the
+// first keystroke changes the editor viewport and can move the caret offscreen.
+fn page_status(state: &LevelDatEditorModalState, colors: &ThemeColors, dirty: bool) -> Div {
+    use crate::ui::components::tooltip::Tooltip;
+    let invalid = state.mode == LevelDatEditorMode::Json && !state.validation.valid;
+    let caption = if invalid {
+        state
+            .validation
+            .detail
+            .clone()
+            .unwrap_or_else(|| state.validation.summary.clone())
+    } else if state.mode == LevelDatEditorMode::Json {
+        t!("LevelDat.json_valid")
+    } else if dirty {
+        t!("LevelDat.unsaved_hint")
+    } else {
+        t!("LevelDat.synced_hint")
+    };
+    let status = div()
+        .id("level-dat-page-status")
+        .flex_1()
+        .min_w(px(0.))
+        .truncate()
+        .text_color(if invalid {
+            colors.danger
+        } else {
+            colors.text_secondary
+        })
+        .child(caption.clone());
+    h_stack()
+        .flex_none()
+        .h(px(28.))
+        .pt(px(4.))
+        .px(px(4.))
+        .gap(px(10.))
+        .items_center()
+        .text_size(px(12.))
+        .child(if invalid {
+            Tooltip::new(caption).attach(status)
+        } else {
+            status
+        })
+        .when(dirty && state.mode == LevelDatEditorMode::Json, |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .text_color(colors.stat_orange_text)
+                    .child(t!("LevelDat.unsaved")),
+            )
+        })
 }
 
 fn render_surface(
@@ -103,7 +345,7 @@ fn render_surface(
             a: if page_mode { 0.18 } else { 0.22 },
             ..colors.border
         })
-        .bg(colors.settings_panel_bg)
+        .bg(colors.paper)
         .when(!page_mode, |this| {
             this.shadow(vec![BoxShadow {
                 color: Hsla { a: 0.22, ..black() },
@@ -153,7 +395,7 @@ fn render_header(
     page_mode: bool,
 ) -> Div {
     let compact_json_page = page_mode && state.mode == LevelDatEditorMode::Json;
-    let tabs = AnimatedSegmentTabs::new(
+    let tabs = Tabs::new(
         "level-dat-mode-tabs",
         colors,
         vec![
@@ -462,8 +704,8 @@ fn render_visual_body(
         .overflow_y_scrollbar()
         .child(
             div()
-                .px(if page_mode { px(16.) } else { px(20.) })
-                .py(if page_mode { px(10.) } else { px(16.) })
+                .px(if page_mode { px(0.) } else { px(20.) })
+                .py(if page_mode { px(0.) } else { px(16.) })
                 .flex()
                 .flex_col()
                 .gap(if page_mode { px(8.) } else { px(12.) })
@@ -474,11 +716,311 @@ fn render_visual_body(
                         section,
                         state,
                         view_handle.clone(),
-                        page_mode,
+                        None,
                     )
                 })),
         )
         .into_any_element()
+}
+
+fn render_form(
+    state: &LevelDatEditorModalState,
+    colors: &ThemeColors,
+    i18n: &I18n,
+    view_handle: WeakEntity<ManagePageView>,
+    width: Pixels,
+) -> AnyElement {
+    use crate::ui::components::dropdown::{Dropdown, DropdownOption};
+    let sections = level_dat_schema::form_sections(&state.document);
+    const BASIC: [&str; 6] = [
+        "LevelName",
+        "RandomSeed",
+        "GameType",
+        "Difficulty",
+        "Time",
+        "commandsEnabled",
+    ];
+    const COORDINATES: [&str; 3] = ["SpawnX", "SpawnY", "SpawnZ"];
+    let rank = |key: &str| {
+        BASIC
+            .iter()
+            .chain(&COORDINATES)
+            .position(|candidate| *candidate == key)
+    };
+
+    let mut primary = Vec::new();
+    let mut advanced = Vec::new();
+    for mut section in sections {
+        section.values.retain(|field| {
+            let Some(rank) = rank(field.key) else {
+                return true;
+            };
+            let input = state.form_inputs.get(&form_input_key(*field));
+            let control = div()
+                .min_w(px(0.))
+                .w(px(240.))
+                .max_w(relative(0.56))
+                .when_some(input, |box_, input| {
+                    box_.child(Input::new(input).neutral_shell().w_full().h(px(36.)))
+                });
+            primary.push((
+                rank,
+                world_field(i18n, colors, field.label, field.key, control),
+            ));
+            false
+        });
+        section.choices.retain(|field| {
+            let Some(rank) = rank(field.key) else {
+                return true;
+            };
+            let spec = *field;
+            let current = read_i32_value(&state.document, spec.scope, spec.key);
+            let selected = spec
+                .options
+                .iter()
+                .position(|option| Some(option.value) == current);
+            let options: Vec<_> = spec
+                .options
+                .iter()
+                .map(|option| DropdownOption::from(i18n.t_key(option.label)))
+                .collect();
+            let current = selected
+                .and_then(|index| options.get(index).map(|opt| opt.label.clone()))
+                .unwrap_or_else(|| t!("LevelDat.not_included"));
+            let choose = view_handle.clone();
+            let control = Dropdown::new(
+                SharedString::from(format!("level-page-choice-{}", spec.key)),
+                colors,
+                px(210.),
+                current,
+                options,
+                selected.unwrap_or(usize::MAX),
+                !state.saving,
+                move |index, _, cx| {
+                    if let Some(option) = spec.options.get(index) {
+                        let _ = choose.update(cx, |this, cx| {
+                            this.set_level_dat_choice(spec, option.value, cx)
+                        });
+                    }
+                },
+            )
+            .fit_trigger_label()
+            .with_height(px(36.));
+            primary.push((
+                rank,
+                world_field(i18n, colors, spec.label, spec.key, control),
+            ));
+            false
+        });
+        section.bools.retain(|field| {
+            let Some(rank) = rank(field.key) else {
+                return true;
+            };
+            let spec = *field;
+            let checked = bool_enabled(&state.document, spec);
+            let toggle = view_handle.clone();
+            let control = ToggleSwitch::new(
+                SharedString::from(format!("level-page-check-{}", spec.key)),
+                &colors.system_actions(),
+                checked,
+                move |cx| {
+                    let _ = toggle.update(cx, |this, cx| this.toggle_level_dat_field(spec, cx));
+                },
+            );
+            primary.push((
+                rank,
+                world_field(i18n, colors, spec.label, spec.key, control),
+            ));
+            false
+        });
+        if !section.values.is_empty() || !section.choices.is_empty() || !section.bools.is_empty() {
+            advanced.push(section);
+        }
+    }
+    primary.sort_by_key(|(rank, _)| *rank);
+    let layout = FormLayout::new(width / px(1.));
+    let (spawn, basic): (Vec<_>, Vec<_>) = primary
+        .into_iter()
+        .partition(|(rank, _)| *rank >= BASIC.len());
+    let mut rows = Vec::new();
+    add_field_rows(
+        &mut rows,
+        colors,
+        basic.into_iter().map(|(_, row)| row).collect(),
+        layout.primary,
+    );
+    add_field_rows(
+        &mut rows,
+        colors,
+        spawn.into_iter().map(|(_, row)| row).collect(),
+        layout.coordinates,
+    );
+    v_stack()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .flex_1()
+        .overflow_y_scrollbar()
+        .child(
+            v_stack()
+                .flex_none()
+                .w_full()
+                .min_w(px(0.))
+                .gap(px(16.))
+                .pb(px(8.))
+                .child(field_group(colors).children(rows))
+                .children(advanced.into_iter().map(|section| {
+                    render_visual_section(
+                        colors,
+                        i18n,
+                        section,
+                        state,
+                        view_handle.clone(),
+                        Some(layout.details),
+                    )
+                })),
+        )
+        .into_any_element()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FormLayout {
+    primary: usize,
+    coordinates: usize,
+    details: usize,
+}
+
+impl FormLayout {
+    fn new(width: f32) -> Self {
+        // Values need room for a signed 64-bit seed. Coordinates are shorter
+        // and travel together instead of wrapping Z onto its own row.
+        Self {
+            primary: if width >= 1240. {
+                3
+            } else if width >= 700. {
+                2
+            } else {
+                1
+            },
+            coordinates: if width >= 700. { 3 } else { 1 },
+            details: ((width / 320.).floor() as usize).clamp(1, 5),
+        }
+    }
+}
+
+/// Keep the minimum row count, but avoid extending a lone switch across a
+/// whole window. Six switches with room for five fit better as 3 + 3.
+fn row_length(remaining: usize, capacity: usize) -> usize {
+    let row_count = remaining.div_ceil(capacity);
+    remaining.div_ceil(row_count.max(1))
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn editor_tracks_use_the_content_width() {
+        for (width, primary, coordinates, details) in [
+            (580., 1, 1, 1),
+            (713., 2, 3, 2),
+            (724., 2, 3, 2),
+            (1003., 2, 3, 3),
+            (1240., 3, 3, 3),
+            (1848., 3, 3, 5),
+        ] {
+            assert_eq!(
+                FormLayout::new(width),
+                FormLayout {
+                    primary,
+                    coordinates,
+                    details
+                }
+            );
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn sparse_sections_avoid_single_full_width_trailing_fields() {
+        assert_eq!(row_length(6, 5), 3);
+        assert_eq!(row_length(8, 5), 4);
+        for capacity in 1..=5 {
+            for count in 1usize..=60 {
+                let mut remaining = count;
+                let mut rows = Vec::new();
+                while remaining > 0 {
+                    let take = row_length(remaining, capacity);
+                    assert!((1..=capacity).contains(&take));
+                    rows.push(take);
+                    remaining -= take;
+                }
+                assert_eq!(rows.len(), count.div_ceil(capacity));
+                assert!(rows.iter().max().unwrap() - rows.iter().min().unwrap() <= 1);
+            }
+        }
+    }
+}
+
+fn field_group(colors: &ThemeColors) -> Div {
+    v_stack()
+        .w_full()
+        .min_w(px(0.))
+        .flex_none()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.paper)
+}
+
+fn add_field_rows(rows: &mut Vec<Div>, colors: &ThemeColors, items: Vec<Div>, columns: usize) {
+    let mut items = items.into_iter();
+    while items.len() > 0 {
+        let mut row = h_stack()
+            .w_full()
+            .min_w(px(0.))
+            .flex_none()
+            .when(!rows.is_empty(), |row| {
+                row.border_t_1().border_color(colors.border)
+            });
+        let count = row_length(items.len(), columns);
+        for (i, field) in items.by_ref().take(count).enumerate() {
+            row = row.child(
+                field
+                    .flex_1()
+                    .min_w(px(0.))
+                    .when(i != 0, |cell| cell.border_l_1().border_color(colors.border)),
+            );
+        }
+        rows.push(row);
+    }
+}
+
+fn world_field(
+    i18n: &I18n,
+    colors: &ThemeColors,
+    label: I18nKey,
+    key: &'static str,
+    control: impl IntoElement,
+) -> Div {
+    h_stack()
+        .items_center()
+        .gap(px(10.))
+        .min_h(px(62.))
+        .px(px(14.))
+        .py(px(10.))
+        .child(
+            v_stack()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(div().text_size(px(14.)).child(i18n.t_key(label)))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(colors.text_secondary)
+                        .child(key),
+                ),
+        )
+        .child(control)
 }
 
 fn render_json_body(
@@ -492,24 +1034,17 @@ fn render_json_body(
             .flex_1()
             .min_w(px(0.))
             .min_h(px(0.))
-            .px(px(8.))
-            .pb(px(8.))
             .child(
                 CodeEditor::new(&state.json_editor, colors)
                     .min_w(px(0.))
                     .min_h(px(0.))
                     .w_full()
                     .h_full()
-                    .rounded(px(crate::ui::theme::tokens::radius::MD))
+                    .rounded(px(12.))
                     .border_1()
-                    .border_color(Hsla {
-                        a: 0.14,
-                        ..colors.border
-                    })
-                    .bg(Hsla {
-                        a: 0.98,
-                        ..colors.surface
-                    }),
+                    .border_color(colors.border)
+                    .bg(colors.paper)
+                    .overflow_hidden(),
             )
             .into_any_element();
     }
@@ -778,41 +1313,102 @@ fn compact_primary_button(
 
 fn render_visual_section(
     colors: &ThemeColors,
-    _i18n: &I18n,
+    i18n: &I18n,
     section: LevelDatFieldSection,
     state: &LevelDatEditorModalState,
     view_handle: WeakEntity<ManagePageView>,
-    page_mode: bool,
+    columns: Option<usize>,
 ) -> Div {
+    let page_mode = columns.is_some();
     let collapsed = state.collapsed_groups.contains(&section.group);
     let group = section.group;
-    let mut items = Vec::new();
-
-    for choice in section.choices {
-        items.push(
-            render_choice_card(colors, choice, state, view_handle.clone(), page_mode)
-                .into_any_element(),
-        );
-    }
-    for value in section.values {
-        items.push(
-            render_value_card(
+    let items = || {
+        let mut items = Vec::new();
+        for choice in section.choices {
+            items.push(render_choice_card(
+                colors,
+                choice,
+                state,
+                view_handle.clone(),
+                page_mode,
+            ));
+        }
+        for value in section.values {
+            items.push(render_value_card(
                 colors,
                 value,
                 state,
                 value.key == "FlatWorldLayers",
                 page_mode,
+            ));
+        }
+        for field in section.bools {
+            items.push(render_bool_card(
+                colors,
+                field,
+                state,
+                view_handle.clone(),
+                page_mode,
+            ));
+        }
+        items
+    };
+    let toggle = view_handle.clone();
+    if let Some(columns) = columns {
+        use crate::ui::components::icon::themed_icon;
+        let focus = colors.accent_text;
+        let header = h_stack()
+            .id(SharedString::from(format!("level-group-{group:?}")))
+            .tab_index(0)
+            .cursor_pointer()
+            .w_full()
+            .min_w(px(0.))
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(8.))
+            .min_h(px(32.))
+            .px(px(6.))
+            .py(px(4.))
+            .hover(|s| s.bg(colors.surface_hover))
+            .focus_visible(move |s| s.text_color(focus).underline())
+            .child(themed_icon(
+                if collapsed {
+                    lucide_gpui::icon!(chevron_right)
+                } else {
+                    lucide_gpui::icon!(chevron_down)
+                },
+                15.,
+                colors.text_secondary,
+            ))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(i18n.t_key(group.title())),
             )
-            .into_any_element(),
-        );
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(12.))
+                    .text_color(colors.text_secondary)
+                    .child(i18n.t_key(group.description())),
+            )
+            .on_click(move |_, _, cx| {
+                let _ = toggle.update(cx, |this, cx| this.toggle_level_dat_group(group, cx));
+            });
+        return v_stack()
+            .min_w(px(0.))
+            .flex_none()
+            .gap(px(6.))
+            .child(header)
+            .when(!collapsed, |group| {
+                let mut rows = Vec::new();
+                add_field_rows(&mut rows, colors, items(), columns);
+                group.child(field_group(colors).children(rows))
+            });
     }
-    for field in section.bools {
-        items.push(
-            render_bool_card(colors, field, state, view_handle.clone(), page_mode)
-                .into_any_element(),
-        );
-    }
-
     div()
         .rounded(if page_mode { px(8.) } else { px(16.) })
         .border_1()
@@ -833,7 +1429,7 @@ fn render_visual_section(
                 ..colors.surface
             }
         } else {
-            colors.settings_panel_bg
+            colors.paper
         })
         .p(if page_mode { px(10.) } else { px(14.) })
         .flex()
@@ -882,12 +1478,19 @@ fn render_visual_section(
                         }),
                 )
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    let _ = view_handle.update(cx, |this, cx| {
+                    let _ = toggle.update(cx, |this, cx| {
                         this.toggle_level_dat_group(group, cx);
                     });
                 }),
         )
-        .when(!collapsed, |this| this.child(render_field_grid(items)))
+        .when(!collapsed, |this| {
+            this.child(render_field_grid(
+                items()
+                    .into_iter()
+                    .map(|item| item.into_any_element())
+                    .collect(),
+            ))
+        })
 }
 
 fn render_field_grid(items: Vec<AnyElement>) -> Div {
@@ -908,7 +1511,7 @@ fn render_choice_card(
         .flex_1()
         .flex_basis(px(220.))
         .min_w(px(0.))
-        .p(if page_mode { px(9.) } else { px(12.) })
+        .p(px(12.))
         .flex()
         .flex_col()
         .gap(px(6.))
@@ -952,7 +1555,7 @@ fn render_choice_card(
                         } else {
                             Hsla {
                                 a: 0.72,
-                                ..colors.settings_field_bg
+                                ..colors.paper
                             }
                         })
                         .text_size(px(12.))
@@ -997,7 +1600,7 @@ fn render_value_card(
         .flex_1()
         .flex_basis(px(if multiline { 460. } else { 220. }))
         .min_w(px(0.))
-        .p(if page_mode { px(9.) } else { px(12.) })
+        .p(px(12.))
         .flex()
         .flex_col()
         .gap(px(6.))
@@ -1035,7 +1638,7 @@ fn render_bool_card(
         .flex_1()
         .flex_basis(px(260.))
         .min_w(px(0.))
-        .p(if page_mode { px(9.) } else { px(12.) })
+        .p(px(12.))
         .child(
             div()
                 .flex()
@@ -1091,7 +1694,7 @@ fn render_bool_card(
                 )
                 .child(ToggleSwitch::new(
                     SharedString::from(format!("level-dat-bool-{}", field.key)),
-                    colors,
+                    &colors.system_actions(),
                     bool_enabled(&state.document, field),
                     {
                         let view_handle = view_handle.clone();
@@ -1115,10 +1718,11 @@ fn render_missing_input_shell(colors: &ThemeColors, multiline: bool) -> Div {
             a: 0.12,
             ..colors.border
         })
-        .bg(colors.settings_field_bg)
+        .bg(colors.paper)
 }
 
 fn field_group_shell(colors: &ThemeColors, page_mode: bool) -> Div {
+    if page_mode { return div(); }
     div()
         .rounded(if page_mode { px(10.) } else { px(14.) })
         .border_1()
@@ -1132,7 +1736,7 @@ fn field_group_shell(colors: &ThemeColors, page_mode: bool) -> Div {
                 ..colors.surface
             }
         } else {
-            colors.settings_panel_bg
+            colors.paper
         })
 }
 

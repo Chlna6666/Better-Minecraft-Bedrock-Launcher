@@ -36,6 +36,7 @@ mod startup;
 mod startup_args;
 mod tasks;
 mod ui;
+mod old_ui;
 mod utils;
 
 pub use app::APP_ID;

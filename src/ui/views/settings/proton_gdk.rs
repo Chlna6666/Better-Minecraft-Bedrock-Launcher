@@ -267,7 +267,7 @@ fn source_selector(
         })
         .bg(Hsla {
             a: 0.52,
-            ..colors.settings_card_bg
+            ..colors.surface
         })
         .flex()
         .items_center()
@@ -616,7 +616,7 @@ fn installed_runner_card(
         })
         .bg(Hsla {
             a: 0.72,
-            ..colors.settings_card_bg
+            ..colors.surface
         })
         .flex()
         .items_center()
@@ -781,7 +781,7 @@ fn empty_runner_card(colors: &ThemeColors, i18n: &I18n) -> Div {
         })
         .bg(Hsla {
             a: 0.44,
-            ..colors.settings_card_bg
+            ..colors.surface
         })
         .flex()
         .flex_col()

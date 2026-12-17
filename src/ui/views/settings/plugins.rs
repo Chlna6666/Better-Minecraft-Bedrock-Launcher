@@ -1,15 +1,17 @@
 use crate::plugins::runtime::{PluginLogEntry, PluginStatus};
+use crate::ui::components::button::{command_with_hover, ghost_button, icon_action_with_hover, selectable};
 use crate::ui::components::dropdown::{Dropdown, DropdownOption};
 use crate::ui::components::icon::themed_icon;
 use crate::ui::components::input::{Input, InputSize, InputState};
 use crate::ui::components::markdown::{parse_document, render_document};
 use crate::ui::components::plugin_tags;
-use crate::ui::components::scroll::{ScrollableElement as _, Scrollbar};
+use crate::ui::components::scroll::Scrollbar;
 use crate::ui::components::toast;
 use crate::ui::components::toggle_switch::ToggleSwitch;
+use crate::ui::components::tooltip::Tooltip;
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::ThemeColors;
-use crate::ui::views::settings::common::{action_button, card, control_box, value_box};
+use crate::ui::views::settings::common::{action_button, control_box, value_box};
 use crate::ui::views::settings::state::{
     PluginReadmeCacheKey, PluginResourceCacheKey, PluginSettingsSubTab, SettingsPageState,
     SettingsTab,
@@ -205,7 +207,7 @@ pub(super) fn ensure_plugin_resources<T: 'static>(
     let mut readme_load = None;
     let mut config_load = None;
     let mut schema_load = None;
-    let mut reset_selected = false;
+    let reset_selected = snapshot.selected_plugin_id.is_some() && selected_status.is_none();
 
     if let Some(status) = selected_status.as_ref() {
         match snapshot.plugin_sub_tab {
@@ -239,10 +241,6 @@ pub(super) fn ensure_plugin_resources<T: 'static>(
             }
             PluginSettingsSubTab::Permissions | PluginSettingsSubTab::Logs => {}
         }
-        reset_selected = snapshot
-            .selected_plugin_id
-            .as_ref()
-            .is_none_or(|plugin_id| plugin_id.as_ref() != status.id);
     }
 
     let stale_generation = snapshot.plugin_cached_generation != registry_generation;
@@ -479,24 +477,59 @@ pub(super) fn render_plugins_tab(
         .as_deref()
         .and_then(|id| model.statuses.iter().find(|status| status.id == id));
 
-    div()
-        .w_full()
-        .h_full()
-        .min_w(px(0.))
-        .min_h(px(0.))
-        .overflow_hidden()
-        .flex()
-        .when(compact, |this| this.flex_col())
-        .items_stretch()
-        .gap(px(12.))
-        .child(plugin_list(
-            colors,
-            i18n,
-            &model.statuses,
-            model.selected_id.as_deref(),
-            compact,
-        ))
-        .child(plugin_detail(colors, i18n, state, model, selected))
+    let root = v_stack().w_full().h_full().min_w(px(0.)).min_h(px(0.));
+    if selected.is_some() {
+        root.child(plugin_detail(colors, i18n, state, model, selected))
+    } else {
+        root.child(plugin_list(colors, &model.statuses, compact))
+    }
+}
+
+pub(super) fn set_detail(plugin_id: Option<SharedString>, cx: &mut App) {
+    cx.update_global(|state: &mut SettingsPageState, _| {
+        state.selected_plugin_id = plugin_id;
+        state.plugin_uninstall_confirmation = None;
+        state.plugin_sub_tab = PluginSettingsSubTab::Readme;
+        state.plugin_detail_scroll = ScrollHandle::new();
+        state.plugin_config_loaded_for = None;
+        state.plugin_config_draft = SharedString::default();
+        state.plugin_config_inputs.clear();
+        state.plugin_config_inputs_for = None;
+    });
+}
+
+fn plugin_toggle(colors: &ThemeColors, status: &PluginStatus) -> ToggleSwitch {
+    let id = status.id.clone();
+    let enabled = status.enabled;
+    ToggleSwitch::new(
+        SharedString::from(format!("settings-plugin-enabled-{id}")),
+        colors,
+        enabled,
+        move |cx| {
+            let success = if enabled {
+                t!("PluginSettings.toast.disabled")
+            } else {
+                t!("PluginSettings.toast.enabled")
+            };
+            crate::plugins::runtime::set_plugin_enabled(
+                cx,
+                id.clone(),
+                !enabled,
+                move |cx, result| {
+                    match result {
+                        Ok(()) => toast::success(cx, success),
+                        Err(error) => toast::error(
+                            cx,
+                            t!(
+                                "PluginSettings.toast.action_failed",
+                                error = error.to_string()
+                            ),
+                        ),
+                    };
+                },
+            );
+        },
+    )
 }
 
 fn compact_status_pill(
@@ -589,184 +622,198 @@ fn small_icon_button(
         )
 }
 
-fn plugin_list(
-    colors: &ThemeColors,
-    _i18n: &I18n,
-    statuses: &[PluginStatus],
-    selected_id: Option<&str>,
-    compact: bool,
-) -> Stateful<Div> {
-    let list = card(colors, "settings-plugins-list")
-        .when(compact, |this| this.w_full().h(px(190.)))
-        .when(!compact, |this| this.w(px(250.)).h_full())
-        .flex_shrink_0()
+fn plugin_list(colors: &ThemeColors, statuses: &[PluginStatus], compact: bool) -> Div {
+    let title = h_stack()
+        .w_full()
         .min_w(px(0.))
-        .min_h(px(0.))
-        .overflow_hidden()
-        .p(px(10.))
-        .flex()
-        .flex_col()
+        .flex_none()
+        .flex_wrap()
         .gap(px(8.))
+        .items_center()
         .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .px(px(2.))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_primary)
-                        .child(format!(
-                            "{} ({})",
-                            t!("PluginSettings.installed"),
-                            statuses.len()
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(
-                            icon_only_button(colors, lucide_gpui::icon!(file_up), true)
-                                .on_mouse_down(MouseButton::Left, |_event, window, cx| {
-                                    import_plugin_package_from_picker(window, cx);
-                                }),
-                        )
-                        .child(
-                            icon_only_button(colors, lucide_gpui::icon!(refresh_cw), true)
-                                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                                    crate::plugins::runtime::reload_plugins(cx);
-                                }),
-                        ),
-                ),
+            Tooltip::new(t!("PluginSettings.list_actions_hint")).attach(
+                div().id("settings-plugin-list-heading").tab_index(0)
+                    .flex_1().min_w(px(0.)).text_size(px(20.)).line_height(px(27.))
+                    .font_weight(FontWeight::SEMIBOLD).child(t!("PluginSettings.installed"))
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                        set_plugin_list_actions(true, cx);
+                        cx.stop_propagation();
+                    })
+                    .on_key_down(|event, _, cx| {
+                        if event.keystroke.key.as_str() == "f10" && event.keystroke.modifiers.shift {
+                            set_plugin_list_actions(true, cx);
+                            cx.stop_propagation();
+                        }
+                    }),
+            ),
+        )
+        .child(
+            ghost_button(
+                colors,
+                "settings-plugin-explore",
+                t!("PluginSettings.explore"),
+            )
+            .h(px(36.)).min_w(px(86.)).mr(px(-5.))
+            .text_color(colors.system_actions().accent_text)
+            .child(themed_icon(lucide_gpui::icon!(chevron_right), 12., colors.system_actions().accent_text))
+            .on_click(|_, window, cx| {
+                crate::ui::navigation::set_route(cx, crate::ui::navigation::AppRoute::Download);
+                crate::ui::views::download::select_tab(
+                    crate::ui::views::download::state::DownloadTab::Plugin,
+                    window,
+                    cx,
+                );
+            }),
         );
 
+    let mut list = super::overview::surface(colors);
     if statuses.is_empty() {
-        return list.child(
-            div()
-                .py(px(16.))
-                .text_size(px(12.))
+        list = list.child(
+            h_stack()
+                .min_h(px(100.))
+                .justify_center()
+                .items_center()
+                .text_size(px(13.))
                 .text_color(colors.text_secondary)
                 .child(t!("PluginSettings.empty")),
         );
     }
+    let row_hover = colors.surface_hover;
+    let hit_target_colors = ThemeColors { surface_hover: transparent_black(), ..*colors };
+    for (index, status) in statuses.iter().enumerate() {
+        let open = SharedString::from(status.id.clone());
+        let arrow = open.clone();
+        let load_failed = status.enabled && !status.loaded && !status.healthy;
+        let description = status
+            .description
+            .as_deref()
+            .filter(|text| !text.trim().is_empty());
+        let secondary = description
+            .map(|text| format!("v{} · {text}", status.version))
+            .unwrap_or_else(|| format!("v{} · {}", status.version, status.id));
 
-    let mut items_container = div()
-        .id("settings-plugin-items-scroll")
-        .flex_1()
-        .min_h(px(0.))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap(px(4.));
-
-    for status in statuses {
-        let is_selected = selected_id == Some(status.id.as_str());
-        let plugin_id = status.id.clone();
-        let (status_text, is_success, is_warning, is_disabled) = if !status.enabled {
-            (t!("PluginSettings.status.disabled"), false, false, true)
-        } else if status.loaded {
-            (t!("PluginSettings.status.loaded"), true, false, false)
-        } else if status.healthy {
-            (t!("PluginSettings.status.enabled"), true, false, false)
-        } else {
-            (t!("PluginSettings.status.failed"), false, true, false)
-        };
-
-        items_container = items_container.child(
-            div()
-                .id(SharedString::from(format!(
-                    "settings-plugin-item-{}",
-                    status.id
-                )))
-                // Preserve each row's height inside the scrolling flex column.
-                .flex_shrink_0()
-                .rounded(px(crate::ui::theme::tokens::radius::MD))
-                .px(px(8.))
-                .py(px(7.))
-                .flex()
+        list = list.child(
+            h_stack()
+                .id(("settings-plugin-list-row", index))
+                .w_full()
+                .min_w(px(0.))
+                .min_h(px(if compact { if index == 0 { 72. } else { 73. } } else if index == 0 { 76. } else { 77. }))
+                .flex_none()
+                .gap(px(if compact { 10. } else { 15. }))
+                .pr(px(if compact { 13. } else { 19. }))
                 .items_center()
-                .justify_between()
-                .gap(px(6.))
-                .cursor_pointer()
-                .bg(if is_selected {
-                    Hsla {
-                        a: 0.14,
-                        ..colors.accent
-                    }
-                } else {
-                    Hsla {
-                        a: 0.0,
-                        ..colors.surface
-                    }
-                })
-                .hover(|this| {
-                    this.bg(Hsla {
-                        a: 0.08,
-                        ..colors.accent
-                    })
-                })
-                .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-                    cx.update_global(|state: &mut SettingsPageState, _cx| {
-                        state.selected_plugin_id = Some(SharedString::from(plugin_id.clone()));
-                        state.plugin_config_loaded_for = None;
-                        state.plugin_config_draft = SharedString::from("");
-                        state.plugin_config_inputs.clear();
-                        state.plugin_config_inputs_for = None;
-                        state.plugin_sub_tab = PluginSettingsSubTab::Readme;
-                        state.plugin_detail_scroll = ScrollHandle::new();
-                    });
+                // The surface clips the first and last rows to the list outline.
+                // Paint hover here so it extends under the independent controls.
+                .hover(move |style| style.bg(row_hover))
+                .when(index > 0, |row| {
+                    row.border_t_1().border_color(colors.border)
                 })
                 .child(
-                    div()
+                    selectable(&hit_target_colors, ("settings-plugin-list-detail", index))
+                        .h(px(if compact { 70. } else { 74. }))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .rounded(px(10.))
+                        .mx(px(3.))
+                        .pl(px(16.))
+                        .pr(px(4.))
+                        .py(px(5.))
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .min_w(px(0.))
-                        .flex_1()
-                        .child(plugin_icon(status, colors, px(22.)))
+                        .gap(px(12.))
+                        .child(plugin_icon(status, colors, px(40.)))
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.))
+                            v_stack()
                                 .min_w(px(0.))
                                 .flex_1()
-                                .w_full()
+                                .gap(px(2.))
                                 .child(
                                     div()
-                                        .w_full()
-                                        .text_size(px(12.))
+                                        .truncate()
+                                        .text_size(px(14.))
+                                        .line_height(px(18.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors.text_primary)
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
                                         .child(status.name.clone()),
                                 )
                                 .child(
                                     div()
-                                        .w_full()
-                                        .text_size(px(10.))
-                                        .text_color(colors.text_muted)
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .child(format!("v{}", status.version)),
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .line_height(px(16.))
+                                        .text_color(colors.text_secondary)
+                                        .child(secondary),
                                 ),
-                        ),
+                        )
+                        .on_click(move |_, _, cx| set_detail(Some(open.clone()), cx)),
                 )
+                .when(load_failed, |row| row.child(
+                    compact_status_pill(colors, t!("PluginSettings.status.failed"), false, true, false)
+                        .flex_none(),
+                ))
+                .child(plugin_toggle(colors, status))
                 .child(
-                    compact_status_pill(colors, status_text, is_success, is_warning, is_disabled)
-                        .flex_shrink_0(),
+                    Tooltip::new(t!("Catalog.details")).attach(
+                        icon_action_with_hover(
+                            colors,
+                            ("settings-plugin-open", index),
+                            lucide_gpui::icon!(chevron_right),
+                            Some(transparent_black()),
+                        )
+                        .size(px(36.))
+                        .flex_none()
+                        .on_click(move |_, _, cx| set_detail(Some(arrow.clone()), cx)),
+                    ),
                 ),
         );
     }
 
-    list.child(items_container)
+    v_stack()
+        .w_full()
+        .min_w(px(0.))
+        .pb(px(20.))
+        .gap(px(13.))
+        .child(title)
+        .child(list)
+}
+
+fn set_plugin_list_actions(visible: bool, cx: &mut App) {
+    cx.update_global(|state: &mut SettingsPageState, _| {
+        state.plugin_list_actions_open = visible;
+    });
+}
+
+pub(super) fn render_plugin_list_actions(colors: &ThemeColors) -> AnyElement {
+    use crate::ui::components::{button, dialog, modal};
+    fn dismiss(cx: &mut App) { set_plugin_list_actions(false, cx); }
+    let system = colors.system_actions();
+    let card = dialog::container(colors, px(472.))
+        .child(dialog::title_bar(colors, t!("PluginSettings.list_actions"), dismiss))
+        .child(v_stack().gap(px(2.)).px(px(24.)).pb(px(18.))
+            .child(button::selectable(colors, "settings-plugin-import").h(px(42.)).px(px(10.)).rounded(px(9.))
+                .flex().items_center().gap(px(11.))
+                .child(themed_icon(lucide_gpui::icon!(file_up), 17., colors.text_primary))
+                .child(t!("PluginSettings.import_local"))
+                .on_click(|event, window, cx| {
+                    if event.standard_click() {
+                        dismiss(cx);
+                        import_plugin_package_from_picker(window, cx);
+                    }
+                }))
+            .child(button::selectable(colors, "settings-plugin-reload-all").h(px(42.)).px(px(10.)).rounded(px(9.))
+                .flex().items_center().gap(px(11.))
+                .child(themed_icon(lucide_gpui::icon!(refresh_cw), 17., colors.text_primary))
+                .child(t!("PluginSettings.action.reload"))
+                .on_click(|event, _, cx| {
+                    if event.standard_click() {
+                        dismiss(cx);
+                        crate::plugins::runtime::reload_plugins(cx);
+                    }
+                })))
+        .child(dialog::actions(colors, div(),
+            button::primary_button(&system, "plugin-list-actions-done", t!("AgreementUi.done"))
+                .h(px(34.)).min_w(px(76.))
+                .on_click(|event, _, cx| { if event.standard_click() { dismiss(cx); } })));
+    modal::dismissible_layer(card, colors.bg, std::rc::Rc::new(dismiss), modal::DismissOptions::default())
 }
 
 fn plugin_detail(
@@ -775,46 +822,56 @@ fn plugin_detail(
     state: &SettingsPageState,
     model: &PluginSettingsModel,
     selected: Option<&PluginStatus>,
-) -> Stateful<Div> {
-    let Some(status) = selected else {
-        return card(colors, "settings-plugin-detail")
-            .flex_1()
-            .p(px(16.))
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(colors.text_secondary)
-                    .child(t!("PluginSettings.empty")),
-            );
-    };
-
+) -> Div {
+    let shell = h_stack()
+        .w_full()
+        .h_full()
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.));
+    let Some(status) = selected else { return shell };
     let scroll = &state.plugin_detail_scroll;
     let body = match state.plugin_sub_tab {
-        PluginSettingsSubTab::Readme => plugin_readme_panel(colors, i18n, model),
+        PluginSettingsSubTab::Readme => v_stack().w_full().gap(px(10.))
+            .child(plugin_readme_panel(colors, i18n, model))
+            .when(!status.tags.is_empty(), |panel| {
+                panel.child(h_stack().min_w(px(0.)).gap(px(5.)).items_center().flex_wrap()
+                    .children(plugin_tags::render(colors, &status.tags)))
+            })
+            .into_any_element(),
         PluginSettingsSubTab::Permissions => plugin_permissions_panel(colors, status),
         PluginSettingsSubTab::Config => plugin_config_panel(colors, i18n, state, model, status),
         PluginSettingsSubTab::Logs => plugin_logs_panel(colors, i18n, model),
     };
-    let content = div()
+    let content = v_stack()
+        .w_full()
         .min_w(px(0.))
-        .p(px(12.))
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(plugin_header_card(colors, i18n, status))
+        .pb(px(20.))
+        .gap(px(18.))
+        .child(plugin_header(colors, status))
         .child(plugin_sub_tabs(
             colors,
             i18n,
             &status.id,
             state.plugin_sub_tab,
         ))
-        .child(body);
-    card(colors, "settings-plugin-detail")
-        .flex_1()
-        .min_w(px(0.))
-        .min_h(px(0.))
-        .overflow_hidden()
-        .flex()
+        .child(
+            v_stack()
+                .w_full()
+                .min_w(px(0.))
+                .gap(px(8.))
+                .p(px(22.))
+                .rounded(px(16.))
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.paper)
+                .child(body)
+                .when(state.plugin_sub_tab == PluginSettingsSubTab::Logs, |panel| {
+                    panel.child(h_stack().child(plugin_diagnostics_button(colors, status.id.clone())))
+                }),
+        );
+
+    shell
         .child(
             div()
                 .id("settings-plugin-detail-scroll")
@@ -825,250 +882,198 @@ fn plugin_detail(
                 .track_scroll(scroll)
                 .child(content),
         )
-        .child(Scrollbar::new("settings-plugin-detail-scrollbar", scroll, colors))
+        .child(Scrollbar::new(
+            "settings-plugin-detail-scrollbar",
+            scroll,
+            colors,
+        ))
 }
 
-fn plugin_header_card(colors: &ThemeColors, _i18n: &I18n, status: &PluginStatus) -> Div {
-    let plugin_id = status.id.clone();
-    let enabled = status.enabled;
+fn plugin_header_action(
+    colors: &ThemeColors,
+    id: &'static str,
+    glyph: &'static str,
+    ink: Hsla,
+) -> Stateful<Div> {
+    command_with_hover(colors, id, false, Some(colors.round_action_hover))
+        .size(px(36.))
+        .px(px(0.))
+        .rounded_full()
+        .bg(transparent_black())
+        .child(themed_icon(glyph, 19., ink))
+}
+
+fn plugin_header(colors: &ThemeColors, status: &PluginStatus) -> Div {
     let reload_id = status.id.clone();
     let uninstall_id = status.id.clone();
-    let diagnostics_id = status.id.clone();
-
-    let authors = if status.authors.is_empty() {
-        t!("PluginSettings.unknown").to_string()
+    let name = status.name.to_string();
+    let metadata = if status.authors.is_empty() {
+        format!("{} · v{}", status.id, status.version)
     } else {
-        status.authors.join(", ")
+        format!(
+            "{} · v{} · {}",
+            status.id,
+            status.version,
+            status.authors.join(", ")
+        )
     };
+    let reload = Tooltip::new(t!("PluginSettings.action.reload")).attach(
+        plugin_header_action(
+            colors,
+            "settings-plugin-detail-reload",
+            lucide_gpui::icon!(refresh_cw),
+            colors.text_primary,
+        )
+        .on_click(move |_, _, cx| {
+            match crate::plugins::runtime::reload_plugin(cx, reload_id.clone()) {
+                Ok(()) => toast::success(cx, t!("PluginSettings.toast.reload_scheduled")),
+                Err(error) => toast::error(
+                    cx,
+                    t!(
+                        "PluginSettings.toast.reload_failed",
+                        error = error.to_string()
+                    ),
+                ),
+            };
+        }),
+    );
+    let uninstall = Tooltip::new(t!("PluginSettings.action.uninstall")).attach(
+        plugin_header_action(
+            colors,
+            "settings-plugin-uninstall",
+            lucide_gpui::icon!(trash_2),
+            colors.destructive_action,
+        )
+        .on_click(move |event, _, cx| {
+            if event.standard_click() {
+                cx.update_global(|state: &mut SettingsPageState, _| {
+                    if state.selected_plugin_id.as_deref() == Some(uninstall_id.as_str()) {
+                        state.plugin_uninstall_confirmation = Some((uninstall_id.clone(), name.clone()));
+                    }
+                });
+            }
+        }),
+    );
 
-    div()
+    v_stack()
         .w_full()
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .bg(Hsla {
-            a: 0.35,
-            ..colors.surface_hover
-        })
-        .border_1()
-        .border_color(Hsla {
-            a: 0.22,
-            ..colors.border
-        })
-        .p(px(12.))
-        .flex()
-        .flex_col()
-        .gap(px(10.))
+        .gap(px(8.))
         .child(
-            div()
-                .flex()
+            h_stack()
+                .min_w(px(0.))
+                .w_full()
                 .items_center()
-                .justify_between()
+                .min_h(px(46.))
                 .flex_wrap()
-                .gap(px(12.))
+                .gap(px(10.))
                 .child(
-                    div()
-                        .flex()
+                    h_stack()
+                        .min_w(px(150.))
                         .flex_1()
                         .items_center()
-                        .gap(px(12.))
-                        .min_w(px(0.))
-                        .child(plugin_icon(status, colors, px(36.)))
+                        .gap(px(10.))
+                        .child(plugin_icon(status, colors, px(44.)))
                         .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
+                            v_stack()
                                 .min_w(px(0.))
+                                .gap(px(2.))
+                                .flex_1()
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(
-                                            div()
-                                                .text_size(px(16.))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(colors.text_primary)
-                                                .child(status.name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .px(px(6.))
-                                                .py(px(1.))
-                                                .rounded(px(crate::ui::theme::tokens::radius::FULL))
-                                                .bg(Hsla {
-                                                    a: 0.12,
-                                                    ..colors.text_muted
-                                                })
-                                                .text_size(px(10.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(colors.text_secondary)
-                                                .child(format!("v{}", status.version)),
-                                        ),
+                                        .truncate()
+                                        .text_size(px(18.))
+                                        .line_height(px(23.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(status.name.clone()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.))
-                                        .text_color(colors.text_muted)
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .child(format!("{} · by {}", status.id, authors)),
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .line_height(px(16.))
+                                        .text_color(colors.text_secondary)
+                                        .child(metadata),
                                 ),
                         ),
                 )
                 .child(
-                    div().flex().items_center().gap(px(8.)).child(
-                        action_button(
-                            colors,
-                            if enabled {
-                                t!("PluginSettings.action.disable")
-                            } else {
-                                t!("PluginSettings.action.enable")
-                            },
-                            true,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |_event, _window, cx| {
-                                let success_message = if enabled {
-                                    t!("PluginSettings.toast.disabled")
-                                } else {
-                                    t!("PluginSettings.toast.enabled")
-                                };
-                                crate::plugins::runtime::set_plugin_enabled(
-                                    cx,
-                                    plugin_id.clone(),
-                                    !enabled,
-                                    move |cx, result| match result {
-                                        Ok(()) => {
-                                            toast::success(cx, success_message);
-                                        }
-                                        Err(error) => {
-                                            toast::error(
-                                                cx,
-                                                t!("PluginSettings.toast.action_failed", error = error.to_string()),
-                                            );
-                                        }
-                                    },
-                                );
-                            },
-                        ),
-                    ),
+                    h_stack()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(plugin_toggle(colors, status))
+                        .child(reload)
+                        .child(uninstall),
                 ),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .items_center()
-                        .children(plugin_tags::render(colors, &status.tags)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .justify_end()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            small_icon_button(colors, t!("PluginSettings.action.reload"), lucide_gpui::icon!(refresh_cw))
-                                .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-                                    match crate::plugins::runtime::reload_plugin(
-                                        cx,
-                                        reload_id.clone(),
-                                    ) {
-                                        Ok(()) => {
-                                            toast::success(
-                                                cx,
-                                                t!("PluginSettings.toast.reload_scheduled"),
-                                            );
-                                        }
-                                        Err(error) => {
-                                            toast::error(
-                                                cx,
-                                                t!("PluginSettings.toast.reload_failed", error = error.to_string()),
-                                            );
-                                        }
-                                    }
-                                }),
-                        )
-                        .child(
-                            small_icon_button(colors, t!("PluginSettings.action.diagnostics"), lucide_gpui::icon!(activity))
-                                .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-                                    match crate::plugins::runtime::export_plugin_diagnostics(
-                                        cx,
-                                        &diagnostics_id,
-                                    ) {
-                                        Ok(report) => {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                report,
-                                            ));
-                                            toast::success(
-                                                cx,
-                                                t!("PluginSettings.toast.diagnostics_copied"),
-                                            );
-                                        }
-                                        Err(error) => {
-                                            toast::error(
-                                                cx,
-                                                t!(
-                                                    "PluginSettings.toast.export_diagnostics_failed",
-                                                    error = error.to_string()
-                                                ),
-                                            );
-                                        }
-                                    }
-                                }),
-                        )
-                        .child(
-                            small_icon_button(colors, t!("PluginSettings.action.uninstall"), lucide_gpui::icon!(trash_2))
-                                .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-                                    match crate::plugins::runtime::start_uninstall_plugin_task(
-                                        cx,
-                                        uninstall_id.clone(),
-                                    ) {
-                                        Ok(task_id) => observe_plugin_task(
-                                            cx,
-                                            task_id,
-                                            t!("PluginSettings.toast.uninstalled"),
-                                            t!("PluginSettings.toast.uninstall_failed"),
-                                            PluginTaskSelection::Clear,
-                                            None,
-                                        ),
-                                        Err(error) => {
-                                            toast::error(
-                                                cx,
-                                                t!("PluginSettings.toast.uninstall_failed_detail", error = error.to_string()),
-                                            );
-                                        }
-                                    }
-                                }),
-                        ),
-                ),
-        )
-        .when_some(status.error.clone(), |this, error| {
-            this.child(
+        .when_some(status.error.as_deref(), |head, error| {
+            head.child(
                 div()
                     .px(px(10.))
                     .py(px(6.))
-                    .rounded(px(crate::ui::theme::tokens::radius::SM))
-                    .bg(Hsla {
-                        a: 0.10,
-                        ..colors.danger
-                    })
+                    .rounded(px(8.))
+                    .bg(colors.danger.alpha(0.10))
                     .text_size(px(12.))
                     .text_color(colors.danger)
-                    .child(t!("PluginSettings.error_detail", error = error.to_string())),
+                    .child(t!("PluginSettings.error_detail", error = error)),
             )
         })
+}
+
+fn plugin_diagnostics_button(colors: &ThemeColors, diagnostics_id: String) -> impl IntoElement {
+    crate::ui::components::button::secondary_button(
+        colors, "settings-plugin-detail-diagnostics", t!("PluginSettings.action.diagnostics"),
+    )
+    .on_click(move |_, _, cx| {
+        match crate::plugins::runtime::export_plugin_diagnostics(cx, &diagnostics_id) {
+            Ok(report) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(report));
+                toast::success(cx, t!("PluginSettings.toast.diagnostics_copied"));
+            }
+            Err(error) => {
+                toast::error(cx, t!("PluginSettings.toast.export_diagnostics_failed", error = error.to_string()));
+            }
+        }
+    })
+}
+
+pub(super) fn render_uninstall_confirmation(
+    colors: &ThemeColors,
+    i18n: &I18n,
+    confirmation: &(String, String),
+) -> AnyElement {
+    let plugin_id = confirmation.0.clone();
+    let name: SharedString = confirmation.1.clone().into();
+    crate::ui::components::dialog::confirm_dialog(
+        i18n, colors, t!("PluginSettings.uninstall_confirm"), name,
+        t!("PluginSettings.action.uninstall"), true, false,
+        crate::ui::components::modal::DismissHandle::new(),
+        std::rc::Rc::new(|cx| {
+            cx.update_global(|state: &mut SettingsPageState, _| state.plugin_uninstall_confirmation = None);
+        }),
+        move |event, _, cx| {
+            if !event.standard_click() { return; }
+            let correct_target = cx.update_global(|state: &mut SettingsPageState, _| {
+                if state.tab != SettingsTab::Plugins
+                    || state.selected_plugin_id.as_deref() != Some(plugin_id.as_str())
+                    || state.plugin_uninstall_confirmation.as_ref().map(|value| value.0.as_str()) != Some(plugin_id.as_str())
+                {
+                    return false;
+                }
+                state.plugin_uninstall_confirmation.take().is_some()
+            });
+            if !correct_target { return; }
+            match crate::plugins::runtime::start_uninstall_plugin_task(cx, plugin_id.clone()) {
+                Ok(task_id) => observe_plugin_task(
+                    cx, task_id, t!("PluginSettings.toast.uninstalled"),
+                    t!("PluginSettings.toast.uninstall_failed"), PluginTaskSelection::Clear(plugin_id.clone()), None,
+                ),
+                Err(error) => {
+                    toast::error(cx, t!("PluginSettings.toast.uninstall_failed_detail", error = error.to_string()));
+                }
+            }
+        },
+    )
 }
 
 fn plugin_sub_tabs(
@@ -1077,76 +1082,75 @@ fn plugin_sub_tabs(
     plugin_id: &str,
     active: PluginSettingsSubTab,
 ) -> impl IntoElement {
-    let button = |label: SharedString, tab: PluginSettingsSubTab| {
-        let is_active = active == tab;
-        let plugin_id = plugin_id.to_string();
-        div()
-            .h(px(28.))
-            .px(px(12.))
-            .rounded(px(crate::ui::theme::tokens::radius::SM))
-            .cursor_pointer()
-            .bg(if is_active {
-                colors.surface_hover
-            } else {
-                Hsla {
-                    a: 0.0,
-                    ..colors.surface
-                }
-            })
-            .text_size(px(12.))
-            .font_weight(if is_active {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(if is_active {
-                colors.text_primary
-            } else {
-                colors.text_secondary
-            })
-            .flex()
-            .items_center()
-            .child(label)
-            .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
-                cx.update_global(|state: &mut SettingsPageState, _cx| {
-                    state.selected_plugin_id = Some(SharedString::from(plugin_id.clone()));
-                    if state.plugin_sub_tab != tab {
-                        state.plugin_sub_tab = tab;
-                        state.plugin_detail_scroll = ScrollHandle::new();
-                    }
-                });
-            })
-    };
-
-    div()
-        .w_full()
-        .min_w(px(0.))
-        .flex()
-        .overflow_x_scrollbar()
-        .scrollbar_width(px(0.))
-        .gap(px(4.))
-        .p(px(3.))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .bg(Hsla {
-            a: 0.25,
-            ..colors.surface_hover
-        })
-        .child(button(
-            t!("PluginSettings.readme"),
+    let items = [
+        (
+            "readme",
+            t!("PluginSettings.detail_readme"),
             PluginSettingsSubTab::Readme,
-        ))
-        .child(button(
-            SharedString::from("Permissions"),
+        ),
+        (
+            "permissions",
+            t!("PluginSettings.permissions"),
             PluginSettingsSubTab::Permissions,
-        ))
-        .child(button(
+        ),
+        (
+            "config",
             t!("PluginSettings.config"),
             PluginSettingsSubTab::Config,
-        ))
-        .child(button(
+        ),
+        (
+            "logs",
             t!("PluginSettings.logs"),
             PluginSettingsSubTab::Logs,
-        ))
+        ),
+    ];
+    h_stack()
+        .min_w(px(0.))
+        .w_full()
+        .h(px(36.))
+        .flex_none()
+        .items_center()
+        .p(px(3.))
+        .rounded(px(10.))
+        .bg(colors.surface)
+        .children(items.into_iter().map(|(id, label, tab)| {
+            let plugin_id = SharedString::from(plugin_id.to_owned());
+            let selected = active == tab;
+            let segment_colors = ThemeColors {
+                surface_hover: if selected { colors.paper } else { colors.surface_hover },
+                text_primary: if selected { colors.text_primary } else { colors.text_muted },
+                ..*colors
+            };
+            selectable(&segment_colors, id)
+                .h(px(30.))
+                .flex_1()
+                .min_w(px(0.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .when(selected, |chip| {
+                    chip.bg(colors.paper).font_weight(FontWeight::SEMIBOLD).shadow(vec![BoxShadow {
+                        color: rgba(0x00000022).into(),
+                        blur_radius: px(5.),
+                        spread_radius: px(0.),
+                        offset: point(px(0.), px(1.)),
+                    }])
+                })
+                .child(label)
+                .on_click(move |_, _, cx| {
+                    cx.update_global(|state: &mut SettingsPageState, _| {
+                        if state.selected_plugin_id.as_ref() == Some(&plugin_id)
+                            && state.plugin_sub_tab != tab
+                        {
+                            state.plugin_sub_tab = tab;
+                            state.plugin_detail_scroll.set_offset(Point::default());
+                        }
+                    });
+                })
+        }))
 }
 
 fn plugin_readme_panel(
@@ -1224,29 +1228,45 @@ fn plugin_permissions_panel(colors: &ThemeColors, status: &PluginStatus) -> AnyE
     for (label, value) in limit_rows {
         panel = panel.child(plugin_info_row(colors, label, value));
     }
-    let plugin_root = crate::plugins::paths::PluginRoot::at(
-        status.root_dir.clone(),
-        &status.id,
-    )
-    .ok();
+    let plugin_root =
+        crate::plugins::paths::PluginRoot::at(status.root_dir.clone(), &status.id).ok();
     panel
-        .child(plugin_info_row(colors, "Native components", "Approved native libraries run inside the BMCBL process with its permissions.".into()))
-        .child(small_icon_button(colors, "Approve native library", lucide_gpui::icon!(shield))
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                let Some(root) = plugin_root.clone() else { return; };
-                let Some(source) = crate::utils::file_picker::pick_file_path(Some(window), "Choose a native library you trust", &[std::env::consts::DLL_EXTENSION]) else { return; };
-                cx.spawn(async move |cx| {
-                    let outcome = crate::tasks::runtime::blocking::run_io(move || {
-                        crate::plugins::native::approve_component(&root, &PathBuf::from(source))
-                    }).await;
-                    cx.update(|cx| match outcome {
-                        Ok(Ok(sha)) => toast::success(cx, SharedString::from(format!("Approved native SHA-256 {sha}"))),
-                        Ok(Err(error)) => toast::error(cx, SharedString::from(error.message)),
-                        Err(error) => toast::error(cx, SharedString::from(error)),
-                    })?;
-                    Ok::<(), anyhow::Error>(())
-                }).detach();
-            }))
+        .child(plugin_info_row(
+            colors,
+            "Native components",
+            "Approved native libraries run inside the BMCBL process with its permissions.".into(),
+        ))
+        .child(
+            small_icon_button(colors, "Approve native library", lucide_gpui::icon!(shield))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    let Some(root) = plugin_root.clone() else {
+                        return;
+                    };
+                    let Some(source) = crate::utils::file_picker::pick_file_path(
+                        Some(window),
+                        "Choose a native library you trust",
+                        &[std::env::consts::DLL_EXTENSION],
+                    ) else {
+                        return;
+                    };
+                    cx.spawn(async move |cx| {
+                        let outcome = crate::tasks::runtime::blocking::run_io(move || {
+                            crate::plugins::native::approve_component(&root, &PathBuf::from(source))
+                        })
+                        .await;
+                        cx.update(|cx| match outcome {
+                            Ok(Ok(sha)) => toast::success(
+                                cx,
+                                SharedString::from(format!("Approved native SHA-256 {sha}")),
+                            ),
+                            Ok(Err(error)) => toast::error(cx, SharedString::from(error.message)),
+                            Err(error) => toast::error(cx, SharedString::from(error)),
+                        })?;
+                        Ok::<(), anyhow::Error>(())
+                    })
+                    .detach();
+                }),
+        )
         .into_any_element()
 }
 
@@ -1261,7 +1281,7 @@ fn plugin_info_row(colors: &ThemeColors, label: &str, value: String) -> Div {
         })
         .bg(Hsla {
             a: 0.50,
-            ..colors.settings_field_bg
+            ..colors.paper
         })
         .px(px(12.))
         .py(px(10.))
@@ -1422,7 +1442,7 @@ fn render_config_field(
         })
         .bg(Hsla {
             a: 0.50,
-            ..colors.settings_field_bg
+            ..colors.paper
         })
         .flex()
         .items_center()
@@ -1617,7 +1637,7 @@ fn raw_config_panel(colors: &ThemeColors, _i18n: &I18n, content: &str) -> AnyEle
             a: 0.22,
             ..colors.border
         })
-        .bg(colors.settings_field_bg)
+        .bg(colors.paper)
         .p(px(12.))
         .flex()
         .flex_col()
@@ -1660,31 +1680,44 @@ fn plugin_logs_panel(
                 .py(px(7.))
                 .bg(Hsla {
                     a: 0.52,
-                    ..colors.settings_field_bg
+                    ..colors.paper
                 })
                 .flex()
                 .flex_col()
                 .gap(px(4.))
                 .text_size(px(11.))
-                .child(div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div()
-                        .text_color(colors.text_muted)
-                        .child(SharedString::from(entry.timestamp.with_timezone(&chrono::Local)
-                            .format("%H:%M:%S%.3f").to_string())))
-                    .child(div()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_color(colors.text_muted)
+                                .child(SharedString::from(
+                                    entry
+                                        .timestamp
+                                        .with_timezone(&chrono::Local)
+                                        .format("%H:%M:%S%.3f")
+                                        .to_string(),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_color(log_level_color(colors, entry.level))
+                                .child(match entry.level {
+                                    LogLevel::Debug => "DEBUG",
+                                    LogLevel::Info => "INFO",
+                                    LogLevel::Warn => "WARN",
+                                    LogLevel::Error => "ERROR",
+                                }),
+                        ),
+                )
+                .child(
+                    div()
                         .text_color(log_level_color(colors, entry.level))
-                        .child(match entry.level {
-                            LogLevel::Debug => "DEBUG",
-                            LogLevel::Info => "INFO",
-                            LogLevel::Warn => "WARN",
-                            LogLevel::Error => "ERROR",
-                        })))
-                .child(div()
-                    .text_color(log_level_color(colors, entry.level))
-                    .child(entry.message))
+                        .child(entry.message),
+                )
                 .into_any_element()
         }))
         .into_any_element()
@@ -1711,41 +1744,8 @@ fn plugin_icon(status: &PluginStatus, colors: &ThemeColors, size: Pixels) -> Any
     crate::ui::components::plugin_icon::render(colors, size, image)
 }
 
-fn icon_only_button(colors: &ThemeColors, icon_path: &'static str, enabled: bool) -> Stateful<Div> {
-    div()
-        .id(SharedString::from(format!("icon-only-btn-{icon_path}")))
-        .w(px(28.))
-        .h(px(28.))
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.12,
-            ..colors.border
-        })
-        .bg(Hsla {
-            a: 0.35,
-            ..colors.surface_hover
-        })
-        .hover(|this| {
-            if enabled {
-                this.bg(Hsla {
-                    a: 0.60,
-                    ..colors.surface_hover
-                })
-            } else {
-                this
-            }
-        })
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(themed_icon(icon_path, 14.0, colors.text_secondary))
-}
-
-#[derive(Clone, Copy)]
 enum PluginTaskSelection {
-    Clear,
+    Clear(String),
     Keep,
 }
 
@@ -1768,10 +1768,14 @@ fn observe_plugin_task(
         cx.update(|cx| match snapshot {
             Ok(snapshot) if snapshot.status.as_ref() == "completed" => {
                 crate::plugins::runtime::reload_plugins(cx);
-                if matches!(selection_after_success, PluginTaskSelection::Clear) {
-                    cx.update_global(|state: &mut SettingsPageState, _cx| {
-                        state.selected_plugin_id = None;
-                    });
+                if let PluginTaskSelection::Clear(removed_id) = &selection_after_success
+                    && cx
+                        .global::<SettingsPageState>()
+                        .selected_plugin_id
+                        .as_deref()
+                        == Some(removed_id.as_str())
+                {
+                    set_detail(None, cx);
                 }
                 toast::success(cx, success_message);
             }
@@ -1857,7 +1861,6 @@ fn selected_plugin_id(state: &SettingsPageState, statuses: &[PluginStatus]) -> O
         .as_ref()
         .map(ToString::to_string)
         .filter(|plugin_id| statuses.iter().any(|status| status.id == *plugin_id))
-        .or_else(|| statuses.first().map(|status| status.id.clone()))
 }
 
 fn current_config_draft(state: &SettingsPageState, plugin_id: &str, config_text: &str) -> String {
@@ -2102,7 +2105,6 @@ fn log_level_color(colors: &ThemeColors, level: LogLevel) -> Hsla {
 mod tests {
     use super::*;
     use crate::plugins::runtime::PluginLimitStatus;
-    use crate::ui::theme::LightColors;
 
     struct DetailProbe {
         state: SettingsPageState,
@@ -2112,7 +2114,7 @@ mod tests {
     impl Render for DetailProbe {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             div().size_full().flex().child(plugin_detail(
-                &LightColors::theme(),
+                &crate::ui::theme::ThemeColors::new(0., None),
                 cx.global::<I18n>(),
                 &self.state,
                 &self.model,
@@ -2156,7 +2158,9 @@ mod tests {
                     root_dir: PathBuf::new(),
                 }],
                 selected_id: Some("test-tools".into()),
-                readme: Some(Arc::new(parse_document(&"README paragraph.\n\n".repeat(40)))),
+                readme: Some(Arc::new(parse_document(
+                    &"README paragraph.\n\n".repeat(40),
+                ))),
                 config_text: None,
                 config_schema: None,
                 logs: Arc::from([]),

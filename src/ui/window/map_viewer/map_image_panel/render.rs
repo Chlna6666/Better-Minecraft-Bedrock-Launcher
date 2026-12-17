@@ -73,22 +73,24 @@ impl View {
                         div().text_size(px(11.0)).text_color(colors.text_secondary)
                             .child(t!("MapViewer.imagegen.render.operation_busy_hint")),
                     ))
-                    .child(crate::ui::components::inspector::result_summary(
-                        colors,
-                        t!("MapViewer.imagegen.render.map_grid_summary_label"),
-                        if grid_resolved {
-                            t!(
-                                "MapViewer.imagegen.render.map_grid_summary",
-                                columns = self.map_image.options.columns,
-                                rows = self.map_image.options.rows,
-                                count = map_count,
-                                width = self.map_image.options.columns * 128,
-                                height = self.map_image.options.rows * 128,
-                            )
-                        } else {
-                            t!("MapViewer.imagegen.render.calculating_tiles")
-                        },
-                    ))
+                    .when(self.map_image.source.is_some(), |panel| {
+                        panel.child(crate::ui::components::inspector::result_summary(
+                            colors,
+                            t!("MapViewer.imagegen.render.map_grid_summary_label"),
+                            if grid_resolved {
+                                t!(
+                                    "MapViewer.imagegen.render.map_grid_summary",
+                                    columns = self.map_image.options.columns,
+                                    rows = self.map_image.options.rows,
+                                    count = map_count,
+                                    width = self.map_image.options.columns * 128,
+                                    height = self.map_image.options.rows * 128,
+                                )
+                            } else {
+                                t!("MapViewer.imagegen.render.calculating_tiles")
+                            },
+                        ))
+                    })
                     .child(inspector::section_title(
                         colors,
                         t!("MapViewer.imagegen.render.section_target"),

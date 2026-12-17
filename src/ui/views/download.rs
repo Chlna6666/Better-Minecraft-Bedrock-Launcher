@@ -1,25 +1,28 @@
-use crate::ui::animation::{tab_content_animation_key, tab_content_motion};
 use crate::ui::components::modal;
 use crate::ui::components::toast;
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::theme::ThemeState;
-use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
+use crate::ui::theme::ThemeColors;
 use crate::ui::views::download::state::{DownloadPageState, DownloadTab};
 use gpui::*;
 use std::rc::Rc;
 use std::sync::Arc;
 use tracing::warn;
 
+mod catalog;
 mod common;
 pub(crate) mod curseforge;
 mod game;
 mod loading;
 mod mod_install;
+pub(in crate::ui::views) mod mod_install_dialog;
 mod mods;
 mod native;
+pub(crate) mod page_jump;
 pub(crate) mod plugins;
 pub mod state;
 mod toolbar;
+pub(crate) use toolbar::select_tab;
 mod version_import;
 
 pub(crate) use game::open_content_install;
@@ -31,68 +34,6 @@ pub(crate) fn is_entity_released_error(error: &anyhow::Error) -> bool {
 }
 
 actions!(download_page, [PasteShare, CloseOverlay]);
-
-pub(crate) fn subscribe_page_jump<V: 'static>(
-    input: &Entity<crate::ui::components::input::InputState>,
-    cx: &mut Context<V>,
-) -> Subscription {
-    cx.subscribe(
-        input,
-        |_this, input, ev: &crate::ui::components::input::InputEvent, cx| {
-            if matches!(
-                ev,
-                crate::ui::components::input::InputEvent::PressEnter { .. }
-            ) {
-                let raw = input.read(cx).value().to_string();
-                let requested_page = cx.update_global(|s: &mut DownloadPageState, cx| {
-                    match s.tab {
-                    DownloadTab::Game => {
-                        let total_pages =
-                            game::matching_version_count(s).div_ceil(s.page_size.max(1));
-                        if total_pages > 0 {
-                            let parsed = raw.trim().parse::<usize>().ok();
-                            if let Some(n) = parsed {
-                                let target = n.clamp(1, total_pages);
-                                s.page_index = target.saturating_sub(1);
-                                s.game_rows_scroll.set_offset(point(px(0.), px(0.)));
-                            }
-                        }
-                    }
-                    DownloadTab::ResourcePack => {
-                        if s.curseforge_results_loading || s.curseforge_pending_page_index.is_some() {
-                            return None;
-                        }
-                        let page_size = s.curseforge_page_size.max(1) as usize;
-                        let total_count = s.curseforge_total_count.unwrap_or(0) as usize;
-                        let total_pages = (total_count + page_size - 1) / page_size;
-                        if total_pages > 0 {
-                            let parsed = raw.trim().parse::<usize>().ok();
-                            if let Some(n) = parsed {
-                                let target = n.clamp(1, total_pages);
-                                let target_page = target.saturating_sub(1);
-                                if target_page != s.curseforge_page_index {
-                                    s.curseforge_page_commit_task.take();
-                                    s.curseforge_pending_page_index = Some(target_page);
-                                    curseforge::begin_page_transition(s, cx);
-                                    return Some(target_page);
-                                }
-                            }
-                        }
-                    }
-                    DownloadTab::Mod | DownloadTab::Plugin => {}
-                    }
-                    None
-                });
-                if let Some(page) = requested_page {
-                    curseforge::load_page_results(page, cx);
-                }
-                let _ = input.update(cx, |st, cx| {
-                    st.set_text(SharedString::from(""), cx);
-                });
-            }
-        },
-    )
-}
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
@@ -112,6 +53,8 @@ struct GamePanelObserveSignature {
     search_query: SharedString,
     channel_filter: state::DownloadChannelFilter,
     loader_filter: state::DownloadLoaderFilter,
+    sort_by_date: bool,
+    request: u64,
     page_index: usize,
     page_size: usize,
     local_file_count: usize,
@@ -145,6 +88,8 @@ fn build_game_panel_observe_signature(state: &DownloadPageState) -> GamePanelObs
         search_query: state.search_query.clone(),
         channel_filter: state.channel_filter,
         loader_filter: state.loader_filter,
+        sort_by_date: state.sort_by_date,
+        request: state.versions_request_id,
         page_index: state.page_index,
         page_size: state.page_size,
         local_file_count: state.local_files.len(),
@@ -170,18 +115,30 @@ type ModPanelObserveSignature = (
     SharedString,
     SharedString,
     SharedString,
-    usize,
+    (usize, usize),
     bool,
     SharedString,
     (
         Option<String>,
-        (u64, state::ModSort, bool, u64, u32, state::ModDetailState, bool),
+        (
+            u64,
+            state::ModSort,
+            bool,
+            u64,
+            u32,
+            state::ModDetailState,
+            bool,
+            bool,
+            state::ResourceViewMode,
+        ),
+        Option<(u64, u8, Option<SharedString>)>,
         (SharedString, bool, bool, usize, SharedString),
         (
             bool,
             bool,
             bool,
             usize,
+            Option<(String, bool)>,
             bool,
             SharedString,
             SharedString,
@@ -200,7 +157,7 @@ fn build_mod_panel_observe_signature(state: &DownloadPageState) -> ModPanelObser
         state.search_query.clone(),
         state.levilauncher_selected_loader.clone(),
         state.levilauncher_selected_loader_version.clone(),
-        state.levilauncher_page_index,
+        (state.levilauncher_page_index, state.levilauncher_page_size),
         state.levilauncher_modal_open,
         state.levilauncher_selected_version.clone(),
         (
@@ -216,7 +173,14 @@ fn build_mod_panel_observe_signature(state: &DownloadPageState) -> ModPanelObser
                 state.levilauncher_min_stars,
                 state.levilauncher_detail_state,
                 state.levilauncher_targets_started,
+                state.mod_catalog_filters_open,
+                state.catalog_view_modes[DownloadTab::Mod.index()],
             ),
+            mods::project_open(state).then(|| (
+                state.levilauncher_readme_request,
+                state.levilauncher_readme.phase(),
+                state.levilauncher_readme_file.clone(),
+            )),
             (
                 state
                     .levilauncher_install_target_path
@@ -235,6 +199,7 @@ fn build_mod_panel_observe_signature(state: &DownloadPageState) -> ModPanelObser
                 state.native_mods_loading,
                 state.native_mods_error.is_some(),
                 state.native_mods.len(),
+                state.native_mod_project.as_ref().map(|project| (project.entry.id.clone(), project.files_open)),
                 state.native_mod_modal_open,
                 state.native_mod_selected_file.clone(),
                 state
@@ -428,25 +393,75 @@ pub struct DownloadPageView {
     curseforge_resource_panel: Entity<curseforge::ResourcePanelView>,
     game_panel_view: Option<Entity<game::DownloadGamePanelView>>,
     mod_panel_cache: mods::ModPanelRenderCache,
-    native_mod_panel_cache: native::NativeModPanelRenderCache,
     mod_image_cache: Entity<BoundedImageCache>,
     secondary_prefetch_scheduled: bool,
     last_observed_tab: DownloadTab,
-    last_game_refresh_busy: bool,
-    active: bool,
-    last_observed_curseforge_toolbar_signature: (
+    game_toolbar: (
         bool,
-        bool,
-        usize,
-        SharedString,
-        i32,
-        bool,
-        bool,
-        bool,
-        bool,
+        state::DownloadChannelFilter,
+        state::DownloadLoaderFilter,
         bool,
     ),
+    active: bool,
+    last_observed_curseforge_toolbar_signature: CurseForgeToolbarSignature,
     last_observed_mod_panel_signature: ModPanelObserveSignature,
+}
+
+#[derive(PartialEq, Eq)]
+struct CurseForgeToolbarSignature {
+    loaded: bool,
+    loading: bool,
+    versions: usize,
+    categories_revision: u64,
+    category: Option<i32>,
+    subcategory: Option<i32>,
+    game_version: SharedString,
+    sort: i32,
+    view: state::ResourceViewMode,
+    searching: bool,
+    invalidating: bool,
+    search_pending: bool,
+    results_loading: bool,
+    page_commit: bool,
+    page_pending: bool,
+}
+
+impl CurseForgeToolbarSignature {
+    fn read(s: &DownloadPageState) -> Self {
+        Self {
+            loaded: s.curseforge_loaded,
+            loading: s.curseforge_loading,
+            versions: s.curseforge_versions.len(),
+            categories_revision: s.curseforge_categories_revision,
+            category: s.curseforge_selected_root_id,
+            subcategory: s.curseforge_selected_sub_id,
+            game_version: s.curseforge_selected_game_version.clone(),
+            sort: s.curseforge_sort_field,
+            view: s.catalog_view_modes[DownloadTab::ResourcePack.index()],
+            searching: !s.search_query.trim().is_empty(),
+            invalidating: s.curseforge_invalidate_task.is_some(),
+            search_pending: s.curseforge_search_commit_task.is_some(),
+            results_loading: s.curseforge_results_loading,
+            page_commit: s.curseforge_page_commit_task.is_some(),
+            page_pending: s.curseforge_pending_page_index.is_some(),
+        }
+    }
+}
+
+fn game_toolbar(
+    s: &DownloadPageState,
+) -> (
+    bool,
+    state::DownloadChannelFilter,
+    state::DownloadLoaderFilter,
+    bool,
+) {
+    (
+        s.loading || s.force_refresh_next,
+        s.channel_filter,
+        s.loader_filter,
+        s.sort_by_date,
+    )
 }
 
 impl DownloadPageView {
@@ -458,18 +473,7 @@ impl DownloadPageView {
         ) = cx.read_global(|state: &DownloadPageState, _cx| {
             (
                 state.tab,
-                (
-                    state.curseforge_loaded,
-                    state.curseforge_loading,
-                    state.curseforge_versions.len(),
-                    state.curseforge_selected_game_version.clone(),
-                    state.curseforge_sort_field,
-                    state.curseforge_invalidate_task.is_some(),
-                    state.curseforge_search_commit_task.is_some(),
-                    state.curseforge_results_loading,
-                    state.curseforge_page_commit_task.is_some(),
-                    state.curseforge_pending_page_index.is_some(),
-                ),
+                CurseForgeToolbarSignature::read(state),
                 build_mod_panel_observe_signature(state),
             )
         });
@@ -498,9 +502,9 @@ impl DownloadPageView {
             match tab {
                 DownloadTab::Plugin => cx.notify(),
                 DownloadTab::Game => {
-                    let busy = cx.read_global(|state: &DownloadPageState, _| state.loading || state.force_refresh_next);
-                    if tab_changed || this.last_game_refresh_busy != busy {
-                        this.last_game_refresh_busy = busy;
+                    let busy = game_toolbar(cx.global::<DownloadPageState>());
+                    if tab_changed || this.game_toolbar != busy {
+                        this.game_toolbar = busy;
                         cx.notify();
                     }
                 }
@@ -516,18 +520,7 @@ impl DownloadPageView {
                 }
                 DownloadTab::ResourcePack => {
                     let signature = cx.read_global(|state: &DownloadPageState, _cx| {
-                        (
-                            state.curseforge_loaded,
-                            state.curseforge_loading,
-                            state.curseforge_versions.len(),
-                            state.curseforge_selected_game_version.clone(),
-                            state.curseforge_sort_field,
-                            state.curseforge_invalidate_task.is_some(),
-                            state.curseforge_search_commit_task.is_some(),
-                            state.curseforge_results_loading,
-                            state.curseforge_page_commit_task.is_some(),
-                            state.curseforge_pending_page_index.is_some(),
-                        )
+                        CurseForgeToolbarSignature::read(state)
                     });
                     let changed = this.last_observed_curseforge_toolbar_signature != signature;
                     this.last_observed_curseforge_toolbar_signature = signature;
@@ -570,11 +563,10 @@ impl DownloadPageView {
             curseforge_resource_panel: cx.new(curseforge::ResourcePanelView::new),
             game_panel_view,
             mod_panel_cache: mods::ModPanelRenderCache::default(),
-            native_mod_panel_cache: native::NativeModPanelRenderCache::default(),
             mod_image_cache,
             secondary_prefetch_scheduled: false,
             last_observed_tab,
-            last_game_refresh_busy: cx.read_global(|state: &DownloadPageState, _| state.loading || state.force_refresh_next),
+            game_toolbar: game_toolbar(cx.global::<DownloadPageState>()),
             active: false,
             last_observed_curseforge_toolbar_signature,
             last_observed_mod_panel_signature,
@@ -607,8 +599,9 @@ impl DownloadPageView {
         self.active = active;
         if !active {
             cx.update_global(|state: &mut DownloadPageState, _| {
-                state.tab_anim_from = state.tab;
+                state.tab_fade_started_at = None;
                 state.plugin_catalog.dismiss_details();
+                state.curseforge_share_import = None;
             });
         }
         let current_tab = cx.global::<DownloadPageState>().tab;
@@ -630,7 +623,7 @@ impl DownloadPageView {
             // updates. The activation notification paints the current state.
             cx.read_global(|state: &DownloadPageState, _cx| {
                 self.last_observed_tab = state.tab;
-                self.last_game_refresh_busy = state.loading || state.force_refresh_next;
+                self.game_toolbar = game_toolbar(state);
                 match state.tab {
                     DownloadTab::Game | DownloadTab::Plugin => {}
                     DownloadTab::Mod => {
@@ -638,18 +631,7 @@ impl DownloadPageView {
                             build_mod_panel_observe_signature(state);
                     }
                     DownloadTab::ResourcePack => {
-                        self.last_observed_curseforge_toolbar_signature = (
-                            state.curseforge_loaded,
-                            state.curseforge_loading,
-                            state.curseforge_versions.len(),
-                            state.curseforge_selected_game_version.clone(),
-                            state.curseforge_sort_field,
-                            state.curseforge_invalidate_task.is_some(),
-                            state.curseforge_search_commit_task.is_some(),
-                            state.curseforge_results_loading,
-                            state.curseforge_page_commit_task.is_some(),
-                            state.curseforge_pending_page_index.is_some(),
-                        );
+                        self.last_observed_curseforge_toolbar_signature = CurseForgeToolbarSignature::read(state);
                     }
                 }
             });
@@ -662,13 +644,7 @@ impl Render for DownloadPageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = window.animation_time();
         let theme = cx.global::<ThemeState>();
-        let colors = lerp_theme_colors(
-            &LightColors::theme(),
-            &DarkColors::theme(),
-            theme.factor(now),
-            theme.accent,
-        );
-        let window_size = window.bounds().size;
+        let colors = theme.colors(now);
         let active_tab = cx.read_global(|state: &DownloadPageState, _cx| state.tab);
 
         if self.active && !self.secondary_prefetch_scheduled {
@@ -694,24 +670,40 @@ impl Render for DownloadPageView {
             self.game_panel_view.clone()
         };
 
+        let page_jump = cx.global::<DownloadPageState>().page_jump.clone();
         div()
             .size_full()
             .key_context("Download")
             .on_action(|_: &PasteShare, _window, cx| {
-                if cx.global::<DownloadPageState>().tab == DownloadTab::ResourcePack {
+                if cx.global::<DownloadPageState>().tab == DownloadTab::ResourcePack
+                    && cx.global::<DownloadPageState>().curseforge_share_import.is_none() {
                     curseforge::handle_clipboard_share_paste(cx);
                 }
             })
-            .on_action(|_: &CloseOverlay, _window, cx| {
-                if plugins::close_details(cx) {
+            .on_action(|_: &CloseOverlay, window, cx| {
+                if page_jump::dismiss(window, cx) {
+                    return;
+                }
+                if cx.global::<DownloadPageState>().mod_catalog_filters_open {
+                    cx.update_global(|s: &mut DownloadPageState, _| s.mod_catalog_filters_open = false);
+                    return;
+                }
+                if plugins::close_install_review(cx) || plugins::close_details(cx) {
+                    return;
+                }
+                if cx.global::<DownloadPageState>().native_mod_modal_open {
+                    native::dismiss_modal(cx);
+                    return;
+                }
+                if native::close_project(cx) {
                     return;
                 }
                 let (mod_modal_open, game_dialog_open) =
                     cx.read_global(|s: &DownloadPageState, _cx| {
-                        (s.levilauncher_modal_open, s.game_dialog.is_some())
+                        (s.levilauncher_modal_open, s.game_dialog.is_some() || s.game_catalog_cdn_sample.is_some())
                     });
                 if mod_modal_open {
-                    mod_install::dismiss_modal(cx);
+                    mod_install::cancel_install_or_close(cx);
                 } else if game_dialog_open {
                     dismiss_game_dialog(cx);
                 } else if cx.global::<DownloadPageState>().tab == DownloadTab::ResourcePack {
@@ -722,231 +714,145 @@ impl Render for DownloadPageView {
                 window,
                 cx,
                 colors,
-                window_size.width,
-                window_size.height,
                 &self.curseforge_resource_panel,
                 game_panel_view.as_ref(),
                 &mut self.mod_panel_cache,
-                &mut self.native_mod_panel_cache,
                 &self.mod_image_cache,
             ))
+            .children(page_jump)
     }
 }
 
 pub(super) fn render_download_page(
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<DownloadPageView>,
     colors: ThemeColors,
-    window_width: Pixels,
-    window_height: Pixels,
     curseforge_resource_panel: &Entity<curseforge::ResourcePanelView>,
     game_panel_view: Option<&Entity<game::DownloadGamePanelView>>,
     mod_panel_cache: &mut mods::ModPanelRenderCache,
-    native_mod_panel_cache: &mut native::NativeModPanelRenderCache,
     mod_image_cache: &Entity<BoundedImageCache>,
 ) -> impl IntoElement {
-    let (active_tab, tab_anim_from, tab_anim_seq) =
-        cx.read_global(|state: &DownloadPageState, _cx| {
-            (state.tab, state.tab_anim_from, state.tab_anim_seq)
-        });
+    let state = cx.global::<DownloadPageState>();
+    let active_tab = state.tab;
 
-    // Mirror `.upstream_bmbl_1/src/components/UnifiedPageLayout/*`:
-    // one glass panel with a fixed header, a scrollable content area, and a footer.
-    let header = div()
-        .flex()
-        .flex_col()
-        .child(
-            toolbar::render_toolbar(
-                &colors,
-                cx.global::<DownloadPageState>(),
-                cx.global::<I18n>(),
-            )
-            .rounded(px(0.))
-            .border_0(),
-        )
-        .child(div().h(px(1.)).bg(Hsla {
-            a: 0.06,
-            ..colors.border
-        }));
+    let show_catalog_header = match active_tab {
+        DownloadTab::ResourcePack => !state.curseforge_mod_page_open,
+        DownloadTab::Mod => !mods::project_open(state) && !native::project_open(state),
+        DownloadTab::Plugin => !state.plugin_details_open(),
+        DownloadTab::Game => true,
+    };
+    let header = show_catalog_header.then(|| toolbar::render_toolbar(
+        &colors, cx.global::<DownloadPageState>(), cx.global::<I18n>(), window.viewport_size().width, cx,
+    ));
 
-    // Game and CurseForge own their loading geometry inside their actual list panels.
-    let show_loading = active_tab == DownloadTab::Mod
-        && cx.read_global(|state: &DownloadPageState, _cx| {
-            loading::should_render_loading(state, active_tab)
-        });
+    let body: AnyElement = match active_tab {
+        DownloadTab::Game => game_panel_view
+            .cloned()
+            .map(IntoElement::into_any_element)
+            .unwrap_or_else(|| div().size_full().into_any_element()),
+        DownloadTab::ResourcePack => curseforge_resource_panel.clone().into_any_element(),
+        DownloadTab::Plugin => plugins::render_panel(&colors, window, cx, mod_image_cache),
+        DownloadTab::Mod => mods::render_mod_panel(cx, window, &colors, mod_panel_cache, mod_image_cache),
+    };
 
-    let body: AnyElement = if show_loading {
-        loading::render_loading_placeholder(&colors, window_height).into_any_element()
-    } else {
-        match active_tab {
-            DownloadTab::Game => game_panel_view
-                .cloned()
-                .map(IntoElement::into_any_element)
-                .unwrap_or_else(|| div().size_full().into_any_element()),
-            DownloadTab::ResourcePack => curseforge_resource_panel.clone().into_any_element(),
-            DownloadTab::Plugin => plugins::render(&colors, cx, mod_image_cache).into_any_element(),
-            DownloadTab::Mod => mods::render_mod_panel(
-                cx,
-                &colors,
-                mod_panel_cache,
-                native_mod_panel_cache,
-                mod_image_cache,
-                size(window_width, window_height),
-            )
+    let surface = match active_tab {
+        // Split panels own their stationary shelves and animate only the list.
+        DownloadTab::ResourcePack | DownloadTab::Mod => body,
+        _ => div().size_full().min_w(px(0.)).min_h(px(0.)).flex().flex_col()
+            .child(catalog::enter_content(cx.global::<DownloadPageState>(), window, body))
             .into_any_element(),
-        }
     };
-
-    let transition_from = if tab_anim_seq != 0 && !crate::core::ui_prefs::reduced_motion() {
-        tab_anim_from.index()
+    let catalog_inset = if show_catalog_header || active_tab == DownloadTab::Plugin {
+        crate::ui::components::tabs::section_content_inset(window.viewport_size().width)
     } else {
-        active_tab.index()
+        px(16.)
     };
-    let body = div()
+    let unified_panel = v_stack()
         .size_full()
-        .min_w(px(0.))
-        .min_h(px(0.))
-        .child(body)
-        .with_visual_animation(
-            tab_content_animation_key("download-tab-content", tab_anim_seq),
-            tab_content_motion(transition_from, active_tab.index()),
-        )
-        .expect("animation declares presentation properties");
-
-    let unified_panel = crate::ui::components::page_shell::page_panel(&colors)
-        .size_full()
-        .flex()
-        .flex_col()
-        .child(header)
-        .child(
-            // Keep the page-sized/virtualized body at final geometry. The toolbar's lightweight
-            // indicator owns the tab animation cadence, so list rows and images are never relaid
-            // out simply to animate a tab transition.
-            div()
-                .flex_1()
-                .min_h(px(0.))
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .child(body),
-        );
-
+        .gap(px(6.))
+        .children(header)
+        .child(div().flex_1().min_h(px(0.)).min_w(px(0.)).mx(catalog_inset).child(surface));
     let page = common::page_shell(unified_panel, &colors);
     div().size_full().child(page)
 }
 
 pub fn dismiss_game_dialog(cx: &mut App) {
-    cx.update_global(|state: &mut DownloadPageState, _cx| {
-        state.game_dialog = None;
-        state.game_dialog_input = None;
-        state.game_dialog_folder_input = None;
-        state.game_dialog_cdn_loading = false;
-        state.game_dialog_cdn_error = None;
-        state.game_dialog_cdn_results.clear();
-        state.game_dialog_selected_cdn_base = None;
-        state.game_dialog_install_levilamina = false;
-        state.game_dialog_selected_levilamina_version = SharedString::from("");
-    });
+    game::close_game_dialog(cx);
 }
 
-/// Projects the active download dialog into the supplied window's overlay Entity.
-/// Detail scrolling invalidates that Entity rather than refreshing the whole window.
 pub fn render_download_overlay(
     colors: &ThemeColors,
     window: &Window,
     cx: &App,
 ) -> Option<AnyElement> {
-    if let Some(details) = plugins::render_details(colors, window, cx) {
-        return Some(details);
+    if let Some(review) = plugins::render_install_review(colors, window.viewport_size(), cx) {
+        return Some(review);
+    }
+    if let Some(content) = game::render_catalog_cdn(colors, cx.global::<DownloadPageState>()) {
+        return Some(modal::dismissible_layer(
+            content, colors.backdrop, Rc::new(dismiss_game_dialog), modal::DismissOptions::default(),
+        ));
     }
     let (has_game_dialog, levilauncher_modal_open, native_mod_modal_open) =
         cx.read_global(|state: &DownloadPageState, _cx| {
             (
                 state.game_dialog.is_some(),
-                state.levilauncher_modal_open,
+                state.levilauncher_modal_open && state.levilauncher_targets_started,
                 state.native_mod_modal_open,
             )
         });
 
     if has_game_dialog {
-        let (
-            dialog,
-            dialog_folder_input,
-            cdn_loading,
-            cdn_error,
-            cdn_results,
-            selected_cdn_base,
-            cdn_expanded,
-            loader_versions,
-            install_levilamina,
-            selected_levilamina_version,
-        ) = cx.read_global(|state: &DownloadPageState, _cx| {
-            (
-                state.game_dialog.clone(),
-                state.game_dialog_folder_input.clone(),
+        let state = cx.global::<DownloadPageState>();
+        let dialog = state.game_dialog.as_ref()?;
+        let content = if let Some(version) = &state.game_detail {
+            game::details(colors, version, dialog.clone(), cx.global::<I18n>())
+        } else {
+            game::render_game_dialog(
+                colors,
+                cx.global::<I18n>(),
+                dialog.clone(),
+                state.game_dialog_folder_input.as_ref(),
+                &state.game_dialog_scroll,
+                window.viewport_size(),
+                state.game_dialog_install_parent.clone(),
+                &state.game_dialog_data_location,
                 state.game_dialog_cdn_loading,
                 state.game_dialog_cdn_error.clone(),
                 state.game_dialog_cdn_results.clone(),
                 state.game_dialog_selected_cdn_base.clone(),
                 state.game_dialog_cdn_expanded,
-                state
-                    .game_dialog
-                    .as_ref()
-                    .map(|dialog| dialog.levilamina_versions(&state.levilamina_support))
-                    .unwrap_or_default(),
+                dialog.levilamina_versions(&state.levilamina_support),
                 state.game_dialog_install_levilamina,
                 state.game_dialog_selected_levilamina_version.clone(),
+                state.game_dialog_keep_package,
             )
-        });
-
-        if let Some(dialog) = dialog {
-            return Some(
-                modal::dismissible_layer(
-                    game::render_game_dialog(
-                        colors,
-                        cx.global::<crate::ui::state::i18n::I18n>(),
-                        dialog,
-                        dialog_folder_input.as_ref(),
-                        &cx.global::<DownloadPageState>().game_dialog_scroll,
-                        window.viewport_size().height,
-                        cx.global::<DownloadPageState>()
-                            .game_dialog_install_parent
-                            .clone(),
-                        &cx.global::<DownloadPageState>().game_dialog_data_location,
-                        cdn_loading,
-                        cdn_error,
-                        cdn_results,
-                        selected_cdn_base,
-                        cdn_expanded,
-                        loader_versions,
-                        install_levilamina,
-                        selected_levilamina_version,
-                    ),
-                    hsla(0.0, 0.0, 0.0, 0.28),
-                    Rc::new(dismiss_game_dialog),
-                    modal::DismissOptions::default(),
-                )
-                .into_any_element(),
-            );
-        }
+        };
+        return Some(modal::dismissible_layer(
+            content,
+            colors.backdrop,
+            Rc::new(dismiss_game_dialog),
+            modal::DismissOptions::default(),
+        ));
     }
 
     if levilauncher_modal_open
-        && let Some(mod_entry) = cx.global::<DownloadPageState>().levilauncher_selected_mod.as_ref()
+        && let Some(mod_entry) = cx
+            .global::<DownloadPageState>()
+            .levilauncher_selected_mod
+            .as_ref()
     {
         let dismiss_fn = Rc::new(|cx: &mut App| {
-            mod_install::dismiss_modal(cx);
+            mod_install::cancel_install_or_close(cx);
         });
 
-        return Some(
-            modal::dismissible_layer(
-                mods::render_detail_modal_content(colors, cx, mod_entry, window.bounds().size.width),
-                hsla(0.0, 0.0, 0.0, 0.45),
-                dismiss_fn,
-                modal::DismissOptions::default(),
-            )
-            .into_any_element(),
-        );
+        let handle = modal::DismissHandle::new();
+        return Some(modal::dismissible_layer(
+            mods::render_detail_modal_content(colors, cx, mod_entry, window.viewport_size(), handle.clone()),
+            colors.backdrop,
+            dismiss_fn,
+            modal::DismissOptions::default().with_handle(handle),
+        ));
     }
 
     let native_mod_selected = native_mod_modal_open
@@ -956,17 +862,16 @@ pub fn render_download_overlay(
         let dismiss_fn = Rc::new(|cx: &mut App| {
             native::dismiss_modal(cx);
         });
-        return Some(
-            modal::dismissible_layer(
-                native::render_detail_modal_content(colors, cx, &mod_entry),
-                hsla(0.0, 0.0, 0.0, 0.45),
-                dismiss_fn,
-                modal::DismissOptions::default(),
-            )
-            .into_any_element(),
-        );
+        let handle = modal::DismissHandle::new();
+        return Some(modal::dismissible_layer(
+            native::render_detail_modal_content(colors, cx, &mod_entry, window.viewport_size(), handle.clone()),
+            colors.backdrop, dismiss_fn, modal::DismissOptions::default().with_handle(handle),
+        ));
     }
 
+    if let Some(share) = curseforge::production_share_import(colors, cx) {
+        return Some(share);
+    }
     curseforge::render_install_overlay(colors, window, cx)
 }
 
@@ -1012,7 +917,8 @@ pub fn ensure_levilauncher_loaded(cx: &mut App) {
                         .map(SharedString::from)
                         .collect();
                     s.levilauncher_all_mods = data.client_mods;
-                    s.levilauncher_catalog_revision = s.levilauncher_catalog_revision.wrapping_add(1);
+                    s.levilauncher_catalog_revision =
+                        s.levilauncher_catalog_revision.wrapping_add(1);
                     merge_support_loader_versions(s);
                 }
                 Err(err) => {
@@ -1050,6 +956,8 @@ pub fn ensure_native_mods_loaded(cx: &mut App) {
                 Ok(entries) => {
                     state.native_mods_loaded = true;
                     state.native_mods = entries;
+                    state.levilauncher_catalog_revision =
+                        state.levilauncher_catalog_revision.wrapping_add(1);
                 }
                 Err(error) => {
                     state.native_mods_loaded = false;
@@ -1090,7 +998,8 @@ pub fn ensure_levilamina_support_loaded(cx: &mut App) {
                     state.levilamina_support_loaded = true;
                     state.levilamina_support = database;
                     if state.levilauncher_loaded {
-                        state.levilauncher_catalog_revision = state.levilauncher_catalog_revision.wrapping_add(1);
+                        state.levilauncher_catalog_revision =
+                            state.levilauncher_catalog_revision.wrapping_add(1);
                         merge_support_loader_versions(state);
                     }
                 }

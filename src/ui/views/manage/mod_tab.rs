@@ -1,4 +1,6 @@
 use super::*;
+use crate::ui::components::{icon::themed_icon, toggle_switch::ToggleSwitch, tooltip::Tooltip};
+use std::path::PathBuf;
 
 /// Virtual mods rendered inline in the normal Mod list.
 ///
@@ -35,6 +37,225 @@ pub(super) fn virtual_mods_for_list(
         .collect()
 }
 
+pub(super) const ROW_HEIGHT: f32 = 76.;
+
+pub(super) fn render_mod_list(
+    colors: &ThemeColors,
+    version: &ManagedVersionEntry,
+    state: &ManagePageState,
+    indices: &[usize],
+    virtual_mods: Vec<crate::plugins::game_mods::GameMod>,
+    scroll: &ScrollHandle,
+    cx: &mut Context<ManagePageView>,
+) -> AnyElement {
+    let colors = *colors;
+    let version = version.clone();
+    let state = state.clone();
+    let indices = indices.to_vec();
+    let count = virtual_mods.len() + indices.len();
+    let selected: HashSet<_> = state.selected_asset_keys.iter().cloned().collect();
+    let edges = scroll.clone();
+    let rows = uniform_list(
+        "manage-mod-list",
+        count,
+        cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+            range
+                .filter_map(|i| {
+                    if let Some(plugin) = virtual_mods.get(i) {
+                        return Some(render_virtual_mod_row(
+                            &colors,
+                            &version,
+                            &state,
+                            plugin,
+                            i != 0,
+                            cx,
+                        ));
+                    }
+                    let asset = state.assets.get(*indices.get(i - virtual_mods.len())?)?;
+                    Some(native_mod_row(
+                        &colors,
+                        &version,
+                        asset,
+                        state.asset_selection_mode,
+                        selected.contains(&asset.key),
+                        i != 0,
+                        cx,
+                    ))
+                })
+                .collect()
+        }),
+    )
+    .with_sizing_behavior(ListSizingBehavior::Auto)
+    .with_item_height(px(ROW_HEIGHT))
+    .track_scroll(UniformListScrollHandle::with_base_handle(scroll.clone()))
+    .size_full()
+    .min_h(px(0.))
+    .min_w(px(0.))
+    .on_scroll_wheel(move |event, window, cx| clamp_scroll_at_edges(&edges, event, window, cx));
+    div()
+        .w_full()
+        .flex_1()
+        .max_h(px(ROW_HEIGHT * count as f32 + 2.))
+        .rounded(px(17.))
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.paper)
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .overflow_hidden()
+        .child(rows)
+        .into_any_element()
+}
+
+fn mod_row(colors: &ThemeColors, id: String, separated: bool) -> Stateful<Div> {
+    h_stack()
+        .id(SharedString::from(id))
+        .w_full()
+        .h(px(ROW_HEIGHT))
+        .flex_none()
+        .min_w(px(0.))
+        .items_center()
+        .gap(px(15.))
+        .px(px(19.))
+        .when(separated, |row| {
+            row.border_t_1().border_color(colors.border)
+        })
+}
+
+fn mod_art(colors: &ThemeColors, path: Option<PathBuf>) -> Div {
+    let color = colors.text_secondary;
+    let placeholder = move || {
+        center()
+            .size_full()
+            .child(themed_icon(lucide_gpui::icon!(layers), 19., color))
+    };
+    center()
+        .size(px(40.))
+        .flex_none()
+        .rounded(px(8.))
+        .overflow_hidden()
+        .bg(colors.surface)
+        .map(|tile| match path {
+            Some(path) => tile.child(
+                img(path)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .render_to_bounds()
+                    .with_fallback(move || placeholder().into_any_element()),
+            ),
+            None => tile.child(placeholder()),
+        })
+}
+
+fn mod_labels(
+    colors: &ThemeColors,
+    title: SharedString,
+    subtitle: impl Into<SharedString>,
+    reason: Option<SharedString>,
+) -> Div {
+    v_stack()
+        .flex_1()
+        .min_w(px(0.))
+        .gap(px(2.))
+        .justify_center()
+        .child(
+            div()
+                .w_full()
+                .font_weight(FontWeight::SEMIBOLD)
+                .line_height(px(17.))
+                .child(formatted_single_line(
+                    title,
+                    colors,
+                    px(14.),
+                    colors.text_primary,
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .line_height(px(15.))
+                .child(formatted_single_line(
+                    subtitle.into(),
+                    colors,
+                    px(12.),
+                    colors.text_secondary,
+                )),
+        )
+        .when_some(reason, |column, reason| {
+            column.child(
+                div()
+                    .w_full()
+                    .line_height(px(15.))
+                    .child(formatted_single_line(
+                        reason,
+                        colors,
+                        px(12.),
+                        colors.danger,
+                    )),
+            )
+        })
+}
+
+fn native_mod_row(
+    colors: &ThemeColors,
+    version: &ManagedVersionEntry,
+    asset: &ManageAssetEntry,
+    selecting: bool,
+    selected: bool,
+    separated: bool,
+    cx: &mut Context<ManagePageView>,
+) -> Stateful<Div> {
+    let labels = cx.global::<I18n>();
+    let details = [
+        asset.detail.clone(),
+        asset
+            .mod_type
+            .as_ref()
+            .map(|kind| mod_type_label(kind.as_ref(), labels)),
+        asset.size_label.clone(),
+        asset.modified_label.clone(),
+        asset.description.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|part| !part.trim().is_empty())
+    .map(|part| part.to_string())
+    .collect::<Vec<_>>()
+    .join(" · ");
+    let key = asset.key.clone();
+    let row = mod_row(colors, format!("manage-mod-row-{key}"), separated);
+    let row = if selecting {
+        row.when(selected, |this| this.bg(colors.accent_wash))
+            .cursor_pointer()
+            .tab_index(0)
+            .focus_visible(|this| this.bg(colors.accent_wash))
+            .child(super::layout::asset_selection_mark(colors, selected))
+            .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
+                if event.standard_click() {
+                    view.toggle_asset_selection(key.clone(), cx);
+                }
+            }))
+    } else {
+        row
+    };
+    row.child(mod_art(
+        colors,
+        asset
+            .icon_path
+            .as_ref()
+            .map(|path| PathBuf::from(path.as_ref())),
+    ))
+    .child(mod_labels(
+        colors,
+        asset.display_name.clone(),
+        details,
+        None,
+    ))
+    .when(!selecting, |this| {
+        this.child(native_mod_actions(colors, version, asset, cx))
+    })
+}
+
 fn support_version(version: &ManagedVersionEntry) -> &str {
     if version.manifest_version.is_empty() {
         version.version.as_ref()
@@ -43,11 +264,12 @@ fn support_version(version: &ManagedVersionEntry) -> &str {
     }
 }
 
-pub(super) fn render_virtual_mod_row(
+fn render_virtual_mod_row(
     colors: &ThemeColors,
     version: &ManagedVersionEntry,
     state: &ManagePageState,
     game_mod: &crate::plugins::game_mods::GameMod,
+    separated: bool,
     cx: &mut Context<ManagePageView>,
 ) -> Stateful<Div> {
     let enabled = game_mod.enabled(&state.version_config.virtual_mods);
@@ -55,196 +277,73 @@ pub(super) fn render_virtual_mod_row(
     let supported = game_mod.supports(support_version(version));
     let usable = supported && mod_loading;
 
-    let status = if !supported {
-        t!("ManagePage.plugin_game_mod_unavailable")
+    let unavailable = if !supported {
+        Some(t!("ManagePage.plugin_game_mod_unavailable"))
     } else if !mod_loading {
-        t!("ManagePage.plugin_game_mod_disabled_by_version")
-    } else if enabled {
-        t!("AssetManager.status_enabled")
+        Some(t!("ManagePage.plugin_game_mod_disabled_by_version"))
     } else {
-        t!("AssetManager.status_disabled")
+        None
     };
-    let status_color = if usable && enabled {
-        colors.stat_green_text
-    } else {
-        colors.danger
-    };
-    let detail = format!(
+    let detail = SharedString::from(format!(
         "{} · {}",
         game_mod.plugin,
         t!("ManagePage.plugin_game_mods").as_ref()
-    );
+    ));
     let open_dir = game_mod
         .payload
         .parent()
         .map(|path| SharedString::from(path.to_string_lossy().into_owned()));
 
-    // Same 18px leading slot as the filesystem rows, left empty like an
-    // unchecked selection box (plugin mods are not batch-selectable).
-    let marker = div()
-        .w(px(18.))
-        .h(px(18.))
-        .rounded(px(crate::ui::theme::tokens::radius::MD))
-        .border_1()
-        .border_color(colors.border)
-        .bg(colors.surface);
-
-    let icon = if let Some(icon_path) = game_mod.icon_path.as_ref() {
-        let path = SharedString::from(icon_path.to_string_lossy().into_owned());
-        rounded_manage_thumbnail(
-            colors,
-            &path,
-            lucide_gpui::icon!(layers).into(),
-            colors.surface,
-        )
-    } else {
-        div()
-            .w(px(32.))
-            .h(px(32.))
-            .rounded(px(MANAGE_LIST_THUMBNAIL_RADIUS_PX))
-            .bg(Hsla {
-                a: 0.10,
-                ..colors.surface
-            })
-            .border_1()
-            .border_color(colors.border)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                svg()
-                    .path(lucide_gpui::icon!(layers))
-                    .w(px(16.))
-                    .h(px(16.))
-                    .text_color(colors.text_secondary),
-            )
-            .into_any_element()
-    };
-
-    let title = formatted_single_line(
-        game_mod.declaration.name.clone(),
+    let view = cx.entity().downgrade();
+    let folder = version.folder.clone();
+    let version_path = version.path.clone();
+    let change = game_mod.clone();
+    let toggle = mod_toggle(
         colors,
-        px(13.),
-        colors.text_primary,
-    );
-
-    let mut actions = div().flex().items_center().justify_end().gap(px(6.));
-    if let Some(open_dir) = open_dir {
-        actions = actions.child(
-            compact_icon_button(
-                colors,
-                SharedString::from(format!("manage-virtual-mod-open-{}", game_mod.key)),
-                lucide_gpui::icon!(folder_open),
-            )
-            .on_mouse_down(MouseButton::Left, {
-                cx.listener(move |this, _, _, cx| {
-                    this.open_asset_folder(open_dir.clone(), cx);
-                })
-            }),
-        );
-    }
-    let toggle = compact_icon_button(
-        colors,
-        SharedString::from(format!("manage-virtual-mod-toggle-{}", game_mod.key)),
-        if enabled {
-            lucide_gpui::icon!(toggle_right)
-        } else {
-            lucide_gpui::icon!(toggle_left)
+        format!("virtual-mod-switch-{}", game_mod.key),
+        usable.then_some(enabled),
+        move |cx| {
+            if !current_mod_instance(&version_path, cx) {
+                return;
+            }
+            let _ = view.update(cx, |_, cx| {
+                save_virtual_mod(folder.clone(), change.clone(), !enabled, cx);
+            });
         },
     );
-    let toggle = if usable {
-        toggle.on_mouse_down(MouseButton::Left, {
-            let folder = version.folder.clone();
-            let game_mod = game_mod.clone();
-            cx.listener(move |_this, _, _, cx| {
-                save_virtual_mod(folder.clone(), game_mod.clone(), !enabled, cx);
-            })
-        })
-    } else {
-        toggle.opacity(0.45)
-    };
-    actions = actions.child(toggle);
-
-    div()
-        .id(SharedString::from(format!(
-            "manage-virtual-mod-row-{}",
-            game_mod.key
-        )))
-        .w_full()
-        .h(px(MANAGE_ASSET_ROW_HEIGHT_PX))
-        .flex_none()
-        .rounded(px(crate::ui::theme::tokens::radius::SM))
-        .border_1()
-        .border_color(Hsla {
-            a: 0.16,
-            ..colors.border
-        })
-        .bg(Hsla {
-            a: 0.55,
-            ..colors.surface
-        })
-        .px(px(10.))
-        .py(px(8.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex()
-                        .gap(px(12.))
-                        .items_center()
-                        .child(marker)
-                        .child(icon)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .min_w(px(0.))
-                                        .child(div().flex_1().min_w(px(0.)).child(title))
-                                        .child(
-                                            div()
-                                                .w(px(6.))
-                                                .h(px(6.))
-                                                .rounded_full()
-                                                .bg(status_color),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(colors.text_secondary)
-                                                .child(SharedString::from(detail)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(status_color)
-                                                .child(status),
-                                        ),
-                                ),
-                        ),
-                )
-                .child(div().flex_shrink_0().child(actions)),
+    let more = open_dir.map(|path| {
+        let view = cx.entity().downgrade();
+        let version_path = version.path.clone();
+        mod_menu(
+            colors,
+            format!("virtual-mod-actions-{}", game_mod.key),
+            vec![t!("LauncherSettings.logs.open").into()],
+            move |_, _, cx| {
+                if current_mod_instance(&version_path, cx) {
+                    let _ = view.update(cx, |this, cx| this.open_asset_folder(path.clone(), cx));
+                }
+            },
         )
+    });
+
+    mod_row(
+        colors,
+        format!("manage-virtual-mod-row-{}", game_mod.key),
+        separated,
+    )
+    .when(state.asset_selection_mode, |row| {
+        row.child(div().flex_none().size(px(18.)))
+    })
+    .child(mod_art(colors, game_mod.icon_path.clone()))
+    .child(mod_labels(
+        colors,
+        game_mod.declaration.name.clone().into(),
+        detail,
+        unavailable,
+    ))
+    .when(!state.asset_selection_mode, |row| {
+        row.child(mod_actions(toggle, None, more))
+    })
 }
 
 fn save_virtual_mod(
@@ -296,7 +395,7 @@ fn save_virtual_mod(
 impl ManagePageView {
     pub(super) fn toggle_mod_enabled(&mut self, asset: ManageAssetEntry, cx: &mut Context<Self>) {
         let state = cx.global::<ManagePageState>();
-        let Some(version) = self.selected_version(state).cloned() else {
+        let Some(version) = state.selected().cloned() else {
             return;
         };
         let Some(enabled) = asset.enabled else {
@@ -338,7 +437,7 @@ impl ManagePageView {
         }
         let (version, selected_mod_type) = {
             let state = cx.global::<ManagePageState>();
-            let Some(version) = self.selected_version(state).cloned() else {
+            let Some(version) = state.selected().cloned() else {
                 return;
             };
             let asset_key = asset.key.clone();
@@ -376,7 +475,7 @@ impl ManagePageView {
         cx: &mut Context<Self>,
     ) {
         let state = cx.global::<ManagePageState>();
-        let Some(version) = self.selected_version(state).cloned() else {
+        let Some(version) = state.selected().cloned() else {
             return;
         };
         let Some(input) = create_text_input(
@@ -410,64 +509,163 @@ impl ManagePageView {
     }
 }
 
-pub(super) fn append_mod_asset_actions(
-    actions: Div,
+const MOD_MENU_WIDTH: f32 = 32.;
+
+fn current_mod_instance(path: &SharedString, cx: &App) -> bool {
+    let state = cx.global::<ManagePageState>();
+    state.tab == ManageTab::Mod
+        && state
+            .selected()
+            .is_some_and(|version| &version.path == path)
+}
+
+fn mod_toggle(
+    c: &ThemeColors,
+    id: String,
+    value: Option<bool>,
+    change: impl Fn(&mut App) + 'static,
+) -> Div {
+    h_stack()
+        .w(px(43.))
+        .flex_none()
+        .justify_end()
+        .items_center()
+        .children(
+            value.map(|enabled| ToggleSwitch::new(SharedString::from(id), c, enabled, change)),
+        )
+}
+
+fn mod_menu(
     colors: &ThemeColors,
+    id: String,
+    choices: Vec<DropdownOption>,
+    select: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> Dropdown {
+    Dropdown::with_trigger(
+        SharedString::from(id),
+        colors,
+        px(MOD_MENU_WIDTH),
+        px(30.),
+        t!("Library.more"),
+        choices,
+        usize::MAX,
+        true,
+        |c, width, height, open, _, label| {
+            Tooltip::new(label.clone())
+                .attach(
+                    center()
+                        .id("mod-more")
+                        .w(width)
+                        .h(height)
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .when(open, |button| button.bg(c.surface_hover))
+                        .hover(|button| button.bg(c.surface_hover))
+                        .child(themed_icon(
+                            lucide_gpui::icon!(ellipsis),
+                            17.,
+                            c.text_primary,
+                        )),
+                )
+                .into_any_element()
+        },
+        select,
+    )
+    .align_menu_end()
+    .flat_trigger()
+}
+
+fn mod_actions(toggle: Div, settings: Option<Stateful<Div>>, menu: Option<Dropdown>) -> Div {
+    h_stack()
+        .flex_none()
+        .items_center()
+        .gap(px(6.))
+        .child(toggle)
+        .child(div().w(px(32.)).flex_none().children(settings))
+        .child(div().w(px(MOD_MENU_WIDTH)).flex_none().children(menu))
+}
+
+fn native_mod_actions(
+    colors: &ThemeColors,
+    version: &ManagedVersionEntry,
     asset: &ManageAssetEntry,
-    action_key: &SharedString,
     cx: &mut Context<ManagePageView>,
 ) -> Div {
-    actions
-        .child(
-            compact_icon_button(
-                colors,
-                SharedString::from(format!("manage-mod-toggle-{}", asset.key)),
-                if asset.enabled.unwrap_or(true) {
-                    lucide_gpui::icon!(toggle_right)
+    let view = cx.entity().downgrade();
+    let key = asset.key.clone();
+    let path = version.path.clone();
+    let toggle = mod_toggle(
+        colors,
+        format!("mod-switch-{}", asset.key),
+        asset.enabled,
+        move |cx| {
+            if !current_mod_instance(&path, cx) {
+                return;
+            }
+            if let Some(asset) = resolve_asset_by_key(cx.global::<ManagePageState>(), &key) {
+                let _ = view.update(cx, |this, cx| this.toggle_mod_enabled(asset, cx));
+            }
+        },
+    );
+    let view = cx.entity().downgrade();
+    let key = asset.key.clone();
+    let path = version.path.clone();
+    let editable_type = !asset.folder_name.starts_with("levilamina:");
+    let mut options = vec![
+        t!("LauncherSettings.logs.open").into(),
+        t!("ManagePage.inject_delay").into(),
+    ];
+    if editable_type {
+        options.push(t!("Catalog.mod_type").into());
+    }
+    let settings = labelled_compact_icon_button(
+        colors,
+        SharedString::from(format!("mod-settings-{}", asset.key)),
+        lucide_gpui::icon!(sliders_horizontal),
+        if editable_type {
+            t!("Catalog.mod_type")
+        } else {
+            t!("ManagePage.inject_delay")
+        },
+    )
+    .on_click({
+        let view = view.clone();
+        let key = key.clone();
+        let path = path.clone();
+        move |_, window, cx| {
+            if !current_mod_instance(&path, cx) {
+                return;
+            }
+            let Some(asset) = resolve_asset_by_key(cx.global::<ManagePageState>(), &key) else {
+                return;
+            };
+            let _ = view.update(cx, |this, cx| {
+                if editable_type {
+                    this.open_mod_type_dialog(asset, window, cx);
                 } else {
-                    lucide_gpui::icon!(toggle_left)
-                },
-            )
-            .on_mouse_down(MouseButton::Left, {
-                let key = action_key.clone();
-                cx.listener(move |this, _, _, cx| {
-                    let asset = resolve_asset_by_key(cx.global::<ManagePageState>(), &key);
-                    if let Some(asset) = asset {
-                        this.toggle_mod_enabled(asset, cx);
-                    }
-                })
-            }),
-        )
-        .child(
-            compact_icon_button(
-                colors,
-                SharedString::from(format!("manage-mod-delay-{}", asset.key)),
-                lucide_gpui::icon!(clock_3),
-            )
-            .on_mouse_down(MouseButton::Left, {
-                let key = action_key.clone();
-                cx.listener(move |this, _, window, cx| {
-                    let asset = resolve_asset_by_key(cx.global::<ManagePageState>(), &key);
-                    if let Some(asset) = asset {
-                        this.open_mod_delay_prompt(asset, window, cx);
-                    }
-                })
-            }),
-        )
-        .child(
-            compact_icon_button(
-                colors,
-                SharedString::from(format!("manage-mod-settings-{}", asset.key)),
-                lucide_gpui::icon!(settings_2),
-            )
-            .on_mouse_down(MouseButton::Left, {
-                let key = action_key.clone();
-                cx.listener(move |this, _, window, cx| {
-                    let asset = resolve_asset_by_key(cx.global::<ManagePageState>(), &key);
-                    if let Some(asset) = asset {
-                        this.open_mod_type_dialog(asset, window, cx);
-                    }
-                })
-            }),
-        )
+                    this.open_mod_delay_prompt(asset, window, cx);
+                }
+            });
+        }
+    });
+    let menu = mod_menu(
+        colors,
+        format!("mod-actions-{}", asset.key),
+        options,
+        move |index, window, cx| {
+            if !current_mod_instance(&path, cx) {
+                return;
+            }
+            let Some(asset) = resolve_asset_by_key(cx.global::<ManagePageState>(), &key) else {
+                return;
+            };
+            let _ = view.update(cx, |this, cx| match index {
+                0 => this.open_asset_folder(asset.open_path, cx),
+                1 => this.open_mod_delay_prompt(asset, window, cx),
+                2 if editable_type => this.open_mod_type_dialog(asset, window, cx),
+                _ => {}
+            });
+        },
+    );
+    mod_actions(toggle, Some(settings), Some(menu))
 }

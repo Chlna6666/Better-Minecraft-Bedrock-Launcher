@@ -1,6 +1,6 @@
 use super::render_support::{
     panic_payload_message, io_error, memory_budget_bytes, staging_pool_bytes,
-    tile_cache_memory_limit,
+    session_tile_capacity,
 };
 use super::model::*;
 use super::prelude::*;
@@ -47,7 +47,8 @@ pub(super) fn render_session_config(
         cache_identity.world_id,
         cache_identity.world_signature,
     );
-    config.tile_cache_memory_limit = tile_cache_memory_limit(RenderCpuBudget::default());
+    config.tile_cache_memory_limit =
+        session_tile_capacity(super::tile_render_composite::web_relief_render_layout());
     config.region_bake_cache_memory_limit = RENDER_REGION_CACHE_ENTRIES;
     config.renderer_version = RENDERER_CACHE_VERSION;
     config.palette_version = DEFAULT_PALETTE_VERSION;
@@ -178,36 +179,6 @@ pub(super) struct TileBatchRequest {
     pub(super) tile_cache_validation_seed: u64,
     pub(super) quick_reveal: bool,
     pub(super) render_cancel: RenderCancelFlag,
-}
-
-#[derive(Clone)]
-pub(super) struct ChunkPatchRenderRequest {
-    pub(super) render_session: Arc<MapRenderSession>,
-    pub(super) mode: RenderMode,
-    pub(super) layout: RenderLayout,
-    pub(super) tile_coord: (i32, i32),
-    pub(super) chunks: Vec<ChunkPos>,
-    pub(super) base_tile: ViewerTile,
-    pub(super) cpu_budget: RenderCpuBudget,
-    pub(super) render_backend: RenderBackend,
-    pub(super) render_gpu_backend: RenderGpuBackend,
-    pub(super) render_cancel: RenderCancelFlag,
-}
-
-#[derive(Clone)]
-pub(super) struct ChunkPatchRefreshPlan {
-    pub(super) coord: (i32, i32),
-    pub(super) chunks: Vec<ChunkPos>,
-    pub(super) base_tile: ViewerTile,
-}
-
-#[derive(Clone)]
-pub(super) struct ChunkPatchRenderResult {
-    pub(super) coord: (i32, i32),
-    pub(super) tile: ViewerTile,
-    pub(super) refreshed_chunks: Vec<ChunkPos>,
-    pub(super) diagnostics: RenderDiagnostics,
-    pub(super) stats: RenderPipelineStats,
 }
 
 pub(super) struct ViewportCompositeRequest {

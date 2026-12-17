@@ -261,7 +261,7 @@ impl RenderOnce for ContextMenu {
             })
             .bg(Hsla {
                 a: 0.96,
-                ..colors.settings_panel_bg
+                ..colors.paper
             })
             .shadow(vec![BoxShadow {
                 color: Hsla {

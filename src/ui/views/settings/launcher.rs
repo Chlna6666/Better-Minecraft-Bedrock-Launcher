@@ -1,21 +1,19 @@
 use crate::i18n::Locale;
-use crate::ui::components::toggle_switch::ToggleSwitch;
-use crate::ui::components::{dropdown::Dropdown, dropdown::DropdownOption};
+use crate::ui::components::dropdown::DropdownOption;
+use crate::ui::components::{button::command, modal, scroll::ScrollableElement as _};
 use crate::ui::state::i18n::{I18n, LanguageController, LanguagePreference, LanguageRequest};
 use crate::ui::theme::ThemeColors;
-use crate::ui::views::settings::state::SettingsPageState;
+use crate::ui::views::settings::state::{LauncherPanel, SettingsPageState};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
+use std::rc::Rc;
 use tracing::warn;
 
-use super::common::{
-    action_button, card, card_header, sub_row,
-    snapshot_from_state, spawn_persist_settings,
-};
-use super::rows::{setting_dropdown_row, setting_toggle_row, tab_title};
+use super::common::{snapshot_from_state, spawn_persist_settings};
+use super::rows::{setting_dropdown_row, setting_select, setting_toggle_row};
 use crate::ui::components::toast::{self, ToastKind};
 
-mod connectivity;
+pub(super) mod connectivity;
 mod download;
 pub(super) mod logs;
 
@@ -24,81 +22,258 @@ pub(super) fn render_launcher_tab(
     i18n: &I18n,
     state: &SettingsPageState,
 ) -> Div {
+    use super::overview::{group, group_stack, surface};
     let section = t!("Settings.tabs.launcher");
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(tab_title(colors, section.clone()))
-        .child(language_row(colors, i18n, state))
-        .child(render_engine_row(colors, i18n, state))
-        .child(gpu_adapter_row(colors, i18n, state))
-        .child(frame_rate_row(colors, state))
-        .child(setting_toggle_row(
-            colors,
-            section.clone(),
-            t!("LauncherSettings.debug"),
-            t!("LauncherSettings.debug_desc"),
-            state.debug,
-            "settings-launcher-debug",
-            |settings| settings.debug = !settings.debug,
+    group_stack()
+        .child(group(
+            t!("SettingsOverview.general"),
+            surface(colors)
+                .child(language_row(colors, i18n, state))
+                .child(render_engine_row(colors, i18n, state))
+                .child(gpu_adapter_row(colors, i18n, state))
+                .child(frame_rate_row(colors, state)),
         ))
-        .child(setting_toggle_row(
-            colors,
-            section.clone(),
-            t!("LauncherSettings.gpui_trace"),
-            t!("LauncherSettings.gpui_trace_desc"),
-            state.gpui_trace,
-            "settings-launcher-gpui-trace",
-            |settings| settings.gpui_trace = !settings.gpui_trace,
+        .child(group(
+            t!("SettingsOverview.update_download"),
+            surface(colors)
+                .child(
+                    setting_toggle_row(
+                        colors,
+                        section.clone(),
+                        t!("LauncherSettings.auto_check_updates"),
+                        t!("LauncherSettings.auto_check_updates_desc"),
+                        state.auto_check_updates,
+                        "settings-launcher-autoupdate",
+                        |settings| settings.auto_check_updates = !settings.auto_check_updates,
+                    )
+                    .border_t(px(0.)),
+                )
+                .child(
+                    launcher_setting(colors, t!("LauncherSettings.update_channel"))
+                        .child(update_channel_dropdown(colors, i18n, state)),
+                )
+                .child(connectivity::row(
+                    colors,
+                    i18n,
+                    state.launcher_connectivity_running,
+                ))
+                .child(
+                    launcher_setting(colors, t!("Settings.transfer")).child(
+                        command(colors, "settings-open-network", false)
+                            .child(t!("SettingsOverview.configure"))
+                            .on_click(|event, _, cx| {
+                                if event.standard_click() {
+                                    open_panel(LauncherPanel::Downloads, cx);
+                                }
+                            }),
+                    ),
+                ),
         ))
-        .child(setting_toggle_row(
-            colors,
-            section.clone(),
-            t!("LauncherSettings.stats_upload"),
-            t!("LauncherSettings.stats_upload_desc"),
-            state.stats_upload,
-            "settings-launcher-stats",
-            |settings| settings.stats_upload = !settings.stats_upload,
+        .child(group(
+            t!("SettingsOverview.developer"),
+            surface(colors)
+                .child(
+                    launcher_setting(colors, t!("LauncherSettings.logs.title"))
+                        .border_t(px(0.))
+                        .child(
+                            command(colors, "settings-open-logs", false)
+                                .child(t!("SettingsOverview.view"))
+                                .on_click(|event, _, cx| {
+                                    if event.standard_click() {
+                                        open_panel(LauncherPanel::Logs, cx);
+                                    }
+                                }),
+                        ),
+                )
+                .child(setting_toggle_row(
+                    colors,
+                    section.clone(),
+                    t!("LauncherSettings.debug"),
+                    t!("LauncherSettings.debug_desc"),
+                    state.debug,
+                    "settings-launcher-debug",
+                    |s| s.debug = !s.debug,
+                ))
+                .child(setting_toggle_row(
+                    colors,
+                    section.clone(),
+                    t!("LauncherSettings.gpui_trace"),
+                    t!("LauncherSettings.gpui_trace_desc"),
+                    state.gpui_trace,
+                    "settings-launcher-gpui-trace",
+                    |s| s.gpui_trace = !s.gpui_trace,
+                ))
+                .child(
+                    super::rows::form_row(colors)
+                        .id("settings-launcher-stats")
+                        .child(super::common::card_text(
+                            colors,
+                            t!("LauncherSettings.stats_upload"),
+                            t!("LauncherSettings.stats_upload_desc"),
+                        ))
+                        .child(crate::ui::components::toggle_switch::ToggleSwitch::new(
+                            "settings-launcher-stats-toggle",
+                            colors,
+                            state.stats_upload,
+                            toggle_usage_stats,
+                        )),
+                )
+                .child(setting_toggle_row(
+                    colors,
+                    section.clone(),
+                    t!("LauncherSettings.error_report_sentry"),
+                    t!("LauncherSettings.error_report_sentry_desc"),
+                    state.error_report_sentry_enabled,
+                    "settings-launcher-error-report-sentry",
+                    |s| s.error_report_sentry_enabled = !s.error_report_sentry_enabled,
+                ))
+                .child(setting_toggle_row(
+                    colors,
+                    section,
+                    t!("LauncherSettings.error_report_sentry_auto"),
+                    t!("LauncherSettings.error_report_sentry_auto_desc"),
+                    state.error_report_sentry_auto,
+                    "settings-launcher-error-report-sentry-auto",
+                    |s| s.error_report_sentry_auto = !s.error_report_sentry_auto,
+                ))
+                .child(sentry_test_row(colors, i18n, state)),
         ))
-        .child(setting_toggle_row(
-            colors,
-            section.clone(),
-            t!("LauncherSettings.error_report_sentry"),
-            t!("LauncherSettings.error_report_sentry_desc"),
-            state.error_report_sentry_enabled,
-            "settings-launcher-error-report-sentry",
-            |settings| settings.error_report_sentry_enabled = !settings.error_report_sentry_enabled,
-        ))
-        .child(setting_toggle_row(
-            colors,
-            section.clone(),
-            t!("LauncherSettings.error_report_sentry_auto"),
-            t!("LauncherSettings.error_report_sentry_auto_desc"),
-            state.error_report_sentry_auto,
-            "settings-launcher-error-report-sentry-auto",
-            |settings| settings.error_report_sentry_auto = !settings.error_report_sentry_auto,
-        ))
-        .child(sentry_test_row(colors, i18n, state))
-        .child(logs::render(colors, i18n, state))
-        .child(connectivity::row(
-            colors,
-            i18n,
-            state.launcher_connectivity_running,
-        ))
-        .child(auto_update_group(colors, i18n, state))
-        .child(download::render_download_settings(colors, i18n, state))
 }
 
-pub(super) fn render_connectivity_modal(
+/// Both entry points edit one opt-in. Keep it out of general settings snapshots:
+/// a slower save from a different control must never re-enable telemetry.
+pub(crate) fn toggle_usage_stats(cx: &mut App) {
+    let (requested, busy) = cx.update_global(|state: &mut SettingsPageState, _| {
+        state.stats_upload = !state.stats_upload;
+        let busy = std::mem::replace(&mut state.stats_saving, true);
+        (state.stats_upload, busy)
+    });
+    if busy {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let mut requested = requested;
+        loop {
+            let result = crate::tasks::runtime::blocking::run_io(move || {
+                crate::config::settings::persist_stats_upload(requested)
+            })
+            .await;
+            let saved = matches!(&result, Ok(Ok(())));
+            if !saved {
+                warn!(?result, "could not save usage statistics preference");
+            }
+            let Ok(next) = cx.update(|cx| {
+                let (next, failed) = cx.update_global(|state: &mut SettingsPageState, _| {
+                    // Only one write runs at once. If the user changed their mind,
+                    // save the latest value, or stop if the old value is still on disk.
+                    if saved && state.stats_upload != requested {
+                        return (Some(state.stats_upload), false);
+                    }
+                    state.stats_saving = false;
+                    let failed = !saved && state.stats_upload == requested;
+                    if failed {
+                        state.stats_upload = !requested;
+                    }
+                    (None, failed)
+                });
+                if failed {
+                    toast::error(cx, t!("Settings.save_failed"));
+                    cx.refresh_windows();
+                }
+                next
+            }) else {
+                break;
+            };
+            let Some(next) = next else { break };
+            requested = next;
+        }
+    })
+    .detach();
+}
+
+fn launcher_setting(c: &ThemeColors, label: SharedString) -> Div {
+    super::rows::form_row(c).child(div().flex_1().min_w(px(0.)).child(label))
+}
+
+pub(super) fn open_panel(panel: LauncherPanel, cx: &mut App) {
+    cx.update_global(|s: &mut SettingsPageState, _| s.launcher_panel = Some(panel));
+    if panel == LauncherPanel::Logs {
+        logs::refresh_log_stats(cx);
+    }
+}
+
+pub(super) fn render_launcher_overlay(
     colors: &ThemeColors,
     window_width: Pixels,
     window_height: Pixels,
     i18n: &I18n,
     state: &SettingsPageState,
 ) -> Option<AnyElement> {
-    connectivity::render_connectivity_modal(colors, i18n, state, window_width, window_height)
+    if let Some(connectivity) =
+        connectivity::render_connectivity_modal(colors, i18n, state, window_width, window_height)
+    {
+        return Some(connectivity);
+    }
+    let panel = state.launcher_panel?;
+    if panel == LauncherPanel::Logs {
+        return Some(logs::sheet(colors, colors.backdrop, state, false, close_panel));
+    }
+    let handle = modal::DismissHandle::default();
+    let actions = colors.system_actions();
+    let (title, body, footer) = match panel {
+        LauncherPanel::Downloads => {
+            let close = handle.clone();
+            (
+                t!("Settings.transfer"),
+                download::render_download_settings(colors, i18n, state).into_any_element(),
+                crate::ui::components::dialog::actions(
+                    colors,
+                    Empty,
+                    command(&actions, "launcher-panel-done", true)
+                        .h(px(34.))
+                        .child(t!("common.close"))
+                        .on_click(move |_, _, cx| close.dismiss(cx)),
+                ),
+            )
+        }
+        LauncherPanel::Logs => unreachable!(),
+    };
+    let close = handle.clone();
+    let content = v_stack()
+        .size_full()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .rounded_l(px(22.))
+        .bg(colors.paper)
+        .text_color(colors.text_primary)
+        .overflow_hidden()
+        .child(
+            crate::ui::components::dialog::title_bar(colors, title, move |cx| close.dismiss(cx))
+                .h(px(72.)),
+        )
+        .child(
+            div()
+                .id(("launcher-tool-sheet-scroll", panel as usize))
+                .flex_1()
+                .min_h(px(0.))
+                .px(px(24.))
+                .pb(px(18.))
+                .overflow_y_scrollbar()
+                .child(body),
+        )
+        .child(footer);
+    Some(modal::dismissible_layer(
+        content,
+        colors.backdrop,
+        Rc::new(close_panel),
+        modal::DismissOptions::default()
+            .right_sheet(px(530.))
+            .with_handle(handle),
+    ))
+}
+
+fn close_panel(cx: &mut App) {
+    cx.update_global(|s: &mut SettingsPageState, _| s.launcher_panel = None);
 }
 
 fn frame_rate_row(colors: &ThemeColors, state: &SettingsPageState) -> impl IntoElement {
@@ -114,15 +289,17 @@ fn frame_rate_row(colors: &ThemeColors, state: &SettingsPageState) -> impl IntoE
     ];
     let selected_index = values
         .iter()
-        .position(|v| v.as_ref() == crate::frame_rate::normalized_mode(state.frame_rate_mode.as_ref()))
+        .position(|v| {
+            v.as_ref() == crate::frame_rate::normalized_mode(state.frame_rate_mode.as_ref())
+        })
         .unwrap_or(0);
     let options = labels
         .iter()
         .cloned()
         .map(crate::ui::components::dropdown::DropdownOption::from)
         .collect::<Vec<_>>();
-    let dropdown = crate::ui::components::dropdown::Dropdown::new(
-        SharedString::from("settings-launcher-fps-mode-dropdown"),
+    let dropdown = setting_select(
+        "settings-launcher-fps-mode-dropdown",
         colors,
         px(180.),
         labels[selected_index].clone(),
@@ -141,14 +318,16 @@ fn frame_rate_row(colors: &ThemeColors, state: &SettingsPageState) -> impl IntoE
             super::common::spawn_persist_settings(snapshot, None, cx);
         },
     );
-    super::common::card(colors, "settings-launcher-fps")
+    v_stack()
         .child(
-            super::common::card_header(
-                colors,
-                t!("LauncherSettings.fps.title"),
-                t!("LauncherSettings.fps.description"),
-            )
-            .child(dropdown),
+            super::rows::form_row(colors)
+                .id("settings-launcher-fps")
+                .child(super::common::card_text(
+                    colors,
+                    t!("LauncherSettings.fps.title"),
+                    t!("LauncherSettings.fps.restart_hint"),
+                ))
+                .child(dropdown),
         )
         .when(state.frame_rate_mode.as_ref() == "custom", |this| {
             this.child(super::common::sub_numeric_row(
@@ -158,14 +337,6 @@ fn frame_rate_row(colors: &ThemeColors, state: &SettingsPageState) -> impl IntoE
                 "120",
             ))
         })
-        .child(
-            div()
-                .px(px(14.))
-                .pb(px(10.))
-                .text_size(px(11.))
-                .text_color(colors.text_secondary)
-                .child(t!("LauncherSettings.fps.restart_hint")),
-        )
 }
 
 fn sentry_test_row(
@@ -175,33 +346,21 @@ fn sentry_test_row(
 ) -> impl IntoElement {
     let enabled = state.error_report_sentry_enabled;
 
-    card(colors, "settings-launcher-error-report-sentry-test")
-        .px(px(16.))
-        .py(px(16.))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(22.))
-        .child(super::common::card_text(
-            colors,
-            t!("LauncherSettings.error_report_sentry_test"),
-            t!("LauncherSettings.error_report_sentry_test_desc"),
-        ))
-        .child(
-            action_button(
-                colors,
-                t!("LauncherSettings.error_report_sentry_test_send"),
-                enabled,
-            )
-            .on_mouse_down(MouseButton::Left, move |_event, _window, cx| {
+    launcher_setting(colors, t!("LauncherSettings.error_report_sentry_test")).child(
+        command(colors, "settings-launcher-error-report-sentry-test", false)
+            .opacity(if enabled { 1. } else { 0.55 })
+            .child(t!("LauncherSettings.error_report_sentry_test_send"))
+            .on_click(move |event, _, cx| {
+                if !event.standard_click() {
+                    return;
+                }
                 if !enabled {
                     toast::error(cx, t!("Diagnostics.toast.sentry_unconfigured"));
                     return;
                 }
-
                 spawn_sentry_test_log(cx);
             }),
-        )
+    )
 }
 
 fn spawn_sentry_test_log(cx: &mut App) {
@@ -237,13 +396,49 @@ fn spawn_sentry_test_log(cx: &mut App) {
     .detach();
 }
 
-fn resolve_locale_for_code(code: &str) -> Locale {
-    if code.trim().eq_ignore_ascii_case("auto") {
-        let system_language = crate::utils::system_info::system_language();
-        Locale::from_code(&system_language).unwrap_or(Locale::EnUs)
-    } else {
-        Locale::from_code(code).unwrap_or(Locale::EnUs)
+fn language_preference(code: &str) -> Option<LanguagePreference> {
+    let code = code.trim();
+    if code.eq_ignore_ascii_case("auto") || code.eq_ignore_ascii_case("system") {
+        return Some(LanguagePreference::Auto);
     }
+    Locale::all()
+        .iter()
+        .copied()
+        .find(|locale| locale.code().eq_ignore_ascii_case(code))
+        .map(LanguagePreference::Explicit)
+}
+
+/// User's current preference (including an in-flight save), not the effective UI locale.
+pub(crate) fn onboarding_language_code(cx: &App) -> &'static str {
+    match cx
+        .try_global::<SettingsPageState>()
+        .and_then(|state| language_preference(state.language.as_ref()))
+    {
+        Some(LanguagePreference::Explicit(locale)) => locale.code(),
+        _ => "system",
+    }
+}
+
+/// Apply the language now and enqueue persistence through the same controller as Settings.
+/// A false return means an unsupported code; persistence errors are handled by the controller.
+pub(crate) fn apply_onboarding_language(code: &str, cx: &mut App) -> bool {
+    let Some(preference) = language_preference(code) else {
+        return false;
+    };
+    let locale = match preference {
+        LanguagePreference::Auto => {
+            let system = crate::utils::system_info::system_language();
+            Locale::from_code(&system).unwrap_or(Locale::EnUs)
+        }
+        LanguagePreference::Explicit(locale) => locale,
+    };
+    if cx.global::<SettingsPageState>().language.as_ref() != preference.code() {
+        cx.update_global(|settings: &mut SettingsPageState, _| {
+            settings.language = preference.code().into();
+        });
+    }
+    submit_language(LanguageRequest { preference, locale }, cx);
+    true
 }
 
 fn submit_language(request: LanguageRequest, cx: &mut App) {
@@ -345,11 +540,7 @@ fn submit_language(request: LanguageRequest, cx: &mut App) {
     .detach();
 }
 
-fn language_row(
-    colors: &ThemeColors,
-    i18n: &I18n,
-    state: &SettingsPageState,
-) -> impl IntoElement {
+fn language_row(colors: &ThemeColors, i18n: &I18n, state: &SettingsPageState) -> impl IntoElement {
     fn language_label(_i18n: &I18n, code: &str) -> SharedString {
         let code = code.trim();
         if code.eq_ignore_ascii_case("auto") {
@@ -397,35 +588,18 @@ fn language_row(
         t!("LauncherSettings.language"),
         t!("LauncherSettings.language_desc"),
         "settings-language",
-        px(180.),
+        px(160.),
         display,
         options,
         selected_index,
         true,
         move |index, _window, cx| {
-            let new_code = codes
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| SharedString::from("auto"))
-                .to_string();
-            let resolved = resolve_locale_for_code(&new_code);
-            let preference = if new_code.eq_ignore_ascii_case("auto") {
-                LanguagePreference::Auto
-            } else {
-                LanguagePreference::Explicit(resolved)
-            };
-            cx.update_global(|settings: &mut SettingsPageState, _cx| {
-                settings.language = SharedString::from(new_code.clone());
-            });
-            submit_language(
-                LanguageRequest {
-                    preference,
-                    locale: resolved,
-                },
-                cx,
-            );
+            if let Some(code) = codes.get(index) {
+                apply_onboarding_language(code.as_ref(), cx);
+            }
         },
     )
+    .border_t(px(0.))
 }
 
 fn render_engine_label(_i18n: &I18n, renderer_backend: &SharedString) -> SharedString {
@@ -484,7 +658,7 @@ fn render_engine_row(
         t!("LauncherSettings.render_engine"),
         t!("LauncherSettings.render_engine_desc"),
         "settings-render-engine",
-        px(180.),
+        px(150.),
         display,
         options,
         selected_index,
@@ -611,10 +785,10 @@ fn update_channel_dropdown(
         (t!("LauncherSettings.update_channel.stable"), 0usize)
     };
 
-    Dropdown::new(
-        SharedString::from("settings-update-channel-dropdown"),
+    setting_select(
+        "settings-update-channel-dropdown",
         colors,
-        px(180.),
+        px(146.),
         label,
         options,
         selected_index,
@@ -628,38 +802,4 @@ fn update_channel_dropdown(
             spawn_persist_settings(snapshot, None, cx);
         },
     )
-}
-
-fn auto_update_group(
-    colors: &ThemeColors,
-    i18n: &I18n,
-    state: &SettingsPageState,
-) -> impl IntoElement {
-    card(colors, "settings-launcher-auto-update")
-        .child(
-            card_header(
-                colors,
-                t!("LauncherSettings.auto_check_updates"),
-                t!("LauncherSettings.auto_check_updates_desc"),
-            )
-            .child(ToggleSwitch::new(
-                SharedString::from("settings-launcher-autoupdate-toggle"),
-                colors,
-                state.auto_check_updates,
-                move |cx| {
-                    let snapshot = cx.update_global(|settings: &mut SettingsPageState, _cx| {
-                        settings.auto_check_updates = !settings.auto_check_updates;
-                        snapshot_from_state(settings)
-                    });
-                    spawn_persist_settings(snapshot, None, cx);
-                },
-            )),
-        )
-        .when(state.auto_check_updates, |this| {
-            this.child(sub_row(
-                colors,
-                t!("LauncherSettings.update_channel"),
-                update_channel_dropdown(colors, i18n, state),
-            ))
-        })
 }

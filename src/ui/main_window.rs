@@ -1,6 +1,6 @@
-use crate::tasks::TaskStage;
 use crate::core::minecraft::remote_versions;
 use crate::plugins::events::InjectionSlot;
+use crate::tasks::TaskStage;
 use crate::ui::components::color_picker::normalize_hex_color;
 use crate::ui::components::input::{InputEvent, InputState};
 use crate::ui::components::scroll::ScrollableElement as _;
@@ -11,9 +11,7 @@ use crate::ui::state::i18n::I18n;
 use crate::ui::state::launcher::LauncherState;
 use crate::ui::state::theme::ThemeState;
 use crate::ui::state::update::UpdateState;
-use crate::ui::theme::{DarkColors, LightColors, lerp_theme_colors};
 use crate::utils::updater::ReleaseSummary;
-use gpui::AnimationExt as _;
 use gpui::*;
 use std::any::type_name;
 use std::path::PathBuf;
@@ -33,6 +31,7 @@ mod page_loading;
 mod page_overlay;
 mod page_registry;
 mod route_effects;
+pub(crate) mod startup_entrance;
 mod support;
 mod update_flow;
 
@@ -40,9 +39,18 @@ use background_support::*;
 use support::*;
 
 pub(crate) use background::startup_trace_elapsed_ms;
-pub(crate) use chrome::AppChromeState;
+pub(crate) use chrome_view::notifications::notification_preview;
+pub(crate) use chrome::{
+    AppChromeState, finish_instance_switch, launch_current_instance, replay_startup_preview,
+    show_add_instance,
+    show_instance_actions, show_instance_cover_for, show_instance_icon, show_instance_icon_for, show_launcher,
+};
+pub(crate) fn show_tasks(cx: &mut gpui::App) {
+    crate::ui::navigation::set_route(cx, AppRoute::Tasks);
+}
 
-pub(crate) const MAIN_WINDOW_INITIAL_SIZE: Size<Pixels> = size(px(972.), px(600.));
+pub(crate) const MAIN_WINDOW_INITIAL_SIZE: Size<Pixels> = size(px(1069.), px(660.));
+pub(crate) const MAIN_WINDOW_MIN_SIZE: Size<Pixels> = size(px(760.), px(600.));
 
 const STARTUP_ROUTE_BOOTSTRAP_DELAY: Duration = Duration::from_millis(80);
 const STARTUP_UPDATE_CHECK_DELAY: Duration = Duration::from_millis(900);
@@ -79,21 +87,6 @@ pub(crate) fn preload_background_image(
         .unwrap_or(0)
 }
 
-fn route_enter_animation_key(route: &RouteTarget) -> SharedString {
-    match route {
-        RouteTarget::Builtin(builtin) => SharedString::from(match builtin {
-            AppRoute::Home => "main-route-page-enter:/",
-            AppRoute::Download => "main-route-page-enter:/download",
-            AppRoute::Manage => "main-route-page-enter:/list",
-            AppRoute::Tasks => "main-route-page-enter:/tasks",
-            AppRoute::Settings => "main-route-page-enter:/settings",
-        }),
-        RouteTarget::Plugin { .. } | RouteTarget::Tool { .. } | RouteTarget::Tools => {
-            SharedString::from(format!("main-route-page-enter:{}", route.pathname()))
-        }
-    }
-}
-
 fn route_transition_direction(from_index: Option<usize>, to_index: usize) -> f32 {
     match from_index {
         Some(from_index) if to_index > from_index => 1.0,
@@ -102,50 +95,67 @@ fn route_transition_direction(from_index: Option<usize>, to_index: usize) -> f32
     }
 }
 
-fn route_page_enter_motion(direction: f32) -> Animation {
-    Animation::from_spec(
-        AnimationSpec::new(if direction == 0.0 {
-            Duration::ZERO
-        } else {
-            Duration::from_millis(220)
-        })
-        .fill_mode(FillMode::Both)
-        .ease(Easing::OutCubic),
-    )
-    .with_property(AnimationProperty::clipped_translation_opacity(
-        point(px(18.0 * direction), px(0.0)),
-        Point::default(),
-        if direction == 0.0 { 1.0 } else { 0.94 },
-        1.0,
-    ))
+const ROUTE_ENTRANCE_DURATION: Duration = Duration::from_millis(240);
+
+#[derive(Default)]
+struct RouteEntrance {
+    observed: Option<Instant>,
+    generation: usize,
+    flight: Option<(Instant, Pixels)>,
 }
 
-fn render_route_page_transition(
-    page: AnyElement,
-    route: &RouteTarget,
-    transition_direction: f32,
-    transition_active: bool,
-) -> AnyElement {
-    let page = div().size_full().child(page);
-    let direction = if transition_active && !crate::core::ui_prefs::reduced_motion() {
-        transition_direction
-    } else {
-        0.0
-    };
-    // Keep this ancestor identity after completion: removing it rebuilds descendant animation
-    // and image states. AnimationElement releases its composite binding when its track finishes.
-    let animated_page = page
-        .with_visual_animation(
-            route_enter_animation_key(route),
-            route_page_enter_motion(direction),
-        )
-        .expect("route page uses one retained subtree translation/opacity track");
+impl RouteEntrance {
+    fn update(
+        &mut self,
+        changed: Option<Instant>,
+        now: Instant,
+        direction: f32,
+        enabled: bool,
+    ) {
+        if !enabled {
+            self.observed = changed;
+            self.flight = None;
+            return;
+        }
+        if self.observed == changed {
+            return;
+        }
+        self.observed = changed;
+        if changed.is_none() {
+            return;
+        }
+        // Let the renderer keep sampling the same track on interruption. A new
+        // page is interactive immediately and inherits the in-flight transform.
+        if self.flight.is_some_and(|(started, _)| {
+            now.saturating_duration_since(started) < ROUTE_ENTRANCE_DURATION
+        }) {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        // Registered routes may share one slot, so zero still gets an entrance.
+        self.flight = Some((now, px(7. * if direction == 0. { 1. } else { direction })));
+    }
+}
 
+fn render_route_page_transition(page: AnyElement, entrance: &RouteEntrance) -> AnyElement {
+    let (animation, offset, alpha) = entrance.flight.map_or_else(
+        || (crate::ui::animation::settled_animation(), px(0.), 1.),
+        |(_, offset)| (crate::ui::animation::ease_out_cubic_motion(ROUTE_ENTRANCE_DURATION), offset, 0.62),
+    );
+    // Keep layout, hitboxes and chrome fixed. Capture the clipped page once so
+    // text, SVGs and scroll masks all move with one subpixel presentation sample.
     div()
-        .absolute()
-        .inset_0()
-        .size_full()
-        .child(animated_page)
+        .absolute().inset_0().size_full().overflow_hidden()
+        .child(
+            div().size_full().child(page)
+                .with_visual_animation(
+                    ("main-route-entrance", entrance.generation),
+                    animation.with_property(AnimationProperty::clipped_translation_opacity(
+                        point(offset, px(0.)), Point::default(), alpha, 1.,
+                    )),
+                )
+                .expect("route entrance is presentation-only"),
+        )
         .into_any_element()
 }
 
@@ -198,14 +208,6 @@ struct MainWindowRenderModel {
     toast_visible: bool,
     toast_breadcrumb_visible: bool,
     route_transition_direction: f32,
-    route_transition_active: bool,
-}
-
-#[derive(Clone, Copy)]
-struct ThemeColorCache {
-    factor: f32,
-    accent: Option<Hsla>,
-    colors: crate::ui::theme::ThemeColors,
 }
 
 pub struct MainWindowView {
@@ -216,6 +218,7 @@ pub struct MainWindowView {
     download_overlay_view: Entity<page_overlay::PageOverlayView>,
     chrome_view: Option<Entity<chrome_view::AppChromeView>>,
     // 页面视图懒加载：首次进入路由时才创建，离开时可按需释放
+    account_page_view: Option<Entity<chrome::auth::AccountPage>>,
     home_page_view: Option<Entity<crate::ui::views::home::HomePageView>>,
     download_page_view: Option<Entity<crate::ui::views::download::DownloadPageView>>,
     manage_page_view: Option<Entity<crate::ui::views::manage::ManagePageView>>,
@@ -252,11 +255,13 @@ pub struct MainWindowView {
     // route. Page implementations do not need cache hooks or special navigation code.
     recent_page_target: Option<RouteTarget>,
     route_transition_started_at: Option<Instant>,
+    route_entrance: RouteEntrance,
+    startup_entrance: startup_entrance::Entrance,
+    startup_frame: startup_entrance::Frame,
     runtime_font_logged: bool,
     startup_route_bootstrapped: bool,
     startup_deferred_ready: bool,
     was_window_minimized: bool,
-    theme_color_cache: Option<ThemeColorCache>,
     last_diagnostics_render_signature: (Option<String>, Option<String>, bool, bool),
     diagnostics_visible: bool,
     agreement_render_state: Arc<AgreementRenderState>,
@@ -453,41 +458,6 @@ impl MainWindowView {
         crate::utils::memory::spawn_working_set_trim_task("window_minimized");
     }
 
-    fn theme_colors_for_render(
-        &mut self,
-        now: Instant,
-        cx: &App,
-    ) -> (f32, Option<Hsla>, crate::ui::theme::ThemeColors, bool) {
-        let (theme_k, theme_accent, theme_animating) = {
-            let theme = cx.global::<ThemeState>();
-            (theme.factor(now), theme.accent, theme.is_animating(now))
-        };
-
-        if !theme_animating
-            && let Some(cache) = self.theme_color_cache
-            && same_theme_factor(cache.factor, theme_k)
-            && same_optional_hsla(cache.accent, theme_accent)
-        {
-            return (theme_k, theme_accent, cache.colors, false);
-        }
-
-        let theme_colors = lerp_theme_colors(
-            &LightColors::theme(),
-            &DarkColors::theme(),
-            theme_k,
-            theme_accent,
-        );
-        if !theme_animating {
-            self.theme_color_cache = Some(ThemeColorCache {
-                factor: theme_k,
-                accent: theme_accent,
-                colors: theme_colors,
-            });
-        }
-
-        (theme_k, theme_accent, theme_colors, theme_animating)
-    }
-
     fn build_render_model(
         &mut self,
         now: Instant,
@@ -501,8 +471,10 @@ impl MainWindowView {
         };
         let debug_enabled = cx.global::<DebugState>().enabled;
         let update_render_state = self.read_update_render_state(now, debug_enabled, cx);
-        let (theme_k, theme_accent, theme_colors, theme_animating) =
-            self.theme_colors_for_render(now, cx);
+        let theme = cx.global::<ThemeState>();
+        let (theme_k, theme_accent) = (theme.factor(now), theme.accent);
+        let theme_colors = theme.colors(now);
+        let theme_animating = theme.is_animating(now);
         let window_bounds = window.bounds();
         let window_width = window_bounds.size.width;
         let window_height = window_bounds.size.height;
@@ -535,11 +507,6 @@ impl MainWindowView {
                 .map(|previous| previous.visual_index(cx)),
             route.visual_index(cx),
         );
-        // Stop declaring entrance motion after its completion; keep the ancestor element itself
-        // stable so nested animations and image leases survive this update.
-        let route_transition_active = self.route_transition_started_at.is_some_and(|started| {
-            now.saturating_duration_since(started) < Duration::from_millis(260)
-        });
         MainWindowRenderModel {
             now,
             route,
@@ -564,15 +531,12 @@ impl MainWindowView {
             toast_visible,
             toast_breadcrumb_visible,
             route_transition_direction,
-            route_transition_active,
         }
     }
 
     fn render_active_page(
         &self,
         route: &RouteTarget,
-        transition_direction: f32,
-        transition_active: bool,
     ) -> AnyElement {
         let page = match route {
             RouteTarget::Builtin(AppRoute::Home) => {
@@ -593,13 +557,18 @@ impl MainWindowView {
                 AppRoute::Settings.pathname(),
                 self.settings_page_view.clone(),
             ),
-            RouteTarget::Plugin { .. } | RouteTarget::Tool { .. } | RouteTarget::Tools => {
+            RouteTarget::Builtin(AppRoute::Account) => optional_page_view_element(
+                AppRoute::Account.pathname(), self.account_page_view.clone(),
+            ),
+            RouteTarget::Tools => crate::ui::views::tools::ToolsPage.into_any_element(),
+            RouteTarget::Diagnostics => crate::ui::views::tools::DiagnosticsPage.into_any_element(),
+            RouteTarget::Plugin { .. } | RouteTarget::Tool { .. } => {
                 let route_key = route.pathname();
                 optional_page_view_element(route_key.as_ref(), self.plugin_page_view.clone())
             }
         };
 
-        render_route_page_transition(page, route, transition_direction, transition_active)
+        render_route_page_transition(page, &self.route_entrance)
     }
 
     fn compose_root(
@@ -610,19 +579,63 @@ impl MainWindowView {
         cx: &mut Context<Self>,
     ) -> (Div, bool) {
         let mut auth_blocked = false;
+        // Keep the photo in a single reactive layer beneath every page. Switching
+        // sources in Settings must not depend on a route change or a modal opening.
         let mut root = div()
             .relative()
             .size_full()
-            .bg(gpui::transparent_black())
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(self.background_view.clone())
-                    .into_any_element(),
-            );
+            .bg(model.theme_colors.bg)
+            .text_color(model.theme_colors.text_primary)
+            .child(self.background_view.clone());
+        let page_top = crate::ui::components::page_shell::compact_chrome_extra(model.window_width);
+        root = if page_top > px(0.) {
+            root.child(div().absolute().left_0().right_0().top(page_top).bottom_0().child(page))
+        } else {
+            root.child(page)
+        };
+        // Like the HTML top layer, modal surfaces and their hit targets sit above
+        // page notifications. A stale actionable toast must not intercept the
+        // primary button in a newly opened dialog or right-side sheet.
+        if model.toast_visible {
+            use crate::ui::components::toast::{
+                ToastPlacement, ToastSlideDirection, ToastStackDirection,
+            };
+            let toast_state = cx.global::<crate::ui::components::toast::ToastState>();
+            let mut options = toast_state.overlay_options();
+            if matches!(&model.route, RouteTarget::Builtin(AppRoute::Home)) {
+                if model.window_width <= px(860.) {
+                    options.placement = ToastPlacement::TopCenter;
+                    options.stack_direction = ToastStackDirection::Down;
+                    options.slide_direction = ToastSlideDirection::FromTop;
+                    options.insets.top = px(70.) + page_top;
+                } else {
+                    options.placement = ToastPlacement::BottomRight;
+                    // Long notifications must not grow over the launch button
+                    // or the centered instance strip.
+                    options.insets.left = model.window_width * 0.5 + px(145.);
+                }
+            }
+            root = root.child(crate::ui::components::toast::render_overlay(
+                window,
+                cx,
+                &model.theme_colors,
+                model.now,
+                toast_state,
+                options,
+            ));
+        }
 
-        root = root.child(page);
+        if model.toast_breadcrumb_visible {
+            let toast_state = cx.global::<crate::ui::components::toast::ToastState>();
+            root = root.child(crate::ui::components::toast::render_breadcrumb_overlay(
+                window,
+                cx,
+                &model.theme_colors,
+                model.now,
+                toast_state,
+            ));
+        }
+
         if let Some(chrome_view) = &self.chrome_view {
             // Keep the chrome root as a normal reactive view so its brand/nav/auth/control
             // cache boundaries can reconcile independently. Caching or marking the whole surface
@@ -648,6 +661,35 @@ impl MainWindowView {
                     .inset_0()
                     .child(self.settings_overlay_view.clone()),
             );
+
+        }
+
+        #[cfg(target_os = "windows")]
+        if model.route == RouteTarget::Diagnostics
+            && let Some(overlay) = crate::ui::views::tools::render_diagnostics_preflight(
+                &model.theme_colors, size(model.window_width, model.window_height), cx,
+            )
+        {
+            auth_blocked = true;
+            root = root.child(overlay);
+        }
+
+        if matches!(model.route, RouteTarget::Tools | RouteTarget::Diagnostics)
+            && let Some(console) = crate::ui::views::tools::render_console(&model.theme_colors, model.window_width, cx)
+        {
+            auth_blocked = true;
+            root = root.child(console);
+        }
+
+        if (model.route == RouteTarget::Diagnostics
+            || (model.route == RouteTarget::Tools
+                && cx.global::<crate::ui::state::diagnostics::DiagnosticsState>().tools_console_logs_here))
+            && let Some(overlay) = crate::ui::views::settings::render_diagnostics_tools_overlay(
+                &model.theme_colors, model.window_width, model.window_height, cx,
+            )
+        {
+            auth_blocked = true;
+            root = root.child(overlay);
         }
 
         if model.builtin_route == AppRoute::Manage
@@ -656,11 +698,21 @@ impl MainWindowView {
                 &model.theme_colors,
                 cx.global::<I18n>(),
                 manage_page_view,
+                size(model.window_width, model.window_height),
                 cx,
             )
         {
             auth_blocked = true;
             root = root.child(manage_overlay);
+        }
+
+        if model.builtin_route == AppRoute::Account
+            && let Some(page) = &self.account_page_view
+            && let Some(overlay) =
+                chrome::auth::render_login_overlay(&model.theme_colors, page, model.now, cx)
+        {
+            auth_blocked = true;
+            root = root.child(overlay);
         }
 
         if model.builtin_route == AppRoute::Tasks
@@ -672,11 +724,12 @@ impl MainWindowView {
             root = root.child(tasks_overlay);
         }
 
-        if model.agreement_render_state.visible {
-            auth_blocked = true;
+        auth_blocked |= model.agreement_render_state.visible;
+        let agreement_open = cx.global::<AgreementState>().shows_standalone();
+        let agreement_layer = if agreement_open {
             let agreement_title = t!("UserAgreement.title");
             let agreement_accept_label = t!("UserAgreement.accept_button");
-            root = root.child(crate::ui::overlays::user_agreement::render(
+            crate::ui::overlays::user_agreement::render(
                 model.agreement_render_state.document.clone(),
                 model.window_width,
                 model.window_height,
@@ -688,29 +741,39 @@ impl MainWindowView {
                 model.agreement_render_state.accept_unlocked,
                 crate::ui::overlays::user_agreement::UserAgreementModalOptions::required_acceptance(
                 ),
-            ));
-        }
+            ).into_any_element()
+        } else {
+            Empty.into_any_element()
+        };
+        root = root.child(crate::ui::components::modal::retained_dialog_keyboard(
+            agreement_layer,
+            "required-agreement-keyboard",
+            agreement_open,
+            |_| {},
+            window,
+            cx,
+        ));
 
         if !model.agreement_render_state.visible && model.diagnostics_visible {
             crate::ui::overlays::diagnostics::trigger_auto_sentry_submit(cx);
         }
 
-        if !model.agreement_render_state.visible
-            && model.diagnostics_visible
-            && let Some(diagnostics_overlay) =
-                crate::ui::overlays::diagnostics::render_diagnostics_overlay(
-                    &model.theme_colors,
-                    model.window_width,
-                    model.window_height,
-                    cx.global::<I18n>(),
-                    cx.global::<crate::ui::state::diagnostics::DiagnosticsState>(),
-                    cx.global::<crate::ui::views::settings::state::SettingsPageState>()
-                        .error_report_sentry_auto,
-                )
-        {
-            auth_blocked = true;
-            root = root.child(diagnostics_overlay);
-        }
+        let diagnostics_overlay = (!model.agreement_render_state.visible && model.diagnostics_visible)
+            .then(|| crate::ui::overlays::diagnostics::render_diagnostics_overlay(
+                &model.theme_colors,
+                model.window_width,
+                model.window_height,
+                cx.global::<I18n>(),
+                cx.global::<crate::ui::state::diagnostics::DiagnosticsState>(),
+                cx.global::<crate::ui::views::settings::state::SettingsPageState>().error_report_sentry_auto,
+            )).flatten();
+        let diagnostics_open = diagnostics_overlay.is_some();
+        auth_blocked |= diagnostics_open;
+        root = root.child(crate::ui::components::modal::retained_dialog_keyboard(
+            diagnostics_overlay.unwrap_or_else(|| Empty.into_any_element()),
+            "diagnostics-report-keyboard", diagnostics_open,
+            crate::ui::overlays::diagnostics::close_operation_report, window, cx,
+        ));
 
         let should_render_update_modal = !model.agreement_render_state.visible
             && !model.diagnostics_visible
@@ -763,7 +826,7 @@ impl MainWindowView {
                     self.pause_update_markdown_view(cx);
                 }
 
-                root = root.child(crate::ui::overlays::update::render_modal(
+                let update_layer = crate::ui::overlays::update::render_modal(
                     release,
                     markdown_view,
                     changelog_scroll_handle,
@@ -778,6 +841,14 @@ impl MainWindowView {
                     modal_duration,
                     model.theme_accent,
                     cx.global::<I18n>(),
+                );
+                root = root.child(crate::ui::components::modal::retained_dialog_keyboard(
+                    update_layer,
+                    "update-dialog-keyboard",
+                    model.update_modal_visible,
+                    crate::ui::overlays::update::dismiss_if_idle,
+                    window,
+                    cx,
                 ));
             } else {
                 self.pause_update_markdown_view(cx);
@@ -810,15 +881,9 @@ impl MainWindowView {
             }
 
             #[cfg(target_os = "windows")]
-            if model.launch_prereq_visible {
-                auth_blocked = true;
-                let launch_prereq_state =
-                    cx.global::<crate::ui::state::launch_prereq::LaunchPrereqState>();
-                root = root.child(crate::ui::overlays::launch_prereq::render(
-                    launch_prereq_state,
-                    window,
-                    cx,
-                ));
+            {
+                auth_blocked |= model.launch_prereq_visible;
+                root = root.child(crate::ui::overlays::launch_prereq::render(window, cx));
             }
         }
 
@@ -829,46 +894,30 @@ impl MainWindowView {
             root = root.child(self.render_plugin_modal(modal, model, window, cx));
         }
 
-        if model.toast_visible {
-            let toast_state = cx.global::<crate::ui::components::toast::ToastState>();
-            root = root.child(crate::ui::components::toast::render_overlay(
-                window,
+        if !model.agreement_render_state.visible {
+            let active_page_id = match &model.route {
+                RouteTarget::Builtin(route) => route.pathname(),
+                RouteTarget::Plugin { page_id, .. } | RouteTarget::Tool { page_id, .. } => {
+                    page_id.as_str()
+                }
+                RouteTarget::Tools => "/tools",
+                RouteTarget::Diagnostics => "/tools/diagnostics",
+            };
+            for injection in crate::plugins::runtime::render_injections(
                 cx,
-                &model.theme_colors,
-                model.now,
-                toast_state,
-                toast_state.overlay_options(),
-            ));
-        }
-
-        if model.toast_breadcrumb_visible {
-            let toast_state = cx.global::<crate::ui::components::toast::ToastState>();
-            root = root.child(crate::ui::components::toast::render_breadcrumb_overlay(
-                window,
-                cx,
-                &model.theme_colors,
-                model.now,
-                toast_state,
-            ));
-        }
-
-        let active_page_id = match &model.route {
-            RouteTarget::Builtin(route) => route.pathname(),
-            RouteTarget::Plugin { page_id, .. } | RouteTarget::Tool { page_id, .. } => page_id.as_str(),
-            RouteTarget::Tools => "/tools",
-        };
-        for injection in crate::plugins::runtime::render_injections(
-            cx,
-            InjectionSlot::MainRootOverlay,
-            Some(active_page_id),
-        ) {
-            root = root.child(crate::ui::views::plugin::elements::render_validated_view_tree(
-                &injection.tree,
-                &injection.plugin_id,
-                None,
-                window,
-                cx,
-            ));
+                InjectionSlot::MainRootOverlay,
+                Some(active_page_id),
+            ) {
+                root = root.child(
+                    crate::ui::views::plugin::elements::render_validated_view_tree(
+                        &injection.tree,
+                        &injection.plugin_id,
+                        None,
+                        window,
+                        cx,
+                    ),
+                );
+            }
         }
 
         if !model.agreement_render_state.visible
@@ -907,6 +956,12 @@ impl MainWindowView {
     ) -> AnyElement {
         let width = px(modal.width as f32).min((px(model.window_width_px) - px(32.)).max(px(0.)));
         let height = px(modal.height as f32).min((model.window_height - px(40.)).max(px(0.)));
+        let dismiss = window.use_keyed_state(
+            SharedString::from(format!("plugin-dialog-close/{}/{}", modal.plugin_id, modal.page_id)),
+            cx,
+            |_, _| crate::ui::components::modal::DismissHandle::new(),
+        ).read(cx).clone();
+        let close_button = dismiss.clone();
         let close = Rc::new(|cx: &mut App| {
             crate::plugins::runtime::close_modal(cx);
         });
@@ -980,9 +1035,7 @@ impl MainWindowView {
                             "plugin-modal-close",
                             t!("common.close"),
                         )
-                        .on_click(|_, _, cx| {
-                            crate::plugins::runtime::close_modal(cx);
-                        }),
+                        .on_click(move |_, _, cx| close_button.dismiss(cx)),
                     ),
             )
             .child(
@@ -1002,7 +1055,7 @@ impl MainWindowView {
                 ..gpui::black()
             },
             close,
-            crate::ui::components::modal::DismissOptions::default(),
+            crate::ui::components::modal::DismissOptions::default().with_handle(dismiss),
         )
     }
 
@@ -1132,6 +1185,8 @@ impl MainWindowView {
                 .map(
                     |v| crate::ui::views::download::state::DownloadRemoteVersion {
                         version: SharedString::from(v.version),
+                        date: v.date.map(SharedString::from),
+                        package_version: v.package_version.map(SharedString::from),
                         package_id: SharedString::from(v.package_id),
                         version_type: v.version_type,
                         build_type: SharedString::from(v.build_type),
@@ -1232,7 +1287,9 @@ impl MainWindowView {
         let categories_task = gpui_tokio::Tokio::spawn_result(cx, async move {
             let client =
                 crate::core::curseforge::CurseForgeClient::new().map_err(anyhow::Error::msg)?;
-            let mut entries = client.fetch_categories().await
+            let mut entries = client
+                .fetch_categories()
+                .await
                 .map_err(anyhow::Error::msg)?
                 .into_iter()
                 .map(
@@ -1253,8 +1310,16 @@ impl MainWindowView {
         let versions_task = gpui_tokio::Tokio::spawn_result(cx, async move {
             let client =
                 crate::core::curseforge::CurseForgeClient::new().map_err(anyhow::Error::msg)?;
-            let versions = client.fetch_game_versions().await.map_err(anyhow::Error::msg)?;
-            Ok::<_, anyhow::Error>(versions.into_iter().map(SharedString::from).collect::<Vec<_>>())
+            let versions = client
+                .fetch_game_versions()
+                .await
+                .map_err(anyhow::Error::msg)?;
+            Ok::<_, anyhow::Error>(
+                versions
+                    .into_iter()
+                    .map(SharedString::from)
+                    .collect::<Vec<_>>(),
+            )
         });
 
         let download_page_view = self.download_page_view.as_ref().map(Entity::downgrade);
@@ -1273,7 +1338,8 @@ impl MainWindowView {
                                 return false;
                             }
                             s.curseforge_categories = entries;
-                            s.curseforge_categories_revision = s.curseforge_categories_revision.wrapping_add(1);
+                            s.curseforge_categories_revision =
+                                s.curseforge_categories_revision.wrapping_add(1);
                             true
                         },
                     )?;
@@ -1284,54 +1350,35 @@ impl MainWindowView {
                 }
                 Err(error) => Err(error),
             };
-            let versions = versions_task.await;
-            match category_status.and(versions) {
-                Ok(version_entries) => {
-                    match cx.update_global(
-                        |s: &mut crate::ui::views::download::state::DownloadPageState, _cx| {
-                            if s.curseforge_view_epoch != curseforge_view_epoch
-                                || s.curseforge_metadata_request_id != request_id
-                            {
-                                return false;
-                            }
-                            s.curseforge_versions = version_entries;
-                            s.curseforge_loaded = true;
-                            s.curseforge_loading = false;
-                            s.curseforge_error = None;
-                            true
-                        },
-                    ) {
-                        Ok(true) => {
-                            if let Some(view) = &download_page_view {
-                                notify_weak_view(view, cx)?;
-                            }
-                        }
-                        Ok(false) => {}
-                        Err(err) => tracing::warn!("update_global failed: {err:?}"),
+            let (versions, error) = match versions_task.await {
+                Ok(versions) => (Some(versions), category_status.err()),
+                Err(error) => (None, Some(error)),
+            };
+            // Versions and categories are independent. A failure on either
+            // route must not discard a valid snapshot returned by the other.
+            match cx.update_global(
+                |s: &mut crate::ui::views::download::state::DownloadPageState, _cx| {
+                    if s.curseforge_view_epoch != curseforge_view_epoch
+                        || s.curseforge_metadata_request_id != request_id
+                    {
+                        return false;
+                    }
+                    if let Some(versions) = versions {
+                        s.curseforge_versions = versions;
+                    }
+                    s.curseforge_loaded = error.is_none();
+                    s.curseforge_loading = false;
+                    s.curseforge_error = error.map(|error| SharedString::from(error.to_string()));
+                    true
+                },
+            ) {
+                Ok(true) => {
+                    if let Some(view) = &download_page_view {
+                        notify_weak_view(view, cx)?;
                     }
                 }
-                Err(e) => {
-                    match cx.update_global(
-                        |s: &mut crate::ui::views::download::state::DownloadPageState, _cx| {
-                            if s.curseforge_view_epoch != curseforge_view_epoch
-                                || s.curseforge_metadata_request_id != request_id
-                            {
-                                return false;
-                            }
-                            s.curseforge_loading = false;
-                            s.curseforge_error = Some(SharedString::from(e.to_string()));
-                            true
-                        },
-                    ) {
-                        Ok(true) => {
-                            if let Some(view) = &download_page_view {
-                                notify_weak_view(view, cx)?;
-                            }
-                        }
-                        Ok(false) => {}
-                        Err(err) => tracing::warn!("update_global failed: {err:?}"),
-                    }
-                }
+                Ok(false) => {}
+                Err(err) => tracing::warn!("update_global failed: {err:?}"),
             }
 
             Ok::<(), anyhow::Error>(())
@@ -1460,9 +1507,8 @@ impl MainWindowView {
         let initial_page_size = prefs
             .as_ref()
             .map(|p| p.page_size)
-            .unwrap_or(10)
-            // Keep per-page rendering cheap while still allowing small user tweaks.
-            .clamp(8, 12);
+            .unwrap_or(6)
+            .clamp(6, 12);
         let initial_filter = prefs
             .as_ref()
             .map(|p| p.channel_filter.as_str())
@@ -1471,7 +1517,8 @@ impl MainWindowView {
             "release" => crate::ui::views::download::state::DownloadChannelFilter::Release,
             "beta" => crate::ui::views::download::state::DownloadChannelFilter::Beta,
             "preview" => crate::ui::views::download::state::DownloadChannelFilter::Preview,
-            _ => crate::ui::views::download::state::DownloadChannelFilter::All,
+            "all" | "loader_supported" => crate::ui::views::download::state::DownloadChannelFilter::All,
+            _ => crate::ui::views::download::state::DownloadChannelFilter::Release,
         };
         let initial_loader_filter = prefs
             .as_ref()
@@ -1492,13 +1539,13 @@ impl MainWindowView {
 
         // Create search input and channel select once and keep subscriptions alive in MainWindowView.
         let search_placeholder = t!("DownloadPage.search_game");
-        let (search_input, page_jump_input) = cx.update_global(
+        let search_input = cx.update_global(
             |s: &mut crate::ui::views::download::state::DownloadPageState, cx| {
                 s.page_size = initial_page_size;
                 s.channel_filter = initial_filter;
                 s.loader_filter = initial_loader_filter;
                 s.search_query = SharedString::from("");
-                s.page_index = 0;
+                s.set_page_index(0);
 
                 if s.search_input.is_none() {
                     let input = cx.new(|cx| {
@@ -1509,23 +1556,14 @@ impl MainWindowView {
                     s.search_input = Some(input);
                 }
 
-                if s.page_jump_input.is_none() {
-                    let input = cx.new(|cx| {
-                        let mut st = InputState::new(window, cx);
-                        st.set_placeholder(SharedString::from("1/1"), cx);
-                        st
-                    });
-                    s.page_jump_input = Some(input);
+                if s.page_jump.is_none() {
+                    s.page_jump = Some(cx.new(|cx| {
+                        crate::ui::views::download::page_jump::PageJumpView::new(window, cx)
+                    }));
                 }
-
-                (s.search_input.clone(), s.page_jump_input.clone())
+                s.search_input.clone()
             },
         );
-        if let Some(input) = page_jump_input {
-            self.download_controls_subscriptions.push(
-                crate::ui::views::download::subscribe_page_jump(&input, cx),
-            );
-        }
         let (initial_invalidate_seq, initial_invalidate_pending) = cx.read_global(
             |s: &crate::ui::views::download::state::DownloadPageState, _cx| {
                 (
@@ -1656,7 +1694,7 @@ impl MainWindowView {
                                             return;
                                         }
                                         s.search_query = query;
-                                        s.page_index = 0;
+                                        s.set_page_index(0);
                                         s.curseforge_page_index = 0;
                                         crate::ui::views::download::curseforge::
                                             schedule_invalidation(s, cx);
@@ -1670,7 +1708,10 @@ impl MainWindowView {
                             return;
                         }
                         s.search_query = query;
-                        s.page_index = 0;
+                        s.set_page_index(0);
+                        if s.tab == crate::ui::views::download::state::DownloadTab::Mod {
+                            s.reset_mod_pagination();
+                        }
                         s.curseforge_page_index = 0;
                     });
                     this.notify_download_page(cx);
@@ -1745,25 +1786,6 @@ impl MainWindowView {
     }
 }
 
-fn same_theme_factor(left: f32, right: f32) -> bool {
-    (left - right).abs() <= f32::EPSILON
-}
-
-fn same_optional_hsla(left: Option<Hsla>, right: Option<Hsla>) -> bool {
-    match (left, right) {
-        (Some(left), Some(right)) => same_hsla(left, right),
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-fn same_hsla(left: Hsla, right: Hsla) -> bool {
-    same_theme_factor(left.h, right.h)
-        && same_theme_factor(left.s, right.s)
-        && same_theme_factor(left.l, right.l)
-        && same_theme_factor(left.a, right.a)
-}
-
 impl Render for MainWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_started = Instant::now();
@@ -1790,11 +1812,43 @@ impl Render for MainWindowView {
             cx.notify();
         }
 
-        let page = self.render_active_page(
+        // Library and Explore animate their non-interactive headings instead of
+        // translating the whole tab rail and its hit targets.
+        let page_slide = !matches!(
             &model.route,
-            model.route_transition_direction,
-            model.route_transition_active,
+            RouteTarget::Builtin(AppRoute::Manage | AppRoute::Download)
         );
+        self.route_entrance.update(
+            self.route_transition_started_at,
+            frame_now,
+            model.route_transition_direction,
+            // The interface host already presents the whole scene. An inner
+            // route animation would restart after removing the outer clip.
+            page_slide && !crate::ui::interface::changing(cx) && !crate::core::ui_prefs::reduced_motion(),
+        );
+        let startup_frame = self.startup_entrance.prepare(
+            model.route == RouteTarget::Builtin(AppRoute::Home)
+                && !model.agreement_render_state.visible,
+            self.home_page_view.is_some(),
+            !crate::core::ui_prefs::reduced_motion(),
+            window,
+            cx,
+        );
+        if startup_frame != self.startup_frame {
+            self.startup_frame = startup_frame;
+            if let Some(home) = &self.home_page_view {
+                home.update(cx, |home, cx| home.set_startup_frame(startup_frame, cx));
+            }
+            if let Some(chrome) = &self.chrome_view {
+                chrome.update(cx, |chrome, cx| chrome.set_startup_frame(startup_frame, cx));
+            }
+        } else if startup_frame == startup_entrance::Frame::Waiting {
+            // Home is lazy; let it inherit the pending pose even if the title was built first.
+            if let Some(home) = &self.home_page_view {
+                home.update(cx, |home, cx| home.set_startup_frame(startup_frame, cx));
+            }
+        }
+        let page = self.render_active_page(&model.route);
         let (root, mut auth_blocked) = self.compose_root(&model, page, window, cx);
         #[cfg(windows)]
         {
@@ -1803,6 +1857,9 @@ impl Render for MainWindowView {
         let root = self
             .compose_easter_egg(root, &model, window, cx)
             .on_drop(cx.listener(|_, paths: &ExternalPaths, window, cx| {
+                if cx.global::<AgreementState>().is_visible() {
+                    return;
+                }
                 #[cfg(windows)]
                 if crate::ui::overlays::storage_migration::visible(cx) {
                     return;
@@ -1811,24 +1868,25 @@ impl Render for MainWindowView {
             }));
         auth_blocked |= self.easter_egg.is_active();
 
-        let import_overlay =
-            crate::ui::window::import::render_import_overlay(&model.theme_colors, window, cx);
+        let import_overlay = if model.agreement_render_state.visible {
+            None
+        } else {
+            crate::ui::window::import::render_import_overlay(&model.theme_colors, window, cx)
+        };
         let plugin_modal_open = !model.agreement_render_state.visible
             && crate::plugins::runtime::active_modal(cx).is_some();
+        let download = cx.global::<crate::ui::views::download::state::DownloadPageState>();
+        // The permission review owns Escape while it is on top of the project.
         let plugin_details_open = model.builtin_route == AppRoute::Download
-            && cx
-                .global::<crate::ui::views::download::state::DownloadPageState>()
-                .plugin_details_open();
+            && download.plugin_details_open()
+            && download.plugin_install_review_revision().is_none();
         let root = root.when(
-            import_overlay.is_none() && (plugin_modal_open || plugin_details_open),
+            !model.agreement_render_state.visible
+                && import_overlay.is_none() && !plugin_modal_open && plugin_details_open,
             |root| {
                 root.capture_key_down(move |event, _, cx| {
                     if event.keystroke.key == "escape" {
-                        if plugin_modal_open {
-                            crate::plugins::runtime::close_modal(cx);
-                        } else {
-                            crate::ui::views::download::plugins::close_details(cx);
-                        }
+                        crate::ui::views::download::plugins::close_details(cx);
                         cx.stop_propagation();
                     }
                 })
@@ -1844,12 +1902,12 @@ impl Render for MainWindowView {
         // Dropdown menus are a window-level overlay surface. Render them after every modal,
         // including the Import overlay, so a trigger inside a modal cannot paint its menu below
         // the modal backdrop/card or be clipped by the modal's scrolling content.
-        let root = root.child(
+        let root = root.children((!model.agreement_render_state.visible).then(|| {
             div()
                 .absolute()
                 .inset_0()
-                .child(self.dropdown_overlay_view.clone()),
-        );
+                .child(self.dropdown_overlay_view.clone())
+        }));
 
         if let Some(chrome) = &self.chrome_view
             && self.last_auth_blocked != Some(auth_blocked)
@@ -1859,9 +1917,19 @@ impl Render for MainWindowView {
             });
             self.last_auth_blocked = Some(auth_blocked);
         }
-        let root = root.when(!auth_blocked, |root| {
-            root.on_key_down(chrome_view::navigate_focus)
-        });
+        let color_picker_open = cx.global::<crate::ui::views::settings::state::SettingsPageState>()
+            .theme_color_picker_popup_open;
+        let root = root
+            .when(color_picker_open, |root| {
+                root.capture_key_down(|event, _, cx| {
+                    if event.keystroke.key == "escape"
+                        && crate::ui::components::color_picker::dismiss_active(cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                })
+            })
+            .when(!auth_blocked, |root| root.on_key_down(chrome_view::navigate_focus));
 
         let render_elapsed = render_started.elapsed();
         if render_elapsed >= Duration::from_millis(16) {
@@ -1903,7 +1971,6 @@ impl Render for MainWindowView {
 #[cfg(test)]
 mod tests {
     use super::route_transition_direction;
-    use crate::ui::navigation::{AppRoute, RouteTarget};
 
     #[test]
     fn c4_easter_egg_logic() {
@@ -1918,6 +1985,29 @@ mod tests {
         assert_eq!(route_transition_direction(Some(3), 2), -1.0);
         assert_eq!(route_transition_direction(Some(3), 3), 0.0);
         assert_eq!(route_transition_direction(None, 3), 0.0);
+    }
+
+    #[test]
+    fn route_entrance_respects_interruption_and_reduced_motion() {
+        use super::{RouteEntrance, ROUTE_ENTRANCE_DURATION};
+        use std::time::{Duration, Instant};
+        let mut entrance = RouteEntrance::default();
+        let now = Instant::now();
+        entrance.update(Some(now), now, 1., true);
+        let flight = entrance.flight;
+        let generation = entrance.generation;
+        let interrupt = now + Duration::from_millis(50);
+        entrance.update(Some(interrupt), interrupt, -1., true);
+        assert_eq!(entrance.flight, flight);
+        assert_eq!(entrance.generation, generation);
+        let after = now + ROUTE_ENTRANCE_DURATION;
+        entrance.update(Some(after), after, -1., true);
+        assert_eq!(entrance.flight, Some((after, gpui::px(-7.))));
+        assert_ne!(entrance.generation, generation);
+        entrance.update(Some(after), after, -1., false);
+        assert!(entrance.flight.is_none());
+        entrance.update(Some(after), after, -1., true);
+        assert!(entrance.flight.is_none());
     }
 
     struct TransitionProbe {
@@ -1950,9 +2040,10 @@ mod tests {
             use gpui::{IntoElement as _, ParentElement as _};
             super::render_route_page_transition(
                 gpui::div().child(self.child.clone()).into_any_element(),
-                &RouteTarget::Builtin(AppRoute::Download),
-                1.,
-                self.transition_active,
+                &super::RouteEntrance {
+                    flight: self.transition_active.then(|| (std::time::Instant::now(), gpui::px(7.))),
+                    ..Default::default()
+                },
             )
         }
     }

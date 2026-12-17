@@ -940,7 +940,7 @@ fn parse_element(
                 .unwrap_or_default();
             push_inline_text(pending_paragraph, text, inline_style);
         }
-        "div" | "section" | "article" | "main" | "figure" | "details" | "aside" | "header"
+        "html" | "body" | "div" | "section" | "article" | "main" | "figure" | "details" | "aside" | "header"
         | "footer" | "nav" | "dl" => {
             flush_pending_paragraph(blocks, block_styles, pending_paragraph);
             let mut child_blocks = Vec::new();
@@ -2759,25 +2759,10 @@ fn render_block(
                 HtmlObjectFit::Fill => ObjectFit::Fill,
                 HtmlObjectFit::Contain => ObjectFit::Contain,
             };
-            let block = div()
-                .w_full()
-                .rounded(px(style
-                    .border_radius
-                    .max(crate::ui::theme::tokens::radius::MD)))
-                .overflow_hidden()
-                .when(
-                    style.border_width > 0.0 || style.border_color.is_some(),
-                    |this| {
-                        this.border_1()
-                            .border_color(style.border_color.unwrap_or(colors.border))
-                    },
-                )
-                .bg(style.background_color.unwrap_or(Hsla {
-                    a: 0.20,
-                    ..colors.surface
-                }))
+            let block = div().w_full()
                 .child(
                     img(image_source)
+                        .rounded(px(style.border_radius))
                         .w_full()
                         .max_w_full()
                         .max_h(px(match style.max_height {
@@ -2830,7 +2815,10 @@ fn render_block(
 }
 
 fn wrap_block(inner: AnyElement, style: &HtmlBlockStyle, colors: &ThemeColors) -> AnyElement {
-    let mut wrapper = div().w_full().child(inner);
+    // Preserve a block formatting boundary around inline text. The outer
+    // document scrolls, so adjacent headings and paragraphs must not share
+    // a row or shrink into each other when the sidebar is height constrained.
+    let mut wrapper = div().w_full().min_w(px(0.)).flex().flex_col().flex_none().child(inner);
     wrapper = apply_block_size(wrapper, style);
 
     if style.margin.top > 0.0 {
@@ -3480,6 +3468,11 @@ fn render_inline_text(
 
 #[cfg(test)]
 mod tests {
+    #[::core::prelude::v1::test]
+    fn fragment_root_preserves_heading_and_paragraph_blocks() {
+        let doc = parse_document("<h2>Fixture pack</h2><p>Local loopback.</p>", &HtmlRenderOptions::default());
+        assert!(matches!(doc.blocks.as_slice(), [HtmlBlock::Heading { level: 2, .. }, HtmlBlock::Paragraph { .. }]));
+    }
     use super::{
         HtmlBlock, HtmlInlineStyle, HtmlRenderOptions, discover_html_stylesheets,
         inline_metrics_compatible, parse_document,

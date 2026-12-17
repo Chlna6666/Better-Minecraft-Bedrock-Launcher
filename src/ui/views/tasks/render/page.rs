@@ -1,105 +1,147 @@
 use super::*;
-use crate::ui::components::icon::themed_icon;
-use crate::ui::state::i18n::I18n;
-use crate::ui::views::tasks::{
-    TaskCardMotionKind, TaskCardViewModel, TasksPageRenderModel, TasksPageView,
-};
+use crate::ui::components::{button::command, icon::themed_icon, page_shell::page_title};
+use crate::ui::navigation::{self, AppRoute};
+use crate::ui::views::tasks::{TaskCardMotionKind, TaskCardViewModel, TaskFilter, TasksPageView};
 
-fn loading_state(colors: &ThemeColors, _i18n: &I18n) -> AnyElement {
+fn loading_state(c: &ThemeColors) -> AnyElement {
     div()
         .size_full()
         .flex()
         .items_center()
         .justify_center()
+        .text_size(px(13.))
+        .text_color(task_text_secondary(c))
+        .child(t!("common.loading"))
+        .into_any_element()
+}
+
+fn empty_state(
+    c: &ThemeColors,
+    filtered: bool,
+    cx: &mut Context<TasksPageView>,
+) -> AnyElement {
+    let (icon, message, button_id, action) = if filtered {
+        (
+            lucide_gpui::icon!(list_filter),
+            t!("Tasks.empty_filtered"),
+            "tasks-show-all",
+            t!("Tasks.show_all"),
+        )
+    } else {
+        (
+            lucide_gpui::icon!(inbox),
+            t!("Dock.no_tasks"),
+            "tasks-browse-explore",
+            t!("Tasks.browse_downloads"),
+        )
+    };
+    v_stack()
+        .w_full()
+        .items_center()
+        .px(px(20.))
+        .py(px(48.))
+        .gap(px(9.))
+        .child(themed_icon(icon, 30., c.text_secondary))
         .child(
             div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(task_text_secondary(colors))
-                .child(t!("common.loading")),
+                .text_size(px(13.))
+                .line_height(px(19.5))
+                .text_color(c.text_secondary)
+                .child(message),
+        )
+        .child(
+            command(c, button_id, false)
+                .child(action)
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    if event.standard_click() {
+                        this.select_filter(TaskFilter::All, cx);
+                        if !filtered {
+                            navigation::set_route(cx, AppRoute::Download);
+                        }
+                    }
+                })),
         )
         .into_any_element()
 }
 
-fn empty_state(colors: &ThemeColors, _i18n: &I18n) -> AnyElement {
-    div()
-        .size_full()
-        .flex()
+fn status_filters(c: &ThemeColors, this: &TasksPageView, cx: &mut Context<TasksPageView>) -> Div {
+    h_stack()
         .items_center()
-        .justify_center()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(10.))
-                .child(
+        .flex_wrap()
+        .p(px(3.))
+        .rounded(px(10.))
+        .bg(c.surface)
+        .children(
+            TaskFilter::OPTIONS
+                .into_iter()
+                .enumerate()
+                .map(|(index, filter)| {
+                    let label = match filter {
+                        TaskFilter::All => t!("common.all"),
+                        TaskFilter::Running => SharedString::from(
+                            t!("Tasks.status.running")
+                                .trim_end_matches(['.', '…'])
+                                .to_owned(),
+                        ),
+                        TaskFilter::Paused => t!("Tasks.status.paused"),
+                        TaskFilter::Completed => t!("Tasks.status.completed"),
+                        TaskFilter::Cancelled => t!("Tasks.status.cancelled"),
+                    };
+                    let selected = this.filter == filter;
                     div()
-                        .size(px(54.))
-                        .rounded(px(crate::ui::theme::tokens::radius::FULL))
-                        .bg(Hsla {
-                            a: 0.10,
-                            ..colors.accent
-                        })
+                        .id(("tasks-status-filter", index))
+                        .h(px(30.))
+                        .px(px(12.))
+                        .flex_none()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(themed_icon(
-                            lucide_gpui::icon!(inbox),
-                            26.0,
-                            task_visual_accent(TaskVisualKind::Download, colors),
-                        )),
-                )
-                .child(
-                    div()
-                        .text_size(px(17.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(task_text_main(colors))
-                        .child(t!("Tasks.empty")),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(task_text_secondary(colors))
-                        .child(t!("Tasks.empty_hint")),
-                ),
-        )
-        .into_any_element()
-}
-
-fn header_stat(colors: &ThemeColors, label: SharedString, value: impl ToString) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .child(
-            div()
-                .text_size(px(14.))
-                .text_color(task_text_secondary(colors))
-                .child(label),
-        )
-        .child(
-            div()
-                .text_size(px(14.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(task_text_main(colors))
-                .child(SharedString::from(value.to_string())),
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .tab_index(0)
+                        .text_size(px(13.))
+                        .text_color(if selected {
+                            c.text_primary
+                        } else {
+                            c.text_secondary
+                        })
+                        .when(selected, |pill| {
+                            pill.bg(c.paper)
+                                .shadow(vec![BoxShadow {
+                                    color: Hsla::black().alpha(0.13),
+                                    offset: point(px(0.), px(1.)),
+                                    blur_radius: px(5.),
+                                    spread_radius: px(0.),
+                                }])
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!selected, |pill| {
+                            pill.hover(|style| style.bg(c.surface_hover))
+                        })
+                        .focus_visible(|style| style.text_color(c.accent_text).underline())
+                        .active(|style| style.opacity(0.78))
+                        .child(label)
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            if event.standard_click() {
+                                this.select_filter(filter, cx);
+                            }
+                        }))
+                }),
         )
 }
 
-fn task_list<'a>(
-    colors: &ThemeColors,
-    this: &'a TasksPageView,
-    items: impl IntoIterator<Item = &'a TaskCardViewModel>,
+fn task_list(
+    c: &ThemeColors,
+    this: &TasksPageView,
+    compact: bool,
     cx: &mut Context<TasksPageView>,
-) -> Div {
-    let mut list = div().w_full().flex().flex_col().gap(px(12.));
-    let mut entries: Vec<(&TaskCardViewModel, Option<TaskCardMotionKind>)> = items
-        .into_iter()
-        .map(|item| {
-            let motion = this.task_motion_kind(item.id.as_ref());
-            (item, motion)
-        })
+) -> AnyElement {
+    let mut entries: Vec<(&TaskCardViewModel, Option<TaskCardMotionKind>)> = this
+        .render_model
+        .active
+        .iter()
+        .chain(this.render_model.finished.iter())
+        .map(|item| (item, this.task_motion_kind(item.id.as_ref())))
         .collect();
 
     for transition_card in this.transition_cards() {
@@ -111,119 +153,93 @@ fn task_list<'a>(
         }
         entries.push((&transition_card.model, Some(transition_card.motion)));
     }
-
+    if entries.is_empty() {
+        return empty_state(c, this.render_model.filtered_empty, cx);
+    }
     entries.sort_by(|(left, _), (right, _)| {
-        left.started_at_unix
-            .cmp(&right.started_at_unix)
+        right
+            .started_at_unix
+            .cmp(&left.started_at_unix)
             .then_with(|| left.id.cmp(&right.id))
     });
-
-    for (model, motion) in entries {
-        list = list.child(super::card::render(colors, model, motion, cx));
-    }
-
-    list
-}
-
-fn body<'a>(
-    colors: &ThemeColors,
-    this: &'a TasksPageView,
-    render_model: &'a TasksPageRenderModel,
-    i18n: &I18n,
-    cx: &mut Context<TasksPageView>,
-) -> AnyElement {
-    if render_model.loading {
-        return loading_state(colors, i18n);
-    }
-
-    if render_model.total_count == 0 {
-        if !this.has_transition_cards() {
-            return empty_state(colors, i18n);
-        }
-
-        return task_list(colors, this, std::iter::empty(), cx).into_any_element();
-    }
-
-    task_list(
-        colors,
-        this,
-        render_model
-            .active
-            .iter()
-            .chain(render_model.finished.iter()),
-        cx,
-    )
-    .into_any_element()
+    v_stack()
+        .w_full()
+        .gap(px(18.))
+        .children(entries.into_iter().map(|(model, motion)| {
+            super::card::render(c, model, motion, compact, cx).into_any_element()
+        }))
+        .into_any_element()
 }
 
 pub(super) fn render(
-    colors: ThemeColors,
+    c: ThemeColors,
     this: &TasksPageView,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<TasksPageView>,
 ) -> impl IntoElement {
-    let i18n = cx.global::<I18n>().clone();
-    let header = div()
+    let width = window.viewport_size().width;
+    let compact = width <= px(760.);
+    let gutter = if compact {
+        px(18.)
+    } else {
+        (width * 0.031_f32).clamp(px(24.), px(64.))
+    };
+    let inset = gutter - crate::ui::components::page_shell::PAGE_INSET_X;
+    let can_clear = matches!(this.filter, TaskFilter::All | TaskFilter::Completed)
+        && this.has_clearable_completed();
+    let header = v_stack()
         .w_full()
-        .px(px(24.))
-        .py(px(16.))
-        .border_b_1()
-        .border_color(Hsla {
-            a: 0.08,
-            ..task_border_color(&colors)
-        })
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(20.))
+        .px(inset)
+        .pt(px(20.))
+        .pb(px(20.))
+        .gap(px(16.))
+        .child(page_title(t!("Tasks.title")).text_color(task_text_main(&c)))
         .child(
-            div().flex().flex_col().gap(px(4.)).child(
-                div()
-                    .text_size(px(20.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(task_text_main(&colors))
-                    .child(t!("Tasks.title")),
-            ),
-        )
-        .child(
-            div()
-                .flex()
+            h_stack()
+                .w_full()
+                .flex_wrap()
                 .items_center()
-                .gap(px(20.))
-                .child(header_stat(
-                    &colors,
-                    t!("Tasks.active"),
-                    this.render_model.active_total,
-                ))
-                .child(header_stat(
-                    &colors,
-                    t!("Tasks.total_threads"),
-                    this.render_model.thread_total,
-                )),
+                .justify_between()
+                .gap(px(10.))
+                .child(status_filters(&c, this, cx))
+                .when(can_clear, |row| {
+                    row.child(
+                        command(&c, "tasks-clear-completed", false)
+                            .flex_none()
+                            .child(themed_icon(
+                                lucide_gpui::icon!(trash_2),
+                                15.,
+                                c.text_primary,
+                            ))
+                            .child(t!("Tasks.clear_completed"))
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                if event.standard_click() {
+                                    this.prompt_clear_completed(cx);
+                                }
+                            })),
+                    )
+                }),
         );
 
-    let list_body = body(&colors, this, &this.render_model, &i18n, cx);
-    let body = div()
+    let list = if this.render_model.loading {
+        loading_state(&c)
+    } else {
+        task_list(&c, this, compact, cx)
+    };
+    let content = div()
+        .id("tasks-list")
         .flex_1()
         .min_h(px(0.))
-        .px(px(20.))
-        .py(px(16.))
+        .px(inset)
         .overflow_y_scrollbar()
-        .child(div().w_full().child(list_body));
+        .child(list);
 
     div()
         .size_full()
         .relative()
         .child(page_shell(
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(header)
-                .child(body),
-            &colors,
+            v_stack().size_full().child(header).child(content),
+            &c,
         ))
-        .child(crate::ui::onboarding::anchor::observe(
-            crate::ui::onboarding::state::OnboardingAnchor::TasksPage,
-        ))
+        .into_any_element()
 }

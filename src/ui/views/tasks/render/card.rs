@@ -1,12 +1,10 @@
 use super::*;
-use crate::tasks::TaskStage;
 use crate::tasks::task_manager;
 use crate::ui::animation::{spring_motion, spring_smooth, spring_snappy};
-use crate::ui::components::icon::themed_icon;
 use crate::ui::state::i18n::I18n;
 use crate::ui::theme::tokens::motion;
 use crate::ui::views::tasks::TaskCardMotionKind;
-use crate::ui::views::tasks::{TaskCardViewModel, TaskConfirmAction, TasksPageView};
+use crate::ui::views::tasks::{TaskCardViewModel, TaskFilter, TasksPageView};
 use gpui::AnimationExt;
 use gpui::render_fingerprint;
 
@@ -15,80 +13,6 @@ use gpui::render_fingerprint;
 
 fn stable_task_id(task_id: &str) -> u64 {
     render_fingerprint(task_id)
-}
-
-fn meta_item(
-    colors: &ThemeColors,
-    label: SharedString,
-    value: impl Into<SharedString>,
-    accent: Hsla,
-) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .child(
-            div()
-                .text_size(px(10.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(task_text_secondary(colors))
-                .child(label),
-        )
-        .child(
-            div()
-                .text_size(px(10.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(accent)
-                .child(value.into()),
-        )
-}
-
-fn meta_separator(colors: &ThemeColors) -> Div {
-    div()
-        .w(px(2.))
-        .h(px(2.))
-        .rounded(px(crate::ui::theme::tokens::radius::FULL))
-        .bg(Hsla {
-            a: 0.16,
-            ..task_text_secondary(colors)
-        })
-}
-
-fn task_amount_text(_i18n: &I18n, model: &TaskCardViewModel) -> SharedString {
-    if model.stage.code().starts_with("map_")
-        || [
-            TaskStage::MAP_GENERATE_RECORDS,
-            TaskStage::MAP_READ_BUNDLE,
-            TaskStage::MAP_CHECK_TARGET,
-            TaskStage::MAP_CREATE_UNDO_SNAPSHOT,
-            TaskStage::MAP_COMMIT,
-            TaskStage::MAP_SAVE_UNDO_HISTORY,
-            TaskStage::MAP_MATCH_BLOCKS,
-            TaskStage::MAP_VOXELIZE,
-            TaskStage::MAP_SAVE_PREVIEW,
-            TaskStage::MAP_GENERATE_MAPS,
-            TaskStage::MAP_MERGE_PREVIEW,
-            TaskStage::MAP_CROP_SCALE_MATCH,
-        ]
-        .contains(&model.stage)
-    {
-        return model.total.map_or_else(
-            || SharedString::from(model.done.to_string()),
-            |total| SharedString::from(format!("{} / {total}", model.done)),
-        );
-    }
-    if model.task_type == task_manager::TaskType::Workflow {
-        return SharedString::from(format!("{:.1}%", model.percent.unwrap_or(0.0)));
-    }
-    let done = crate::utils::format_bytes::compact(model.done);
-    match model.total {
-        Some(total) => SharedString::from(format!(
-            "{} / {}",
-            done,
-            crate::utils::format_bytes::compact(total)
-        )),
-        None => t!("Tasks.completed_amount", done = done),
-    }
 }
 
 fn thread_label_text(
@@ -113,434 +37,364 @@ fn status_label(_i18n: &I18n, model: &TaskCardViewModel) -> SharedString {
         "completed" => t!("Tasks.status.completed"),
         "cancelled" => t!("Tasks.status.cancelled"),
         "error" => t!("Tasks.status.error"),
-        _ => model
-            .speed_text
-            .as_ref()
-            .map(|value| SharedString::from(value.clone()))
-            .unwrap_or_else(|| {
-                if matches!(
-                    model.stage.code(),
-                    "extracting"
-                        | "preparing_files"
-                        | "patching"
-                        | "installing_linux_packages"
-                        | "extracting_proton_gdk"
-                        | "decrypting"
-                ) {
-                    t!("Tasks.status.writing")
-                } else {
-                    t!("Tasks.status.running")
-                }
-            }),
+        _ => SharedString::from(
+            t!("Tasks.status.running")
+                .trim_end_matches(['.', '…'])
+                .to_owned(),
+        ),
     }
 }
 
-fn header_right_text(i18n: &I18n, model: &TaskCardViewModel) -> SharedString {
-    if matches!(model.status.as_ref(), "completed" | "cancelled" | "error") {
-        return status_label(i18n, model);
+fn status_summary(model: &TaskCardViewModel, status: &str) -> SharedString {
+    // Only transfers report a byte size. Workflow steps and launch results
+    // must never be displayed as file sizes (e.g. "5 B / 5 B").
+    if model.task_type == task_manager::TaskType::Transfer {
+        if let Some(total) = model.total.filter(|total| *total > 0) {
+            return format!("{status} · {}", crate::utils::format_bytes::format(total)).into();
+        }
     }
+    status.to_owned().into()
+}
 
-    if model.task_type == task_manager::TaskType::Workflow {
-        return status_label(i18n, model);
-    }
-    model
-        .speed_text
-        .as_ref()
-        .map(|value| SharedString::from(value.clone()))
-        .unwrap_or_else(|| status_label(i18n, model))
+fn has_progress(status: &str) -> bool {
+    !matches!(status, "completed" | "cancelled" | "error")
 }
 
 pub(super) fn render(
     colors: &ThemeColors,
     model: &TaskCardViewModel,
     motion: Option<TaskCardMotionKind>,
+    compact: bool,
     cx: &mut Context<TasksPageView>,
 ) -> impl IntoElement {
     let i18n = cx.global::<I18n>();
     let task_id = model.id.clone();
-    let kind = task_visual_kind(model.stage.code(), model.status.as_ref());
-    let accent = task_status_accent(model.status.as_ref(), kind, colors);
-    let icon_path = task_visual_icon(kind);
-    let progress_percent = model.percent;
-    let paused = model.status.as_ref() == "paused";
-
-    let mut actions = div().flex().items_center().justify_center().gap(px(8.));
+    let status = model.status.as_ref();
+    let kind = task_visual_kind(model.stage.code());
+    let active = has_progress(status);
+    let paused = status == "paused";
+    let pausing = status == "pausing";
+    let card_padding = if compact { 15. } else { 22. };
+    let paused_warning_color = colors.danger;
+    let stable_id = stable_task_id(task_id.as_ref());
+    let mut actions = h_stack().flex_none().items_center().gap(px(6.));
     if model.can_pause {
-        let button_task_id = task_id.clone();
-        let pause_icon = if paused {
+        let id = task_id.clone();
+        let icon = if paused {
             lucide_gpui::icon!(play)
         } else {
             lucide_gpui::icon!(pause)
         };
-        actions = actions.child(
-            task_icon_button(
-                ("task-toggle-pause", stable_task_id(button_task_id.as_ref())),
-                pause_icon,
-                false,
-                true,
-                colors,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_pause_task(button_task_id.clone(), cx);
-            })),
-        );
-    }
-    if model.can_cancel {
-        let button_task_id = task_id.clone();
-        actions = actions.child(
-            task_icon_button(
-                ("task-cancel", stable_task_id(button_task_id.as_ref())),
-                lucide_gpui::icon!(x),
-                true,
-                true,
-                colors,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.prompt_cancel_task(button_task_id.clone(), cx);
-            })),
-        );
-    }
-    if model.can_remove {
-        let button_task_id = task_id.clone();
-        actions = actions.child(
-            task_icon_button(
-                ("task-remove", stable_task_id(button_task_id.as_ref())),
-                lucide_gpui::icon!(x),
-                true,
-                true,
-                colors,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.perform_confirm_action(
-                    button_task_id.clone(),
-                    TaskConfirmAction::RemoveTask,
-                    cx,
-                );
-            })),
-        );
-    }
-
-    // The percent label next to the bar already reports workflow progress, so
-    // the metrics row only carries the extra transfer details.
-    let mut metrics = div().flex().items_start().flex_wrap().gap(px(10.));
-    let mut has_metrics = false;
-    if model.task_type != task_manager::TaskType::Workflow {
-        metrics = metrics.child(meta_item(
-            colors,
-            t!("Tasks.progress"),
-            task_amount_text(i18n, model),
-            task_text_tertiary(colors),
-        ));
-        has_metrics = true;
-    }
-    if let Some(thread_text) = thread_label_text(i18n, model.worker_active, model.worker_total) {
-        if has_metrics {
-            metrics = metrics.child(meta_separator(colors));
-        }
-        metrics = metrics.child(meta_item(
-            colors,
-            t!("Tasks.threads"),
-            thread_text,
-            task_text_tertiary(colors),
-        ));
-        has_metrics = true;
-    }
-    if let Some(eta_text) = model.eta_text.as_ref() {
-        if has_metrics {
-            metrics = metrics.child(meta_separator(colors));
-        }
-        metrics = metrics.child(meta_item(
-            colors,
-            t!("Tasks.eta"),
-            SharedString::from(eta_text.clone()),
-            task_text_tertiary(colors),
-        ));
-        has_metrics = true;
-    }
-
-    let header_right_value = header_right_text(i18n, model);
-    let header_right_color = if paused {
-        task_warning_color(colors)
-    } else {
-        accent
-    };
-    let paused_warning_color = task_warning_color(colors);
-    let completed_accent = task_status_accent("completed", kind, colors);
-    let card_hover_surface = Hsla {
-        a: 0.96,
-        ..task_card_hover_bg(colors)
-    };
-
-    let message_line = model.message.as_ref().map(|message| {
-        let is_error = model.status.as_ref() == "error";
-        let color = if is_error {
-            colors.danger
+        let label = if paused {
+            t!("Tasks.resume_action")
         } else {
-            task_text_secondary(colors)
+            t!("Tasks.pause_action")
         };
-        let error_title = SharedString::from(model.title.clone());
-        let error_message = SharedString::from(message.clone());
-        let error_task_id = task_id.clone();
-        div()
-            .id(("task-message", stable_task_id(task_id.as_ref())))
-            .w_full()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .text_size(px(11.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(color)
-            .child(SharedString::from(message.clone()))
-            .when(is_error, |this| {
-                this.cursor_pointer()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.open_error_dialog(
-                            error_task_id.clone(),
-                            error_title.clone(),
-                            error_message.clone(),
-                            cx,
-                        );
+        actions = actions.child(
+            crate::ui::components::tooltip::Tooltip::new(label).attach(
+                task_icon_button(
+                    ("task-toggle-pause", stable_id),
+                    icon,
+                    colors.text_primary,
+                    !pausing,
+                    colors,
+                )
+                .when(!pausing, |button| {
+                    button.on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        if event.standard_click() {
+                            this.toggle_pause_task(id.clone(), cx);
+                        }
                     }))
-            })
-            .into_any_element()
-    });
+                }),
+            ),
+        );
+    }
+    if model.can_cancel && status != "cancelling" {
+        let id = task_id.clone();
+        actions = actions.child(
+            crate::ui::components::tooltip::Tooltip::new(t!("Tasks.cancel_task")).attach(
+                task_icon_button(
+                    ("task-cancel", stable_id),
+                    lucide_gpui::icon!(x),
+                    colors.text_primary,
+                    true,
+                    colors,
+                )
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    if event.standard_click() {
+                        this.prompt_cancel_task(id.clone(), cx);
+                    }
+                })),
+            ),
+        );
+    }
+    if matches!(status, "cancelled" | "error")
+        && crate::core::curseforge::export::can_retry_managed(task_id.as_ref())
+    {
+        let id = task_id.clone();
+        actions = actions.child(
+            crate::ui::components::tooltip::Tooltip::new(t!("common.retry")).attach(
+                task_icon_button(
+                    ("task-retry-transfer", stable_id),
+                    lucide_gpui::icon!(rotate_ccw),
+                    colors.text_primary,
+                    true,
+                    colors,
+                )
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    if event.standard_click() {
+                        match crate::core::curseforge::export::retry_managed(id.as_ref()) {
+                            Ok(()) => {
+                                this.select_filter(TaskFilter::All, cx);
+                                crate::ui::components::toast::success(
+                                    cx,
+                                    t!("CurseForge.export_queued"),
+                                );
+                            }
+                            Err(error) => {
+                                crate::ui::components::toast::error(cx, error.into());
+                            }
+                        }
+                    }
+                })),
+            ),
+        );
+    }
+    if status == "completed" {
+        let id = task_id.clone();
+        actions = actions.child(
+            crate::ui::components::tooltip::Tooltip::new(t!("Tasks.view_result")).attach(
+                task_icon_button(
+                    ("task-result", stable_id),
+                    lucide_gpui::icon!(circle_check),
+                    colors.accent_text,
+                    true,
+                    colors,
+                )
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    if event.standard_click() {
+                        this.open_task_details(id.clone(), cx);
+                    }
+                })),
+            ),
+        );
+    }
+    let id = task_id.clone();
+    actions = actions.child(
+        crate::ui::components::tooltip::Tooltip::new(t!("Tasks.detail_title")).attach(
+            task_icon_button(
+                ("task-details", stable_id),
+                lucide_gpui::icon!(ellipsis),
+                colors.text_primary,
+                true,
+                colors,
+            )
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                if event.standard_click() {
+                    this.open_task_details(id.clone(), cx);
+                }
+            })),
+        ),
+    );
+    let status_text = status_label(i18n, model);
+    let percent_text = model
+        .percent
+        .filter(|value| value.is_finite())
+        .map(|value| SharedString::from(format!("{:.0}%", value.clamp(0., 100.))));
+    let transfer_info = if paused {
+        t!("Tasks.waiting_resume")
+    } else {
+        let parts = [
+            model.speed_text.as_deref().map(str::to_owned),
+            thread_label_text(i18n, model.worker_active, model.worker_total)
+                .map(|label| label.to_string()),
+            model.eta_text.as_deref().map(str::to_owned),
+        ];
+        let summary = parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        if summary.is_empty() {
+            crate::ui::views::tasks::task_stage_text(&model.stage)
+        } else {
+            summary.into()
+        }
+    };
 
-    let base_card = crate::ui::components::page_shell::glass_card(colors)
-        .id(("task-card", stable_task_id(task_id.as_ref())))
+    let base_card = crate::ui::components::page_shell::page_panel(colors)
+        .id(("task-card", stable_id))
         .w_full()
-        .min_h(px(0.))
-        .px(px(16.))
-        .py(px(13.))
+        .flex_none()
+        .rounded(px(17.))
+        .p(px(card_padding))
         .flex()
-        .items_start()
-        .gap(px(14.))
-        .hover(|this| this.bg(card_hover_surface))
-        .when(paused, |this| {
-            this.opacity(0.72).border_color(Hsla {
-                a: 0.18,
-                ..task_warning_color(colors)
-            })
-        })
+        .flex_col()
+        .gap(px(18.))
         .child(
-            div()
-                .flex_none()
-                .mt(px(1.))
-                .w(px(40.))
-                .h(px(40.))
-                .rounded(px(crate::ui::theme::tokens::radius::SM))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(Hsla { a: 0.08, ..accent })
-                .child(themed_icon(icon_path, 21.0, accent)),
-        )
-        .child(
-            div()
-                .flex_1()
+            h_stack()
                 .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(7.))
+                .items_center()
+                .gap(px(12.))
+                .child(task_tile(kind, colors))
                 .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.))
+                    v_stack()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(1.))
                         .child(
-                            div().flex_1().min_w(px(0.)).child(
-                                div()
-                                    .w_full()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(task_text_main(colors))
-                                    .child(SharedString::from(model.title.clone())),
-                            ),
+                            div()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(14.))
+                                .line_height(px(21.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(SharedString::from(model.title.clone())),
                         )
                         .child(
                             div()
-                                .flex_none()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(header_right_color)
-                                .child(header_right_value),
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(13.))
+                                .line_height(px(19.))
+                                .text_color(colors.text_secondary)
+                                .child(status_summary(model, status_text.as_ref())),
                         ),
                 )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(div().flex_1().min_w(px(0.)).child(super::progress::panel(
-                            task_id.as_ref(),
-                            kind,
-                            colors,
-                            model.status.as_ref(),
-                            progress_percent,
-                            model.downloaded_segments.as_deref(),
-                            &model.thread_segments,
-                            6.0,
-                        )))
-                        .child(
-                            div()
-                                .flex_none()
-                                .min_w(px(40.))
-                                .text_align(gpui::TextAlign::Right)
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(
-                                    if matches!(
-                                        model.status.as_ref(),
-                                        "completed" | "cancelled" | "error"
-                                    ) {
-                                        accent
-                                    } else {
-                                        task_text_secondary(colors)
-                                    },
-                                )
-                                .child(SharedString::from(format!(
-                                    "{:.1}%",
-                                    progress_percent.unwrap_or(0.0).clamp(0.0, 100.0)
-                                ))),
-                        ),
-                )
-                .children(message_line)
-                .when(!model.children.is_empty(), |this| {
-                    this.child(
+                .child(actions),
+        )
+        .when(active, |card| {
+            card.child(super::progress::panel(
+                task_id.as_ref(),
+                kind,
+                colors,
+                status,
+                model.percent,
+                model.downloaded_segments.as_deref(),
+                &model.thread_segments,
+                7.,
+            ))
+            .child(
+                h_stack()
+                    .w_full()
+                    .min_w(px(0.))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .text_size(px(13.))
+                    .line_height(px(19.5))
+                    .text_color(colors.text_secondary)
+                    .child(div().flex_1().min_w(px(0.)).truncate().child(transfer_info))
+                    .children(percent_text.map(|value| div().flex_none().child(value))),
+            )
+        })
+        .when(active && !model.children.is_empty(), |this| {
+            this.child(
+                div()
+                    .w_full()
+                    .mt(px(2.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .children(model.children.iter().map(|child| {
+                        let kind = task_visual_kind(child.stage.code());
+                        let color = task_status_accent(child.status.as_ref(), kind, colors);
+                        let label = match child.status.as_ref() {
+                            "queued" => t!("Tasks.status.queued"),
+                            "pausing" => t!("Tasks.status.pausing"),
+                            "paused" => t!("Tasks.status.paused"),
+                            "completed" => t!("Tasks.status.completed"),
+                            "error" => t!("Tasks.status.error"),
+                            "cancelled" => t!("Tasks.status.cancelled"),
+                            "cancelling" => t!("Tasks.status.cancelling"),
+                            _ => {
+                                let progress =
+                                    child.percent.map(|percent| format!("{percent:.1}%"));
+                                let rate = child.speed_text.as_ref().map(|rate| rate.to_string());
+                                SharedString::from(match (progress, rate) {
+                                    (Some(progress), Some(rate)) => {
+                                        format!("{progress} · {rate}")
+                                    }
+                                    (Some(progress), None) => progress,
+                                    (None, Some(rate)) => rate,
+                                    (None, None) => t!("Tasks.status.running").to_string(),
+                                })
+                            }
+                        };
+                        let is_error = child.status.as_ref() == "error";
+                        let error_id = child.id.clone();
+                        let error_title = SharedString::from(child.title.clone());
+                        let error_message = child
+                            .message
+                            .as_ref()
+                            .map(|message| SharedString::from(message.clone()))
+                            .unwrap_or_else(|| t!("Tasks.status.error"));
                         div()
                             .w_full()
-                            .mt(px(2.))
+                            .pl(px(child.depth as f32 * 12.))
                             .flex()
                             .flex_col()
-                            .gap(px(8.))
-                            .children(model.children.iter().map(|child| {
-                                let kind =
-                                    task_visual_kind(child.stage.code(), child.status.as_ref());
-                                let color = task_status_accent(child.status.as_ref(), kind, colors);
-                                let label = match child.status.as_ref() {
-                                    "queued" => t!("Tasks.status.queued"),
-                                    "pausing" => t!("Tasks.status.pausing"),
-                                    "paused" => t!("Tasks.status.paused"),
-                                    "completed" => t!("Tasks.status.completed"),
-                                    "error" => t!("Tasks.status.error"),
-                                    "cancelled" => t!("Tasks.status.cancelled"),
-                                    "cancelling" => t!("Tasks.status.cancelling"),
-                                    _ => {
-                                        let progress =
-                                            child.percent.map(|percent| format!("{percent:.1}%"));
-                                        let rate =
-                                            child.speed_text.as_ref().map(|rate| rate.to_string());
-                                        SharedString::from(match (progress, rate) {
-                                            (Some(progress), Some(rate)) => {
-                                                format!("{progress} · {rate}")
-                                            }
-                                            (Some(progress), None) => progress,
-                                            (None, Some(rate)) => rate,
-                                            (None, None) => t!("Tasks.status.running").to_string(),
-                                        })
-                                    }
-                                };
-                                let is_error = child.status.as_ref() == "error";
-                                let error_id = child.id.clone();
-                                let error_title = SharedString::from(child.title.clone());
-                                let error_message = child
-                                    .message
-                                    .as_ref()
-                                    .map(|message| SharedString::from(message.clone()))
-                                    .unwrap_or_else(|| t!("Tasks.status.error"));
+                            .gap(px(4.))
+                            .when(child.depth == 0, |row| {
+                                row.pl(px(9.)).border_l_1().border_color(Hsla {
+                                    a: 0.16,
+                                    ..colors.accent
+                                })
+                            })
+                            .child(
                                 div()
                                     .w_full()
-                                    .pl(px(child.depth as f32 * 12.))
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
-                                    .when(child.depth == 0, |row| {
-                                        row.pl(px(9.))
-                                            .border_l_1()
-                                            .border_color(Hsla { a: 0.16, ..accent })
-                                    })
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
                                     .child(
                                         div()
-                                            .w_full()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.))
-                                                    .text_size(px(11.))
-                                                    .text_color(task_text_secondary(colors))
-                                                    .child(SharedString::from(child.title.clone())),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_none()
-                                                    .text_size(px(11.))
-                                                    .text_color(color)
-                                                    .child(label),
-                                            ),
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .text_size(px(11.))
+                                            .text_color(task_text_secondary(colors))
+                                            .child(SharedString::from(child.title.clone())),
                                     )
-                                    .child(super::progress::panel(
-                                        child.id.as_ref(),
-                                        kind,
-                                        colors,
-                                        child.status.as_ref(),
-                                        child.percent,
-                                        child.downloaded_segments.as_deref(),
-                                        &child.thread_segments,
-                                        4.0,
-                                    ))
-                                    .when(is_error, |row| {
-                                        row.child(
-                                            div()
-                                                .id((
-                                                    "task-child-error",
-                                                    stable_task_id(error_id.as_ref()),
-                                                ))
-                                                .w_full()
-                                                .text_size(px(11.))
-                                                .text_color(colors.danger)
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .whitespace_nowrap()
-                                                .cursor_pointer()
-                                                .child(error_message.clone())
-                                                .on_click(cx.listener(move |view, _, _, cx| {
-                                                    view.open_error_dialog(
-                                                        error_id.clone(),
-                                                        error_title.clone(),
-                                                        error_message.clone(),
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                    })
-                            })),
-                    )
-                })
-                .when(has_metrics, |this| this.child(metrics)),
-        )
-        .when(
-            model.can_pause || model.can_cancel || model.can_remove,
-            |this| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .mt(px(1.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(actions),
-                )
-            },
-        );
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(11.))
+                                            .text_color(color)
+                                            .child(label),
+                                    ),
+                            )
+                            .child(super::progress::panel(
+                                child.id.as_ref(),
+                                kind,
+                                colors,
+                                child.status.as_ref(),
+                                child.percent,
+                                child.downloaded_segments.as_deref(),
+                                &child.thread_segments,
+                                4.0,
+                            ))
+                            .when(is_error, |row| {
+                                row.child(
+                                    div()
+                                        .id(("task-child-error", stable_task_id(error_id.as_ref())))
+                                        .w_full()
+                                        .text_size(px(11.))
+                                        .text_color(colors.danger)
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .child(error_message.clone())
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.open_error_dialog(
+                                                error_id.clone(),
+                                                error_title.clone(),
+                                                error_message.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                    })),
+            )
+        });
 
     if let Some(motion_kind) = motion {
         return match motion_kind {
@@ -559,53 +413,6 @@ pub(super) fn render(
                 )
                 .expect("animation declares presentation properties")
                 .into_any_element(),
-            TaskCardMotionKind::Complete => base_card
-                .with_animation(
-                    (
-                        "task-card-motion-complete",
-                        stable_task_id(model.id.as_ref()),
-                    ),
-                    spring_motion(spring_smooth()),
-                    move |card, progress| {
-                        let pulse = if progress < 0.5 {
-                            progress * 2.0
-                        } else {
-                            ((1.0 - progress) * 2.0).clamp(0.0, 1.0)
-                        };
-                        card.opacity(0.88 + pulse * 0.12)
-                            .border_color(Hsla {
-                                a: 0.10 + pulse * 0.26,
-                                ..completed_accent
-                            })
-                            .bg(Hsla {
-                                a: 0.08 + pulse * 0.10,
-                                ..completed_accent
-                            })
-                    },
-                )
-                .into_any_element(),
-            TaskCardMotionKind::Warn => base_card
-                .with_animation(
-                    ("task-card-motion-warn", stable_task_id(model.id.as_ref())),
-                    spring_motion(spring_smooth()),
-                    move |card, progress| {
-                        let pulse = if progress < 0.5 {
-                            progress * 2.0
-                        } else {
-                            ((1.0 - progress) * 2.0).clamp(0.0, 1.0)
-                        };
-                        card.opacity(0.92 + pulse * 0.08)
-                            .border_color(Hsla {
-                                a: 0.12 + pulse * 0.24,
-                                ..paused_warning_color
-                            })
-                            .bg(Hsla {
-                                a: 0.04 + pulse * 0.08,
-                                ..paused_warning_color
-                            })
-                    },
-                )
-                .into_any_element(),
             TaskCardMotionKind::Exit => base_card
                 .with_animation(
                     ("task-card-motion-exit", stable_task_id(model.id.as_ref())),
@@ -615,11 +422,8 @@ pub(super) fn render(
                         let fade = 1.0 - progress;
                         let collapsed = fade;
                         card.opacity(fade)
-                            .relative()
-                            .top(px(-motion::ENTRANCE_OFFSET * progress))
                             .max_h(px(144.0 * collapsed))
-                            .px(px(16.0 * collapsed))
-                            .py(px(14.0 * collapsed))
+                            .p(px(card_padding * collapsed))
                             .border_color(Hsla {
                                 a: 0.06 * fade,
                                 ..paused_warning_color

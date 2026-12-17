@@ -2,6 +2,10 @@ use super::*;
 
 impl MainWindowView {
     pub(super) fn sync_page_active_flags(&mut self, route: &RouteTarget, cx: &mut Context<Self>) {
+        if let Some(view) = &self.account_page_view {
+            let active = matches!(route, RouteTarget::Builtin(AppRoute::Account));
+            view.update(cx, |view, cx| view.set_active(active, cx));
+        }
         let home_page_active = matches!(route, RouteTarget::Builtin(AppRoute::Home));
         if let Some(view) = &self.home_page_view {
             let _ = view.update(cx, |view, cx| {
@@ -37,7 +41,7 @@ impl MainWindowView {
         let settings_page_active = matches!(route, RouteTarget::Builtin(AppRoute::Settings));
         if let Some(view) = &self.settings_page_view {
             let _ = view.update(cx, |view, cx| {
-                view.set_active(settings_page_active, cx);
+                view.set_active(settings_page_active, self.recent_page_target.as_ref(), cx);
                 Ok::<(), anyhow::Error>(())
             });
         }
@@ -45,10 +49,17 @@ impl MainWindowView {
 
     pub(super) fn ensure_builtin_page(&mut self, route: AppRoute, cx: &mut Context<Self>) {
         match route {
-            AppRoute::Home => {
-                let _ = get_or_create_page_view(&mut self.home_page_view, cx, |cx| {
-                    cx.new(|cx| crate::ui::views::home::HomePageView::new(None, cx))
+            AppRoute::Account => {
+                let _ = get_or_create_page_view(&mut self.account_page_view, cx, |cx| {
+                    cx.new(chrome::auth::AccountPage::new)
                 });
+            }
+            AppRoute::Home => {
+                if self.home_page_view.is_none() {
+                    self.home_page_view = Some(cx.new(|cx| {
+                        crate::ui::views::home::HomePageView::new(cx)
+                    }));
+                }
             }
             AppRoute::Download => {
                 let _ = get_or_create_page_view(&mut self.download_page_view, cx, |cx| {
@@ -102,7 +113,7 @@ impl MainWindowView {
 
     pub(super) fn ensure_page_view(&mut self, target: &RouteTarget, cx: &mut Context<Self>) {
         match target {
-            RouteTarget::Tools => {}
+            RouteTarget::Tools | RouteTarget::Diagnostics => {}
             RouteTarget::Builtin(route) => {
                 self.ensure_builtin_page(*route, cx);
             }
@@ -149,24 +160,25 @@ impl MainWindowView {
     pub(super) fn install_reactors(&mut self, cx: &mut Context<Self>) {
         let mut import_view = cx
             .global::<crate::ui::state::import::ImportOverlayState>()
-            .active
-            .as_ref()
-            .filter(|entry| entry.owner_window_id == self.window_id)
-            .map(|entry| entry.view.entity_id());
+            .entity_in(self.window_id);
         self._reactor_subscriptions.push(
             cx.observe_global::<crate::ui::state::import::ImportOverlayState>(move |this, cx| {
-                let next = cx
-                    .global::<crate::ui::state::import::ImportOverlayState>()
-                    .active
-                    .as_ref()
-                    .filter(|entry| entry.owner_window_id == this.window_id)
-                    .map(|entry| entry.view.entity_id());
+                let next = cx.global::<crate::ui::state::import::ImportOverlayState>()
+                    .entity_in(this.window_id);
                 if import_view != next {
                     import_view = next;
                     cx.notify();
                 }
             }),
         );
+        self._reactor_subscriptions.push(
+            cx.observe_global::<crate::ui::state::bedrock_auth::BedrockAuthState>(|this, cx| {
+                if this.account_page_view.as_ref().is_some_and(|page| page.read(cx).is_active()) {
+                    cx.notify();
+                }
+            }),
+        );
+
         self._route_subscriptions
             .push(cx.observe_global::<gpui_router::RouterState>(|this, cx| {
                 let route = crate::ui::navigation::current_route_target(cx);
@@ -249,9 +261,12 @@ impl MainWindowView {
                     state.submitting_sentry,
                     state.auto_report_attempted,
                 );
-                if this.last_diagnostics_render_signature != signature {
+                let changed = this.last_diagnostics_render_signature != signature;
+                if changed {
                     this.last_diagnostics_render_signature = signature;
                     this.diagnostics_visible = state.has_visible_report();
+                }
+                if changed || matches!(crate::ui::navigation::current_route_target(cx), RouteTarget::Diagnostics | RouteTarget::Tools) {
                     cx.notify();
                 }
             }),
@@ -280,11 +295,6 @@ impl MainWindowView {
                 let route = navigation::resolve_tool_route(raw.clone(), cx);
                 if raw != route && matches!(raw, RouteTarget::Tool { .. } | RouteTarget::Tools) {
                     navigation::navigate_target(cx, route);
-                } else {
-                    let index = route.visual_index(cx);
-                    if cx.global::<crate::ui::state::navigation::NavState>().visual_active_index() != index {
-                        cx.update_global(|nav: &mut crate::ui::state::navigation::NavState, _| nav.sync_to_route(index));
-                    }
                 }
                 cx.notify();
             }),
@@ -297,7 +307,11 @@ impl MainWindowView {
                     );
                     let changed = this.settings_overlay_active != visible;
                     this.settings_overlay_active = visible;
-                    if changed && crate::ui::navigation::current_route(cx) == AppRoute::Settings {
+                    let route = crate::ui::navigation::current_route_target(cx);
+                    if route == RouteTarget::Diagnostics
+                        || (route == RouteTarget::Tools && cx.global::<crate::ui::state::diagnostics::DiagnosticsState>().tools_console_logs_here)
+                        || (changed && crate::ui::navigation::current_route(cx) == AppRoute::Settings)
+                    {
                         cx.notify();
                     }
                 },
@@ -391,12 +405,11 @@ impl MainWindowView {
                 state.release_curseforge_tab_state(cx);
                 state.release_native_mod_state();
                 state.search_input = None;
-                state.page_jump_input = None;
+                state.page_jump = None;
                 state.search_query = SharedString::from("");
-                state.page_index = 0;
+                state.set_page_index(0);
                 state.tab = crate::ui::views::download::state::DownloadTab::Game;
-                state.tab_anim_seq = 0;
-                state.tab_anim_from = crate::ui::views::download::state::DownloadTab::Game;
+                state.tab_fade_started_at = None;
                 trace!(
                     "release download page game_versions={} mods={} categories={} versions={}",
                     game_versions_before, mods_before, categories_before, versions_before
@@ -455,55 +468,12 @@ impl MainWindowView {
             return;
         }
 
-        let custom_style = cx.update_global(
-            |state: &mut crate::ui::views::settings::state::SettingsPageState, _cx| {
-                let custom_style = if state.commit_background_blur_preview() {
-                    Some((
-                        state.theme_color.to_string(),
-                        state.background_option.to_string(),
-                        state.local_image_path.to_string(),
-                        state.network_image_url.to_string(),
-                        state.background_blur,
-                        state.show_launch_animation,
-                        state.font_source.to_string(),
-                        state.local_font_path.to_string(),
-                        state.local_font_family.to_string(),
-                        state.system_font_family.to_string(),
-                    ))
-                } else {
-                    None
-                };
+        cx.update_global(
+            |state: &mut crate::ui::views::settings::state::SettingsPageState, cx| {
+                crate::ui::views::settings::commit_background_preview(state, cx);
                 state.release_route_state();
-                custom_style
             },
         );
-        if let Some((
-            theme,
-            option,
-            local,
-            network,
-            blur,
-            anim,
-            font_source,
-            local_font_path,
-            local_font_family,
-            system_font_family,
-        )) = custom_style
-        {
-            self.persist_settings_custom_style(
-                theme,
-                option,
-                local,
-                network,
-                blur,
-                anim,
-                font_source,
-                local_font_path,
-                local_font_family,
-                system_font_family,
-                cx,
-            );
-        }
     }
 
     pub(super) fn release_home_page(&mut self) {
@@ -644,7 +614,12 @@ impl MainWindowView {
         .detach();
     }
 
-    pub fn new(startup_check_updates: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        startup_check_updates: bool,
+        switching: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let settings = cx.global::<crate::ui::views::settings::state::SettingsPageState>();
         let background_option = settings.background_option.clone();
         let local_image_path = settings.local_image_path.clone();
@@ -702,6 +677,7 @@ impl MainWindowView {
             download_overlay_view: cx
                 .new(|cx| page_overlay::PageOverlayView::new(AppRoute::Download, cx)),
             chrome_view: None,
+            account_page_view: None,
             home_page_view: None,
             download_page_view: None,
             manage_page_view: None,
@@ -736,11 +712,14 @@ impl MainWindowView {
             last_route_for_side_effects: None,
             recent_page_target: None,
             route_transition_started_at: None,
+            route_entrance: RouteEntrance::default(),
+            startup_entrance: startup_entrance::Entrance::default(),
+            startup_frame: startup_entrance::Frame::default(),
             runtime_font_logged: false,
             startup_route_bootstrapped: false,
-            startup_deferred_ready: false,
+            // Cold starts can defer the first page; a live switch cannot reveal an empty route.
+            startup_deferred_ready: switching,
             was_window_minimized: false,
-            theme_color_cache: None,
             last_diagnostics_render_signature: diagnostics_signature,
             diagnostics_visible,
             agreement_render_state,
@@ -750,7 +729,15 @@ impl MainWindowView {
             easter_egg: easter_egg::EasterEggState::default(),
         };
 
+        if switching {
+            this.startup_entrance.settle();
+        }
         this.install_reactors(cx);
+        this._reactor_subscriptions.push(cx.observe_global::<AppChromeState>(|this, cx| {
+            if this.startup_entrance.sequence != cx.global::<AppChromeState>().startup_replay_sequence {
+                cx.notify();
+            }
+        }));
         this.install_window_observers(window, cx);
         this.install_easter_egg_interceptor(window, cx);
         let _ = this.ensure_download_prefs_loaded(cx);

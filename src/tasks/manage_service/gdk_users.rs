@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -5,6 +6,7 @@ use std::time::SystemTime;
 use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
 
 use crate::core::minecraft::paths::GameTargetDir;
+use crate::core::minecraft::player_directory::{RecordedXuid, is_shared, read_recorded_xuid};
 use crate::tasks::runtime::BlockingTaskOptions;
 use crate::tasks::runtime::blocking;
 
@@ -15,6 +17,8 @@ const USER_SCAN_CONCURRENCY: usize = 4;
 pub struct GdkUserDirectory {
     /// Directory name used to resolve this user's game data.
     pub folder_name: String,
+    /// Xbox identity recorded by the game, not the numeric directory name.
+    pub(crate) recorded_xuid: RecordedXuid,
     /// Whether a world folder contains a regular `level.dat` file.
     pub has_worlds: bool,
     /// Whether `games/com.mojang/Screenshots` contains a regular file.
@@ -28,8 +32,8 @@ pub struct GdkUserDirectory {
 
 /// Reads GDK users using bounded concurrent metadata scans on AppRuntime.
 ///
-/// This blocking-I/O scheduling adapter reads no file contents and does not modify
-/// game data. `Public` is excluded before scanning; symbolic links are not followed.
+/// Reads bounded options metadata plus file timestamps. Does not modify game
+/// data. `Public` is excluded before scanning; symbolic links are not followed.
 /// Unreadable entries are skipped, so timestamps describe the readable snapshot,
 /// not an atomic view of a concurrently running Minecraft process. Results retain
 /// name order with `Shared` last, regardless of scan completion order.
@@ -44,6 +48,35 @@ pub async fn load_gdk_users(users_path: PathBuf) -> Result<Vec<GdkUserDirectory>
     )
     .await?;
     scan_user_directories(directories).await
+}
+
+/// Check only directory names and their bounded account marker before scanning
+/// the underlying worlds, screenshots and servers again.
+pub(crate) async fn gdk_users_changed(
+    root: PathBuf,
+    cached: Vec<(String, crate::core::minecraft::player_directory::Evidence)>,
+) -> Result<bool, String> {
+    blocking::run(BlockingTaskOptions::hidden("核对 GDK 玩家目录"), move || {
+        player_directories_changed(&root, cached)
+    }).await
+}
+
+fn player_directories_changed(
+    root: &Path,
+    cached: Vec<(String, crate::core::minecraft::player_directory::Evidence)>,
+) -> Result<bool, String> {
+    use crate::core::minecraft::player_directory::Evidence;
+    let entries = user_directories(root)?;
+    if entries.len() != cached.len() {
+        return Ok(true);
+    }
+    let cached: HashMap<_, _> = cached.into_iter().collect();
+    Ok(entries.into_iter().any(|(folder, path)| {
+        cached.get(&folder).is_none_or(|evidence| {
+            let recorded = if is_shared(&folder) { RecordedXuid::Missing } else { read_recorded_xuid(&path) };
+            Evidence::new(&folder, recorded) != *evidence
+        })
+    }))
 }
 
 async fn scan_user_directories(
@@ -95,8 +128,14 @@ fn scan_user_directory(folder_name: String, root: &Path) -> GdkUserDirectory {
     let servers = com_mojang
         .join(GameTargetDir::MinecraftPe.name())
         .join("external_servers.txt");
+    let recorded_xuid = if is_shared(&folder_name) {
+        RecordedXuid::Missing
+    } else {
+        read_recorded_xuid(root)
+    };
     let mut user = GdkUserDirectory {
         folder_name,
+        recorded_xuid,
         has_worlds: false,
         has_screenshots: false,
         has_servers: false,

@@ -532,6 +532,9 @@ pub struct Window {
     pub(super) next_hitbox_id: HitboxId,
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
+    pub(crate) tooltip_source: Option<super::tooltip::TooltipSource>,
+    pub(super) passive_tooltip: Option<super::tooltip::PassiveTooltipLease>,
+    pub(super) passive_tooltip_binding: super::tooltip::PassiveTooltipBinding,
     // Store the usual one or two callbacks without a queue allocation. Taking
     // the queue before dispatch still leaves a fresh queue for reentrancy.
     pub(super) next_frame_callbacks: RefCell<SmallVec<[FrameCallback; 2]>>,

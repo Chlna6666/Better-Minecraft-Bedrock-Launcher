@@ -13,11 +13,18 @@ fn nearest_block_entity_positions(
     center: (i32, i32),
     query: &str,
 ) -> (usize, Vec<(i32, i32)>) {
+    // A complete x,z is a coordinate, not a substring of -x,z or x,z0.
+    // Parse it once rather than formatting every loaded block entity.
+    let pair = query.split_once(',').and_then(|(x, z)| {
+        Some((x.trim().parse::<i32>().ok()?, z.trim().parse::<i32>().ok()?))
+    });
     let terms = query.split_whitespace().collect::<Vec<_>>();
     let mut total = 0usize;
     let mut nearest = Vec::<(u64, i32, i32)>::with_capacity(MAX_VISIBLE_CANDIDATES);
     for (x, z) in points {
-        if !terms.is_empty() {
+        if let Some(target) = pair {
+            if (x, z) != target { continue; }
+        } else if !terms.is_empty() {
             let text = format!("x:{x} z:{z} {x},{z}");
             if !terms.iter().all(|term| text.contains(term)) {
                 continue;
@@ -215,5 +222,6 @@ mod tests {
         let (total, result) = nearest_block_entity_positions(points, (12, 5), "12,5");
         assert_eq!(total, 1);
         assert_eq!(result, vec![(12, 5)]);
+        assert_eq!(nearest_block_entity_positions(points, (0, 0), "-12, 5"), (1, vec![(-12, 5)]));
     }
 }

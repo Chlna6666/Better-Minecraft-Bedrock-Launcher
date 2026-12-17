@@ -1,6 +1,7 @@
 use std::fs::{self, File, FileTimes};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
+use crate::core::minecraft::player_directory::RecordedXuid;
 
 use super::{
     scan_user_directories, scan_user_directory, sort_gdk_user_directories, user_directories,
@@ -56,6 +57,42 @@ fn scan_uses_latest_nested_file_and_collects_tab_data_in_one_pass() {
         user.last_modified,
         Some(fs::metadata(settings).unwrap().modified().unwrap())
     );
+}
+
+#[test]
+fn reads_only_bounded_xuid_metadata_from_personal_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("games/com.mojang/minecraftpe/options.txt");
+    let now = SystemTime::now();
+    write_file(&file, b"\xef\xbb\xbflast_xuid:2535400000000001\r\nmp_username:Not used\r\n", now);
+    assert_eq!(scan_user_directory("100".into(), dir.path()).recorded_xuid, RecordedXuid::Value(2535400000000001));
+    assert_eq!(scan_user_directory("Shared".into(), dir.path()).recorded_xuid, RecordedXuid::Missing);
+
+    write_file(&file, b"last_xuid:1\nlast_xuid:2\n", now);
+    assert_eq!(scan_user_directory("100".into(), dir.path()).recorded_xuid, RecordedXuid::Invalid);
+    write_file(&file, b"last_xuid:0\n", now);
+    assert_eq!(scan_user_directory("100".into(), dir.path()).recorded_xuid, RecordedXuid::Missing);
+    let mut oversized = b"last_xuid:2535400000000001\n".to_vec();
+    oversized.resize(128 * 1024 + 1, b'x');
+    write_file(&file, &oversized, now);
+    assert_eq!(scan_user_directory("100".into(), dir.path()).recorded_xuid, RecordedXuid::Missing);
+}
+
+#[test]
+fn opening_picker_probe_does_not_rescan_equal_metadata_and_notices_new_users() {
+    use crate::core::minecraft::player_directory::{Evidence, folder_id};
+    let dir = tempfile::tempdir().unwrap();
+    let first = folder_id(123456).to_string();
+    let options = dir.path().join(&first).join("games/com.mojang/minecraftpe/options.txt");
+    let now = SystemTime::now();
+    write_file(&options, b"last_xuid:123456\n", now);
+    let cached = vec![(first.clone(), Evidence::new(&first, RecordedXuid::Value(123456)))];
+    assert!(!super::player_directories_changed(dir.path(), cached.clone()).unwrap());
+    write_file(&options, b"last_xuid:654321\n", now);
+    assert!(super::player_directories_changed(dir.path(), cached.clone()).unwrap());
+    write_file(&options, b"last_xuid:123456\n", now);
+    fs::create_dir(dir.path().join("a-new-user")).unwrap();
+    assert!(super::player_directories_changed(dir.path(), cached).unwrap());
 }
 
 #[test]

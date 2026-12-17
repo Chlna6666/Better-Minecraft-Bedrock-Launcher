@@ -3,7 +3,7 @@ use crate::ui::components::code_editor::{
 };
 use crate::ui::state::i18n::I18n;
 use crate::ui::state::theme::ThemeState;
-use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
+use crate::ui::theme::ThemeColors;
 use crate::ui::views::manage::data::{self, LevelDatDocument};
 use crate::ui::views::manage::level_dat_editor::{self, LevelDatJsonValidation};
 use crate::ui::views::manage::state::{ManageAssetEntry, ManagedVersionEntry};
@@ -141,12 +141,7 @@ impl CodeWindowView {
 
     fn theme_colors(&self, now: std::time::Instant, cx: &App) -> ThemeColors {
         let theme = cx.global::<ThemeState>();
-        lerp_theme_colors(
-            &LightColors::theme(),
-            &DarkColors::theme(),
-            theme.factor(now),
-            theme.accent,
-        )
+        theme.colors(now)
     }
 
     fn update_editor_render_metadata(&mut self, editor_text: &SharedString) {
@@ -352,7 +347,7 @@ impl Render for CodeWindowView {
 
         div()
             .size_full()
-            .bg(colors.settings_panel_bg)
+            .bg(colors.paper)
             .flex()
             .flex_col()
             .overflow_hidden()

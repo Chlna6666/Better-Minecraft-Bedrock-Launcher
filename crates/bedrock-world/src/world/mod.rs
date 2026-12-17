@@ -6,6 +6,8 @@
 //! validation and the LevelDB batch commit cannot race with each other.
 
 mod create;
+mod flat;
+pub use flat::FlatWorldPlan;
 /// Filesystem discovery for Minecraft Bedrock world folders.
 pub mod discover;
 mod map_bundle;

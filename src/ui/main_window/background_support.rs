@@ -81,27 +81,6 @@ pub(super) fn background_resource(source: &BackgroundSource) -> Option<AssetLoca
     }
 }
 
-pub(super) fn default_background_source() -> BackgroundSource {
-    BackgroundSource::Embedded(SharedString::from("images/background.webp"))
-}
-
-pub(super) fn uses_embedded_default_background(
-    background_option: &str,
-    local_image_path: &str,
-    network_image_url: &str,
-    network_image_refresh_nonce: u64,
-) -> bool {
-    matches!(
-        resolve_background_source(
-            background_option,
-            local_image_path,
-            network_image_url,
-            network_image_refresh_nonce,
-        ),
-        BackgroundSource::Embedded(ref path) if path.as_ref() == "images/background.webp"
-    )
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct BackgroundSettingsSnapshot {
     pub(super) loaded: bool,
@@ -109,12 +88,16 @@ pub(super) struct BackgroundSettingsSnapshot {
     pub(super) local_image_path: String,
     pub(super) network_image_url: String,
     pub(super) background_blur: f32,
+    pub(super) background_opacity: f32,
+    pub(super) home: bool,
+    pub(super) instance_cover: Option<crate::core::version::covers::InstanceCover>,
     pub(super) network_image_refresh_nonce: u64,
 }
 
 impl BackgroundSettingsSnapshot {
     pub(super) fn has_same_source(&self, other: &Self) -> bool {
-        self.loaded == other.loaded
+        self.instance_cover == other.instance_cover
+            && self.loaded == other.loaded
             && self.background_option == other.background_option
             && self.local_image_path == other.local_image_path
             && self.network_image_url == other.network_image_url
@@ -129,11 +112,12 @@ pub(super) fn resolve_background_source(
     network_image_refresh_nonce: u64,
 ) -> BackgroundSource {
     match background_option.trim().to_ascii_lowercase().as_str() {
+        "none" => BackgroundSource::None,
         "local" => normalize_local_background_path(local_image_path)
             .filter(|source| has_supported_background_extension(source))
             .map(PathBuf::from)
             .map(BackgroundSource::LocalPath)
-            .unwrap_or_else(default_background_source),
+            .unwrap_or(BackgroundSource::None),
         "network" => {
             let url = network_image_url.trim();
             if url.starts_with("http://") || url.starts_with("https://") {
@@ -145,17 +129,17 @@ pub(super) fn resolve_background_source(
                 };
                 BackgroundSource::NetworkUrl(SharedString::from(refreshed))
             } else {
-                default_background_source()
+                BackgroundSource::None
             }
         }
-        _ => default_background_source(),
+        _ => BackgroundSource::None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BackgroundSettingsSnapshot, network_background_cache_key, uses_embedded_default_background,
+        BackgroundSettingsSnapshot, BackgroundSource, network_background_cache_key, resolve_background_source,
     };
 
     fn settings_snapshot() -> BackgroundSettingsSnapshot {
@@ -164,26 +148,42 @@ mod tests {
             background_option: "local".to_string(),
             local_image_path: "C:\\demo\\background.webp".to_string(),
             network_image_url: String::new(),
-            background_blur: 12.0,
+            background_blur: 4.0,
+            background_opacity: 0.22,
+            home: false,
+            instance_cover: None,
             network_image_refresh_nonce: 0,
         }
     }
 
     #[test]
-    fn only_uses_embedded_default_background_when_source_resolves_to_default() {
-        assert!(uses_embedded_default_background("default", "", "", 0));
-        assert!(uses_embedded_default_background(
-            "default",
-            "C:\\demo\\custom.webp",
-            "https://example.com/custom.webp",
-            99
+    fn unconfigured_background_keeps_the_solid_theme() {
+        for (option, local, url) in [
+            ("none", "demo.webp", ""),
+            ("default", "demo.webp", "https://example.com/bg.png"),
+            ("local", "", ""),
+            ("network", "", "invalid"),
+        ] {
+            assert!(matches!(
+                resolve_background_source(option, local, url, 0),
+                BackgroundSource::None
+            ));
+        }
+        assert!(matches!(
+            resolve_background_source("local", "demo.webp", "", 0),
+            BackgroundSource::LocalPath(_)
         ));
-        assert!(!uses_embedded_default_background(
-            "local",
-            "C:\\demo\\custom.webp",
-            "",
-            0
-        ));
+    }
+
+    #[test]
+    fn opacity_changes_repaint_without_changing_the_source() {
+        let current = settings_snapshot();
+        let mut next = current.clone();
+        next.background_opacity = 0.65;
+        assert_ne!(current, next);
+        assert!(current.has_same_source(&next));
+        next.instance_cover = Some(crate::core::version::covers::InstanceCover::Preset(1));
+        assert!(!current.has_same_source(&next));
     }
 
     #[test]
@@ -198,7 +198,7 @@ mod tests {
     fn background_source_identity_ignores_blur_only_changes() {
         let current = settings_snapshot();
         let mut next = current.clone();
-        next.background_blur = 18.0;
+        next.background_blur = 8.0;
 
         assert!(current.has_same_source(&next));
         assert_ne!(current, next);

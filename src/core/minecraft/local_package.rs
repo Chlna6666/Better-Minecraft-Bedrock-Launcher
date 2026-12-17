@@ -6,6 +6,13 @@ use crate::core::minecraft::gdk::unpack::start_unpack_gdk_task;
 pub const LOCAL_GAME_PACKAGE_EXTENSIONS: &[&str] = &["appx", "zip", "msixvc"];
 
 pub async fn start_import(path: impl Into<PathBuf>) -> Result<String, String> {
+    start_import_into(path, None).await
+}
+
+pub(crate) async fn start_import_into(
+    path: impl Into<PathBuf>,
+    parent: Option<PathBuf>,
+) -> Result<String, String> {
     let path = path.into();
     let extension = path
         .extension()
@@ -27,7 +34,7 @@ pub async fn start_import(path: impl Into<PathBuf>) -> Result<String, String> {
     }
     let preferred = package_folder_name(&path).to_owned();
     let folder = crate::tasks::runtime::blocking::run_io(move || {
-        crate::core::version::locations::reserve(&preferred, None)
+        crate::core::version::locations::reserve(&preferred, parent.as_deref())
     })
     .await?
     .map_err(|error| error.to_string())?;

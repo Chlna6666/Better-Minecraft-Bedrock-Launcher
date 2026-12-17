@@ -8,17 +8,16 @@ use super::model::{
     MapFrameGridPreview, MapViewport, Marker, OverlayOptions, PastePreview, PastePreviewImage,
     ProfessionalOverlayPaintCache, SlimeOverlayRunCache,
 };
-use super::paint::{draw_map_canvas, draw_professional_overlay_canvas};
+use super::paint::{draw_map_canvas, draw_professional_overlay_canvas, neutral_map_color};
 use super::selection::{
     ChunkSelection, ExistingSelectionTarget, SelectionResizeHandle, SelectionScreenBounds,
-    chunk_from_block, exact_selection_chunks, existing_selection_target,
-    chunks_are_rectangular, contains_chunk,
-    set_right_modifier_requested,
+    chunk_from_block, chunks_are_rectangular, contains_chunk, exact_selection_chunks,
+    existing_selection_target, set_right_modifier_requested,
 };
-use super::tile_state::{MapRenderRange, PaintTile};
+use super::tile_state::PaintTile;
 use super::viewport::{
-    TileBounds, block_screen_x, block_screen_y, paint_order_tiles, ruler_blocks, tile_bounds_count,
-    tile_paint_rect, tile_paint_sort_key, tile_render_range, screen_position,
+    TileBounds, block_screen_x, block_screen_y, ruler_blocks, screen_position, tile_paint_rect,
+    tile_render_range,
 };
 use super::world3d::camera_overlay::{CameraOverlayContext, MapCameraOverlayView};
 use super::world3d::types::{CameraOverlayMode, World3dCameraSnapshot};
@@ -199,53 +198,6 @@ fn paint_map_images<'a>(
     }
 }
 
-fn paint_unloaded_tile_placeholders(
-    window: &mut Window,
-    bounds: Bounds<Pixels>,
-    viewport: MapViewport,
-    layout: RenderLayout,
-    render_range: Option<MapRenderRange>,
-    paint_tiles: &[PaintTile],
-    colors: ThemeColors,
-) {
-    let Some(render_range) = render_range else {
-        return;
-    };
-    let tile_bounds = render_range.tile_bounds();
-    if tile_bounds_count(tile_bounds) > 1024 {
-        return;
-    }
-    let loaded_color = Hsla {
-        a: 0.18,
-        ..colors.surface
-    };
-    let empty_color = Hsla {
-        a: 0.10,
-        ..colors.surface
-    };
-    for coord in paint_order_tiles(tile_bounds) {
-        if paint_tiles
-            .binary_search_by_key(&tile_paint_sort_key(coord), |tile| {
-                tile_paint_sort_key(tile.coord)
-            })
-            .is_ok()
-        {
-            continue;
-        }
-        let Some(rect) = tile_paint_rect(viewport, layout, render_range, coord.0, coord.1)
-            .and_then(|rect| rect.into_bounds(bounds))
-        else {
-            continue;
-        };
-        let color = if (coord.0.saturating_add(coord.1) & 1) == 0 {
-            loaded_color
-        } else {
-            empty_color
-        };
-        window.paint_quad(fill(rect, color));
-    }
-}
-
 pub(super) struct MapCanvasView {
     tile_layer: Entity<MapTileLayerView>,
     overlay_layer: Entity<MapOverlayLayerView>,
@@ -260,6 +212,9 @@ pub(super) struct MapCanvasView {
     selection_hit_snapshot: Option<SelectionHitSnapshot>,
     last_pointer_position: Option<Point<Pixels>>,
     last_pressed_button: Option<MouseButton>,
+    // An outside mouse-up is a capture fallback, not a global mouse-up listener.
+    // Do not consume document tabs, title buttons or inspector interactions.
+    captured_button: Option<MouseButton>,
     interaction_cursor: CursorStyle,
     map_dimension: Dimension,
     world3d_camera: Option<World3dCameraSnapshot>,
@@ -307,6 +262,7 @@ impl MapCanvasView {
             selection_hit_snapshot: None,
             last_pointer_position: None,
             last_pressed_button: None,
+            captured_button: None,
             interaction_cursor: CursorStyle::Arrow,
             map_dimension: Dimension::Overworld,
             world3d_camera: None,
@@ -441,8 +397,7 @@ impl Render for MapCanvasView {
         let colors = theme_colors(window.animation_time(), cx);
         let camera_chip = match (self.world3d_camera, self.world3d_mode) {
             (Some(camera), mode)
-                if mode != CameraOverlayMode::Hidden
-                    && camera.dimension == self.map_dimension =>
+                if mode != CameraOverlayMode::Hidden && camera.dimension == self.map_dimension =>
             {
                 Some(
                     div()
@@ -485,7 +440,9 @@ impl Render for MapCanvasView {
             .min_w(px(0.0))
             .min_h(px(0.0))
             .overflow_hidden()
-            .bg(colors.surface)
+            // Unloaded cells already show this solid paper. Painting the
+            // same color once per missing tile only added lookup and draw work.
+            .bg(neutral_map_color(colors.surface, 1.0))
             .child(cached_absolute_layer(&self.tile_layer))
             .child(cached_absolute_layer(&self.overlay_layer))
             .child(cached_absolute_layer(&self.camera_overlay_layer))
@@ -884,7 +841,8 @@ fn render_interaction_layer(
         )
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |_this, event: &MouseDownEvent, window, cx| {
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                this.captured_button = Some(MouseButton::Left);
                 focus_for_left_down.focus(window, cx);
                 cx.emit(MapCanvasAction::BeginDrag(event.position));
                 cx.stop_propagation();
@@ -892,12 +850,10 @@ fn render_interaction_layer(
         )
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(move |_this, event: &MouseDownEvent, window, cx| {
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                this.captured_button = Some(MouseButton::Right);
                 focus_for_right_down.focus(window, cx);
-                set_right_modifier_requested(
-                    event.modifiers.control,
-                    event.modifiers.alt,
-                );
+                set_right_modifier_requested(event.modifiers.control, event.modifiers.alt);
                 cx.emit(MapCanvasAction::BeginRightSelection(event.position));
                 cx.stop_propagation();
             }),
@@ -905,6 +861,8 @@ fn render_interaction_layer(
         .on_mouse_up(
             MouseButton::Right,
             cx.listener(|this, event: &MouseUpEvent, _window, cx| {
+                if this.captured_button != Some(MouseButton::Right) { return; }
+                this.captured_button = None;
                 this.last_pressed_button = None;
                 this.refresh_interaction_cursor(None);
                 cx.emit(MapCanvasAction::EndRightSelection(event.position));
@@ -914,6 +872,8 @@ fn render_interaction_layer(
         .on_mouse_up_out(
             MouseButton::Right,
             cx.listener(|this, event: &MouseUpEvent, _window, cx| {
+                if this.captured_button != Some(MouseButton::Right) { return; }
+                this.captured_button = None;
                 this.last_pressed_button = None;
                 this.refresh_interaction_cursor(None);
                 cx.emit(MapCanvasAction::EndRightSelection(event.position));
@@ -923,6 +883,8 @@ fn render_interaction_layer(
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|this, event: &MouseUpEvent, _window, cx| {
+                if this.captured_button != Some(MouseButton::Left) { return; }
+                this.captured_button = None;
                 this.last_pressed_button = None;
                 this.refresh_interaction_cursor(None);
                 cx.emit(MapCanvasAction::EndDrag(event.position));
@@ -932,6 +894,8 @@ fn render_interaction_layer(
         .on_mouse_up_out(
             MouseButton::Left,
             cx.listener(|this, event: &MouseUpEvent, _window, cx| {
+                if this.captured_button != Some(MouseButton::Left) { return; }
+                this.captured_button = None;
                 this.last_pressed_button = None;
                 this.refresh_interaction_cursor(None);
                 cx.emit(MapCanvasAction::EndDrag(event.position));
@@ -941,6 +905,7 @@ fn render_interaction_layer(
         .on_mouse_move(
             cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
                 this.last_pointer_position = Some(event.position);
+                if event.pressed_button.is_none() { this.captured_button = None; }
                 this.last_pressed_button = event.pressed_button;
                 this.refresh_interaction_cursor(event.pressed_button);
                 cx.emit(MapCanvasAction::PointerMoved {
@@ -1313,40 +1278,42 @@ fn paste_preview_screen_rect(
     } else {
         let preview = preview?;
         (
-            preview.targets.iter().map(|chunk| chunk.x).min()?.saturating_mul(16),
-            preview.targets.iter().map(|chunk| chunk.z).min()?.saturating_mul(16),
-            preview.targets.iter().map(|chunk| chunk.x).max()?.saturating_add(1).saturating_mul(16),
-            preview.targets.iter().map(|chunk| chunk.z).max()?.saturating_add(1).saturating_mul(16),
+            preview
+                .targets
+                .iter()
+                .map(|chunk| chunk.x)
+                .min()?
+                .saturating_mul(16),
+            preview
+                .targets
+                .iter()
+                .map(|chunk| chunk.z)
+                .min()?
+                .saturating_mul(16),
+            preview
+                .targets
+                .iter()
+                .map(|chunk| chunk.x)
+                .max()?
+                .saturating_add(1)
+                .saturating_mul(16),
+            preview
+                .targets
+                .iter()
+                .map(|chunk| chunk.z)
+                .max()?
+                .saturating_add(1)
+                .saturating_mul(16),
         )
     };
     let canvas_bounds = Bounds::new(
         point(px(0.0), px(0.0)),
         size(px(snapshot.viewport.width), px(snapshot.viewport.height)),
     );
-    let left = block_screen_x(
-        canvas_bounds,
-        snapshot.viewport,
-        snapshot.layout,
-        min_x,
-    );
-    let top = block_screen_y(
-        canvas_bounds,
-        snapshot.viewport,
-        snapshot.layout,
-        min_z,
-    );
-    let right = block_screen_x(
-        canvas_bounds,
-        snapshot.viewport,
-        snapshot.layout,
-        max_x,
-    );
-    let bottom = block_screen_y(
-        canvas_bounds,
-        snapshot.viewport,
-        snapshot.layout,
-        max_z,
-    );
+    let left = block_screen_x(canvas_bounds, snapshot.viewport, snapshot.layout, min_x);
+    let top = block_screen_y(canvas_bounds, snapshot.viewport, snapshot.layout, min_z);
+    let right = block_screen_x(canvas_bounds, snapshot.viewport, snapshot.layout, max_x);
+    let bottom = block_screen_y(canvas_bounds, snapshot.viewport, snapshot.layout, max_z);
     if right <= left || bottom <= top {
         return None;
     }
@@ -1360,9 +1327,9 @@ fn render_tile_layer(snapshot: &TileLayerSnapshot) -> Div {
     let paint_tiles = snapshot.tiles.tiles.clone();
     let screen_images = snapshot.tiles.screen_images.clone();
     let debug_overlays = if snapshot.dragging {
-        Arc::new(Vec::new())
+        &[][..]
     } else {
-        snapshot.tiles.debug_overlays.clone()
+        snapshot.tiles.debug_overlays.as_slice()
     };
     let colors = snapshot.colors;
     let viewport = snapshot.viewport;
@@ -1382,15 +1349,6 @@ fn render_tile_layer(snapshot: &TileLayerSnapshot) -> Div {
             canvas(
                 move |_bounds, _window, _cx| paint_tiles.clone(),
                 move |bounds, paint_tiles, window, _cx| {
-                    paint_unloaded_tile_placeholders(
-                        window,
-                        bounds,
-                        viewport,
-                        layout,
-                        render_range,
-                        paint_tiles.as_ref(),
-                        colors,
-                    );
                     let screen_requests = screen_images
                         .iter()
                         .filter_map(|image| {
@@ -1399,8 +1357,7 @@ fn render_tile_layer(snapshot: &TileLayerSnapshot) -> Div {
                                 ImagePaintRequest::new(image_bounds, image.image.as_ref())
                                     .with_sampling(ImageSampling::Nearest),
                             )
-                        })
-                        .collect::<Vec<_>>();
+                        });
                     let Some(render_range) = render_range else {
                         paint_map_images(
                             window,
@@ -1441,7 +1398,7 @@ fn render_tile_layer(snapshot: &TileLayerSnapshot) -> Div {
                     });
                     paint_map_images(
                         window,
-                        screen_requests.into_iter().chain(requests),
+                        screen_requests.chain(requests),
                         viewport_interacting,
                         "tile_images",
                     );
@@ -1977,26 +1934,17 @@ fn render_markers(snapshot: &MarkerLayerSnapshot, cx: &mut Context<MapMarkerLaye
                     .child(
                         div()
                             .id(("player-map-marker", marker_index))
-                            // Keep the image inside the border box. Previously the 28x28 image
-                            // was placed inside a 28x28 element with a 2px border, so GPUI clipped
-                            // four pixels from the avatar on each axis at some DPI scales.
-                            .w(px(32.0))
-                            .h(px(32.0))
+                            .size(px(32.))
                             .flex_none()
-                            .p(px(2.0))
-                            .rounded(px(5.0))
-                            .overflow_hidden()
-                            .border_2()
-                            .border_color(rgb(0xffffff))
-                            .bg(Hsla {
-                                a: 0.90,
-                                ..snapshot.colors.surface
-                            })
                             .cursor(CursorStyle::PointingHand)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(img("images/map/entity/player.png").w(px(24.0)).h(px(24.0)))
+                            .child(
+                                img("images/map/entity/player.png")
+                                    .size(px(28.))
+                                    .rounded(px(5.)),
+                            )
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |_this, event: &MouseDownEvent, _window, cx| {
@@ -2099,12 +2047,7 @@ fn hud_pill(colors: &ThemeColors, text: impl Into<SharedString>) -> Div {
 
 fn theme_colors(now: std::time::Instant, cx: &App) -> ThemeColors {
     let theme = cx.global::<crate::ui::state::theme::ThemeState>();
-    crate::ui::theme::lerp_theme_colors(
-        &crate::ui::theme::LightColors::theme(),
-        &crate::ui::theme::DarkColors::theme(),
-        theme.factor(now),
-        theme.accent,
-    )
+    theme.colors(now)
 }
 
 fn arc_option_ptr<T>(value: &Option<Arc<T>>) -> Option<usize> {

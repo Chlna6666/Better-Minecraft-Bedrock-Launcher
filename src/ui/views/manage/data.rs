@@ -139,6 +139,9 @@ pub(super) async fn load_gdk_users(root: &GameDataRoot) -> Result<Vec<ManageGdkU
         .await?
         .into_iter()
         .map(|user| ManageGdkUser {
+            directory_evidence: crate::core::minecraft::player_directory::Evidence::new(
+                &user.folder_name, user.recorded_xuid,
+            ),
             folder_name: SharedString::from(user.folder_name),
             has_worlds: user.has_worlds,
             has_screenshots: user.has_screenshots,
@@ -206,7 +209,7 @@ pub(super) fn start_delete_assets_task(
                     ManagePackSubtype::Behavior => "behaviorPacks",
                 },
                 ManageTab::Mod => unreachable!(),
-                ManageTab::Statistics | ManageTab::Screenshot | ManageTab::Server => unreachable!(),
+                ManageTab::Overview | ManageTab::Statistics | ManageTab::Screenshot | ManageTab::Server | ManageTab::VersionSettings => unreachable!(),
             };
 
             let payloads = folder_names
@@ -223,7 +226,7 @@ pub(super) fn start_delete_assets_task(
                 .collect::<Vec<_>>();
             delete(payloads).map(|(id, paths)| (id, Some(paths)))
         }
-        ManageTab::Statistics | ManageTab::Screenshot | ManageTab::Server => {
+        ManageTab::Overview | ManageTab::Statistics | ManageTab::Screenshot | ManageTab::Server | ManageTab::VersionSettings => {
             Err(t!("AssetManager.delete_unsupported").to_string())
         }
     }

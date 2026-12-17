@@ -1,82 +1,77 @@
-use crate::ui::components::adaptive::{SizeClass, WindowMetrics};
+use super::state::{SettingsPageState, SettingsTab};
+#[cfg(test)]
 use crate::ui::components::page_shell::{PAGE_INSET_BOTTOM, PAGE_INSET_TOP, PAGE_INSET_X};
-use gpui::{Pixels, px};
+use crate::ui::navigation::{self, RouteTarget};
+use crate::ui::theme::ThemeColors;
+use gpui::*;
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct SettingsLayout {
-    pub(super) page_inset_x: Pixels,
-    pub(super) page_inset_top: Pixels,
-    pub(super) page_inset_bottom: Pixels,
-    pub(super) page_padding: Pixels,
-    pub(super) content_gap: Pixels,
-    pub(super) content_max_width: Pixels,
-    pub(super) plugin_max_width: Pixels,
-    pub(super) scroll_tabs: bool,
-    pub(super) plugin_compact: bool,
+pub(super) fn page(c: &ThemeColors, back_target: RouteTarget, title: SharedString, content: impl IntoElement, viewport_width: Pixels) -> Div {
+    crate::ui::components::page_shell::page_frame(
+        v_stack()
+            .size_full()
+            .px(crate::ui::components::tabs::section_content_inset(viewport_width))
+            .gap(px(12.))
+            .text_color(c.text_primary)
+            .child(
+                h_stack()
+                    .w_full()
+                    .h(px(40.))
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .border_b_1()
+                    .border_color(c.border)
+                    .child(
+                        crate::ui::components::button::icon_action_with_hover(
+                            c, "settings-back", lucide_gpui::icon!(chevron_left), Some(c.surface_hover),
+                        ).on_click(move |event, _, cx| {
+                            if !event.standard_click() {
+                                return;
+                            }
+                            let state = cx.global::<SettingsPageState>();
+                            if state.tab == SettingsTab::Overview {
+                                navigation::navigate_target(cx, back_target.clone());
+                            } else if state.tab == SettingsTab::About && state.credits {
+                                cx.update_global(|state: &mut SettingsPageState, _| state.credits = false);
+                            } else if state.tab == SettingsTab::Plugins && state.selected_plugin_id.is_some() {
+                                super::plugins::set_detail(None, cx);
+                            } else {
+                                super::tabs::select(SettingsTab::Overview, cx);
+                            }
+                        }),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .text_size(px(17.))
+                            .line_height(px(23.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(title),
+                    ),
+            )
+            .child(
+                v_stack()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .child(content),
+            ),
+    )
 }
-
-impl SettingsLayout {
-    pub(super) fn new(window_width: Pixels, window_height: Pixels) -> Self {
-        let metrics = WindowMetrics::new(window_width, window_height);
-        let width_px = window_width / px(1.0);
-        let height_px = window_height / px(1.0);
-
-        let (page_padding, content_gap) = match metrics.width_class {
-            SizeClass::Compact => (px(9.0), px(8.0)),
-            SizeClass::Regular => (px(10.0), px(9.0)),
-            SizeClass::Spacious => (px(12.0), px(10.0)),
-        };
-
-        let content_max_width = if width_px >= 1500.0 {
-            px(1180.0)
-        } else if width_px >= 1180.0 {
-            px(1080.0)
-        } else {
-            px(960.0)
-        };
-
-        // 设置页仍可自适应内部间距，但页面级外框必须与其他路由共用同一组 inset。
-        // 这样切换页面时背景面板不会上下跳动，也不会因设置页单独压缩高度而显得更大。
-        let available_width =
-            (width_px - 2.0 * (PAGE_INSET_X / px(1.0)) - 2.0 * (page_padding / px(1.0))).max(320.0);
-        let plugin_max_width = px(if width_px >= 1600.0 {
-            available_width.min(1480.0)
-        } else {
-            available_width
-        });
-
-        // 默认窗口（约 1200px 宽）不再强行保留 250px 左栏 + 详情双栏。
-        // 该尺寸下改为纵向 master-detail，保证详情头、操作区和正文都有可用宽度。
-        let plugin_compact = width_px < 1280.0 || height_px < 690.0;
-
-        Self {
-            page_inset_x: PAGE_INSET_X,
-            page_inset_top: PAGE_INSET_TOP,
-            page_inset_bottom: PAGE_INSET_BOTTOM,
-            page_padding,
-            content_gap,
-            content_max_width,
-            plugin_max_width,
-            scroll_tabs: width_px < 760.0,
-            plugin_compact,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{PAGE_INSET_BOTTOM, PAGE_INSET_TOP, PAGE_INSET_X, RouteTarget, ThemeColors, page};
+    use gpui::div;
 
     #[test]
     fn settings_page_reuses_route_page_insets() {
-        let compact = SettingsLayout::new(px(720.0), px(620.0));
-        let regular = SettingsLayout::new(px(1215.0), px(750.0));
-        let spacious = SettingsLayout::new(px(1600.0), px(1000.0));
-
-        for layout in [compact, regular, spacious] {
-            assert_eq!(layout.page_inset_x, PAGE_INSET_X);
-            assert_eq!(layout.page_inset_top, PAGE_INSET_TOP);
-            assert_eq!(layout.page_inset_bottom, PAGE_INSET_BOTTOM);
-        }
+        use gpui::Styled;
+        let colors = ThemeColors::new(0., None);
+        let mut root = page(&colors, RouteTarget::from_pathname("/"), "Settings".into(), div(), gpui::px(1069.));
+        let inset = &root.style().inset;
+        assert_eq!(inset.left, Some(PAGE_INSET_X.into()));
+        assert_eq!(inset.top, Some(PAGE_INSET_TOP.into()));
+        assert_eq!(inset.bottom, Some(PAGE_INSET_BOTTOM.into()));
     }
 }

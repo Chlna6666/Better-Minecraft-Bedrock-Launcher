@@ -314,7 +314,18 @@ pub trait InteractiveElement: Sized {
     where
         Self: Sized,
     {
+        self.interactivity().keyboard_focus_only = false;
         self.interactivity().focus_style = Some(Box::new(f(StyleRefinement::default())));
+        self
+    }
+
+    /// Applies the focus style only during keyboard navigation, leaving pointer focus intact.
+    fn focus_visible(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self
+    where
+        Self: Sized,
+    {
+        self = self.focus(f);
+        self.interactivity().keyboard_focus_only = true;
         self
     }
 

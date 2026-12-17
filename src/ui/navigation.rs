@@ -1,4 +1,4 @@
-use crate::ui::state::navigation::NavState;
+use crate::ui::main_window::AppChromeState;
 use gpui::BorrowAppContext;
 use std::borrow::Cow;
 
@@ -9,6 +9,7 @@ pub enum AppRoute {
     Manage,
     Tasks,
     Settings,
+    Account,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -16,6 +17,7 @@ pub enum RouteTarget {
     Builtin(AppRoute),
     Plugin { plugin_id: String, page_id: String },
     Tools,
+    Diagnostics,
     Tool { plugin_id: String, page_id: String },
 }
 
@@ -33,6 +35,7 @@ impl AppRoute {
             1 => Self::Download,
             2 => Self::Manage,
             3 => Self::Tasks,
+            5 => Self::Account,
             _ => Self::Settings,
         }
     }
@@ -45,6 +48,7 @@ impl AppRoute {
             Self::Manage => "/list",
             Self::Tasks => "/tasks",
             Self::Settings => "/settings",
+            Self::Account => "/account",
         }
     }
 
@@ -66,6 +70,7 @@ impl AppRoute {
             "/list" => Self::Manage,
             "/tasks" => Self::Tasks,
             "/settings" => Self::Settings,
+            "/account" => Self::Account,
             _ if pathname.starts_with("/manage/") => Self::Manage,
             _ => Self::default(),
         }
@@ -79,6 +84,7 @@ impl AppRoute {
             Self::Manage => 2,
             Self::Tasks => 3,
             Self::Settings => 4,
+            Self::Account => 5,
         }
     }
 }
@@ -86,6 +92,9 @@ impl AppRoute {
 impl RouteTarget {
     #[must_use]
     pub fn from_pathname(pathname: &str) -> Self {
+        if pathname == "/tools/diagnostics" {
+            return Self::Diagnostics;
+        }
         if matches!(pathname, "/tools" | "/online" | "/tools/online") {
             return Self::Tools;
         }
@@ -107,24 +116,23 @@ impl RouteTarget {
                 Cow::Owned(format!("/plugins/{plugin_id}/{page_id}"))
             }
             Self::Tools => Cow::Borrowed("/tools"),
+            Self::Diagnostics => Cow::Borrowed("/tools/diagnostics"),
             Self::Tool { plugin_id, page_id } => Cow::Owned(format!("/tools/{plugin_id}/{page_id}")),
         }
     }
 
     #[must_use]
-    pub fn visual_index(&self, cx: &gpui::App) -> usize {
-        let tools_visible = tools_visible(cx);
+    pub fn visual_index(&self, _cx: &gpui::App) -> usize {
         match self {
-            Self::Builtin(route) => route.index() + usize::from(tools_visible && route.index() >= AppRoute::Tasks.index()),
-            Self::Tool { .. } | Self::Tools => AppRoute::Tasks.index(),
-            Self::Plugin { .. } => AppRoute::Home.index(),
+            Self::Builtin(AppRoute::Home) => 0,
+            Self::Builtin(AppRoute::Manage) => 1,
+            Self::Builtin(AppRoute::Download) => 2,
+            Self::Tool { .. } | Self::Plugin { .. } | Self::Tools | Self::Diagnostics => 3,
+            Self::Builtin(AppRoute::Settings) => 4,
+            Self::Builtin(AppRoute::Tasks) => 5,
+            Self::Builtin(AppRoute::Account) => 6,
         }
     }
-}
-
-pub(crate) fn tools_visible(cx: &gpui::App) -> bool {
-    cx.try_global::<crate::plugins::runtime::PluginRegistry>()
-        .is_some_and(|registry| registry.has_tools())
 }
 
 pub(crate) fn resolve_tool_route(target: RouteTarget, cx: &gpui::App) -> RouteTarget {
@@ -134,12 +142,7 @@ pub(crate) fn resolve_tool_route(target: RouteTarget, cx: &gpui::App) -> RouteTa
     match target {
         RouteTarget::Tool { ref plugin_id, ref page_id }
             if registry.is_tool(plugin_id, page_id) => target,
-        RouteTarget::Tool { .. } | RouteTarget::Tools => registry.tool_pages()
-            .into_iter().next()
-            .map_or(RouteTarget::Builtin(AppRoute::Home), |page| RouteTarget::Tool {
-                plugin_id: page.plugin_id,
-                page_id: page.page_id,
-            }),
+        RouteTarget::Tool { .. } => RouteTarget::Tools,
         RouteTarget::Plugin { plugin_id, page_id } if registry.is_tool(&plugin_id, &page_id) => {
             RouteTarget::Tool { plugin_id, page_id }
         }
@@ -199,8 +202,8 @@ pub fn navigate_target(cx: &mut gpui::App, target: RouteTarget) {
     let target = resolve_tool_route(target, cx);
     let path = target.pathname().into_owned();
     let visual_index = target.visual_index(cx);
-    cx.update_global(|nav: &mut NavState, _cx| {
-        nav.start_pill_animation(visual_index);
+    cx.update_global(|nav: &mut AppChromeState, _cx| {
+        nav.navigate(visual_index);
     });
     {
         let mut navigate = gpui_router::use_navigate(cx);
@@ -212,6 +215,21 @@ pub fn navigate_target(cx: &mut gpui::App, target: RouteTarget) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_route_round_trips_without_selecting_a_primary_tab() {
+        let route = RouteTarget::from_pathname("/account");
+        assert_eq!(route, RouteTarget::Builtin(AppRoute::Account));
+        assert_eq!(route.pathname(), "/account");
+        assert_eq!(AppRoute::from_index(AppRoute::Account.index()), AppRoute::Account);
+    }
+
+    #[test]
+    fn diagnostics_route_round_trips_without_plugin_resolution() {
+        let route = RouteTarget::from_pathname("/tools/diagnostics");
+        assert_eq!(route, RouteTarget::Diagnostics);
+        assert_eq!(route.pathname(), "/tools/diagnostics");
+    }
 
     #[test]
     fn parses_plugin_route() {

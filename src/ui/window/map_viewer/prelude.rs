@@ -11,7 +11,7 @@ pub(super) use super::canvas::{
     patch_tile_paint_snapshot, take_sustained_paint_resource_failure,
 };
 pub(super) use super::layout::{
-    CHROME_ELEVATED_ALPHA, CHROME_HAIRLINE_ALPHA, CHROME_SECTION_GAP, CHROME_SURFACE_ALPHA,
+    CHROME_ELEVATED_ALPHA, CHROME_HAIRLINE_ALPHA, CHROME_SECTION_GAP,
     CHROME_TAB_ICON_SIZE, CHROME_TOOLBAR_ICON_SIZE, IDE_LEFT_DOCK_WIDTH, IDE_STATUS_BAR_HEIGHT,
     center_stage_rect,
 };
@@ -43,7 +43,7 @@ pub(super) use super::selection::{
 pub(super) use super::state::{
     BOTTOM_PANEL_MIN_HEIGHT, DbTreeNode, DbTreeNodeKind, DbTreeState, DockDrag, DockDragState,
     EditorDocument, MIN_CENTER_HEIGHT, MIN_CENTER_WIDTH, MapViewerBottomTab, MapViewerLeftPanel,
-    MapViewerRightPanel, MapViewerUiState, chunk_tree_nodes_for_tile, clamp_bottom_panel_height,
+    MapViewerRightPanel, MapViewerUiState, Workspace, chunk_tree_nodes_for_tile, clamp_bottom_panel_height,
     clamp_right_panel_width,
 };
 pub(super) use super::tool_stripe::{MapToolStripeSnapshot, MapToolStripeView};
@@ -70,8 +70,8 @@ pub(super) use crate::ui::components::toast;
 pub(super) use crate::ui::components::{choice, inspector};
 pub(super) use crate::ui::state::i18n::I18n;
 pub(super) use crate::ui::state::theme::ThemeState;
-pub(super) use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
-pub(super) use crate::ui::views::manage::state::{ManageAssetEntry, ManagedVersionEntry};
+pub(super) use crate::ui::theme::ThemeColors;
+pub(super) use crate::ui::views::manage::state::ManagedVersionEntry;
 pub(super) use crate::utils::file_ops;
 pub(super) use crate::utils::file_picker::{pick_file_path, pick_save_path};
 
@@ -91,7 +91,7 @@ pub(super) use ::bedrock_world::{
         ChunkDetail, RegionOverlayQuery, RegionOverlayQueryOptions, SelectionStats,
         SlimeChunkBounds, SlimeFarmCandidate, SlimeFarmQueryMode, VillageOverlay,
         VillageOverlayIndex, WriteGuard, block_tip, chunk_detail, delete_chunks, is_slime_chunk,
-        selection_stats, slime_farm_candidates,
+        slime_farm_candidates,
     },
     surface::CancelFlag,
     world::World,

@@ -210,6 +210,9 @@ pub struct BackdropBlurStyle {
     /// Optional optical displacement and pointer response, independent of Gaussian sigma.
     #[serde(default)]
     pub lens: BackdropLens,
+    /// Use the live window pointer inside the lens and the configured response otherwise.
+    #[serde(default)]
+    pub follow_pointer: bool,
 }
 
 /// Rounded backdrop lens parameters in logical pixels and normalized local coordinates.
@@ -234,6 +237,7 @@ impl BackdropBlurStyle {
             tint: None,
             overlap_mode: BackdropBlurOverlapMode::Reuse,
             lens: BackdropLens::default(),
+            follow_pointer: false,
         }
     }
 

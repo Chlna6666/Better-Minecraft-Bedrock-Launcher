@@ -33,6 +33,10 @@ pub(crate) fn changes() -> impl futures::Stream<Item = (PathBuf, Arc<GameInfo>)>
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameInfo {
+    /// The catalog must distinguish malformed/unreadable history from a new instance.
+    /// This transient marker never enters the on-disk game_info.json contract.
+    #[serde(skip)]
+    pub(crate) load_failed: bool,
     #[serde(default)]
     pub total_play_time: u64,
     #[serde(default)]
@@ -142,24 +146,23 @@ pub fn load(instance_path: &Path) -> Result<GameInfo, String> {
 }
 
 fn read(path: &Path) -> Result<GameInfo, String> {
-    if !path.exists() {
-        return Ok(GameInfo::default());
-    }
-    let contents = std::fs::read_to_string(path)
-        .map_err(|error| format!("无法读取游戏统计 {}：{error}", path.display()))?;
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(GameInfo::default()),
+        Err(error) => return Err(format!("无法读取游戏统计 {}：{error}", path.display())),
+    };
+    // Move the nested legacy fields into the root. Cloning the entire daily
+    // history here used to double the transient JSON tree on every refresh.
     let value: serde_json::Value = serde_json::from_str(&contents)
         .map_err(|error| format!("无法解析游戏统计 {}：{error}", path.display()))?;
-    let mut object = value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| format!("游戏统计根节点不是对象：{}", path.display()))?;
+    let serde_json::Value::Object(mut object) = value else {
+        return Err(format!("游戏统计根节点不是对象：{}", path.display()));
+    };
     if let Some(player_data) = object.remove("playerData") {
-        let player_data = player_data
-            .as_object()
-            .ok_or_else(|| format!("游戏统计 playerData 不是对象：{}", path.display()))?;
-        for (key, value) in player_data {
-            object.insert(key.clone(), value.clone());
-        }
+        let serde_json::Value::Object(fields) = player_data else {
+            return Err(format!("游戏统计 playerData 不是对象：{}", path.display()));
+        };
+        object.extend(fields);
     }
     serde_json::from_value(serde_json::Value::Object(object))
         .map_err(|error| format!("无法解析游戏统计 {}：{error}", path.display()))
@@ -205,6 +208,30 @@ fn add_daily_play_time(info: &mut GameInfo, mut cursor: DateTime<Utc>, finished_
         daily.play_time = daily.play_time.saturating_add(seconds);
         cursor = segment_end;
     }
+}
+
+const HOME_COVER_KEY: &str = "homeCover";
+
+impl GameInfo {
+    pub(crate) fn home_cover(&self) -> Option<super::covers::InstanceCover> {
+        self.extra.get(HOME_COVER_KEY)
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+    }
+}
+
+pub(crate) fn set_home_cover(
+    instance_path: &Path,
+    cover: Option<super::covers::InstanceCover>,
+) -> Result<(), String> {
+    let cover = cover.map(super::covers::InstanceCover::validate).transpose()?;
+    let encoded = cover.map(serde_json::to_value).transpose().map_err(|error| error.to_string())?;
+    if !instance_path.is_dir() {
+        return Err("Instance directory is no longer available".into());
+    }
+    update(instance_path, |info| match encoded {
+        Some(value) => { info.extra.insert(HOME_COVER_KEY.into(), value); }
+        None => { info.extra.remove(HOME_COVER_KEY); }
+    })
 }
 
 fn update(instance_path: &Path, update: impl FnOnce(&mut GameInfo)) -> Result<(), String> {
@@ -269,6 +296,18 @@ mod tests {
         .unwrap();
         assert_eq!(info.total_play_time, 5);
         assert_eq!(*info, load(instance).unwrap());
+    }
+
+    #[test]
+    fn unreadable_history_is_not_an_empty_record_and_the_error_is_not_persisted() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("game_info.json");
+        assert_eq!(read(&path).unwrap(), GameInfo::default());
+        std::fs::write(&path, "{").unwrap();
+        assert!(read(&path).is_err());
+        let failed = GameInfo { load_failed: true, ..GameInfo::default() };
+        let bytes = serde_json::to_vec(&failed).unwrap();
+        assert_eq!(serde_json::from_slice::<GameInfo>(&bytes).unwrap(), GameInfo::default());
     }
 
     #[test]

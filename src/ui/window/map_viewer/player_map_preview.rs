@@ -138,10 +138,6 @@ impl View {
         Some(
             div()
                 .w_full()
-                .p(px(9.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(colors.border)
                 .flex()
                 .flex_col()
                 .gap(px(7.0))
