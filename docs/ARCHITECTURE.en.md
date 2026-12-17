@@ -204,7 +204,8 @@ Removing unused compatibility APIs alone is not a measured performance improveme
 
 | Path | Responsibility |
 | --- | --- |
-| `src/ui` | Pages, components, windows, theme; rendering and UI coordination only |
+| `src/ui` | Current UI pages, components, windows and theme; rendering and UI coordination only |
+| `src/old_ui` | Old UI pages, components and transient presentation state, backed by the same application services |
 | `src/cli` | Terminal subcommands, output format and exit codes |
 | `src/startup_args` | Program-startup arguments for shortcuts, file associations, the updater and legacy aliases |
 | `src/core` | Minecraft/GDK, versions, accounts, CurseForge, maps, networking |
@@ -216,6 +217,14 @@ Removing unused compatibility APIs alone is not a measured performance improveme
 | `src/tasks`, `src/utils`, `src/http`, `src/archive` | Supporting task, utility, HTTP and archive modules |
 | `src/ui/window/map_viewer` | Map window: streaming tiles, chunk/record editing, structure import/export, 3D preview |
 | `assets` | Build-time embedded resources and localization |
+
+The main window host in `src/ui/interface.rs` mounts UI and Old UI on demand in a single
+native window. They retain separate page state and share accounts, tasks, the plugin registry,
+game instances and the independent map workspace. Both expose `app_state.interface` under
+Settings → Appearance. New installations default to `ui`. Existing legacy configurations
+without a selection open Old UI and offer the change after mandatory setup. Switching waits
+for a successful write of `ui` or `old_ui`; keeping Old UI is an explicit choice. Reduced
+motion bypasses the whole-window transition.
 
 The map window streams visible tiles from the current viewport with cancellable generation,
 decoding and caching; world writes require explicit confirmation and history capture.

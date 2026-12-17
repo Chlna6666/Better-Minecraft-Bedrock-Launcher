@@ -211,6 +211,23 @@ fn cache_not_initialized_error() -> io::Error {
     io::Error::other("configuration cache is not initialized; initialize it during startup")
 }
 
+/// The unreleased UI branch already saved both display controls. Check
+/// structured keys, not comments or strings in arbitrary settings. A persisted
+/// pending invitation always wins, including after settings normalization.
+fn used_ui_preview(content: &str) -> bool {
+    let Ok(table) = toml::from_str::<toml::Table>(content) else {
+        return false;
+    };
+    if table.get("app_state").and_then(|v| v.get("interface")).is_some() {
+        return false;
+    }
+    table.get("custom_style").is_some_and(|style| {
+        style.get("background_opacity").and_then(toml::Value::as_float).is_some()
+            && style.get("chrome_blur").and_then(|v| v.get("standard_px"))
+                .and_then(toml::Value::as_integer).is_some()
+    })
+}
+
 fn load_from_disk() -> io::Result<Config> {
     ensure_dir()?;
     ensure_file()?;
@@ -244,7 +261,11 @@ fn load_from_disk() -> io::Result<Config> {
             if let Ok(toml::Value::Table(existing_table)) = toml::from_str::<toml::Value>(&content)
             {
                 if let Ok(toml::Value::Table(default_table)) =
-                    toml::Value::try_from(&default_config())
+                    // Repairing an incomplete pre-upgrade config is not a fresh install.
+                    toml::Value::try_from(&Config {
+                        app_state: Default::default(),
+                        ..default_config()
+                    })
                 {
                     let merged_config = merge_tables(default_table, existing_table);
                     match toml::ser::to_string(&toml::Value::Table(merged_config)) {
@@ -271,6 +292,12 @@ fn load_from_disk() -> io::Result<Config> {
 
     let mut config = config;
     let mut migrated = super::game_directories::register_previous_default(&mut config.game);
+    if config.app_state.interface == super::settings::Interface::PendingUpgrade
+        && used_ui_preview(&content)
+    {
+        config.app_state.interface = super::settings::Interface::Ui;
+        migrated = true;
+    }
     #[cfg(windows)]
     if !config.game.legacy_library_registered
         && let Some(root) = file_ops::windows::legacy_versions()
@@ -557,4 +584,16 @@ where
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod interface_tests {
+    #[test]
+    fn recognize_preview_settings_without_overriding_a_pending_invitation() {
+        let controls = "[custom_style]\nbackground_opacity = 0.22\n[custom_style.chrome_blur]\nstandard_px = 10";
+        assert!(super::used_ui_preview(controls));
+        assert!(!super::used_ui_preview(&format!("{controls}\n[app_state]\ninterface = 'pending_upgrade'")));
+        assert!(!super::used_ui_preview("[custom_style]\n# background_opacity chrome_blur"));
+        assert!(!super::used_ui_preview("invalid syntax..."));
+    }
 }

@@ -8,7 +8,7 @@ use bmcbl_plugin_runtime::ViewTree;
 use crate::tasks::TaskStage;
 use crate::tasks::task_manager::TaskFinishStatus;
 use crate::ui::state::theme::ThemeState;
-use crate::ui::theme::{DarkColors, LightColors, ThemeColors, lerp_theme_colors};
+use crate::ui::theme::ThemeColors;
 use anyhow::{Context, Result, anyhow, bail};
 use bmcbl_plugin_runtime as abi;
 use gpui::{App, BorrowAppContext, ClipboardItem, Global, Hsla, SharedString};
@@ -2271,12 +2271,22 @@ fn plugin_loaded_log_message(manifest: &PluginManifest) -> String {
 fn current_theme_snapshot(cx: &App) -> abi::ThemeSnapshot {
     let theme = cx.global::<ThemeState>();
     let dark_factor = theme.factor(Instant::now());
-    let colors = lerp_theme_colors(
-        &LightColors::theme(),
-        &DarkColors::theme(),
-        dark_factor,
-        theme.accent,
-    );
+    let mut colors = ThemeColors::new(dark_factor, theme.accent);
+    if crate::ui::interface::old_active(cx) {
+        use crate::old_ui::theme::{DarkColors, LightColors, lerp_theme_colors};
+        let old = lerp_theme_colors(&LightColors::theme(), &DarkColors::theme(), dark_factor, theme.accent);
+        colors = ThemeColors {
+            accent: old.accent,
+            text_primary: old.text_primary,
+            text_secondary: old.text_secondary,
+            text_muted: old.text_muted,
+            paper: old.settings_card_bg,
+            surface_hover: old.surface_hover,
+            border: old.border,
+            danger: old.danger,
+            ..colors
+        };
+    }
     theme_snapshot_from_colors(theme.target_dark, dark_factor, colors)
 }
 
@@ -2307,7 +2317,7 @@ fn theme_snapshot_from_colors(
         primary_text: theme_color_from_hsla(colors.text_primary),
         secondary_text: theme_color_from_hsla(colors.text_secondary),
         muted_text: theme_color_from_hsla(colors.text_muted),
-        surface: theme_color_from_hsla(colors.settings_card_bg),
+        surface: theme_color_from_hsla(colors.paper),
         surface_hover: theme_color_from_hsla(colors.surface_hover),
         border: theme_color_from_hsla(colors.border),
         danger: theme_color_from_hsla(colors.danger),
@@ -4852,7 +4862,7 @@ pub fn show_toast(cx: &mut App, plugin_id: &str, message: String) -> Result<()> 
         .map(|plugin| plugin.manifest.clone())
         .ok_or_else(|| anyhow!("unknown plugin {plugin_id}"))?;
     manifest.require_capability(PluginCapability::Toast)?;
-    crate::ui::components::toast::push(cx, SharedString::from(message));
+    emit_toast(cx, abi::ToastKind::Info, message);
     Ok(())
 }
 
@@ -5014,16 +5024,16 @@ fn apply_plugin_effects(
     while let Some(effect) = queue.pop_front() {
         match effect {
             abi::PluginEffect::Toast { kind, message, .. } => {
-                let kind = match kind {
-                    abi::ToastKind::Info => crate::ui::components::toast::ToastKind::Info,
-                    abi::ToastKind::Success => crate::ui::components::toast::ToastKind::Success,
-                    abi::ToastKind::Error => crate::ui::components::toast::ToastKind::Error,
-                };
-                crate::ui::components::toast::push_kind(cx, kind, SharedString::from(message));
+                emit_toast(cx, kind, message);
             }
             abi::PluginEffect::Navigate { target, .. } => {
                 let target = route_target_from_abi(target);
-                crate::ui::navigation::navigate_target(cx, target);
+                if crate::ui::interface::old_active(cx) {
+                    use crate::old_ui::navigation::{RouteTarget, navigate_target};
+                    navigate_target(cx, RouteTarget::from_pathname(&target.pathname()));
+                } else {
+                    crate::ui::navigation::navigate_target(cx, target);
+                }
             }
             abi::PluginEffect::OpenWindow { request, .. } => apply_open_window(cx, request),
             abi::PluginEffect::OpenModal { request, .. } => apply_open_modal(cx, request),
@@ -5266,6 +5276,26 @@ fn translation_candidates(locale: &str) -> Vec<String> {
 fn push_unique_candidate(candidates: &mut Vec<String>, candidate: &str) {
     if !candidates.iter().any(|value| value == candidate) {
         candidates.push(candidate.to_string());
+    }
+}
+
+fn emit_toast(cx: &mut App, kind: abi::ToastKind, message: String) {
+    if crate::ui::interface::old_active(cx) {
+        use crate::old_ui::components::toast::{ToastKind, push_kind};
+        let kind = match kind {
+            abi::ToastKind::Info => ToastKind::Info,
+            abi::ToastKind::Success => ToastKind::Success,
+            abi::ToastKind::Error => ToastKind::Error,
+        };
+        push_kind(cx, kind, SharedString::from(message));
+    } else {
+        use crate::ui::components::toast::{ToastKind, push_kind};
+        let kind = match kind {
+            abi::ToastKind::Info => ToastKind::Info,
+            abi::ToastKind::Success => ToastKind::Success,
+            abi::ToastKind::Error => ToastKind::Error,
+        };
+        push_kind(cx, kind, SharedString::from(message));
     }
 }
 

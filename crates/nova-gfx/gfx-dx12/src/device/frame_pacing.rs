@@ -18,7 +18,7 @@ use windows::Win32::{
 
 type ReadyCallback = Box<dyn FnOnce() + Send + 'static>;
 
-// A missing DXGI wake must not leave the GPUI producer latched indefinitely.
+// A missing DXGI wake must not leave the frame producer waiting indefinitely.
 // Normal frames still use the signal, not a timer-driven rendering cadence.
 const FRAME_READY_RECHECK_MS: i64 = 50;
 

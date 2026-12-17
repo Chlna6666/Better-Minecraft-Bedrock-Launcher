@@ -1,9 +1,7 @@
 use super::super::overview::surface;
 use super::*;
 use crate::ui::components::markdown::{Document, render_document};
-#[path = "maintenance.rs"]
 pub(super) mod maintenance;
-#[path = "task_map.rs"]
 pub(super) mod task_map;
 
 fn sub(name: &str) -> SharedString {

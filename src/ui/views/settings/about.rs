@@ -14,7 +14,7 @@ use crate::ui::components::{
 };
 
 mod dependencies;
-pub(super) use dependencies::{dependency_row_contents, dependency_search_field};
+pub(super) use dependencies::{dependency_row_contents, dependency_search_field, preview_dependencies};
 pub(super) use sponsors::{sponsor_empty, sponsor_retry, sponsor_support_link};
 mod sponsors;
 mod update_flow;

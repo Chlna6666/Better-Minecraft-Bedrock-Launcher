@@ -614,7 +614,12 @@ impl MainWindowView {
         .detach();
     }
 
-    pub fn new(startup_check_updates: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        startup_check_updates: bool,
+        switching: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let settings = cx.global::<crate::ui::views::settings::state::SettingsPageState>();
         let background_option = settings.background_option.clone();
         let local_image_path = settings.local_image_path.clone();
@@ -712,7 +717,8 @@ impl MainWindowView {
             startup_frame: startup_entrance::Frame::default(),
             runtime_font_logged: false,
             startup_route_bootstrapped: false,
-            startup_deferred_ready: false,
+            // Cold starts can defer the first page; a live switch cannot reveal an empty route.
+            startup_deferred_ready: switching,
             was_window_minimized: false,
             last_diagnostics_render_signature: diagnostics_signature,
             diagnostics_visible,
@@ -723,6 +729,9 @@ impl MainWindowView {
             easter_egg: easter_egg::EasterEggState::default(),
         };
 
+        if switching {
+            this.startup_entrance.settle();
+        }
         this.install_reactors(cx);
         this._reactor_subscriptions.push(cx.observe_global::<AppChromeState>(|this, cx| {
             if this.startup_entrance.sequence != cx.global::<AppChromeState>().startup_replay_sequence {

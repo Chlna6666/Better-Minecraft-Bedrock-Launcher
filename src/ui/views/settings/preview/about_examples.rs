@@ -362,21 +362,13 @@ fn empty(c: &ThemeColors, message: SharedString, action: Option<AnyElement>) -> 
         .children(action)
 }
 
-type Dependency = [String; 5];
+type Dependency = [&'static str; 5];
 
 pub(super) fn dependency_count() -> usize { manifest_fixture().len() }
 
 fn manifest_fixture() -> &'static [Dependency] {
-    const HTML_DATA: &str =
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/preview/reference.js"));
-    static FIXTURE: OnceLock<Vec<Dependency>> = OnceLock::new();
-    FIXTURE.get_or_init(|| {
-        HTML_DATA
-            .lines()
-            .find_map(|line| line.strip_prefix("const dependencies="))
-            .and_then(|json| serde_json::from_str(json.trim().trim_end_matches(';')).ok())
-            .unwrap_or_default()
-    })
+    static ROWS: OnceLock<Vec<Dependency>> = OnceLock::new();
+    ROWS.get_or_init(|| super::super::about::preview_dependencies().collect())
 }
 
 fn matches_dependency(dep: &Dependency, query: &str) -> bool {
@@ -446,9 +438,9 @@ impl RenderOnce for DependencyExample {
 }
 
 fn dependency_row(c: &ThemeColors, index: usize, dep: &Dependency, wide: bool) -> Div {
-    let [name, version, license, url, source] = dep;
+    let [name, version, license, url, source] = *dep;
     dependency_row_contents(
-        c, ("preview-dependency-source", index), name.clone().into(), version.clone().into(),
+        c, ("preview-dependency-source", index), name.into(), version.into(),
         license, source, url.starts_with("https://"), None, wide,
         |cx| { crate::ui::components::toast::success(cx, t!("TopNav.preview_isolated")); },
     )

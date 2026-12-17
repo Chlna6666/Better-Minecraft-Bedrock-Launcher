@@ -1,6 +1,7 @@
 pub mod animation;
 pub mod components;
 pub mod hooks;
+pub(crate) mod interface;
 pub mod main_window;
 pub mod navigation;
 #[cfg(any(target_os = "windows", target_os = "linux"))]

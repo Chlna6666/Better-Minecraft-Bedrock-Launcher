@@ -217,7 +217,8 @@ platform input -> gpui window/entity update
 
 | 路径 | 职责 |
 | --- | --- |
-| `src/ui` | 页面、组件、窗口、主题；只做渲染与 UI 协调 |
+| `src/ui` | 新版 UI 的页面、组件、窗口、主题；只做渲染与 UI 协调 |
+| `src/old_ui` | Old UI 的页面、组件和临时界面状态，复用同一组应用服务 |
 | `src/cli` | 终端命令行子命令、输出格式与退出码 |
 | `src/startup_args` | 启动程序的参数：快捷方式、文件关联、更新器与兼容别名 |
 | `src/core` | Minecraft/GDK/版本/账号/CurseForge/地图等领域逻辑 |
@@ -229,6 +230,12 @@ platform input -> gpui window/entity update
 | `src/tasks` / `src/utils` / `src/http` / `src/archive` | 任务、工具、HTTP、归档支撑 |
 | `src/ui/window/map_viewer` | 地图窗口：瓦片流式渲染、区块/记录编辑、结构导入导出、3D 预览 |
 | `assets` | 构建期嵌入资源与本地化 |
+
+主窗口由 `src/ui/interface.rs` 托管。UI 和 Old UI 按需创建，在同一原生窗口内切换；
+账号、任务、插件注册表、游戏实例与独立地图工作区共享，页面状态分别保留。两个界面的
+“设置 → 外观”都能更改 `app_state.interface`。新安装默认 `ui`；已有旧设置缺少该选择时，
+先显示 Old UI，完成协议和引导后再询问。只有写入 `ui` 或 `old_ui` 成功才切换，保留旧版
+也是明确选择。启用减少动态效果时直接替换界面，不播放整窗动画。
 
 地图窗口的高层语义：可见瓦片按视口流式加载，缓存/解码/generation 可取消；世界写入必须
 显式确认并记录历史；具体实现见 `src/ui/window/map_viewer` 与 `src/core` 相关模块。

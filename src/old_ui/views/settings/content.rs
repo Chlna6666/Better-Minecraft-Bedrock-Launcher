@@ -1,0 +1,150 @@
+use crate::old_ui::state::i18n::I18n;
+use crate::old_ui::state::update::UpdateState;
+use crate::old_ui::theme::ThemeColors;
+use crate::old_ui::views::settings::layout::SettingsLayout;
+use crate::old_ui::views::settings::state::{SettingsPageState, SettingsTab};
+use gpui::StatefulInteractiveElement as _;
+use gpui::prelude::FluentBuilder as _;
+use gpui::*;
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod onboarding;
+
+#[cfg(target_os = "linux")]
+use super::proton_gdk;
+use super::{about, customization, game, launcher, plugins};
+
+pub(super) fn render_settings_content(
+    colors: &ThemeColors,
+    window_width: Pixels,
+    render_engine: SharedString,
+    i18n: &I18n,
+    state: &SettingsPageState,
+    plugin_model: &plugins::PluginSettingsModel,
+    update: &UpdateState,
+    system_font_names: &[String],
+    layout: &SettingsLayout,
+) -> impl IntoElement {
+    // 桌面插件管理始终保持 master-detail 左右结构。默认窗口仍有足够的详情宽度，
+    // 不应因为高度或中等窗口宽度切成上下堆叠，破坏桌面工作流的空间连续性。
+    let compact_plugins = false;
+
+    if state.tab == SettingsTab::Plugins {
+        let panel = settings_panel(
+            plugins::render_plugins_tab(colors, i18n, state, plugin_model, compact_plugins),
+            true,
+        );
+        return div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("settings-plugins-viewport")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(layout.plugin_max_width)
+                            .h_full()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
+                            .pb(px(10.))
+                            .child(panel),
+                    ),
+            )
+            .into_any_element();
+    }
+
+    let panel: AnyElement = match state.tab {
+        SettingsTab::Game => game::render_game_tab(colors, i18n, state).into_any_element(),
+        SettingsTab::Launcher => {
+            launcher::render_launcher_tab(colors, i18n, state).into_any_element()
+        }
+        #[cfg(target_os = "linux")]
+        SettingsTab::ProtonGdk => proton_gdk::render(colors, i18n, state).into_any_element(),
+        SettingsTab::Customization => {
+            customization::render_customization_tab(colors, i18n, state, system_font_names)
+                .into_any_element()
+        }
+        SettingsTab::Plugins => {
+            plugins::render_plugins_tab(colors, i18n, state, plugin_model, compact_plugins)
+                .into_any_element()
+        }
+        SettingsTab::About => {
+            let about_panel =
+                about::render_about_tab(colors, window_width, render_engine, i18n, state, update);
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            {
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(about_panel)
+                    .child(onboarding::render_onboarding_card(colors, i18n))
+                    .into_any_element()
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            {
+                about_panel.into_any_element()
+            }
+        }
+    };
+
+    let scroll_area = div()
+        .id("settings-content-scroll")
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .overflow_y_scroll()
+        .scrollbar_width(px(0.))
+        .flex()
+        .flex_col()
+        .child(
+            // The scrolling column must measure its child at natural height.
+            // Allowing flex-shrink here collapses the scroll extent to the
+            // viewport, leaving overflowing settings rows unreachable.
+            div().w_full().flex_none().flex().justify_center().child(
+                div()
+                    .w_full()
+                    .max_w(layout.content_max_width)
+                    .pt(px(4.))
+                    .pb(px(18.))
+                    .child(settings_panel(panel, false)),
+            ),
+        );
+
+    div()
+        .relative()
+        .flex_1()
+        .min_h(px(0.))
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .child(scroll_area)
+        .into_any_element()
+}
+
+// Keep the content in normal scene/layout space: the scroll viewport owns
+// vertical displacement and clipping. A permanent zero-radius Capture plus
+// translation animation can retain the previous scroll contents even after a
+// scroll offset changes; it also allocates an unnecessary full-panel GPU layer.
+// Tabs remain independently retained through SettingsContentView.
+fn settings_panel(panel: impl IntoElement, fill_height: bool) -> AnyElement {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .when(fill_height, |this| this.h_full().min_h(px(0.)))
+        .child(panel)
+        .into_any_element()
+}

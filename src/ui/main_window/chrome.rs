@@ -230,7 +230,7 @@ pub(super) fn titlebar(
         .gap(px(11.))
         .child(
             div().size(px(31.)).flex_none().child(
-                img("images/logo.png")
+                crate::ui::interface::logo(cx, false)
                     .size_full()
                     .object_fit(ObjectFit::Contain),
             ),

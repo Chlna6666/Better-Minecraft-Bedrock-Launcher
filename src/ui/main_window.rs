@@ -1822,7 +1822,9 @@ impl Render for MainWindowView {
             self.route_transition_started_at,
             frame_now,
             model.route_transition_direction,
-            page_slide && !crate::core::ui_prefs::reduced_motion(),
+            // The interface host already presents the whole scene. An inner
+            // route animation would restart after removing the outer clip.
+            page_slide && !crate::ui::interface::changing(cx) && !crate::core::ui_prefs::reduced_motion(),
         );
         let startup_frame = self.startup_entrance.prepare(
             model.route == RouteTarget::Builtin(AppRoute::Home)

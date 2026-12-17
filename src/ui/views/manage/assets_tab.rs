@@ -686,7 +686,6 @@ pub(super) fn text_contains_query(text: &SharedString, query: &str) -> bool {
             .windows(needle.len())
             .any(|window| window.eq_ignore_ascii_case(needle))
 }
-#[path = "pack_list.rs"]
 pub(super) mod pack_list;
 
 pub(super) fn render_asset_list(

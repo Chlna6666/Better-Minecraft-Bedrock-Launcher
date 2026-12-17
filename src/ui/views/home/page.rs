@@ -166,7 +166,7 @@ impl Render for HomePageView {
                     .opacity(opacity)
                     .child(selected.map_or_else(
                         || {
-                            img("images/logo.png")
+                            crate::ui::interface::logo(cx, true)
                                 .size(px(124.))
                                 .object_fit(ObjectFit::Contain)
                                 .into_any_element()

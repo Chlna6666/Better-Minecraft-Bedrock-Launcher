@@ -163,7 +163,7 @@ impl Entrance {
         self.frame
     }
 
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         self.frame = Frame::Settled;
         self.started = None;
         self.explicit_preview = false;

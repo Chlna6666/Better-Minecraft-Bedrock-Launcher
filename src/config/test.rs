@@ -567,3 +567,22 @@ fn background_opacity_is_optional_bounded_and_independent_of_blur() {
         assert_eq!(clamp_background_opacity(invalid), default_background_opacity());
     }
 }
+
+#[test]
+fn interface_on_first_run_upgrade_and_explicit_choices() {
+    use super::settings::{AppStateConfig, Interface, default_config};
+    assert_eq!(default_config().app_state.interface, Interface::Ui);
+    let previous: AppStateConfig = toml::from_str(
+        "agreement_accepted_version = 2\nonboarding_completed_version = 4"
+    ).unwrap();
+    assert_eq!(previous.interface, Interface::PendingUpgrade);
+    assert!(previous.interface.is_old());
+    for choice in [Interface::Ui, Interface::OldUi, Interface::PendingUpgrade] {
+        let mut config = default_config();
+        config.app_state.interface = choice;
+        let encoded = toml::to_string(&config).unwrap();
+        let decoded: super::settings::Config = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.app_state.interface, choice);
+        assert_eq!(decoded.app_state.agreement_accepted_version, config.app_state.agreement_accepted_version);
+    }
+}

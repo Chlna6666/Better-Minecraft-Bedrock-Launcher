@@ -470,9 +470,37 @@ pub struct BedrockAuthConfig {
     pub device_id: String,
 }
 
+/// Unlike the colour scheme, this changes the window's entire presentation.
+/// An absent field in an existing installation is not consent to switching.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Interface {
+    #[default]
+    PendingUpgrade,
+    Ui,
+    OldUi,
+}
+
+impl Interface {
+    pub fn is_old(self) -> bool {
+        self != Self::Ui
+    }
+}
+
+pub(crate) fn persist_interface(choice: Interface) -> std::io::Result<()> {
+    if choice == Interface::PendingUpgrade {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a concrete interface choice is required",
+        ));
+    }
+    super::storage::persist_preference(|config| config.app_state.interface = choice)
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppStateConfig {
+    pub interface: Interface,
     pub agreement_accepted_version: u32,
     pub onboarding_completed_version: u32,
     /// v4 及更早版本写入过的平台完成状态。只读取用于迁移，不再写回 settings.toml。

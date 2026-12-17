@@ -168,7 +168,10 @@ pub fn default_config() -> Config {
         },
         login: LoginConfig::default(),
         bedrock_auth: BedrockAuthConfig::default(),
-        app_state: AppStateConfig::default(),
+        app_state: AppStateConfig {
+            interface: super::settings::Interface::Ui,
+            ..AppStateConfig::default()
+        },
         agreement_accepted: false,
     }
 }

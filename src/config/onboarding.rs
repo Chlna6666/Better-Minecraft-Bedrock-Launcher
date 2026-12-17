@@ -157,6 +157,7 @@ mod tests {
             onboarding_completed_version: CURRENT_VERSION,
             legacy_onboarding_windows_completed_version: 4,
             legacy_onboarding_linux_completed_version: 3,
+            ..Default::default()
         };
         let encoded = toml::to_string(&state).expect("app state should serialize");
 

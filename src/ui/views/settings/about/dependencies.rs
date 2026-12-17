@@ -43,6 +43,16 @@ pub(super) fn dependency_count() -> usize {
     dependency_rows().len()
 }
 
+pub(in crate::ui::views::settings) fn preview_dependencies() -> impl Iterator<Item = [&'static str; 5]> {
+    dependency_rows().iter().map(|row| [
+        row.name.as_str(),
+        row.version.as_str(),
+        row.license.as_str(),
+        row.source_url.as_str(),
+        row.source_kind.as_str(),
+    ])
+}
+
 fn dependency_rows() -> &'static [DependencyItem] {
     static ROWS: std::sync::OnceLock<Vec<DependencyItem>> = std::sync::OnceLock::new();
     ROWS.get_or_init(|| {

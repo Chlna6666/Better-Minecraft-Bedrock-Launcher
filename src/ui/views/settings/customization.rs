@@ -35,6 +35,7 @@ pub(super) fn render_customization_tab(
     v_stack().w_full().min_w(px(0.)).items_center().child(
         super::overview::group_stack()
             .max_w(px(880.))
+            .child(crate::ui::interface::Selector)
             .child(ThemeSamples {
                 colors: *colors,
                 mode: mode.to_owned(),
@@ -56,7 +57,7 @@ struct ThemeSamples {
 }
 
 impl RenderOnce for ThemeSamples {
-    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         use crate::config::settings::{THEME_MODE_DARK, THEME_MODE_LIGHT};
         let compact = window.viewport_size().width <= px(760.);
         h_stack()
@@ -99,7 +100,7 @@ impl RenderOnce for ThemeSamples {
                                 .rounded(px(13.))
                                 .overflow_hidden()
                                 .child(
-                                    img(crate::core::version::covers::default_asset(dark))
+                                    crate::ui::interface::appearance_sample(cx, dark)
                                         .size_full()
                                         .object_fit(ObjectFit::Cover),
                                 ),

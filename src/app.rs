@@ -372,11 +372,7 @@ pub(crate) fn run(bootstrap: AppBootstrap) -> Result<()> {
                 }
             }
         } else if let LaunchMode::Import(ref import_context) = bootstrap.launch_mode {
-            crate::ui::window::import::open_import_path(
-                import_context.file_path.clone(),
-                crate::ui::window::import::ImportWindowTarget::default(),
-                cx,
-            );
+            crate::ui::interface::open_import(import_context.file_path.clone(), cx);
         }
 
         register_lifecycle(cx);
@@ -489,6 +485,11 @@ fn build_state(cx: &mut App, bootstrap: &AppBootstrap) {
     cx.default_global::<crate::ui::window::debug::DebugState>();
     cx.default_global::<crate::plugins::runtime::PluginRegistry>();
     cx.default_global::<AppSubscriptions>();
+    crate::ui::interface::initialize(
+        config.app_state.interface,
+        bootstrap.launch_mode.is_main() && bootstrap.launch_mode.direct_launch().is_none(),
+        cx,
+    );
 
     cx.update_global(|i18n: &mut I18n, _cx| {
         i18n.set_locale(bootstrap.initial_locale);
@@ -568,7 +569,6 @@ pub(crate) fn show_main_window(cx: &mut App) -> Option<gpui::AnyWindowHandle> {
 }
 
 #[cfg(windows)]
-#[path = "app/windows_entrance.rs"]
 mod windows_entrance;
 
 fn open_main_window(
@@ -608,12 +608,7 @@ fn open_main_window(
             debug!("startup background preload scheduled");
         }
 
-        let view = cx.new(|cx| {
-            let view =
-                crate::ui::main_window::MainWindowView::new(startup_check_updates, window, cx);
-            view
-        });
-        cx.new(|cx| crate::ui::runtime::root_view::RootView::new(view, window, cx))
+        cx.new(|cx| crate::ui::interface::Host::new(startup_check_updates, window, cx))
     });
 
     match main_window {
