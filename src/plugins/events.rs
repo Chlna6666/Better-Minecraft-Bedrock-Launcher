@@ -75,7 +75,7 @@ pub enum PluginEventKind {
         action_id: String,
         value: Option<String>,
     },
-    JobReady { job_id: String },
+    JobReady { job_id: String, empty_native_read: bool },
     Global {
         name: String,
         payload: String,

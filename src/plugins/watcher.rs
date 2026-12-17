@@ -20,7 +20,12 @@ pub type Sender = UnboundedSender<Message>;
 pub enum Message {
     Changed(PathBuf),
     AsyncAppRefresh,
-    JobReady { plugin_id: String, generation: u64, job_id: String },
+    JobReady {
+        plugin_id: String,
+        generation: u64,
+        job_id: String,
+        empty_native_read: bool,
+    },
     NativeApproval {
         plugin_id: String,
         generation: u64,
@@ -80,8 +85,8 @@ async fn run_watcher_loop(
     while let Some(message) = rx.next().await {
         let (mut change_count, mut last_path) = match message {
             Message::Stop => return,
-            Message::JobReady { plugin_id, generation, job_id } => {
-                let _ = cx.update(|cx| crate::plugins::runtime::dispatch_job_ready(cx, plugin_id, generation, job_id));
+            Message::JobReady { plugin_id, generation, job_id, empty_native_read } => {
+                let _ = cx.update(|cx| crate::plugins::runtime::dispatch_job_ready(cx, plugin_id, generation, job_id, empty_native_read));
                 continue;
             }
             Message::NativeApproval { plugin_id, generation, sha, reply } => {
@@ -120,8 +125,8 @@ async fn run_watcher_loop(
             loop {
                 match rx.next().now_or_never() {
                     Some(Some(Message::Stop)) => return,
-                    Some(Some(Message::JobReady { plugin_id, generation, job_id })) => {
-                        let _ = cx.update(|cx| crate::plugins::runtime::dispatch_job_ready(cx, plugin_id, generation, job_id));
+                    Some(Some(Message::JobReady { plugin_id, generation, job_id, empty_native_read })) => {
+                        let _ = cx.update(|cx| crate::plugins::runtime::dispatch_job_ready(cx, plugin_id, generation, job_id, empty_native_read));
                     }
                     Some(Some(Message::NativeApproval { plugin_id, generation, sha, reply })) => {
                         let _ = cx.update(|cx| crate::plugins::runtime::prompt_native_download(cx, plugin_id, generation, sha, reply));
