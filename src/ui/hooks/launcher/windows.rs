@@ -14,7 +14,8 @@ use crate::core::minecraft::launcher::preflight::{
     LaunchPrerequisiteCheck, check_prerequisites,
 };
 use crate::core::minecraft::launcher::task::embedded_dll_version_string;
-use crate::core::minecraft::launcher::{LaunchRequest, start_launch_task};
+use crate::core::minecraft::launcher::LaunchRequest;
+use crate::core::minecraft::launcher::task::{reserve_launch_task, run_reserved_launch};
 use crate::tasks::task_manager::{self, TaskSnapshot};
 use crate::ui::components::toast;
 use crate::ui::state::i18n::I18n;
@@ -157,8 +158,22 @@ pub(crate) fn resume_after_uwp_check(version: PendingLaunchVersion, cx: &mut App
 }
 
 fn begin_prerequisite_check(pending_version: PendingLaunchVersion, cx: &mut App) -> Arc<str> {
-    let request_id =
-        cx.update_global(|state: &mut LaunchPrereqState, _cx| state.begin(pending_version.clone()));
+    let version = launch_version_from_pending(&pending_version);
+    let task_id: Arc<str> = reserve_launch_task(&launch_request(&version), crate::tasks::TaskStage::VERIFYING).into();
+    let checking = t!("LaunchPrereq.operation.checking");
+    let request_id = cx.update_global(|state: &mut LaunchPrereqState, _| {
+        let id = state.begin(pending_version.clone());
+        state.launch_task = Some(task_id.clone());
+        state.push_log_if_matches(id, checking);
+        id
+    });
+    cx.update_global(|state: &mut LauncherState, _| state.begin(
+        task_id.clone(), version.folder, version.name, version.version, version.kind,
+        version.path, version.launch_args,
+        embedded_dll_version_string().map(SharedString::from).unwrap_or_default(),
+        std::time::Instant::now(),
+    ));
+    spawn_launcher_snapshot_pump(task_id.clone(), cx);
     info!(
         request_id,
         version_name = %pending_version.name,
@@ -168,7 +183,7 @@ fn begin_prerequisite_check(pending_version: PendingLaunchVersion, cx: &mut App)
         "收到启动请求，开始执行启动前检查"
     );
     spawn_prereq_check(pending_version, request_id, cx);
-    prerequisite_ticket(request_id)
+    task_id
 }
 
 fn launch_flow_is_busy(cx: &App) -> bool {
@@ -202,6 +217,10 @@ pub fn cancel(cx: &mut App) {
         .task_id
         .as_ref()
         .map(|task_id| task_id.to_string());
+    if cx.global::<LaunchPrereqState>().has_active_request() {
+        cancel_prerequisites(cx);
+        return;
+    }
     if let Some(task_id) = task_id {
         info!(task_id, "用户请求取消启动任务");
         task_manager::cancel_task(&task_id);
@@ -291,20 +310,23 @@ pub fn sync_state(now: std::time::Instant, cx: &mut App) {
 }
 
 pub fn dismiss_prerequisites(cx: &mut App) {
-    cx.update_global(|state: &mut LaunchPrereqState, _cx| {
-        if state.is_busy() {
-            return;
-        }
-        state.dismiss();
-    });
+    if !cx.global::<LaunchPrereqState>().is_busy() {
+        cancel_prerequisites(cx);
+    }
 }
 
 pub fn cancel_prerequisites(cx: &mut App) {
+    let task = cx.global::<LaunchPrereqState>().launch_task.clone();
     let cancelled = cx.update_global(|state: &mut LaunchPrereqState, _cx| {
         let version = state.version.as_ref().map(|version| version.name.clone());
-        let request_id = state.cancel_active_request();
-        (request_id, version)
+        (state.cancel_active_request(), version)
     });
+    if let Some(id) = task {
+        task_manager::cancel_task(&id);
+        cx.update_global(|state: &mut LauncherState, _| {
+            if state.task_id.as_ref() == Some(&id) { state.finish_close(); }
+        });
+    }
 
     if let (Some(request_id), Some(version_name)) = cancelled {
         info!(
@@ -326,8 +348,12 @@ pub fn recheck_prerequisites(cx: &mut App) {
         return;
     };
 
-    let request_id =
-        cx.update_global(|state: &mut LaunchPrereqState, _cx| state.begin(version.clone()));
+    let checking = t!("LaunchPrereq.operation.checking");
+    let request_id = cx.update_global(|state: &mut LaunchPrereqState, _| {
+        let id = state.recheck(version.clone());
+        state.push_log_if_matches(id, checking);
+        id
+    });
     info!(
         request_id,
         version_name = %version.name,
@@ -718,51 +744,20 @@ pub fn install_windows_app_sdk(cx: &mut App) {
         }
     }
 }
-fn begin_launch_task(version: LaunchVersionDescriptor, cx: &mut App) -> Arc<str> {
+fn launch_request(version: &LaunchVersionDescriptor) -> LaunchRequest {
     let request = LaunchRequest::new(
         version.folder.to_string(),
         version.name.to_string(),
         version.version.to_string(),
         version.path.to_string(),
     );
-    let request = LaunchRequest {
+    LaunchRequest {
         launch_args: version
             .launch_args
             .as_ref()
             .map(|value| Arc::from(value.as_ref())),
         ..request
-    };
-    let task_id = start_launch_task(request);
-    let task_id_arc: Arc<str> = Arc::from(task_id.as_str());
-    info!(
-        task_id = %task_id_arc,
-        version_name = %version.name,
-        version = %version.version,
-        kind = %version.kind,
-        package_path = %version.path,
-        "启动前检查已通过，开始创建正式启动任务"
-    );
-    let now = std::time::Instant::now();
-    let loader_version = embedded_dll_version_string()
-        .map(SharedString::from)
-        .unwrap_or_else(|| SharedString::from("unknown"));
-
-    cx.update_global(|state: &mut LauncherState, _cx| {
-        state.begin(
-            task_id_arc.clone(),
-            version.folder,
-            version.name,
-            version.version,
-            version.kind,
-            version.path,
-            version.launch_args,
-            loader_version,
-            now,
-        );
-    });
-
-    spawn_launcher_snapshot_pump(task_id_arc.clone(), cx);
-    task_id_arc
+    }
 }
 
 fn pending_launch_version(version: &LaunchVersionDescriptor) -> PendingLaunchVersion {
@@ -785,10 +780,6 @@ fn launch_version_from_pending(version: &PendingLaunchVersion) -> LaunchVersionD
         path: version.path.clone(),
         launch_args: version.launch_args.clone(),
     }
-}
-
-fn prerequisite_ticket(request_id: u64) -> Arc<str> {
-    Arc::from(format!("launch-prereq-{request_id}"))
 }
 
 fn active_prerequisite(cx: &App) -> Option<ActiveLaunchPrereq> {
@@ -904,10 +895,14 @@ fn start_launch_after_prerequisites(
             kind = %version.kind,
             "清理启动前检查覆盖层并进入正式启动任务"
         );
-        cx.update_global(|state: &mut LaunchPrereqState, _cx| {
-            let _ = state.clear_if_matches(request_id);
+        let passed = t!("LaunchPrereq.logs.passed");
+        let task_id = cx.update_global(|state: &mut LaunchPrereqState, _| {
+            state.take_ready_task(request_id, passed)
         });
-        begin_launch_task(launch_version_from_pending(&version), cx);
+        if let Some(id) = task_id {
+            let request = launch_request(&launch_version_from_pending(&version));
+            run_reserved_launch(request, id.to_string());
+        }
     })?;
     Ok(())
 }
@@ -1010,6 +1005,7 @@ fn apply_prerequisite_failure(request_id: u64, key: &str, message: &str, cx: &mu
         if requires_admin {
             let _ = state.set_admin_notice_if_matches(request_id, admin_notice);
         }
+        state.push_log_if_matches(request_id, localized_message.clone());
         let _ = state.set_error_if_matches(request_id, localized_message);
     }) {
         warn!("launch prereq failure update failed: {error:?}");
@@ -1334,6 +1330,15 @@ fn spawn_launcher_snapshot_pump(task_id: Arc<str>, cx: &mut App) {
                 }
 
                 if terminal {
+                    // A cancel from Tasks (rather than this dialog) also retires
+                    // the outstanding check, so its late success cannot launch.
+                    if snapshot.status.as_ref() == "cancelled" {
+                        cx.update_global(|state: &mut LaunchPrereqState, _| {
+                            if state.launch_task.as_ref() == Some(&task_id) {
+                                state.cancel_active_request();
+                            }
+                        })?;
+                    }
                     if snapshot.status.as_ref() == "completed" {
                         cx.background_executor()
                             .timer(Duration::from_millis(900))

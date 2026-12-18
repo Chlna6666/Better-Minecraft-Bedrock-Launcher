@@ -26,6 +26,11 @@ pub fn render_launcher_overlay(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    #[cfg(target_os = "windows")]
+    if cx.try_global::<crate::ui::state::launch_prereq::LaunchPrereqState>()
+        .is_some_and(|state| state.needs_attention()) {
+        return div().into_any_element();
+    }
     if !snapshot.show_modal {
         return div().into_any_element();
     }

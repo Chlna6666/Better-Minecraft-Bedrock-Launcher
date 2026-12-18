@@ -7,7 +7,7 @@ mod legacy;
 pub fn render(window: &mut Window, cx: &mut App) -> AnyElement {
     let state = cx.global::<LaunchPrereqState>();
     // Onboarding is a separate guided tour, not a launch modal.
-    let visible = state.visible && !state.is_onboarding();
+    let visible = state.needs_attention();
     let layer = if visible {
         legacy::render(state, window, cx)
     } else {
@@ -70,7 +70,7 @@ mod keyboard_tests {
             visual.run_until_parked();
             let bounds = visual.debug_bounds("launch-prerequisite-dialog").expect("runtime paper mounted");
             assert_eq!(bounds.size.width, px(472.));
-            assert!(bounds.size.height >= px(160.) && bounds.size.height <= px(594.));
+            assert!(bounds.size.height > px(0.) && bounds.size.height <= px(594.));
         }
         visual.simulate_keystrokes("tab shift-tab escape");
         visual.update(|window, cx| {
@@ -78,7 +78,10 @@ mod keyboard_tests {
             let state = cx.global::<LaunchPrereqState>();
             assert!(state.visible);
             assert_eq!(state.operation, Some(LaunchPrereqOperation::InstallingGameInput));
-            cx.update_global(|state: &mut LaunchPrereqState, _| state.operation = None);
+            cx.update_global(|state: &mut LaunchPrereqState, _| {
+                state.operation = None;
+                state.error_message = Some("Fixture error".into());
+            });
         });
         visual.run_until_parked();
         visual.simulate_keystrokes("escape");

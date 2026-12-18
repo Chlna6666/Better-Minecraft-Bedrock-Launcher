@@ -520,7 +520,7 @@ impl MainWindowView {
         #[cfg(target_os = "windows")]
         let launch_prereq_visible = cx
             .global::<crate::old_ui::state::launch_prereq::LaunchPrereqState>()
-            .visible;
+            .needs_attention();
         let (toast_visible, toast_breadcrumb_visible) = {
             let toast_state = cx.global::<crate::old_ui::components::toast::ToastState>();
             let window_id = window.window_handle().window_id();

@@ -236,11 +236,9 @@ impl MainWindowView {
             }));
         #[cfg(target_os = "windows")]
         self._reactor_subscriptions.push(
-            cx.observe_global::<crate::ui::state::launch_prereq::LaunchPrereqState>(|_this, cx| {
-                let state = cx.global::<crate::ui::state::launch_prereq::LaunchPrereqState>();
-                if state.visible || state.is_busy() {
-                    cx.notify();
-                }
+            cx.observe_global::<crate::ui::state::launch_prereq::LaunchPrereqState>(|_, cx| {
+                // Also repaint the transition out of a blocker after cancel or repair.
+                cx.notify();
             }),
         );
         #[cfg(target_os = "linux")]

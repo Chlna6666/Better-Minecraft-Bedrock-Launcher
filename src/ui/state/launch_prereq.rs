@@ -48,6 +48,7 @@ pub struct LaunchPrereqState {
     pub visible: bool,
     pub mode: LaunchPrereqMode,
     pub request_id: u64,
+    pub launch_task: Option<std::sync::Arc<str>>,
     pub version: Option<PendingLaunchVersion>,
     pub check: Option<LaunchPrerequisiteCheck>,
     pub operation: Option<LaunchPrereqOperation>,
@@ -78,6 +79,7 @@ impl Default for LaunchPrereqState {
                 LaunchPrereqMode::Launch
             },
             request_id: 0,
+            launch_task: None,
             version: None,
             check: None,
             operation: None,
@@ -102,6 +104,7 @@ impl LaunchPrereqState {
         self.request_id = self.request_id.wrapping_add(1).max(1);
         self.visible = true;
         self.mode = LaunchPrereqMode::Launch;
+        self.launch_task = None;
         self.version = Some(version);
         self.check = None;
         self.operation = Some(LaunchPrereqOperation::Checking);
@@ -115,6 +118,25 @@ impl LaunchPrereqState {
         self.request_id
     }
 
+    /// A routine check is already represented by the launch task. Only repair or
+    /// decision states may claim modal focus, even when the task is backgrounded.
+    pub fn needs_attention(&self) -> bool {
+        self.has_active_request() && self.operation != Some(LaunchPrereqOperation::Checking)
+            && (self.error_message.is_some()
+            || self.admin_notice.is_some()
+            || self.check.as_ref().is_some_and(LaunchPrerequisiteCheck::has_issues)
+            || matches!(self.operation, Some(op) if op != LaunchPrereqOperation::Checking))
+    }
+
+    pub fn recheck(&mut self, version: PendingLaunchVersion) -> u64 {
+        let task = self.launch_task.take();
+        let logs = std::mem::take(&mut self.logs);
+        let id = self.begin(version);
+        self.launch_task = task;
+        self.logs = logs;
+        id
+    }
+
     pub fn is_onboarding(&self) -> bool {
         self.visible && self.mode == LaunchPrereqMode::Onboarding
     }
@@ -125,6 +147,9 @@ impl LaunchPrereqState {
         self.request_id = self.request_id.wrapping_add(1).max(1);
         self.visible = true;
         self.mode = LaunchPrereqMode::Onboarding;
+        if let Some(id) = self.launch_task.take() {
+            crate::tasks::task_manager::cancel_task(&id);
+        }
         self.version = None;
         self.check = None;
         self.operation = None;
@@ -208,6 +233,21 @@ impl LaunchPrereqState {
         self.visible && self.mode == LaunchPrereqMode::Launch && self.request_id == request_id
     }
 
+    /// Admit only the same, still-running check. A late result after a retry,
+    /// a user cancellation (including Tasks), or a previous handoff is ignored.
+    pub fn take_ready_task(&mut self, request_id: u64, passed: SharedString) -> Option<std::sync::Arc<str>> {
+        if !self.request_matches(request_id) || self.operation != Some(LaunchPrereqOperation::Checking) {
+            return None;
+        }
+        let id = self.launch_task.clone()?;
+        let cancelled = !crate::tasks::task_manager::snapshot_arc(&id).is_some_and(|task|
+            !task.cancel_requested && matches!(task.status.as_ref(), "running" | "queued"))
+            || crate::tasks::task_manager::is_cancelled(&id);
+        if !cancelled { self.push_log_if_matches(request_id, passed); }
+        self.clear_if_matches(request_id);
+        (!cancelled).then_some(id)
+    }
+
     pub fn cancel_active_request(&mut self) -> Option<u64> {
         if !self.visible || self.mode != LaunchPrereqMode::Launch {
             return None;
@@ -283,7 +323,11 @@ impl LaunchPrereqState {
         if self.logs.len() >= MAX_LAUNCH_PREREQ_LOGS {
             self.logs.pop_front();
         }
-        self.logs.push_back(line.into());
+        let line = line.into();
+        if let Some(id) = &self.launch_task {
+            crate::tasks::task_manager::append_task_log(id, line.to_string());
+        }
+        self.logs.push_back(line);
         true
     }
 
@@ -330,6 +374,7 @@ impl LaunchPrereqState {
     pub fn dismiss(&mut self) {
         self.visible = false;
         self.mode = LaunchPrereqMode::Launch;
+        self.launch_task = None;
         self.version = None;
         self.check = None;
         self.operation = None;
@@ -406,6 +451,49 @@ mod tests {
             path: SharedString::from("C:/Minecraft"),
             launch_args: None,
         }
+    }
+
+    #[test]
+    fn launch_check_preserves_one_task_and_rejects_stale_results() {
+        use crate::core::minecraft::launcher::preflight::{LaunchPlatform, LaunchPrerequisiteCheck};
+        use crate::tasks::{task_manager as tasks, TaskStage};
+        use std::sync::Arc;
+        let id: Arc<str> = tasks::create_task(tasks::TaskOptions::new("preflight fixture", TaskStage::VERIFYING)).unwrap().into();
+        let mut state = LaunchPrereqState::default();
+        let first = state.begin(pending_version());
+        state.launch_task = Some(id.clone());
+        state.push_log_if_matches(first, "check");
+        assert!(!state.needs_attention());
+        let issues = LaunchPrerequisiteCheck {
+            platform: LaunchPlatform::Gdk, developer_mode_required: true,
+            missing_uwp_dependencies: Vec::new(), game_input_plan: None, windows_app_sdk_plan: None
+        };
+        assert!(state.set_check_if_matches(first, issues));
+        assert!(state.needs_attention());
+        assert!(state.take_ready_task(first, "pass".into()).is_none());
+        state.push_log_if_matches(first, "missing");
+        let second = state.recheck(pending_version());
+        assert!(!state.needs_attention());
+        assert!(state.take_ready_task(first, "stale".into()).is_none());
+        assert_eq!(state.take_ready_task(second, "pass".into()), Some(id.clone()));
+        assert!(state.take_ready_task(second, "duplicate".into()).is_none());
+        assert_eq!(tasks::task_logs(&id).as_ref(), &[Arc::<str>::from("check"), "missing".into(), "pass".into()]);
+        tasks::cancel_task(&id);
+        tasks::remove_task(&id);
+    }
+
+    #[test]
+    fn background_check_cancelled_from_tasks_cannot_handoff() {
+        use crate::tasks::{task_manager as tasks, TaskStage};
+        let id = tasks::create_task(tasks::TaskOptions::new("cancel fixture", TaskStage::VERIFYING)).unwrap();
+        let mut state = LaunchPrereqState::default();
+        let generation = state.begin(pending_version());
+        state.launch_task = Some(id.as_str().into());
+        tasks::cancel_task(&id);
+        assert!(state.take_ready_task(generation, "pass".into()).is_none());
+        assert!(!state.has_active_request());
+        assert!(tasks::task_logs(&id).is_empty());
+        tasks::remove_task(&id);
     }
 
     #[test]

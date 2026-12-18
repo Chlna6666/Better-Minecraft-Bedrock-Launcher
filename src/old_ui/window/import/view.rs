@@ -1172,7 +1172,7 @@ impl Render for ImportWindowView {
         #[cfg(target_os = "windows")]
         {
             let launch_prereq_state = cx.global::<LaunchPrereqState>();
-            if self.presentation == ImportPresentation::Window && launch_prereq_state.visible {
+            if self.presentation == ImportPresentation::Window && launch_prereq_state.needs_attention() {
                 root = root.child(crate::old_ui::overlays::launch_prereq::render(
                     launch_prereq_state,
                     window,

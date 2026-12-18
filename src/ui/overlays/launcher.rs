@@ -11,6 +11,11 @@ pub fn render_launcher_overlay(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    #[cfg(target_os = "windows")]
+    if cx.try_global::<crate::ui::state::launch_prereq::LaunchPrereqState>()
+        .is_some_and(|state| state.needs_attention()) {
+        return div().into_any_element();
+    }
     if !snapshot.show_modal {
         return div().into_any_element();
     }
@@ -83,6 +88,68 @@ mod keyboard_tests {
         })
     }
 
+    // Render the same mutually exclusive layers as the real root, without a game
+    // process, installer, registry write or a request to a network service.
+    struct PreflightProbe;
+    impl Render for PreflightProbe {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let snapshot = launcher::snapshot(cx);
+            let colors = cx.global::<ThemeState>().colors(window.animation_time());
+            div().relative().size_full().bg(colors.bg).text_color(colors.text_primary)
+                .child(render_launcher_overlay(&snapshot, window, cx))
+                .child(crate::ui::overlays::launch_prereq::render(window, cx))
+        }
+    }
+
+    #[gpui::test]
+    fn routine_check_and_repair_never_stack_two_dialogs(cx: &mut TestAppContext) {
+        use crate::ui::state::launch_prereq::{LaunchPrereqState, PendingLaunchVersion};
+        use crate::core::minecraft::launcher::preflight::{LaunchPrerequisiteCheck, LaunchPlatform};
+        let version = PendingLaunchVersion {
+            folder: "26.40".into(), name: "Fixture".into(), version: "1.26.40".into(),
+            kind: "GDK".into(), path: "fixture".into(), launch_args: None,
+        };
+        let generation = cx.update(|cx| {
+            cx.set_global(I18n::new());
+            cx.set_global(ThemeState::default());
+            let mut task = LauncherState::default();
+            task.begin("fixture", version.folder.clone(), version.name.clone(), version.version.clone(),
+                       version.kind.clone(), version.path.clone(), None, "".into(), Instant::now());
+            task.apply_task_logs(Arc::from([Arc::from("Checking")]), 1);
+            cx.set_global(task);
+            let mut pre = LaunchPrereqState::default();
+            let id = pre.begin(version.clone());
+            cx.set_global(pre);
+            id
+        });
+        let (_, visual) = cx.add_window_view(|_, cx| {
+            cx.observe_global::<LaunchPrereqState>(|_, cx| cx.notify()).detach();
+            cx.observe_global::<LauncherState>(|_, cx| cx.notify()).detach();
+            PreflightProbe
+        });
+        visual.simulate_resize(size(px(760.), px(420.)));
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("launch-task-paper").is_some());
+        assert!(visual.debug_bounds("launch-prerequisite-dialog").is_none());
+        visual.update(|_, cx| {
+            cx.update_global(|pre: &mut LaunchPrereqState, _| {
+                pre.set_check_if_matches(generation, LaunchPrerequisiteCheck {
+                    platform: LaunchPlatform::Uwp, developer_mode_required: true,
+                    missing_uwp_dependencies: vec![], game_input_plan: None, windows_app_sdk_plan: None
+                });
+            });
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("launch-task-paper").is_none());
+        assert!(visual.debug_bounds("launch-prerequisite-dialog").is_some());
+        visual.update(|_, cx| {
+            cx.update_global(|pre: &mut LaunchPrereqState, _| { pre.recheck(version); });
+        });
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("launch-task-paper").is_some());
+        assert!(visual.debug_bounds("launch-prerequisite-dialog").is_none());
+    }
+
     #[gpui::test]
     fn running_launcher_dialog_preserves_task_on_escape(cx: &mut TestAppContext) {
         verify_dialog_keyboard(cx, "running");
@@ -149,6 +216,24 @@ mod keyboard_tests {
                 "{status}: opening did not move focus"
             );
         });
+        for dark in [false, true] {
+            visual.update(|_, cx| {
+                let mut theme = ThemeState::default();
+                theme.target_dark = dark;
+                theme.from = if dark { 1. } else { 0. };
+                theme.to = theme.from;
+                cx.set_global(theme);
+            });
+            for (w, h) in [(760., 420.), (1069., 660.)] {
+                visual.simulate_resize(size(px(w), px(h)));
+                visual.run_until_parked();
+                let paper = visual.debug_bounds("launch-task-paper").expect("launch dialog");
+                let footer = visual.debug_bounds("launch-task-footer").expect("fixed action bar");
+                assert!(paper.size.height <= px(h * 0.9 + 1.));
+                assert!(footer.size.height >= px(34.) && footer.bottom() <= paper.bottom() + px(1.));
+                assert!(footer.origin.y >= paper.origin.y);
+            }
+        }
         for key in ["tab", "tab", "tab", "tab", "shift-tab", "shift-tab"] {
             visual.simulate_keystrokes(key);
             visual.update(|window, _| {

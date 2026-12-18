@@ -14,4 +14,6 @@ pub mod start;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod task;
 pub(crate) use task::start_launch_task_observed;
-pub use task::{LaunchRequest, start_launch_task};
+pub use task::LaunchRequest;
+#[cfg(target_os = "linux")]
+pub use task::start_launch_task;

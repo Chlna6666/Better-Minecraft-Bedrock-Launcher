@@ -40,7 +40,7 @@ impl Stage {
 
     fn percent(self) -> Option<f64> {
         match self {
-            Self::Check => Some(0.),
+            Self::Check => None,
             Self::Load => Some(100. / 3.),
             Self::Start => Some(200. / 3.),
             Self::Complete => Some(100.),
@@ -132,7 +132,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn launch_gallery_has_four_simulated_steps_and_an_isolated_failure_state() {
         assert_eq!(Stage::from_step(0).phase(), LaunchPhase::Running);
-        assert_eq!(Stage::from_step(0).percent(), Some(0.));
+        assert_eq!(Stage::from_step(0).percent(), None);
         assert_eq!(Stage::from_step(0).next(), 1);
         assert_eq!(Stage::from_step(1).next(), 2);
         assert_eq!(Stage::from_step(2).next(), 3);

@@ -26,7 +26,7 @@ use crate::core::version::settings::read_version_config;
 use crate::tasks::TaskStage;
 use crate::tasks::task_manager::{
     ProgressUpdate, TaskControl, TaskFinishStatus, TaskOptions, append_task_log, create_task,
-    finish_task, is_cancelled, register_abort_handle, set_task_labels, set_task_message, set_total,
+    finish_task, is_cancelled, register_abort_handle, set_task_labels, set_task_message,
     task_control, update_progress,
 };
 use serde_json::{Value, json};
@@ -76,8 +76,7 @@ impl LaunchRequest {
 }
 
 /// A started launch task plus the structured result channel used by the
-/// command-line launch mode. The GUI still calls start_launch_task and
-/// ignores the channel.
+/// command-line launch mode. The GUI observes the reserved task through TaskManager.
 pub(crate) struct LaunchTask {
     task_id: String,
     completion: tokio::sync::oneshot::Receiver<Result<Option<u32>, String>>,
@@ -114,15 +113,23 @@ impl LaunchTask {
 }
 
 pub(crate) fn start_launch_task_observed(request: LaunchRequest) -> LaunchTask {
+    let task_id = reserve_launch_task(&request, TaskStage::STARTING);
+    run_reserved_launch(request, task_id)
+}
+
+// Reserving a task publishes a log and cancellation handle, not a game process.
+// The GUI retains this id throughout checks, repairs and the actual launch.
+pub(crate) fn reserve_launch_task(request: &LaunchRequest, stage: TaskStage) -> String {
     let title = t!("TaskTitle.launch_version", name = request.display_name).to_string();
-    let detail = request.version.to_string();
-    let task_id = create_task(
-        TaskOptions::new(title, TaskStage::STARTING)
-            .detail(detail)
-            .total(LAUNCH_TOTAL_STEPS),
-    )
-    .expect("task id must be unique");
-    let _ = set_total(&task_id, Some(LAUNCH_TOTAL_STEPS));
+    let checking = stage == TaskStage::VERIFYING;
+    let options = TaskOptions::new(title, stage).detail(request.version.to_string());
+    create_task(if checking { options } else { options.total(LAUNCH_TOTAL_STEPS) })
+        .expect("task id must be unique")
+}
+
+pub(crate) fn run_reserved_launch(request: LaunchRequest, task_id: String) -> LaunchTask {
+    update_progress(&task_id, ProgressUpdate::default()
+        .stage(TaskStage::STARTING).total(LAUNCH_TOTAL_STEPS));
     append_log(&task_id, format!("准备启动 {}", request.display_name));
     info!(
         task_id = %task_id,

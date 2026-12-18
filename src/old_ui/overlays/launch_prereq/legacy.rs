@@ -64,15 +64,7 @@ pub(super) fn render(
         .operation
         .map(|operation| operation_label(operation, i18n))
         .unwrap_or_else(|| t!("McDeps.waitingAction"));
-    let progress_percent = state
-        .progress_percent
-        .unwrap_or(match state.operation {
-            Some(LaunchPrereqOperation::Checking) => 12,
-            Some(LaunchPrereqOperation::OpeningDeveloperSettings) => 18,
-            _ => 0,
-        })
-        .min(100);
-    let progress_ratio = (progress_percent as f32 / 100.0).clamp(0.0, 1.0);
+    let progress_percent = state.progress_percent.map(|p| p.min(100));
     let action_enabled = !state.is_busy();
 
     let mut content = div()
@@ -111,10 +103,11 @@ pub(super) fn render(
         &colors,
         operation_text,
         progress_percent,
-        progress_ratio,
     ));
     content = content.child(render_issue_sections(state, &colors, action_enabled, i18n));
-    content = content.child(render_logs_section(state, &colors, i18n));
+    if !state.log_lines().is_empty() {
+        content = content.child(render_logs_section(state, &colors, i18n));
+    }
 
     let mut recheck_button = secondary_button(&colors, t!("LaunchPrereq.recheck"), action_enabled);
     if action_enabled {
@@ -134,7 +127,7 @@ pub(super) fn render(
     modal::layer(
         render_shell(
             &colors,
-            t!("LaunchPrereq.title"),
+            t!("LaunchPrereq.attention"),
             subtitle,
             platform,
             platform_label,
@@ -152,10 +145,9 @@ fn render_progress_section(
     state: &LaunchPrereqState,
     colors: &ThemeColors,
     operation_text: SharedString,
-    progress_percent: u32,
-    progress_ratio: f32,
+    progress_percent: Option<u32>,
 ) -> AnyElement {
-    let show = state.operation.is_some() || state.check.is_none();
+    let show = state.operation.is_some();
     if !show {
         return Empty {}.into_any_element();
     }
@@ -167,6 +159,7 @@ fn render_progress_section(
         state.progress_stage.clone()
     };
 
+    let distinct_stage = progress_stage != operation_text;
     section_card(colors)
         .child(
             div()
@@ -197,23 +190,16 @@ fn render_progress_section(
                                         .text_color(colors.text_primary)
                                         .child(operation_text),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(colors.text_secondary)
-                                        .child(progress_stage),
-                                ),
+                                .when(distinct_stage, |v| {
+                                    v.child(div().text_size(px(12.)).text_color(colors.text_secondary).child(progress_stage))
+                                }),
                         ),
                 )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.text_secondary)
-                        .child(format!("{progress_percent}%")),
-                ),
+                .when_some(progress_percent, |row, percent| row.child(
+                    div().text_size(px(12.)).text_color(colors.text_secondary).child(format!("{percent}%"))
+                )),
         )
-        .child(progress_bar(colors, progress_ratio))
+        .when_some(progress_percent, |row, percent| row.child(progress_bar(colors, percent as f32 / 100.0)))
         .when_some(progress_target, |this, target| {
             this.child(
                 div()

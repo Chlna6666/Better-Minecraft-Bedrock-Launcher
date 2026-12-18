@@ -1302,7 +1302,7 @@ impl Render for ImportWindowView {
                         #[cfg(target_os = "windows")]
                         {
                             let prereq = cx.global::<LaunchPrereqState>();
-                            if prereq.visible && !prereq.is_onboarding() {
+                            if prereq.needs_attention() {
                                 return;
                             }
                         }
