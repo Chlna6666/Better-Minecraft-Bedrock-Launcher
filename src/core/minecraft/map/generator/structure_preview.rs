@@ -348,7 +348,7 @@ async fn generate_preview(
     }
     task_manager::reset_progress(task_id, Some(1), Some(TaskStage::MAP_SAVE_PREVIEW));
     let bytes =
-        runtime::run_cpu(move || structure.to_bytes().map_err(|error| error.to_string())).await??;
+        runtime::run_cpu(move || structure.into_bytes().map_err(|error| error.to_string())).await??;
     if cancel.is_cancelled() {
         return Err("结构预览已取消".to_owned());
     }

@@ -15,7 +15,7 @@ use crate::{
 use bytes::Bytes;
 use indexmap::IndexMap;
 use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 const STRUCTURE_FORMAT_VERSION: i32 = 1;
 const STRUCTURE_LAYER_COUNT: usize = 2;
@@ -318,21 +318,9 @@ impl McStructureFile {
             .collect::<Result<Vec<_>>>()?;
         let size = McStructureSize::new(dimensions[0], dimensions[1], dimensions[2])?;
         let mut structure = Self::new_air(size, [0; 3])?;
-        let mut palette = HashMap::from([(structure.palette[0].key(), 0_i32)]);
+        let mut palette = StructurePalette::new(&structure);
         for block in plan.blocks() {
-            let entry = McStructurePaletteEntry::from_block_state(&block.state);
-            let key = entry.key();
-            let palette_index = match palette.entry(key) {
-                Entry::Occupied(existing) => *existing.get(),
-                Entry::Vacant(vacant) => {
-                    let index = i32::try_from(structure.palette.len()).map_err(|_| {
-                        BedrockWorldError::Validation("structure palette is too large".to_owned())
-                    })?;
-                    structure.palette.push(entry);
-                    vacant.insert(index);
-                    index
-                }
-            };
+            let palette_index = palette.index(&mut structure, &block.state)?;
             let offset = [block.offset.x, block.offset.y, block.offset.z];
             let local = [0, 1, 2].map(|axis| offset[axis] - minimum[axis]);
             let index = size.index(local[0], local[1], local[2])?;
@@ -350,6 +338,17 @@ impl McStructureFile {
     /// Serializes this structure as uncompressed little-endian NBT bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         Ok(NbtWriter::write_root(&self.to_nbt()?)?)
+    }
+
+    /// Serializes a structure being exported without cloning its dense layers.
+    pub fn into_bytes(self) -> Result<Vec<u8>> {
+        Ok(NbtWriter::write_root(&self.into_nbt()?)?)
+    }
+
+    /// Writes an owned structure, reusing the primary and secondary index buffers.
+    pub fn write_owned(self, path: &Path) -> Result<()> {
+        std::fs::write(path, self.into_bytes()?)?;
+        Ok(())
     }
 
     /// Reads a `.mcstructure` file from disk.
@@ -440,6 +439,10 @@ impl McStructureFile {
 
     /// Converts this structure to a root NBT tag.
     pub fn to_nbt(&self) -> Result<NbtTag> {
+        self.clone().into_nbt()
+    }
+
+    fn into_nbt(self) -> Result<NbtTag> {
         let block_count = self.size.block_count()?;
         if self.primary_indices.len() != block_count || self.secondary_indices.len() != block_count
         {
@@ -460,18 +463,18 @@ impl McStructureFile {
             ),
             (
                 "block_position_data".to_string(),
-                NbtTag::Compound(self.block_position_data.clone()),
+                NbtTag::Compound(self.block_position_data),
             ),
         ]));
         let structure = NbtTag::Compound(IndexMap::from([
             (
                 "block_indices".to_string(),
                 NbtTag::List(vec![
-                    NbtTag::IntArray(self.primary_indices.clone()),
-                    NbtTag::IntArray(self.secondary_indices.clone()),
+                    NbtTag::IntArray(self.primary_indices),
+                    NbtTag::IntArray(self.secondary_indices),
                 ]),
             ),
-            ("entities".to_string(), NbtTag::List(self.entities.clone())),
+            ("entities".to_string(), NbtTag::List(self.entities)),
             (
                 "palette".to_string(),
                 NbtTag::Compound(IndexMap::from([("default".to_string(), default_palette)])),
@@ -508,22 +511,29 @@ impl McStructureFile {
 
     /// Iterates every block position in structure order.
     pub fn blocks(&self) -> Result<Vec<McStructureBlock>> {
-        let mut blocks = Vec::with_capacity(self.size.block_count()?);
-        for x in 0..self.size.x {
-            for y in 0..self.size.y {
-                for z in 0..self.size.z {
-                    let index = self.size.index(x, y, z)?;
-                    blocks.push(McStructureBlock {
-                        x,
-                        y,
-                        z,
-                        primary: self.primary_indices[index],
-                        secondary: self.secondary_indices[index],
-                    });
-                }
-            }
+        Ok(self.iter_blocks()?.collect())
+    }
+
+    fn iter_blocks(&self) -> Result<impl Iterator<Item = McStructureBlock> + '_> {
+        let count = self.size.block_count()?;
+        if self.primary_indices.len() != count || self.secondary_indices.len() != count {
+            return Err(BedrockWorldError::Validation(format!(
+                "mcstructure index arrays must contain {count} values"
+            )));
         }
-        Ok(blocks)
+        let [height, depth] = [self.size.y as usize, self.size.z as usize];
+        Ok(self
+            .primary_indices
+            .iter()
+            .zip(&self.secondary_indices)
+            .enumerate()
+            .map(move |(i, (&primary, &secondary))| McStructureBlock {
+                x: (i / (height * depth)) as i32,
+                y: (i / depth % height) as i32,
+                z: (i % depth) as i32,
+                primary,
+                secondary,
+            }))
     }
 
     /// Returns the palette entry for a structure-layer index.
@@ -620,16 +630,27 @@ impl McStructureFile {
         let mut placements: BTreeMap<ChunkPos, BTreeMap<i8, Vec<StructureBlockPlacement>>> =
             BTreeMap::new();
         let mut block_entities: BTreeMap<ChunkPos, Vec<NbtTag>> = BTreeMap::new();
-        let blocks = self.blocks()?;
+        let blocks = self.iter_blocks()?;
+        let palette = self.transformed_palette(placement);
+        let position_data = self
+            .block_position_data
+            .iter()
+            .filter_map(|(key, tag)| {
+                let index = key.parse::<usize>().ok()?;
+                (index.to_string() == *key).then_some((index, tag))
+            })
+            .collect::<HashMap<_, _>>();
         progress(McStructureWriteProgress {
             phase: McStructureWritePhase::Prepare,
             completed: 0,
-            total: blocks.len(),
+            total: self.primary_indices.len(),
         });
 
-        for block in blocks {
-            let block_placement = self.structure_block_placement(&block, placement)?;
-            if let Some(block_entity) = self.block_entity_for_block(&block, &block_placement)? {
+        for (index, block) in blocks.enumerate() {
+            let block_placement = self.placed_block(&block, placement, &palette)?;
+            if let Some(block_entity) =
+                Self::block_entity_for_block(position_data.get(&index).copied(), &block_placement)?
+            {
                 block_entities
                     .entry(block_placement.chunk)
                     .or_default()
@@ -652,14 +673,24 @@ impl McStructureFile {
         let total_chunks = placements.len();
         for (chunk, subchunks) in &placements {
             let existing = world.chunk(*chunk)?;
-            chunk_height_map(&existing.records).map_err(|error| {
+            let (version, _) = chunk_height_map(&existing.records).map_err(|error| {
                 BedrockWorldError::Validation(format!(
                     "target chunk {}, {} is not writable: {error}; generate this area in Minecraft before placing the structure",
                     chunk.x, chunk.z
                 ))
             })?;
-            for subchunk_y in subchunks.keys() {
-                EntrySubchunkBuilder::from_chunk(&existing, *subchunk_y)?;
+            let (min_y, max_y) = chunk.y_range(version);
+            for (&subchunk_y, blocks) in subchunks {
+                let y = i32::from(subchunk_y) * 16;
+                if blocks
+                    .iter()
+                    .any(|b| !(min_y..=max_y).contains(&(y + i32::from(b.local_y))))
+                {
+                    return Err(BedrockWorldError::Validation(format!(
+                        "structure exceeds target height {min_y}..={max_y}"
+                    )));
+                }
+                EntrySubchunkBuilder::from_chunk(&existing, subchunk_y)?;
             }
         }
         progress(McStructureWriteProgress {
@@ -791,10 +822,30 @@ impl McStructureFile {
         Ok(affected_chunks)
     }
 
+    fn transformed_palette(
+        &self,
+        placement: McStructurePlacement,
+    ) -> Vec<Arc<McStructurePaletteEntry>> {
+        std::iter::once(McStructurePaletteEntry::air())
+            .chain(self.palette.iter().cloned())
+            .map(|entry| Arc::new(transform_palette_entry(entry, placement)))
+            .collect()
+    }
+
+    #[cfg(test)]
     fn structure_block_placement(
         &self,
         block: &McStructureBlock,
         placement: McStructurePlacement,
+    ) -> Result<StructureBlockPlacement> {
+        self.placed_block(block, placement, &self.transformed_palette(placement))
+    }
+
+    fn placed_block(
+        &self,
+        block: &McStructureBlock,
+        placement: McStructurePlacement,
+        palette: &[Arc<McStructurePaletteEntry>],
     ) -> Result<StructureBlockPlacement> {
         let source_origin_x = checked_mul_16(placement.source_anchor.x, "structure source x")?;
         let source_origin_z = checked_mul_16(placement.source_anchor.z, "structure source z")?;
@@ -837,29 +888,29 @@ impl McStructureFile {
             ))
         })?;
 
+        let state = |index: i32| {
+            usize::try_from(index)
+                .ok()
+                .and_then(|i| palette.get(i + 1))
+                .unwrap_or(&palette[0])
+                .clone()
+        };
         Ok(StructureBlockPlacement {
             chunk: target_chunk,
             subchunk_y,
             local_x: target_local_x,
             local_y,
             local_z: target_local_z,
-            primary: transform_palette_entry(self.palette_entry_or_air(block.primary), placement),
-            secondary: transform_palette_entry(
-                self.palette_entry_or_air(block.secondary),
-                placement,
-            ),
+            primary: state(block.primary),
+            secondary: state(block.secondary),
         })
     }
 
     fn block_entity_for_block(
-        &self,
-        block: &McStructureBlock,
+        position_data: Option<&NbtTag>,
         placement: &StructureBlockPlacement,
     ) -> Result<Option<NbtTag>> {
-        let index = self.size.index(block.x, block.y, block.z)?;
-        let Some(NbtTag::Compound(position_data)) =
-            self.block_position_data.get(&index.to_string())
-        else {
+        let Some(NbtTag::Compound(position_data)) = position_data else {
             return Ok(None);
         };
         let Some(NbtTag::Compound(block_entity_data)) = position_data.get("block_entity_data")
@@ -905,159 +956,132 @@ impl McStructureFile {
         size: McStructureSize,
     ) -> Result<Self> {
         let mut structure = Self::new_air(size, [min_x, min_y, min_z])?;
-        let mut palette_indices = HashMap::new();
-        palette_indices.insert(structure.palette[0].key(), 0_i32);
-        let mut chunk_cache = HashMap::new();
-        let mut entity_cache = HashMap::new();
-        let mut subchunk_cache = HashMap::new();
-
-        for x in 0..size.x {
-            let world_x = min_x + x;
-            let chunk_x = world_x.div_euclid(16);
-            let local_x = u8::try_from(world_x.rem_euclid(16)).map_err(|_| {
-                BedrockWorldError::Validation(format!("invalid local x for block {world_x}"))
+        let mut palette = StructurePalette::new(&structure);
+        let max = [min_x, min_y, min_z]
+            .into_iter()
+            .zip([size.x, size.y, size.z])
+            .map(|(min, size)| checked_add_i32(min, size - 1, "structure source range"))
+            .collect::<Result<Vec<_>>>()?;
+        for y in [min_y, max[1]] {
+            i8::try_from(y.div_euclid(16)).map_err(|_| {
+                BedrockWorldError::Validation(format!(
+                    "block y={y} cannot be represented as a subchunk"
+                ))
             })?;
-            for z in 0..size.z {
-                let world_z = min_z + z;
-                let chunk_z = world_z.div_euclid(16);
-                let local_z = u8::try_from(world_z.rem_euclid(16)).map_err(|_| {
-                    BedrockWorldError::Validation(format!("invalid local z for block {world_z}"))
-                })?;
-                let chunk_pos = ChunkPos {
-                    x: chunk_x,
-                    z: chunk_z,
+        }
+        let mut chunks = HashMap::new();
+        let mut sections = HashMap::new();
+        for world_x in min_x..=max[0] {
+            for world_z in min_z..=max[2] {
+                let [x, z] = [world_x.rem_euclid(16) as u8, world_z.rem_euclid(16) as u8];
+                let pos = ChunkPos {
+                    x: world_x.div_euclid(16),
+                    z: world_z.div_euclid(16),
                     dimension,
                 };
-                if let Entry::Vacant(entry) = chunk_cache.entry(chunk_pos) {
-                    let chunk = world.chunk(chunk_pos)?;
-                    entry.insert(chunk);
-                    entity_cache.insert(
-                        chunk_pos,
-                        world
-                            .block_entities(chunk_pos)?
+                let (chunk, legacy, entities) = match chunks.entry(pos) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let chunk = world.chunk(pos)?;
+                        let legacy = chunk
+                            .records
+                            .iter()
+                            .any(|r| r.key.tag == ChunkRecordTag::LegacyTerrain);
+                        let entities = world
+                            .block_entities(pos)?
                             .into_iter()
                             .filter_map(|record| {
-                                record
-                                    .entity
-                                    .position
-                                    .map(|position| (position, record.entity.nbt))
+                                record.entity.position.map(|p| (p, record.entity.nbt))
                             })
-                            .collect::<HashMap<_, _>>(),
-                    );
-                }
-                let chunk = chunk_cache.get(&chunk_pos).ok_or_else(|| {
-                    BedrockWorldError::CorruptWorld("chunk cache insert failed".to_string())
-                })?;
-                for y in 0..size.y {
-                    let world_y = min_y + y;
-                    let subchunk_y = i8::try_from(world_y.div_euclid(16)).map_err(|_| {
-                        BedrockWorldError::Validation(format!(
-                            "block y={world_y} cannot be represented as a subchunk"
-                        ))
-                    })?;
-                    if let Entry::Vacant(cache_entry) =
-                        subchunk_cache.entry((chunk_pos, subchunk_y))
-                    {
-                        cache_entry.insert(chunk.subchunk(subchunk_y)?);
+                            .collect::<HashMap<_, _>>();
+                        entry.insert((chunk, legacy, entities))
                     }
-                    let subchunk = subchunk_cache
-                        .get(&(chunk_pos, subchunk_y))
-                        .and_then(Option::as_ref);
-                    let local_y = world_y.rem_euclid(16) as u8;
-                    let primary = subchunk.and_then(|subchunk| {
-                        subchunk.block_state_at(local_x, local_y, local_z).cloned()
-                    });
-                    let state = match primary.map(Ok).unwrap_or_else(|| {
-                        chunk.get_block(
-                            local_x,
-                            i16::try_from(world_y).map_err(|_| {
-                                BedrockWorldError::Validation(format!(
-                                    "block y={world_y} cannot be represented as i16"
-                                ))
-                            })?,
-                            local_z,
-                        )
-                    }) {
-                        Ok(state) => state,
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                crate::BedrockWorldErrorKind::UnsupportedChunkFormat
-                            ) =>
-                        {
-                            BlockState {
-                                name: AIR_BLOCK_NAME.to_string(),
-                                states: BTreeMap::new(),
-                                version: Some(DEFAULT_BLOCK_VERSION),
-                            }
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    let entry = McStructurePaletteEntry::from_block_state(&state);
-                    let key = entry.key();
-                    let palette_index = if let Some(existing) = palette_indices.get(&key) {
-                        *existing
-                    } else {
-                        let new_index = i32::try_from(structure.palette.len()).map_err(|_| {
-                            BedrockWorldError::Validation(
-                                "mcstructure palette length exceeds i32".to_string(),
-                            )
-                        })?;
-                        structure.palette.push(entry);
-                        palette_indices.insert(key, new_index);
-                        new_index
-                    };
-                    let block_index = size.index(x, y, z)?;
-                    structure.primary_indices[block_index] = palette_index;
-                    if let Some(subchunk) = subchunk {
-                        if let SubChunkFormat::Paletted { storages, .. } = &subchunk.format {
-                            if let Some(state) = storages.get(1).and_then(|storage| {
-                                storage.block_state_at(
-                                    local_x,
-                                    world_y.rem_euclid(16) as u8,
-                                    local_z,
-                                )
-                            }) {
-                                if state.name != AIR_BLOCK_NAME {
-                                    let entry = McStructurePaletteEntry::from_block_state(state);
-                                    let key = entry.key();
-                                    let index = if let Some(existing) = palette_indices.get(&key) {
-                                        *existing
-                                    } else {
-                                        let next = i32::try_from(structure.palette.len()).map_err(
-                                            |_| {
-                                                BedrockWorldError::Validation(
-                                                    "mcstructure palette length exceeds i32"
-                                                        .to_string(),
-                                                )
-                                            },
-                                        )?;
-                                        structure.palette.push(entry);
-                                        palette_indices.insert(key, next);
-                                        next
-                                    };
-                                    structure.secondary_indices[block_index] = index;
+                };
+                let mut y = min_y;
+                while y <= max[1] {
+                    let section_y = y.div_euclid(16) as i8;
+                    let section = match sections.entry((pos, section_y)) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => entry.insert(chunk.subchunk(section_y)?),
+                    }
+                    .as_ref();
+                    let last = max[1].min(i32::from(section_y) * 16 + 15);
+                    let legacy = *legacy && (0..=7).contains(&section_y);
+                    if section.is_some() || legacy || !entities.is_empty() {
+                        for yy in y..=last {
+                            let index = size.index(world_x - min_x, yy - min_y, world_z - min_z)?;
+                            let local_y = yy.rem_euclid(16) as u8;
+                            if let Some(state) =
+                                section.and_then(|s| s.block_state_at(x, local_y, z))
+                            {
+                                structure.primary_indices[index] =
+                                    palette.index(&mut structure, state)?;
+                            } else if legacy
+                                || section
+                                    .is_some_and(|s| s.legacy_block_id_at(x, local_y, z).is_some())
+                            {
+                                match chunk.get_block(x, yy as i16, z) {
+                                    Ok(state) => structure.primary_indices[index] = palette.index(&mut structure, &state)?,
+                                    Err(error) if error.kind() == crate::BedrockWorldErrorKind::UnsupportedChunkFormat => {}
+                                    Err(error) => return Err(error),
                                 }
                             }
+                            if let Some(SubChunkFormat::Paletted { storages, .. }) =
+                                section.map(|s| &s.format)
+                                && let Some(state) = storages
+                                    .get(1)
+                                    .and_then(|p| p.block_state_at(x, local_y, z))
+                                && state.name != AIR_BLOCK_NAME
+                            {
+                                structure.secondary_indices[index] =
+                                    palette.index(&mut structure, state)?;
+                            }
+                            if let Some(entity) = entities.get(&[world_x, yy, world_z]) {
+                                structure.block_position_data.insert(
+                                    index.to_string(),
+                                    NbtTag::Compound(IndexMap::from([(
+                                        "block_entity_data".to_string(),
+                                        entity.clone(),
+                                    )])),
+                                );
+                            }
                         }
                     }
-                    if let Some(entity) = entity_cache
-                        .get(&chunk_pos)
-                        .and_then(|entities| entities.get(&[world_x, world_y, world_z]))
-                    {
-                        structure.block_position_data.insert(
-                            block_index.to_string(),
-                            NbtTag::Compound(IndexMap::from([(
-                                "block_entity_data".to_string(),
-                                entity.clone(),
-                            )])),
-                        );
-                    }
+                    y = last + 1;
                 }
             }
         }
-
         Ok(structure)
+    }
+}
+
+struct StructurePalette(HashMap<String, Vec<i32>>);
+
+impl StructurePalette {
+    fn new(structure: &McStructureFile) -> Self {
+        Self(HashMap::from([(
+            structure.palette[0].name.clone(),
+            vec![0],
+        )]))
+    }
+
+    fn index(&mut self, structure: &mut McStructureFile, state: &BlockState) -> Result<i32> {
+        if let Some(indices) = self.0.get(&state.name) {
+            for &index in indices {
+                let entry = &structure.palette[index as usize];
+                if entry.version == state.version && entry.states == state.states {
+                    return Ok(index);
+                }
+            }
+        }
+        let index = i32::try_from(structure.palette.len()).map_err(|_| {
+            BedrockWorldError::Validation("structure palette is too large".to_string())
+        })?;
+        structure
+            .palette
+            .push(McStructurePaletteEntry::from_block_state(state));
+        self.0.entry(state.name.clone()).or_default().push(index);
+        Ok(index)
     }
 }
 
@@ -1080,19 +1104,19 @@ struct StructureBlockPlacement {
     local_x: u8,
     local_y: u8,
     local_z: u8,
-    primary: McStructurePaletteEntry,
-    secondary: McStructurePaletteEntry,
+    primary: Arc<McStructurePaletteEntry>,
+    secondary: Arc<McStructurePaletteEntry>,
 }
 
 #[derive(Clone)]
 struct EntrySubchunkBuilder {
-    primary: Vec<McStructurePaletteEntry>,
-    secondary: Vec<McStructurePaletteEntry>,
+    primary: Vec<Arc<McStructurePaletteEntry>>,
+    secondary: Vec<Arc<McStructurePaletteEntry>>,
 }
 
 impl EntrySubchunkBuilder {
     fn new_air() -> Self {
-        let air = McStructurePaletteEntry::air();
+        let air = Arc::new(McStructurePaletteEntry::air());
         Self {
             primary: vec![air.clone(); BLOCKS_PER_SUBCHUNK],
             secondary: vec![air; BLOCKS_PER_SUBCHUNK],
@@ -1139,7 +1163,7 @@ fn block_palette_contains_non_air(palette: &BlockPalette) -> bool {
 
 fn fill_entries_from_palette(
     palette: &BlockPalette,
-    entries: &mut [McStructurePaletteEntry],
+    entries: &mut [Arc<McStructurePaletteEntry>],
 ) -> Result<()> {
     if entries.len() != BLOCKS_PER_SUBCHUNK {
         return Err(BedrockWorldError::Validation(format!(
@@ -1158,18 +1182,18 @@ fn fill_entries_from_palette(
             indices.len()
         )));
     }
-    for (storage_index, palette_index) in indices.iter().enumerate() {
-        let state = palette
-            .states
-            .get(usize::from(*palette_index))
-            .ok_or_else(|| {
-                BedrockWorldError::CorruptWorld(format!(
-                    "subchunk palette index {} out of range {}",
-                    palette_index,
-                    palette.states.len()
-                ))
-            })?;
-        entries[storage_index] = McStructurePaletteEntry::from_block_state(state);
+    let remap = palette
+        .states
+        .iter()
+        .map(|s| Arc::new(McStructurePaletteEntry::from_block_state(s)))
+        .collect::<Vec<_>>();
+    for (entry, &index) in entries.iter_mut().zip(indices) {
+        *entry = remap.get(usize::from(index)).cloned().ok_or_else(|| {
+            BedrockWorldError::CorruptWorld(format!(
+                "subchunk palette index {index} out of range {}",
+                remap.len()
+            ))
+        })?;
     }
     Ok(())
 }
@@ -1184,7 +1208,7 @@ fn encode_entry_subchunk(subchunk: EntrySubchunkBuilder) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn encode_palette_storage_entries(entries: &[McStructurePaletteEntry]) -> Result<Vec<u8>> {
+fn encode_palette_storage_entries(entries: &[Arc<McStructurePaletteEntry>]) -> Result<Vec<u8>> {
     if entries.len() != BLOCKS_PER_SUBCHUNK {
         return Err(BedrockWorldError::Validation(format!(
             "subchunk palette entry count invalid: {}",
@@ -1193,18 +1217,27 @@ fn encode_palette_storage_entries(entries: &[McStructurePaletteEntry]) -> Result
     }
     let mut palette = vec![McStructurePaletteEntry::air()];
     let mut palette_lookup = HashMap::from([(palette[0].key(), 0_u16)]);
+    let mut lookup = HashMap::new();
     let mut local_indices = Vec::with_capacity(BLOCKS_PER_SUBCHUNK);
     for entry in entries {
-        let key = entry.key();
-        let local_index = if let Some(existing) = palette_lookup.get(&key) {
-            *existing
-        } else {
-            let new_index = u16::try_from(palette.len()).map_err(|_| {
-                BedrockWorldError::Validation("subchunk palette is too large".to_string())
-            })?;
-            palette.push(entry.clone());
-            palette_lookup.insert(key, new_index);
-            new_index
+        let local_index = match lookup.entry(Arc::as_ptr(entry)) {
+            Entry::Occupied(found) => *found.get(),
+            Entry::Vacant(found) => {
+                let key = entry.key();
+                let index = match palette_lookup.entry(key) {
+                    Entry::Occupied(known) => *known.get(),
+                    Entry::Vacant(unknown) => {
+                        let index = u16::try_from(palette.len()).map_err(|_| {
+                            BedrockWorldError::Validation(
+                                "subchunk palette is too large".to_string(),
+                            )
+                        })?;
+                        palette.push((**entry).clone());
+                        *unknown.insert(index)
+                    }
+                };
+                *found.insert(index)
+            }
         };
         local_indices.push(local_index);
     }

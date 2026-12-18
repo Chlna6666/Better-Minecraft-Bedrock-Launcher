@@ -153,7 +153,7 @@ async fn export_obj(
     task_manager::reset_progress(task_id, Some(1), Some(TaskStage::MAP_WRITE_MCSTRUCTURE));
     let output = request.output;
     let output_for_worker = output.clone();
-    runtime::blocking::run_io(move || structure.write_to_path(&output_for_worker))
+    runtime::blocking::run_io(move || structure.write_owned(&output_for_worker))
         .await?
         .map_err(|error| error.to_string())?;
     task_manager::update_progress(
