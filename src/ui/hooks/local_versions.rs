@@ -153,6 +153,13 @@ pub(crate) fn update_game_info(path: PathBuf, info: Arc<GameInfo>, cx: &mut App)
         return;
     }
 
+    crate::old_ui::hooks::local_versions::sync_game_info(
+        &path,
+        info.clone(),
+        revision,
+        versions.clone(),
+        cx,
+    );
     cx.update_global(|state: &mut ManagePageState, _| {
         if let Some(index) = state
             .versions
@@ -167,6 +174,7 @@ pub(crate) fn update_game_info(path: PathBuf, info: Arc<GameInfo>, cx: &mut App)
 }
 
 fn sync_manage_page_state(cx: &mut App) {
+    crate::old_ui::hooks::local_versions::sync_manage_page_state(cx);
     let snapshot = snapshot(cx);
     let already_synced = cx.read_global(|state: &ManagePageState, _cx| {
         state.versions_revision == snapshot.revision
@@ -202,6 +210,58 @@ fn sync_manage_page_state(cx: &mut App) {
             state.selected_folder = state.versions.first().map(|version| version.folder.clone());
         }
     });
+}
+
+pub fn seed(versions: &[LaunchVersionEntry], cx: &mut App) {
+    if cx.read_global(|state: &LocalVersionsState, _| {
+        state.loaded || state.loading || !state.versions.is_empty()
+    }) {
+        return;
+    }
+
+    let mut sorted = versions.to_vec();
+    launch_versions::sort(&mut sorted);
+    let versions: Arc<[LaunchVersionEntry]> = Arc::from(sorted);
+    let catalog_generation = crate::core::version::catalog_events::local_version_generation();
+
+    let versions_for_cache = versions.clone();
+    let prime_generation = NEXT_LOCAL_VERSION_REFRESH_ID.fetch_add(1, Ordering::Relaxed);
+    cx.update_global(|state: &mut LocalVersionsState, _cx| {
+        if state.loaded || state.loading || !state.versions.is_empty() {
+            return;
+        }
+        state.versions = versions;
+        state.catalog_generation = catalog_generation;
+        state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
+        state.loaded = true;
+        state.loading = false;
+        state.error = None;
+    });
+    sync_manage_page_state(cx);
+
+    let cache_task = gpui_tokio::Tokio::spawn_result(cx, async move {
+        crate::tasks::runtime::blocking::run_io(move || {
+            prime_version_runtime_cache(&versions_for_cache, prime_generation);
+        })
+        .await
+        .map_err(anyhow::Error::msg)?;
+        Ok::<(), anyhow::Error>(())
+    });
+    cx.spawn(async move |cx| {
+        if let Err(error) = cache_task.await {
+            warn!(
+                ?error,
+                "prefetched local-version isolation cache prime failed"
+            );
+            return Ok::<(), anyhow::Error>(());
+        }
+        cx.update_global(|state: &mut LocalVersionsState, _cx| {
+            state.snapshot_revision = state.snapshot_revision.wrapping_add(1);
+        })?;
+        cx.update(sync_manage_page_state)?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .detach_logged(cx);
 }
 
 fn request_local_versions_refresh(
@@ -583,7 +643,6 @@ pub(crate) fn update_instance_settings(path: &str, settings: SavedInstanceSettin
     }
 }
 
-
 fn apply_settings(version: &mut LaunchVersionEntry, settings: &SavedInstanceSettings) {
     if settings.icon.is_some() {
         version.custom_icon_path.clone_from(&settings.icon);
@@ -723,6 +782,67 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    #[gpui::test]
+    fn both_interfaces_follow_shared_versions(cx: &mut gpui::TestAppContext) {
+        use super::ManagePageState;
+        use crate::old_ui::views::manage::state::ManagePageState as OldManagePageState;
+        use gpui::BorrowAppContext;
+
+        cx.update(|cx| {
+            cx.default_global::<ManagePageState>();
+            cx.set_global(LocalVersionsState {
+                loaded: true,
+                snapshot_revision: 1,
+                versions: Arc::from([test_version("first".as_ref(), "first")]),
+                ..Default::default()
+            });
+            super::sync_manage_page_state(cx);
+            assert!(cx.try_global::<OldManagePageState>().is_none());
+
+            // Old UI mounts after the initial scan has already completed.
+            cx.default_global::<OldManagePageState>();
+            crate::old_ui::hooks::local_versions::sync_manage_page_state(cx);
+            assert_eq!(
+                cx.global::<OldManagePageState>().versions[0].folder,
+                "first"
+            );
+
+            let info = Arc::new(super::GameInfo {
+                total_play_time: 42,
+                ..Default::default()
+            });
+            crate::old_ui::hooks::local_versions::update_game_info(
+                "first".into(),
+                info.clone(),
+                cx,
+            );
+            assert_eq!(cx.global::<ManagePageState>().versions[0].game_info, info);
+            assert_eq!(
+                cx.global::<OldManagePageState>().versions[0].game_info,
+                info
+            );
+
+            cx.update_global(|state: &mut LocalVersionsState, _| {
+                state.loading = true;
+            });
+            super::sync_manage_page_state(cx);
+            assert!(cx.global::<ManagePageState>().loading);
+            assert!(cx.global::<OldManagePageState>().loading);
+            cx.update_global(|state: &mut LocalVersionsState, _| {
+                state.loading = false;
+                state.snapshot_revision += 1;
+                state.versions = Arc::from([test_version("second".as_ref(), "second")]);
+            });
+            super::sync_manage_page_state(cx);
+            for selected in [
+                &cx.global::<ManagePageState>().selected_folder,
+                &cx.global::<OldManagePageState>().selected_folder,
+            ] {
+                assert_eq!(selected.as_deref(), Some("second"));
+            }
+        });
+    }
+
     #[test]
     fn icon_prefers_saved_custom_icon() {
         assert_eq!(
@@ -807,8 +927,7 @@ mod tests {
         prime_version_runtime_cache(&versions, 2);
 
         let isolated_root = SharedString::from(
-            crate::utils::file_ops::bmcbl_subdir("versions")
-                .join("runtime-cache-isolated")
+            isolated_instance
                 .join("Minecraft Bedrock")
                 .to_string_lossy()
                 .to_string(),

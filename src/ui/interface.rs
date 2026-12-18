@@ -203,6 +203,7 @@ fn prepare_old(cx: &mut App) {
     cx.default_global::<state::import::AssetChangeState>();
     cx.default_global::<state::import::ImportOverlayState>();
     cx.default_global::<views::manage::state::ManagePageState>();
+    old_ui::hooks::local_versions::sync_manage_page_state(cx);
     let config = settings::read().unwrap_or_else(|_| settings::default_config());
     cx.set_global(views::settings::state::SettingsPageState::from_config(
         &config,
