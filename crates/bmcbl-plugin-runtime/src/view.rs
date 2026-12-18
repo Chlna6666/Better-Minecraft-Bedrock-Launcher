@@ -14,23 +14,41 @@ impl ViewTree {
     /// Validate the contract and bound its expanded host projection cost.
     /// Text, images, select options and node counts have no separate quotas.
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_retained_bytes().map(|_| ())
+    }
+
+    /// Validates the tree and returns the owned allocation estimate already
+    /// computed during the ingress check.
+    pub fn validate_with_retained_bytes(&self) -> Result<usize> {
         let mut remaining = MAX_HOST_VIEW_BYTES;
-        let retained = self.estimated_retained_bytes();
+        // Calculate each cost once. Charge retained nodes even when unreachable,
+        // then charge every edge traversal so shared subtrees cannot amplify it.
+        let mut retained = self.owned_node_capacity();
         ensure!(retained <= remaining,
             "plugin view exceeds host ingress safety ceiling: {retained} bytes (limit {remaining})");
-        // Validate all retained fields once; account repeated references during
-        // traversal so a small DAG cannot amplify into an unbounded UI tree.
-        let costs: Vec<_> = self.nodes.iter().map(node_bytes).collect();
-        validate(self, self.root, 1, &costs, &mut remaining)
+        let mut costs = Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            let cost = node_bytes(node);
+            retained = retained.saturating_add(cost - size_of::<ViewNode>());
+            ensure!(retained <= remaining,
+                "plugin view exceeds host ingress safety ceiling: {retained} bytes (limit {remaining})");
+            costs.push(cost);
+        }
+        validate(self, self.root, 1, &costs, &mut remaining)?;
+        Ok(retained)
     }
 
     /// Estimated owned WIT allocations (not decoded image or GPU memory).
     #[must_use]
     pub fn estimated_retained_bytes(&self) -> usize {
         self.nodes.iter().fold(
-            size_of::<Self>() + self.nodes.capacity().saturating_mul(size_of::<ViewNode>()),
+            self.owned_node_capacity(),
             |bytes, node| bytes.saturating_add(node_bytes(node).saturating_sub(size_of::<ViewNode>())),
         )
+    }
+
+    fn owned_node_capacity(&self) -> usize {
+        size_of::<Self>().saturating_add(self.nodes.capacity().saturating_mul(size_of::<ViewNode>()))
     }
 }
 
