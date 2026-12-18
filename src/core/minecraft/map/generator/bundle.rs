@@ -12,7 +12,7 @@ use bedrock_world::{
 use indexmap::IndexMap;
 
 use super::image_to_map::{MapPreviewResult, get_preview};
-use crate::tasks::task_manager::{ProgressUpdate, TaskFinishStatus};
+use crate::tasks::task_manager::ProgressUpdate;
 use crate::tasks::{runtime, task_manager};
 
 /// Exports exact preview tiles and labeled filled-map references as a BMCBL map bundle.
@@ -42,33 +42,9 @@ pub fn start_export(
     {
         options = options.detail(detail);
     }
-    let task_id = task_manager::create_task(options)?;
-    task_manager::register_cooperative_cancel(task_id.clone());
-    let cancel = CancelFlag::new();
-    task_manager::register_cancel_hook(task_id.clone(), {
-        let cancel = cancel.clone();
-        move || cancel.cancel()
-    });
-    let worker_id = task_id.clone();
-    if let Err(error) = runtime::spawn_io(async move {
-        let result = export(preview, output, title, &worker_id, &cancel).await;
-        let status = match &result {
-            Ok(_) => TaskFinishStatus::Completed,
-            Err(message) if message.contains("已取消") => TaskFinishStatus::Cancelled,
-            Err(_) => TaskFinishStatus::Error,
-        };
-        task_manager::finish_task(
-            &worker_id,
-            status,
-            Some(match result {
-                Ok(message) | Err(message) => message,
-            }),
-        );
-    }) {
-        task_manager::finish_task(&task_id, TaskFinishStatus::Error, Some(error.clone()));
-        return Err(error);
-    }
-    Ok(task_id)
+    super::start_task(options, move |id, cancel| async move {
+        export(preview, output, title, &id, &cancel).await
+    })
 }
 
 async fn export(

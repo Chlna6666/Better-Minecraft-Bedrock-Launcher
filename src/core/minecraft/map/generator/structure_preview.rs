@@ -16,7 +16,7 @@ use bedrock_world::{structure::McStructureFile, surface::CancelFlag};
 use super::image::{ImageBlockHeight, ImageBlockOptions, decode_image, plan_blocks};
 use super::model_import::prepare_map_model;
 use super::source_obj_preview::ObjSourcePreview;
-use crate::tasks::task_manager::{ProgressUpdate, TaskFinishStatus};
+use crate::tasks::task_manager::ProgressUpdate;
 use crate::tasks::{runtime, task_manager};
 
 const PREVIEW_LIMIT_BYTES: usize = 128 * 1024 * 1024;
@@ -203,33 +203,9 @@ pub fn start(request: StructurePreviewRequest) -> Result<String, String> {
     if let Some(detail) = detail {
         options = options.detail(detail);
     }
-    let task_id = task_manager::create_task(options)?;
-    task_manager::register_cooperative_cancel(task_id.clone());
-    let cancel = CancelFlag::new();
-    task_manager::register_cancel_hook(task_id.clone(), {
-        let cancel = cancel.clone();
-        move || cancel.cancel()
-    });
-    let worker_id = task_id.clone();
-    if let Err(error) = runtime::spawn_io(async move {
-        let result = generate_preview(request, &worker_id, &cancel).await;
-        let status = match &result {
-            Ok(_) => TaskFinishStatus::Completed,
-            Err(error) if error.contains("已取消") => TaskFinishStatus::Cancelled,
-            Err(_) => TaskFinishStatus::Error,
-        };
-        task_manager::finish_task(
-            &worker_id,
-            status,
-            Some(match result {
-                Ok(message) | Err(message) => message,
-            }),
-        );
-    }) {
-        task_manager::finish_task(&task_id, TaskFinishStatus::Error, Some(error.clone()));
-        return Err(error);
-    }
-    Ok(task_id)
+    super::start_task(options, move |id, cancel| async move {
+        generate_preview(request, &id, &cancel).await
+    })
 }
 
 async fn generate_preview(
@@ -253,32 +229,11 @@ async fn generate_preview(
             };
             task_manager::reset_progress(task_id, Some(total), Some(stage.clone()));
             let structure = runtime::run_cpu(move || {
-                let mut previous = 0_u64;
-                let mut previous_total = total;
                 let plan = plan_blocks(
                     &decoded,
                     &options,
                     &worker_cancel,
-                    |done, progress_total| {
-                        if progress_total != previous_total {
-                            task_manager::reset_progress(
-                                &worker_id,
-                                Some(progress_total),
-                                Some(stage.clone()),
-                            );
-                            previous = 0;
-                            previous_total = progress_total;
-                        }
-                        if done > previous {
-                            task_manager::update_progress(
-                                &worker_id,
-                                ProgressUpdate::advance(done - previous)
-                                    .total(progress_total)
-                                    .stage(stage.clone()),
-                            );
-                            previous = done;
-                        }
-                    },
+                    super::report_progress(&worker_id, total, stage),
                 )?;
                 McStructureFile::from_placement_plan(&plan).map_err(|error| error.to_string())
             })
@@ -347,8 +302,8 @@ async fn generate_preview(
         return Err("结构预览已取消".to_owned());
     }
     task_manager::reset_progress(task_id, Some(1), Some(TaskStage::MAP_SAVE_PREVIEW));
-    let bytes =
-        runtime::run_cpu(move || structure.into_bytes().map_err(|error| error.to_string())).await??;
+    let bytes = runtime::run_cpu(move || structure.into_bytes().map_err(|error| error.to_string()))
+        .await??;
     if cancel.is_cancelled() {
         return Err("结构预览已取消".to_owned());
     }

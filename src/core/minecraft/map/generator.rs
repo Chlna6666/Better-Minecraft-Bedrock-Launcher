@@ -67,35 +67,9 @@ pub fn start_obj_export(request: ObjExportRequest) -> Result<String, String> {
     if let Some(detail) = detail {
         options = options.detail(detail);
     }
-    let task_id = task_manager::create_task(options)?;
-    task_manager::register_cooperative_cancel(task_id.clone());
-    let cancel = CancelFlag::new();
-    task_manager::register_cancel_hook(task_id.clone(), {
-        let cancel = cancel.clone();
-        move || cancel.cancel()
-    });
-    let worker_id = task_id.clone();
-    if let Err(error) = runtime::spawn_io(async move {
-        let result = export_obj(request, &worker_id, &cancel).await;
-        let status = match &result {
-            Ok(_) => TaskFinishStatus::Completed,
-            Err(error) if error.contains("已取消") || error.contains("cancelled") => {
-                TaskFinishStatus::Cancelled
-            }
-            Err(_) => TaskFinishStatus::Error,
-        };
-        task_manager::finish_task(
-            &worker_id,
-            status,
-            Some(match result {
-                Ok(message) | Err(message) => message,
-            }),
-        );
-    }) {
-        task_manager::finish_task(&task_id, TaskFinishStatus::Error, Some(error.clone()));
-        return Err(error);
-    }
-    Ok(task_id)
+    start_task(options, move |id, cancel| async move {
+        export_obj(request, &id, &cancel).await
+    })
 }
 
 async fn export_obj(
@@ -204,54 +178,74 @@ pub fn start_model_file_export(request: ModelFileExportRequest) -> Result<String
     if let Some(name) = name {
         options = options.detail(name);
     }
-    let task_id = task_manager::create_task(options)?;
-    task_manager::register_cooperative_cancel(task_id.clone());
+    start_task(options, move |worker_id, cancel| async move {
+        let source = request.source;
+        let prepared =
+            runtime::blocking::run_io(move || model_import::prepare_model_for_export(&source))
+                .await??;
+        if cancel.is_cancelled() {
+            return Err::<String, String>("模型导出已取消".into());
+        }
+        task_manager::reset_progress(&worker_id, Some(1), Some(TaskStage::MAP_SERIALIZE_MODEL));
+        let output = request.output;
+        let cpu_cancel = cancel.clone();
+        runtime::run_cpu(move || {
+            model_export::write_model(&prepared.model, &prepared.decoded, &output, &cpu_cancel)?;
+            Ok::<_, String>(format!("模型导出完成：{}", output.display()))
+        })
+        .await?
+    })
+}
+
+fn start_task<F>(
+    options: task_manager::TaskOptions,
+    work: impl FnOnce(String, CancelFlag) -> F + Send + 'static,
+) -> Result<String, String>
+where
+    F: std::future::Future<Output = Result<String, String>> + Send + 'static,
+{
+    let id = task_manager::create_task(options)?;
     let cancel = CancelFlag::new();
-    task_manager::register_cancel_hook(task_id.clone(), {
+    task_manager::register_cooperative_cancel(id.clone());
+    task_manager::register_cancel_hook(id.clone(), {
         let cancel = cancel.clone();
         move || cancel.cancel()
     });
-    let worker_id = task_id.clone();
+    let worker_id = id.clone();
     if let Err(error) = runtime::spawn_io(async move {
-        let result = async {
-            let source = request.source;
-            let prepared =
-                runtime::blocking::run_io(move || model_import::prepare_model_for_export(&source))
-                    .await??;
-            if cancel.is_cancelled() {
-                return Err::<String, String>("模型导出已取消".into());
+        let result = work(worker_id.clone(), cancel).await;
+        let (status, message) = match result {
+            Ok(message) => (TaskFinishStatus::Completed, message),
+            Err(error) if error.contains("已取消") || error.contains("cancelled") => {
+                (TaskFinishStatus::Cancelled, error)
             }
-            task_manager::reset_progress(&worker_id, Some(1), Some(TaskStage::MAP_SERIALIZE_MODEL));
-            let output = request.output;
-            let cpu_cancel = cancel.clone();
-            runtime::run_cpu(move || {
-                model_export::write_model(
-                    &prepared.model,
-                    &prepared.decoded,
-                    &output,
-                    &cpu_cancel,
-                )?;
-                Ok::<_, String>(format!("模型导出完成：{}", output.display()))
-            })
-            .await?
-        }
-        .await;
-        let status = match &result {
-            Ok(_) => TaskFinishStatus::Completed,
-            Err(err) if err.contains("已取消") => TaskFinishStatus::Cancelled,
-            Err(_) => TaskFinishStatus::Error,
+            Err(error) => (TaskFinishStatus::Error, error),
         };
-        task_manager::finish_task(
-            &worker_id,
-            status,
-            Some(match result {
-                Ok(message) => message,
-                Err(error) => error,
-            }),
-        );
+        task_manager::finish_task(&worker_id, status, Some(message));
     }) {
-        task_manager::finish_task(&task_id, TaskFinishStatus::Error, Some(error.clone()));
+        task_manager::finish_task(&id, TaskFinishStatus::Error, Some(error.clone()));
         return Err(error);
     }
-    Ok(task_id)
+    Ok(id)
+}
+
+fn report_progress(id: &str, initial: u64, stage: TaskStage) -> impl FnMut(u64, u64) + '_ {
+    let mut previous = 0;
+    let mut total = initial;
+    move |done, expected| {
+        if expected != total {
+            total = expected;
+            previous = 0;
+            task_manager::reset_progress(id, Some(expected), Some(stage.clone()));
+        }
+        if done > previous {
+            task_manager::update_progress(
+                id,
+                ProgressUpdate::advance(done - previous)
+                    .total(total)
+                    .stage(stage.clone()),
+            );
+            previous = done;
+        }
+    }
 }

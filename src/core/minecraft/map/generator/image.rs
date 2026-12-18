@@ -13,7 +13,7 @@ use image::{ImageReader, Limits, RgbaImage, imageops};
 use crate::core::minecraft::map::image::{
     MapImageCrop, MapResample, center_crop, filter_for, resize_rgba,
 };
-use crate::tasks::task_manager::{ProgressUpdate, TaskFinishStatus};
+use crate::tasks::task_manager::ProgressUpdate;
 use crate::tasks::{runtime, task_manager};
 
 pub use bedrock_voxel::Dithering;
@@ -132,35 +132,9 @@ pub fn start_block_export(request: ImageBlockExportRequest) -> Result<String, St
     if let Some(detail) = detail {
         options = options.detail(detail);
     }
-    let task_id = task_manager::create_task(options)?;
-    task_manager::register_cooperative_cancel(task_id.clone());
-    let cancel = CancelFlag::new();
-    task_manager::register_cancel_hook(task_id.clone(), {
-        let cancel = cancel.clone();
-        move || cancel.cancel()
-    });
-    let worker_id = task_id.clone();
-    if let Err(error) = runtime::spawn_io(async move {
-        let result = export_image(request, &worker_id, &cancel).await;
-        let status = match &result {
-            Ok(_) => TaskFinishStatus::Completed,
-            Err(error) if error.contains("已取消") || error.contains("cancelled") => {
-                TaskFinishStatus::Cancelled
-            }
-            Err(_) => TaskFinishStatus::Error,
-        };
-        task_manager::finish_task(
-            &worker_id,
-            status,
-            Some(match result {
-                Ok(message) | Err(message) => message,
-            }),
-        );
-    }) {
-        task_manager::finish_task(&task_id, TaskFinishStatus::Error, Some(error.clone()));
-        return Err(error);
-    }
-    Ok(task_id)
+    super::start_task(options, move |id, cancel| async move {
+        export_image(request, &id, &cancel).await
+    })
 }
 
 async fn export_image(
@@ -187,8 +161,6 @@ async fn export_image(
         if worker_cancel.is_cancelled() {
             return Err("图片转换已取消".to_owned());
         }
-        let mut reported = 0_u64;
-        let mut reported_total = total;
         let stage = match options.depth {
             ImageBlockHeight::Flat => TaskStage::MAP_CROP_SCALE_MATCH,
             ImageBlockHeight::LuminanceRelief { .. } => TaskStage::MAP_MATCH_BLOCKS_LUMINANCE,
@@ -197,26 +169,7 @@ async fn export_image(
             &decoded,
             &options,
             &worker_cancel,
-            |done, progress_total| {
-                if progress_total != reported_total {
-                    task_manager::reset_progress(
-                        &worker_id,
-                        Some(progress_total),
-                        Some(stage.clone()),
-                    );
-                    reported = 0;
-                    reported_total = progress_total;
-                }
-                if done > reported {
-                    task_manager::update_progress(
-                        &worker_id,
-                        ProgressUpdate::advance(done - reported)
-                            .total(progress_total)
-                            .stage(stage.clone()),
-                    );
-                    reported = done;
-                }
-            },
+            super::report_progress(&worker_id, total, stage),
         )?;
         if worker_cancel.is_cancelled() {
             return Err("图片转换已取消".to_owned());

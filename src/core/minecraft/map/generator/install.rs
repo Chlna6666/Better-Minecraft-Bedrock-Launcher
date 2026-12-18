@@ -18,7 +18,7 @@ use super::{
     bundle::build_bundle,
     image_to_map::{MapPreviewResult, get_preview},
 };
-use crate::tasks::task_manager::{ProgressUpdate, TaskFinishStatus};
+use crate::tasks::task_manager::ProgressUpdate;
 use crate::tasks::{runtime, task_manager};
 
 enum InstallSource {
@@ -154,22 +154,13 @@ pub fn start_frame_grid_preflight(
     rows: u32,
     support: BlockState,
 ) -> Result<String, String> {
-    let task_id = task_manager::create_task(
-        task_manager::TaskOptions::new(
-            t!("TaskTitle.check_frame_area").to_string(),
-            TaskStage::MAP_CHECK_FRAME_AREA,
-        )
-        .total(1),
-    )?;
-    task_manager::register_cooperative_cancel(task_id.clone());
-    let cancel = CancelFlag::new();
-    task_manager::register_cancel_hook(task_id.clone(), {
-        let cancel = cancel.clone();
-        move || cancel.cancel()
-    });
-    let worker_id = task_id.clone();
-    if let Err(error) = runtime::spawn_io(async move {
-        let result = runtime::blocking::run_io(move || {
+    let options = task_manager::TaskOptions::new(
+        t!("TaskTitle.check_frame_area").to_string(),
+        TaskStage::MAP_CHECK_FRAME_AREA,
+    )
+    .total(1);
+    super::start_task(options, move |_, cancel| async move {
+        runtime::blocking::run_io(move || {
             if cancel.is_cancelled() {
                 return Err("展示框位置检查已取消".to_owned());
             }
@@ -184,22 +175,9 @@ pub fn start_frame_grid_preflight(
             }
             Ok::<(), String>(())
         })
-        .await;
-        let (status, message) = match result {
-            Ok(Ok(())) => (
-                TaskFinishStatus::Completed,
-                "放置区域检查通过；正式写入前仍会再次校验".to_owned(),
-            ),
-            Ok(Err(error)) if error.contains("已取消") => (TaskFinishStatus::Cancelled, error),
-            Ok(Err(error)) => (TaskFinishStatus::Error, error),
-            Err(error) => (TaskFinishStatus::Error, error.to_string()),
-        };
-        task_manager::finish_task(&worker_id, status, Some(message));
-    }) {
-        task_manager::finish_task(&task_id, TaskFinishStatus::Error, Some(error.clone()));
-        return Err(error);
-    }
-    Ok(task_id)
+        .await??;
+        Ok("放置区域检查通过；正式写入前仍会再次校验".to_owned())
+    })
 }
 
 fn start_install_task(
@@ -215,37 +193,13 @@ fn start_install_task(
         }
         InstallSource::File(_) => (TaskStage::MAP_READ_BUNDLE, 1),
     };
-    let task_id = task_manager::create_task(
+    let options =
         task_manager::TaskOptions::new(t!("TaskTitle.write_map_bundle").to_string(), phase)
             .detail(title)
-            .total(total),
-    )?;
-    task_manager::register_cooperative_cancel(task_id.clone());
-    let cancel = CancelFlag::new();
-    task_manager::register_cancel_hook(task_id.clone(), {
-        let cancel = cancel.clone();
-        move || cancel.cancel()
-    });
-    let worker_id = task_id.clone();
-    if let Err(error) = runtime::spawn_io(async move {
-        let result = install(source, world_path, target, history, &worker_id, &cancel).await;
-        let status = match &result {
-            Ok(_) => TaskFinishStatus::Completed,
-            Err(message) if message.contains("已取消") => TaskFinishStatus::Cancelled,
-            Err(_) => TaskFinishStatus::Error,
-        };
-        task_manager::finish_task(
-            &worker_id,
-            status,
-            Some(match result {
-                Ok(message) | Err(message) => message,
-            }),
-        );
-    }) {
-        task_manager::finish_task(&task_id, TaskFinishStatus::Error, Some(error.clone()));
-        return Err(error);
-    }
-    Ok(task_id)
+            .total(total);
+    super::start_task(options, move |id, cancel| async move {
+        install(source, world_path, target, history, &id, &cancel).await
+    })
 }
 
 async fn install(

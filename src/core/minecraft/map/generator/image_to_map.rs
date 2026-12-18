@@ -16,7 +16,7 @@ use bedrock_world::surface::CancelFlag;
 use image::{Rgba, RgbaImage};
 
 use super::image::decode_image;
-use crate::tasks::task_manager::{ProgressUpdate, TaskFinishStatus};
+use crate::tasks::task_manager::ProgressUpdate;
 use crate::tasks::{runtime, task_manager};
 
 pub mod transform;
@@ -269,33 +269,9 @@ pub fn start_preview(source: PathBuf, options: MapPreviewOptions) -> Result<Stri
     if let Some(detail) = detail {
         task_options = task_options.detail(detail);
     }
-    let task_id = task_manager::create_task(task_options)?;
-    task_manager::register_cooperative_cancel(task_id.clone());
-    let cancel = CancelFlag::new();
-    task_manager::register_cancel_hook(task_id.clone(), {
-        let cancel = cancel.clone();
-        move || cancel.cancel()
-    });
-    let worker_id = task_id.clone();
-    if let Err(error) = runtime::spawn_io(async move {
-        let result = convert(source, options, &worker_id, &cancel).await;
-        let status = match &result {
-            Ok(_) => TaskFinishStatus::Completed,
-            Err(error) if error.contains("已取消") => TaskFinishStatus::Cancelled,
-            Err(_) => TaskFinishStatus::Error,
-        };
-        task_manager::finish_task(
-            &worker_id,
-            status,
-            Some(match result {
-                Ok(message) | Err(message) => message,
-            }),
-        );
-    }) {
-        task_manager::finish_task(&task_id, TaskFinishStatus::Error, Some(error.clone()));
-        return Err(error);
-    }
-    Ok(task_id)
+    super::start_task(task_options, move |id, cancel| async move {
+        convert(source, options, &id, &cancel).await
+    })
 }
 
 async fn convert(
