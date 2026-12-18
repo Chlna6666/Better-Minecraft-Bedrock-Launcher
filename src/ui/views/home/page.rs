@@ -91,6 +91,19 @@ pub(crate) fn step(cx: &mut App, delta: isize) {
     cx.update_global(|state: &mut ManagePageState, _| state.select(&folder, &path));
 }
 
+fn label_overflows(
+    window: &Window,
+    text: &SharedString,
+    font_size: Pixels,
+    style: &TextStyle,
+    available_width: Pixels,
+) -> bool {
+    window
+        .text_system()
+        .shape_text(text.clone(), font_size, &[style.to_run(text.len())], None, None)
+        .is_ok_and(|lines| lines.iter().any(|line| line.size(px(0.)).width > available_width))
+}
+
 impl Render for HomePageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.active {
@@ -329,21 +342,45 @@ impl Render for HomePageView {
                         ),
                     )
             });
+        let info_width = px(540.).min(size.width * 0.92);
+        let label_inset = px(12.);
+        let title_gap = px(9.);
+        let chevron_size = 16.;
+        let chevron_width = if selected.is_some() {
+            px(chevron_size) + title_gap
+        } else {
+            px(0.)
+        };
+        let detail_width = (info_width - label_inset * 2.).max(px(0.));
+        let title_width = (detail_width - chevron_width).max(px(0.));
+        let detail_style = window.text_style();
+        let mut title_style = detail_style.clone();
+        title_style.font_weight = FontWeight::SEMIBOLD;
+        // Truncate against the card's actual space, not the shrink-to-fit measurement
+        // of the same label. Keep fitting labels intrinsic so their hit area stays compact.
+        let title_overflows = label_overflows(window, &title, px(26.), &title_style, title_width);
+        let detail_overflows = label_overflows(window, &detail, px(13.), &detail_style, detail_width);
         let labels = v_stack()
             .items_center()
-            .max_w_full()
+            .w_full()
             .child(
                 flat_button("home-instance-picker")
                     .h(px(47.))
                     .max_w_full()
-                    .px(px(12.))
-                    .gap(px(9.))
+                    .px(label_inset)
+                    .gap(title_gap)
                     .text_size(px(26.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .opacity(opacity)
-                    .child(div().min_w(px(0.)).truncate().child(title))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .whitespace_nowrap()
+                            .when(title_overflows, |text| text.w(title_width).truncate())
+                            .child(title),
+                    )
                     .when(selected.is_some(), |button| {
-                        button.child(themed_icon(lucide_gpui::icon!(chevron_down), 16., muted))
+                        button.child(themed_icon(lucide_gpui::icon!(chevron_down), chevron_size, muted))
                     })
                     .on_click(|_, _, cx| crate::ui::main_window::show_launcher(cx)),
             )
@@ -351,10 +388,11 @@ impl Render for HomePageView {
                 div()
                     .h(px(20.))
                     .max_w_full()
-                    .truncate()
+                    .whitespace_nowrap()
+                    .when(detail_overflows, |text| text.w(info_width).truncate())
                     .mt(px(4.))
                     .mb(px(8.))
-                    .px(px(12.))
+                    .px(label_inset)
                     .opacity(opacity)
                     .text_size(px(13.))
                     .text_color(muted)
@@ -362,7 +400,7 @@ impl Render for HomePageView {
             );
         let info = v_stack()
             .items_center()
-            .w(px(540.).min(size.width * 0.92))
+            .w(info_width)
             .mt(px(12.))
             .child(labels.mb(px(20.)))
             .child(launch);
