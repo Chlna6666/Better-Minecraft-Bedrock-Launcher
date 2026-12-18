@@ -793,8 +793,27 @@ impl XboxPreauth {
             value["lic_expiry"] = Value::String(licensing.token.not_after.clone());
             value["lic_expiry_epoch"] = Value::String(expiry_epoch(&licensing.token.not_after)?);
         }
-        serde_json::to_vec(&value)
-            .map_err(|error| AuthError::Protocol(format!("编码 WineGDK 预认证失败：{error}")))
+        let encode = |value: &Value| {
+            serde_json::to_vec(value)
+                .map_err(|error| AuthError::Protocol(format!("编码 WineGDK 预认证失败：{error}")))
+        };
+        #[cfg(target_os = "windows")]
+        if let Some(path) = crate::core::xbox_avatar_cache::cached_avatar_path(&self.profile)
+            && let Ok(bytes) = std::fs::read(path)
+            && bytes.len() <= 96 * 1024
+            && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        {
+            value["gamer_picture_b64"] =
+                Value::String(base64::engine::general_purpose::STANDARD.encode(bytes));
+            let payload = encode(&value)?;
+            if payload.len() <= super::gdk_bridge::MAX_LAUNCH_PREAUTH_SIZE {
+                return Ok(payload);
+            }
+            if let Some(fields) = value.as_object_mut() {
+                fields.remove("gamer_picture_b64");
+            }
+        }
+        encode(&value)
     }
 }
 

@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-const MAX_LAUNCH_PREAUTH_SIZE: usize = 256 * 1024;
+pub(super) const MAX_LAUNCH_PREAUTH_SIZE: usize = 256 * 1024;
 // Process-local metadata key used only between BMCBL modules. This key and its
 // opaque value are consumed before CreateProcessW and are never added to the
 // Minecraft child-process environment.
