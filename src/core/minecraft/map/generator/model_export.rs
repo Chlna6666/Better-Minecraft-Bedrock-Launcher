@@ -3,12 +3,17 @@
 //! same already-decoded tobj/glTF raster input; no second file parser.
 //! Heavy serialization runs on TaskManager workers, not GPUI Paint.
 
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    io::{BufWriter, Write},
+    path::Path,
+    sync::Arc,
+};
 
 use image::ImageEncoder as _;
 
 use base64::Engine as _;
-use bedrock_voxel::{ObjModel, SourceTexture};
+use bedrock_voxel::{ObjModel, ObjTriangle, SourceTexture};
 use bedrock_world::surface::CancelFlag;
 use serde_json::{Value, json};
 
@@ -80,6 +85,19 @@ fn texture_png(image: &SourceTexture) -> Result<Vec<u8>, String> {
     Ok(encoded)
 }
 
+fn material_groups(model: &ObjModel) -> Vec<Vec<&ObjTriangle>> {
+    let fallback = model.materials.len();
+    let mut groups = vec![Vec::new(); fallback + 1];
+    for triangle in &model.triangles {
+        groups[triangle
+            .material
+            .filter(|&id| id < fallback)
+            .unwrap_or(fallback)]
+        .push(triangle);
+    }
+    groups
+}
+
 fn write_wavefront(
     model: &ObjModel,
     decoded: &[Option<Arc<SourceTexture>>],
@@ -90,110 +108,99 @@ fn write_wavefront(
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or_else(|| "输出 OBJ 文件名不合法".to_owned())?;
-    let root = output.parent().unwrap_or_else(|| Path::new("."));
+    let root = output_folder(output);
     let mtl_name = format!("{stem}.mtl");
-    let mut obj = String::from("# BMCBL map model export\n");
-    obj.push_str(&format!("mtllib {mtl_name}\n"));
-    obj.push_str("o bmcbl_export\n");
-    let mut mtl = String::from("# BMCBL material library\n");
+    let temp = tempfile::tempdir_in(root).map_err(|error| error.to_string())?;
+    let obj_name = output.file_name().ok_or("文件名无效")?;
+    let mut obj = BufWriter::new(
+        std::fs::File::create(temp.path().join(obj_name)).map_err(|e| e.to_string())?,
+    );
+    let mut mtl = Vec::new();
+    writeln!(
+        obj,
+        "# BMCBL map model export\nmtllib {mtl_name}\no bmcbl_export"
+    )
+    .map_err(|e| e.to_string())?;
+    writeln!(mtl, "# BMCBL material library").map_err(|e| e.to_string())?;
     for (i, material) in model.materials.iter().enumerate() {
-        mtl.push_str(&format!("newmtl material_{i}\n"));
-        let rgb = material.diffuse.unwrap_or([1.0; 3]);
-        mtl.push_str(&format!(
-            "Kd {} {} {}\nd {}\n",
-            rgb[0], rgb[1], rgb[2], material.opacity
-        ));
+        let [r, g, b] = material.diffuse.unwrap_or([1.; 3]);
+        writeln!(
+            mtl,
+            "newmtl material_{i}\nKd {r} {g} {b}\nd {}",
+            material.opacity
+        )
+        .map_err(|e| e.to_string())?;
         if decoded[i].is_some() {
-            mtl.push_str(&format!("map_Kd {stem}_material_{i}.png\n"));
+            writeln!(mtl, "map_Kd {stem}_material_{i}.png").map_err(|e| e.to_string())?;
         }
-        mtl.push('\n');
+        mtl.push(b'\n');
     }
-    let fallback = model.materials.len();
-    mtl.push_str("newmtl material_default\nKd 1 1 1\nd 1\n");
-    let mut grouped = vec![Vec::new(); fallback + 1];
-    for (i, tri) in model.triangles.iter().enumerate() {
-        let group = tri.material.filter(|&v| v < fallback).unwrap_or(fallback);
-        grouped[group].push(i);
-    }
-    // OBJ geometry is emitted as triangle soup, avoiding per-frame or global
-    // dedup caches; coordinate and UV conventions remain unchanged.
-    let mut next_vertex = 1usize;
-    for (group, triangles) in grouped.iter().enumerate() {
-        if cancel.is_cancelled() {
-            return Err("模型导出已取消".into());
-        }
-        if triangles.is_empty() {
-            continue;
-        }
-        if group < fallback {
-            obj.push_str(&format!("usemtl material_{group}\n"));
+    mtl.extend_from_slice(b"newmtl material_default\nKd 1 1 1\nd 1\n");
+    let mut vertex = 1_usize;
+    for (id, group) in material_groups(model)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, group)| !group.is_empty())
+    {
+        if id < model.materials.len() {
+            writeln!(obj, "usemtl material_{id}").map_err(|e| e.to_string())?;
         } else {
-            obj.push_str("usemtl material_default\n");
+            writeln!(obj, "usemtl material_default").map_err(|e| e.to_string())?;
         }
-        for &i in triangles {
-            let tri = &model.triangles[i];
-            for vertex in tri.vertices {
-                let [x, y, z] = vertex.position;
+        for (i, tri) in group.into_iter().enumerate() {
+            if i % 256 == 0 && cancel.is_cancelled() {
+                return Err("模型导出已取消".into());
+            }
+            for vert in tri.vertices {
+                let [x, y, z] = vert.position;
                 if ![x, y, z].iter().all(|x| x.is_finite()) {
                     return Err("模型包含非法顶点坐标".into());
                 }
-                obj.push_str(&format!("v {x} {y} {z}\n"));
+                writeln!(obj, "v {x} {y} {z}").map_err(|e| e.to_string())?;
             }
-            for vertex in tri.vertices {
-                let uv = vertex.uv.unwrap_or([0.0, 0.0]);
-                obj.push_str(&format!("vt {} {}\n", uv[0], uv[1]));
+            for vert in tri.vertices {
+                let [u, v] = vert.uv.unwrap_or([0.; 2]);
+                writeln!(obj, "vt {u} {v}").map_err(|e| e.to_string())?;
             }
-            obj.push_str(&format!(
-                "f {0}/{0} {1}/{1} {2}/{2}\n",
-                next_vertex,
-                next_vertex + 1,
-                next_vertex + 2,
-            ));
-            next_vertex += 3;
+            writeln!(
+                obj,
+                "f {0}/{0} {1}/{1} {2}/{2}",
+                vertex,
+                vertex + 1,
+                vertex + 2
+            )
+            .map_err(|e| e.to_string())?;
+            vertex += 3;
         }
     }
-    // Build all sidecars in a private temp directory, then publish on success.
-    // A cancellation cannot expose half-written OBJ/MTL/PNG files.
-    let tmp = root.join(format!(
-        ".bmcbl-export-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_nanos()
-    ));
-    std::fs::create_dir(&tmp).map_err(|error| error.to_string())?;
-    let work = (|| -> Result<(), String> {
-        std::fs::write(tmp.join(output.file_name().ok_or("文件名无效")?), &obj)
-            .map_err(|error| error.to_string())?;
-        std::fs::write(tmp.join(&mtl_name), &mtl).map_err(|error| error.to_string())?;
-        for (i, texture) in decoded.iter().enumerate() {
-            if cancel.is_cancelled() {
-                return Err("模型导出已取消".into());
-            }
-            if let Some(image) = texture {
-                std::fs::write(
-                    tmp.join(format!("{stem}_material_{i}.png")),
-                    texture_png(image)?,
-                )
-                .map_err(|error| error.to_string())?;
-            }
-        }
+    obj.flush().map_err(|e| e.to_string())?;
+    drop(obj);
+    std::fs::write(temp.path().join(mtl_name), mtl).map_err(|e| e.to_string())?;
+    for (i, texture) in decoded.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err("模型导出已取消".into());
         }
-        for entry in std::fs::read_dir(&tmp).map_err(|error| error.to_string())? {
-            let entry = entry.map_err(|error| error.to_string())?;
-            let target = root.join(entry.file_name());
-            if target.exists() {
-                std::fs::remove_file(&target).map_err(|error| error.to_string())?;
-            }
-            std::fs::rename(entry.path(), target).map_err(|error| error.to_string())?;
+        if let Some(image) = texture {
+            std::fs::write(
+                temp.path().join(format!("{stem}_material_{i}.png")),
+                texture_png(image)?,
+            )
+            .map_err(|e| e.to_string())?;
         }
-        Ok(())
-    })();
-    let _ = std::fs::remove_dir_all(tmp);
-    work
+    }
+    if cancel.is_cancelled() {
+        return Err("模型导出已取消".into());
+    }
+    // Publish sidecars first and the referring OBJ last. Never delete a
+    // previous destination before a replacement is available.
+    for entry in std::fs::read_dir(temp.path()).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_name() != obj_name {
+            std::fs::rename(entry.path(), root.join(entry.file_name()))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    std::fs::rename(temp.path().join(obj_name), output).map_err(|e| e.to_string())
 }
 
 fn push_aligned_binary(buf: &mut Vec<u8>, data: &[u8]) -> (usize, usize) {
@@ -230,7 +237,6 @@ fn write_gltf(
     let mut images = Vec::<Value>::new();
     let mut samplers = Vec::<Value>::new();
     let mut source_tex_ids = HashMap::<usize, usize>::new();
-    let material_count = model.materials.len();
     // Texture assets may be referenced by more than one material.
     for (i, material) in model.materials.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -286,16 +292,8 @@ fn write_gltf(
         "name":"default","pbrMetallicRoughness":{"baseColorFactor":[1,1,1,1],"metallicFactor":0,"roughnessFactor":1},
         "doubleSided":true
     }));
-    let mut groups = vec![Vec::new(); material_count + 1];
-    for (i, tri) in model.triangles.iter().enumerate() {
-        groups[tri
-            .material
-            .filter(|&v| v < material_count)
-            .unwrap_or(material_count)]
-        .push(i);
-    }
     let mut primitives = Vec::<Value>::new();
-    for (material_index, group) in groups.iter().enumerate() {
+    for (material_index, group) in material_groups(model).into_iter().enumerate() {
         if group.is_empty() {
             continue;
         }
@@ -308,8 +306,10 @@ fn write_gltf(
         let mut uvs = Vec::with_capacity(vertex_count * 8);
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];
-        for &index in group {
-            let tri = &model.triangles[index];
+        for (i, tri) in group.into_iter().enumerate() {
+            if i % 256 == 0 && cancel.is_cancelled() {
+                return Err("模型导出已取消".into());
+            }
             let [a, b, c] = tri.vertices.map(|v| v.position);
             if a.into_iter().chain(b).chain(c).any(|v| !v.is_finite()) {
                 return Err("模型包含非法顶点坐标".into());
@@ -387,53 +387,62 @@ fn write_gltf(
             .and_then(|n| n.checked_add(8 + buffer.len()))
             .ok_or("GLB 文件过大")?;
         let length = u32::try_from(whole).map_err(|_| "GLB 文件超过 4 GiB".to_owned())?;
-        let mut glb = Vec::with_capacity(whole);
-        glb.extend_from_slice(b"glTF");
-        glb.extend_from_slice(&2_u32.to_le_bytes());
-        glb.extend_from_slice(&length.to_le_bytes());
-        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-        glb.extend_from_slice(b"JSON");
-        glb.extend_from_slice(&json_bytes);
-        glb.extend_from_slice(&(buffer.len() as u32).to_le_bytes());
-        glb.extend_from_slice(b"BIN\0");
-        glb.extend_from_slice(&buffer);
-        atomic_write(output, &glb, cancel)
+        atomic_output(output, cancel, |file| {
+            for bytes in [
+                b"glTF".as_slice(),
+                &2_u32.to_le_bytes(),
+                &length.to_le_bytes(),
+                &(json_bytes.len() as u32).to_le_bytes(),
+                b"JSON",
+                &json_bytes,
+                &(buffer.len() as u32).to_le_bytes(),
+                b"BIN\0",
+                &buffer,
+            ] {
+                file.write_all(bytes)?;
+            }
+            Ok(())
+        })
     } else {
         root["buffers"][0]["uri"] = json!(format!(
             "data:application/octet-stream;base64,{}",
             base64::engine::general_purpose::STANDARD.encode(&buffer),
         ));
-        let bytes = serde_json::to_vec(&root).map_err(|e| e.to_string())?;
-        atomic_write(output, &bytes, cancel)
+        atomic_output(output, cancel, |writer| {
+            serde_json::to_writer(writer, &root).map_err(std::io::Error::other)
+        })
     }
 }
 
+fn output_folder(path: &Path) -> &Path {
+    path.parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn atomic_output(
+    output: &Path,
+    cancel: &CancelFlag,
+    write: impl FnOnce(&mut BufWriter<&std::fs::File>) -> std::io::Result<()>,
+) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err("模型导出已取消".into());
+    }
+    let tmp = tempfile::NamedTempFile::new_in(output_folder(output)).map_err(|e| e.to_string())?;
+    let mut buffer = BufWriter::new(tmp.as_file());
+    write(&mut buffer)
+        .and_then(|()| buffer.flush())
+        .map_err(|e| e.to_string())?;
+    drop(buffer);
+    if cancel.is_cancelled() {
+        return Err("模型导出已取消".into());
+    }
+    tmp.persist(output).map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
 fn atomic_write(output: &Path, bytes: &[u8], cancel: &CancelFlag) -> Result<(), String> {
-    if cancel.is_cancelled() {
-        return Err("模型导出已取消".into());
-    }
-    let root = output.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = root.join(format!(
-        ".bmcbl-model-{}-{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_nanos()
-    ));
-    std::fs::write(&tmp, bytes).map_err(|error| error.to_string())?;
-    if cancel.is_cancelled() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err("模型导出已取消".into());
-    }
-    // std::fs::rename replaces an existing file on supported filesystems.
-    // Never pre-delete the destination: failure must preserve the user's
-    // previous export, whether caused by locks, permissions or I/O errors.
-    let outcome = std::fs::rename(&tmp, output).map_err(|error| error.to_string());
-    if outcome.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    outcome
+    atomic_output(output, cancel, |file| file.write_all(bytes))
 }
 
 #[cfg(test)]
