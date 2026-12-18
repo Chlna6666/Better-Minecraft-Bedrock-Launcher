@@ -21,9 +21,6 @@ impl View {
             page_id,
             title: SharedString::from(title),
             _subscriptions: vec![
-                cx.observe_global::<crate::plugins::runtime::PluginRegistry>(|_this, cx| {
-                    cx.notify();
-                }),
                 cx.observe_global::<ThemeState>(|_this, cx| {
                     cx.notify();
                 }),
@@ -34,6 +31,7 @@ impl View {
 
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::plugins::runtime::track_page(window, cx, &self.plugin_id, &self.page_id);
         let registry = cx.global::<crate::plugins::runtime::PluginRegistry>();
         if let Some(tree) = registry.cached_page(&self.plugin_id, &self.page_id) {
             render_validated_view_tree(&tree, &self.plugin_id, Some(&self.page_id), window, cx)

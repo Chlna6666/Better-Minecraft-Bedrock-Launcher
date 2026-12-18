@@ -83,85 +83,27 @@ async fn run_watcher_loop(
     cx: &mut gpui::AsyncApp,
 ) {
     while let Some(message) = rx.next().await {
-        let (mut change_count, mut last_path) = match message {
-            Message::Stop => return,
-            Message::JobReady { plugin_id, generation, job_id, empty_native_read } => {
-                let _ = cx.update(|cx| crate::plugins::runtime::dispatch_job_ready(cx, plugin_id, generation, job_id, empty_native_read));
-                continue;
-            }
-            Message::NativeApproval { plugin_id, generation, sha, reply } => {
-                let _ = cx.update(|cx| crate::plugins::runtime::prompt_native_download(cx, plugin_id, generation, sha, reply));
-                continue;
-            }
-            Message::AsyncAppRefresh => {
-                let refreshed =
-                    cx.update(|cx| crate::plugins::runtime::drain_async_app_refreshes(cx));
-                match refreshed {
-                    Ok(true) => {
-                        if let Err(error) = cx.update(|cx| cx.refresh_windows()) {
-                            warn!(
-                                error = %crate::plugins::manifest::format_error_chain(&error),
-                                "plugin async app refresh repaint failed"
-                            );
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        warn!(
-                            error = %crate::plugins::manifest::format_error_chain(&error),
-                            "plugin async app refresh notification failed"
-                        );
-                    }
-                }
-                continue;
-            }
-            Message::Changed(path) => (1usize, path),
+        let (mut change_count, mut last_path) = match apply_message(message, cx) {
+            WatchAction::Stop => return,
+            WatchAction::Continue => continue,
+            WatchAction::Reload(path) => (1usize, path),
         };
 
         loop {
             Timer::after(HOT_RELOAD_DEBOUNCE).await;
-
             let mut saw_more_changes = false;
-            loop {
-                match rx.next().now_or_never() {
-                    Some(Some(Message::Stop)) => return,
-                    Some(Some(Message::JobReady { plugin_id, generation, job_id, empty_native_read })) => {
-                        let _ = cx.update(|cx| crate::plugins::runtime::dispatch_job_ready(cx, plugin_id, generation, job_id, empty_native_read));
-                    }
-                    Some(Some(Message::NativeApproval { plugin_id, generation, sha, reply })) => {
-                        let _ = cx.update(|cx| crate::plugins::runtime::prompt_native_download(cx, plugin_id, generation, sha, reply));
-                    }
-                    Some(Some(Message::AsyncAppRefresh)) => {
-                        let refreshed =
-                            cx.update(|cx| crate::plugins::runtime::drain_async_app_refreshes(cx));
-                        match refreshed {
-                            Ok(true) => {
-                                if let Err(error) = cx.update(|cx| cx.refresh_windows()) {
-                                    warn!(
-                                        error = %crate::plugins::manifest::format_error_chain(&error),
-                                        "plugin async app refresh repaint failed"
-                                    );
-                                }
-                            }
-                            Ok(false) => {}
-                            Err(error) => {
-                                warn!(
-                                    error = %crate::plugins::manifest::format_error_chain(&error),
-                                    "plugin async app refresh notification failed"
-                                );
-                            }
-                        }
-                    }
-                    Some(Some(Message::Changed(path))) => {
+            while let Some(result) = rx.next().now_or_never() {
+                let Some(message) = result else { return };
+                match apply_message(message, cx) {
+                    WatchAction::Stop => return,
+                    WatchAction::Continue => {}
+                    WatchAction::Reload(path) => {
                         change_count += 1;
                         last_path = path;
                         saw_more_changes = true;
                     }
-                    Some(None) => return,
-                    None => break,
                 }
             }
-
             if !saw_more_changes {
                 break;
             }
@@ -179,6 +121,34 @@ async fn run_watcher_loop(
             );
         }
     }
+}
+
+enum WatchAction {
+    Continue,
+    Reload(PathBuf),
+    Stop,
+}
+
+fn apply_message(message: Message, cx: &mut gpui::AsyncApp) -> WatchAction {
+    use crate::plugins::runtime;
+    match message {
+        Message::Stop => return WatchAction::Stop,
+        Message::Changed(path) => return WatchAction::Reload(path),
+        Message::JobReady { plugin_id, generation, job_id, empty_native_read } => {
+            let _ = cx.update(|cx| runtime::dispatch_job_ready(cx, plugin_id, generation, job_id, empty_native_read));
+        }
+        Message::NativeApproval { plugin_id, generation, sha, reply } => {
+            let _ = cx.update(|cx| runtime::prompt_native_download(cx, plugin_id, generation, sha, reply));
+        }
+        Message::AsyncAppRefresh => {
+            if let Err(error) = cx.update(|cx| {
+                runtime::drain_async_app_refreshes(cx);
+            }) {
+                warn!(%error, "plugin async app refresh notification failed");
+            }
+        }
+    }
+    WatchAction::Continue
 }
 
 fn should_consider_event_kind(kind: EventKind) -> bool {

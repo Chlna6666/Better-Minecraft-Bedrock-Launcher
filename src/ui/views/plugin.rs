@@ -32,7 +32,6 @@ impl PluginPageView {
             animate_content: !crate::core::ui_prefs::reduced_motion(),
             window_bounds: None,
             _subscriptions: vec![
-                cx.observe_global::<crate::plugins::runtime::PluginRegistry>(|_, cx| cx.notify()),
                 cx.observe_global::<ThemeState>(|_this, cx| {
                     cx.notify();
                 }),
@@ -54,6 +53,7 @@ impl Render for PluginPageView {
             RouteTarget::Tool { .. }
         );
 
+        crate::plugins::runtime::track_page(window, cx, &self.plugin_id, &self.page_id);
         let registry = cx.global::<crate::plugins::runtime::PluginRegistry>();
         let error = registry.cached_page_error(&self.plugin_id, &self.page_id);
         if let Some(tree) = registry.cached_page(&self.plugin_id, &self.page_id) {

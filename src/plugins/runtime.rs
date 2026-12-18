@@ -11,8 +11,11 @@ use crate::ui::state::theme::ThemeState;
 use crate::ui::theme::ThemeColors;
 use anyhow::{Context, Result, anyhow, bail};
 use bmcbl_plugin_runtime as abi;
-use gpui::{App, BorrowAppContext, ClipboardItem, Global, Hsla, SharedString};
-use std::cell::{Cell, RefCell};
+use gpui::{
+    App, AppContext, BorrowAppContext, ClipboardItem, Entity, EntityId, Global, Hsla,
+    SharedString, WeakEntity, Window,
+};
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Read;
@@ -380,6 +383,18 @@ pub struct RenderedInjection {
     pub plugin_id: String,
     pub tree: Arc<ViewTree>,
     pub layout: Option<InjectionLayout>,
+    retained_bytes: usize,
+}
+
+impl RenderedInjection {
+    fn new(plugin_id: String, view: ValidatedView, layout: Option<InjectionLayout>) -> Self {
+        Self { plugin_id, tree: view.tree, layout, retained_bytes: view.retained_bytes }
+    }
+}
+
+struct ValidatedView {
+    tree: Arc<ViewTree>,
+    retained_bytes: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -409,6 +424,18 @@ enum PluginInvalidationTarget {
     },
 }
 
+impl RenderContext {
+    fn invalidation(&self, plugin_id: &str) -> PluginInvalidationTarget {
+        let plugin_id = plugin_id.to_owned();
+        match self {
+            Self::Page { page_id } => PluginInvalidationTarget::Page { plugin_id, page_id: page_id.clone() },
+            Self::Injection { slot, page } => PluginInvalidationTarget::Injection {
+                plugin_id, slot: *slot, page: page.clone(),
+            },
+        }
+    }
+}
+
 impl PluginInvalidationTarget {
     fn plugin_id(&self) -> &str {
         match self {
@@ -427,7 +454,7 @@ pub(crate) struct HttpCacheSnapshot {
     pub fetched_at_unix_ms: Option<u64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct HttpCacheEntry {
     body: Option<String>,
     error: Option<String>,
@@ -437,23 +464,10 @@ struct HttpCacheEntry {
     subscribers: BTreeSet<PluginInvalidationTarget>,
 }
 
-#[derive(Debug)]
-struct HttpRefreshResult {
-    url: String,
-    result: std::result::Result<(String, u64), String>,
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PluginHttpFetchCache {
-    state: Arc<Mutex<PluginHttpFetchCacheState>>,
-    finished_refresh_pending: Arc<AtomicBool>,
-}
-
-#[derive(Debug)]
-struct PluginHttpFetchCacheState {
-    entries: BTreeMap<String, HttpCacheEntry>,
-    sender: mpsc::Sender<HttpRefreshResult>,
-    receiver: Arc<Mutex<mpsc::Receiver<HttpRefreshResult>>>,
+    entries: Arc<Mutex<BTreeMap<String, HttpCacheEntry>>>,
+    refresh: Arc<RefreshMailbox<String, (String, u64)>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -462,57 +476,71 @@ struct ResourceCacheKey {
     path: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ResourceCacheEntry {
     bytes: Option<Arc<[u8]>>,
     error: Option<String>,
-    loading: bool,
+    loading: Option<u64>,
     subscribers: BTreeSet<PluginInvalidationTarget>,
 }
 
-#[derive(Debug)]
-struct ResourceLoadResult {
-    key: ResourceCacheKey,
-    result: std::result::Result<Vec<u8>, String>,
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PluginResourceCache {
-    state: Arc<Mutex<PluginResourceCacheState>>,
-    finished_refresh_pending: Arc<AtomicBool>,
+    entries: Arc<Mutex<BTreeMap<ResourceCacheKey, ResourceCacheEntry>>>,
+    refresh: Arc<RefreshMailbox<(ResourceCacheKey, u64), Vec<u8>>>,
+    next_load: Arc<std::sync::atomic::AtomicU64>,
 }
+
+type RefreshResult<K, T> = (K, std::result::Result<T, String>);
 
 #[derive(Debug)]
-struct PluginResourceCacheState {
-    entries: BTreeMap<ResourceCacheKey, ResourceCacheEntry>,
-    sender: mpsc::Sender<ResourceLoadResult>,
-    receiver: Arc<Mutex<mpsc::Receiver<ResourceLoadResult>>>,
+struct RefreshMailbox<K, T> {
+    sender: mpsc::Sender<RefreshResult<K, T>>,
+    receiver: Mutex<mpsc::Receiver<RefreshResult<K, T>>>,
+    pending: AtomicBool,
 }
 
-impl Default for PluginResourceCache {
+impl<K, T> Default for RefreshMailbox<K, T> {
     fn default() -> Self {
         let (sender, receiver) = mpsc::channel();
-        Self {
-            state: Arc::new(Mutex::new(PluginResourceCacheState {
-                entries: BTreeMap::new(),
-                sender,
-                receiver: Arc::new(Mutex::new(receiver)),
-            })),
-            finished_refresh_pending: Arc::new(AtomicBool::new(false)),
-        }
+        Self { sender, receiver: Mutex::new(receiver), pending: AtomicBool::new(false) }
     }
 }
 
-impl Default for PluginHttpFetchCache {
-    fn default() -> Self {
-        let (sender, receiver) = mpsc::channel();
-        Self {
-            state: Arc::new(Mutex::new(PluginHttpFetchCacheState {
-                entries: BTreeMap::new(),
-                sender,
-                receiver: Arc::new(Mutex::new(receiver)),
-            })),
-            finished_refresh_pending: Arc::new(AtomicBool::new(false)),
+impl<K, T> RefreshMailbox<K, T> {
+    fn has_finished(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    fn drain(&self) -> Vec<RefreshResult<K, T>> {
+        if !self.pending.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        self.receiver.lock().unwrap_or_else(|error| error.into_inner()).try_iter().collect()
+    }
+}
+
+impl<K: Send + Clone + 'static, T: Send + 'static> RefreshMailbox<K, T> {
+    fn submit(
+        self: &Arc<Self>,
+        key: K,
+        kind: &'static str,
+        work: impl Future<Output = std::result::Result<T, String>> + Send + 'static,
+    ) {
+        let worker = self.clone();
+        let pending_key = key.clone();
+        if let Err(error) = crate::tasks::runtime::spawn_io(async move {
+            worker.publish(pending_key, work.await);
+        }) {
+            self.publish(key, Err(format!("schedule {kind} refresh failed: {error}")));
+        }
+    }
+
+    fn publish(&self, key: K, result: std::result::Result<T, String>) {
+        // The mailbox owns both endpoints. Only the false → true transition
+        // needs a watcher wake; drain resets the flag before receiving.
+        if self.sender.send((key, result)).is_ok() && !self.pending.swap(true, Ordering::AcqRel) {
+            notify_async_app_refresh_finished();
         }
     }
 }
@@ -537,25 +565,80 @@ const VIEW_CACHE_HOT_AGE: Duration = Duration::from_secs(30);
 #[derive(Debug)]
 struct CachedView<T> {
     value: T,
+    retained_bytes: usize,
     last_used: std::cell::Cell<Instant>,
 }
 
 impl<T> CachedView<T> {
-    fn new(value: T) -> Self {
-        Self { value, last_used: std::cell::Cell::new(Instant::now()) }
-    }
-
     fn get(&self) -> &T {
         self.last_used.set(Instant::now());
         &self.value
     }
 }
 
+/// Account for immutable tree allocations once instead of walking all cached trees on insertion.
+#[derive(Debug)]
+struct ViewIndex<K, T> {
+    entries: BTreeMap<K, CachedView<T>>,
+    retained_bytes: usize,
+}
+
+impl<K, T> Default for ViewIndex<K, T> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            retained_bytes: 0,
+        }
+    }
+}
+
+impl<K: Ord, T> ViewIndex<K, T> {
+    fn insert(&mut self, key: K, value: T, retained_bytes: usize) {
+        let entry = CachedView { value, retained_bytes, last_used: Instant::now().into() };
+        if let Some(old) = self.entries.insert(key, entry) {
+            self.retained_bytes -= old.retained_bytes;
+        }
+        self.retained_bytes += retained_bytes;
+    }
+
+    fn remove(&mut self, key: &K) {
+        if let Some(old) = self.entries.remove(key) {
+            self.retained_bytes -= old.retained_bytes;
+        }
+    }
+
+    // The callback may shrink a cached aggregate. Debit the original weight
+    // before applying its replacement weight; evicted entries have no weight.
+    fn retain(&mut self, mut keep: impl FnMut(&K, &mut CachedView<T>) -> bool) {
+        let bytes = &mut self.retained_bytes;
+        self.entries.retain(|key, entry| {
+            *bytes -= entry.retained_bytes;
+            let retained = keep(key, entry);
+            if retained {
+                *bytes += entry.retained_bytes;
+            }
+            retained
+        });
+    }
+
+    fn eviction_candidates<'a>(
+        &'a self,
+        now: Instant,
+        can_evict: impl Fn(&T) -> bool + 'a,
+    ) -> impl Iterator<Item = (Instant, usize, &'a K)> + 'a {
+        self.entries.iter().filter_map(move |(key, entry)| {
+            let last = entry.last_used.get();
+            (now.saturating_duration_since(last) >= VIEW_CACHE_HOT_AGE && can_evict(&entry.value))
+                .then_some((last, entry.retained_bytes, key))
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 struct RenderCache {
-    pages: BTreeMap<PageRenderCacheKey, CachedView<Arc<ViewTree>>>,
+    pages: ViewIndex<PageRenderCacheKey, Arc<ViewTree>>,
     page_errors: BTreeMap<PageRenderCacheKey, Arc<str>>,
-    injections: BTreeMap<InjectionRenderCacheKey, CachedView<Vec<RenderedInjection>>>,
+    injections: ViewIndex<InjectionRenderCacheKey, Vec<RenderedInjection>>,
     pending_pages: BTreeMap<PageRenderCacheKey, u64>,
     pending_injections: BTreeMap<InjectionRenderCacheKey, u64>,
     ticket: u64,
@@ -761,16 +844,25 @@ impl PluginActivation {
     }
 }
 
+struct QueuedEvent {
+    event: PluginEvent,
+    generation: Option<u64>,
+    cascade: Arc<Mutex<EventCascade>>,
+}
+
+#[derive(Default)]
+struct EventInbox {
+    pending: bool,
+    items: VecDeque<QueuedEvent>,
+}
+
 pub struct PluginRegistry {
     plugins_dir: PathBuf,
     cache_dir: PathBuf,
     package_cache_dir: PathBuf,
     engine: Arc<std::sync::OnceLock<Result<abi::PluginEngine, String>>>,
     activating: BTreeSet<(String, u64)>,
-    // Delivery bookkeeping is not rendered UI state. Mutating it must not
-    // notify PluginRegistry observers or invalidate its retained readers.
-    event_queue: RefCell<VecDeque<(PluginEvent, Arc<Mutex<EventCascade>>)>>,
-    event_pending: Cell<bool>,
+    events: RefCell<EventInbox>,
     early_job_events: Vec<(String, u64, String, bool)>,
     background_activation: bool,
     plugins: BTreeMap<String, PluginInstance>,
@@ -778,7 +870,9 @@ pub struct PluginRegistry {
     injections: Vec<PluginInjectionRegistration>,
     /// 事件订阅倒排索引：事件名 -> 订阅该事件的插件 id，避免每次事件都扫描全部插件。
     event_subscribers: BTreeMap<String, BTreeSet<String>>,
-    render_cache: RenderCache,
+    render_cache: RefCell<RenderCache>,
+    page_views: RefCell<BTreeMap<String, BTreeMap<String, WeakEntity<()>>>>,
+    injection_view: OnceCell<Entity<()>>,
     logs: BTreeMap<String, VecDeque<PluginLogEntry>>,
     log_snapshots: BTreeMap<String, Arc<[PluginLogEntry]>>,
     http_cache: PluginHttpFetchCache,
@@ -870,15 +964,16 @@ impl PluginRegistry {
             package_cache_dir,
             engine: Arc::default(),
             activating: BTreeSet::new(),
-            event_queue: RefCell::default(),
-            event_pending: Cell::new(false),
+            events: RefCell::default(),
             early_job_events: Vec::new(),
             background_activation: false,
             plugins: BTreeMap::new(),
             pages: BTreeMap::new(),
             injections: Vec::new(),
             event_subscribers: BTreeMap::new(),
-            render_cache: RenderCache::default(),
+            render_cache: RefCell::default(),
+            page_views: RefCell::default(),
+            injection_view: OnceCell::new(),
             logs: BTreeMap::new(),
             log_snapshots: BTreeMap::new(),
             http_cache: PluginHttpFetchCache::default(),
@@ -995,6 +1090,7 @@ impl PluginRegistry {
                 };
                 let render_cache = self
                     .render_cache
+                    .borrow()
                     .plugin_memory(instance.manifest.id.as_str());
                 let http_cache = self
                     .http_cache
@@ -1200,7 +1296,7 @@ impl PluginRegistry {
             abi::LogLevel::Error,
             format!("Page {}: {message}", key.page_id),
         );
-        self.render_cache.page_errors.insert(key.clone(), Arc::from(message));
+        self.render_cache.get_mut().page_errors.insert(key.clone(), Arc::from(message));
     }
 
     pub fn pages(&self) -> Vec<PluginPage> {
@@ -1311,8 +1407,8 @@ impl PluginRegistry {
     }
 
     pub fn cached_page(&self, plugin_id: &str, page_id: &str) -> Option<Arc<ViewTree>> {
-        self.render_cache
-            .pages
+        self.render_cache.borrow()
+            .pages.entries
             .get(&PageRenderCacheKey {
                 plugin_id: plugin_id.to_string(),
                 page_id: page_id.to_string(),
@@ -1321,7 +1417,7 @@ impl PluginRegistry {
     }
 
     pub fn cached_page_error(&self, plugin_id: &str, page_id: &str) -> Option<Arc<str>> {
-        self.render_cache
+        self.render_cache.borrow()
             .page_errors
             .get(&PageRenderCacheKey {
                 plugin_id: plugin_id.to_string(),
@@ -1331,40 +1427,12 @@ impl PluginRegistry {
     }
 
     pub fn is_page_pending(&self, plugin_id: &str, page_id: &str) -> bool {
-        self.render_cache
+        self.render_cache.borrow()
             .pending_pages
             .contains_key(&PageRenderCacheKey {
                 plugin_id: plugin_id.to_string(),
                 page_id: page_id.to_string(),
             })
-    }
-
-    pub fn cached_injections(
-        &self,
-        slot: InjectionSlot,
-        page: Option<&str>,
-    ) -> Option<Vec<RenderedInjection>> {
-        self.render_cache
-            .injections
-            .iter()
-            .find(|(key, _)| key.slot == slot && key.page.as_deref() == page)
-            .map(|(_, trees)| trees.get().clone())
-    }
-
-    /// 渲染路径专用：该 slot 还没有缓存结果，但确实需要（重新）渲染注入。
-    ///
-    /// 只读判断，不加载插件、不执行 Wasm。已写入渲染缓存的结果（包括空结果）都视为
-    /// 已渲染，因此渲染路径不会每帧重复登记请求；插件失效时缓存条目被移除，请求自然重新登记。
-    pub fn injections_need_render(&self, slot: InjectionSlot, page: Option<&str>) -> bool {
-        if self
-            .render_cache
-            .injections
-            .keys()
-            .any(|key| key.slot == slot && key.page.as_deref() == page)
-        {
-            return false;
-        }
-        self.has_injections(slot, page)
     }
 
     pub fn last_error(&self) -> Option<SharedString> {
@@ -1507,7 +1575,7 @@ impl PluginRegistry {
 
     /// 丢弃某个插件的渲染缓存与资源缓存，使它在下一次渲染时重新读取插件目录。
     fn invalidate_plugin_caches(&mut self, plugin_id: &str) {
-        self.render_cache.invalidate_plugin(plugin_id);
+        self.render_cache.get_mut().invalidate_plugin(plugin_id);
         self.resource_cache.drop_plugin(plugin_id);
     }
 
@@ -1595,7 +1663,7 @@ impl PluginRegistry {
                 Self::insert_pages(&mut self.pages, &instance);
                 self.injections.extend(instance.injections.clone());
                 sort_injections(&mut self.injections);
-                self.render_cache.invalidate_plugin(plugin_id);
+                self.render_cache.get_mut().invalidate_plugin(plugin_id);
                 self.plugins.insert(plugin_id.to_string(), instance);
                 self.publish_active_game_mods();
                 self.rebuild_event_subscribers();
@@ -1683,7 +1751,7 @@ impl PluginRegistry {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(plugin_id);
-        self.render_cache.invalidate_plugin(plugin_id);
+        self.render_cache.get_mut().invalidate_plugin(plugin_id);
         self.publish_active_game_mods();
         info!(
             plugin_id,
@@ -1702,13 +1770,13 @@ impl PluginRegistry {
 
     /// 清理指定插件在宿主侧的渲染缓存与冷数据
     pub fn trim_plugin_caches(&mut self, plugin_id: &str) {
-        self.render_cache.invalidate_plugin(plugin_id);
+        self.render_cache.get_mut().invalidate_plugin(plugin_id);
     }
 
     /// Trim the shared cold view cache under memory pressure. A large active UI
     /// must never cause its plugin Store to be hibernated or its page invalidated.
     pub fn enforce_memory_budgets(&mut self, system_memory_pressure: bool) {
-        self.render_cache.trim_cold(if system_memory_pressure { 0 } else { VIEW_CACHE_SOFT_BYTES });
+        self.render_cache.get_mut().trim_cold(if system_memory_pressure { 0 } else { VIEW_CACHE_SOFT_BYTES });
     }
 
     /// 调用跨插件服务，自动唤醒目标插件并防环/防重入
@@ -1774,10 +1842,10 @@ impl PluginRegistry {
             plugin_id: plugin_id.to_string(),
             page_id: page_id.to_string(),
         };
-        if let Some(tree) = self.render_cache.pages.get(&cache_key) {
+        if let Some(tree) = self.render_cache.get_mut().pages.entries.get(&cache_key) {
             return Ok(tree.get().clone());
         }
-        if let Some(error) = self.render_cache.page_errors.get(&cache_key) {
+        if let Some(error) = self.render_cache.get_mut().page_errors.get(&cache_key) {
             return Err(anyhow!("{}", error));
         }
 
@@ -1818,9 +1886,9 @@ impl PluginRegistry {
         }
 
         match tree {
-            Ok(tree) => {
-                let tree = Arc::new(tree);
-                self.render_cache.insert_page(cache_key, tree.clone());
+            Ok(view) => {
+                let tree = view.tree.clone();
+                self.render_cache.get_mut().insert_page(cache_key, view);
                 Ok(tree)
             }
             Err(error) => {
@@ -1834,46 +1902,6 @@ impl PluginRegistry {
         }
     }
 
-    pub fn render_injections(
-        &mut self,
-        slot: InjectionSlot,
-        page: Option<&str>,
-    ) -> Vec<RenderedInjection> {
-        self.ensure_plugins_with_capability(PluginCapability::UiHook);
-
-        let cache_key = InjectionRenderCacheKey {
-            slot,
-            page: page.map(str::to_string),
-        };
-        if let Some(trees) = self.render_cache.injections.get(&cache_key) {
-            return trees.get().clone();
-        }
-
-        let registrations = self.injections.clone();
-        let trees = registrations
-            .into_iter()
-            .filter(|registration| registration.slot == slot)
-            .filter(|registration| {
-                registration
-                    .page
-                    .as_deref()
-                    .is_none_or(|registration_page| Some(registration_page) == page)
-            })
-            .filter_map(|registration| {
-                self.render_injection(&registration.plugin_id, slot, page)
-                    .inspect_err(|error| warn!(plugin_id = registration.plugin_id, error = %error))
-                    .map(|tree| RenderedInjection {
-                        plugin_id: registration.plugin_id,
-                        tree: Arc::new(tree),
-                        layout: registration.layout,
-                    })
-                    .ok()
-            })
-            .collect::<Vec<_>>();
-        self.render_cache.insert_injections(cache_key, trees.clone());
-        trees
-    }
-
     pub fn has_injections(&self, slot: InjectionSlot, page: Option<&str>) -> bool {
         self.injections
             .iter()
@@ -1884,41 +1912,6 @@ impl PluginRegistry {
                     .as_deref()
                     .is_none_or(|registration_page| Some(registration_page) == page)
             })
-    }
-
-    /// 是否存在尚未惰性加载的 UiHook 插件；此时注入注册表还不完整，
-    /// 不能仅凭 `has_injections` 判定该 slot 没有注入。
-    fn has_pending_ui_hook_loads(&self) -> bool {
-        self.plugins.values().any(|instance| {
-            instance.enabled
-                && instance.manifest.has_capability(&PluginCapability::UiHook)
-                && !matches!(instance.state, PluginLoadState::Failed { .. })
-                && instance.runtime.is_none()
-        })
-    }
-
-    fn render_injection(
-        &mut self,
-        plugin_id: &str,
-        slot: InjectionSlot,
-        page: Option<&str>,
-    ) -> Result<ViewTree> {
-        let (manifest, runtime) = self.plugin_runtime(plugin_id)?;
-        manifest.require_capability(PluginCapability::UiHook)?;
-
-        let request = abi::InjectionRequest {
-            slot: injection_slot_to_abi(slot),
-            page: page.map(str::to_string),
-        };
-        let mut runtime = runtime
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let tree = runtime.render_injection(request).map_err(plugin_error_to_anyhow);
-        self.record_passive_effects(runtime.take_effects());
-
-        tree?.map(view_tree_from_abi)
-            .transpose()?
-            .ok_or_else(|| anyhow!("plugin did not render injection for requested slot"))
     }
 
     /// 派发一次宿主事件，并把事件级联限制在 `cascade` 预算内。
@@ -1944,7 +1937,7 @@ impl PluginRegistry {
             }
         }
         let targets = self.event_targets(&event);
-        self.invalidate_render_cache_for_event(&event, &targets);
+        self.render_cache.get_mut().invalidate_event(&event, &targets);
         let event_name = event.cascade_name();
         let mut effects = Vec::new();
         let mut budget_warned = false;
@@ -1996,22 +1989,6 @@ impl PluginRegistry {
         effects
     }
 
-    fn invalidate_render_cache_for_event(&mut self, event: &PluginEvent, targets: &[String]) {
-        match &event.kind {
-            PluginEventKind::Action { .. } | PluginEventKind::JobReady { .. } => {
-                if let Some(plugin_id) = event.plugin_id.as_deref() {
-                    self.render_cache
-                        .invalidate_page(plugin_id, event.page_id.as_deref());
-                }
-            }
-            PluginEventKind::Global { .. } | PluginEventKind::RouteChanged { .. } => {
-                for plugin_id in targets {
-                    self.render_cache.invalidate_plugin(plugin_id);
-                }
-                self.render_cache.invalidate_all_injections();
-            }
-        }
-    }
 
     /// 重建事件订阅倒排索引。
     ///
@@ -2094,54 +2071,22 @@ impl PluginRegistry {
         self.publish_active_game_mods();
     }
 
-    fn invalidate_from_plugin(&mut self, plugin_id: &str, target: abi::InvalidateTarget) {
+    fn invalidate_from_plugin(&self, plugin_id: &str, target: abi::InvalidateTarget) {
         match target {
             abi::InvalidateTarget::All => {
-                self.render_cache.invalidate_plugin(plugin_id);
+                self.render_cache.borrow_mut().invalidate_plugin(plugin_id);
             }
             abi::InvalidateTarget::Page(page_id) => {
-                self.render_cache
+                self.render_cache.borrow_mut()
                     .invalidate_plugin_page(plugin_id, &page_id);
             }
             abi::InvalidateTarget::Injection(request) => {
-                self.render_cache.invalidate_plugin_injection(
-                    plugin_id,
+                self.render_cache.borrow_mut().invalidate_injection(
                     injection_slot_from_abi(request.slot),
                     request.page.as_deref(),
                 );
             }
         }
-    }
-
-    fn apply_async_app_refreshes(&mut self) -> bool {
-        let mut invalidations = self.http_cache.drain_finished();
-        invalidations.extend(self.resource_cache.drain_finished());
-        if invalidations.is_empty() {
-            return false;
-        }
-        for invalidation in invalidations {
-            match invalidation {
-                PluginInvalidationTarget::Plugin { plugin_id } => {
-                    self.render_cache.invalidate_plugin(&plugin_id);
-                }
-                PluginInvalidationTarget::Page { plugin_id, page_id } => {
-                    self.render_cache
-                        .invalidate_plugin_page(&plugin_id, &page_id);
-                }
-                PluginInvalidationTarget::Injection {
-                    plugin_id,
-                    slot,
-                    page,
-                } => {
-                    self.render_cache.invalidate_plugin_injection(
-                        &plugin_id,
-                        slot,
-                        page.as_deref(),
-                    );
-                }
-            }
-        }
-        true
     }
 
     fn has_finished_async_app_refreshes(&self) -> bool {
@@ -2683,50 +2628,52 @@ pub(super) fn sanitize_storage_segment(value: &str) -> String {
 }
 
 impl RenderCache {
-    fn insert_page(&mut self, key: PageRenderCacheKey, tree: Arc<ViewTree>) {
-        self.pages.insert(key, CachedView::new(tree));
+    fn invalidate_event(&mut self, event: &PluginEvent, targets: &[String]) {
+        match &event.kind {
+            PluginEventKind::Action { .. } | PluginEventKind::JobReady { .. } => {
+                if let Some(plugin_id) = event.plugin_id.as_deref() {
+                    self.remove_pages(plugin_id, event.page_id.as_deref());
+                }
+            }
+            PluginEventKind::Global { .. } | PluginEventKind::RouteChanged { .. } => {
+                for plugin_id in targets {
+                    self.remove_pages(plugin_id, None);
+                }
+            }
+        }
+        // Keep conservative hook semantics: plugin effects can change shared state.
+        self.invalidate_all_injections();
+    }
+
+    fn insert_page(&mut self, key: PageRenderCacheKey, view: ValidatedView) {
+        self.pages.insert(key, view.tree, view.retained_bytes);
         self.trim_cold(VIEW_CACHE_SOFT_BYTES);
     }
 
     fn insert_injections(&mut self, key: InjectionRenderCacheKey, trees: Vec<RenderedInjection>) {
-        self.injections.insert(key, CachedView::new(trees));
+        let bytes = trees.iter().map(|tree| tree.retained_bytes).sum();
+        self.injections.insert(key, trees, bytes);
         self.trim_cold(VIEW_CACHE_SOFT_BYTES);
     }
 
     fn trim_cold(&mut self, target: usize) {
-        // Only drop host cache ownership. Never revoke an active view or a GPUI
-        // asset lease. Active working sets may exceed the soft target.
+        // Do not visit any cached view, cloned key or lease while the working set fits.
+        let mut bytes = self.pages.retained_bytes + self.injections.retained_bytes;
+        if bytes <= target {
+            return;
+        }
         enum Key {
             Page(PageRenderCacheKey),
             Injection(InjectionRenderCacheKey),
         }
         let now = Instant::now();
-        let mut bytes = 0_usize;
-        let mut candidates = Vec::new();
-        for (key, entry) in &self.pages {
-            let cost = entry.value.estimated_retained_bytes();
-            bytes = bytes.saturating_add(cost);
-            let last = entry.last_used.get();
-            if Arc::strong_count(&entry.value) == 1
-                && now.saturating_duration_since(last) >= VIEW_CACHE_HOT_AGE
-            {
-                candidates.push((last, cost, Key::Page(key.clone())));
-            }
-        }
-        for (key, entry) in &self.injections {
-            let cost = entry.value.iter().fold(0_usize, |bytes, tree|
-                bytes.saturating_add(tree.tree.estimated_retained_bytes()));
-            bytes = bytes.saturating_add(cost);
-            let last = entry.last_used.get();
-            if now.saturating_duration_since(last) >= VIEW_CACHE_HOT_AGE
-                && entry.value.iter().all(|tree| Arc::strong_count(&tree.tree) == 1)
-            {
-                candidates.push((last, cost, Key::Injection(key.clone())));
-            }
-        }
-        if bytes <= target {
-            return;
-        }
+        let mut candidates: Vec<_> = self.pages
+            .eviction_candidates(now, |tree| Arc::strong_count(tree) == 1)
+            .map(|(last, cost, key)| (last, cost, Key::Page(key.clone())))
+            .chain(self.injections.eviction_candidates(now, |trees| {
+                trees.iter().all(|tree| Arc::strong_count(&tree.tree) == 1)
+            }).map(|(last, cost, key)| (last, cost, Key::Injection(key.clone()))))
+            .collect();
         candidates.sort_unstable_by_key(|(last, _, _)| *last);
         let mut evicted = 0;
         for (_, cost, key) in candidates {
@@ -2734,10 +2681,10 @@ impl RenderCache {
                 break;
             }
             match key {
-                Key::Page(key) => { self.pages.remove(&key); }
-                Key::Injection(key) => { self.injections.remove(&key); }
+                Key::Page(key) => self.pages.remove(&key),
+                Key::Injection(key) => self.injections.remove(&key),
             }
-            bytes = bytes.saturating_sub(cost);
+            bytes -= cost;
             evicted += 1;
         }
         if evicted != 0 {
@@ -2750,96 +2697,73 @@ impl RenderCache {
         self.ticket
     }
 
-    fn invalidate_plugin(&mut self, plugin_id: &str) {
-        self.pending_injections.clear();
-        self.pages
-            .retain(|key, _tree| key.plugin_id.as_str() != plugin_id);
-        self.page_errors
-            .retain(|key, _error| key.plugin_id.as_str() != plugin_id);
-        self.pending_pages
-            .retain(|key, _| key.plugin_id.as_str() != plugin_id);
-        for trees in self.injections.values_mut() {
-            trees.value.retain(|tree| tree.plugin_id.as_str() != plugin_id);
+    fn remove_pages(&mut self, plugin_id: &str, page_id: Option<&str>) {
+        if let Some(page_id) = page_id {
+            let key = PageRenderCacheKey { plugin_id: plugin_id.into(), page_id: page_id.into() };
+            self.pages.remove(&key);
+            self.page_errors.remove(&key);
+            self.pending_pages.remove(&key);
+        } else {
+            self.pages.retain(|key, _| key.plugin_id != plugin_id);
+            self.page_errors.retain(|key, _| key.plugin_id != plugin_id);
+            self.pending_pages.retain(|key, _| key.plugin_id != plugin_id);
         }
-        self.injections.retain(|_key, trees| !trees.value.is_empty());
+    }
+
+    fn invalidate_plugin(&mut self, plugin_id: &str) {
+        self.invalidate_plugin_page_scope(plugin_id, None);
     }
 
     fn invalidate_page(&mut self, plugin_id: &str, page_id: Option<&str>) {
-        self.pending_injections.clear();
-        self.pages.retain(|key, _tree| {
-            if key.plugin_id.as_str() != plugin_id {
-                return true;
-            }
-            page_id.is_some_and(|page_id| key.page_id.as_str() != page_id)
-        });
-        self.page_errors.retain(|key, _error| {
-            if key.plugin_id.as_str() != plugin_id {
-                return true;
-            }
-            page_id.is_some_and(|page_id| key.page_id.as_str() != page_id)
-        });
-        self.pending_pages.retain(|key, _| {
-            if key.plugin_id.as_str() != plugin_id {
-                return true;
-            }
-            page_id.is_some_and(|page_id| key.page_id.as_str() != page_id)
-        });
-        self.injections.clear();
+        self.remove_pages(plugin_id, page_id);
+        self.invalidate_all_injections();
     }
 
     fn invalidate_all_injections(&mut self) {
         self.pending_injections.clear();
-        self.injections.clear();
+        self.injections = ViewIndex::default();
     }
 
     fn invalidate_plugin_page(&mut self, plugin_id: &str, page_id: &str) {
-        self.pending_injections.clear();
-        self.pages.retain(|key, _tree| {
-            key.plugin_id.as_str() != plugin_id || key.page_id.as_str() != page_id
-        });
-        self.page_errors.retain(|key, _error| {
-            key.plugin_id.as_str() != plugin_id || key.page_id.as_str() != page_id
-        });
-        self.pending_pages
-            .retain(|key, _| key.plugin_id.as_str() != plugin_id || key.page_id.as_str() != page_id);
-        self.invalidate_plugin_injections(plugin_id);
+        self.invalidate_plugin_page_scope(plugin_id, Some(page_id));
     }
 
-    fn invalidate_plugin_injections(&mut self, plugin_id: &str) {
-        self.pending_injections.clear();
-        for trees in self.injections.values_mut() {
-            trees.value.retain(|tree| tree.plugin_id.as_str() != plugin_id);
-        }
-        self.injections.retain(|_key, trees| !trees.value.is_empty());
+    fn invalidate_plugin_page_scope(&mut self, plugin_id: &str, page_id: Option<&str>) {
+        self.remove_pages(plugin_id, page_id);
+        self.remove_plugin_injections(plugin_id);
     }
 
-    fn invalidate_plugin_injection(
-        &mut self,
-        plugin_id: &str,
-        slot: InjectionSlot,
-        page: Option<&str>,
-    ) {
+    fn invalidate_injection(&mut self, slot: InjectionSlot, page: Option<&str>) {
+        // The cached result represents the whole slot. Dropping just one
+        // contributor can turn a partial result into a permanent cache hit.
+        let key = InjectionRenderCacheKey { slot, page: page.map(str::to_owned) };
+        self.pending_injections.remove(&key);
+        self.injections.remove(&key);
+    }
+
+    fn remove_plugin_injections(&mut self, plugin_id: &str) {
         self.pending_injections.clear();
-        self.injections.retain(|key, trees| {
-            if key.slot != slot {
-                return true;
-            }
-            if key.page.as_deref() != page {
-                return true;
-            }
-            trees.value.retain(|tree| tree.plugin_id.as_str() != plugin_id);
-            !trees.value.is_empty()
+        self.injections.retain(|_, entry| {
+            entry.value.retain(|tree| {
+                if tree.plugin_id == plugin_id {
+                    entry.retained_bytes -= tree.retained_bytes;
+                    false
+                } else {
+                    true
+                }
+            });
+            !entry.value.is_empty()
         });
     }
 
     fn plugin_memory(&self, plugin_id: &str) -> PluginRenderCacheMemory {
         let mut memory = PluginRenderCacheMemory::default();
-        for (key, tree) in &self.pages {
+        for (key, tree) in &self.pages.entries {
             if key.plugin_id == plugin_id {
                 memory.entries = memory.entries.saturating_add(1);
                 memory.estimated_bytes = memory
                     .estimated_bytes
-                    .saturating_add(tree.value.estimated_retained_bytes());
+                    .saturating_add(tree.retained_bytes);
             }
         }
         for (key, error) in &self.page_errors {
@@ -2851,13 +2775,13 @@ impl RenderCache {
                     .saturating_add(error.len());
             }
         }
-        for trees in self.injections.values() {
+        for trees in self.injections.entries.values() {
             for tree in &trees.value {
                 if tree.plugin_id == plugin_id {
                     memory.entries = memory.entries.saturating_add(1);
                     memory.estimated_bytes = memory
                         .estimated_bytes
-                        .saturating_add(tree.tree.estimated_retained_bytes());
+                        .saturating_add(tree.retained_bytes);
                 }
             }
         }
@@ -2929,34 +2853,15 @@ impl PluginHttpFetchCache {
         let manifest_max_bytes =
             usize::try_from(manifest.limits.max_http_bytes).unwrap_or(HTTP_MAX_BYTES);
         let max_bytes = requested_max_bytes.clamp(1, manifest_max_bytes.min(HTTP_MAX_BYTES));
-        let subscriber = render_context.map(|context| match context {
-            RenderContext::Page { page_id } => PluginInvalidationTarget::Page {
-                plugin_id: plugin_id.to_string(),
-                page_id: page_id.clone(),
-            },
-            RenderContext::Injection { slot, page } => PluginInvalidationTarget::Injection {
-                plugin_id: plugin_id.to_string(),
-                slot: *slot,
-                page: page.clone(),
-            },
-        });
+        let subscriber = render_context.map(|context| context.invalidation(plugin_id));
 
-        let mut state = self.state.lock().map_err(|_| abi::PluginError {
+        let mut state = self.entries.lock().map_err(|_| abi::PluginError {
             code: "network-cache-lock-failed".to_string(),
             message: "plugin HTTP cache lock failed".to_string(),
         })?;
-        let sender = state.sender.clone();
         let entry = state
-            .entries
             .entry(url.to_string())
-            .or_insert_with(|| HttpCacheEntry {
-                body: None,
-                error: None,
-                fetched_at: None,
-                fetched_at_unix_ms: None,
-                refreshing: false,
-                subscribers: BTreeSet::new(),
-            });
+            .or_default();
         if let Some(subscriber) = subscriber {
             entry.subscribers.insert(subscriber);
         }
@@ -2967,12 +2872,10 @@ impl PluginHttpFetchCache {
         let should_refresh = !is_fresh && !entry.refreshing;
         if should_refresh {
             entry.refreshing = true;
-            spawn_http_refresh(
-                url.to_string(),
-                max_bytes,
-                sender,
-                self.finished_refresh_pending.clone(),
-            );
+            let url = url.to_owned();
+            self.refresh.submit(url.clone(), "HTTP", async move {
+                fetch_http_text(&url, max_bytes, None).await
+            });
         }
 
         let state = if is_fresh {
@@ -2993,50 +2896,21 @@ impl PluginHttpFetchCache {
     }
 
     fn drain_finished(&self) -> Vec<PluginInvalidationTarget> {
-        if !self.finished_refresh_pending.swap(false, Ordering::AcqRel) {
-            return Vec::new();
-        }
-
-        let receiver = {
-            let Ok(state) = self.state.lock() else {
-                self.finished_refresh_pending.store(true, Ordering::Release);
-                return Vec::new();
-            };
-            state.receiver.clone()
-        };
-
-        let mut results = Vec::new();
-        let Ok(receiver) = receiver.lock() else {
-            self.finished_refresh_pending.store(true, Ordering::Release);
-            return Vec::new();
-        };
-        while let Ok(result) = receiver.try_recv() {
-            results.push(result);
-        }
-        drop(receiver);
-
+        let results = self.refresh.drain();
         if results.is_empty() {
             return Vec::new();
         }
 
-        let Ok(mut state) = self.state.lock() else {
+        let Ok(mut state) = self.entries.lock() else {
             return Vec::new();
         };
         let mut invalidations = BTreeSet::new();
-        for result in results {
+        for (key, result) in results {
             let entry = state
-                .entries
-                .entry(result.url)
-                .or_insert_with(|| HttpCacheEntry {
-                    body: None,
-                    error: None,
-                    fetched_at: None,
-                    fetched_at_unix_ms: None,
-                    refreshing: false,
-                    subscribers: BTreeSet::new(),
-                });
+                .entry(key)
+                .or_default();
             entry.refreshing = false;
-            match result.result {
+            match result {
                 Ok((body, fetched_at_unix_ms)) => {
                     entry.body = Some(body);
                     entry.error = None;
@@ -3057,15 +2931,15 @@ impl PluginHttpFetchCache {
     }
 
     fn has_finished_refreshes(&self) -> bool {
-        self.finished_refresh_pending.load(Ordering::Acquire)
+        self.refresh.has_finished()
     }
 
     fn memory_snapshot_for_plugin(&self, plugin_id: &str) -> PluginHttpCacheMemory {
-        let Ok(state) = self.state.lock() else {
+        let Ok(state) = self.entries.lock() else {
             return PluginHttpCacheMemory::default();
         };
         let mut memory = PluginHttpCacheMemory::default();
-        for (url, entry) in &state.entries {
+        for (url, entry) in state.iter() {
             if !entry
                 .subscribers
                 .iter()
@@ -3091,11 +2965,11 @@ impl PluginResourceCache {
         if values.is_empty() {
             return;
         }
-        let Ok(mut state) = self.state.lock() else {
+        let Ok(mut state) = self.entries.lock() else {
             return;
         };
         for (path, bytes) in values {
-            state.entries.insert(
+            state.insert(
                 ResourceCacheKey {
                     plugin_id: plugin_id.to_string(),
                     path: path.clone(),
@@ -3103,7 +2977,7 @@ impl PluginResourceCache {
                 ResourceCacheEntry {
                     bytes: Some(Arc::clone(bytes)),
                     error: None,
-                    loading: false,
+                    loading: None,
                     subscribers: BTreeSet::new(),
                 },
             );
@@ -3114,21 +2988,19 @@ impl PluginResourceCache {
     ///
     /// 插件目录内容变化后必须重新读取资源，否则插件会一直使用改动前的字节。
     fn drop_plugin(&self, plugin_id: &str) {
-        let Ok(mut state) = self.state.lock() else {
+        let Ok(mut state) = self.entries.lock() else {
             return;
         };
         state
-            .entries
             .retain(|key, _entry| key.plugin_id.as_str() != plugin_id);
     }
 
     /// 只保留仍然安装的插件的资源缓存条目。
     fn retain_plugins(&self, installed: &BTreeSet<String>) {
-        let Ok(mut state) = self.state.lock() else {
+        let Ok(mut state) = self.entries.lock() else {
             return;
         };
         state
-            .entries
             .retain(|key, _entry| installed.contains(&key.plugin_id));
     }
 
@@ -3155,35 +3027,18 @@ impl PluginResourceCache {
             plugin_id: plugin_id.to_string(),
             path: path.to_string(),
         };
-        let subscriber = match render_context {
-            Some(RenderContext::Page { page_id }) => PluginInvalidationTarget::Page {
-                plugin_id: plugin_id.to_string(),
-                page_id: page_id.clone(),
-            },
-            Some(RenderContext::Injection { slot, page }) => PluginInvalidationTarget::Injection {
-                plugin_id: plugin_id.to_string(),
-                slot: *slot,
-                page: page.clone(),
-            },
-            None => PluginInvalidationTarget::Plugin {
-                plugin_id: plugin_id.to_string(),
-            },
-        };
+        let subscriber = render_context.map_or_else(
+            || PluginInvalidationTarget::Plugin { plugin_id: plugin_id.into() },
+            |context| context.invalidation(plugin_id),
+        );
 
-        let mut state = self.state.lock().map_err(|_| abi::PluginError {
+        let mut state = self.entries.lock().map_err(|_| abi::PluginError {
             code: "resource-cache-lock-failed".to_string(),
             message: "plugin resource cache lock failed".to_string(),
         })?;
-        let sender = state.sender.clone();
         let entry = state
-            .entries
             .entry(key.clone())
-            .or_insert_with(|| ResourceCacheEntry {
-                bytes: None,
-                error: None,
-                loading: false,
-                subscribers: BTreeSet::new(),
-            });
+            .or_default();
         entry.subscribers.insert(subscriber);
 
         if let Some(bytes) = entry.bytes.as_ref() {
@@ -3195,16 +3050,16 @@ impl PluginResourceCache {
                 message: error.clone(),
             });
         }
-        if !entry.loading {
-            entry.loading = true;
-            spawn_resource_refresh(
-                key,
-                manifest.root_dir.clone(),
-                resource_path,
-                usize::try_from(manifest.limits.max_resource_bytes).unwrap_or(usize::MAX),
-                sender,
-                Arc::clone(&self.finished_refresh_pending),
-            );
+        if entry.loading.is_none() {
+            let generation = self.next_load.fetch_add(1, Ordering::Relaxed);
+            entry.loading = Some(generation);
+            let root = manifest.root_dir.clone();
+            let max_bytes = usize::try_from(manifest.limits.max_resource_bytes).unwrap_or(usize::MAX);
+            self.refresh.submit((key, generation), "resource", async move {
+                crate::tasks::runtime::blocking::run_io(move || {
+                    read_plugin_resource_path(&root, &resource_path, max_bytes)
+                }).await?
+            });
         }
 
         Err(abi::PluginError {
@@ -3214,48 +3069,21 @@ impl PluginResourceCache {
     }
 
     fn drain_finished(&self) -> Vec<PluginInvalidationTarget> {
-        if !self.finished_refresh_pending.swap(false, Ordering::AcqRel) {
-            return Vec::new();
-        }
-
-        let receiver = {
-            let Ok(state) = self.state.lock() else {
-                self.finished_refresh_pending.store(true, Ordering::Release);
-                return Vec::new();
-            };
-            Arc::clone(&state.receiver)
-        };
-
-        let mut results = Vec::new();
-        let Ok(receiver) = receiver.lock() else {
-            self.finished_refresh_pending.store(true, Ordering::Release);
-            return Vec::new();
-        };
-        while let Ok(result) = receiver.try_recv() {
-            results.push(result);
-        }
-        drop(receiver);
-
+        let results = self.refresh.drain();
         if results.is_empty() {
             return Vec::new();
         }
 
-        let Ok(mut state) = self.state.lock() else {
+        let Ok(mut state) = self.entries.lock() else {
             return Vec::new();
         };
         let mut invalidations = BTreeSet::new();
-        for result in results {
-            let entry = state
-                .entries
-                .entry(result.key)
-                .or_insert_with(|| ResourceCacheEntry {
-                    bytes: None,
-                    error: None,
-                    loading: false,
-                    subscribers: BTreeSet::new(),
-                });
-            entry.loading = false;
-            match result.result {
+        for ((key, generation), result) in results {
+            let Some(entry) = state.get_mut(&key).filter(|entry| entry.loading == Some(generation)) else {
+                continue;
+            };
+            entry.loading = None;
+            match result {
                 Ok(bytes) => {
                     entry.bytes = Some(Arc::<[u8]>::from(bytes));
                     entry.error = None;
@@ -3270,15 +3098,15 @@ impl PluginResourceCache {
     }
 
     fn has_finished_refreshes(&self) -> bool {
-        self.finished_refresh_pending.load(Ordering::Acquire)
+        self.refresh.has_finished()
     }
 
     fn memory_snapshot_for_plugin(&self, plugin_id: &str) -> PluginResourceCacheMemory {
-        let Ok(state) = self.state.lock() else {
+        let Ok(state) = self.entries.lock() else {
             return PluginResourceCacheMemory::default();
         };
         let mut memory = PluginResourceCacheMemory::default();
-        for (key, entry) in &state.entries {
+        for (key, entry) in state.iter() {
             if key.plugin_id != plugin_id {
                 continue;
             }
@@ -3312,45 +3140,6 @@ fn plugin_log_memory(slices: Option<(&[PluginLogEntry], &[PluginLogEntry])>) -> 
     memory
 }
 
-fn spawn_resource_refresh(
-    key: ResourceCacheKey,
-    root_dir: PathBuf,
-    resource_path: PathBuf,
-    max_bytes: usize,
-    sender: mpsc::Sender<ResourceLoadResult>,
-    finished_refresh_pending: Arc<AtomicBool>,
-) {
-    let fallback_key = key.clone();
-    let fallback_sender = sender.clone();
-    let fallback_finished_refresh_pending = Arc::clone(&finished_refresh_pending);
-    if let Err(error) = crate::tasks::runtime::spawn_io(async move {
-        let loaded = crate::tasks::runtime::blocking::run_io(move || {
-            read_plugin_resource_path(&root_dir, &resource_path, max_bytes)
-        })
-        .await;
-        let result = match loaded {
-            Ok(result) => result,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = sender.send(ResourceLoadResult { key, result }) {
-            warn!(error = ?error, "plugin resource refresh result receiver dropped");
-            return;
-        }
-        finished_refresh_pending.store(true, Ordering::Release);
-        notify_async_app_refresh_finished();
-    }) {
-        if let Err(send_error) = fallback_sender.send(ResourceLoadResult {
-            key: fallback_key,
-            result: Err(format!("schedule resource refresh failed: {error}")),
-        }) {
-            warn!(error = ?send_error, "plugin resource refresh result receiver dropped");
-            return;
-        }
-        fallback_finished_refresh_pending.store(true, Ordering::Release);
-        notify_async_app_refresh_finished();
-    }
-}
-
 fn read_plugin_resource_path(
     root: &Path,
     path: &Path,
@@ -3369,36 +3158,6 @@ fn read_plugin_resource_path(
         return Err(format!("plugin resource exceeds {max_bytes} bytes"));
     }
     Ok(bytes)
-}
-
-fn spawn_http_refresh(
-    url: String,
-    max_bytes: usize,
-    sender: mpsc::Sender<HttpRefreshResult>,
-    finished_refresh_pending: Arc<AtomicBool>,
-) {
-    let fallback_url = url.clone();
-    let fallback_sender = sender.clone();
-    let fallback_finished_refresh_pending = Arc::clone(&finished_refresh_pending);
-    if let Err(error) = crate::tasks::runtime::spawn_io(async move {
-        let result = fetch_http_text(&url, max_bytes, None).await;
-        if let Err(error) = sender.send(HttpRefreshResult { url, result }) {
-            warn!(error = ?error, "plugin HTTP refresh result receiver dropped");
-            return;
-        }
-        finished_refresh_pending.store(true, Ordering::Release);
-        notify_async_app_refresh_finished();
-    }) {
-        if let Err(send_error) = fallback_sender.send(HttpRefreshResult {
-            url: fallback_url,
-            result: Err(format!("schedule HTTP refresh failed: {error}")),
-        }) {
-            warn!(error = ?send_error, "plugin HTTP refresh result receiver dropped");
-            return;
-        }
-        fallback_finished_refresh_pending.store(true, Ordering::Release);
-        notify_async_app_refresh_finished();
-    }
 }
 
 pub(super) async fn fetch_http_text(
@@ -3578,9 +3337,9 @@ fn plugin_event_to_abi(event: &PluginEvent) -> abi::PluginEvent {
     }
 }
 
-fn view_tree_from_abi(tree: ViewTree) -> Result<ViewTree> {
-    tree.validate()?;
-    Ok(tree)
+fn view_tree_from_abi(tree: ViewTree) -> Result<ValidatedView> {
+    let retained_bytes = tree.validate_with_retained_bytes()?;
+    Ok(ValidatedView { tree: Arc::new(tree), retained_bytes })
 }
 
 fn uninstall_plugin_files(
@@ -3843,7 +3602,7 @@ pub fn start_deferred_initial_reload(cx: &mut App) {
         true
     });
     if should_start {
-        spawn_initial_reload_task(cx);
+        spawn_reload(cx, true);
     }
 }
 
@@ -3860,139 +3619,81 @@ fn spawn_initial_reload(cx: &mut App) {
     if !should_start {
         return;
     }
-    spawn_initial_reload_task(cx);
+    spawn_reload(cx, true);
 }
 
-/// Reads manifests/resources/WASM on the blocking pool and publishes the prepared registry.
-fn spawn_initial_reload_task(cx: &mut App) {
-    let (plugins_dir, package_cache_dir, cache_dir, prepare_cache) = {
-        let registry = cx.global::<PluginRegistry>();
-        (
-            registry.plugins_dir().to_path_buf(),
-            registry.package_cache_dir().to_path_buf(),
-            registry.cache_dir().to_path_buf(),
-            registry.prepare_cache.clone(),
-        )
-    };
+pub fn reload_all(cx: &mut App) {
+    let start = cx.update_global(|registry: &mut PluginRegistry, _| {
+        if registry.initial_reload_pending || registry.reload_prepare_pending {
+            registry.reload_prepare_requested = true;
+            false
+        } else {
+            registry.reload_prepare_pending = true;
+            true
+        }
+    });
+    if start {
+        spawn_reload(cx, false);
+    }
+}
 
+/// Read manifests and packages off the UI thread before re-registering plugins.
+fn spawn_reload(cx: &mut App, initial: bool) {
+    let registry = cx.global::<PluginRegistry>();
+    let plugins_dir = registry.plugins_dir().to_path_buf();
+    let package_cache_dir = registry.package_cache_dir().to_path_buf();
+    let cache_dir = registry.cache_dir().to_path_buf();
+    let prepare_cache = registry.prepare_cache.clone();
     cx.spawn(async move |cx| {
         let prepared = crate::tasks::runtime::blocking::run_io(move || {
-            prepare_plugin_reload_from_sources(
-                &plugins_dir,
-                &package_cache_dir,
-                &cache_dir,
-                &prepare_cache,
-            )
-        })
-        .await;
+            prepare_plugin_reload_from_sources(&plugins_dir, &package_cache_dir, &cache_dir, &prepare_cache)
+        }).await.map_err(|error| anyhow!("{error}")).and_then(|result| result);
 
         cx.update(|cx| {
-            let reload_requested = cx.update_global(|registry: &mut PluginRegistry, _cx| {
-                registry.initial_reload_pending = false;
-                registry.initial_reload_deferred = false;
-                if !registry.loaded_once() {
-                    let result = match prepared {
-                        Ok(Ok(prepared)) => registry.reload_prepared_manifests(prepared),
-                        Ok(Err(error)) => Err(error),
-                        Err(error) => Err(anyhow!("{error}")),
-                    };
-                    if let Err(error) = result {
-                        let error_message = crate::plugins::manifest::format_error_chain(&error);
-                        error!(error = %error_message, "plugin initial load failed");
-                        registry.last_error = Some(SharedString::from(error_message));
-                    }
+            let again = cx.update_global(|registry: &mut PluginRegistry, _| {
+                let apply = if initial {
+                    registry.initial_reload_pending = false;
+                    registry.initial_reload_deferred = false;
+                    !registry.loaded_once()
+                } else {
+                    registry.reload_prepare_pending = false;
+                    true
+                };
+                if apply
+                    && let Err(error) = prepared.and_then(|prepared| registry.reload_prepared_manifests(prepared))
+                {
+                    let message = crate::plugins::manifest::format_error_chain(&error);
+                    error!(initial, error = %message, "plugin reload failed");
+                    registry.last_error = Some(SharedString::from(message));
                 }
                 std::mem::take(&mut registry.reload_prepare_requested)
             });
             start_pending_activations(cx);
             cx.refresh_windows();
-            if reload_requested {
+            if again {
                 reload_all(cx);
             }
-        })?;
-        Ok::<(), anyhow::Error>(())
-    })
-    .detach();
-}
-
-pub fn reload_all(cx: &mut App) {
-    let should_start = cx.update_global(|registry: &mut PluginRegistry, _cx| {
-        if registry.initial_reload_pending || registry.reload_prepare_pending {
-            registry.reload_prepare_requested = true;
-            return false;
-        }
-        registry.reload_prepare_pending = true;
-        true
-    });
-    if !should_start {
-        return;
-    }
-
-    let (plugins_dir, package_cache_dir, cache_dir, prepare_cache) = {
-        let registry = cx.global::<PluginRegistry>();
-        (
-            registry.plugins_dir().to_path_buf(),
-            registry.package_cache_dir().to_path_buf(),
-            registry.cache_dir().to_path_buf(),
-            registry.prepare_cache.clone(),
-        )
-    };
-
-    cx.spawn(async move |cx| {
-        let prepared = crate::tasks::runtime::blocking::run_io(move || {
-            prepare_plugin_reload_from_sources(
-                &plugins_dir,
-                &package_cache_dir,
-                &cache_dir,
-                &prepare_cache,
-            )
         })
-        .await;
-
-        cx.update(|cx| {
-            let reload_requested = cx.update_global(|registry: &mut PluginRegistry, _cx| {
-                registry.reload_prepare_pending = false;
-                let result = match prepared {
-                    Ok(Ok(prepared)) => registry.reload_prepared_manifests(prepared),
-                    Ok(Err(error)) => Err(error),
-                    Err(error) => Err(anyhow!("{error}")),
-                };
-                if let Err(error) = result {
-                    let error_message = crate::plugins::manifest::format_error_chain(&error);
-                    error!(error = %error_message, "plugin reload failed");
-                    registry.last_error = Some(SharedString::from(error_message));
-                } else {
-                    }
-                std::mem::take(&mut registry.reload_prepare_requested)
-            });
-            start_pending_activations(cx);
-            cx.refresh_windows();
-            if reload_requested {
-                reload_all(cx);
-            }
-        })?;
-
-        Ok::<(), anyhow::Error>(())
-    })
-    .detach();
+    }).detach();
 }
 
 /// Compiles and initializes pending components outside GPUI. Results from a superseded
 /// package generation cannot re-register its pages or services.
 fn start_pending_activations(cx: &mut App) {
+    fn awaiting(instance: &PluginInstance) -> bool {
+        instance.enabled && instance.runtime.is_none() && matches!(instance.state, PluginLoadState::Unloaded)
+    }
+    let registry = cx.global::<PluginRegistry>();
+    if !registry.activating.is_empty() || !registry.plugins.values().any(awaiting) {
+        return;
+    }
     let next = cx.update_global(|registry: &mut PluginRegistry, _| {
-        if !registry.activating.is_empty() {
-            return None;
-        }
         let mut graph = DependencyGraph::new();
         for instance in registry.plugins.values().filter(|instance| instance.enabled) {
             graph.add_plugin(instance.manifest.id.clone(), instance.manifest.dependencies.keys().cloned().collect());
         }
         let order = graph.compute_load_order().unwrap_or_else(|_| registry.plugins.keys().cloned().collect());
-        let instance = order.iter().filter_map(|id| registry.plugins.get(id)).find(|instance| {
-            instance.enabled && instance.runtime.is_none()
-                && matches!(instance.state, PluginLoadState::Unloaded)
-        })?.clone();
+        let instance = order.iter().filter_map(|id| registry.plugins.get(id)).find(|instance| awaiting(instance))?.clone();
         registry.activating.insert((instance.manifest.id.clone(), instance.generation));
         Some((registry.activation_context(), instance))
     });
@@ -4056,9 +3757,7 @@ pub fn start_watcher(cx: &mut App) {
             cx.update_global(|registry: &mut PluginRegistry, _cx| {
                 registry.set_watcher(sender, task);
             });
-            if drain_async_app_refreshes(cx) {
-                cx.refresh_windows();
-            }
+            drain_async_app_refreshes(cx);
         }
         Err(error) => {
             let error_message = crate::plugins::manifest::format_error_chain(&error);
@@ -4089,6 +3788,55 @@ fn notify_async_app_refresh_finished() {
     };
     if let Err(error) = sender.unbounded_send(crate::plugins::watcher::Message::AsyncAppRefresh) {
         warn!(error = ?error, "plugin HTTP refresh notification receiver dropped");
+    }
+}
+
+/// A view reads only its own repaint signal. The registry's identity/status
+/// notification remains separate from routine guest events and render tickets.
+pub(crate) fn track_page(window: &mut Window, cx: &mut App, plugin_id: &str, page_id: &str) {
+    let key = SharedString::from(format!("plugin-view-watch/{plugin_id}/{page_id}"));
+    let lease = window.use_keyed_state(key, cx, |_, cx| {
+        let registry = cx.global::<PluginRegistry>();
+        if let Some(signal) = registry.page_views.borrow().get(plugin_id)
+            .and_then(|pages| pages.get(page_id)).and_then(WeakEntity::upgrade)
+        {
+            return signal;
+        }
+        let signal = cx.new(|_| ());
+        let mut watches = cx.global::<PluginRegistry>().page_views.borrow_mut();
+        watches.retain(|_, pages| {
+            pages.retain(|_, signal| signal.upgrade().is_some());
+            !pages.is_empty()
+        });
+        watches.entry(plugin_id.into()).or_default().insert(page_id.into(), signal.downgrade());
+        signal
+    });
+    lease.read(cx).read(cx);
+}
+
+fn page_view_ids(
+    registry: &PluginRegistry,
+    plugin_id: &str,
+    page_id: Option<&str>,
+) -> Vec<EntityId> {
+    let views = registry.page_views.borrow();
+    let Some(pages) = views.get(plugin_id) else { return Vec::new() };
+    if let Some(page_id) = page_id {
+        pages.get(page_id).and_then(WeakEntity::upgrade).map(|view| view.entity_id()).into_iter().collect()
+    } else {
+        pages.values().filter_map(WeakEntity::upgrade).map(|view| view.entity_id()).collect()
+    }
+}
+
+fn notify_page_views(cx: &mut App, plugin_id: &str, page_id: Option<&str>) {
+    for view in page_view_ids(cx.global::<PluginRegistry>(), plugin_id, page_id) {
+        cx.notify(view);
+    }
+}
+
+fn notify_injection_view(cx: &mut App) {
+    if let Some(signal) = cx.global::<PluginRegistry>().injection_view.get() {
+        cx.notify(signal.entity_id());
     }
 }
 
@@ -4129,18 +3877,19 @@ pub fn request_page_render(cx: &mut App, plugin_id: &str, page_id: &str) {
 fn request_page_render_now(cx: &mut App, plugin_id: &str, page_id: &str) {
     ensure_loaded(cx);
     let key = PageRenderCacheKey { plugin_id: plugin_id.to_string(), page_id: page_id.to_string() };
-    let prepared = cx.update_global(|registry: &mut PluginRegistry, _| {
+    let prepared = (|| {
+        let registry = cx.global::<PluginRegistry>();
         let instance = registry.plugins.get(plugin_id)?;
         let runtime = instance.runtime.clone()?;
-        let cache = &mut registry.render_cache;
-        if cache.pages.contains_key(&key) || cache.page_errors.contains_key(&key)
+        let mut cache = registry.render_cache.borrow_mut();
+        if cache.pages.entries.contains_key(&key) || cache.page_errors.contains_key(&key)
             || cache.pending_pages.contains_key(&key) || cache.pending_pages.len() >= 32 {
             return None;
         }
         let ticket = cache.next_ticket();
         cache.pending_pages.insert(key.clone(), ticket);
         Some((runtime, ticket))
-    });
+    })();
     let Some((runtime, ticket)) = prepared else { return };
     let theme = current_theme_snapshot(cx);
     let request = abi::PageRenderRequest { plugin_id: key.plugin_id.clone(), page_id: key.page_id.clone() };
@@ -4154,30 +3903,47 @@ fn request_page_render_now(cx: &mut App, plugin_id: &str, page_id: &str) {
             (rendered, runtime.take_effects(), runtime.is_poisoned())
         }).await;
         let _ = cx.update(|cx| {
-            cx.update_global(|registry: &mut PluginRegistry, _| {
-                if registry.render_cache.pending_pages.get(&key) != Some(&ticket) {
+            let queue_was_full = {
+                let mut cache = cx.global::<PluginRegistry>().render_cache.borrow_mut();
+                if cache.pending_pages.get(&key) != Some(&ticket) {
                     return;
                 }
-                registry.render_cache.pending_pages.remove(&key);
-                let (rendered, effects, poisoned) = match result {
-                    Ok(output) => output,
-                    Err(error) => (Err(anyhow!("{error}")), Vec::new(), false),
-                };
-                registry.record_passive_effects(effects);
-                match rendered {
-                    Ok(tree) => { registry.render_cache.insert_page(key, Arc::new(tree)); }
-                    Err(error) => {
-                        let message = format!("{error:#}");
+                let queue_was_full = cache.pending_pages.len() >= 32;
+                cache.pending_pages.remove(&key);
+                queue_was_full
+            };
+            let (rendered, effects, poisoned) = result.unwrap_or_else(|error| {
+                (Err(anyhow!("{error}")), Vec::new(), false)
+            });
+            record_render_logs(cx, effects);
+            match rendered {
+                Ok(view) => {
+                    cx.global::<PluginRegistry>().render_cache.borrow_mut().insert_page(key.clone(), view);
+                }
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    cx.update_global(|registry: &mut PluginRegistry, _| {
                         registry.record_page_error(&key, &message);
                         if poisoned {
                             registry.mark_unhealthy(&key.plugin_id, message);
                         }
-                    }
+                    });
                 }
-            });
-            cx.refresh_windows();
+            }
+            if queue_was_full {
+                // Preserve wakeups for a view previously deferred by the shared in-flight cap.
+                cx.refresh_windows();
+            } else {
+                notify_page_views(cx, &key.plugin_id, Some(&key.page_id));
+            }
         });
     }).detach();
+}
+
+fn record_render_logs(cx: &mut App, effects: Vec<abi::PluginEffect>) {
+    if effects.iter().any(|effect| matches!(effect, abi::PluginEffect::Log { .. })) {
+        cx.update_global(|registry: &mut PluginRegistry, _| registry.record_passive_effects(effects));
+    }
 }
 
 /// 渲染路径读取插件注入：只投影已缓存的树，缓存缺失时登记一次延迟渲染。
@@ -4193,15 +3959,28 @@ pub fn render_injections(
     // 已完成的后台刷新在这里落地：正常情况下只做一次原子检查，不会改写注册表。
     drain_async_app_refreshes(cx);
 
-    let should_request = {
+    let (cached, pending) = {
         let registry = cx.global::<PluginRegistry>();
-        match registry.cached_injections(slot, page) {
-            Some(trees) => return trees,
-            None => registry.injections_need_render(slot, page) && !registry.render_cache.pending_injections.keys()
-                .any(|key| key.slot == slot && key.page.as_deref() == page),
+        let cache = registry.render_cache.borrow();
+        let key = InjectionRenderCacheKey { slot, page: page.map(str::to_owned) };
+        let cached = cache.injections.entries.get(&key).map(|entry| entry.get().clone());
+        if cached.is_none() && !registry.has_injections(slot, page) {
+            return Vec::new();
         }
+        (cached, cache.pending_injections.contains_key(&key))
     };
-    if !should_request {
+    let registry = cx.global::<PluginRegistry>();
+    if let Some(signal) = registry.injection_view.get() {
+        signal.read(cx);
+    } else {
+        let signal = cx.new(|_| ());
+        signal.read(cx);
+        let _ = cx.global::<PluginRegistry>().injection_view.set(signal);
+    }
+    if let Some(trees) = cached {
+        return trees;
+    }
+    if pending {
         return Vec::new();
     }
 
@@ -4216,9 +3995,10 @@ pub fn render_injections(
 fn render_injections_now(cx: &mut App, slot: InjectionSlot, page: Option<&str>) {
     ensure_loaded(cx);
     let key = InjectionRenderCacheKey { slot, page: page.map(str::to_owned) };
-    let prepared = cx.update_global(|registry: &mut PluginRegistry, _| {
-        let cache = &mut registry.render_cache;
-        if cache.injections.contains_key(&key) || cache.pending_injections.contains_key(&key)
+    let prepared = (|| {
+        let registry = cx.global::<PluginRegistry>();
+        let mut cache = registry.render_cache.borrow_mut();
+        if cache.injections.entries.contains_key(&key) || cache.pending_injections.contains_key(&key)
             || cache.pending_injections.len() >= 32 {
             return None;
         }
@@ -4234,7 +4014,7 @@ fn render_injections_now(cx: &mut App, slot: InjectionSlot, page: Option<&str>) 
         let ticket = cache.next_ticket();
         cache.pending_injections.insert(key.clone(), ticket);
         Some((work, ticket))
-    });
+    })();
     let Some((work, ticket)) = prepared else { return };
     let theme = current_theme_snapshot(cx);
     let request = abi::InjectionRequest { slot: injection_slot_to_abi(slot), page: key.page.clone() };
@@ -4250,41 +4030,38 @@ fn render_injections_now(cx: &mut App, slot: InjectionSlot, page: Option<&str>) 
             }).collect::<Vec<_>>()
         }).await;
         let _ = cx.update(|cx| {
-            cx.update_global(|registry: &mut PluginRegistry, _| {
-                if registry.render_cache.pending_injections.get(&key) != Some(&ticket) {
+            {
+                let mut cache = cx.global::<PluginRegistry>().render_cache.borrow_mut();
+                if cache.pending_injections.get(&key) != Some(&ticket) {
                     return;
                 }
-                registry.render_cache.pending_injections.remove(&key);
-                match result {
-                    Ok(outputs) => {
-                        let mut trees = Vec::new();
-                        for (item, tree, effects, poisoned) in outputs {
-                            registry.record_passive_effects(effects);
-                            match tree {
-                                Ok(Some(tree)) => trees.push(RenderedInjection {
-                                    plugin_id: item.plugin_id,
-                                    tree: Arc::new(tree),
-                                    layout: item.layout,
-                                }),
-                                Ok(None) => {}
-                                Err(error) => {
-                                    let message = format!("{error:#}");
-                                    warn!(plugin_id = %item.plugin_id, slot = ?key.slot, error = %message, "plugin injection render failed");
+                cache.pending_injections.remove(&key);
+            }
+            match result {
+                Ok(outputs) => {
+                    let mut trees = Vec::new();
+                    for (item, tree, effects, poisoned) in outputs {
+                        record_render_logs(cx, effects);
+                        match tree {
+                            Ok(Some(tree)) => trees.push(RenderedInjection::new(item.plugin_id, tree, item.layout)),
+                            Ok(None) => {}
+                            Err(error) => {
+                                let message = format!("{error:#}");
+                                warn!(plugin_id = %item.plugin_id, slot = ?key.slot, error = %message, "plugin injection render failed");
+                                cx.update_global(|registry: &mut PluginRegistry, _| {
                                     registry.push_log(item.plugin_id.clone(), abi::LogLevel::Error, format!("Injection: {message}"));
                                     if poisoned {
                                         registry.mark_unhealthy(&item.plugin_id, message);
                                     }
-                                }
+                                });
                             }
                         }
-                        registry.render_cache.insert_injections(key, trees);
                     }
-                    Err(error) => {
-                        warn!(slot = ?key.slot, error = %error, "plugin injection worker failed");
-                    }
+                    cx.global::<PluginRegistry>().render_cache.borrow_mut().insert_injections(key, trees);
+                    notify_injection_view(cx);
                 }
-            });
-            cx.refresh_windows();
+                Err(error) => warn!(slot = ?key.slot, error = %error, "plugin injection worker failed"),
+            }
         });
     }).detach();
 }
@@ -4309,18 +4086,35 @@ pub fn injection_registrations(
 }
 
 pub(crate) fn drain_async_app_refreshes(cx: &mut App) -> bool {
-    if !cx
-        .global::<PluginRegistry>()
-        .has_finished_async_app_refreshes()
-    {
+    let registry = cx.global::<PluginRegistry>();
+    if !registry.has_finished_async_app_refreshes() {
         return false;
     }
-
-    let changed = cx.update_global(|registry: &mut PluginRegistry, _cx| registry.apply_async_app_refreshes());
-    if changed {
-        start_pending_activations(cx);
+    let invalidations: BTreeSet<_> = registry.http_cache.drain_finished().into_iter()
+        .chain(registry.resource_cache.drain_finished()).collect();
+    if invalidations.is_empty() {
+        return false;
     }
-    changed
+    {
+        let mut cache = registry.render_cache.borrow_mut();
+        for target in &invalidations {
+            match target {
+                PluginInvalidationTarget::Plugin { plugin_id } => cache.invalidate_plugin(plugin_id),
+                PluginInvalidationTarget::Page { plugin_id, page_id } => cache.invalidate_plugin_page(plugin_id, page_id),
+                PluginInvalidationTarget::Injection { slot, page, .. } => cache.invalidate_injection(*slot, page.as_deref()),
+            }
+        }
+    }
+    for target in invalidations {
+        match target {
+            PluginInvalidationTarget::Plugin { plugin_id } => notify_page_views(cx, &plugin_id, None),
+            PluginInvalidationTarget::Page { plugin_id, page_id } => notify_page_views(cx, &plugin_id, Some(&page_id)),
+            PluginInvalidationTarget::Injection { .. } => {}
+        }
+    }
+    notify_injection_view(cx);
+    start_pending_activations(cx);
+    true
 }
 
 pub fn has_injections(cx: &App, slot: InjectionSlot, page: Option<&str>) -> bool {
@@ -4480,7 +4274,7 @@ where
         cx.update(|cx| {
             if result.is_ok() {
                 cx.update_global(|registry: &mut PluginRegistry, _| {
-                    registry.render_cache.invalidate_plugin(&plugin_id);
+                    registry.render_cache.get_mut().invalidate_plugin(&plugin_id);
                 });
                 dispatch_app_event(cx, PluginEvent {
                     plugin_id: Some(plugin_id),
@@ -4834,9 +4628,9 @@ pub(super) fn dispatch_job_ready(
         });
         return;
     }
-    dispatch_app_event(cx, PluginEvent {
+    enqueue_app_event(cx, PluginEvent {
         plugin_id: Some(plugin_id), page_id: None, kind: PluginEventKind::JobReady { job_id, empty_native_read },
-    });
+    }, Some(generation), Arc::new(Mutex::new(EventCascade::new())));
 }
 
 pub fn dispatch_plugin_action(
@@ -4900,27 +4694,22 @@ pub(crate) fn dispatch_route_changed(cx: &mut App, path: String) {
 }
 
 fn dispatch_app_event(cx: &mut App, event: PluginEvent) {
-    enqueue_app_event(cx, event, Arc::new(Mutex::new(EventCascade::new())));
+    enqueue_app_event(cx, event, None, Arc::new(Mutex::new(EventCascade::new())));
 }
 
-fn enqueue_app_event(cx: &mut App, event: PluginEvent, cascade: Arc<Mutex<EventCascade>>) {
+fn enqueue_app_event(
+    cx: &mut App,
+    event: PluginEvent,
+    generation: Option<u64>,
+    cascade: Arc<Mutex<EventCascade>>,
+) {
     {
-        let mut queue = cx.global::<PluginRegistry>().event_queue.borrow_mut();
-        if queue.len() < 128 {
-            queue.push_back((event, cascade));
+        let mut inbox = cx.global::<PluginRegistry>().events.borrow_mut();
+        if inbox.items.len() < 128 {
+            inbox.items.push_back(QueuedEvent { event, generation, cascade });
         }
     }
     run_app_events(cx);
-}
-
-fn take_next_app_event(cx: &App) -> Option<(PluginEvent, Arc<Mutex<EventCascade>>)> {
-    let registry = cx.global::<PluginRegistry>();
-    if registry.event_pending.get() {
-        return None;
-    }
-    let entry = registry.event_queue.borrow_mut().pop_front()?;
-    registry.event_pending.set(true);
-    Some(entry)
 }
 
 fn app_event_needs_refresh(
@@ -4934,80 +4723,89 @@ fn app_event_needs_refresh(
 }
 
 fn run_app_events(cx: &mut App) {
-    let Some((event, cascade)) = take_next_app_event(cx) else { return };
-    let theme = current_theme_snapshot(cx);
-    let clipboard = clipboard_text_snapshot_for_event(cx, &event);
-    let work = {
+    loop {
         let registry = cx.global::<PluginRegistry>();
-        let mut budget = cascade.lock().unwrap_or_else(|error| error.into_inner());
-        registry.event_targets(&event).into_iter().filter_map(|id| {
-            let instance = registry.plugins.get(&id)?;
-            if !instance.enabled || matches!(instance.state, PluginLoadState::Failed { .. })
-                || !budget.try_deliver(&id, event.cascade_name()) {
-                return None;
-            }
-            Some((id, instance.generation, instance.runtime.clone()?))
-        }).collect::<Vec<_>>()
-    };
-    let input = plugin_event_to_abi(&event);
-    cx.spawn(async move |cx| {
-        let result = crate::tasks::runtime::blocking::run_io(move || {
-            work.into_iter().map(|(id, generation, runtime)| {
-                let mut runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
-                runtime.set_theme(theme);
-                if let Some(text) = &clipboard {
-                    runtime.set_clipboard_text(text.clone());
+        let mut inbox = registry.events.borrow_mut();
+        if inbox.pending {
+            return;
+        }
+        let Some(QueuedEvent { event, generation, cascade }) = inbox.items.pop_front() else {
+            return;
+        };
+        let work: Vec<_> = {
+            let mut budget = cascade.lock().unwrap_or_else(|error| error.into_inner());
+            registry.event_targets(&event).into_iter().filter_map(|id| {
+                let instance = registry.plugins.get(&id)?;
+                if !instance.enabled
+                    || generation.is_some_and(|generation| instance.generation != generation)
+                    || matches!(instance.state, PluginLoadState::Failed { .. })
+                    || !budget.try_deliver(&id, event.cascade_name())
+                {
+                    return None;
                 }
-                let result = runtime.handle_event(input.clone());
-                (id, generation, result, runtime.take_effects(), runtime.is_poisoned())
-            }).collect::<Vec<_>>()
-        }).await;
-        let _ = cx.update(|cx| {
-            let mut updates = result.unwrap_or_default();
-            let registry = cx.global::<PluginRegistry>();
-            updates.retain(|(id, generation, result, pending, poisoned)| {
-                if !registry.plugins.get(id).is_some_and(|instance| {
-                    instance.enabled && instance.generation == *generation
-                }) {
-                    return false;
-                }
-                let needs_refresh = app_event_needs_refresh(
-                    &event.kind,
-                    result.is_ok(),
-                    !pending.is_empty(),
-                    *poisoned,
-                );
-                if !needs_refresh {
-                    tracing::trace!(plugin_id = %id, "empty native event read completed without a UI change");
-                }
-                needs_refresh
-            });
-            if !updates.is_empty() {
-                let effects = cx.update_global(|registry: &mut PluginRegistry, _| {
-                    let mut effects = Vec::new();
-                    let mut targets = Vec::new();
-                    for (id, _, result, pending, poisoned) in updates {
-                        if let Err(error) = result {
-                            let text = format!("plugin event failed: {}", error.message);
-                            warn!(plugin_id = %id, error = %text, "plugin event failed");
+                Some((id, instance.generation, instance.runtime.clone()?))
+            }).collect()
+        };
+        if work.is_empty() {
+            continue;
+        }
+        inbox.pending = true;
+        drop(inbox);
+
+        let theme = current_theme_snapshot(cx);
+        let clipboard = clipboard_text_snapshot_for_event(cx, &event);
+        let input = plugin_event_to_abi(&event);
+        cx.spawn(async move |cx| {
+            let result = crate::tasks::runtime::blocking::run_io(move || {
+                work.into_iter().map(|(id, generation, runtime)| {
+                    let mut runtime = runtime.lock().unwrap_or_else(|error| error.into_inner());
+                    runtime.set_theme(theme);
+                    if let Some(text) = &clipboard {
+                        runtime.set_clipboard_text(text.clone());
+                    }
+                    let result = runtime.handle_event(input.clone());
+                    (id, generation, result, runtime.take_effects(), runtime.is_poisoned())
+                }).collect::<Vec<_>>()
+            }).await;
+            let _ = cx.update(|cx| {
+                let mut effects = Vec::new();
+                let mut targets = Vec::new();
+                for (id, generation, result, pending, poisoned) in result.unwrap_or_default() {
+                    if !cx.global::<PluginRegistry>().plugins.get(&id).is_some_and(|instance| {
+                        instance.enabled && instance.generation == generation
+                    }) {
+                        continue;
+                    }
+                    if !app_event_needs_refresh(&event.kind, result.is_ok(), !pending.is_empty(), poisoned) {
+                        continue;
+                    }
+                    if let Err(error) = result {
+                        let text = format!("plugin event failed: {}", error.message);
+                        warn!(plugin_id = %id, error = %text, "plugin event failed");
+                        cx.update_global(|registry: &mut PluginRegistry, _| {
                             registry.push_log(id.clone(), abi::LogLevel::Error, text.clone());
                             if poisoned {
                                 registry.mark_unhealthy(&id, text);
                             }
-                        }
-                        targets.push(id);
-                        effects.extend(pending);
+                        });
                     }
-                    registry.invalidate_render_cache_for_event(&event, &targets);
-                    effects
-                });
+                    targets.push(id);
+                    effects.extend(pending);
+                }
+                if !targets.is_empty() {
+                    cx.global::<PluginRegistry>().render_cache.borrow_mut().invalidate_event(&event, &targets);
+                    for id in &targets {
+                        notify_page_views(cx, id, event.page_id.as_deref());
+                    }
+                    notify_injection_view(cx);
+                }
                 apply_plugin_effects(cx, effects, &cascade);
-                cx.refresh_windows();
-            }
-            cx.global::<PluginRegistry>().event_pending.set(false);
-            run_app_events(cx);
-        });
-    }).detach();
+                cx.global::<PluginRegistry>().events.borrow_mut().pending = false;
+                run_app_events(cx);
+            });
+        }).detach();
+        return;
+    }
 }
 
 /// 应用一次插件调用产生的宿主效果。
@@ -5059,12 +4857,19 @@ fn apply_plugin_effects(
                 drop(budget);
                 enqueue_app_event(cx, PluginEvent {
                     plugin_id: None, page_id: None, kind: PluginEventKind::Global { name, payload },
-                }, cascade.clone());
+                }, None, cascade.clone());
             }
             abi::PluginEffect::Invalidate { plugin_id, target } => {
-                cx.update_global(|registry: &mut PluginRegistry, _cx| {
-                    registry.invalidate_from_plugin(&plugin_id, target);
-                });
+                let (page, injection_only) = match &target {
+                    abi::InvalidateTarget::All => (None, false),
+                    abi::InvalidateTarget::Page(page_id) => (Some(page_id.clone()), false),
+                    abi::InvalidateTarget::Injection(_) => (None, true),
+                };
+                cx.global::<PluginRegistry>().invalidate_from_plugin(&plugin_id, target);
+                if !injection_only {
+                    notify_page_views(cx, &plugin_id, page.as_deref());
+                }
+                notify_injection_view(cx);
             }
             abi::PluginEffect::Log {
                 plugin_id,
@@ -5107,18 +4912,14 @@ fn apply_plugin_effects(
                 key,
                 value,
             } => {
-                if let Some((manifest, storage_dir)) = plugin_persistence_target(cx, &plugin_id) {
+                if let Some(storage_dir) = plugin_storage_target(cx, &plugin_id) {
                     let _ = schedule_plugin_persistence(PluginPersistenceOp::StorageSet {
-                        plugin_id,
-                        storage_dir,
-                        key,
-                        value,
+                        plugin_id, storage_dir, key, value,
                     });
-                    let _ = manifest;
                 }
             }
             abi::PluginEffect::DeleteStorage { plugin_id, key } => {
-                if let Some((_manifest, storage_dir)) = plugin_persistence_target(cx, &plugin_id) {
+                if let Some(storage_dir) = plugin_storage_target(cx, &plugin_id) {
                     let _ = schedule_plugin_persistence(PluginPersistenceOp::StorageDelete {
                         plugin_id,
                         storage_dir,
@@ -5127,7 +4928,7 @@ fn apply_plugin_effects(
                 }
             }
             abi::PluginEffect::PersistConfig { plugin_id, text } => {
-                if let Some((manifest, _storage_dir)) = plugin_persistence_target(cx, &plugin_id) {
+                if let Some(manifest) = plugin_manifest_snapshot(cx, &plugin_id) {
                     let _ = schedule_plugin_persistence(PluginPersistenceOp::Config {
                         plugin_id,
                         manifest,
@@ -5139,12 +4940,9 @@ fn apply_plugin_effects(
     }
 }
 
-/// 查找插件持久化所需的清单与存储目录；未知插件返回 `None`。
-fn plugin_persistence_target(cx: &mut App, plugin_id: &str) -> Option<(PluginManifest, PathBuf)> {
-    cx.update_global(|registry: &mut PluginRegistry, _cx| {
-        let manifest = registry.plugins.get(plugin_id)?.manifest.clone();
-        Some((manifest, registry.plugin_storage_dir(plugin_id)))
-    })
+fn plugin_storage_target(cx: &App, plugin_id: &str) -> Option<PathBuf> {
+    let registry = cx.global::<PluginRegistry>();
+    registry.plugins.contains_key(plugin_id).then(|| registry.plugin_storage_dir(plugin_id))
 }
 
 /// 应用插件打开窗口效果；失败时回退到插件提示，避免静默失败。
@@ -5330,21 +5128,120 @@ mod tests {
         let key = |id: &str| PageRenderCacheKey {
             plugin_id: id.into(), page_id: "main".into(),
         };
-        let tree = Arc::new(ViewTree { root: 0, nodes: vec![abi::ViewNode::Separator] });
-        let active = tree.clone();
-        cache.insert_page(key("active"), tree);
-        cache.insert_page(key("cold"), Arc::new(ViewTree {
-            root: 0, nodes: vec![abi::ViewNode::Separator],
-        }));
-        for entry in cache.pages.values() {
+        let view = || view_tree_from_abi(ViewTree { root: 0, nodes: vec![abi::ViewNode::Separator] }).unwrap();
+        let live = view();
+        let active = live.tree.clone();
+        cache.insert_page(key("active"), live);
+        cache.insert_page(key("cold"), view());
+        for entry in cache.pages.entries.values() {
             entry.last_used.set(Instant::now() - VIEW_CACHE_HOT_AGE - Duration::from_secs(1));
         }
         cache.trim_cold(0);
-        assert!(cache.pages.contains_key(&key("active")));
-        assert!(!cache.pages.contains_key(&key("cold")));
+        assert!(cache.pages.entries.contains_key(&key("active")));
+        assert!(!cache.pages.entries.contains_key(&key("cold")));
         drop(active);
         cache.trim_cold(0);
-        assert!(cache.pages.is_empty());
+        assert!(cache.pages.entries.is_empty());
+    }
+
+    #[test]
+    fn view_cache_precisely_accounts_for_replacement_and_scoped_invalidation() {
+        let mut cache = RenderCache::default();
+        let key = |id: &str, page: &str| PageRenderCacheKey { plugin_id: id.into(), page_id: page.into() };
+        let tree = || view_tree_from_abi(ViewTree { root: 0, nodes: vec![abi::ViewNode::Separator] }).unwrap();
+        let bytes = tree().retained_bytes;
+        cache.insert_page(key("a", "main"), tree());
+        cache.insert_page(key("a", "main"), tree());
+        cache.insert_page(key("a", "second"), tree());
+        cache.insert_page(key("b", "main"), tree());
+        let injections = InjectionRenderCacheKey { slot: InjectionSlot::PageBody, page: None };
+        cache.insert_injections(injections.clone(), vec![
+            RenderedInjection::new("a".into(), tree(), None),
+            RenderedInjection::new("b".into(), tree(), None),
+        ]);
+        cache.pending_pages.insert(key("a", "main"), 1);
+        cache.pending_pages.insert(key("a", "second"), 2);
+        cache.page_errors.insert(key("a", "main"), Arc::from("failed"));
+        assert_eq!(cache.pages.retained_bytes + cache.injections.retained_bytes, 5 * bytes);
+
+        cache.invalidate_plugin_page("a", "main");
+        assert_eq!(cache.pages.retained_bytes, 2 * bytes);
+        assert_eq!(cache.injections.retained_bytes, bytes);
+        assert_eq!(cache.injections.entries[&injections].value[0].plugin_id, "b");
+        assert!(!cache.page_errors.contains_key(&key("a", "main")));
+        assert!(!cache.pending_pages.contains_key(&key("a", "main")));
+        assert_eq!(cache.pending_pages.get(&key("a", "second")), Some(&2));
+        cache.invalidate_page("b", None);
+        assert_eq!(cache.pages.retained_bytes, bytes);
+        assert_eq!(cache.injections.retained_bytes, 0);
+    }
+
+    #[test]
+    fn retired_resource_read_cannot_replace_new_package_bytes() {
+        let cache = PluginResourceCache::default();
+        let key = ResourceCacheKey { plugin_id: "abc".into(), path: "names.txt".into() };
+        cache.entries.lock().unwrap().entry(key.clone()).or_default().loading = Some(1);
+        cache.drop_plugin("abc");
+        cache.refresh.publish((key.clone(), 1), Ok(b"old".to_vec()));
+        assert!(cache.drain_finished().is_empty());
+        assert!(!cache.entries.lock().unwrap().contains_key(&key));
+
+        cache.entries.lock().unwrap().entry(key.clone()).or_default().loading = Some(2);
+        cache.refresh.publish((key.clone(), 1), Ok(b"old".to_vec()));
+        cache.refresh.publish((key.clone(), 2), Ok(b"new".to_vec()));
+        cache.drain_finished();
+        assert_eq!(cache.entries.lock().unwrap()[&key].bytes.as_deref(), Some(b"new".as_slice()));
+    }
+
+    #[test]
+    fn invalidating_an_injection_removes_only_the_affected_aggregate() {
+        let mut cache = RenderCache::default();
+        let key = |page| InjectionRenderCacheKey { slot: InjectionSlot::PageHeader, page };
+        let tree = || view_tree_from_abi(ViewTree { root: 0, nodes: vec![abi::ViewNode::Separator] }).unwrap();
+        cache.insert_injections(key(Some("a".into())), vec![
+            RenderedInjection::new("one".into(), tree(), None),
+            RenderedInjection::new("two".into(), tree(), None),
+        ]);
+        cache.insert_injections(key(None), vec![RenderedInjection::new("two".into(), tree(), None)]);
+        cache.pending_injections.insert(key(Some("b".into())), 1);
+        cache.invalidate_injection(InjectionSlot::PageHeader, Some("a"));
+        assert!(!cache.injections.entries.contains_key(&key(Some("a".into()))));
+        assert!(cache.injections.entries.contains_key(&key(None)));
+        assert_eq!(cache.injections.retained_bytes, tree().retained_bytes);
+        assert_eq!(cache.pending_injections.get(&key(Some("b".into()))), Some(&1));
+    }
+
+    #[gpui::test]
+    fn page_signals_are_shared_and_scoped_to_their_mounted_pages(cx: &mut gpui::TestAppContext) {
+        struct View(&'static str, &'static str);
+
+        impl gpui::Render for View {
+            fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+                track_page(window, cx, self.0, self.1);
+                gpui::div()
+            }
+        }
+
+        let files = tempfile::tempdir().unwrap();
+        let dir = files.path();
+        cx.update(|cx| cx.set_global(PluginRegistry::new(dir.join("plugins"), dir.join("cache"), dir.join("packages"))));
+        for (plugin, page) in [("one", "a"), ("one", "b"), ("two", "a"), ("one", "a")] {
+            let (_, window) = cx.add_window_view(move |_, _| View(plugin, page));
+            window.simulate_resize(gpui::size(gpui::px(640.), gpui::px(420.)));
+        }
+        cx.update(|cx| {
+            let registry = cx.global::<PluginRegistry>();
+            let first = page_view_ids(registry, "one", Some("a"));
+            let second = page_view_ids(registry, "one", Some("b"));
+            let third = page_view_ids(registry, "two", Some("a"));
+            assert_eq!(first.len(), 1);
+            assert_eq!(second.len(), 1);
+            assert_eq!(third.len(), 1);
+            assert_ne!(first[0], second[0]);
+            assert_ne!(first[0], third[0]);
+            assert_eq!(page_view_ids(registry, "one", None).len(), 2);
+            assert!(page_view_ids(registry, "missing", None).is_empty());
+        });
     }
 
     #[test]

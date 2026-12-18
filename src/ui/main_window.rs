@@ -974,6 +974,7 @@ impl MainWindowView {
                 cx,
                 |_, _| None::<Arc<bmcbl_plugin_runtime::ViewTree>>,
             );
+            crate::plugins::runtime::track_page(window, cx, &modal.plugin_id, &modal.page_id);
             let registry = cx.global::<crate::plugins::runtime::PluginRegistry>();
             let error = registry.cached_page_error(&modal.plugin_id, &modal.page_id);
             let tree = if error.is_some() {
