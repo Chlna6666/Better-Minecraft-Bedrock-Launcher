@@ -607,6 +607,7 @@ impl Platform for WindowsPlatform {
         ) {
             log::error!("failed to start GPUI Windows DWM frame pacing: {error}");
         }
+        let _desktop_visibility = crate::window::DesktopVisibilityListener::install();
         if let Err(error) = event_loop.run_app(&mut application) {
             log::error!("Windows native event loop failed: {error}");
         }

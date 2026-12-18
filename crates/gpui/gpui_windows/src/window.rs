@@ -27,7 +27,8 @@ use windows::{
         Graphics::{
             Dwm::{
                 DWM_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW,
-                DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
+                DWMSBT_TRANSIENTWINDOW, DWMWA_CLOAKED, DWMWA_SYSTEMBACKDROP_TYPE,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
                 DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DwmExtendFrameIntoClientArea,
                 DwmGetWindowAttribute, DwmSetWindowAttribute,
             },
@@ -38,11 +39,14 @@ use windows::{
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
             Controls::*,
             HiDpi::GetDpiForWindow,
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                GetClientRect, HICON, ICON_BIG, ICON_SMALL, IDCANCEL, IDOK, IMAGE_ICON, IsIconic,
+                EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, GetClientRect, HICON, ICON_BIG,
+                ICON_SMALL, IDCANCEL, IDOK, IMAGE_ICON, IsIconic, OBJID_WINDOW,
+                WINEVENT_OUTOFCONTEXT,
                 IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTSIZE, LR_SHARED, LoadImageW,
                 PostQuitMessage, SW_RESTORE, SendMessageW, SetForegroundWindow, SetTimer,
                 ShowWindow, USER_TIMER_MINIMUM, WM_CAPTURECHANGED, WM_ENDSESSION, WM_ENTERSIZEMOVE,
@@ -261,6 +265,7 @@ thread_local! {
     // make one expensive Resize monopolize the front of every dispatch burst.
     static MODAL_WINDOW_DISPATCH_CURSOR: Cell<usize> = const { Cell::new(0) };
     static WINDOWS_WITH_SIZE_MOVE_TIMER: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
+    static OBSERVING_DESKTOP_VISIBILITY: Cell<bool> = const { Cell::new(false) };
     static WINDOWS_BY_HWND: RefCell<HashMap<isize, Weak<WindowsWindowInner>>> =
         RefCell::new(HashMap::new());
 }
@@ -291,6 +296,88 @@ fn native_window(hwnd: HWND) -> Option<WindowsWindow> {
         }
         window
     })
+}
+
+/// Virtual desktops can cloak an already-visible HWND without WM_SIZE or focus.
+pub(crate) struct DesktopVisibilityListener(HWINEVENTHOOK);
+
+impl DesktopVisibilityListener {
+    pub(crate) fn install() -> Option<Self> {
+        // SAFETY: The callback lives for the process and runs on this event-loop
+        // thread. Limit delivery to this process; no hook DLL is injected.
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_CLOAKED,
+                EVENT_OBJECT_UNCLOAKED,
+                None,
+                Some(report_desktop_visibility),
+                std::process::id(),
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if hook.is_invalid() {
+            log::warn!("could not subscribe to Windows desktop visibility events");
+            None
+        } else {
+            OBSERVING_DESKTOP_VISIBILITY.set(true);
+            Some(Self(hook))
+        }
+    }
+}
+
+impl Drop for DesktopVisibilityListener {
+    fn drop(&mut self) {
+        // SAFETY: The event loop owns the listener and drops it on the same thread.
+        let _ = unsafe { UnhookWinEvent(self.0) };
+        OBSERVING_DESKTOP_VISIBILITY.set(false);
+    }
+}
+
+unsafe extern "system" fn report_desktop_visibility(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if hwnd.is_invalid() || object != OBJID_WINDOW.0 || child != 0 {
+        return;
+    }
+    // Only known GPUI windows are eligible. Leave the registry borrow and the
+    // accessibility callback before querying DWM, touching the GPU, or running UI code.
+    let window = WINDOWS_BY_HWND
+        .try_with(|registry| {
+            let windows = registry.try_borrow().ok()?;
+            windows.get(&(hwnd.0 as isize)).and_then(Weak::upgrade)
+        })
+        .ok()
+        .flatten();
+    if let Some(window) = window {
+        WindowsWindow(window).schedule_visibility_report(true);
+    }
+}
+
+fn dwm_cloaked(hwnd: HWND) -> Option<bool> {
+    // Without the listener, retain the existing Win32 path rather than cache
+    // a cloaked state that we may never receive a notification to clear.
+    if !OBSERVING_DESKTOP_VISIBILITY.get() {
+        return None;
+    }
+    let mut flags = 0_u32;
+    // SAFETY: DWMWA_CLOAKED writes one DWORD to this initialized out-buffer.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut flags).cast(),
+            std::mem::size_of_val(&flags) as u32,
+        )
+    }
+    .ok()
+    .map(|()| flags != 0)
 }
 
 /// Retire visibility before application callbacks and GPU resource destruction.
@@ -591,7 +678,7 @@ unsafe extern "system" fn size_move_loop_subclass_proc(
                     // This does not run GPUI layout on the WM_SIZE stack.
                     window.0.vsync_scheduler.wake_modal_ui_tasks();
                 }
-                window.schedule_visibility_report();
+                window.schedule_visibility_report(false);
             }
             return result;
         }
@@ -986,6 +1073,7 @@ impl WindowsWindow {
     fn current_visibility(&self) -> WindowVisibility {
         let is_visible = self.native_hwnd().is_some_and(|hwnd| unsafe {
             IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+                && !self.0.dwm_cloaked.get()
         });
         if is_visible {
             WindowVisibility::Visible
@@ -1005,15 +1093,19 @@ impl WindowsWindow {
         }
     }
 
-    fn schedule_visibility_report(&self) {
+    fn schedule_visibility_report(&self, desktop_event: bool) {
         // WM_WINDOWPOSCHANGED/WM_SIZE can run hundreds of times during a drag.
         // Visibility normally stays constant; avoid queueing hundreds of tasks
         // in front of the UI resize callback on the same foreground executor.
-        if self.0.state.try_borrow().is_ok_and(|state| {
-            state.last_visibility.get().is_none()
-                || state.last_visibility.get() == Some(self.current_visibility())
-        }) || self.0.visibility_report_scheduled.replace(true)
+        if !desktop_event
+            && self.0.state.try_borrow().is_ok_and(|state| {
+                state.last_visibility.get().is_none()
+                    || state.last_visibility.get() == Some(self.current_visibility())
+            })
         {
+            return;
+        }
+        if self.0.visibility_report_scheduled.replace(true) {
             return;
         }
         let window = Rc::downgrade(&self.0);
@@ -1025,6 +1117,11 @@ impl WindowsWindow {
                 };
                 let window = WindowsWindow(window);
                 window.0.visibility_report_scheduled.set(false);
+                // Cloak/uncloak can both arrive before this task runs. Ask DWM for
+                // the latest state here, not on every frame or for each duplicate event.
+                if let Some(cloaked) = window.native_hwnd().and_then(dwm_cloaked) {
+                    window.0.dwm_cloaked.set(cloaked);
+                }
                 let visibility = window.current_visibility();
                 let mut state = window.0.state.borrow_mut();
                 if state.last_visibility.get() == Some(visibility) {
@@ -1534,6 +1631,7 @@ pub(crate) struct WindowsWindowInner {
     last_native_vsync_frame_at: Cell<Option<Instant>>,
     last_unpaced_frame_at: Cell<Option<Instant>>,
     visibility_report_scheduled: Cell<bool>,
+    dwm_cloaked: Cell<bool>,
     size_move_active: Cell<bool>,
     size_move_has_resized: Cell<bool>,
     pending_live_resize_active: Cell<Option<bool>>,
@@ -1982,6 +2080,7 @@ impl WindowsWindow {
             last_native_vsync_frame_at: Cell::new(None),
             last_unpaced_frame_at: Cell::new(None),
             visibility_report_scheduled: Cell::new(false),
+            dwm_cloaked: Cell::new(hwnd.and_then(dwm_cloaked).unwrap_or(false)),
             size_move_active: Cell::new(false),
             size_move_has_resized: Cell::new(false),
             pending_live_resize_active: Cell::new(None),
