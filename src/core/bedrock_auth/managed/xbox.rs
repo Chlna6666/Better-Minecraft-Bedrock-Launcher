@@ -13,7 +13,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const DEVICE_AUTH_ENDPOINT: &str = "https://device.auth.xboxlive.com/device/authenticate";
 const USER_AUTH_ENDPOINT: &str = "https://user.auth.xboxlive.com/user/authenticate";
 const XSTS_ENDPOINT: &str = "https://xsts.auth.xboxlive.com/xsts/authorize";
+#[cfg(target_os = "windows")]
+const TITLE_AUTH_ENDPOINT: &str = "https://title.auth.xboxlive.com/title/authenticate";
 const SISU_ENDPOINT: &str = "https://sisu.xboxlive.com/authorize";
+#[cfg(target_os = "windows")]
+const SISU_APP_ID: &str = super::msa::CLIENT_ID;
+#[cfg(not(target_os = "windows"))]
+const SISU_APP_ID: &str = "0000000048183522";
 const PROFILE_ENDPOINT: &str = "https://profile.xboxlive.com/users/batch/profile/settings";
 const PROFILE_RELYING_PARTY: &str = "http://xboxlive.com";
 const PLAYFAB_RELYING_PARTY: &str = "https://b980a380.minecraft.playfabapi.com/";
@@ -29,6 +35,7 @@ pub(super) struct XboxPreauth {
     device: Token,
     user: Token,
     profile_token: TokenWithClaims,
+    title_xsts: Option<TokenWithClaims>,
     achievements: Option<TokenWithClaims>,
     playfab: TokenWithClaims,
     multiplayer: TokenWithClaims,
@@ -97,6 +104,9 @@ struct SisuResponse {
 struct DisplayClaims {
     #[serde(default)]
     xui: Vec<HashMap<String, Value>>,
+    #[cfg(target_os = "windows")]
+    #[serde(default)]
+    xti: HashMap<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -150,19 +160,34 @@ pub(super) async fn authenticate(
     .await?;
     let user = token_from_response(user_response)?;
 
-    let achievements = xsts(
-        client,
-        &identity.signing_key,
-        &user,
-        PROFILE_RELYING_PARTY,
-        "xsts-achievements",
-    )
-    .await
-    .map_err(|error| {
-        tracing::warn!(%error, "optional Xbox achievements token was unavailable");
-        error
-    })
-    .ok();
+    #[cfg(target_os = "windows")]
+    let title_xsts =
+        match acquire_title_scoped_xsts(client, &identity.signing_key, &proof_key, &user).await {
+            Ok(token) => Some(token),
+            Err(error) => {
+                tracing::warn!(%error, "Minecraft XSTS 获取失败，回退到 Xbox 档案令牌");
+                None
+            }
+        };
+    #[cfg(not(target_os = "windows"))]
+    let title_xsts = None;
+    let achievements = if title_xsts.is_none() {
+        xsts(
+            client,
+            &identity.signing_key,
+            &user,
+            None,
+            "xsts-achievements",
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "optional Xbox achievements token was unavailable");
+            error
+        })
+        .ok()
+    } else {
+        None
+    };
 
     let playfab = sisu(
         client,
@@ -221,6 +246,7 @@ pub(super) async fn authenticate(
         device,
         user,
         profile_token,
+        title_xsts,
         achievements,
         playfab,
         multiplayer,
@@ -264,7 +290,8 @@ pub(super) async fn authenticate_profile(
     msa_access_token: &SecretString,
 ) -> Result<XboxProfile, AuthError> {
     let (identity, proof_key, device) = device_context(client).await?;
-    let (profile, _) = profile_context(client, &identity, &proof_key, &device, msa_access_token).await?;
+    let (profile, _) =
+        profile_context(client, &identity, &proof_key, &device, msa_access_token).await?;
     Ok(profile)
 }
 
@@ -397,25 +424,103 @@ fn proof_key(signing_key: &SigningKey) -> Result<Value, AuthError> {
     }))
 }
 
+#[cfg(target_os = "windows")]
+async fn acquire_title_scoped_xsts(
+    client: &reqwest::Client,
+    signing_key: &SigningKey,
+    proof_key: &Value,
+    user: &Token,
+) -> Result<TokenWithClaims, AuthError> {
+    const MINECRAFT_TITLE_ID: u64 = 896928775;
+    let device_ticket = super::device_ticket::acquire_device_rps_ticket(client).await?;
+    let rps_device_response: TokenResponse = post_signed_json(
+        client,
+        signing_key,
+        DEVICE_AUTH_ENDPOINT,
+        "",
+        &json!({
+            "RelyingParty": "http://auth.xboxlive.com",
+            "TokenType": "JWT",
+            "Properties": {
+                "AuthMethod": "RPS",
+                "RpsTicket": device_ticket,
+                "SiteName": "user.auth.xboxlive.com",
+                "Version": "10.0.22631",
+                "ProofKey": proof_key,
+            }
+        }),
+        "device-auth-rps",
+    )
+    .await?;
+    let rps_device = token_from_response(rps_device_response)?;
+
+    let title_response: TokenResponse = post_signed_json(
+        client,
+        signing_key,
+        TITLE_AUTH_ENDPOINT,
+        "",
+        &json!({
+            "RelyingParty": "http://auth.xboxlive.com",
+            "TokenType": "JWT",
+            "Properties": {
+                "DeviceToken": rps_device.value.expose_secret(),
+                "ProofKey": proof_key,
+                "TitleId": MINECRAFT_TITLE_ID,
+            }
+        }),
+        "title-auth",
+    )
+    .await?;
+    let title_id = title_response
+        .display_claims
+        .xti
+        .get("tid")
+        .and_then(|id| id.as_u64().or_else(|| id.as_str()?.parse().ok()));
+    if title_id != Some(MINECRAFT_TITLE_ID) {
+        return Err(AuthError::InvalidResponse(
+            "Xbox TitleToken 不属于 Minecraft title",
+        ));
+    }
+    let title = token_from_response(title_response)?;
+    let token = xsts(
+        client,
+        signing_key,
+        user,
+        Some((&rps_device, &title)),
+        "xsts-title-profile",
+    )
+    .await?;
+    if token.claims.user_hash.is_none() {
+        return Err(AuthError::InvalidResponse("Xbox XSTS 缺少用户哈希"));
+    }
+    expiry_epoch(&token.token.not_after)?;
+    Ok(token)
+}
+
 async fn xsts(
     client: &reqwest::Client,
     signing_key: &SigningKey,
     user: &Token,
-    relying_party: &str,
+    device_title: Option<(&Token, &Token)>,
     stage: &'static str,
 ) -> Result<TokenWithClaims, AuthError> {
+    let mut properties = json!({
+        "SandboxId": "RETAIL",
+        "UserTokens": [user.value.expose_secret()],
+    });
+    if let Some((device, title)) = device_title {
+        properties["DeviceToken"] = Value::String(device.value.expose_secret().to_string());
+        properties["TitleToken"] = Value::String(title.value.expose_secret().to_string());
+    }
     let response: TokenResponse = post_signed_json(
         client,
         signing_key,
         XSTS_ENDPOINT,
         "",
         &json!({
-            "RelyingParty": relying_party,
+            "RelyingParty": PROFILE_RELYING_PARTY,
             "TokenType": "JWT",
-            "Properties": {
-                "SandboxId": "RETAIL",
-                "UserTokens": [user.value.expose_secret()],
-            }
+            "Properties": properties,
         }),
         stage,
     )
@@ -439,7 +544,7 @@ async fn sisu(
         "",
         &json!({
             "AccessToken": format!("t={}", msa_access_token.expose_secret()),
-            "AppId": "0000000048183522",
+            "AppId": SISU_APP_ID,
             "deviceToken": device.value.expose_secret(),
             "Sandbox": "RETAIL",
             "UseModernGamertag": true,
@@ -736,6 +841,7 @@ fn bcrypt_private_blob(signing_key: &SigningKey) -> Result<Vec<u8>, AuthError> {
 impl XboxPreauth {
     pub(super) fn winegdk_json(&self) -> Result<Vec<u8>, AuthError> {
         let claims = &self.profile_token.claims;
+        let xbl = self.title_xsts.as_ref().unwrap_or(&self.profile_token);
         let mut value = json!({
             "device_id": self.device_id,
             "ecc_private_blob_b64": base64::engine::general_purpose::STANDARD
@@ -745,13 +851,13 @@ impl XboxPreauth {
             "user_token": self.user.value.expose_secret(),
             "user_token_expiry": self.user.not_after,
             "user_token_expiry_epoch": expiry_epoch(&self.user.not_after)?,
-            "xbl_token": self.profile_token.token.value.expose_secret(),
-            "xbl_token_expiry": self.profile_token.token.not_after,
-            "xbl_token_expiry_epoch": expiry_epoch(&self.profile_token.token.not_after)?,
+            "xbl_token": xbl.token.value.expose_secret(),
+            "xbl_token_expiry": xbl.token.not_after,
+            "xbl_token_expiry_epoch": expiry_epoch(&xbl.token.not_after)?,
             "xbl_xuid": claims.xuid,
             "xbl_gamertag": claims.gamertag,
             "xbl_age_group": claims.age_group,
-            "xbl_uhs": claims.user_hash,
+            "xbl_uhs": xbl.claims.user_hash,
             "xbl_modern_gamertag": claims.modern_gamertag,
             "xbl_modern_gamertag_suffix": claims.modern_gamertag_suffix,
             "xbl_unique_modern_gamertag": claims.unique_modern_gamertag,
@@ -776,7 +882,7 @@ impl XboxPreauth {
                 .map_err(|_| AuthError::Protocol("系统时间早于 Unix epoch".to_string()))?
                 .as_secs(),
         });
-        if let Some(achievements) = &self.achievements {
+        if let Some(achievements) = self.title_xsts.as_ref().or(self.achievements.as_ref()) {
             value["achievements_token"] =
                 Value::String(achievements.token.value.expose_secret().to_string());
             value["achievements_uhs"] =
