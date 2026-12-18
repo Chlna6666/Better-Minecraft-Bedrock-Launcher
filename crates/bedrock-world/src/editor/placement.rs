@@ -9,7 +9,7 @@ use crate::{
 use std::collections::{BTreeSet, HashSet};
 
 /// One block position relative to a placement origin, with positive Z pointing south.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockOffset {
     /// Eastward displacement in blocks.
     pub x: i32,
@@ -49,8 +49,20 @@ impl BlockPlacementPlan {
                 "block placement is empty".to_string(),
             ));
         }
-        let mut seen = BTreeSet::new();
-        if blocks.iter().any(|block| !seen.insert(block.offset)) {
+        // The usual image/relief and voxel plans already traverse disjoint
+        // coordinates in one of these orders. Unordered callers still get full validation.
+        let sorted = |key: fn(BlockOffset) -> (i32, i32, i32)| {
+            blocks
+                .windows(2)
+                .all(|w| key(w[0].offset) < key(w[1].offset))
+        };
+        if !sorted(|p| (p.z, p.x, p.y))
+            && !sorted(|p| (p.z, p.y, p.x))
+            && blocks.iter().any({
+                let mut seen = HashSet::with_capacity(blocks.len());
+                move |block| !seen.insert(block.offset)
+            })
+        {
             return Err(BedrockWorldError::Validation(
                 "block placement contains duplicate positions".to_string(),
             ));

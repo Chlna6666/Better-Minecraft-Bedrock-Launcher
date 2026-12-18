@@ -534,11 +534,16 @@ impl Biome3d {
     ///
     /// Returns validation errors if height map or biome storage data is invalid.
     pub fn encode(&self) -> WorldResult<Vec<u8>> {
-        Self::new(self.height_map.clone(), self.storages.clone())?;
-        let mut bytes = HeightMap2d {
-            values: self.height_map.clone(),
+        if self.height_map.len() != 256 {
+            return Err(BedrockWorldError::Validation(format!(
+                "height map must contain 256 values, got {}",
+                self.height_map.len()
+            )));
         }
-        .to_bytes();
+        let mut bytes = Vec::with_capacity(512 + self.storages.len() * 5);
+        for height in &self.height_map {
+            bytes.extend_from_slice(&height.to_le_bytes());
+        }
         for storage in &self.storages {
             bytes.extend_from_slice(&encode_biome_storage(storage)?);
         }
