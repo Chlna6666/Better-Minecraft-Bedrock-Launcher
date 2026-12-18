@@ -207,6 +207,81 @@ pub(super) fn delete_legacy_refresh_token() -> Result<(), String> {
     }
 }
 
+// Keep the existing keyring names. A digest detects interrupted or interleaved chunk writes.
+#[cfg(target_os = "windows")]
+pub(super) fn load_chunked_secret(prefix: &str) -> Result<Option<String>, String> {
+    use sha2::{Digest, Sha256};
+    let manifest = match entry(&format!("{prefix}:count"))?.get_password() {
+        Ok(value) => value,
+        Err(KeyringError::NoEntry) => return Ok(None),
+        Err(error) => return Err(format!("无法读取 {prefix} 分块计数：{error}")),
+    };
+    let (count, digest) = manifest.split_once(':').unwrap_or((&manifest, ""));
+    let Ok(count @ 1..=256) = count.parse::<usize>() else {
+        return Ok(None);
+    };
+    let mut value = String::new();
+    for index in 0..count {
+        match entry(&format!("{prefix}:{index}"))?.get_password() {
+            Ok(chunk) => value.push_str(&chunk),
+            Err(KeyringError::NoEntry) => return Ok(None),
+            Err(error) => return Err(format!("无法读取 {prefix} 分块：{error}")),
+        }
+    }
+    if !digest.is_empty() && hex::encode(Sha256::digest(value.as_bytes())) != digest {
+        return Ok(None);
+    }
+    Ok(Some(value))
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn store_chunked_secret(prefix: &str, value: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    // Windows Credential Manager stores passwords as UTF-16.
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut units = 0;
+    for (i, c) in value.char_indices() {
+        if units + c.len_utf16() > 1000 {
+            chunks.push(&value[start..i]);
+            start = i;
+            units = 0;
+        }
+        units += c.len_utf16();
+    }
+    chunks.push(&value[start..]);
+    if value.is_empty() || chunks.len() > 256 {
+        return Err(format!("{prefix} 凭证长度无效"));
+    }
+    let manifest = entry(&format!("{prefix}:count"))?;
+    let old_count = match manifest.get_password() {
+        Ok(s) => s
+            .split(':')
+            .next()
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(256),
+        Err(KeyringError::NoEntry) => 0,
+        Err(error) => return Err(format!("无法读取 {prefix} 分块计数：{error}")),
+    };
+    // Invalidate legacy count-only records before overwriting their first chunk.
+    manifest
+        .set_password("0")
+        .map_err(|e| format!("无法更新 {prefix} 分块计数：{e}"))?;
+    for (index, chunk) in chunks.iter().enumerate() {
+        entry(&format!("{prefix}:{index}"))?
+            .set_password(chunk)
+            .map_err(|error| format!("无法保存 {prefix} 分块：{error}"))?;
+    }
+    for index in chunks.len()..old_count {
+        let _ = entry(&format!("{prefix}:{index}"))?.delete_credential();
+    }
+    let digest = hex::encode(Sha256::digest(value.as_bytes()));
+    manifest
+        .set_password(&format!("{}:{digest}", chunks.len()))
+        .map_err(|error| format!("无法保存 {prefix} 分块计数：{error}"))
+}
+
 pub(super) fn load_device_private_key() -> Result<Option<SecretSlice<u8>>, String> {
     match entry(DEVICE_PRIVATE_KEY)?.get_secret() {
         Ok(secret) if secret.is_empty() => Ok(None),

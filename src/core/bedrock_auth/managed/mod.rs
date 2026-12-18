@@ -1,4 +1,6 @@
 #[cfg(target_os = "windows")]
+mod device_ticket;
+#[cfg(target_os = "windows")]
 mod gdk_bridge;
 mod msa;
 mod secret_store;
