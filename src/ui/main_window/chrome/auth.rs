@@ -14,6 +14,7 @@ use std::time::Instant;
 mod accounts;
 mod actions;
 mod login;
+mod portrait;
 
 use actions::{Action, button};
 
@@ -221,32 +222,14 @@ fn icon(path: &'static str, color: Hsla, size: f32) -> Svg {
 }
 
 fn avatar(profile: Option<&XboxProfile>, color: Hsla, size: f32) -> AnyElement {
-    let frame = div()
-        .size(px(size))
-        .flex_shrink_0()
-        .rounded(if size <= 27. { px(size / 2.) } else { px(7.) })
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .justify_center();
-    let fallback = frame.relative().bg(color.opacity(0.08)).child(icon(
-        lucide_gpui::icon!(user_round),
+    portrait::Portrait {
+        path: profile
+            .and_then(|profile| profile.avatar_url.as_deref())
+            .map(Into::into),
         color,
-        size * 0.6,
-    ));
-    if let Some(url) = profile.and_then(|profile| profile.avatar_url.as_ref()) {
-        fallback
-            .child(
-                img(std::path::PathBuf::from(url))
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .object_fit(ObjectFit::Cover),
-            )
-            .into_any_element()
-    } else {
-        fallback.into_any_element()
+        size: px(size),
     }
+    .into_any_element()
 }
 
 // Prefer the configured active XUID over a profile left in a transient auth snapshot.
