@@ -127,155 +127,164 @@ pub fn plan_flat_image_tracked(
     if candidates.is_empty() {
         return Err(validation("no approved block colors were supplied"));
     }
-    let candidate_rgb = candidates
+    let candidate_rgb: Vec<_> = candidates
         .iter()
         .map(|candidate| composite_over_background(&candidate.top_color, options.background))
-        .collect::<Vec<_>>();
-    let candidate_lab = candidate_rgb.iter().copied().map(oklab).collect::<Vec<_>>();
-    let allowed_all = vec![true; candidates.len()];
-    let allowed_opaque = candidates
-        .iter()
-        .map(|candidate| !is_glass_candidate(candidate))
-        .collect::<Vec<_>>();
-    let palette_all = LabPalette::new(&candidate_lab, &allowed_all);
-    let palette_opaque = LabPalette::new(&candidate_lab, &allowed_opaque);
-    if options.dithering == Dithering::None {
-        // Every pixel is independent without error diffusion. Split by rows so
-        // the per-pixel OKLab search uses all cores; the flattened order still
-        // matches the serial scan.
-        let rows = rgba
-            .par_chunks_exact(width as usize * 4)
-            .enumerate()
-            .map(|(row, row_bytes)| -> Result<Vec<PlacementBlock>> {
-                if cancel.is_cancelled() {
-                    return Err(validation("flat image conversion cancelled"));
-                }
-                let mut blocks = Vec::new();
-                for column in 0..width as usize {
-                    let pixel = &row_bytes[column * 4..column * 4 + 4];
-                    let alpha = pixel[3];
-                    if alpha < options.alpha_threshold {
-                        if let Some(state) = options.transparent_fill {
-                            blocks.push(PlacementBlock {
-                                offset: BlockOffset {
-                                    x: column as i32,
-                                    y: 0,
-                                    z: row as i32,
-                                },
-                                state: state.clone(),
-                            });
-                        }
-                        continue;
-                    }
-                    let color = composite_over_background(pixel, options.background);
-                    let target = oklab(color);
-                    let palette = if pixel[3] > 0 && pixel[3] < u8::MAX {
-                        &palette_all
-                    } else {
-                        &palette_opaque
-                    };
-                    let best = palette.nearest(target);
-                    blocks.push(PlacementBlock {
-                        offset: BlockOffset {
-                            x: column as i32,
-                            y: 0,
-                            z: row as i32,
-                        },
-                        state: candidates[best].state.clone(),
-                    });
-                }
-                Ok(blocks)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let blocks = rows.into_iter().flatten().collect::<Vec<_>>();
-        progress(pixel_count, pixel_count);
-        return BlockPlacementPlan::new(blocks).map_err(|error| error.to_string());
-    }
-
-    let mut current_error = vec![[0.0; 3]; width as usize + 2];
-    let mut next_error = vec![[0.0; 3]; width as usize + 2];
-    let mut blocks = Vec::new();
-    for (row, row_bytes) in rgba.chunks_exact(width as usize * 4).enumerate() {
+        .collect();
+    let lab: Vec<_> = candidate_rgb.iter().copied().map(oklab).collect();
+    let opaque: Vec<_> = candidates.iter().map(|c| !is_glass_candidate(c)).collect();
+    let palettes = [
+        LabPalette::new(&lab, &opaque),
+        LabPalette::new(&lab, &vec![true; candidates.len()]),
+    ];
+    let rows = rgba.chunks_exact(width as usize * 4);
+    let emit = |column, row, state: &BlockState| PlacementBlock {
+        offset: BlockOffset {
+            x: column as i32,
+            y: 0,
+            z: row as i32,
+        },
+        state: state.clone(),
+    };
+    let transparent = |pixel: &[u8]| pixel[3] < options.alpha_threshold;
+    let is_translucent = |pixel: &[u8]| usize::from((1..255).contains(&pixel[3]));
+    let scan = |row: usize,
+                bytes: &[u8],
+                memo: &mut ColorMemo,
+                blocks: &mut Vec<PlacementBlock>,
+                error: Option<(&mut [[f32; 3]], &mut [[f32; 3]])>| {
         if cancel.is_cancelled() {
             return Err(validation("flat image conversion cancelled"));
         }
-        let reverse = row % 2 == 1;
-        for scan_column in 0..width as usize {
-            let column = if reverse {
-                width as usize - scan_column - 1
+        let mut error = error;
+        let reverse = error.is_some() && row % 2 != 0;
+        for step in 0..width as usize {
+            let x = if reverse {
+                width as usize - 1 - step
             } else {
-                scan_column
+                step
             };
-            let pixel = &row_bytes[column * 4..column * 4 + 4];
-            let alpha = pixel[3];
-            if alpha < options.alpha_threshold {
-                if let Some(state) = options.transparent_fill {
-                    blocks.push(PlacementBlock {
-                        offset: BlockOffset {
-                            x: column as i32,
-                            y: 0,
-                            z: row as i32,
-                        },
-                        state: state.clone(),
-                    });
-                }
+            let pixel = &bytes[x * 4..][..4];
+            if transparent(pixel) {
+                blocks.extend(options.transparent_fill.map(|state| emit(x, row, state)));
                 continue;
             }
             let color = composite_over_background(pixel, options.background);
-            let target_rgb = match options.dithering {
-                Dithering::None => color.map(f32::from),
-                Dithering::FloydSteinberg => [0, 1, 2].map(|channel| {
-                    (f32::from(color[channel]) + current_error[column + 1][channel])
-                        .clamp(0.0, 255.0)
-                }),
-            };
-            let target = oklab(target_rgb.map(|channel| channel.round() as u8));
-            let palette = if pixel[3] > 0 && pixel[3] < u8::MAX {
-                &palette_all
+            let adjusted = color.map(f32::from);
+            let target = if let Some((current, _)) = error.as_ref() {
+                std::array::from_fn(|c| (adjusted[c] + current[x + 1][c]).clamp(0., 255.))
             } else {
-                &palette_opaque
+                adjusted
             };
-            let best = palette.nearest(target);
-            if options.dithering == Dithering::FloydSteinberg {
+            let kind = is_translucent(pixel);
+            let index = memo.nearest(target.map(|c| c.round() as u8), kind, &palettes[kind]);
+            if let Some((current, next)) = error.as_mut() {
                 diffuse_color_error(
-                    subtract_color(target_rgb, candidate_rgb[best].map(f32::from)),
-                    &mut current_error,
-                    &mut next_error,
-                    column,
+                    subtract_color(target, candidate_rgb[index].map(f32::from)),
+                    current,
+                    next,
+                    x,
                     width as usize,
                     reverse,
                 );
             }
-            blocks.push(PlacementBlock {
-                offset: BlockOffset {
-                    x: column as i32,
-                    y: 0,
-                    z: row as i32,
-                },
-                state: candidates[best].state.clone(),
-            });
+            blocks.push(emit(x, row, &candidates[index].state));
         }
-        let completed_rows = row as u32 + 1;
-        if completed_rows % 16 == 0 || completed_rows == height {
-            progress(completed_rows * width, pixel_count);
+        Ok::<_, String>(())
+    };
+    let blocks = if options.dithering == Dithering::None {
+        let row_bytes = width as usize * 4;
+        let rows_per_task = (8192 / width as usize).clamp(1, 32);
+        let row_batch_bytes = row_bytes * rows_per_task;
+        let scan_batch = |(group, bytes): (usize, &[u8])| {
+            let mut memo = ColorMemo::default();
+            let mut blocks = Vec::with_capacity(bytes.len() / 4);
+            for (row, line) in bytes.chunks_exact(row_bytes).enumerate() {
+                scan(
+                    group * rows_per_task + row,
+                    line,
+                    &mut memo,
+                    &mut blocks,
+                    None,
+                )?;
+            }
+            Ok::<_, String>(blocks)
+        };
+        let output = if rgba.len() <= row_batch_bytes {
+            scan_batch((0, rgba))?
+        } else {
+            rgba.par_chunks(row_batch_bytes)
+                .enumerate()
+                .map(scan_batch)
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        progress(pixel_count, pixel_count);
+        output
+    } else {
+        let mut current = vec![[0.; 3]; width as usize + 2];
+        let mut next = current.clone();
+        let mut blocks = Vec::new();
+        let mut memo = ColorMemo::default();
+        for (row, bytes) in rows.enumerate() {
+            scan(
+                row,
+                bytes,
+                &mut memo,
+                &mut blocks,
+                Some((&mut current, &mut next)),
+            )?;
+            let done = row as u32 + 1;
+            if done % 16 == 0 || done == height {
+                progress(done * width, pixel_count);
+            }
+            std::mem::swap(&mut current, &mut next);
+            next.fill([0.; 3]);
         }
-        std::mem::swap(&mut current_error, &mut next_error);
-        next_error.fill([0.0; 3]);
-    }
+        blocks
+    };
     BlockPlacementPlan::new(blocks).map_err(|error| error.to_string())
 }
 
+/// A bounded per-job cache. The full RGB and palette selector are compared on
+/// every hit; collisions only evict entries, never approximate the selected block.
+pub(crate) struct ColorMemo(Box<[(u32, usize)]>);
+
+impl Default for ColorMemo {
+    fn default() -> Self {
+        Self(vec![(u32::MAX, 0); 4096].into_boxed_slice())
+    }
+}
+
+impl ColorMemo {
+    pub(crate) fn nearest(&mut self, rgb: [u8; 3], tag: usize, palette: &LabPalette) -> usize {
+        let key = u32::from_le_bytes([rgb[0], rgb[1], rgb[2], tag as u8]);
+        let index = key.wrapping_mul(0x9E37_79B1) >> 20;
+        let entry = &mut self.0[index as usize];
+        if key != entry.0 {
+            *entry = (key, palette.nearest(oklab(rgb)));
+        }
+        entry.1
+    }
+}
 pub(crate) fn is_glass_candidate(candidate: &FlatBlockCandidate) -> bool {
     candidate.state.name == "minecraft:glass" || candidate.state.name.ends_with("_glass")
 }
 
 pub(crate) fn srgb_linear(channel: u8) -> f32 {
-    let value = f32::from(channel) / 255.0;
-    if value <= 0.04045 {
-        value / 12.92
-    } else {
-        ((value + 0.055) / 1.055).powf(2.4)
-    }
+    static LINEAR: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|channel| {
+            let value = channel as f32 / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    LINEAR[usize::from(channel)]
 }
 
 pub(crate) fn linear_srgb(value: f32) -> u8 {
@@ -289,7 +298,11 @@ pub(crate) fn linear_srgb(value: f32) -> u8 {
 }
 
 pub(crate) fn composite_over_background(pixel: &[u8], background: [u8; 3]) -> [u8; 3] {
-    let alpha = f32::from(pixel[3]) / 255.0;
+    let alpha = match pixel[3] {
+        255 => return [pixel[0], pixel[1], pixel[2]],
+        0 => return background,
+        byte => f32::from(byte) / 255.0,
+    };
     [0, 1, 2].map(|channel| {
         let foreground = srgb_linear(pixel[channel]);
         let background = srgb_linear(background[channel]);
@@ -561,6 +574,7 @@ fn add_weighted_error(target: &mut [f32; 3], error: [f32; 3], weight: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use std::collections::BTreeMap;
 
     fn candidate(name: &str, rgb: [u8; 3]) -> FlatBlockCandidate {

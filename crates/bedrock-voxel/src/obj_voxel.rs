@@ -12,7 +12,7 @@ use bedrock_world::surface::CancelFlag;
 
 use crate::{
     FlatBlockCandidate, Result,
-    block_image::{is_glass_candidate, oklab},
+    block_image::{ColorMemo, is_glass_candidate, oklab},
     obj::{ObjModel, ObjTriangle},
     obj_texture::{SourceTexture, TextureAlphaKind, classify_texture_alpha, load_obj_textures},
     validation,
@@ -164,9 +164,7 @@ pub fn voxelize_textured(
             }
         }
     }
-    let extent = (0..3)
-        .map(|axis| maximum[axis] - minimum[axis])
-        .collect::<Vec<_>>();
+    let extent = std::array::from_fn::<_, 3, _>(|axis| maximum[axis] - minimum[axis]);
     let longest = extent.iter().copied().fold(0.0_f32, f32::max);
     if !longest.is_finite() || longest <= 0.0 {
         return Err(validation("OBJ has no usable spatial extent"));
@@ -198,110 +196,130 @@ pub fn voxelize_textured(
         .iter()
         .map(|candidate| candidate_lab(candidate.side_color))
         .collect::<Vec<_>>();
-    let opaque_candidate_indices = candidates
+    let opaque_candidate_mask: Vec<_> = candidates.iter().map(|c| !is_glass_candidate(c)).collect();
+    let opaque_candidate_indices: Vec<_> = opaque_candidate_mask
         .iter()
         .enumerate()
-        .filter_map(|(index, candidate)| (!is_glass_candidate(candidate)).then_some(index))
-        .collect::<Vec<_>>();
-    let allowed_all = vec![true; candidates.len()];
-    let allowed_opaque = candidates
-        .iter()
-        .map(|candidate| !is_glass_candidate(candidate))
-        .collect::<Vec<_>>();
+        .filter_map(|(index, &allowed)| allowed.then_some(index))
+        .collect();
     // Cache a small set of exact weighted top/side palettes once per
     // conversion. Each voxel still performs one SIMD nearest-color lookup.
     let normal_palettes = NormalPalettes::new(
         &candidate_labs,
         &candidate_side_labs,
-        &allowed_all,
-        &allowed_opaque,
+        &vec![true; candidates.len()],
+        &opaque_candidate_mask,
     );
     if opaque_candidate_indices.is_empty() {
         return Err(validation("no opaque block colors were supplied"));
     }
-    let opaque_candidate_mask = candidates
-        .iter()
-        .map(|candidate| !is_glass_candidate(candidate))
-        .collect::<Vec<_>>();
     // Classify once per material, not for every triangle or voxel sample.
     // A cutout atlas has binary coverage and must not generate translucent
     // glass blocks from antialiased edge pixels.
+    let mut alpha_cache = HashMap::new();
     let texture_alpha_kinds = textures
         .iter()
         .map(|texture| {
-            texture.as_ref().map_or(TextureAlphaKind::Opaque, |texture| {
-                classify_texture_alpha(&texture.pixels)
-            })
-        })
-        .collect::<Vec<_>>();
-    // Batch triangles across all cores. Each worker owns a private cell map;
-    // reducing keeps the closest surface per cell, with the lower candidate
-    // index breaking distance ties exactly like the serial scan.
-    let mut surface = model
-        .triangles
-        .par_chunks(256)
-        .map(|triangles| -> Result<HashMap<usize, SurfaceSample>> {
-            let mut surface = HashMap::<usize, SurfaceSample>::new();
-            for triangle in triangles {
-                if cancel.is_cancelled() {
-                    return Err(validation("OBJ conversion cancelled"));
-                }
-                let rgb = material_rgb(model, triangle)?;
-                let texture = triangle
-                    .material
-                    .and_then(|id| textures.get(id))
-                    .and_then(Option::as_deref);
-                if texture.is_some() && triangle.vertices.iter().any(|vertex| vertex.uv.is_none()) {
-                    return Err(validation("textured OBJ face is missing UV coordinates"));
-                }
-                let opacity = material_opacity(model, triangle)?;
-                let edge_a = subtract(triangle.vertices[1].position, triangle.vertices[0].position);
-                let edge_b = subtract(triangle.vertices[2].position, triangle.vertices[0].position);
-                let normal = cross(edge_a, edge_b);
-                if dot(normal, normal) <= dot(edge_a, edge_a) * dot(edge_b, edge_b) * 1e-12 {
-                    return Err(validation("OBJ contains a degenerate triangle"));
-                }
-                rasterize_triangle(
-                    triangle,
-                    minimum,
-                    scale,
-                    dimensions,
-                    &mut surface,
-                    &normal_palettes,
-                    rgb,
-                    opacity,
-                    texture,
-                    triangle
-                        .material
-                        .and_then(|id| texture_alpha_kinds.get(id))
-                        .copied()
-                        .unwrap_or(TextureAlphaKind::Opaque),
-                    options,
-                );
-                if surface.len() > MAX_PLACEMENT_BLOCKS {
-                    return Err(validation("OBJ placement exceeds two million blocks"));
-                }
+            let Some(texture) = texture else {
+                return Ok(TextureAlphaKind::Opaque);
+            };
+            if texture.width == 0
+                || texture.height == 0
+                || usize::try_from(u64::from(texture.width) * u64::from(texture.height))
+                    .ok()
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    != Some(texture.pixels.len())
+            {
+                return Err(validation(
+                    "OBJ texture layout must describe a nonempty RGBA image",
+                ));
             }
-            Ok(surface)
+            Ok(*alpha_cache
+                .entry(Arc::as_ptr(texture))
+                .or_insert_with(|| classify_texture_alpha(&texture.pixels)))
         })
-        .try_reduce(HashMap::new, |mut merged, local| {
-            for (index, sample) in local {
-                match merged.entry(index) {
-                    Entry::Occupied(mut entry) => {
-                        let current = entry.get();
-                        let order = sample.distance.total_cmp(&current.distance);
-                        if order.is_lt() || (order.is_eq() && sample.candidate < current.candidate)
-                        {
+        .collect::<Result<Vec<_>>>()?;
+    // Batches use the caller's Rayon pool. Tiny meshes do not wake idle workers.
+    // Every batch owns its map and color cache; smaller maps merge into the larger map.
+    const TRIANGLES_PER_BATCH: usize = 256;
+    let convert = |memo: &mut ColorMemo, triangles: &[ObjTriangle]| -> Result<_> {
+        let mut surface = HashMap::<usize, SurfaceSample>::new();
+        for triangle in triangles {
+            if cancel.is_cancelled() {
+                return Err(validation("OBJ conversion cancelled"));
+            }
+            let rgb = material_rgb(model, triangle)?;
+            let texture = triangle
+                .material
+                .and_then(|id| textures.get(id))
+                .and_then(Option::as_deref);
+            if texture.is_some() && triangle.vertices.iter().any(|vertex| vertex.uv.is_none()) {
+                return Err(validation("textured OBJ face is missing UV coordinates"));
+            }
+            let opacity = material_opacity(model, triangle)?;
+            let edge_a = subtract(triangle.vertices[1].position, triangle.vertices[0].position);
+            let edge_b = subtract(triangle.vertices[2].position, triangle.vertices[0].position);
+            let normal = cross(edge_a, edge_b);
+            if dot(normal, normal) <= dot(edge_a, edge_a) * dot(edge_b, edge_b) * 1e-12 {
+                return Err(validation("OBJ contains a degenerate triangle"));
+            }
+            rasterize_triangle(
+                triangle,
+                minimum,
+                scale,
+                dimensions,
+                &mut surface,
+                &normal_palettes,
+                memo,
+                rgb,
+                opacity,
+                texture,
+                triangle
+                    .material
+                    .and_then(|id| texture_alpha_kinds.get(id))
+                    .copied()
+                    .unwrap_or(TextureAlphaKind::Opaque),
+                options,
+            );
+            if surface.len() > MAX_PLACEMENT_BLOCKS {
+                return Err(validation("OBJ placement exceeds two million blocks"));
+            }
+        }
+        Ok(surface)
+    };
+    let mut surface = if model.triangles.len() <= TRIANGLES_PER_BATCH {
+        convert(&mut ColorMemo::default(), &model.triangles)?
+    } else {
+        model
+            .triangles
+            .par_chunks(TRIANGLES_PER_BATCH)
+            .map_init(ColorMemo::default, convert)
+            .try_reduce(HashMap::new, |mut merged, mut local| {
+                if local.len() > merged.len() {
+                    std::mem::swap(&mut merged, &mut local);
+                }
+                for (index, sample) in local {
+                    match merged.entry(index) {
+                        Entry::Occupied(mut entry) => {
+                            let current = entry.get();
+                            let order = sample.distance.total_cmp(&current.distance);
+                            if order.is_lt()
+                                || (order.is_eq() && sample.candidate < current.candidate)
+                            {
+                                entry.insert(sample);
+                            }
+                        }
+                        Entry::Vacant(entry) => {
                             entry.insert(sample);
                         }
                     }
-                    Entry::Vacant(entry) => {
-                        entry.insert(sample);
-                    }
                 }
-            }
-            Ok(merged)
-        })?;
+                if merged.len() > MAX_PLACEMENT_BLOCKS {
+                    return Err(validation("OBJ placement exceeds two million blocks"));
+                }
+                Ok(merged)
+            })?
+    };
     // Each parallel worker is bounded, but their merged output can exceed
     // that bound. Enforce the same cap before allocating the sorted plan.
     if surface.len() > MAX_PLACEMENT_BLOCKS {
@@ -422,28 +440,46 @@ fn fill_enclosed(
         let z = index / dimensions[0] / dimensions[1];
         marks[encode(x + 1, y + 1, z + 1)] = 1;
     }
-    let mut queue = VecDeque::from([0_usize]);
-    marks[0] = 2;
-    let mut scanned = 0_usize;
-    while let Some(index) = queue.pop_front() {
-        scanned += 1;
-        if scanned % 4096 == 0 && cancel.is_cancelled() {
+    // Scanline flood fill: enqueue one x-run, not a queue node per
+    // outside voxel. Adjacent rows/planes still implement 6-connectivity.
+    let [width, height, depth] = padded;
+    let plane = width * height;
+    let mut queue = VecDeque::new();
+    let mark = |marks: &mut [u8], start: usize, queue: &mut VecDeque<(usize, usize)>| {
+        let row = start / width * width;
+        let mut lo = start;
+        let mut hi = start + 1;
+        while lo > row && marks[lo - 1] == 0 {
+            lo -= 1;
+        }
+        while hi < row + width && marks[hi] == 0 {
+            hi += 1;
+        }
+        marks[lo..hi].fill(2);
+        queue.push_back((lo, hi));
+    };
+    mark(&mut marks, 0, &mut queue);
+    let mut rows = 0;
+    while let Some((lo, hi)) = queue.pop_front() {
+        rows += 1;
+        if rows % 256 == 0 && cancel.is_cancelled() {
             return Err(validation("OBJ conversion cancelled"));
         }
-        let x = index % padded[0];
-        let y = index / padded[0] % padded[1];
-        let z = index / padded[0] / padded[1];
-        for (next, valid) in [
-            (index.wrapping_sub(1), x > 0),
-            (index + 1, x + 1 < padded[0]),
-            (index.wrapping_sub(padded[0]), y > 0),
-            (index + padded[0], y + 1 < padded[1]),
-            (index.wrapping_sub(padded[0] * padded[1]), z > 0),
-            (index + padded[0] * padded[1], z + 1 < padded[2]),
-        ] {
-            if valid && marks[next] == 0 {
-                marks[next] = 2;
-                queue.push_back(next);
+        let y = lo / width % height;
+        let z = lo / plane;
+        for delta in [
+            (y > 0).then_some(-(width as isize)),
+            (y + 1 < height).then_some(width as isize),
+            (z > 0).then_some(-(plane as isize)),
+            (z + 1 < depth).then_some(plane as isize),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for i in lo.wrapping_add_signed(delta)..hi.wrapping_add_signed(delta) {
+                if marks[i] == 0 {
+                    mark(&mut marks, i, &mut queue);
+                }
             }
         }
     }
@@ -461,6 +497,9 @@ fn fill_enclosed(
         .or_else(|| opaque_candidate_indices.first().copied())
         .ok_or_else(|| validation("OBJ surface is empty"))?;
     for z in 0..dimensions[2] {
+        if cancel.is_cancelled() {
+            return Err(validation("OBJ conversion cancelled"));
+        }
         for y in 0..dimensions[1] {
             for x in 0..dimensions[0] {
                 if marks[encode(x + 1, y + 1, z + 1)] == 0 {

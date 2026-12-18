@@ -71,37 +71,42 @@ pub fn classify_texture_alpha(pixels: &[u8]) -> TextureAlphaKind {
 /// Returns an error when files cannot be read, decoded images are too large,
 /// or the combined decoded texture budget is exceeded.
 pub fn load_obj_textures(model: &ObjModel) -> Result<Vec<Option<Arc<SourceTexture>>>> {
-    // Unique texture paths in first-appearance order.
-    let mut unique = Vec::<PathBuf>::new();
-    for material in &model.materials {
-        if let Some(path) = &material.diffuse_texture
-            && !unique.contains(path)
-        {
-            unique.push(path.clone());
-        }
-    }
-    // PNG/JPEG decoding dominates conversion startup; decode distinct files
-    // across cores, then apply the memory budget in deterministic order.
-    let decoded: Vec<(PathBuf, Result<SourceTexture>)> = unique
-        .par_iter()
-        .map(|path| (path.clone(), decode_texture(path)))
-        .collect::<Vec<_>>();
-    let mut decoded_map = HashMap::<PathBuf, Arc<SourceTexture>>::new();
+    // Unique paths in first-appearance order; reuse the first error/order even when
+    // independent texture decodes finish in a different order.
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<&PathBuf> = model
+        .materials
+        .iter()
+        .filter_map(|material| {
+            material
+                .diffuse_texture
+                .as_ref()
+                .filter(|path| seen.insert(*path))
+        })
+        .collect();
+    let mut decoded_map = HashMap::<PathBuf, Arc<SourceTexture>>::with_capacity(unique.len());
     let mut total_bytes = 0_u64;
-    for (path, result) in decoded {
-        let texture = result.map_err(validation)?;
-        total_bytes = total_bytes
-            .checked_add(
-                u64::from(texture.width)
-                    .checked_mul(u64::from(texture.height))
-                    .and_then(|pixels| pixels.checked_mul(4))
-                    .ok_or_else(|| validation("OBJ texture dimensions overflow"))?,
-            )
-            .ok_or_else(|| validation("OBJ texture budget overflows"))?;
-        if total_bytes > MAX_DECODED_BYTES {
-            return Err(validation("OBJ textures exceed 256 MiB decoded budget"));
+    // Never enqueue a whole directory of 8k textures at once. No Rayon dispatch is
+    // needed for the most common zero/one texture case.
+    for paths in unique.chunks(2) {
+        let decoded = if paths.len() == 1 {
+            vec![decode_texture(paths[0])]
+        } else {
+            paths
+                .par_iter()
+                .map(|path| decode_texture(path))
+                .collect::<Vec<_>>()
+        };
+        for (path, result) in paths.iter().zip(decoded) {
+            let texture = result.map_err(validation)?;
+            total_bytes = total_bytes
+                .checked_add(texture.pixels.len() as u64)
+                .ok_or_else(|| validation("OBJ texture budget overflows"))?;
+            if total_bytes > MAX_DECODED_BYTES {
+                return Err(validation("OBJ textures exceed 256 MiB decoded budget"));
+            }
+            decoded_map.insert((*path).clone(), Arc::new(texture));
         }
-        decoded_map.insert(path, Arc::new(texture));
     }
     model
         .materials

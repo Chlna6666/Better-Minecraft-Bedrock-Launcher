@@ -73,57 +73,45 @@ pub fn plan_relief_image(
     let image_columns = flat_plan.blocks().len() as u64;
     let total = pixel_count.saturating_add(image_columns);
 
-    // Column heights and fill runs are per-pixel independent; spread them
-    // across cores and flatten in the serial row order afterwards.
-    let columns: Vec<Vec<PlacementBlock>> = flat_plan
-        .blocks()
-        .par_iter()
-        .enumerate()
-        .map(|(index, source_block)| -> Result<Vec<PlacementBlock>> {
-            if index.is_multiple_of(input.width.max(1) as usize) && cancel.is_cancelled() {
-                return Err(validation("relief image conversion cancelled"));
-            }
-            let pixel_index = (source_block.offset.z as usize)
-                .checked_mul(input.width as usize)
-                .and_then(|row| row.checked_add(source_block.offset.x as usize))
-                .ok_or_else(|| validation("relief pixel position overflows"))?;
-            let start = pixel_index
-                .checked_mul(4)
-                .ok_or_else(|| validation("relief pixel byte offset overflows"))?;
-            let pixel = input
-                .rgba
-                .get(start..start + 4)
-                .ok_or_else(|| validation("relief plan contains an invalid pixel position"))?;
+    // Process neighboring pixels together; one allocation per worker batch, not per pixel.
+    // Each batch emits in the input's order (including serpentine dither rows).
+    const PIXELS_PER_BATCH: usize = 256;
+    let expand = |batch: &[PlacementBlock]| {
+        if cancel.is_cancelled() {
+            return Err(validation("relief image conversion cancelled"));
+        }
+        let fill = relief_options.fill == ReliefImageFill::Solid;
+        let mut blocks = Vec::with_capacity(batch.len());
+        for source in batch {
+            let start =
+                (source.offset.z as usize * input.width as usize + source.offset.x as usize) * 4;
+            // Coordinates are constructed and validated by the Flat planner from this input.
+            let pixel = &input.rgba[start..start + 4];
             let top_y = if pixel[3] < image_options.alpha_threshold {
                 0
             } else {
                 luminance_height(pixel, image_options.background, relief_options.max_height)
             };
-            let mut column = Vec::with_capacity(top_y.max(0) as usize + 1);
-            if relief_options.fill == ReliefImageFill::Solid {
-                for y in 0..top_y {
-                    column.push(PlacementBlock {
-                        offset: BlockOffset {
-                            x: source_block.offset.x,
-                            y,
-                            z: source_block.offset.z,
-                        },
-                        state: source_block.state.clone(),
-                    });
-                }
-            }
-            column.push(PlacementBlock {
-                offset: BlockOffset {
-                    x: source_block.offset.x,
-                    y: top_y,
-                    z: source_block.offset.z,
-                },
-                state: source_block.state.clone(),
-            });
-            Ok(column)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let blocks = columns.into_iter().flatten().collect::<Vec<_>>();
+            let bottom = if fill { 0 } else { top_y };
+            blocks.extend((bottom..=top_y).map(|y| PlacementBlock {
+                offset: BlockOffset { y, ..source.offset },
+                state: source.state.clone(),
+            }));
+        }
+        Ok::<_, String>(blocks)
+    };
+    let columns = flat_plan.blocks();
+    let blocks = if columns.len() <= PIXELS_PER_BATCH {
+        expand(columns)?
+    } else {
+        columns
+            .par_chunks(PIXELS_PER_BATCH)
+            .map(expand)
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect()
+    };
     if cancel.is_cancelled() {
         return Err(validation("relief image conversion cancelled"));
     }

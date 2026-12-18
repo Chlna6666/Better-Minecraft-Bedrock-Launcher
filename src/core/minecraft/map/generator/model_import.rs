@@ -57,7 +57,13 @@ fn prepare_model(path: &Path, preparation: ModelPreparation) -> Result<PreparedM
     match extension.as_str() {
         "obj" => {
             let model = load_obj_model(path).map_err(|error| error.to_string())?;
-            let decoded = load_obj_textures(&model).map_err(|error| error.to_string())?;
+            let decoded = if crate::tasks::runtime::app_runtime().is_ok() {
+                // Reuse the application CPU pool even though this caller reads paths on
+                // the IO runtime. The texture loader limits simultaneous decodes.
+                crate::tasks::runtime::install_cpu(|| load_obj_textures(&model))??
+            } else {
+                load_obj_textures(&model)?
+            };
             let preview = match preparation {
                 ModelPreparation::Preview => build_preview(&model, &decoded).ok(),
                 ModelPreparation::Export => None,
