@@ -10,7 +10,9 @@ use bedrock_voxel::{
 use bedrock_world::{editor::BlockPlacementPlan, structure::McStructureFile, surface::CancelFlag};
 use image::{ImageReader, Limits, RgbaImage, imageops};
 
-use crate::core::minecraft::map::image::MapResample;
+use crate::core::minecraft::map::image::{
+    MapImageCrop, MapResample, center_crop, filter_for, resize_rgba,
+};
 use crate::tasks::task_manager::{ProgressUpdate, TaskFinishStatus};
 use crate::tasks::{runtime, task_manager};
 
@@ -231,7 +233,7 @@ async fn export_image(
     task_manager::reset_progress(task_id, Some(1), Some(TaskStage::MAP_WRITE_MCSTRUCTURE));
     let output = request.output;
     let worker_output = output.clone();
-    runtime::blocking::run_io(move || structure.write_to_path(&worker_output))
+    runtime::blocking::run_io(move || structure.write_owned(&worker_output))
         .await?
         .map_err(|error| error.to_string())?;
     task_manager::update_progress(
@@ -360,56 +362,25 @@ pub(super) fn resize_image(
     if source_width == 0 || source_height == 0 {
         return Err("图片没有有效像素".to_owned());
     }
-    let (x, y, width, height) = match options.fit {
-        ImageFit::Stretch => (0, 0, source_width, source_height),
+    let c = match options.fit {
+        ImageFit::Stretch => MapImageCrop {
+            x: 0,
+            y: 0,
+            width: source_width,
+            height: source_height,
+        },
         ImageFit::CenterCrop => {
-            let source_ratio = u64::from(source_width) * u64::from(options.height);
-            let target_ratio = u64::from(source_height) * u64::from(options.width);
-            if source_ratio > target_ratio {
-                let width = (u64::from(source_height) * u64::from(options.width)
-                    / u64::from(options.height)) as u32;
-                ((source_width - width) / 2, 0, width.max(1), source_height)
-            } else {
-                let height = (u64::from(source_width) * u64::from(options.height)
-                    / u64::from(options.width)) as u32;
-                (0, (source_height - height) / 2, source_width, height.max(1))
-            }
+            center_crop(source_width, source_height, options.width, options.height)
         }
     };
-    let cropped = imageops::crop_imm(source, x, y, width, height).to_image();
-    let filter = match options.resample {
-        MapResample::Nearest => imageops::FilterType::Nearest,
-        MapResample::Lanczos3 => imageops::FilterType::Lanczos3,
-    };
-    Ok(resize_rgba(&cropped, options.width, options.height, filter))
-}
-
-fn resize_rgba(
-    source: &RgbaImage,
-    width: u32,
-    height: u32,
-    filter: imageops::FilterType,
-) -> RgbaImage {
-    let mut premultiplied = source.clone();
-    for pixel in premultiplied.pixels_mut() {
-        let alpha = u16::from(pixel[3]);
-        for channel in &mut pixel.0[..3] {
-            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
-        }
-    }
-
-    let mut scaled = imageops::resize(&premultiplied, width, height, filter);
-    for pixel in scaled.pixels_mut() {
-        let alpha = u32::from(pixel[3]);
-        if alpha == 0 {
-            pixel.0 = [0, 0, 0, 0];
-            continue;
-        }
-        for channel in &mut pixel.0[..3] {
-            *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
-        }
-    }
-    scaled
+    let cropped = imageops::crop_imm(source, c.x, c.y, c.width, c.height).to_image();
+    Ok(resize_rgba(
+        cropped,
+        options.width,
+        options.height,
+        filter_for(options.resample),
+        false,
+    ))
 }
 
 #[cfg(test)]

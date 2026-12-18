@@ -12,18 +12,31 @@ pub struct Options {
 }
 
 pub(super) fn apply(mut image: RgbaImage, options: Options) -> RgbaImage {
-    if options.mirror_x {
-        imageops::flip_horizontal_in_place(&mut image);
+    let turns = options.quarter_turns % 4;
+    if turns % 2 == 0 {
+        // A half-turn is the same as reflecting both axes.
+        match (
+            options.mirror_x ^ (turns == 2),
+            options.mirror_z ^ (turns == 2),
+        ) {
+            (true, true) => imageops::rotate180_in_place(&mut image),
+            (true, false) => imageops::flip_horizontal_in_place(&mut image),
+            (false, true) => imageops::flip_vertical_in_place(&mut image),
+            (false, false) => {}
+        }
+        return image;
     }
-    if options.mirror_z {
-        imageops::flip_vertical_in_place(&mut image);
-    }
-    match options.quarter_turns % 4 {
-        1 => imageops::rotate90(&image),
-        2 => imageops::rotate180(&image),
-        3 => imageops::rotate270(&image),
-        _ => image,
-    }
+    let (w, h) = image.dimensions();
+    let flip_x = options.mirror_x ^ (turns == 3);
+    let flip_z = options.mirror_z ^ (turns == 1);
+    // Inverse-map the quarter-turn and mirrors together. The source and final
+    // output are the only buffers; no whole-image flip is done before rotating.
+    RgbaImage::from_fn(h, w, |x, y| {
+        *image.get_pixel(
+            if flip_x { w - 1 - y } else { y },
+            if flip_z { h - 1 - x } else { x },
+        )
+    })
 }
 
 #[cfg(test)]
@@ -97,5 +110,42 @@ mod tests {
             },
         );
         assert_eq!(mirrored, rotated);
+    }
+
+    #[test]
+    fn orientation_matches_reference_for_all_rectangular_transforms() {
+        let source = RgbaImage::from_fn(11, 7, |x, y| {
+            Rgba([x as u8, y as u8, (x * y) as u8, (x + y) as u8])
+        });
+        for quarter_turns in 0..4 {
+            for mirror_x in [false, true] {
+                for mirror_z in [false, true] {
+                    let mut expected = source.clone();
+                    if mirror_x {
+                        imageops::flip_horizontal_in_place(&mut expected);
+                    }
+                    if mirror_z {
+                        imageops::flip_vertical_in_place(&mut expected);
+                    }
+                    let expected = match quarter_turns {
+                        1 => imageops::rotate90(&expected),
+                        2 => imageops::rotate180(&expected),
+                        3 => imageops::rotate270(&expected),
+                        _ => expected,
+                    };
+                    assert_eq!(
+                        apply(
+                            source.clone(),
+                            Options {
+                                quarter_turns,
+                                mirror_x,
+                                mirror_z
+                            }
+                        ),
+                        expected
+                    );
+                }
+            }
+        }
     }
 }

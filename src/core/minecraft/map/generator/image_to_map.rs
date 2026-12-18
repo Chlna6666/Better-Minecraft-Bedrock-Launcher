@@ -9,10 +9,11 @@ use std::{
 };
 
 use crate::core::minecraft::map::image::{
-    MapImageCrop, MapImageFit, MapImageOptions, MapImageTile, MapResample, tile_map_image,
+    MapImageCrop, MapImageFit, MapImageOptions, MapImageTile, MapResample, center_crop,
+    nearest_index, tile_map_image,
 };
 use bedrock_world::surface::CancelFlag;
-use image::{Rgba, RgbaImage, imageops};
+use image::{Rgba, RgbaImage};
 
 use super::image::decode_image;
 use crate::tasks::task_manager::{ProgressUpdate, TaskFinishStatus};
@@ -303,21 +304,23 @@ async fn convert(
     task_id: &str,
     cancel: &CancelFlag,
 ) -> Result<String, String> {
-    let image = runtime::blocking::run_io(move || {
-        decode_image(&source).map(|image| transform::apply(image, options.transform))
+    let image = runtime::blocking::run_io(move || decode_image(&source)).await??;
+    let prepare_cancel = cancel.clone();
+    let (image, visible_crop) = runtime::run_cpu(move || {
+        if prepare_cancel.is_cancelled() {
+            return Err("地图图片转换已取消".to_owned());
+        }
+        let image = transform::apply(image, options.transform);
+        // Find the content on CPU workers before estimating the grid size.
+        let visible_crop = (options.fit == MapImageFit::Contain && options.trim_transparent_edges)
+            .then(|| visible_alpha_crop(&image, options.alpha_threshold))
+            .flatten();
+        Ok::<_, String>((image, visible_crop))
     })
     .await??;
     if cancel.is_cancelled() {
         return Err("地图图片转换已取消".to_owned());
     }
-    // The source file's transparent margins are not actual picture content.
-    // Measure visible pixels BEFORE auto-grid sizing, or the grid allocates whole map
-    // records to empty padding. Never remove any pixel above the alpha threshold.
-    let visible_crop = if options.fit == MapImageFit::Contain && options.trim_transparent_edges {
-        visible_alpha_crop(&image, options.alpha_threshold)
-    } else {
-        None
-    };
     let dimensions = visible_crop.map_or_else(
         || (image.width(), image.height()),
         |bounds| (bounds.width, bounds.height),
@@ -511,23 +514,56 @@ fn fitted_grid(width: u32, height: u32) -> (u32, u32) {
 /// Return the exact bounding rectangle of pixels that can survive alpha thresholding.
 /// A completely transparent source keeps its original rectangle for deterministic behavior.
 fn visible_alpha_crop(image: &RgbaImage, alpha_threshold: u8) -> Option<MapImageCrop> {
-    let mut min_x = image.width();
-    let mut min_y = image.height();
-    let mut max_x = 0;
-    let mut max_y = 0;
-    let threshold = alpha_threshold.max(1);
-    let mut found = false;
-    for (x, y, pixel) in image.enumerate_pixels() {
-        if pixel[3] < threshold {
-            continue;
-        }
-        found = true;
-        min_x = min_x.min(x);
-        min_y = min_y.min(y);
-        max_x = max_x.max(x);
-        max_y = max_y.max(y);
+    let width = image.width();
+    let height = image.height();
+    if width == 0 || height == 0 {
+        return None;
     }
-    found.then(|| MapImageCrop {
+    let threshold = alpha_threshold.max(1);
+    let visible = |channel: &[u8; 4]| channel[3] >= threshold;
+    // Opposite visible corners prove exact extrema; opaque photographs need no scan.
+    if [[0, width - 1], [width - 1, 0]]
+        .into_iter()
+        .any(|[top, bottom]| {
+            visible(&image.get_pixel(top, 0).0) && visible(&image.get_pixel(bottom, height - 1).0)
+        })
+    {
+        return Some(MapImageCrop {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        });
+    }
+    let find_row = |(y, row): (usize, &[u8])| {
+        let (p, _) = row.as_chunks::<4>();
+        let left = p.iter().position(visible)?;
+        let right = p[left..].iter().rposition(visible).unwrap_or(0) + left;
+        Some((left as u32, y as u32, right as u32, y as u32))
+    };
+    let union = |a: Option<(u32, u32, u32, u32)>, b: Option<(u32, u32, u32, u32)>| match (a, b) {
+        (Some((lx, ly, rx, ry)), Some((x, y, r, b))) => {
+            Some((lx.min(x), ly.min(y), rx.max(r), ry.max(b)))
+        }
+        (Some(rect), None) | (None, Some(rect)) => Some(rect),
+        (None, None) => None,
+    };
+    let stride = width as usize * 4;
+    let raw = image.as_raw();
+    let extent = if raw.len() >= 256 * 1024 {
+        use rayon::prelude::*;
+        raw.par_chunks_exact(stride)
+            .enumerate()
+            .with_min_len(16)
+            .map(find_row)
+            .reduce(|| None, union)
+    } else {
+        raw.chunks_exact(stride)
+            .enumerate()
+            .map(find_row)
+            .fold(None, union)
+    };
+    extent.map(|(min_x, min_y, max_x, max_y)| MapImageCrop {
         x: min_x,
         y: min_y,
         width: max_x - min_x + 1,
@@ -546,29 +582,18 @@ fn crop_for_grid(width: u32, height: u32, options: MapPreviewOptions) -> Result<
     if width == 0 || height == 0 {
         return Err("图片没有有效像素".to_owned());
     }
-    let (x, y, crop_width, crop_height) = if options.fit == MapImageFit::CenterCrop {
-        let source_ratio = u64::from(width) * u64::from(options.rows);
-        let grid_ratio = u64::from(height) * u64::from(options.columns);
-        if source_ratio > grid_ratio {
-            let crop_width =
-                (u64::from(height) * u64::from(options.columns) / u64::from(options.rows)) as u32;
-            ((width - crop_width) / 2, 0, crop_width.max(1), height)
-        } else {
-            let crop_height =
-                (u64::from(width) * u64::from(options.rows) / u64::from(options.columns)) as u32;
-            (0, (height - crop_height) / 2, width, crop_height.max(1))
-        }
-    } else {
-        (0, 0, width, height)
-    };
     Ok(GridCrop {
         source_width: width,
         source_height: height,
-        rect: MapImageCrop {
-            x,
-            y,
-            width: crop_width,
-            height: crop_height,
+        rect: if options.fit == MapImageFit::CenterCrop {
+            center_crop(width, height, options.columns, options.rows)
+        } else {
+            MapImageCrop {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }
         },
     })
 }
@@ -620,28 +645,34 @@ fn build_preview(
     let width = options.columns * (cell + seam) + seam;
     let height = options.rows * (cell + seam) + seam;
     let mut preview = RgbaImage::from_pixel(width, height, Rgba([36, 38, 43, 255]));
+    let sample: Vec<_> = (0..cell).map(|i| nearest_index(i, 128, cell)).collect();
     for (index, tile) in tiles.iter().enumerate() {
-        let source = RgbaImage::from_raw(128, 128, tile.pixels.rgba.clone())
-            .ok_or_else(|| "地图分片像素长度不正确".to_owned())?;
-        let scaled = imageops::resize(&source, cell, cell, imageops::FilterType::Nearest);
+        if tile.pixels.rgba.len() != 128 * 128 * 4
+            || tile.column >= options.columns
+            || tile.row >= options.rows
+        {
+            return Err("地图分片像素长度或坐标不正确".to_owned());
+        }
         let origin_x = seam + tile.column * (cell + seam);
         let origin_y = seam + tile.row * (cell + seam);
-        for (x, y, pixel) in scaled.enumerate_pixels() {
-            let background = if ((x / 8) + (y / 8)) % 2 == 0 {
-                192_u8
-            } else {
-                160_u8
-            };
-            let alpha = u16::from(pixel[3]);
-            let color = [0, 1, 2].map(|channel| {
-                ((u16::from(pixel[channel]) * alpha + u16::from(background) * (255 - alpha) + 127)
-                    / 255) as u8
-            });
-            preview.put_pixel(
-                origin_x + x,
-                origin_y + y,
-                Rgba([color[0], color[1], color[2], 255]),
-            );
+        for (y, &sy) in sample.iter().enumerate() {
+            for (x, &sx) in sample.iter().enumerate() {
+                let src = ((sy * 128 + sx) * 4) as usize;
+                let pixel = &tile.pixels.rgba[src..src + 4];
+                let bg = if ((x / 8) + (y / 8)) % 2 == 0 {
+                    192
+                } else {
+                    160
+                };
+                let a = u16::from(pixel[3]);
+                let rgb = [0, 1, 2]
+                    .map(|c| ((u16::from(pixel[c]) * a + bg * (255 - a) + 127) / 255) as u8);
+                preview.put_pixel(
+                    origin_x + x as u32,
+                    origin_y + y as u32,
+                    Rgba([rgb[0], rgb[1], rgb[2], 255]),
+                );
+            }
         }
         if !completed(index as u32 + 1, width, height, preview.as_raw()) {
             return Err("地图图片转换已取消".to_owned());

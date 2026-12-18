@@ -5,6 +5,8 @@ use bedrock_world::map_item::Pixels;
 use image::RgbaImage;
 use image::imageops::{self, FilterType};
 
+mod lanczos;
+
 const MAP_SIDE: u32 = 128;
 const MAX_TILES: u32 = 1024;
 
@@ -130,10 +132,6 @@ pub fn tile_map_image(
     } else {
         imageops::crop_imm(&source, crop.x, crop.y, crop.width, crop.height).to_image()
     };
-    let filter = match options.resample {
-        MapResample::Nearest => FilterType::Nearest,
-        MapResample::Lanczos3 => FilterType::Lanczos3,
-    };
     // Contain only scales the actual content, avoiding a second full-sized padded buffer.
     let (scaled_width, scaled_height) = if options.fit == MapImageFit::Contain {
         fit_within_grid(crop.width, crop.height, output_width, output_height)
@@ -142,7 +140,13 @@ pub fn tile_map_image(
     };
     let offset_x = (output_width - scaled_width) / 2;
     let offset_y = (output_height - scaled_height) / 2;
-    let mut scaled = resize_rgba(cropped, scaled_width, scaled_height, filter);
+    let mut scaled = resize_rgba(
+        cropped,
+        scaled_width,
+        scaled_height,
+        filter_for(options.resample),
+        true,
+    );
     for pixel in scaled.pixels_mut() {
         if pixel[3] < options.alpha_threshold {
             pixel.0 = [0, 0, 0, 0];
@@ -192,31 +196,92 @@ fn fit_within_grid(source_w: u32, source_h: u32, target_w: u32, target_h: u32) -
     }
 }
 
-fn resize_rgba(mut source: RgbaImage, width: u32, height: u32, filter: FilterType) -> RgbaImage {
-    // No sampling is necessary when dimensions already match. Keep the original
-    // pixel bytes exactly and avoid a needless full-image clone and resize pass.
-    if source.dimensions() == (width, height) {
+/// Resample RGBA without reading hidden RGB through translucent edges.
+pub(super) fn resize_rgba(
+    mut source: RgbaImage,
+    width: u32,
+    height: u32,
+    filter: FilterType,
+    preserve_identity: bool,
+) -> RgbaImage {
+    let same = source.dimensions() == (width, height);
+    if same && preserve_identity {
         return source;
     }
-    for pixel in source.pixels_mut() {
-        let alpha = u16::from(pixel[3]);
-        for channel in &mut pixel.0[..3] {
-            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+    // Exact identity/nearest only need the sampled texel. Retain the old u8
+    // premultiply/unpremultiply rounding; no full-source or f32 image needed.
+    if same || filter == FilterType::Nearest {
+        let (sw, sh) = (source.width(), source.height());
+        let xs: Vec<_> = (0..width).map(|x| nearest_index(x, sw, width)).collect();
+        return RgbaImage::from_fn(width, height, |x, y| {
+            let mut p = *source.get_pixel(xs[x as usize], nearest_index(y, sh, height));
+            premultiply(&mut p.0);
+            unpremultiply(&mut p.0);
+            p
+        });
+    }
+    // No alpha work is needed on ordinary photographs.
+    let alpha = source.pixels().any(|pixel| pixel[3] != 255);
+    if alpha {
+        for pixel in source.pixels_mut() {
+            premultiply(&mut pixel.0);
         }
     }
-
-    let mut scaled = imageops::resize(&source, width, height, filter);
-    for pixel in scaled.pixels_mut() {
-        let alpha = u32::from(pixel[3]);
-        if alpha == 0 {
-            pixel.0 = [0, 0, 0, 0];
-            continue;
-        }
-        for channel in &mut pixel.0[..3] {
-            *channel = ((u32::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+    let mut scaled = if filter == FilterType::Lanczos3 {
+        lanczos::resize(&source, width, height)
+    } else {
+        imageops::resize(&source, width, height, filter)
+    };
+    if alpha {
+        for pixel in scaled.pixels_mut() {
+            unpremultiply(&mut pixel.0);
         }
     }
     scaled
+}
+
+pub(super) fn filter_for(mode: MapResample) -> FilterType {
+    match mode {
+        MapResample::Nearest => FilterType::Nearest,
+        MapResample::Lanczos3 => FilterType::Lanczos3,
+    }
+}
+
+pub(super) fn nearest_index(index: u32, source: u32, target: u32) -> u32 {
+    (((index as f32 + 0.5) * (source as f32 / target as f32)).floor() as u32).min(source - 1)
+}
+
+fn premultiply(pixel: &mut [u8; 4]) {
+    let a = u16::from(pixel[3]);
+    for c in &mut pixel[..3] {
+        *c = ((u16::from(*c) * a + 127) / 255) as u8;
+    }
+}
+
+fn unpremultiply(pixel: &mut [u8; 4]) {
+    let a = u32::from(pixel[3]);
+    if a == 0 {
+        *pixel = [0; 4];
+    } else if a < 255 {
+        for c in &mut pixel[..3] {
+            *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+}
+
+pub(super) fn center_crop(sw: u32, sh: u32, tw: u32, th: u32) -> MapImageCrop {
+    let (source, target) = (u64::from(sw) * u64::from(th), u64::from(sh) * u64::from(tw));
+    let (width, height) = if source > target {
+        ((target / u64::from(th)) as u32, sh)
+    } else {
+        (sw, (source / u64::from(tw)) as u32)
+    };
+    MapImageCrop {
+        x: (sw - width) / 2,
+        y: (sh - height) / 2,
+        width: width.max(1),
+        height: height.max(1),
+    }
 }
 
 #[cfg(test)]
@@ -315,11 +380,39 @@ mod tests {
 
     #[test]
     fn matching_dimensions_do_not_mutate_source_pixels() {
-        let source = RgbaImage::from_raw(
-            2, 1, vec![77, 88, 99, 140, 11, 22, 33, 44]
-        ).expect("source");
-        let result = resize_rgba(source, 2, 1, FilterType::Lanczos3);
+        let source =
+            RgbaImage::from_raw(2, 1, vec![77, 88, 99, 140, 11, 22, 33, 44]).expect("source");
+        let result = resize_rgba(source, 2, 1, FilterType::Lanczos3, true);
         assert_eq!(result.as_raw(), &[77, 88, 99, 140, 11, 22, 33, 44]);
+    }
+
+    #[test]
+    fn image_resize_preserves_reference_premultiplied_bytes() {
+        for sw in 1..=8 {
+            for sh in 1..=7 {
+                let source = RgbaImage::from_fn(sw, sh, |x, y| {
+                    image::Rgba([
+                        ((x * 81 + y * 127) % 256) as u8,
+                        ((x * 199 + y * 31) % 256) as u8,
+                        ((x * 57 + y * 97) % 256) as u8,
+                        ((x * 23 + y * 61) % 256) as u8,
+                    ])
+                });
+                for (w, h) in [(1, 1), (14, 11), (3, 2), (sw, sh), (sh, sw)] {
+                    for filter in [FilterType::Nearest, FilterType::Lanczos3] {
+                        let mut input = source.clone();
+                        for p in input.pixels_mut() {
+                            premultiply(&mut p.0);
+                        }
+                        let mut expected = imageops::resize(&input, w, h, filter);
+                        for p in expected.pixels_mut() {
+                            unpremultiply(&mut p.0);
+                        }
+                        assert_eq!(resize_rgba(source.clone(), w, h, filter, false), expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -331,7 +424,7 @@ mod tests {
                 image::Rgba([120, 220, 80, 255])
             }
         });
-        let image = resize_rgba(source, 16, 1, FilterType::Lanczos3);
+        let image = resize_rgba(source, 16, 1, FilterType::Lanczos3, true);
         for pixel in image.pixels() {
             if (16..=239).contains(&pixel[3]) {
                 assert!(pixel[0] >= 118);
