@@ -577,3 +577,31 @@ mod tests {
 }
 
 pub(crate) use crate::ui::views::manage::state::{ManagedModLoader, ManagedVersionEntry};
+
+impl ManagePageState {
+    pub(super) fn account_folder(&self, xuid: u64) -> Option<SharedString> {
+        let id = crate::core::minecraft::player_directory::folder_id(xuid);
+        self.gdk_users.iter()
+            .find(|user| user.folder_name.parse::<u64>().ok() == Some(id))
+            .map(|user| user.folder_name.clone())
+    }
+
+    // An account may already have remote saves before its first local launch.
+    // Represent the empty directory in the picker without creating it on disk.
+    pub(super) fn include_player(&mut self, xuid: u64) {
+        use crate::core::minecraft::player_directory;
+        let folder = player_directory::folder_id(xuid).to_string();
+        if self.gdk_users.iter().any(|user| user.folder_name.as_ref() == folder) {
+            return;
+        }
+        let mut users = self.gdk_users.to_vec();
+        users.push(ManageGdkUser {
+            folder_name: folder.into(),
+            has_worlds: false,
+            has_screenshots: false,
+            has_servers: false,
+            last_modified: None,
+        });
+        self.gdk_users = users.into();
+    }
+}

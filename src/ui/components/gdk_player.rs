@@ -12,6 +12,15 @@ use crate::ui::components::{
 use crate::ui::state::bedrock_auth::BedrockAuthState;
 use crate::ui::theme::ThemeColors;
 
+pub(crate) fn active_xuid(cx: &App) -> Option<u64> {
+    let id = cx.try_global::<BedrockAuthState>()?.snapshot.active_account_id.as_deref()?;
+    if crate::core::bedrock_auth::is_system_local_account(id) {
+        crate::core::bedrock_auth::system_player_identity().map(|(id, _)| id)
+    } else {
+        id.parse().ok().filter(|id| *id != 0)
+    }
+}
+
 pub(crate) fn index(cx: &App) -> Option<&AccountIndex<SharedString>> {
     cx.try_global::<BedrockAuthState>()
         .map(|state| &state.player_directories)

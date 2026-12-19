@@ -76,6 +76,14 @@ impl Evidence {
         }
     }
 
+    pub(crate) fn matches(self, xuid: u64) -> bool {
+        match self.identity {
+            Identity::Xbox(id) => id == xuid,
+            Identity::Unknown => self.folder == Some(folder_id(xuid)),
+            Identity::Shared | Identity::Conflict => false,
+        }
+    }
+
     pub(crate) fn identity(self) -> Identity {
         self.identity
     }

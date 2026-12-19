@@ -728,7 +728,7 @@ impl ManagePageView {
             });
             self.set_game_root(root, cx);
         }
-        cx.update_global(|state: &mut ManagePageState, _| {
+        cx.update_global(|state: &mut ManagePageState, cx| {
             let error = result
                 .as_ref()
                 .err()
@@ -748,13 +748,22 @@ impl ManagePageView {
                         Some(Snapshot::Users(users)) => users,
                         _ => Arc::from([]),
                     };
+                    let active = crate::ui::components::gdk_player::active_xuid(cx);
+                    if state.gdk_users_error.is_none()
+                        && state.versions.iter().any(|v| Some(&v.folder) == state.selected_folder.as_ref() && v.is_gdk())
+                        && let Some(xuid) = active
+                    {
+                        state.include_player(xuid);
+                    }
                     if !state.selected_gdk_user.as_ref().is_some_and(|selected| {
                         state
                             .gdk_users
                             .iter()
                             .any(|user| &user.folder_name == selected)
                     }) {
-                        state.selected_gdk_user = preferred_gdk_user(&state.gdk_users, state.tab);
+                        state.selected_gdk_user = active
+                            .and_then(|xuid| state.account_folder(xuid))
+                            .or_else(|| preferred_gdk_user(&state.gdk_users, state.tab));
                     }
                 }
                 (Kind::Screenshot, value) => {

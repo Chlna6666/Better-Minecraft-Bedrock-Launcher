@@ -813,7 +813,7 @@ impl ManagePageView {
             });
             self.set_game_root(root, cx);
         }
-        cx.update_global(|state: &mut ManagePageState, _| {
+        cx.update_global(|state: &mut ManagePageState, cx| {
             let error = result
                 .as_ref()
                 .err()
@@ -833,13 +833,22 @@ impl ManagePageView {
                         Some(Snapshot::Users(users)) => users,
                         _ => Arc::from([]),
                     };
+                    let active = crate::ui::components::gdk_player::active_xuid(cx);
+                    if state.gdk_users_error.is_none()
+                        && state.selected().is_some_and(ManagedVersionEntry::is_gdk)
+                        && let Some(xuid) = active
+                    {
+                        state.include_player(xuid);
+                    }
                     if !state.selected_gdk_user.as_ref().is_some_and(|selected| {
                         state
                             .gdk_users
                             .iter()
                             .any(|user| &user.folder_name == selected)
                     }) {
-                        let preferred = preferred_gdk_user(&state.gdk_users, state.tab);
+                        let preferred = active
+                            .and_then(|xuid| state.account_folder(xuid))
+                            .or_else(|| preferred_gdk_user(&state.gdk_users, state.tab));
                         if state.selected_gdk_user != preferred {
                             state.selected_asset_keys.clear();
                             state.asset_selection_mode = false;
