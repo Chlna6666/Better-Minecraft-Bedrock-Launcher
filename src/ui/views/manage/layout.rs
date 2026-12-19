@@ -377,6 +377,39 @@ fn sort_control(c: &ThemeColors, state: &ManagePageState, cx: &mut Context<Manag
     h_stack().items_center().flex_none().child(select)
 }
 
+fn open_cloud_saves(view: &ManagePageView, window: &mut Window, cx: &mut Context<ManagePageView>) {
+    use crate::ui::components::gdk_player;
+    use crate::ui::window::cloud_saves::{self, LocalPlayer, LocalWorld};
+
+    let state = cx.global::<ManagePageState>();
+    if state.tab != ManageTab::Map {
+        return;
+    }
+    let Some(version) = state.selected() else {
+        return;
+    };
+    let user = if version.is_gdk() { state.selected_gdk_user.clone() } else { None };
+    let players = if version.is_gdk() {
+        let index = gdk_player::index(cx);
+        state.gdk_users.iter().filter_map(|entry| LocalPlayer::new(
+            entry.folder_name.clone(), entry.directory_evidence,
+            gdk_player::directory(index, &entry.folder_name, entry.directory_evidence).compact(),
+        )).collect()
+    } else { Vec::new() };
+    let mut worlds = Vec::new();
+    if state.assets_loaded && !state.assets_loading && state.assets_error.is_none() {
+        worlds.extend(state.assets.iter()
+            .filter(|a| matches!(a.kind, state::ManageAssetKind::Map)
+                && (!version.is_gdk() || a.gdk_user == user))
+            .map(|a| LocalWorld {
+                title: a.display_name.clone(),
+                path: a.file_path.as_ref().into(),
+                date: a.detail.clone(),
+            }));
+    }
+    cloud_saves::open(version.clone(), view.game_root.clone(), user, players, worlds, window.window_handle(), cx);
+}
+
 pub(super) fn render_active_toolbar_actions(
     c: &ThemeColors,
     state: &ManagePageState,
@@ -412,6 +445,12 @@ pub(super) fn render_active_toolbar_actions(
             ),
         ManageTab::ResourcePack | ManageTab::Map => row
             .child(sort_control(c, state, cx))
+            .when(state.tab == ManageTab::Map && !state.asset_selection_mode, |row| {
+                row.child(flat_action(c, "manage-cloud-saves", false)
+                    .child(themed_icon(lucide_gpui::icon!(cloud), 16., c.text_secondary))
+                    .child(t!("CloudSaves.title"))
+                    .on_click(cx.listener(|view, _, w, cx| open_cloud_saves(view, w, cx))))
+            })
             .child(selection_control(
                 if state.tab == ManageTab::Map { "manage-select-maps" } else { "manage-select-packs" },
                 cx,

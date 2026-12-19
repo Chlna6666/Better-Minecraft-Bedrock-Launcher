@@ -227,6 +227,13 @@ pub(super) fn render(
                     true,
                 ))
                 .child(target(
+                    "settings-destination-cloud",
+                    CloudStorage,
+                    lucide_gpui::icon!(cloud),
+                    t!("CloudSaves.settings_subtitle"),
+                    true,
+                ))
+                .child(target(
                     "settings-destination-plugins",
                     Plugins,
                     lucide_gpui::icon!(puzzle),

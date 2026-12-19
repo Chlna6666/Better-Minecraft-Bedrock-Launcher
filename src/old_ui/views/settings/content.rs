@@ -66,6 +66,7 @@ pub(super) fn render_settings_content(
     }
 
     let panel: AnyElement = match state.tab {
+        SettingsTab::CloudStorage => unreachable!("cloud storage owns isolated component state"),
         SettingsTab::Game => game::render_game_tab(colors, i18n, state).into_any_element(),
         SettingsTab::Launcher => {
             launcher::render_launcher_tab(colors, i18n, state).into_any_element()

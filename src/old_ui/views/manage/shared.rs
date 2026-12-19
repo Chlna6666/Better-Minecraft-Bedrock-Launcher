@@ -481,6 +481,14 @@ pub(super) fn launch_map_version(
     asset: &ManageAssetEntry,
     cx: &mut Context<ManagePageView>,
 ) {
+    if let Some(folder) = asset.gdk_user.as_ref()
+        && !crate::core::minecraft::player_directory::is_shared(folder)
+        && let Some(xuid) = crate::ui::components::gdk_player::active_xuid(cx)
+        && cx.global::<ManagePageState>().account_folder(xuid).as_ref() != Some(folder)
+    {
+        crate::ui::components::toast::error(cx, t!("CloudSaves.wrong_player"));
+        return;
+    }
     let encoded_folder: String = byte_serialize(asset.folder_name.as_ref().as_bytes()).collect();
     let descriptor = LaunchVersionDescriptor {
         folder: version.folder.clone(),

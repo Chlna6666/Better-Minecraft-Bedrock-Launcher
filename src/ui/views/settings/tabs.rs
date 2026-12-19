@@ -57,6 +57,7 @@ pub(super) fn title(tab: SettingsTab, credits: bool) -> SharedString {
         ProtonGdk => "Proton-GDK".into(),
         Customization => t!("Settings.tabs.customization"),
         Storage => t!("Settings.tabs.storage"),
+        CloudStorage => t!("CloudSaves.settings_title"),
         Plugins => t!("Settings.tabs.plugins"),
         About if credits => t!("AboutSection.thanks.title"),
         About => t!("Settings.tabs.about"),

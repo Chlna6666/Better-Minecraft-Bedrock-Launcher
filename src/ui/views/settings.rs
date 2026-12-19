@@ -44,6 +44,11 @@ pub(crate) fn open_download_preferences(cx: &mut App) {
     crate::ui::navigation::navigate_to(cx, crate::ui::navigation::AppRoute::Settings);
 }
 
+pub(crate) fn open_cloud_storage(cx: &mut App) {
+    tabs::select(SettingsTab::CloudStorage, cx);
+    crate::ui::navigation::navigate_to(cx, AppRoute::Settings);
+}
+
 pub(crate) fn open_log_settings(cx: &mut App) {
     tabs::select(SettingsTab::Launcher, cx);
     launcher::open_panel(state::LauncherPanel::Logs, cx);
@@ -242,6 +247,7 @@ impl SettingsContentProjection {
 struct SettingsContentView {
     _subscriptions: Vec<Subscription>,
     gallery: preview::Gallery,
+    cloud_storage: Option<Entity<crate::ui::window::cloud_saves::StorageSettings>>,
     last_update_checking: bool,
     last_projection: SettingsContentProjection,
     active: bool,
@@ -315,6 +321,7 @@ impl SettingsContentView {
         Self {
             _subscriptions: subscriptions,
             gallery: preview::Gallery::new(cx),
+            cloud_storage: None,
             last_update_checking,
             last_projection,
             active: false,
@@ -360,7 +367,7 @@ impl Render for SettingsPageView {
                 SettingsTab::ProtonGdk => {
                     proton_gdk::ensure_runner_snapshot(cx);
                 }
-                SettingsTab::Overview | SettingsTab::Preview | SettingsTab::Game | SettingsTab::Customization | SettingsTab::About => {}
+                SettingsTab::Overview | SettingsTab::Preview | SettingsTab::Game | SettingsTab::Customization | SettingsTab::About | SettingsTab::CloudStorage => {}
             });
         }
 
@@ -414,6 +421,12 @@ impl Render for SettingsContentView {
         let transition = |panel: AnyElement| {
             entrance(div().size_full().flex().flex_col().min_h(px(0.)).child(panel).into_any_element())
         };
+        if active_tab == SettingsTab::CloudStorage {
+            let pane = self.cloud_storage.get_or_insert_with(|| {
+                cx.new(crate::ui::window::cloud_saves::StorageSettings::new)
+            });
+            return transition(pane.clone().into_any_element());
+        }
         if active_tab == SettingsTab::Preview {
             return transition(self.render_preview(&colors, window_size.width, cx).into_any_element());
         }

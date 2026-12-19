@@ -557,6 +557,38 @@ pub(super) fn render_sort_controls(
         .into_any_element()
 }
 
+fn open_cloud_saves(view: &ManagePageView, window: &mut Window, cx: &mut Context<ManagePageView>) {
+    use crate::ui::window::cloud_saves::{self, LocalPlayer, LocalWorld};
+
+    let state = cx.global::<ManagePageState>();
+    if state.tab != ManageTab::Map {
+        return;
+    }
+    let Some(version) = state.versions.iter().find(|v| Some(&v.folder) == state.selected_folder.as_ref()) else {
+        return;
+    };
+    let user = if version.is_gdk() { state.selected_gdk_user.clone() } else { None };
+    let players = if version.is_gdk() {
+        state.gdk_users.iter().filter_map(|entry| LocalPlayer::new(
+            entry.folder_name.clone(),
+            crate::core::minecraft::player_directory::Evidence::new(&entry.folder_name, Default::default()),
+            gdk_user_label(entry),
+        )).collect()
+    } else { Vec::new() };
+    let mut worlds = Vec::new();
+    if state.assets_loaded && !state.assets_loading && state.assets_error.is_none() {
+        worlds.extend(state.assets.iter()
+            .filter(|a| matches!(a.kind, state::ManageAssetKind::Map)
+                && (!version.is_gdk() || a.gdk_user == user))
+            .map(|a| LocalWorld {
+                title: a.display_name.clone(),
+                path: a.file_path.as_ref().into(),
+                date: a.detail.clone(),
+            }));
+    }
+    cloud_saves::open(version.clone(), view.game_root.clone(), user, players, worlds, window.window_handle(), cx);
+}
+
 pub(super) fn render_active_toolbar_actions(
     colors: &ThemeColors,
     state: &ManagePageState,
@@ -601,6 +633,13 @@ pub(super) fn render_active_toolbar_actions(
                     .into_any_element()
                 },
             ];
+            if state.tab == ManageTab::Map && state.selected_asset_keys.is_empty() {
+                actions.insert(1, toolbar_glyph_button("manage-cloud-saves", lucide_gpui::icon!(cloud), colors)
+                    .w_auto().gap(px(5.)).px(px(4.)).text_size(px(12.)).text_color(colors.text_secondary)
+                    .child(t!("CloudSaves.title"))
+                    .on_click(cx.listener(|view, _, w, cx| open_cloud_saves(view, w, cx)))
+                    .into_any_element());
+            }
             if state.tab == ManageTab::Mod {
                 actions.insert(0, mod_updates::toolbar_button(colors, instance_path, mod_update_busy, cx));
             }

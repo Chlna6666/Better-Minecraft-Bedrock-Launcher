@@ -155,6 +155,13 @@ pub(super) fn render_tabs(
             active,
         ))
         .child(tab(
+            "settings-tab-cloud",
+            lucide_gpui::icon!(cloud),
+            t!("CloudSaves.settings_title"),
+            SettingsTab::CloudStorage,
+            active,
+        ))
+        .child(tab(
             "settings-tab-plugins",
             lucide_gpui::icon!(plug),
             t!("Settings.tabs.plugins"),

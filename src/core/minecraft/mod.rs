@@ -1,6 +1,7 @@
 pub mod appx;
 pub mod assets;
 pub mod capes;
+pub(crate) mod cloud_saves;
 pub mod diagnostics;
 pub mod entity_avatar;
 pub(crate) mod game_package;

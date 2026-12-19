@@ -22,7 +22,7 @@ pub(super) fn render_settings_content(
     mode: &str,
 ) -> impl IntoElement {
     let panel: AnyElement = match state.tab {
-        SettingsTab::Preview => unreachable!("preview owns its own isolated component state"),
+        SettingsTab::Preview | SettingsTab::CloudStorage => unreachable!("tab owns isolated component state"),
         SettingsTab::Overview => super::overview::render(colors, state, account).into_any_element(),
         SettingsTab::Game => game::render_game_tab(colors, i18n, state).into_any_element(),
         SettingsTab::Launcher => {

@@ -392,6 +392,7 @@ pub(crate) fn run(bootstrap: AppBootstrap) -> Result<()> {
 }
 
 fn start_domain_event_bridges(cx: &mut App) {
+    crate::ui::window::cloud_saves::initialize(cx);
     crate::ui::views::download::start_task_event_bridge(cx);
     crate::ui::state::bedrock_auth::start_event_bridge(cx);
     crate::ui::views::manage::snapshots::start_asset_change_bridge(cx);

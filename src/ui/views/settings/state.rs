@@ -17,6 +17,7 @@ pub enum SettingsTab {
     ProtonGdk,
     Customization,
     Storage,
+    CloudStorage,
     Plugins,
     About,
 }

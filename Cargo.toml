@@ -46,6 +46,7 @@ toml = "0.8.23"
 zstd = "0.14.0"
 
 [dependencies]
+ring = "0.17.14"
 gpui_platform = { path = "crates/gpui/gpui_platform" }
 mimalloc = { version = "0.1.52", features = ["extended"] }
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
@@ -88,6 +89,7 @@ sonde-sdk = { git = "https://github.com/Chlna6666/Sonde" }
 futures = "0.3.31"
 futures-util = "0.3.31"
 xmltree = "0.12.0"
+quick-xml = "0.39.2"
 thiserror = "2.0.17"
 uuid = { version = "1.19.0", features = ["v4"] }
 num_cpus = "1.16.0"
@@ -108,6 +110,7 @@ md5 = "0.8.0"
 semver = "1.0.27"
 hex = "0.4.3"
 sha2 = "0.11.0"
+hmac = { version = "=0.13.0", features = ["zeroize"] }
 clap = { version = "4.5.53", features = ["derive"] }
 bytes = "1.10.1"
 bytemuck = { version = "1.25.0", features = ["derive"] }
@@ -209,13 +212,12 @@ rsa = "=0.10.0"
 bergshamra = "=0.12.0"
 bergshamra-c14n = "=0.12.0"
 kryptering = "=0.7.1"
-hmac = "=0.13.0"
 cbc = "=0.2.1"
 aes09 = { package = "aes", version = "=0.9.4" }
 windows-future = "0.3.2"
 bedrock-map-render = { path = "crates/bedrock-map-render", default-features = false, features = ["async", "webp", "gpu-dx11"] }
 keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
-windows = { version = "0.62.2", features = ["ApplicationModel", "ApplicationModel_Activation", "Foundation", "Foundation_Collections", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11", "Management", "Management_Deployment", "Security_Authentication_Web_Core", "Security_Credentials", "Storage_Search", "System", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_ApplicationInstallationAndServicing", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WinRT", "Win32_System_WinRT_Direct3D11", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62.2", features = ["ApplicationModel", "ApplicationModel_Activation", "Foundation", "Foundation_Collections", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11", "Management", "Management_Deployment", "Security_Authentication_Web_Core", "Security_Credentials", "Storage_Search", "System", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_ApplicationInstallationAndServicing", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WinRT", "Win32_System_WinRT_Direct3D11", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 winreg = "0.56.0"
 raw-window-handle = "0.6"
 
@@ -226,6 +228,7 @@ winres = "0.1"
 bedrock-map-render = { path = "crates/bedrock-map-render", default-features = false, features = ["async", "webp"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
 keyring = { version = "3.6.3", default-features = false, features = ["async-io", "crypto-rust", "linux-native-async-persistent"] }
 
 [dev-dependencies]

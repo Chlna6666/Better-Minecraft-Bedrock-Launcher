@@ -28,6 +28,18 @@ pub mod state;
 mod surface;
 mod tabs;
 
+pub(crate) fn open_cloud_storage(cx: &mut App) {
+    let blur = cx.update_global(|s: &mut SettingsPageState, _| {
+        let changed = s.commit_background_blur_preview().then_some(s.background_blur);
+        s.tab = SettingsTab::CloudStorage;
+        changed
+    });
+    if let Some(blur) = blur {
+        common::spawn_persist_background_blur(blur, cx);
+    }
+    crate::old_ui::navigation::navigate_to(cx, crate::old_ui::navigation::AppRoute::Settings);
+}
+
 const STATIC_ASSET_PRELOAD_LIMIT: usize = 4;
 
 pub(crate) fn preload_static_assets(cx: &mut App) -> usize {
@@ -140,6 +152,7 @@ impl SettingsContentProjection {
 
 struct SettingsContentView {
     _subscriptions: Vec<Subscription>,
+    cloud_storage: Option<Entity<crate::ui::window::cloud_saves::StorageSettings>>,
     last_update_checking: bool,
     last_projection: SettingsContentProjection,
     active: bool,
@@ -201,6 +214,7 @@ impl SettingsContentView {
         Self {
             _subscriptions: subscriptions,
             last_update_checking,
+            cloud_storage: None,
             last_projection,
             active: false,
         }
@@ -247,7 +261,7 @@ impl Render for SettingsPageView {
                 SettingsTab::ProtonGdk => {
                     proton_gdk::ensure_runner_snapshot(cx);
                 }
-                SettingsTab::Game | SettingsTab::Customization | SettingsTab::About => {}
+                SettingsTab::Game | SettingsTab::Customization | SettingsTab::CloudStorage | SettingsTab::About => {}
             });
         }
 
@@ -293,6 +307,12 @@ impl Render for SettingsContentView {
             ?active_tab,
             "settings view render"
         );
+        if active_tab == SettingsTab::CloudStorage {
+            let pane = self.cloud_storage.get_or_insert_with(|| {
+                cx.new(crate::ui::window::cloud_saves::StorageSettings::new)
+            });
+            return pane.clone().into_any_element();
+        }
         let render_engine = if active_tab == SettingsTab::About {
             about::render_engine_label(window)
         } else {
