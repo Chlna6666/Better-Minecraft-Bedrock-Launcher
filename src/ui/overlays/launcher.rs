@@ -151,6 +151,71 @@ mod keyboard_tests {
     }
 
     #[gpui::test]
+    fn launch_disclosure_uses_only_its_control_and_keeps_actions_visible(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(I18n::new());
+            cx.set_global(ThemeState::default());
+            cx.set_global(crate::ui::state::launch_prereq::LaunchPrereqState::default());
+            let mut state = LauncherState::default();
+            state.begin(
+                "keyboard-fixture",
+                "26.40".into(),
+                "Microsoft.MinecraftUWP".into(),
+                "1.26.40.5".into(),
+                "GDK".into(),
+                "".into(),
+                None,
+                "0.2.122.0".into(),
+                Instant::now(),
+            );
+            state.apply_snapshot(launch_snapshot("running"));
+            state.apply_task_logs(Arc::from([Arc::from("Fixture log")]), 1);
+            cx.set_global(state);
+        });
+        let (_, visual) = cx.add_window_view(|_, _| PreflightProbe);
+        for (dark, width, height) in [(false, 1069., 660.), (true, 400., 380.)] {
+            visual.update(|_, cx| {
+                let mut theme = ThemeState::default();
+                theme.target_dark = dark;
+                cx.set_global(theme);
+            });
+            visual.simulate_resize(size(px(width), px(height)));
+            visual.run_until_parked();
+            let status = visual.debug_bounds("launch-task-status").expect("status row");
+            let button = visual.debug_bounds("launch-task-log-disclosure").expect("log control");
+            let closed = visual.debug_bounds("launch-task-paper").expect("dialog");
+            assert!(button.size.width < status.size.width / 2.);
+            assert!(button.right() <= status.right() + px(1.));
+            assert!(button.origin.x > status.center().x);
+            assert!((button.center().y - status.center().y).abs() <= px(1.));
+            assert!(visual.debug_bounds("launch-task-log-panel").is_none());
+
+            visual.simulate_click(point(status.left() + px(10.), status.center().y), Modifiers::none());
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("launch-task-log-panel").is_none());
+
+            visual.simulate_click(button.center(), Modifiers::none());
+            visual.run_until_parked();
+            let panel = visual.debug_bounds("launch-task-log-panel").expect("opened logs");
+            let button = visual.debug_bounds("launch-task-log-disclosure").expect("unchanged control");
+            let footer = visual.debug_bounds("launch-task-footer").expect("fixed actions");
+            let open = visual.debug_bounds("launch-task-paper").expect("expanded dialog");
+            assert!(open.size.height > closed.size.height);
+            assert!(panel.top() >= button.bottom());
+            assert!(panel.bottom() <= footer.top() + px(1.));
+            assert!(footer.bottom() <= open.bottom() + px(1.));
+
+            visual.simulate_click(button.center(), Modifiers::none());
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("launch-task-log-panel").is_none());
+            assert_eq!(
+                visual.debug_bounds("launch-task-paper").expect("closed again").size,
+                closed.size,
+            );
+        }
+    }
+
+    #[gpui::test]
     fn running_launcher_dialog_preserves_task_on_escape(cx: &mut TestAppContext) {
         verify_dialog_keyboard(cx, "running");
     }

@@ -83,6 +83,7 @@ pub(super) fn render(c: &ThemeColors, backdrop: Hsla, choice: Dialog, step: usiz
             result: (stage == Stage::Error)
                 .then(|| label("PreviewGallery.fixture_launch_no_process")),
         },
+        None,
     );
     let body = presentation::body_scroll(summary);
     let primary_label = match stage {

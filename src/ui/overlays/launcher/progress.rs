@@ -1,6 +1,6 @@
 use super::presentation::{self, LaunchPhase, LaunchSummary};
 use crate::ui::components::{
-    button::{command, ghost_button, primary_button},
+    button::{command, ghost_button, ghost_control, primary_button},
     icon::themed_icon,
     modal,
 };
@@ -82,6 +82,30 @@ pub(super) fn render_launch_dialog(
 
     let close = dismiss.clone();
     let header = presentation::header(&colors, move |cx| close.dismiss(cx));
+    let toggle = disclosure.clone();
+    let log_control = has_details.then(|| {
+        let chevron = if show_details {
+            lucide_gpui::icon!(chevron_up)
+        } else {
+            lucide_gpui::icon!(chevron_down)
+        };
+        ghost_control(&colors, "launcher-log-disclosure")
+            .debug_selector(|| "launch-task-log-disclosure".into())
+            .h(px(28.))
+            .rounded(px(6.))
+            .gap(px(4.))
+            .text_size(px(12.))
+            .text_color(colors.text_secondary)
+            .child(t!("PluginSettings.logs"))
+            .child(themed_icon(chevron, 12., colors.text_secondary))
+            .on_click(move |_, _, cx| {
+                toggle.update(cx, |state, cx| {
+                    state.choice = Some(!show_details);
+                    state.last_visible_version = None;
+                    cx.notify();
+                });
+            })
+    });
     let summary = presentation::summary(
         &colors,
         LaunchSummary {
@@ -94,27 +118,8 @@ pub(super) fn render_launch_dialog(
             percent,
             result: result.map(SharedString::new),
         },
+        log_control,
     );
-    let toggle = disclosure.clone();
-    let details = has_details.then(|| {
-        let chevron = if show_details {
-            lucide_gpui::icon!(chevron_up)
-        } else {
-            lucide_gpui::icon!(chevron_down)
-        };
-        ghost_button(&colors, "launcher-log-disclosure", "")
-            .h(px(30.))
-            .gap(px(6.))
-            .child(themed_icon(chevron, 14., colors.text_secondary))
-            .child(t!("PluginSettings.logs"))
-            .on_click(move |_, _, cx| {
-                toggle.update(cx, |state, cx| {
-                    state.choice = Some(!show_details);
-                    state.last_visible_version = None;
-                    cx.notify();
-                });
-            })
-    });
     let hide = dismiss.clone();
     let stop = dismiss.clone();
     let footer = presentation::footer(&colors)
@@ -177,7 +182,6 @@ pub(super) fn render_launch_dialog(
         v_stack()
             .gap(px(8.))
             .child(summary)
-            .children(details)
             .when(show_details, |body| {
                 body.child(render_logs(snapshot, &disclosure, &colors, cx))
             }),
@@ -226,26 +230,33 @@ fn render_logs(
     }
     let logs = &snapshot.logs[snapshot.logs.len().saturating_sub(100)..];
     v_stack()
+        .debug_selector(|| "launch-task-log-panel".into())
         .w_full()
         .min_w(px(0.))
-        .gap(px(6.))
-        .when(!snapshot.loader_version.is_empty(), |view| {
-            view.child(
+        .rounded(px(8.))
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.surface)
+        .overflow_hidden()
+        .when(!snapshot.loader_version.is_empty(), |panel| {
+            panel.child(
                 div()
+                    .px(px(10.))
+                    .py(px(6.))
                     .text_size(px(12.))
+                    .line_height(px(16.))
                     .text_color(colors.text_secondary)
+                    .when(!logs.is_empty(), |label| label.border_b_1().border_color(colors.border))
                     .child(format!("BLoader.dll {}", snapshot.loader_version)),
             )
         })
-        .when(!logs.is_empty(), |body| {
-            body.child(
+        .when(!logs.is_empty(), |panel| {
+            panel.child(
                 div()
                     .id("launcher-log-scroll")
                     .w_full()
-                    .max_h(px(132.))
+                    .max_h(px(116.))
                     .min_w(px(0.))
-                    .rounded(px(9.))
-                    .bg(colors.surface)
                     .overflow_y_scroll()
                     .track_scroll(&handle)
                     .overflow_x_hidden()

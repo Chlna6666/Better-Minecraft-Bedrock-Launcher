@@ -54,7 +54,11 @@ pub(crate) fn header(colors: &ThemeColors, close: impl Fn(&mut App) + 'static) -
         )
 }
 
-pub(crate) fn summary(colors: &ThemeColors, data: LaunchSummary) -> Div {
+pub(crate) fn summary(
+    colors: &ThemeColors,
+    data: LaunchSummary,
+    disclosure: Option<Stateful<Div>>,
+) -> Div {
     let LaunchSummary {
         artwork,
         folder,
@@ -108,20 +112,28 @@ pub(crate) fn summary(colors: &ThemeColors, data: LaunchSummary) -> Div {
             h_stack()
                 .w_full()
                 .min_w(px(0.))
+                .debug_selector(|| "launch-task-status".into())
                 .items_center()
-                .justify_between()
-                .gap(px(7.))
+                .gap(px(8.))
                 .text_size(px(13.))
-                .line_height(px(23.))
+                .line_height(px(20.))
                 .text_color(match phase {
                     LaunchPhase::Completed => colors.stat_green_text,
                     LaunchPhase::Error => colors.danger,
                     _ => colors.text_secondary,
                 })
-                .child(div().min_w(px(0.)).truncate().child(phase_label))
-                .when_some(percent.filter(|_| running), |row, value| {
-                    row.child(div().flex_none().child(format!("{value:.0}%")))
-                }),
+                .child(
+                    h_stack()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().min_w(px(0.)).truncate().child(phase_label))
+                        .when_some(percent.filter(|_| running), |row, value| {
+                            row.child(div().flex_none().child(format!("{value:.0}%")))
+                        }),
+                )
+                .children(disclosure),
         )
         .when_some(result, |summary, message| {
             summary.child(
