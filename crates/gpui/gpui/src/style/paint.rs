@@ -431,7 +431,7 @@ impl Style {
         }
     }
 
-    fn is_border_visible(&self) -> bool {
+    pub(crate) fn is_border_visible(&self) -> bool {
         self.border_color
             .is_some_and(|color| !color.is_transparent())
             && self.border_widths.any(|length| !length.is_zero())

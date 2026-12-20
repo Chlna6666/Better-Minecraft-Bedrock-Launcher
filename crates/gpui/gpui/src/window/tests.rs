@@ -89,6 +89,44 @@ fn decorative_leaves_share_routes_and_keep_their_quads(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn hover_leaf_matches_regular_fill_across_entry_and_exit(cx: &mut TestAppContext) {
+    struct Tile(bool);
+    impl Render for Tile {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let tile = crate::div().id("tile").size(px(24.)).rounded(px(15.))
+                .bg(crate::red()).hover(|style| style.bg(crate::blue()).rounded(px(3.)));
+            if self.0 { tile.key_context("ReferenceTile") } else { tile }
+        }
+    }
+    let (root, context) = cx.add_window_view(|_, _| Tile(false));
+    context.update(|window, cx| {
+        let mut at = |input| {
+            window.dispatch_event(input, cx);
+            let mut draw = |regular| {
+                root.update(cx, |view, _| view.0 = regular);
+                window.refresh();
+                window.draw(cx).clear();
+                window.rendered_frame.scene().quads.iter().copied().collect::<Vec<_>>()
+            };
+            let result = draw(false);
+            assert_eq!(result, draw(true));
+            result
+        };
+        let motion = |position| PlatformInput::MouseMove(MouseMoveEvent {
+            position, pressed_button: None, modifiers: Modifiers::default(),
+        });
+        let normal = at(motion(point(px(60.), px(60.))));
+        let position = point(px(8.), px(8.));
+        let hover = at(motion(position));
+        assert_eq!(normal.len(), 1);
+        assert_ne!(normal, hover);
+        assert_eq!(normal, at(PlatformInput::MouseExited(MouseExitEvent {
+            position, ..Default::default()
+        })));
+    });
+}
+
+#[gpui::test]
 fn passive_leaf_matches_regular_div_paint(cx: &mut TestAppContext) {
     #[derive(Default)]
     struct Tile {

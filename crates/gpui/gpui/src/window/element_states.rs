@@ -124,6 +124,11 @@ impl ElementStates {
         Some(retired)
     }
 
+    pub(super) fn contains(&self, key: &ElementStateKey) -> bool {
+        self.slots.contains_key(key)
+            || self.boundary.as_ref().is_some_and(|boundary| boundary.fresh.contains_key(key))
+    }
+
     pub(super) fn take(&mut self, key: &ElementStateKey) -> Option<Box<dyn Any>> {
         if let Some(boundary) = self.boundary.as_mut() {
             if self.slots.contains_key(key) {

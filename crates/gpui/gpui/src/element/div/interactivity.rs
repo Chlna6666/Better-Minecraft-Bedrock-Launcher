@@ -16,8 +16,8 @@
 
 use crate::fast::interactivity::{LazyVec, Rare};
 use crate::{
-    App, Bounds, ElementId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior,
-    InspectorElementId, KeyContext, LayoutId, Pixels, Point, SharedString, Size, Style,
+    App, Bounds, ElementId, Fill, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior,
+    InspectorElementId, KeyContext, LayoutId, Pixels, Point, Rgba, SharedString, Size, Style,
     StyleRefinement, Visibility, Window, WindowControlArea,
 };
 use std::{
@@ -42,6 +42,25 @@ use super::tooltip::TooltipBuilder;
 mod storage;
 pub(super) use storage::InteractivityBox;
 
+// Keep a plain hover fill inline. A boxed refinement is much larger than the
+// element itself, even when only the background changes.
+pub(crate) enum HoverStyle {
+    Solid(Rgba),
+    Refine(Box<StyleRefinement>),
+}
+
+impl From<StyleRefinement> for HoverStyle {
+    fn from(mut style: StyleRefinement) -> Self {
+        if let Some(Fill::Color(fill)) = style.background.take() {
+            if !style.is_some() && fill == fill.solid.into() {
+                return Self::Solid(fill.solid);
+            }
+            style.background = Some(Fill::Color(fill));
+        }
+        Self::Refine(Box::new(style))
+    }
+}
+
 /// The interactivity struct. Powers all of the general-purpose interactivity in the `Div` element.
 #[derive(Default)]
 pub struct Interactivity {
@@ -65,7 +84,7 @@ pub struct Interactivity {
     pub base_style: StyleRefinement,
     pub(crate) focus_style: Option<Box<StyleRefinement>>,
     pub(crate) in_focus_style: Option<Box<StyleRefinement>>,
-    pub(crate) hover_style: Option<Box<StyleRefinement>>,
+    pub(crate) hover_style: Option<HoverStyle>,
     pub(crate) group_hover_style: Rare<GroupStyle>,
     pub(crate) active_style: Option<Box<StyleRefinement>>,
     pub(crate) group_active_style: Rare<GroupStyle>,
@@ -168,6 +187,16 @@ impl Interactivity {
         )
     }
 
+    pub(super) fn sync_prepaint_state(
+        &mut self,
+        state: &mut InteractiveElementState,
+        hitbox: Option<&Hitbox>,
+        window: &mut Window,
+    ) {
+        self.active = Some(state.clicked_state.as_ref().is_some_and(|state| state.borrow().element));
+        self.sync_active_tooltip(state, hitbox.map(|h| h.id), window);
+    }
+
     /// Commit the bounds of this element according to this interactivity state's configured styles.
     pub fn prepaint<R>(
         &mut self,
@@ -193,15 +222,6 @@ impl Interactivity {
                     element_state.map(|element_state| element_state.unwrap_or_default());
                 let style = self.compute_style_internal(None, element_state.as_ref(), window, cx);
 
-                if let Some(element_state) = element_state.as_mut() {
-                    self.active = Some(
-                        element_state
-                            .clicked_state
-                            .as_ref()
-                            .is_some_and(|state| state.borrow().element),
-                    );
-                }
-
                 window.with_element_scale(bounds, style.scale, style.transform_origin, |window| {
                     window.with_text_style(style.text_style().cloned(), |window| {
                         window.with_content_mask(
@@ -214,11 +234,7 @@ impl Interactivity {
                                 };
 
                                 if let Some(element_state) = element_state.as_mut() {
-                                    self.sync_active_tooltip(
-                                        element_state,
-                                        hitbox.as_ref().map(|h| h.id),
-                                        window,
-                                    );
+                                    self.sync_prepaint_state(element_state, hitbox.as_ref(), window);
                                 }
                                 let scroll_offset =
                                     self.clamp_scroll_position(bounds, &style, window, cx);

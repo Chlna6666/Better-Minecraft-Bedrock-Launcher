@@ -14,7 +14,7 @@ type StackSafe<T> = stacksafe::StackSafe<T>;
 type StackSafe<T> = T;
 
 use super::event::{InteractiveElement, StatefulInteractiveElement};
-use super::interactivity::{Interactivity, InteractivityBox};
+use super::interactivity::{HoverStyle, Interactivity, InteractivityBox};
 
 /// Construct a new [`Div`] element.
 #[track_caller]
@@ -98,7 +98,10 @@ impl Div {
             && (descendants != ScrollCapture::ClippedRow
                 || (self.interactivity.hover_style.is_none() && base.mouse_cursor.is_none()))
             && capture_style(base, capture)
-            && self.interactivity.hover_style.as_deref().is_none_or(|style| capture_style(style, capture))
+            && match &self.interactivity.hover_style {
+                Some(HoverStyle::Refine(style)) => capture_style(style, capture),
+                _ => true,
+            }
             && self.interactivity.active_style.as_deref().is_none_or(|style| capture_style(style, capture))
             && self.children.iter_mut().all(|child|
                 child.can_capture_scrolling_subtree_with_views(descendants, allow_built_views))
@@ -166,64 +169,31 @@ impl Div {
         self.interactivity.hover_style.is_none() && self.interactivity_can_move(ScrollCapture::Row)
     }
 
-    fn is_passive_leaf(&self) -> bool {
-        self.children.is_empty()
-            && self.prepaint_listener.is_none()
-            && self.interactivity.element_id.is_none()
-            && self.interactivity.base_style.mouse_cursor.is_none()
-            && !clips_content(&self.interactivity.base_style)
-            && self.interactivity_is_reconciliation_transparent()
-    }
-
-    fn paint_leaf_fill(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) -> bool {
+    // The resolved layout style already includes every base refinement. A static
+    // container can reuse its fill and text refinements for both subsequent walks.
+    // Hover-only leaves still get a hitbox and use normal paint when hovered.
+    fn paint_fill(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let style = &self.interactivity.base_style;
-        let Some(background) = style.background.as_ref().and_then(Fill::color) else {
-            return false;
-        };
-        let corners = &style.corner_radii;
-        if background.is_transparent()
-            || style
-                .visibility
-                .is_some_and(|visibility| visibility != Visibility::Visible)
-            || style.opacity.is_some()
-            || style.scale.is_some_and(|scale| scale != 1.0)
-            || style.background_blur.is_some()
-            || style.filter_blur.is_some()
-            || style.transition.is_some()
-            || style
-                .box_shadow
-                .as_ref()
-                .is_some_and(|shadows| !shadows.is_empty())
-            || style.border_color.is_some_and(|color| !color.is_transparent())
-            || [
-                corners.top_left,
-                corners.top_right,
-                corners.bottom_right,
-                corners.bottom_left,
-            ]
-            .iter()
-            .any(|radius| radius.is_some_and(|radius| !radius.is_zero()))
-            || window.debug_visualization(cx).show_layout_bounds
+        if let Some(background) = style.background.as_ref().and_then(Fill::color)
+            && !background.is_transparent()
         {
-            return false;
-        }
-        #[cfg(debug_assertions)]
-        if style.debug == Some(true)
-            || style.debug_below == Some(true)
-            || cx.has_global::<crate::DebugBelow>()
+            if !window.static_quad_is_outside_clip(bounds) {
+                let mut corners = crate::Corners::<crate::AbsoluteLength>::default();
+                corners.refine(&style.corner_radii);
+                let radii = corners.to_pixels(window.rem_size()).clamp_radii_for_quad_size(bounds.size);
+                crate::paint_background_fill(
+                    window,
+                    bounds,
+                    background,
+                    radii,
+                    style.border_style.unwrap_or_default(),
+                );
+            }
+        } else if self.interactivity.hover_style.is_none()
+            && style.text.as_ref().is_none_or(|text| !text.is_some())
         {
-            return false;
+            window.record_element_traversal_only(bounds, cx);
         }
-        if !window.static_quad_is_outside_clip(bounds) {
-            crate::paint_background_fill(
-                window,
-                bounds,
-                background,
-                Default::default(),
-                style.border_style.unwrap_or_default(),
-            );
-        }
-        true
     }
 
     fn interactivity_can_move(&self, capture: ScrollCapture) -> bool {
@@ -315,6 +285,8 @@ pub(crate) fn capture_style(style: &StyleRefinement, capture: ScrollCapture) -> 
 pub struct DivLayout {
     pub(crate) child_layout_ids: SmallVec<[LayoutId; 2]>,
     pub(in crate::element) passive_leaf: bool,
+    direct: bool,
+    fresh_hover: bool,
 }
 
 /// Paint-time state for a [`Div`].
@@ -409,6 +381,23 @@ impl Element for Div {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        let hover = self.interactivity.hover_style.is_some();
+        let simple = inspector_id.is_none()
+            && self.prepaint_listener.is_none()
+            && self.interactivity.base_style.mouse_cursor.is_none()
+            && !clips_content(&self.interactivity.base_style)
+            && (if hover {
+                self.children.is_empty() && !cfg!(debug_assertions)
+            } else {
+                global_id.is_none() && self.interactivity.element_id.is_none()
+            })
+            && self.interactivity_can_move(ScrollCapture::Row);
+        // A hover-only leaf with no history needs a hitbox, but no state slot.
+        // An existing ID still has to resolve clicks and retire old tooltips.
+        let fresh_hover = simple && hover && global_id.is_some_and(|id| {
+            !window.has_element_state::<super::state::InteractiveElementState>(id)
+        });
+        let mut direct = false;
         let mut child_layout_ids = SmallVec::new();
         let image_cache = self
             .image_cache
@@ -417,11 +406,15 @@ impl Element for Div {
 
         let layout_id = window.with_image_cache(image_cache, |window| {
             self.interactivity.request_layout(
-                global_id,
+                if fresh_hover { None } else { global_id },
                 inspector_id,
                 window,
                 cx,
                 |style, window, cx| {
+                    direct = simple
+                        && style_allows_traversal_only(&style, window, cx)
+                        && style.box_shadow.is_empty()
+                        && !style.is_border_visible();
                     window.with_text_style(style.text_style().cloned(), |window| {
                         child_layout_ids = self
                             .children
@@ -438,7 +431,9 @@ impl Element for Div {
             layout_id,
             DivLayout {
                 child_layout_ids,
-                passive_leaf: global_id.is_none() && inspector_id.is_none() && self.is_passive_leaf(),
+                passive_leaf: simple && !hover && self.children.is_empty(),
+                direct,
+                fresh_hover,
             },
         )
     }
@@ -453,15 +448,39 @@ impl Element for Div {
         window: &mut Window,
         cx: &mut App,
     ) -> DivPrepaint {
-        if request_layout.passive_leaf && !window.is_inspector_picking(cx) {
+        if (request_layout.direct || request_layout.passive_leaf) && !window.is_inspector_picking(cx) {
             self.interactivity.content_size = bounds.size;
+            let hitbox = if self.interactivity.hover_style.is_some() {
+                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                if request_layout.fresh_hover {
+                    self.interactivity.active = Some(false);
+                } else if let Some(id) = global_id {
+                    window.with_element_state(id, |state: Option<super::state::InteractiveElementState>, window| {
+                        let mut state = state.unwrap_or_default();
+                        self.interactivity.sync_prepaint_state(&mut state, Some(&hitbox), window);
+                        ((), state)
+                    });
+                }
+                Some(hitbox)
+            } else {
+                None
+            };
+            if !self.children.is_empty() {
+                let text = self.interactivity.base_style.text.as_ref().filter(|text| text.is_some());
+                window.with_text_style(text.cloned(), |window| {
+                    for child in &mut self.children {
+                        child.prepaint(window, cx);
+                    }
+                });
+            }
             return DivPrepaint {
-                hitbox: None,
+                hitbox,
                 reconciliation_transparent: false,
-                passive_leaf: true,
+                passive_leaf: request_layout.passive_leaf,
                 scroll_capture: None,
             };
         }
+        request_layout.direct = false;
         let has_prepaint_listener = self.prepaint_listener.is_some();
         let mut children_bounds = Vec::with_capacity(if has_prepaint_listener {
             request_layout.child_layout_ids.len()
@@ -604,16 +623,40 @@ impl Element for Div {
         global_id: Option<&GlobalElementId>,
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        request_layout: &mut Self::RequestLayoutState,
         prepaint: &mut DivPrepaint,
         window: &mut Window,
         cx: &mut App,
     ) {
+        if request_layout.direct
+            && !window.debug_visualization(cx).show_layout_bounds
+            && prepaint.hitbox.as_ref().is_none_or(|hitbox| {
+                !cx.has_active_drag() && !hitbox.is_hovered(window)
+            })
+            && {
+                #[cfg(debug_assertions)]
+                { !cx.has_global::<crate::DebugBelow>() }
+                #[cfg(not(debug_assertions))]
+                { true }
+            }
+        {
+            self.interactivity.hovered = prepaint.hitbox.as_ref().map(|_| false);
+            self.paint_fill(bounds, window, cx);
+            if let Some(hitbox) = &prepaint.hitbox {
+                Interactivity::register_hover_style(hitbox, false, window);
+            }
+            if !self.children.is_empty() {
+                let text = self.interactivity.base_style.text.as_ref().filter(|text| text.is_some());
+                window.with_text_style(text.cloned(), |window| {
+                    for child in &mut self.children {
+                        child.paint(window, cx);
+                    }
+                });
+            }
+            return;
+        }
         if prepaint.passive_leaf {
             self.interactivity.hovered = None;
-            if self.paint_leaf_fill(bounds, window, cx) {
-                return;
-            }
             let style = self.interactivity.compute_style_internal(None, None, window, cx);
             if style_is_reconciliation_transparent(&style, window, cx) {
                 window.record_element_traversal_only(bounds, cx);

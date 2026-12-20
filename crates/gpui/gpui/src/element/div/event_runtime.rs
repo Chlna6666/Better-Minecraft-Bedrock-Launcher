@@ -72,34 +72,7 @@ impl Interactivity {
         let hover_changes_style = self.hover_style.is_some()
             || cx.active_drag.is_some() && !self.drag_over_styles.is_empty();
         if hover_changes_style {
-            let hitbox = hitbox.clone();
-            let was_hovered = hitbox.is_hovered(window);
-            let current_view = window.current_view();
-
-
-            // The platform reports window leave separately from pointer motion. The old global
-            // Window::refresh path hid this gap by repainting every view. Instead, clear the
-            // window hit-test before MouseExited dispatch and invalidate only the retained hover
-            // boundary that was actually active.
-            if was_hovered {
-                let exit_hitbox = hitbox.clone();
-
-                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture {
-                        window.notify_interactive_region(
-                            current_view,
-
-                            exit_hitbox.bounds,
-
-                            cx,
-                        );
-                    }
-                });
-            }
-
-            window.on_hover_style_transition(
-                hitbox.id, was_hovered, Some(current_view), hitbox.bounds, true,
-            );
+            Self::register_hover_style(hitbox, hitbox.is_hovered(window), window);
         }
         let drag_cursor_style = self.base_style.mouse_cursor;
 
@@ -297,8 +270,11 @@ impl Interactivity {
                 );
             }
 
+            if !has_active_style {
+                return;
+            }
             let active_state = element_state.ensure_clicked_state();
-            if has_active_style && active_state.borrow().is_clicked() {
+            if active_state.borrow().is_clicked() {
                 let hitbox = hitbox.clone();
                 let current_view = window.current_view();
 
@@ -329,7 +305,7 @@ impl Interactivity {
                         );
                     }
                 });
-            } else if has_active_style {
+            } else {
                 let active_group_hitbox = self
                     .group_active_style
                     .as_ref()
@@ -359,6 +335,21 @@ impl Interactivity {
                 });
             }
         }
+    }
+
+    pub(super) fn register_hover_style(hitbox: &Hitbox, was_hovered: bool, window: &mut Window) {
+        let current_view = window.current_view();
+        let bounds = hitbox.bounds;
+        // Window leave is independent of pointer motion. Invalidate the active
+        // retained boundary even if the next mouse move is outside the window.
+        if was_hovered {
+            window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    window.notify_interactive_region(current_view, bounds, cx);
+                }
+            });
+        }
+        window.on_hover_style_transition(hitbox.id, was_hovered, Some(current_view), bounds, true);
     }
 
     pub(crate) fn paint_keyboard_listeners(&mut self, window: &mut Window, _cx: &mut App) {

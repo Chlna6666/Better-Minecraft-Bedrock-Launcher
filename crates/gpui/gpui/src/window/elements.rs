@@ -92,55 +92,24 @@ impl Window {
     where
         S: 'static,
     {
-        fn empty_state_slot<S: 'static>() -> Box<dyn Any> {
-            Box::new(None::<S>)
-        }
-
-        let mut f = Some(f);
-        let mut result = None;
-        self.with_element_state_erased(
-            global_id,
-            TypeId::of::<S>(),
-            empty_state_slot::<S>,
-            &mut |initialized, state_slot, window| {
-                let state_slot = state_slot
-                    .downcast_mut::<Option<S>>()
-                    .expect("element state slot type must match its key");
-                let state = if initialized {
-                    Some(state_slot.take().expect(
-                        "reentrant call to with_element_state for the same state type and element id",
-                    ))
-                } else {
-                    debug_assert!(state_slot.is_none());
-                    None
-                };
-                let (value, state) = f
-                    .take()
-                    .expect("element state callback must execute exactly once")(state, window);
-                result = Some(value);
-                state_slot.replace(state);
-            },
-        );
-        result.expect("element state callback must produce a result")
+        self.invalidator.debug_assert_paint_or_prepaint();
+        let key = (global_id.clone(), TypeId::of::<S>());
+        self.next_frame.accessed_element_states.push(Some(key.clone()));
+        let mut slot = self.element_states.take(&key).map(|value| {
+            value.downcast::<Option<S>>().expect("element state slot type must match its key")
+        });
+        let previous = slot.as_mut().map(|value| value.take().expect(
+            "reentrant call to with_element_state for the same state type and element id",
+        ));
+        let (result, state) = f(previous, self);
+        let mut slot = slot.unwrap_or_else(|| Box::new(None));
+        *slot = Some(state);
+        self.element_states.store(key, slot);
+        result
     }
 
-    #[inline(never)]
-    fn with_element_state_erased(
-        &mut self,
-        global_id: &GlobalElementId,
-        state_type: TypeId,
-        empty_state_slot: fn() -> Box<dyn Any>,
-        f: &mut dyn FnMut(bool, &mut dyn Any, &mut Self),
-    ) {
-        self.invalidator.debug_assert_paint_or_prepaint();
-
-        let key = (global_id.clone(), state_type);
-        self.next_frame.accessed_element_states.push(Some(key.clone()));
-        let existing = self.element_states.take(&key);
-        let initialized = existing.is_some();
-        let mut inner = existing.unwrap_or_else(empty_state_slot);
-        f(initialized, inner.as_mut(), self);
-        self.element_states.store(key, inner);
+    pub(crate) fn has_element_state<S: 'static>(&self, id: &GlobalElementId) -> bool {
+        self.element_states.contains(&(id.clone(), TypeId::of::<S>()))
     }
 
     /// A variant of `with_element_state` that allows the element's id to be optional. This is a convenience

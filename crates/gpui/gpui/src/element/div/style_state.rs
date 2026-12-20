@@ -33,7 +33,7 @@ impl GroupHitboxes {
     }
 }
 
-use super::interactivity::Interactivity;
+use super::interactivity::{HoverStyle, Interactivity};
 use super::state::InteractiveElementState;
 
 impl Interactivity {
@@ -161,7 +161,10 @@ impl Interactivity {
                     && hitbox.is_hovered(window)
                 {
                     record_style_refine(1);
-                    style.refine(hover_style)
+                    match hover_style {
+                        HoverStyle::Solid(color) => style.background = Some((*color).into()),
+                        HoverStyle::Refine(hover) => style.refine(hover),
+                    }
                 }
             }
 

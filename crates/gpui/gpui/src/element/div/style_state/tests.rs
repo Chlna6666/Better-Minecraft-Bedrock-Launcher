@@ -1,6 +1,16 @@
 use super::*;
 use crate::{StyleRefinement, TestAppContext};
 
+#[test]
+fn inline_hover_preserves_color_and_falls_back_for_other_properties() {
+    use crate::{Styled, rgba};
+    let color = rgba(0x1337c0ab);
+    let plain = StyleRefinement::default().bg(color);
+    assert!(matches!(HoverStyle::from(plain.clone()), HoverStyle::Solid(c) if c == color));
+    let complex = plain.opacity(0.5);
+    assert!(matches!(HoverStyle::from(complex.clone()), HoverStyle::Refine(s) if *s == complex));
+}
+
 #[gpui::test]
 fn style_reads_leave_click_state_unallocated_until_input_registration(cx: &mut TestAppContext) {
     let window = cx.add_empty_window();
