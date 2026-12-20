@@ -544,6 +544,9 @@ async fn restore_session(generation: u64) -> Result<AuthSnapshot, AuthError> {
             wine_bridge::clear_all_prefix_credentials()?;
         }
         if let Some((catalog, profile, refresh_token)) = secret_store::load_active_account()? {
+            if secret_store::remove_duplicate_legacy_token(&catalog, &refresh_token).is_err() {
+                tracing::warn!("无法清理重复的旧版 Microsoft 登录凭据，将在下次启动时重试");
+            }
             return Ok(StoredLoginCandidate {
                 catalog,
                 profile: Some(profile),

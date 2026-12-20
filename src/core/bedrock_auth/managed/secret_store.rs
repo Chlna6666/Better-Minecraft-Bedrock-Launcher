@@ -200,6 +200,27 @@ pub(super) fn load_legacy_refresh_token() -> Result<Option<SecretString>, String
     }
 }
 
+/// A previous migration may have persisted the indexed token but failed to
+/// remove its single-account copy. Never discard a different, unindexed login.
+pub(super) fn remove_duplicate_legacy_token(
+    catalog: &AccountCatalog,
+    active: &SecretString,
+) -> Result<(), String> {
+    let Some(legacy) = load_legacy_refresh_token()? else { return Ok(()) };
+    if legacy.expose_secret() == active.expose_secret() {
+        return delete_legacy_refresh_token();
+    }
+    for profile in &catalog.profiles {
+        if catalog.active_account_id.as_deref() != Some(profile.xuid.as_str())
+            && let Some(token) = load_account_refresh_token(&profile.xuid)?
+            && token.expose_secret() == legacy.expose_secret()
+        {
+            return delete_legacy_refresh_token();
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn delete_legacy_refresh_token() -> Result<(), String> {
     match entry(LEGACY_REFRESH_TOKEN_KEY)?.delete_credential() {
         Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
