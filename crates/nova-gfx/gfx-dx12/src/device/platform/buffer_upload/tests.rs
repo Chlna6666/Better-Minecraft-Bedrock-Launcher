@@ -49,6 +49,27 @@ fn native_buffer_upload_reuses_completed_pages_and_commands() {
 }
 
 #[test]
+#[ignore = "requires D3D12 hardware; checks persistent CPU upload mapping and handle reuse"]
+fn native_cpu_writes_share_one_mapping_until_retirement() {
+    let mut device = Dx12Device::new(&gfx_core::DeviceDescriptor::default()).unwrap();
+    let id = buffer(&mut device, MemoryLocation::CpuToGpu);
+    assert!(device.buffers.get(id).unwrap().upload.is_none());
+    device.write_buffer(id, 0, &[1; 16]).unwrap();
+    let address = device.buffers.get(id).unwrap().upload.as_ref().unwrap().mapped;
+    ResourceDevice::write_buffer_batch(&mut device, [write(id, 4, &[2; 8]), write(id, 8, &[3; 4])]).unwrap();
+    assert_eq!(device.buffers.get(id).unwrap().upload.as_ref().unwrap().mapped, address);
+    assert!(device.write_buffer(id, 15, &[4; 2]).is_err());
+    assert_eq!(read(&mut device, id), [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 1, 1, 1, 1]);
+    device.destroy_buffer(id).unwrap();
+    let next = buffer(&mut device, MemoryLocation::CpuToGpu);
+    assert!(device.buffers.get(next).unwrap().upload.is_none());
+    assert!(device.write_buffer(id, 0, &[9]).is_err());
+    device.write_buffer(next, 0, &[7; 16]).unwrap();
+    assert_eq!(read(&mut device, next), [7; 16]);
+    device.destroy_buffer(next).unwrap();
+}
+
+#[test]
 fn native_batch_preserves_overlap_and_signals_once() {
     let mut device = match Dx12Device::new(&gfx_core::DeviceDescriptor::default()) {
         Ok(device) => device,
@@ -97,6 +118,38 @@ fn native_batch_preserves_overlap_and_signals_once() {
     );
 }
 
+#[test]
+#[ignore = "requires D3D12 hardware; verifies that a recycled empty encoder cannot replay a copy"]
+fn retired_direct_encoder_is_empty_on_public_acquisition() {
+    let mut device = Dx12Device::new(&gfx_core::DeviceDescriptor::default()).unwrap();
+    let source = buffer(&mut device, MemoryLocation::CpuToGpu);
+    let target = buffer(&mut device, MemoryLocation::GpuToCpu);
+    let src = device.buffers.get(source).unwrap().resource.clone().unwrap();
+    let dst = device.buffers.get(target).unwrap().resource.clone().unwrap();
+    for (value, empty, expected) in [(1, false, 1), (2, true, 1), (3, false, 3)] {
+        ResourceDevice::write_buffer_batch(&mut device, [write(source, 0, &[value; 16])]).unwrap();
+        let encoder = if empty {
+            device.create_command_encoder(&CommandEncoderDescriptor { label: None }).unwrap()
+        } else {
+            let id = device.acquire_direct_encoder(false).unwrap();
+            device.begin_texture_command_encoder(id, None).unwrap();
+            let encoder = device.command_encoders.get(id).unwrap();
+            let list = encoder.command_list.as_ref().unwrap();
+            // SAFETY: Both allocations contain 16 bytes and stay alive through the fence.
+            unsafe { list.CopyBufferRegion(&dst, 0, &src, 0, 16) };
+            device.finish_texture_command_encoder(id).unwrap();
+            id
+        };
+        let submission = device.submit_deferred(encoder).unwrap();
+        device.wait_submission(submission).unwrap();
+        device.poll_cleanup();
+        assert_eq!(device.free_command_encoders.len(), 1);
+        assert_eq!(read_bytes(&dst), [expected; 16]);
+    }
+    device.destroy_buffer(source).unwrap();
+    device.destroy_buffer(target).unwrap();
+}
+
 fn write(buffer: BufferId, offset: u64, data: &[u8]) -> BufferWrite<'_> {
     BufferWrite {
         descriptor: BufferWriteDescriptor { buffer, offset },
@@ -143,6 +196,12 @@ fn read(device: &mut Dx12Device, id: BufferId) -> Vec<u8> {
             len: 16,
         })
         .expect("readback copy");
+    let bytes = read_bytes(&target);
+    device.destroy_buffer(readback).expect("release readback");
+    bytes
+}
+
+fn read_bytes(target: &ID3D12Resource) -> Vec<u8> {
     let mut pointer = ptr::null_mut();
     // SAFETY: The readback copy completed, and the range covers this sixteen-byte buffer.
     unsafe {
@@ -157,6 +216,5 @@ fn read(device: &mut Dx12Device, id: BufferId) -> Vec<u8> {
     let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), 16) }.to_vec();
     // SAFETY: Balance the successful Map without declaring CPU writes.
     unsafe { target.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
-    device.destroy_buffer(readback).expect("release readback");
     bytes
 }

@@ -232,7 +232,7 @@ impl Dx12Device {
             program
         };
 
-        let encoder = self.create_command_encoder(&CommandEncoderDescriptor { label: None })?;
+        let encoder = self.acquire_direct_encoder(false)?;
         self.command_encoders
             .get_mut(encoder)?
             .compute_resources
@@ -849,7 +849,7 @@ impl Dx12Device {
         let encoder = match if dedicated_compute {
             self.create_compute_command_encoder()
         } else {
-            self.create_command_encoder(&CommandEncoderDescriptor { label: None })
+            self.acquire_direct_encoder(false)
         } {
             Ok(encoder) => encoder,
             Err(error) => {

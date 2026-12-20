@@ -857,6 +857,7 @@ mod platform {
             desc.validate()?;
             let resource = create_buffer_resource(&self.device, desc)?;
             Ok(self.buffers.insert(Dx12Buffer {
+                upload: None,
                 desc: desc.clone(),
                 resource: Some(resource),
                 state: initial_buffer_state(desc),
@@ -1267,22 +1268,28 @@ mod platform {
                 let slot = self.rtv_heap.allocate()?;
                 // SAFETY: Texture was created by this device with color attachment usage and RTV handle is valid.
                 unsafe {
-                    // Default RTVs always target mip zero. Explicitly select
-                    // each mip when building a GPU depth/lighting hierarchy.
-                    let rtv = windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC {
-                        Format: format_to_dxgi(desc.format),
-                        ViewDimension:
-                            windows::Win32::Graphics::Direct3D12::D3D12_RTV_DIMENSION_TEXTURE2D,
-                        Anonymous:
-                            windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                                Texture2D: windows::Win32::Graphics::Direct3D12::D3D12_TEX2D_RTV {
-                                    MipSlice: desc.base_mip_level,
-                                    PlaneSlice: 0,
-                                },
-                            },
+                    // The default view of a typed color resource selects mip zero
+                    // and inherits its sample dimension (TEXTURE2DMS for MSAA).
+                    // Only single-sample hierarchies can select a higher mip.
+                    use windows::Win32::Graphics::Direct3D12::{
+                        D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RENDER_TARGET_VIEW_DESC_0,
+                        D3D12_RTV_DIMENSION_TEXTURE2D, D3D12_TEX2D_RTV,
                     };
-                    self.device
-                        .CreateRenderTargetView(&resource, Some(&rtv), slot.cpu_handle);
+                    let rtv = (desc.base_mip_level != 0).then(|| D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: format_to_dxgi(desc.format),
+                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_RTV {
+                                MipSlice: desc.base_mip_level,
+                                PlaneSlice: 0,
+                            },
+                        },
+                    });
+                    self.device.CreateRenderTargetView(
+                        &resource,
+                        rtv.as_ref().map(std::ptr::from_ref),
+                        slot.cpu_handle,
+                    );
                 }
                 Some(slot)
             } else {
@@ -2006,70 +2013,62 @@ mod platform {
             &mut self,
             _desc: &CommandEncoderDescriptor,
         ) -> Result<CommandEncoderId> {
+            // An explicit encoder can be submitted without recording any commands.
+            self.acquire_direct_encoder(true)
+        }
+
+        // Internal passes always reset with their own initial PSO before submitting.
+        // Clear a retired list here only for callers allowed to submit it empty.
+        fn acquire_direct_encoder(&mut self, initialize_empty: bool) -> Result<CommandEncoderId> {
             // Only poll when the idle cache is empty; a completed fence gives us
             // exclusive command-allocator ownership without stalling the CPU.
             if self.free_command_encoders.is_empty() && !self.deferred_command_encoders.is_empty() {
                 self.poll_cleanup();
             }
 
-            let (allocator, command_list, timestamps) = if let Some(mut retired) =
-                self.free_command_encoders.pop()
-            {
-                let allocator = retired.allocator.take().ok_or_else(|| {
-                    Error::Backend("retired DX12 encoder is missing its allocator".to_string())
-                })?;
-                let command_list = retired.command_list.take().ok_or_else(|| {
-                    Error::Backend("retired DX12 encoder is missing its command list".to_string())
-                })?;
-                // SAFETY: poll_cleanup only places encoders here when their queue
-                // fence has completed. Reset clears every previous command so even
-                // the older submit path cannot accidentally replay an old frame.
-                unsafe { allocator.Reset() }.map_err(|error| Error::Backend(error.to_string()))?;
-                unsafe { command_list.Reset(&allocator, None) }
-                    .map_err(|error| Error::Backend(error.to_string()))?;
-                // New encoders are initially closed; the recording paths reset them
-                // again with their actual pipeline state before recording.
-                unsafe { command_list.Close() }
-                    .map_err(|error| Error::Backend(error.to_string()))?;
-                (allocator, command_list, retired.timestamps.take())
-            } else {
-                let allocator = create_command_allocator(&self.device)?;
-                let command_list = create_command_list(&self.device, &allocator)?;
-                // SAFETY: Newly created command lists start open; close it so frame recording can reset it.
-                unsafe { command_list.Close() }
-                    .map_err(|error| Error::Backend(error.to_string()))?;
-                let timestamps = if self.timestamp_frequency.is_some() {
-                    match create_dx12_timestamp_queries(
-                        &self.device,
-                        "nova-gfx DX12 frame timestamps",
-                    ) {
-                        Ok(queries) => Some(queries),
-                        Err(error) => {
-                            log::warn!("nova-gfx DX12 frame timestamps unavailable: {error}");
-                            None
-                        }
+            if let Some(retired) = self.free_command_encoders.pop() {
+                if initialize_empty {
+                    let allocator = retired.allocator.as_ref().ok_or_else(|| {
+                        Error::Backend("retired DX12 encoder is missing its allocator".into())
+                    })?;
+                    let command_list = retired.command_list.as_ref().ok_or_else(|| {
+                        Error::Backend("retired DX12 encoder is missing its command list".into())
+                    })?;
+                    // SAFETY: Only completed DIRECT submissions enter this pool.
+                    unsafe {
+                        allocator.Reset().map_err(|error| Error::Backend(error.to_string()))?;
+                        command_list.Reset(allocator, None).map_err(|error| Error::Backend(error.to_string()))?;
+                        command_list.Close().map_err(|error| Error::Backend(error.to_string()))?;
                     }
-                } else {
-                    None
-                };
-                (allocator, command_list, timestamps)
-            };
+                }
+                return Ok(self.command_encoders.insert(retired));
+            }
 
+            let allocator = create_command_allocator(&self.device)?;
+            let command_list = create_command_list(&self.device, &allocator)?;
+            // SAFETY: Newly created command lists start open; close it so frame recording can reset it.
+            unsafe { command_list.Close() }
+                .map_err(|error| Error::Backend(error.to_string()))?;
+            let timestamps = if self.timestamp_frequency.is_some() {
+                match create_dx12_timestamp_queries(
+                    &self.device,
+                    "nova-gfx DX12 frame timestamps",
+                ) {
+                    Ok(queries) => Some(queries),
+                    Err(error) => {
+                        log::warn!("nova-gfx DX12 frame timestamps unavailable: {error}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             Ok(self.command_encoders.insert(Dx12CommandEncoder {
                 command_type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                native_buffer_owners: Vec::new(),
                 allocator: Some(allocator),
                 command_list: Some(command_list),
                 timestamps,
-                frame_probe: false,
-                gpu_work_tag: None,
-                gpu_work_frequency_hz: None,
-                gpu_draw_queries: Vec::new(),
-                submitted: false,
-                swapchain: None,
-                compute_resources: Vec::new(),
-                indirect_resources: Vec::new(),
-                buffer_states: Default::default(),
+                ..Default::default()
             }))
         }
 
@@ -2104,19 +2103,10 @@ mod platform {
             unsafe { command_list.Close() }.map_err(|error| Error::Backend(error.to_string()))?;
             Ok(self.command_encoders.insert(Dx12CommandEncoder {
                 command_type: kind,
-                native_buffer_owners: Vec::new(),
                 allocator: Some(allocator),
                 command_list: Some(command_list),
                 timestamps: None,
-                frame_probe: false,
-                gpu_work_tag: None,
-                gpu_work_frequency_hz: None,
-                gpu_draw_queries: Vec::new(),
-                submitted: false,
-                swapchain: None,
-                compute_resources: Vec::new(),
-                indirect_resources: Vec::new(),
-                buffer_states: Default::default(),
+                ..Default::default()
             }))
         }
 
@@ -2160,9 +2150,7 @@ mod platform {
             if transitions.is_empty() {
                 return Ok(());
             }
-            let encoder = self.create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("DX12 native queue release".into()),
-            })?;
+            let encoder = self.acquire_direct_encoder(false)?;
             let release = (|| -> Result<u64> {
                 self.begin_texture_command_encoder(encoder, None)?;
                 let command = self
@@ -2726,7 +2714,7 @@ mod platform {
                 }
             }
 
-            let encoder = self.create_command_encoder(&CommandEncoderDescriptor { label: None })?;
+            let encoder = self.acquire_direct_encoder(false)?;
             // A Clear-only texture pass is valid. The first pass may have no
             // draws (for example, an isolated blur source clear); find the
             // first real PSO, or reset the list without a PSO when all passes
@@ -2849,7 +2837,7 @@ mod platform {
         ) -> Result<(SubmissionId, gfx_core::PresentTimings)> {
             let render_damage = self.prepare_swapchain_damage(swapchain, damage)?;
             let encoder_started = Instant::now();
-            let encoder = self.create_command_encoder(&CommandEncoderDescriptor { label: None })?;
+            let encoder = self.acquire_direct_encoder(false)?;
             let command_encoder_create = encoder_started.elapsed();
             let record_started = Instant::now();
             let result = self.record_swapchain_pass(
@@ -3330,19 +3318,10 @@ mod platform {
                 {
                     free_encoders.push(Dx12CommandEncoder {
                         command_type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                        native_buffer_owners: Vec::new(),
                         allocator: pending._encoder.allocator.take(),
                         command_list: pending._encoder.command_list.take(),
                         timestamps: pending._encoder.timestamps.take(),
-                        frame_probe: false,
-                        gpu_work_tag: None,
-                        gpu_work_frequency_hz: None,
-                        gpu_draw_queries: Vec::new(),
-                        submitted: false,
-                        swapchain: None,
-                        compute_resources: Vec::new(),
-                        indirect_resources: Vec::new(),
-                        buffer_states: Default::default(),
+                        ..Default::default()
                     });
                 }
                 false
@@ -7441,23 +7420,6 @@ mod platform {
         len: u64,
     }
 
-    fn upload_to_mapped_buffer(
-        resource: &ID3D12Resource,
-        offset: usize,
-        data: &[u8],
-    ) -> Result<()> {
-        let mut mapped = ptr::null_mut();
-        // SAFETY: Resource is an upload heap buffer and the mapped range is written immediately.
-        unsafe { resource.Map(0, None, Some(&raw mut mapped)) }
-            .map_err(|error| Error::Backend(error.to_string()))?;
-        // SAFETY: Mapped pointer is valid for the buffer allocation and offset/range was checked by caller.
-        unsafe {
-            ptr::copy_nonoverlapping(data.as_ptr(), mapped.cast::<u8>().add(offset), data.len());
-            resource.Unmap(0, None);
-        }
-        Ok(())
-    }
-
     fn upload_textures_2d(
         device: &ID3D12Device,
         queue: &ID3D12CommandQueue,
@@ -7830,7 +7792,7 @@ mod platform {
             memory_location: MemoryLocation::CpuToGpu,
         };
         let buffer = create_buffer_resource(device, &buffer_desc)?;
-        upload_to_mapped_buffer(&buffer, 0, &bytes)?;
+        Dx12UploadPage::new(buffer.clone(), buffer_desc.size)?.write(0, &bytes)?;
         Ok(buffer)
     }
 
@@ -8212,9 +8174,11 @@ mod platform {
         }
     }
 
-    #[derive(Clone)]
     struct Dx12Buffer {
         desc: BufferDescriptor,
+        // Lazily mapped on the first CPU write. The deferred-release queue
+        // owns this mapping with the buffer through its last submission.
+        upload: Option<Dx12UploadPage>,
         resource: Option<ID3D12Resource>,
         /// Current resource state, tracked so staging copies can transition the buffer correctly.
         state: D3D12_RESOURCE_STATES,
@@ -8236,9 +8200,10 @@ mod platform {
     impl Dx12UploadPage {
         fn new(resource: ID3D12Resource, size: u64) -> Result<Self> {
             let mut mapped = ptr::null_mut();
+            let no_reads = D3D12_RANGE { Begin: 0, End: 0 };
             // SAFETY: This is an upload-heap buffer. D3D12 permits persistent mapping, and
             // `Drop` balances the call after submissions using the page have retired.
-            unsafe { resource.Map(0, None, Some(&raw mut mapped)) }
+            unsafe { resource.Map(0, Some(&no_reads), Some(&raw mut mapped)) }
                 .map_err(|error| Error::Backend(error.to_string()))?;
             let Some(mapped) = NonNull::new(mapped.cast::<u8>()) else {
                 // SAFETY: `Map` succeeded above, so balance it before returning the invalid
@@ -8253,6 +8218,19 @@ mod platform {
                 size,
                 mapped,
             })
+        }
+
+        #[inline]
+        fn write(&self, offset: usize, data: &[u8]) -> Result<()> {
+            if offset.checked_add(data.len()).is_none_or(|end| end as u64 > self.size) {
+                return Err(Error::InvalidInput("DX12 upload exceeds mapped buffer".into()));
+            }
+            // SAFETY: The upload heap stays mapped for this object's lifetime.
+            // Its pointer is private and only the owning device issues writes.
+            unsafe {
+                ptr::copy_nonoverlapping(data.as_ptr(), self.mapped.as_ptr().add(offset), data.len());
+            }
+            Ok(())
         }
     }
 
@@ -8538,6 +8516,7 @@ mod platform {
         draw_step_constants_root_index: u32,
     }
 
+    #[derive(Default)]
     struct Dx12CommandEncoder {
         /// Native queue compatibility is a hard invariant, not a hint.
         /// DIRECT and COMPUTE allocators must never share a recycle pool.
@@ -8884,6 +8863,7 @@ mod platform {
         fn registry_rejects_stale_handle() {
             let mut registry = ResourceRegistry::new("buffer");
             let id: BufferId = registry.insert(Dx12Buffer {
+                upload: None,
                 desc: BufferDescriptor {
                     label: None,
                     size: 1,

@@ -7,39 +7,6 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-struct MappedBuffer {
-    resource: ID3D12Resource,
-    pointer: *mut u8,
-}
-
-impl MappedBuffer {
-    fn new(resource: ID3D12Resource) -> Result<Self> {
-        let mut pointer = ptr::null_mut();
-        let read_range = D3D12_RANGE { Begin: 0, End: 0 };
-        // SAFETY: Only upload heap resources enter this helper; the CPU never reads them.
-        unsafe { resource.Map(0, Some(&read_range), Some(&raw mut pointer)) }
-            .map_err(|error| Error::Backend(error.to_string()))?;
-        Ok(Self {
-            resource,
-            pointer: pointer.cast(),
-        })
-    }
-
-    fn write(&self, offset: usize, data: &[u8]) {
-        // SAFETY: Callers validate the entire range against the live mapped resource.
-        unsafe {
-            ptr::copy_nonoverlapping(data.as_ptr(), self.pointer.add(offset), data.len());
-        }
-    }
-}
-
-impl Drop for MappedBuffer {
-    fn drop(&mut self) {
-        // SAFETY: This object owns exactly one successful Map, including on error paths.
-        unsafe { self.resource.Unmap(0, None) };
-    }
-}
-
 impl Dx12Device {
     pub(super) fn upload_buffer_batch<'a>(
         &mut self,
@@ -54,8 +21,6 @@ impl Dx12Device {
         tag: Option<gfx_core::GpuTimestampTag>,
     ) -> Result<BufferUploadStats> {
         let mut stats = BufferUploadStats::default();
-        let mut mapped = None;
-        let mut mapped_id = None;
         let mut copies = Vec::new();
         let mut staging_size = 0_u64;
         for write in writes {
@@ -63,34 +28,23 @@ impl Dx12Device {
                 continue;
             }
             let id = write.descriptor.buffer;
-            let buffer = self.buffers.get(id)?;
+            let buffer = self.buffers.get_mut(id)?;
             let length = write.data.len() as u64;
-            if write
-                .descriptor
-                .offset
-                .checked_add(length)
-                .is_none_or(|end| end > buffer.desc.size)
-            {
-                return Err(Error::InvalidInput(
-                    "buffer write range is out of bounds".into(),
-                ));
-            }
+            write.validate_range(buffer.desc.size)?;
             let resource = buffer
                 .resource
-                .clone()
+                .as_ref()
                 .ok_or_else(|| Error::Backend("DX12 buffer has no native resource".into()))?;
             match buffer.desc.memory_location {
                 MemoryLocation::CpuToGpu => {
-                    if mapped_id != Some(id) {
-                        mapped = Some(MappedBuffer::new(resource)?);
-                        mapped_id = Some(id);
-                    }
+                    let upload = match &mut buffer.upload {
+                        Some(upload) => upload,
+                        slot => slot.insert(Dx12UploadPage::new(resource.clone(), buffer.desc.size)?),
+                    };
                     let offset = usize::try_from(write.descriptor.offset).map_err(|error| {
                         Error::InvalidInput(format!("offset overflow: {error}"))
                     })?;
-                    if let Some(mapped) = &mapped {
-                        mapped.write(offset, write.data);
-                    }
+                    upload.write(offset, write.data)?;
                 }
                 MemoryLocation::GpuToCpu => {
                     return Err(Error::Unavailable(
@@ -98,7 +52,7 @@ impl Dx12Device {
                     ));
                 }
                 MemoryLocation::GpuOnly => {
-                    copies.push((write, resource, buffer.state, staging_size));
+                    copies.push((write, resource.clone(), buffer.state, staging_size));
                     staging_size = staging_size.checked_add(length).ok_or_else(|| {
                         Error::InvalidInput("buffer staging size overflow".into())
                     })?;
@@ -107,7 +61,6 @@ impl Dx12Device {
             stats.calls = stats.calls.saturating_add(1);
             stats.bytes = stats.bytes.saturating_add(length);
         }
-        drop(mapped);
         if copies.is_empty() {
             return Ok(stats);
         }
@@ -124,14 +77,7 @@ impl Dx12Device {
                 let offset = usize::try_from(allocation.offset + offset).map_err(|error| {
                     Error::InvalidInput(format!("buffer upload offset overflow: {error}"))
                 })?;
-                // SAFETY: the mapped page owns this checked ring allocation, which is not reused until its fence completes.
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        write.data.as_ptr(),
-                        page.mapped.as_ptr().add(offset),
-                        write.data.len(),
-                    );
-                }
+                page.write(offset, write.data)?;
             }
             let staging = self.upload_page_resource(allocation.page_index)?;
             let timed = tag.is_some() && self.timestamp_frequency.is_some();
