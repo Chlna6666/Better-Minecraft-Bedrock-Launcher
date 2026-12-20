@@ -18,7 +18,10 @@ pub struct FrameStorageSnapshot {
     pub descriptor_bytes: usize,
     /// Hitbox geometry and hitbox span descriptors.
     pub hitbox_bytes: usize,
-    /// Number of distinct nonempty physical backing allocations.
+    /// Capacity of element arena chunks shared by windows on the UI thread.
+    /// This excludes the arena's destructor list and is separate from frame storage.
+    pub element_arena_bytes: usize,
+    /// Number of distinct nonempty physical frame backing allocations.
     pub allocations: usize,
 }
 

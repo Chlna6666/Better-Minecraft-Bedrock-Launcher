@@ -21,6 +21,7 @@ mod tests;
 use crate::primitives::*;
 
 pub(crate) use batch::*;
+pub(crate) use operation_page::SparePrimitives;
 pub(crate) use bounds_tree::BoundsTree;
 pub(crate) use display_list::*;
 pub(crate) use operations::{OperationRange, OperationRun, Operations, RelativeSceneSpan, SceneBoundaryAffinity};

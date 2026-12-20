@@ -222,6 +222,8 @@ impl Window {
     }
 
     fn begin_draw_cycle(&mut self, cx: &mut App) -> (Option<usize>, SmallVec<[EntityId; 8]>) {
+        self.next_frame.painter.scene.paint_operations
+            .reclaim_primitives(mem::take(&mut self.rendered_frame.spare_primitives));
         self.element_states.begin_frame();
         if self.rendered_frame.accessed_element_states.len() == 0 {
             self.element_states.authenticate_empty();

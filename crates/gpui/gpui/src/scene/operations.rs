@@ -1,5 +1,5 @@
 //! Ordered Paint storage; shared payloads do not retain earlier Scenes.
-use super::{DrawOrder, PaintOperation, PaintOperationRef, operation_page::OperationPage};
+use super::{DrawOrder, PaintOperation, PaintOperationRef, operation_page::{OperationPage, SparePrimitives}};
 use crate::{Bounds, ScaledPixels};
 use std::{
     ops::Range,
@@ -373,6 +373,19 @@ impl Operations {
         }
         self.push(PaintOperation::DeferredScroll(placement));
     }
+    pub(crate) fn spare_primitives(&self, current: &super::Scene) -> SparePrimitives {
+        self.segments.locate(0).2
+            .filter(|segment| segment.range.len() == segment.owner.len())
+            .map(|segment| segment.owner.spare_primitives(current))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn reclaim_primitives(&mut self, spare: SparePrimitives) {
+        if self.pending.is_empty() {
+            self.pending.reclaim_primitives(spare);
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.pending.clear();
         self.pending_identity = None;

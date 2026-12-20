@@ -156,6 +156,7 @@ pub(crate) struct Frame {
     pub(crate) has_continuous_mouse_move_listener: bool,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) painter: crate::scene::Painter,
+    pub(super) spare_primitives: crate::scene::SparePrimitives,
     paint: Option<Arc<Paint>>,
     pub(crate) hitboxes: HitboxStore,
     pub(super) layer_inputs: Vec<LayerInput>,
@@ -653,9 +654,12 @@ impl Window {
                 paint.scene.account_storage(&mut accounting);
             }
             frame.painter.scene.account_storage(&mut accounting);
+            frame.spare_primitives.account_storage(&mut accounting);
             frame.hitboxes.account_storage(&mut accounting);
         }
-        accounting.finish()
+        let mut snapshot = accounting.finish();
+        snapshot.element_arena_bytes = super::focus::ELEMENT_ARENA.with_borrow(|arena| arena.capacity());
+        snapshot
     }
 }
 
@@ -1263,6 +1267,7 @@ impl Frame {
             has_continuous_mouse_move_listener: false,
             dispatch_tree,
             painter: crate::scene::Painter::for_frame(),
+            spare_primitives: Default::default(),
             paint: None,
             hitboxes: HitboxStore::default(),
             layer_inputs: Vec::new(),
@@ -1313,6 +1318,7 @@ impl Frame {
             self.painter.scene = Arc::try_unwrap(paint)
                 .ok().map(|paint| paint.scene).unwrap_or_default();
         }
+        self.spare_primitives = Default::default();
         self.painter.clear();
         self.input_handlers.clear();
         self.replayed_input_handlers.clear();
@@ -1672,7 +1678,13 @@ impl Frame {
     /// swap. Stable large pages keep their hot allocations; a large-to-small page transition
     /// returns only capacity that is far above the new working set.
     pub(crate) fn clear_for_reuse(&mut self, current: &Self) {
+        // The active publication may still be on the renderer. Keep just the
+        // backing arrays and give the owner one more frame to retire them.
+        let spare = self.paint.as_ref()
+            .filter(|paint| Arc::strong_count(paint) > 1)
+            .map(|paint| paint.scene.paint_operations.spare_primitives(current.scene()));
         self.clear();
+        self.spare_primitives = spare.unwrap_or_default();
         self.scroll_rows.trim_for_reuse(&current.scroll_rows);
         self.painter
             .trim_for_reuse(&current.painter, current.scene());
@@ -1728,6 +1740,7 @@ impl Frame {
     }
 
     pub(super) fn trim_retained_capacity_for_level(&mut self, level: GpuiMemoryTrimLevel) {
+        self.spare_primitives = Default::default();
         match level {
             GpuiMemoryTrimLevel::Light => self.trim_retained_capacity(),
             GpuiMemoryTrimLevel::Moderate | GpuiMemoryTrimLevel::Aggressive => {

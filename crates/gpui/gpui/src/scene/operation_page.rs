@@ -19,6 +19,25 @@ impl<T> Default for TypedPayload<T> {
 impl<T> TypedPayload<T> {
     fn len(&self) -> usize { self.0.as_ref().map_or(0, |v| v.len()) }
     fn capacity(&self) -> usize { self.0.as_ref().map_or(0, |v| v.capacity()) }
+    // Hold only plain primitive arrays across presentation, never the Paint
+    // or its resources. Drop large buffers after a smaller frame.
+    fn spare(&self, demand: usize) -> Self {
+        if self.capacity() <= demand.saturating_mul(2) {
+            Self(self.0.clone())
+        } else {
+            Self::default()
+        }
+    }
+
+    fn reclaim(&mut self, mut spare: Self) {
+        if spare.capacity() > self.capacity() {
+            spare.clear();
+            if spare.0.is_some() {
+                *self = spare;
+            }
+        }
+    }
+
     fn push(&mut self, value: T) {
         Arc::get_mut(self.0.get_or_insert_with(|| Arc::new(Vec::new())))
             .expect("mutable operation payload must be unique")
@@ -176,7 +195,37 @@ pub(super) struct OperationPage {
     captures: Vec<BlurCapture>,
 }
 
+#[derive(Default)]
+pub(crate) struct SparePrimitives {
+    quads: TypedPayload<Quad>,
+    mono: TypedPayload<MonochromeSprite>,
+}
+
+impl SparePrimitives {
+    pub(crate) fn account_storage(&self, accounting: &mut crate::diagnostics::frame_storage::Accounting) {
+        use crate::diagnostics::frame_storage::Kind;
+        if let Some(owner) = &self.quads.0 {
+            accounting.add(owner, Kind::Primitive);
+        }
+        if let Some(owner) = &self.mono.0 {
+            accounting.add(owner, Kind::Primitive);
+        }
+    }
+}
+
 impl OperationPage {
+    pub(super) fn spare_primitives(&self, current: &Scene) -> SparePrimitives {
+        SparePrimitives {
+            quads: self.quads.spare(current.quads.len()),
+            mono: self.mono.spare(current.monochrome_sprites.len()),
+        }
+    }
+
+    pub(super) fn reclaim_primitives(&mut self, spare: SparePrimitives) {
+        self.quads.reclaim(spare.quads);
+        self.mono.reclaim(spare.mono);
+    }
+
     pub(super) fn len(&self) -> usize { self.indices.len() }
     pub(super) fn is_empty(&self) -> bool { self.indices.is_empty() }
     pub(super) fn is_scroll_only(&self) -> bool {
@@ -698,6 +747,26 @@ mod tests {
             assert!(std::ptr::eq(quad, &quads[sorted]));
             assert!(std::ptr::eq(quad, &permuted[sorted]));
         }
+    }
+
+    #[test]
+    fn spare_buffers_require_exclusive_ownership_and_observe_downsizing() {
+        let mut source = TypedPayload::default();
+        for i in 0..128 { source.push(i); }
+        let mut next = TypedPayload::default();
+        let ptr = source.0.as_ref().unwrap().as_ptr();
+        assert!(source.spare(4).0.is_none());
+        next.reclaim(source.spare(128));
+        assert_eq!(next.capacity(), 0);
+        assert_eq!(source[127], 127);
+
+        let spare = source.spare(128);
+        drop(source);
+        next.reclaim(spare);
+        assert_eq!(next.len(), 0);
+        next.push(9);
+        assert_eq!(next.0.as_ref().unwrap().as_ptr(), ptr);
+        assert_eq!(next[0], 9);
     }
 
     #[test]
