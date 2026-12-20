@@ -223,6 +223,7 @@ fn glyph_y_subpixel_bin(position: f32) -> GlyphSubpixelBin {
     }
 }
 
+#[inline]
 pub(crate) fn glyph_device_origin(
     origin: Point<Pixels>,
     raster_origin: Point<DevicePixels>,

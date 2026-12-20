@@ -164,6 +164,7 @@ impl Point<Pixels> {
     /// let scaled_p = p.scale(1.5);
     /// assert_eq!(scaled_p, Point { x: ScaledPixels::from(15.0), y: ScaledPixels::from(30.0) });
     /// ```
+    #[inline]
     pub fn scale(&self, factor: f32) -> Point<ScaledPixels> {
         Point {
             x: self.x.scale(factor),
@@ -258,6 +259,7 @@ where
     /// let max_point = p1.max(&p2);
     /// assert_eq!(max_point, Point { x: 5, y: 7 });
     /// ```
+    #[inline]
     pub fn max(&self, other: &Self) -> Self {
         Point {
             x: if self.x > other.x {
@@ -288,6 +290,7 @@ where
     /// let min_point = p1.min(&p2);
     /// assert_eq!(min_point, Point { x: 3, y: 2 });
     /// ```
+    #[inline]
     pub fn min(&self, other: &Self) -> Self {
         Point {
             x: if self.x <= other.x {

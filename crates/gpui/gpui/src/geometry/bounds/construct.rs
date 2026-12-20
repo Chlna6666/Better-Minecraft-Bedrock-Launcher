@@ -54,6 +54,7 @@ where
     /// assert_eq!(bounds.size.width, 10);
     /// assert_eq!(bounds.size.height, 10);
     /// ```
+    #[inline]
     pub fn from_corners(top_left: Point<T>, bottom_right: Point<T>) -> Self {
         let origin = Point {
             x: top_left.x.clone(),

@@ -22,6 +22,7 @@ where
     /// # Returns
     ///
     /// A value of type `T` representing the y-coordinate of the bottom edge of the bounds.
+    #[inline]
     pub fn bottom(&self) -> T {
         self.origin.y.clone() + self.size.height.clone()
     }
@@ -40,6 +41,7 @@ where
     /// # Returns
     ///
     /// A value of type `T` representing the x-coordinate of the right edge of the bounds.
+    #[inline]
     pub fn right(&self) -> T {
         self.origin.x.clone() + self.size.width.clone()
     }
@@ -85,6 +87,7 @@ where
     /// let bottom_right = bounds.bottom_right();
     /// assert_eq!(bottom_right, Point { x: 10, y: 20 });
     /// ```
+    #[inline]
     pub fn bottom_right(&self) -> Point<T> {
         Point {
             x: self.origin.x.clone() + self.size.width.clone(),
@@ -245,6 +248,7 @@ impl<T: PartialOrd + Clone + Debug + Default + PartialEq> Bounds<T> {
     ///
     /// Returns `true` if either the width or the height of the bounds is less than or equal to zero, indicating an empty area.
     #[must_use]
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.size.width <= T::default() || self.size.height <= T::default()
     }

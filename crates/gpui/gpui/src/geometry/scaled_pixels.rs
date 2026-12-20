@@ -50,12 +50,14 @@ impl ScaledPixels {
 impl Eq for ScaledPixels {}
 
 impl PartialOrd for ScaledPixels {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for ScaledPixels {
+    #[inline]
     fn cmp(&self, other: &Self) -> cmp::Ordering {
         self.0.total_cmp(&other.0)
     }
