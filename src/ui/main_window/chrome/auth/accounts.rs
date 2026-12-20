@@ -259,57 +259,66 @@ fn notifications_link(c: &ThemeColors) -> Stateful<Div> {
 
 fn account(row: &Row, state: &RenderState, c: &ThemeColors, divided: bool) -> AnyElement {
     let profile = &row.profile;
+    let system = local(row);
+    let name = if system && !profile.gamertag.is_empty() {
+        &profile.gamertag
+    } else {
+        &profile.display_name
+    };
+    let (source_icon, source_label) = if system {
+        (lucide_gpui::icon!(monitor), t!("Auth.system_account"))
+    } else {
+        (lucide_gpui::icon!(user_round), t!("Auth.managed_account"))
+    };
     let active = state.snapshot.active_account_id.as_deref() == Some(profile.xuid.as_str());
     let enabled = state.interactive() && row.present;
     let confirming = state.pending_delete.as_deref() == Some(profile.xuid.as_str());
     let verifying = state.switching_to.as_deref() == Some(profile.xuid.as_str());
     let row_motion_id = SharedString::from(format!("xbox-account-row-motion-{}", profile.xuid));
+    let status = if verifying {
+        t!("Auth.switching_account")
+    } else if active {
+        t!("Auth.current_account")
+    } else {
+        t!("Auth.saved_account")
+    };
     let line = h_stack()
         .min_w(px(0.))
         .h(px(74.))
         .items_center()
-        .gap(px(15.))
+        .gap(px(12.))
         .child(avatar(Some(profile), c.text_primary, 40.))
         .child(
             v_stack()
                 .flex_1()
                 .min_w(px(0.))
-                .gap(px(3.))
+                .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(14.))
-                        .line_height(px(19.))
+                        .text_size(px(15.))
+                        .line_height(px(20.))
                         .font_weight(FontWeight::MEDIUM)
                         .truncate()
-                        .child(
-                            if local(row)
-                                && profile.avatar_url.is_some()
-                                && !profile.gamertag.is_empty()
-                            {
-                                profile.gamertag.clone()
-                            } else {
-                                profile.display_name.clone()
-                            },
-                        ),
+                        .child(name.clone()),
                 )
                 .child(
-                    div()
+                    h_stack()
+                        .min_w(px(0.))
+                        .items_center()
+                        .gap(px(4.))
                         .text_size(px(12.))
                         .line_height(px(17.))
                         .text_color(c.text_secondary)
-                        .truncate()
-                        .child(if verifying {
-                            t!("Auth.switching_account")
-                        } else if active {
-                            t!("Auth.current_account")
-                        } else {
-                            t!("Auth.saved_account")
-                        }),
+                        .child(icon(source_icon, c.text_secondary, 13.))
+                        .child(div().min_w(px(0.)).truncate().child(source_label))
+                        .child("·")
+                        .child(div().flex_none().child(status)),
                 ),
         )
         .child(if verifying {
             div()
-                .size(px(36.))
+                .w(px(64.))
+                .h(px(36.))
                 .flex_none()
                 .flex()
                 .items_center()
@@ -318,12 +327,17 @@ fn account(row: &Row, state: &RenderState, c: &ThemeColors, divided: bool) -> An
                 .into_any_element()
         } else if active && state.snapshot.phase != AuthPhase::Error {
             div()
-                .size(px(36.))
+                .w(px(64.))
+                .h(px(36.))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(lucide_gpui::icon!(check), c.text_primary, 17.))
+                .child(icon(
+                    lucide_gpui::icon!(check),
+                    c.system_actions().accent_text,
+                    17.,
+                ))
                 .into_any_element()
         } else {
             button(
@@ -335,7 +349,7 @@ fn account(row: &Row, state: &RenderState, c: &ThemeColors, divided: bool) -> An
                 0.45,
             )
             .h(px(36.))
-            .min_w(px(58.))
+            .min_w(px(64.))
             .flex_shrink_0()
             .px(px(14.))
             .rounded(px(11.))
@@ -349,7 +363,8 @@ fn account(row: &Row, state: &RenderState, c: &ThemeColors, divided: bool) -> An
             })
             .into_any_element()
         })
-        .when(!local(row), |line| {
+        .when(system, |line| line.child(div().w(px(36.)).flex_none()))
+        .when(!system, |line| {
             line.child(
                 Tooltip::new(t!("Auth.sign_out_account")).attach(
                     button(
