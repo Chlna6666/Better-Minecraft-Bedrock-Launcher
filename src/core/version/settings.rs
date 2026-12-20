@@ -228,7 +228,7 @@ fn bmcbl_config_path(instance_directory: &Path) -> PathBuf {
     instance_directory.join("config/BMCBL/config.json")
 }
 
-fn read_json_object(path: &Path) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+pub(crate) fn read_json_object(path: &Path) -> Result<serde_json::Map<String, serde_json::Value>, String> {
     if !path.exists() {
         return Ok(serde_json::Map::new());
     }

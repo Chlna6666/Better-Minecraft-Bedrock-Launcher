@@ -187,6 +187,204 @@ impl<'a> Client<'a> {
             .request(method, url)
             .basic_auth(&self.auth.username, Some(self.auth.password.as_str())))
     }
+
+    pub(super) fn get_key_bounded(
+        &self,
+        key: &str,
+        output: &mut File,
+        limit: u64,
+    ) -> Result<()> {
+        http::download_bounded(self.request_key(Method::GET, key)?, output, limit)
+    }
+
+    pub(super) fn delete_key(&self, key: &str) -> Result<()> {
+        let response = self
+            .request_key(Method::DELETE, key)?
+            .timeout(std::time::Duration::from_secs(60))
+            .send()
+            .map_err(|_| Failure::Network)?;
+        match response.status() {
+            StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(()),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Failure::Authentication),
+            _ => Err(Failure::Response),
+        }
+    }
+
+    fn propfind_entries(&self, relative_dir: &str) -> Result<Vec<(String, bool)>> {
+        let mut url = self.base.clone();
+        {
+            let mut segments = url.path_segments_mut().map_err(|_| Failure::Endpoint)?;
+            segments.pop_if_empty();
+            for segment in relative_dir.split('/').filter(|s| !s.is_empty()) {
+                if segment == "." || segment == ".." {
+                    return Err(Failure::UnsafePath);
+                }
+                segments.push(segment);
+            }
+            segments.push("");
+        }
+        let method = Method::from_bytes(b"PROPFIND").map_err(|_| Failure::Response)?;
+        let req = self
+            .http
+            .request(method, url)
+            .basic_auth(&self.auth.username, Some(self.auth.password.as_str()))
+            .header("Depth", "1")
+            .header("Content-Type", "application/xml; charset=utf-8")
+            .body(r#"<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>"#);
+        let body = http::list(req, StatusCode::MULTI_STATUS)?;
+        parse_tree(&self.base, &body)
+    }
+
+    /// Recursively discover BLoader simulated container directories in the
+    /// selected collection. Returns keys relative to the collection root,
+    /// each ending in `/containers/<hex>` (without `/meta.json`).
+    pub(super) fn list_simulated_containers(&self) -> Result<Vec<String>> {
+        let mut pending = vec![String::new()];
+        let mut visited = std::collections::HashSet::new();
+        let mut containers = std::collections::BTreeSet::new();
+        let mut directories = 0usize;
+        while let Some(dir) = pending.pop() {
+            if !visited.insert(dir.clone()) {
+                continue;
+            }
+            directories += 1;
+            if directories > 2048 {
+                return Err(Failure::Limit);
+            }
+            for (entry, is_collection) in self.propfind_entries(&dir)? {
+                if entry.is_empty() {
+                    continue;
+                }
+                if is_collection {
+                    if entry.split('/').any(|part| part == "blobs") {
+                        continue;
+                    }
+                    if entry.matches('/').count() <= 8 {
+                        pending.push(entry);
+                    }
+                    continue;
+                }
+                let Some(base) = entry.strip_suffix("/meta.json") else {
+                    continue;
+                };
+                let segments = base.split('/').collect::<Vec<_>>();
+                if segments.len() >= 3
+                    && segments[segments.len() - 2] == "containers"
+                    && segments[segments.len() - 1].len() % 2 == 0
+                    && segments[segments.len() - 1]
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit())
+                {
+                    containers.insert(base.to_string());
+                }
+            }
+        }
+        Ok(containers.into_iter().collect())
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = (bytes[index + 1] as char).to_digit(16);
+            let low = (bytes[index + 2] as char).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                output.push(((high << 4) | low) as u8);
+                index += 3;
+                continue;
+            }
+        }
+        output.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+fn parse_tree(base: &Url, data: &[u8]) -> Result<Vec<(String, bool)>> {
+    let mut xml = Reader::from_reader(data);
+    xml.config_mut().trim_text(true);
+    let base_path = percent_decode(base.path());
+    let base_path = if base_path.ends_with('/') {
+        base_path
+    } else {
+        format!("{base_path}/")
+    };
+    let mut entries = Vec::new();
+    let mut in_response = false;
+    let mut in_href = false;
+    let mut collection = false;
+    let mut href = String::new();
+    loop {
+        match xml.read_event().map_err(|_| Failure::Response)? {
+            Event::Start(element) => match element.local_name().as_ref() {
+                b"response" => {
+                    in_response = true;
+                    in_href = false;
+                    collection = false;
+                    href.clear();
+                }
+                b"href" if in_response => in_href = true,
+                b"collection" if in_response => collection = true,
+                _ => {}
+            },
+            Event::Empty(element) => {
+                if in_response && element.local_name().as_ref() == b"collection" {
+                    collection = true;
+                }
+            }
+            Event::Text(value) if in_href => {
+                if value.len() > 4096 {
+                    return Err(Failure::Limit);
+                }
+                let text = std::str::from_utf8(value.as_ref()).map_err(|_| Failure::Response)?;
+                href.push_str(text);
+            }
+            Event::End(element) => match element.local_name().as_ref() {
+                b"href" => in_href = false,
+                b"response" => {
+                    in_response = false;
+                    if href.is_empty() {
+                        continue;
+                    }
+                    let Ok(url) = base.join(href.trim()) else {
+                        continue;
+                    };
+                    if url.origin() != base.origin()
+                        || url.query().is_some()
+                        || url.fragment().is_some()
+                        || !url.username().is_empty()
+                        || url.password().is_some()
+                    {
+                        continue;
+                    }
+                    let path = percent_decode(url.path());
+                    let is_collection = collection || path.ends_with('/');
+                    let trimmed = path.trim_end_matches('/');
+                    let base_trimmed = base_path.trim_end_matches('/');
+                    if trimmed == base_trimmed {
+                        continue;
+                    }
+                    let prefix = format!("{base_trimmed}/");
+                    if let Some(relative) = trimmed.strip_prefix(&prefix)
+                        && !relative.is_empty()
+                    {
+                        entries.push((relative.to_string(), is_collection));
+                        if entries.len() > 20_000 {
+                            return Err(Failure::Limit);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Event::DocType(_) => return Err(Failure::Response),
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(entries)
 }
 
 fn parse_names(base: &Url, prefix: &str, data: &[u8]) -> Result<Vec<String>> {

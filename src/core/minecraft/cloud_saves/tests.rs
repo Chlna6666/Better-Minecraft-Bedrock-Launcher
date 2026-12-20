@@ -527,3 +527,29 @@ fn custom_title_cannot_change_scope_or_copy_paths() {
     );
     assert_eq!(snapshot_title(&"世".repeat(15)), Err(Failure::SnapshotName));
 }
+
+#[test]
+fn switching_storage_preserves_instance_settings_and_drops_previous_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let profile = profiles::Profile {
+        id: Uuid::new_v4(),
+        name: "second".into(),
+        destination: Destination::WebDav("https://second.example/dav/".into()),
+    };
+    fs::write(&path, r#"{"enable_redirection":true,"custom_cloud_saves_quota_mb":42,
+        "custom_cloud_saves_webdav_endpoint":"https://first.example/dav/",
+        "custom_cloud_saves_webdav_password":"test-only"}"#).unwrap();
+    let mut object = read_json_object(&path).unwrap();
+    apply_storage(&mut object, &profile).unwrap();
+    assert_eq!(object["custom_cloud_saves_credential"], profile.credential_id().unwrap());
+    write_json_atomically(&path, &object).unwrap();
+    let config = read_json_object(&path).unwrap();
+    assert_eq!(config["enable_redirection"], true);
+    assert_eq!(config["custom_cloud_saves_quota_mb"], 42);
+    assert!(!config.contains_key("custom_cloud_saves_webdav_password"));
+
+    fs::write(&path, "{").unwrap();
+    assert!(save_bloader_custom_cloud_flags(dir.path(), true, true).is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), "{");
+}

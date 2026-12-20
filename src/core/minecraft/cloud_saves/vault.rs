@@ -1,5 +1,5 @@
 //! Store only authenticated ciphertext and a separate per-profile key in the OS vault.
-//! Bind each saved credential to an explicit launcher backup profile.
+//! The launcher and BLoader bind the record to the same game storage namespace.
 use super::{Connection, Credentials, Destination, Failure, Result, profiles::Profile};
 use keyring::{Entry, Error};
 use ring::{
@@ -18,14 +18,14 @@ impl Vault {
     fn new(profile: &Profile) -> Result<Self> {
         let id = profile.credential_id()?;
         let aad = match &profile.destination {
-            Destination::WebDav(url) => serde_json::to_vec(&("webdav", &id, url, "bmcbl-backup")),
+            Destination::WebDav(url) => serde_json::to_vec(&("webdav", &id, url, "bloader")),
             Destination::S3(s) => serde_json::to_vec(&(
                 "s3",
                 &id,
                 &s.endpoint,
                 &s.bucket,
                 &s.region,
-                &s.prefix,
+                s.game_prefix(),
                 s.path_style,
             )),
             Destination::Folder(_) => return Err(Failure::Profile),
@@ -33,8 +33,8 @@ impl Vault {
         .map_err(|_| Failure::Profile)?;
         let entry = |service| Entry::new(service, &id).map_err(|_| Failure::Authentication);
         Ok(Self {
-            key: entry("com.bmcbl.app.world-backups.key")?,
-            record: entry("com.bmcbl.app.world-backups")?,
+            key: entry("com.bmcbl.app.cloud-saves.key")?,
+            record: entry("com.bmcbl.app.cloud-saves")?,
             aad,
         })
     }

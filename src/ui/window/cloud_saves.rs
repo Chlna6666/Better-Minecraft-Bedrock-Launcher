@@ -9,9 +9,11 @@ use crate::core::minecraft::{
     cloud_saves::{
         self, Connection, Destination, Failure, Scope, Snapshot,
         profiles::{Catalog, Profile},
+        simulated::{self as simulated_saves, SimulatedWorld},
     },
     paths::GameDataRoot,
     player_directory::Evidence,
+    xbox_saves::{self, XboxWorld},
 };
 use crate::ui::components::{dropdown::DropdownOverlayState, input::InputState};
 use crate::ui::window::import::ImportWindowTarget;
@@ -214,6 +216,11 @@ pub(crate) fn open(
                     status: None,
                     error: None,
                     view: CloudView::Local,
+                    xbox_worlds: Vec::new(),
+                    xbox_loaded: false,
+                    simulated_worlds: Vec::new(),
+                    simulated_loaded: false,
+                    simulated_source: None,
                     _dropdown: cx.observe_global::<DropdownOverlayState>(move |_, cx| {
                         let next = cx
                             .global::<DropdownOverlayState>()
@@ -274,6 +281,8 @@ pub(crate) fn open(
 enum CloudView {
     Local,
     Remote,
+    Xbox,
+    Simulated,
 }
 
 struct Manager {
@@ -295,6 +304,11 @@ struct Manager {
     status: Option<SharedString>,
     error: Option<Failure>,
     view: CloudView,
+    xbox_worlds: Vec<XboxWorld>,
+    xbox_loaded: bool,
+    simulated_worlds: Vec<SimulatedWorld>,
+    simulated_loaded: bool,
+    simulated_source: Option<SharedString>,
     refresh_requested: bool,
     next_player: Option<SharedString>,
     _account: Subscription,
@@ -308,6 +322,14 @@ enum Job {
     Upload(Connection, LocalWorld),
     Download(Connection, Snapshot, PathBuf),
     Preview(Snapshot, PathBuf),
+    XboxRefresh,
+    XboxImport(XboxWorld),
+    XboxBackup(Connection, XboxWorld),
+    XboxExport(XboxWorld, PathBuf),
+    SimulatedRefresh(PathBuf, Option<Connection>, Option<Evidence>),
+    SimulatedImport(SimulatedWorld),
+    SimulatedBackup(Connection, SimulatedWorld),
+    SimulatedExport(SimulatedWorld, PathBuf),
 }
 enum Outcome {
     Maps(Vec<LocalWorld>),
@@ -316,6 +338,14 @@ enum Outcome {
     Saved(Snapshot, PathBuf),
     Restored(PathBuf),
     Preview(PathBuf),
+    XboxWorlds(Vec<XboxWorld>),
+    XboxImport(PathBuf),
+    XboxBacked(Snapshot),
+    XboxExported(PathBuf),
+    SimulatedWorlds(String, Vec<SimulatedWorld>),
+    SimulatedImport(PathBuf),
+    SimulatedBacked(Snapshot),
+    SimulatedExported(PathBuf),
 }
 
 impl Job {
@@ -348,6 +378,36 @@ impl Job {
                 }
             }
             Self::Preview(entry, path) => scope.preview(&entry, path).map(Outcome::Preview),
+            Self::XboxRefresh => xbox_saves::list_worlds().map(Outcome::XboxWorlds),
+            Self::XboxImport(world) => xbox_saves::staged_export(&world).map(Outcome::XboxImport),
+            Self::XboxBackup(store, world) => {
+                let staged = tempfile::tempdir().map_err(|_| Failure::Storage)?;
+                world.extract_to(staged.path())?;
+                scope
+                    .upload(&store, staged.path(), &world.title)
+                    .map(Outcome::XboxBacked)
+            }
+            Self::XboxExport(world, directory) => {
+                xbox_saves::export_to_directory(&world, &directory).map(Outcome::XboxExported)
+            }
+            Self::SimulatedRefresh(instance_dir, store, player) => {
+                simulated_saves::list_worlds(&instance_dir, store.as_ref(), player)
+                    .map(|(source, worlds)| Outcome::SimulatedWorlds(source, worlds))
+            }
+            Self::SimulatedImport(world) => {
+                simulated_saves::staged_export(&world).map(Outcome::SimulatedImport)
+            }
+            Self::SimulatedBackup(store, world) => {
+                let staged = tempfile::tempdir().map_err(|_| Failure::Storage)?;
+                world.extract_to(staged.path())?;
+                scope
+                    .upload(&store, staged.path(), &world.title)
+                    .map(Outcome::SimulatedBacked)
+            }
+            Self::SimulatedExport(world, directory) => {
+                simulated_saves::export_to_directory(&world, &directory)
+                    .map(Outcome::SimulatedExported)
+            }
         }
     }
 }
@@ -364,12 +424,28 @@ impl Manager {
                     self.run(Job::Refresh(store), window, cx);
                 }
             }
+            CloudView::Simulated if self.profile.is_none() || store.is_some() => {
+                let player = self
+                    .players
+                    .iter()
+                    .find(|p| Some(&p.folder) == self.target.user_id.as_ref())
+                    .map(|p| p.evidence);
+                self.run(
+                    Job::SimulatedRefresh(self.instance_path.as_ref().into(), store, player),
+                    window,
+                    cx,
+                );
+            }
+            CloudView::Xbox => self.run(Job::XboxRefresh, window, cx),
             _ => {}
         }
     }
 
     fn clear_snapshots(&mut self) {
         self.refresh_requested = self.view != CloudView::Local;
+        self.simulated_worlds.clear();
+        self.simulated_loaded = false;
+        self.simulated_source = None;
         self.history.clear();
         self.history_loaded = false;
         self.pending = None;
@@ -455,12 +531,14 @@ impl Manager {
             Job::Refresh(..)
                 | Job::Upload(..)
                 | Job::Download(..)
+                | Job::XboxBackup(..)
+                | Job::SimulatedBackup(..)
         );
         if self.busy || (needs_connection && self.connection(cx).is_none()) {
             return;
         }
         self.status = Some(match job {
-            Job::Upload(..) => {
+            Job::Upload(..) | Job::XboxBackup(..) | Job::SimulatedBackup(..) => {
                 t!("CloudSaves.uploading")
             }
             Job::Download(_, ref row, _) if row.incremental.is_some() => {
@@ -470,6 +548,12 @@ impl Manager {
             Job::Preview(..) => t!("CloudSaves.checking"),
             Job::Refresh(..) => t!("CloudSaves.reading"),
             Job::FindMaps(..) => t!("CloudSaves.finding_player"),
+            Job::XboxRefresh => t!("CloudSaves.xbox_reading"),
+            Job::XboxImport(..) | Job::XboxExport(..) => t!("CloudSaves.xbox_working"),
+            Job::SimulatedRefresh(..) => t!("CloudSaves.simulated_reading"),
+            Job::SimulatedImport(..) | Job::SimulatedExport(..) => {
+                t!("CloudSaves.simulated_working")
+            }
         });
         self.pending = None;
         self.error = None;
@@ -520,9 +604,108 @@ impl Manager {
                         s.downloaded = None;
                         crate::ui::window::import::open_import_window(path, s.target.clone(), cx);
                     }
+                    Ok(Outcome::XboxWorlds(rows)) => {
+                        s.xbox_worlds = rows;
+                        s.xbox_loaded = true;
+                    }
+                    Ok(Outcome::XboxImport(path)) => {
+                        s.status = Some(t!("CloudSaves.xbox_import_ready"));
+                        crate::ui::window::import::open_import_window(path, s.target.clone(), cx);
+                    }
+                    Ok(Outcome::XboxBacked(row)) => {
+                        s.history.insert(0, row);
+                        s.status = Some(t!("CloudSaves.xbox_backup_done"));
+                    }
+                    Ok(Outcome::XboxExported(path)) => {
+                        s.status = Some(t!(
+                            "CloudSaves.xbox_exported",
+                            name = path.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                    }
+                    Ok(Outcome::SimulatedWorlds(source, rows)) => {
+                        s.simulated_worlds = rows;
+                        s.simulated_loaded = true;
+                        s.simulated_source = Some(source.into());
+                    }
+                    Ok(Outcome::SimulatedImport(path)) => {
+                        s.status = Some(t!("CloudSaves.simulated_import_ready"));
+                        crate::ui::window::import::open_import_window(path, s.target.clone(), cx);
+                    }
+                    Ok(Outcome::SimulatedBacked(row)) => {
+                        s.history.insert(0, row);
+                        s.status = Some(t!("CloudSaves.simulated_backup_done"));
+                    }
+                    Ok(Outcome::SimulatedExported(path)) => {
+                        s.status = Some(t!(
+                            "CloudSaves.simulated_exported",
+                            name = path.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                    }
                     Err(reason) => s.error = Some(reason),
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn choose_export_folder(
+        &mut self,
+        world: XboxWorld,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let Some(dialog) = crate::utils::file_picker::prompt_for_directory_path(window) else {
+            return;
+        };
+        self.pending = None;
+        self.error = None;
+        self.set_busy(true, cx);
+        let revision = self.revision;
+        cx.spawn_in(window, async move |view, cx| {
+            let path = dialog.await;
+            let _ = view.update_in(cx, |s, window, cx| {
+                s.set_busy(false, cx);
+                if let Some(dir) = path
+                    && revision == s.revision
+                    && s.view == CloudView::Xbox
+                {
+                    s.run(Job::XboxExport(world, dir), window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn choose_simulated_export_folder(
+        &mut self,
+        world: SimulatedWorld,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let Some(dialog) = crate::utils::file_picker::prompt_for_directory_path(window) else {
+            return;
+        };
+        self.pending = None;
+        self.error = None;
+        self.set_busy(true, cx);
+        let revision = self.revision;
+        cx.spawn_in(window, async move |view, cx| {
+            let path = dialog.await;
+            let _ = view.update_in(cx, |s, window, cx| {
+                s.set_busy(false, cx);
+                if let Some(dir) = path
+                    && revision == s.revision
+                    && s.view == CloudView::Simulated
+                {
+                    s.run(Job::SimulatedExport(world, dir), window, cx);
+                }
             });
         })
         .detach();

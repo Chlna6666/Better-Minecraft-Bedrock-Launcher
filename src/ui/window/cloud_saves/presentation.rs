@@ -81,6 +81,14 @@ impl Manager {
                 .into()
             })
             .unwrap_or_else(|| t!("CloudSaves.no_selection"));
+        let (title, status) = if self.view == CloudView::Simulated && self.profile.is_none() {
+            (
+                t!("CloudSaves.simulated"),
+                self.simulated_source.clone().unwrap_or(status),
+            )
+        } else {
+            (title, status)
+        };
         div()
             .flex()
             .items_center()
@@ -108,7 +116,8 @@ impl Manager {
             .when(
                 !can_connect
                     && self.view != CloudView::Local
-                    && self.connection(cx).is_some(),
+                    && (self.connection(cx).is_some()
+                        || self.view == CloudView::Simulated && self.profile.is_none()),
                 |row| {
                     row.child(
                         command(c, "cloud-refresh", false)
@@ -157,6 +166,8 @@ impl Manager {
         if let Some(message) = message.filter(|_| match self.view {
             CloudView::Local => self.worlds.is_empty(),
             CloudView::Remote => self.history.is_empty(),
+            CloudView::Simulated => self.simulated_worlds.is_empty(),
+            CloudView::Xbox => self.xbox_worlds.is_empty(),
         }) {
             return div()
                 .flex_1()
@@ -166,6 +177,12 @@ impl Manager {
                 .text_color(c.text_secondary)
                 .child(message)
                 .into_any_element();
+        }
+        if self.view == CloudView::Xbox {
+            return self.xbox_entries(c, cx);
+        }
+        if self.view == CloudView::Simulated {
+            return self.simulated_entries(c, cx);
         }
         let remote = self.view == CloudView::Remote;
         let count = if remote {
@@ -348,6 +365,272 @@ impl Manager {
         .into_any_element()
     }
 
+    fn xbox_entries(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.xbox_worlds.len();
+        if count == 0 {
+            let msg = if self.xbox_loaded {
+                t!("CloudSaves.xbox_empty")
+            } else {
+                t!("CloudSaves.xbox_loading")
+            };
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(c.text_secondary)
+                .flex_col()
+                .gap(px(12.))
+                .child(themed_icon(
+                    lucide_gpui::icon!(folder_open),
+                    32.,
+                    c.text_secondary,
+                ))
+                .child(msg)
+                .into_any_element();
+        }
+        let c = *c;
+        let row_height = px(86.);
+        let idle = !self.busy;
+        let connected = self.connection(cx).is_some();
+        uniform_list(
+            "cloud-xbox",
+            count,
+            cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .filter_map(|index| {
+                        let world = s.xbox_worlds.get(index)?.clone();
+                        let detail = format!("{}  ·  {}", world.date(), world.world_id);
+                        let stats = t!(
+                            "CloudSaves.xbox_stats",
+                            size = format_bytes(world.size),
+                            files = world.blobs
+                        );
+                        let mut import = command(&c, ("xbox-import", index), false)
+                            .h(px(32.))
+                            .child(t!("CloudSaves.xbox_import"));
+                        if idle {
+                            import = import.on_click(cx.listener(move |s, _, window, cx| {
+                                if s.busy || s.view != CloudView::Xbox {
+                                    return;
+                                }
+                                if let Some(world) = s.xbox_worlds.get(index).cloned() {
+                                    s.run(Job::XboxImport(world), window, cx);
+                                }
+                            }));
+                        } else {
+                            import = import.opacity(0.42).tab_stop(false).cursor_default();
+                        }
+                        let mut backup = command(&c, ("xbox-backup", index), false)
+                            .h(px(32.))
+                            .child(t!("CloudSaves.xbox_backup"));
+                        if idle && connected {
+                            backup = backup.on_click(cx.listener(move |s, _, window, cx| {
+                                if s.busy || s.view != CloudView::Xbox {
+                                    return;
+                                }
+                                if let Some(world) = s.xbox_worlds.get(index).cloned()
+                                    && let Some(conn) = s.connection(cx).cloned()
+                                {
+                                    s.run(Job::XboxBackup(conn, world), window, cx);
+                                }
+                            }));
+                        } else {
+                            backup = backup.opacity(0.42).tab_stop(false).cursor_default();
+                        }
+                        let mut export = command(&c, ("xbox-export", index), false)
+                            .h(px(32.))
+                            .child(t!("CloudSaves.xbox_export"));
+                        if idle {
+                            export = export.on_click(cx.listener(move |s, _, window, cx| {
+                                if s.busy || s.view != CloudView::Xbox {
+                                    return;
+                                }
+                                if let Some(world) = s.xbox_worlds.get(index).cloned() {
+                                    s.choose_export_folder(world, window, cx);
+                                }
+                            }));
+                        } else {
+                            export = export.opacity(0.42).tab_stop(false).cursor_default();
+                        }
+                        Some(
+                            div()
+                                .flex()
+                                .items_center()
+                                .w_full()
+                                .h(row_height)
+                                .gap(px(12.))
+                                .pr(px(10.))
+                                .border_b_1()
+                                .border_color(c.border)
+                                .child(themed_icon(
+                                    lucide_gpui::icon!(cloud),
+                                    18.,
+                                    c.text_secondary,
+                                ))
+                                .child(
+                                    content(world.title.clone().into(), detail.into(), &c).child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(c.text_secondary)
+                                            .child(stats),
+                                    ),
+                                )
+                                .child(
+                                    h_stack()
+                                        .flex_none()
+                                        .gap(px(6.))
+                                        .child(import)
+                                        .child(backup)
+                                        .child(export),
+                                ),
+                        )
+                    })
+                    .collect()
+            }),
+        )
+        .with_item_height(row_height)
+        .with_sizing_behavior(ListSizingBehavior::Auto)
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .into_any_element()
+    }
+
+    fn simulated_entries(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.simulated_worlds.len();
+        if count == 0 {
+            let msg = if self.simulated_loaded {
+                t!("CloudSaves.simulated_empty")
+            } else {
+                t!("CloudSaves.simulated_loading")
+            };
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(c.text_secondary)
+                .flex_col()
+                .gap(px(12.))
+                .child(themed_icon(
+                    lucide_gpui::icon!(folder_open),
+                    32.,
+                    c.text_secondary,
+                ))
+                .child(msg)
+                .into_any_element();
+        }
+        let c = *c;
+        let row_height = px(86.);
+        let idle = !self.busy;
+        let connected = self.connection(cx).is_some();
+        uniform_list(
+            "cloud-simulated",
+            count,
+            cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .filter_map(|index| {
+                        let world = s.simulated_worlds.get(index)?.clone();
+                        let detail = format!("{}  ·  {}", world.date(), world.world_id);
+                        let stats = t!(
+                            "CloudSaves.xbox_stats",
+                            size = format_bytes(world.size),
+                            files = world.blobs
+                        );
+                        let mut import = command(&c, ("simulated-import", index), false)
+                            .h(px(32.))
+                            .child(t!("CloudSaves.simulated_import"));
+                        if idle {
+                            import = import.on_click(cx.listener(move |s, _, window, cx| {
+                                if s.busy || s.view != CloudView::Simulated {
+                                    return;
+                                }
+                                if let Some(world) = s.simulated_worlds.get(index).cloned() {
+                                    s.run(Job::SimulatedImport(world), window, cx);
+                                }
+                            }));
+                        } else {
+                            import = import.opacity(0.42).tab_stop(false).cursor_default();
+                        }
+                        let mut backup = command(&c, ("simulated-backup", index), false)
+                            .h(px(32.))
+                            .child(t!("CloudSaves.simulated_backup"));
+                        if idle && connected {
+                            backup = backup.on_click(cx.listener(move |s, _, window, cx| {
+                                if s.busy || s.view != CloudView::Simulated {
+                                    return;
+                                }
+                                if let Some(world) = s.simulated_worlds.get(index).cloned()
+                                    && let Some(conn) = s.connection(cx).cloned()
+                                {
+                                    s.run(Job::SimulatedBackup(conn, world), window, cx);
+                                }
+                            }));
+                        } else {
+                            backup = backup.opacity(0.42).tab_stop(false).cursor_default();
+                        }
+                        let mut export = command(&c, ("simulated-export", index), false)
+                            .h(px(32.))
+                            .child(t!("CloudSaves.simulated_export"));
+                        if idle {
+                            export = export.on_click(cx.listener(move |s, _, window, cx| {
+                                if s.busy || s.view != CloudView::Simulated {
+                                    return;
+                                }
+                                if let Some(world) = s.simulated_worlds.get(index).cloned() {
+                                    s.choose_simulated_export_folder(world, window, cx);
+                                }
+                            }));
+                        } else {
+                            export = export.opacity(0.42).tab_stop(false).cursor_default();
+                        }
+                        Some(
+                            div()
+                                .flex()
+                                .items_center()
+                                .w_full()
+                                .h(row_height)
+                                .gap(px(12.))
+                                .pr(px(10.))
+                                .border_b_1()
+                                .border_color(c.border)
+                                .child(themed_icon(
+                                    lucide_gpui::icon!(cloud),
+                                    18.,
+                                    c.text_secondary,
+                                ))
+                                .child(
+                                    content(world.title.clone().into(), detail.into(), &c).child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(c.text_secondary)
+                                            .child(stats),
+                                    ),
+                                )
+                                .child(
+                                    h_stack()
+                                        .flex_none()
+                                        .gap(px(6.))
+                                        .child(import)
+                                        .child(backup)
+                                        .child(export),
+                                ),
+                        )
+                    })
+                    .collect()
+            }),
+        )
+        .with_item_height(row_height)
+        .with_sizing_behavior(ListSizingBehavior::Auto)
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .into_any_element()
+    }
+
     fn player_picker(&self, c: &ThemeColors, cx: &Context<Self>) -> impl IntoElement {
         let selected = self
             .players
@@ -452,7 +735,11 @@ impl Manager {
             .map(reason)
             .or_else(|| self.status.clone())
             .unwrap_or_else(|| {
-                if self.connection(cx).is_none() {
+                if self.view == CloudView::Xbox {
+                    t!("CloudSaves.xbox_tip")
+                } else if self.view == CloudView::Simulated {
+                    t!("CloudSaves.simulated_tip")
+                } else if self.connection(cx).is_none() {
                     t!("CloudSaves.setup_in_settings")
                 } else if self.view == CloudView::Remote {
                     t!("CloudSaves.restore_tip")
@@ -508,11 +795,15 @@ impl Render for Manager {
             let id = match view {
                 CloudView::Local => "cloud-worlds-tab",
                 CloudView::Remote => "cloud-history-tab",
+                CloudView::Xbox => "cloud-xbox-tab",
+                CloudView::Simulated => "cloud-simulated-tab",
             };
             let active = view == self.view;
             let loaded = match view {
                 CloudView::Local => true,
                 CloudView::Remote => self.history_loaded,
+                CloudView::Simulated => self.simulated_loaded,
+                CloudView::Xbox => self.xbox_loaded,
             };
             div()
                 .id(id)
@@ -613,6 +904,13 @@ impl Render for Manager {
                         t!("CloudSaves.history"),
                         self.history.len(),
                     ))
+                    .when(self.gdk, |row| {
+                        row.child(tab(
+                            CloudView::Simulated,
+                            t!("CloudSaves.simulated"),
+                            self.simulated_worlds.len(),
+                        ))
+                    }),
             )
             .child(self.entries(&c, cx))
             .child(self.footer(&c, cx));

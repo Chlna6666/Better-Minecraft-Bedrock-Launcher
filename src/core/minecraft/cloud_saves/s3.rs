@@ -31,6 +31,10 @@ pub(crate) struct S3Config {
 }
 
 impl S3Config {
+    pub(super) fn game_prefix(&self) -> String {
+        self.key("bloader")
+    }
+
     pub(super) fn validated(mut self) -> Result<Self> {
         let endpoint = http::endpoint(&self.endpoint)?;
         self.bucket = self.bucket.trim().to_owned();
@@ -213,6 +217,73 @@ impl<'a> Client<'a> {
     }
 
     /// Read only the configured game's namespace.
+    pub(super) fn list_raw(&self) -> Result<Vec<String>> {
+        let mut rows = Vec::new();
+        let mut token: Option<String> = None;
+        let mut seen = HashSet::new();
+        for _ in 0..MAX_LIST_PAGES {
+            let prefix = format!("{}/", self.config.game_prefix());
+            let page = self.page(&prefix, "500", token.as_deref())?;
+            for key in page.keys {
+                if !key.starts_with(&prefix) || key.len() > 1024
+                    || key.starts_with('/')
+                    || key.contains('\\')
+                    || key
+                        .split('/')
+                        .any(|segment| segment.is_empty() || segment == "." || segment == ".." || segment.chars().any(char::is_control))
+                {
+                    continue;
+                }
+                rows.push(key);
+                if rows.len() > 50_000 {
+                    return Err(Failure::Limit);
+                }
+            }
+            let Some(next) = page.next else {
+                return Ok(rows);
+            };
+            if !seen.insert(next.clone()) {
+                return Err(Failure::Response);
+            }
+            token = Some(next);
+        }
+        Err(Failure::Limit)
+    }
+
+    pub(super) fn get_key_bounded(&self, key: &str, output: &mut File, limit: u64) -> Result<()> {
+        http::download_bounded(
+            self.request_with_key(Method::GET, Some(key), "", EMPTY_HASH)?,
+            output,
+            limit,
+        )
+    }
+
+    pub(super) fn delete_key(&self, key: &str) -> Result<()> {
+        let response = self
+            .request_with_key(Method::DELETE, Some(key), "", EMPTY_HASH)?
+            .send()
+            .map_err(|_| Failure::Network)?;
+        match response.status() {
+            StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(()),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Failure::Authentication),
+            _ => Err(Failure::Response),
+        }
+    }
+
+    fn page(&self, prefix: &str, max_keys: &str, token: Option<&str>) -> Result<Page> {
+        let mut pairs = vec![
+            ("list-type", "2"),
+            ("max-keys", max_keys),
+            ("prefix", prefix),
+        ];
+        if let Some(token) = token {
+            pairs.push(("continuation-token", token));
+        }
+        let req = self.request(Method::GET, None, &query(&pairs), EMPTY_HASH)?;
+        parse_page(&http::list(req, StatusCode::OK)?)
+    }
+
+    /// Test the selected bucket/prefix without reading or uploading a save.
     pub(super) fn test(&self) -> Result<()> {
         self.page(&self.config.key("bmcbl-"), "1", None)?;
         Ok(())

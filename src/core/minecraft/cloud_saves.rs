@@ -5,11 +5,13 @@ mod http;
 pub(crate) mod profiles;
 mod repository;
 mod s3;
+pub(crate) mod simulated;
 mod webdav;
 
 pub(crate) use repository::IncrementalStats;
 pub(crate) use s3::S3Config;
 
+use crate::core::version::{game_info::write_json_atomically, settings::read_json_object};
 use super::paths::{BuildType, GameDataRoot, GameTargetDir};
 use chrono::{Local, TimeZone, Utc};
 use secrecy::zeroize::Zeroizing;
@@ -23,6 +25,80 @@ use std::{
 };
 use tempfile::NamedTempFile;
 use uuid::Uuid;
+
+pub(crate) fn remove_plaintext_credentials(object: &mut serde_json::Map<String, serde_json::Value>) {
+    for field in [
+        "custom_cloud_saves_webdav_username", "custom_cloud_saves_webdav_password",
+        "custom_cloud_saves_s3_access_key", "custom_cloud_saves_s3_secret_key",
+    ] {
+        object.remove(field);
+    }
+}
+
+pub(crate) fn apply_storage(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    profile: &profiles::Profile,
+) -> Result<()> {
+    remove_plaintext_credentials(object);
+    for key in ["credential", "root", "webdav_endpoint", "webdav_prefix", "s3_endpoint",
+        "s3_bucket", "s3_region", "s3_path_style", "s3_prefix"] {
+        object.remove(&format!("custom_cloud_saves_{key}"));
+    }
+    object.entry("custom_cloud_saves_isolate_users").or_insert(true.into());
+    let mut set = |field: &str, value| {
+        object.insert(format!("custom_cloud_saves_{field}"), value);
+    };
+    match &profile.destination {
+        Destination::Folder(directory) => set("root", directory.to_string_lossy().into_owned().into()),
+        Destination::WebDav(url) => {
+            set("credential", profile.credential_id()?.into());
+            set("webdav_endpoint", url.clone().into());
+            set("webdav_prefix", "bloader".into());
+        }
+        Destination::S3(config) => {
+            set("credential", profile.credential_id()?.into());
+            set("s3_endpoint", config.endpoint.clone().into());
+            set("s3_bucket", config.bucket.clone().into());
+            set("s3_region", config.region.clone().into());
+            set("s3_path_style", config.path_style.into());
+            set("s3_prefix", config.game_prefix().into());
+        }
+    }
+    Ok(())
+}
+
+/// Read BLoader custom XGameSave switches from an instance root config.json.
+pub(crate) fn load_bloader_custom_cloud_flags(instance_dir: &Path) -> (bool, bool) {
+    let text = fs::read_to_string(instance_dir.join("config.json")).unwrap_or_default();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({}));
+    let enabled = value
+        .get("enable_custom_cloud_saves")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let isolate = value
+        .get("custom_cloud_saves_isolate_users")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    (enabled, isolate)
+}
+
+/// Update instance switches and remove obsolete plaintext credentials.
+pub(crate) fn save_bloader_custom_cloud_flags(
+    instance_dir: &Path,
+    enabled: bool,
+    isolate: bool,
+) -> Result<()> {
+    let path = instance_dir.join("config.json");
+    let mut root = read_json_object(&path).map_err(|_| Failure::Storage)?;
+    remove_plaintext_credentials(&mut root);
+    let object = &mut root;
+    object.insert("enable_custom_cloud_saves".into(), serde_json::Value::Bool(enabled));
+    object.insert(
+        "custom_cloud_saves_isolate_users".into(),
+        serde_json::Value::Bool(isolate),
+    );
+    write_json_atomically(&path, &root).map_err(|_| Failure::Storage)
+}
 
 #[cfg(test)]
 mod tests;

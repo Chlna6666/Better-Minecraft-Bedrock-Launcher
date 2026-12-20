@@ -24,6 +24,8 @@ const HOTKEY_OPTIONS: [&str; 5] = ["ALT", "CTRL", "SHIFT", "LWIN", "RWIN"];
 pub struct VersionSettingsModalState {
     pub version: ManagedVersionEntry,
     pub config: ManageVersionConfig,
+    pub custom_cloud_enabled: bool,
+    pub custom_cloud_isolate: bool,
     pub icon_source_path: Option<SharedString>,
     pub saving: bool,
     pub levilamina_loading: bool,
@@ -42,6 +44,8 @@ pub enum VersionSettingsToggle {
     EnableCosmetics,
     LockMouseOnLaunch,
     ShortcutSilentLaunch,
+    CustomCloudEnabled,
+    CustomCloudIsolate,
 }
 
 const TWO_COLUMN_BREAKPOINT: Pixels = px(940.);
@@ -217,6 +221,30 @@ pub(super) fn render_page(
         }
     }
     if is_gdk {
+        loader.push(
+            toggle_row(
+                "settings-custom-cloud-enabled",
+                colors,
+                t!("VersionSettingsModal.custom_cloud_enabled_label"),
+                state.custom_cloud_enabled,
+                VersionSettingsToggle::CustomCloudEnabled,
+                view_handle.clone(),
+                !busy,
+            )
+            .into_any_element(),
+        );
+        loader.push(
+            toggle_row(
+                "settings-custom-cloud-isolate",
+                colors,
+                t!("VersionSettingsModal.custom_cloud_isolate_label"),
+                state.custom_cloud_isolate,
+                VersionSettingsToggle::CustomCloudIsolate,
+                view_handle.clone(),
+                !busy,
+            )
+            .into_any_element(),
+        );
         loader
             .push(levilamina::settings_row(state, colors, view_handle.clone()).into_any_element());
     }

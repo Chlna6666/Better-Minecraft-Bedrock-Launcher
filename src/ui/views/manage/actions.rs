@@ -37,6 +37,12 @@ impl ManagePageView {
             version_settings::VersionSettingsToggle::ShortcutSilentLaunch => {
                 state.config.shortcut_silent_launch = !state.config.shortcut_silent_launch;
             }
+            version_settings::VersionSettingsToggle::CustomCloudEnabled => {
+                state.custom_cloud_enabled = !state.custom_cloud_enabled;
+            }
+            version_settings::VersionSettingsToggle::CustomCloudIsolate => {
+                state.custom_cloud_isolate = !state.custom_cloud_isolate;
+            }
         }
         cx.notify();
     }
@@ -95,6 +101,8 @@ impl ManagePageView {
         modal_state.saving = true;
         let version = modal_state.version.clone();
         let config = modal_state.config.clone();
+        let custom_cloud_enabled = modal_state.custom_cloud_enabled;
+        let custom_cloud_isolate = modal_state.custom_cloud_isolate;
         let icon_source_path = modal_state.icon_source_path.clone();
         let previous = &cx.global::<ManagePageState>().version_config;
         let update_runtime = icon_source_path.is_some()
@@ -108,6 +116,12 @@ impl ManagePageView {
                 data::save_manage_version_config(&version_for_save, &config_for_save)
                     .await
                     .map_err(anyhow::Error::msg)?;
+                crate::core::minecraft::cloud_saves::save_bloader_custom_cloud_flags(
+                    std::path::Path::new(version_for_save.path.as_ref()),
+                    custom_cloud_enabled,
+                    custom_cloud_isolate,
+                )
+                .map_err(|error| anyhow::anyhow!("failed to save custom cloud flags: {error:?}"))?;
                 let icon_result = if let Some(icon_source_path) = icon_source_path {
                     crate::core::version::icons::copy_version_icon(
                         std::path::Path::new(icon_source_path.as_ref()),
@@ -189,6 +203,14 @@ impl ManagePageView {
         self.version_settings_modal = Some(version_settings::VersionSettingsModalState {
             version: version.clone(),
             config: state.version_config.clone(),
+            custom_cloud_enabled: crate::core::minecraft::cloud_saves::load_bloader_custom_cloud_flags(
+                std::path::Path::new(version.path.as_ref()),
+            )
+            .0,
+            custom_cloud_isolate: crate::core::minecraft::cloud_saves::load_bloader_custom_cloud_flags(
+                std::path::Path::new(version.path.as_ref()),
+            )
+            .1,
             icon_source_path: None,
             saving: false,
             levilamina_loading: supports_levilamina,

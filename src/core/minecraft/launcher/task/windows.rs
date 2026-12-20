@@ -380,11 +380,14 @@ fn write_bloader_config(
     mods: Value,
 ) -> Result<PathBuf, String> {
     let config_path = dir.join("config.json");
-    let mut config = fs::read_to_string(&config_path)
-        .ok()
-        .and_then(|content| serde_json::from_str::<Value>(&content).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
+    let mut config = crate::core::version::settings::read_json_object(&config_path)?;
+    use crate::core::minecraft::cloud_saves::{apply_storage, profiles::Catalog, remove_plaintext_credentials};
+    remove_plaintext_credentials(&mut config);
+    if config.get("enable_custom_cloud_saves").and_then(Value::as_bool) == Some(true) {
+        let catalog = Catalog::load().map_err(|_| "无法读取云存档设置")?;
+        let profile = catalog.selected().ok_or("请在云存档设置中选择存储，或在实例设置中关闭自定义云存档")?;
+        apply_storage(&mut config, profile).map_err(|_| "无法应用云存档设置")?;
+    }
 
     config.insert(
         "disable_mod_loading".to_string(),

@@ -33,3 +33,4 @@ pub mod uwp_minimize_fix;
 #[cfg(target_os = "windows")]
 pub mod uwp_registration;
 pub mod worlds;
+pub(crate) mod xbox_saves;
