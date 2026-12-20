@@ -136,6 +136,13 @@ pub(crate) fn cancel_login() {
     managed::cancel_login();
 }
 
+pub(crate) fn managed_game_running() -> bool {
+    #[cfg(target_os = "windows")]
+    return crate::core::inject::runtime::managed_game().is_some();
+    #[cfg(not(target_os = "windows"))]
+    false
+}
+
 pub(crate) fn switch_account(account_id: String) -> Result<(), String> {
     initialize();
     let mut pending = PENDING_MANAGED_SWITCH
@@ -147,12 +154,12 @@ pub(crate) fn switch_account(account_id: String) -> Result<(), String> {
         persist_selection_mode(true);
     } else {
         match managed::account_readiness(&account_id) {
-            managed::AccountReadiness::Ready => {
+            managed::AccountReadiness::Ready if !managed_game_running() => {
                 *pending = None;
                 select_managed_account();
             }
             managed::AccountReadiness::Verifying => *pending = Some(account_id),
-            managed::AccountReadiness::Cold => {
+            managed::AccountReadiness::Ready | managed::AccountReadiness::Cold => {
                 // The bridge commits the provider only when this XUID has
                 // been validated. Keep displaying the current account meanwhile.
                 managed::switch_account(account_id.clone())?;

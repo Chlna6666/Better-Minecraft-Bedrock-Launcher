@@ -200,6 +200,7 @@ pub(crate) fn run_reserved_launch(request: LaunchRequest, task_id: String) -> La
                     loop {
                         tokio::select! {
                             result = &mut process_exit => {
+                                crate::core::inject::runtime::forget_managed_game(pid);
                                 if let Err(error) = &result {
                                     append_log(&monitor_task_id, format!("等待游戏退出失败：{error}"));
                                 }
@@ -568,7 +569,7 @@ async fn prepare_direct_win32_auth(
     info!(
         task_id = %task_id,
         gamertag = %auth.gamertag,
-        "检测到有效的 Xbox 会话，将通过 BMCBL 一次性安全管道传递给 BLoader"
+        "检测到有效的 Xbox 会话，将通过 BMCBL 进程专用管道传递给 BLoader"
     );
     let metadata = auth.take_secure_launch_metadata();
     if metadata.is_empty() {
@@ -1007,7 +1008,7 @@ async fn launch_game(
                 task_id = %task_id,
                 pid,
                 gamertag,
-                "Xbox 安全会话载荷已通过一次性管道传输；BMCBL 不推断 Hook 成功，最终状态以 BLoader xuser-bridge 日志为准"
+                "Xbox 安全会话载荷已通过进程专用管道传输；BMCBL 不推断 Hook 成功，最终状态以 BLoader xuser-bridge 日志为准"
             );
         }
 

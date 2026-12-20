@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString, c_void};
 use std::mem;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::process::Command;
 use std::ptr;
@@ -124,6 +125,38 @@ impl Drop for SensitivePayload {
 }
 
 static XUSER_PAYLOADS: OnceLock<Mutex<HashMap<String, SensitivePayload>>> = OnceLock::new();
+// Retain only verified launch connections. A new process cannot reconnect,
+// even if Windows later recycles the PID.
+static ACTIVE_GAMES: std::sync::LazyLock<Mutex<HashMap<u32, Arc<OwnedHandle>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn managed_game() -> Option<Arc<OwnedHandle>> {
+    let games = ACTIVE_GAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if games.len() != 1 {
+        return None;
+    }
+    games.values().next().cloned()
+}
+
+pub(crate) fn forget_managed_game(pid: u32) {
+    ACTIVE_GAMES.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
+}
+
+pub(crate) fn update_managed_game(game: &Arc<OwnedHandle>, payload: &[u8]) -> Result<()> {
+    let mut games = ACTIVE_GAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((&pid, _)) = games.iter().find(|(_, pipe)| Arc::ptr_eq(pipe, game)) else {
+        return Ok(());
+    };
+    if games.len() != 1 {
+        return Err(anyhow!("同时运行多个托管实例，无法确定切换目标"));
+    }
+    if let Err(error) = send_session(game.as_raw_handle(), pid, payload) {
+        games.remove(&pid);
+        return Err(error);
+    }
+    Ok(())
+}
+
 static XUSER_HANDLE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub fn register_xuser_launch_payload(payload: Vec<u8>) -> String {
@@ -321,7 +354,7 @@ pub async fn launch_win32(
             let pending_xuser = if let Some(payload) = xuser_payload {
                 match PendingXUserPipe::create(pid, payload, callback.clone()) {
                     Ok(pipe) => {
-                        log("已创建仅限目标进程的一次性 XUser 会话通道");
+                        log("已创建仅限目标进程的专用 XUser 会话通道");
                         Some(pipe)
                     }
                     Err(error) => {
@@ -484,7 +517,7 @@ impl PendingXUserPipe {
                 PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
-                (PIPE_HEADER_SIZE + payload.len()) as u32,
+                (PIPE_HEADER_SIZE + MAX_XUSER_PAYLOAD_SIZE) as u32,
                 0,
                 0,
                 &mut security_attributes,
@@ -494,7 +527,7 @@ impl PendingXUserPipe {
             local_free(descriptor);
         }
         if pipe.is_null() || pipe as isize == -1 {
-            return Err(anyhow!("创建 XUser 一次性命名管道失败"));
+            return Err(anyhow!("创建 XUser 专用命名管道失败"));
         }
 
         Ok(Self {
@@ -505,7 +538,7 @@ impl PendingXUserPipe {
         })
     }
 
-    fn serve(self) -> Result<()> {
+    fn serve(mut self) -> Result<()> {
         let log = |message: &str| {
             if let Some(callback) = &self.callback {
                 callback(message.to_string());
@@ -529,9 +562,6 @@ impl PendingXUserPipe {
         };
 
         if !connected {
-            unsafe {
-                close_handle_raw(self.pipe);
-            }
             return Err(anyhow!("BLoader 未在超时时间内连接 XUser 会话通道"));
         }
 
@@ -541,37 +571,45 @@ impl PendingXUserPipe {
         {
             unsafe {
                 disconnect_named_pipe(self.pipe);
-                close_handle_raw(self.pipe);
             }
             return Err(anyhow!("XUser 会话通道连接者不是目标 Minecraft 进程"));
         }
 
-        let issued_at = now_epoch();
-        let expires_at = issued_at.saturating_add(60);
-        let launcher_pid = unsafe { get_current_process_id_raw() };
-        let digest: [u8; 32] = Sha256::digest(&self.payload.0).into();
-        let mut header = [0u8; PIPE_HEADER_SIZE];
-        header[0..8].copy_from_slice(PIPE_MAGIC);
-        header[8..12].copy_from_slice(&PIPE_VERSION.to_le_bytes());
-        header[12..16].copy_from_slice(&self.target_pid.to_le_bytes());
-        header[16..20].copy_from_slice(&launcher_pid.to_le_bytes());
-        header[24..32].copy_from_slice(&issued_at.to_le_bytes());
-        header[32..40].copy_from_slice(&expires_at.to_le_bytes());
-        header[40..44].copy_from_slice(&(self.payload.0.len() as u32).to_le_bytes());
-        header[48..80].copy_from_slice(&digest);
-
-        write_exact(self.pipe, &header)?;
-        write_exact(self.pipe, &self.payload.0)?;
-        unsafe {
-            flush_file_buffers(self.pipe);
-            disconnect_named_pipe(self.pipe);
-            close_handle_raw(self.pipe);
+        send_session(self.pipe, self.target_pid, &self.payload.0)?;
+        if unsafe { flush_file_buffers(self.pipe) } != 0 {
+            let raw = mem::replace(&mut self.pipe, ptr::null_mut());
+            let pipe = unsafe { OwnedHandle::from_raw_handle(raw) };
+            ACTIVE_GAMES.lock().unwrap_or_else(|e| e.into_inner())
+                .insert(self.target_pid, Arc::new(pipe));
         }
         log(
             "XUser 会话载荷已传输至目标进程；等待 BLoader 验证会话、加载系统 Runtime 并报告 QueryApiImpl Hook 状态",
         );
         Ok(())
     }
+}
+
+fn send_session(pipe: *mut c_void, target_pid: u32, payload: &[u8]) -> Result<()> {
+    if payload.is_empty() || payload.len() > MAX_XUSER_PAYLOAD_SIZE {
+        return Err(anyhow!("XUser 会话长度无效"));
+    }
+    let issued_at = now_epoch();
+    let expires_at = issued_at.saturating_add(60);
+    let launcher_pid = unsafe { get_current_process_id_raw() };
+    let digest: [u8; 32] = Sha256::digest(payload).into();
+    let mut header = [0u8; PIPE_HEADER_SIZE];
+    header[0..8].copy_from_slice(PIPE_MAGIC);
+    header[8..12].copy_from_slice(&PIPE_VERSION.to_le_bytes());
+    header[12..16].copy_from_slice(&target_pid.to_le_bytes());
+    header[16..20].copy_from_slice(&launcher_pid.to_le_bytes());
+    header[24..32].copy_from_slice(&issued_at.to_le_bytes());
+    header[32..40].copy_from_slice(&expires_at.to_le_bytes());
+    header[40..44].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    header[48..80].copy_from_slice(&digest);
+
+    write_exact(pipe, &header)?;
+    write_exact(pipe, payload)?;
+    Ok(())
 }
 
 impl Drop for PendingXUserPipe {

@@ -325,6 +325,27 @@ fn account(row: &Row, state: &RenderState, c: &ThemeColors, divided: bool) -> An
                 .justify_center()
                 .child(icon(lucide_gpui::icon!(loader_circle), c.accent_text, 17.))
                 .into_any_element()
+        } else if active && !system && crate::core::bedrock_auth::managed_game_running() {
+            Tooltip::new(t!("Auth.revalidate_account"))
+                .attach(
+                    button(
+                        SharedString::from(format!("refresh-xbox-account-{}", profile.xuid)),
+                        Action::Switch(profile.xuid.clone()),
+                        state,
+                        c,
+                        enabled,
+                        0.45,
+                    )
+                    .w(px(64.))
+                    .h(px(36.))
+                    .flex_none()
+                    .child(icon(
+                        lucide_gpui::icon!(refresh_cw),
+                        c.system_actions().accent_text,
+                        17.,
+                    )),
+                )
+                .into_any_element()
         } else if active && state.snapshot.phase != AuthPhase::Error {
             div()
                 .w(px(64.))

@@ -263,8 +263,30 @@ pub(crate) fn switch_account(account_id: String) -> Result<(), String> {
     {
         return Err("要切换的 Xbox 账号不存在".to_string());
     }
-    if begin_flow(AuthPhase::SwitchingAccount, move |generation| {
-        switch_account_flow(account_id, generation)
+    #[cfg(target_os = "windows")]
+    let game = crate::core::inject::runtime::managed_game();
+    if begin_flow(AuthPhase::SwitchingAccount, move |generation| async move {
+        #[cfg(target_os = "windows")]
+        let refresh_game = game.is_some();
+        #[cfg(not(target_os = "windows"))]
+        let refresh_game = false;
+        let snapshot = switch_account_flow(account_id.clone(), generation, refresh_game).await?;
+        #[cfg(target_os = "windows")]
+        if let Some(game) = game {
+            // Hold the selection guard only for the nonblocking write. A user
+            // may have selected the system account during network validation.
+            let pending = super::PENDING_MANAGED_SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.as_deref() == Some(&account_id) && current_generation(generation) {
+                let cache = PREAUTH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                let (_, payload, _) = cache.as_ref()
+                    .filter(|(id, data, _)| id == &account_id && gdk_bridge::session_is_current(data, id))
+                    .ok_or(AuthError::InvalidResponse("游戏会话无效，请重试验证"))?;
+                crate::core::inject::runtime::update_managed_game(&game, payload)
+                    .map_err(|_| AuthError::Protocol("未能更新运行中的游戏会话，请重试验证".into()))?;
+                tracing::info!("已向运行中的游戏提交托管账号更新");
+            }
+        }
+        Ok(snapshot)
     }) {
         Ok(())
     } else {
@@ -620,6 +642,7 @@ struct AuthenticationCleanup {
     delete_legacy_token: bool,
     clear_prefix_credentials: bool,
     profile_only: bool,
+    require_game_session: bool,
 }
 
 async fn finish_authentication(
@@ -633,7 +656,11 @@ async fn finish_authentication(
         (xbox::authenticate_profile(&client, &token.access_token).await?, None)
     } else {
         let preauth = xbox::authenticate(&client, &token.access_token).await?;
-        let device_json = preauth.winegdk_json().ok();
+        let device_json = if cleanup.require_game_session {
+            Some(preauth.winegdk_json()?)
+        } else {
+            preauth.winegdk_json().ok()
+        };
         (preauth.profile, device_json)
     };
     if !current_generation(generation) {
@@ -691,6 +718,7 @@ async fn finish_authentication(
 async fn switch_account_flow(
     account_id: String,
     generation: u64,
+    refresh_game: bool,
 ) -> Result<AuthSnapshot, AuthError> {
     let (profile, refresh_token) = crate::tasks::runtime::blocking::run_io(move || {
         let _guard = ACCOUNT_LOCK
@@ -722,7 +750,8 @@ async fn switch_account_flow(
         Some(profile.xuid),
         AuthenticationCleanup {
             clear_prefix_credentials: true,
-            profile_only: true,
+            profile_only: !refresh_game,
+            require_game_session: refresh_game,
             ..AuthenticationCleanup::default()
         },
     )

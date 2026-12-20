@@ -28,6 +28,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::PCSTR;
 
+pub(crate) use super::legacy::{forget_managed_game, managed_game, update_managed_game};
 pub use super::legacy::{
     InjectProgressCb, launch_win32, register_xuser_launch_payload,
     terminal_host_launch_metadata,
