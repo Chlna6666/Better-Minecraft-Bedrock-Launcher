@@ -273,6 +273,16 @@ impl DirtyRect {
         (!bounds.is_empty()).then_some(Self { bounds })
     }
 
+    // Most pairs in a fragmented region are disjoint. Reject them using the
+    // endpoints before constructing a clipped rectangle or splitting strips.
+    #[inline]
+    fn overlaps(&self, other: &Self) -> bool {
+        let a = self.bounds;
+        let b = other.bounds;
+        a.origin.x.0 < b.right().0 && b.origin.x.0 < a.right().0
+            && a.origin.y.0 < b.bottom().0 && b.origin.y.0 < a.bottom().0
+    }
+
     pub(crate) fn area(&self) -> f32 {
         f64::from(self.bounds.size.width) as f32 * f64::from(self.bounds.size.height) as f32
     }
@@ -313,6 +323,9 @@ impl DirtyRegion {
         // A separate rectangle or one fully covered by a previous rectangle
         // needs no split storage. Preserve the exact disjoint union for partial overlap.
         let first_overlap = self.rects.iter().enumerate().find_map(|(index, existing)| {
+            if !rect.overlaps(existing) {
+                return None;
+            }
             let overlap = rect.bounds.intersect(&existing.bounds);
             (!overlap.is_empty()).then_some((index, overlap))
         });
@@ -328,6 +341,9 @@ impl DirtyRegion {
                 for existing in &self.rects[index + 1..] {
                     if pending.is_empty() {
                         break;
+                    }
+                    if !pending.iter().any(|candidate| candidate.overlaps(existing)) {
+                        continue;
                     }
                     for candidate in pending.drain(..) {
                         let overlap = candidate.bounds.intersect(&existing.bounds);
@@ -388,22 +404,15 @@ impl DirtyRegion {
 
     fn insert_disjoint(&mut self, mut rect: DirtyRect) {
         // Only adjacencies involving the new rectangle can have changed.
-        let mut index = 0;
-        while index < self.rects.len() {
+        while let Some(index) = self.rects.iter().position(|other| {
             let a = rect.bounds;
-            let b = self.rects[index].bounds;
-            let horizontal = a.origin.y == b.origin.y
-                && a.size.height == b.size.height
-                && (a.right() == b.left() || b.right() == a.left());
-            let vertical = a.origin.x == b.origin.x
-                && a.size.width == b.size.width
-                && (a.bottom() == b.top() || b.bottom() == a.top());
-            if horizontal || vertical {
-                rect.bounds = a.union(&self.rects.swap_remove(index).bounds);
-                index = 0;
-            } else {
-                index += 1;
-            }
+            let b = other.bounds;
+            (a.origin.y == b.origin.y && a.size.height == b.size.height
+                && (a.right() == b.left() || b.right() == a.left()))
+                || (a.origin.x == b.origin.x && a.size.width == b.size.width
+                    && (a.bottom() == b.top() || b.bottom() == a.top()))
+        }) {
+            rect.bounds = rect.bounds.union(&self.rects.swap_remove(index).bounds);
         }
         self.rects.push(rect);
     }
