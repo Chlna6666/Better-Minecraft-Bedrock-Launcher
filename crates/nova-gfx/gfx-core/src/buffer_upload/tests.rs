@@ -5,6 +5,17 @@ fn buffer(index: u32) -> BufferId {
 }
 
 #[test]
+fn writes_check_the_logical_end_without_wrapping() {
+    let write = |offset| BufferWrite {
+        descriptor: BufferWriteDescriptor { buffer: buffer(1), offset },
+        data: &[1, 2],
+    };
+    assert!(write(14).validate_range(16).is_ok());
+    assert!(write(15).validate_range(16).is_err());
+    assert!(write(u64::MAX).validate_range(u64::MAX).is_err());
+}
+
+#[test]
 fn adjacent_and_overlapping_ranges_merge_without_copying_clean_gaps() {
     let source = *b"abcdefghijkl";
     let mut batch = BufferUploadBatch::default();

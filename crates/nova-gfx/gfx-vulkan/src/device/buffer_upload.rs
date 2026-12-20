@@ -24,19 +24,17 @@ impl VulkanDevice {
             if write.data.is_empty() {
                 continue;
             }
-            let buffer = self.buffers.get(write.descriptor.buffer)?;
-            if write
-                .descriptor
-                .offset
-                .checked_add(write.data.len() as u64)
-                .is_none_or(|end| end > buffer.desc.size)
-            {
-                return Err(Error::InvalidInput(
-                    "buffer write range is out of bounds".into(),
-                ));
-            }
+            let buffer = self.buffers.get_mut(write.descriptor.buffer)?;
+            write.validate_range(buffer.desc.size)?;
             if buffer.desc.memory_location == MemoryLocation::CpuToGpu {
-                self.write_buffer(write.descriptor.buffer, write.descriptor.offset, write.data)?;
+                let mapped = buffer.allocation.mapped_slice_mut()
+                    .ok_or_else(|| Error::Backend("buffer memory is not CPU visible".into()))?;
+                let offset = usize::try_from(write.descriptor.offset)
+                    .map_err(|error| Error::InvalidInput(format!("offset overflow: {error}")))?;
+                let target = mapped.get_mut(offset..)
+                    .and_then(|tail| tail.get_mut(..write.data.len()))
+                    .ok_or_else(|| Error::InvalidInput("buffer write range is out of bounds".into()))?;
+                target.copy_from_slice(write.data);
             } else {
                 copies.push((write, buffer.buffer));
             }

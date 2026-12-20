@@ -18,6 +18,21 @@ pub struct BufferWrite<'a> {
     pub data: &'a [u8],
 }
 
+impl BufferWrite<'_> {
+    /// Checks the logical destination range, excluding allocation padding.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` if the range overflows or crosses the buffer end.
+    #[inline]
+    pub fn validate_range(&self, size: u64) -> Result<()> {
+        if self.descriptor.offset.checked_add(self.data.len() as u64).is_none_or(|end| end > size) {
+            return Err(Error::InvalidInput("buffer write range is out of bounds".into()));
+        }
+        Ok(())
+    }
+}
+
 /// One GPU-to-GPU buffer transfer (no host byte staging). These logical
 /// ranges are also the exact CopyRead/CopyWrite resources recorded by a
 /// GPU-resident allocator for cross-queue retirement.

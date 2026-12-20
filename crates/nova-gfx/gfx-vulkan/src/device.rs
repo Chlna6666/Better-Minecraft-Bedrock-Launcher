@@ -961,25 +961,6 @@ impl VulkanDevice {
     ///
     /// Returns [`Error`] when the handle is invalid or upload fails.
     fn write_buffer(&mut self, buffer_id: BufferId, offset: u64, data: &[u8]) -> Result<()> {
-        let memory_location = self.buffers.get(buffer_id)?.desc.memory_location;
-        if memory_location == MemoryLocation::CpuToGpu {
-            let buffer = self.buffers.get_mut(buffer_id)?;
-            let mapped = buffer
-                .allocation
-                .mapped_slice_mut()
-                .ok_or_else(|| Error::Backend("buffer memory is not CPU visible".to_string()))?;
-            let offset = usize::try_from(offset)
-                .map_err(|error| Error::InvalidInput(format!("offset overflow: {error}")))?;
-            let end = offset
-                .checked_add(data.len())
-                .ok_or_else(|| Error::InvalidInput("buffer write range overflow".to_string()))?;
-            let target = mapped.get_mut(offset..end).ok_or_else(|| {
-                Error::InvalidInput("buffer write range is out of bounds".to_string())
-            })?;
-            target.copy_from_slice(data);
-            return Ok(());
-        }
-
         self.upload_buffer_batch([BufferWrite {
             descriptor: gfx_core::BufferWriteDescriptor {
                 buffer: buffer_id,

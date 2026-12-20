@@ -296,16 +296,7 @@ impl ResourceDevice for OpenGlDevice {
                 continue;
             }
             let buffer = self.buffers.get(write.descriptor.buffer)?;
-            if write
-                .descriptor
-                .offset
-                .checked_add(write.data.len() as u64)
-                .is_none_or(|end| end > buffer.desc.size)
-            {
-                return Err(Error::InvalidInput(
-                    "OpenGL buffer write out of bounds".into(),
-                ));
-            }
+            write.validate_range(buffer.desc.size)?;
             if bound.is_none() {
                 self.park()?;
             }
