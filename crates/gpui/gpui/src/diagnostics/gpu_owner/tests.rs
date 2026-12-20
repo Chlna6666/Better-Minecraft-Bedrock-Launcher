@@ -26,6 +26,8 @@ fn sample(owner_id: u64, wait: Option<u64>, outcome: GpuOwnerJobOutcome) -> GpuO
         coalesced_count: 0,
         owner_job_duration_us: 100,
         owner_blocking_wait_us: 25,
+        completed_main_pass_ns: None,
+        dirty_to_submit_us: None,
         phases: GpuOwnerJobPhases::default(),
         schedule_lateness_us: None,
     }

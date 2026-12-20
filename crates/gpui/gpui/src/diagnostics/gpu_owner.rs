@@ -201,6 +201,14 @@ pub struct GpuOwnerJobSample {
     /// Wall time in explicitly instrumented Nova wait_submission calls during this job.
     /// Excludes readiness callbacks, caller handshakes and unobserved driver-internal waits.
     pub owner_blocking_wait_us: u64,
+    /// Latest native GPU main pass retired during this job, in nanoseconds.
+    /// This is for a previous submission and excludes offscreen work and scanout.
+    #[serde(default)]
+    pub completed_main_pass_ns: Option<u64>,
+    /// Wall time from the earliest merged UI invalidation through submission of its damage.
+    /// Excludes GPU completion and display scanout. Absent on autonomous animation samples.
+    #[serde(default)]
+    pub dirty_to_submit_us: Option<u64>,
     /// Exclusive stage timings for this command. Older serialized samples default to zero.
     #[serde(default)]
     pub phases: GpuOwnerJobPhases,

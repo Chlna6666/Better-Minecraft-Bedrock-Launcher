@@ -77,12 +77,16 @@ impl AdaptivePacing {
     }
 
     pub(super) fn record_gpu_cost(&mut self, sample: gfx_core::FrameGpuTimestamps) {
-        if !self.enabled || sample.frequency == 0 || sample.duration_ticks == 0 {
+        if sample.frequency == 0 || sample.duration_ticks == 0 {
             return;
         }
         let ns = u128::from(sample.duration_ticks) * 1_000_000_000 / u128::from(sample.frequency);
         let Ok(ns) = u64::try_from(ns) else { return; };
-        if ns == 0 || ns > 1_000_000_000 {
+        if ns == 0 {
+            return;
+        }
+        crate::diagnostics::gpu_owner::phases::record_completed_main_pass(ns);
+        if !self.enabled || ns > 1_000_000_000 {
             return;
         }
         // Per-renderer EWMA, measured GPU main-pass duration only. This
@@ -433,6 +437,21 @@ mod tests {
 #[cfg(test)]
 mod cost_tests {
     use super::*;
+    #[test]
+    fn completed_pass_is_observable_without_adaptive_admission() {
+        use crate::diagnostics::gpu_owner::phases;
+        let mut pacing = AdaptivePacing::default();
+        pacing.set_enabled(false);
+        phases::start(Instant::now());
+        for (duration_ticks, frequency) in [(4, 1_000), (9, 1_000), (1, 0)] {
+            pacing.record_gpu_cost(gfx_core::FrameGpuTimestamps { duration_ticks, frequency });
+        }
+        assert_eq!(phases::finish(Instant::now()).unwrap().completed_main_pass_ns, Some(9_000_000));
+        assert_eq!(pacing.gpu_samples, 0);
+        phases::start(Instant::now());
+        assert_eq!(phases::finish(Instant::now()).unwrap().completed_main_pass_ns, None);
+    }
+
     #[test]
     fn gpu_cost_is_converted_and_reset_on_surface_change() {
         let mut pacing = AdaptivePacing::default();

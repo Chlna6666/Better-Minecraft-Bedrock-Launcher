@@ -320,6 +320,8 @@ impl Entry {
                 owner_blocking_wait_us: gpu_owner::micros(
                     gpu_owner::blocking_wait().saturating_sub(previous_wait),
                 ),
+                completed_main_pass_ns: phases.as_ref().and_then(|p| p.completed_main_pass_ns),
+                dirty_to_submit_us: phases.as_ref().and_then(|p| p.dirty_to_submit_us),
                 phases: phases.map(Into::into).unwrap_or_default(),
                 schedule_lateness_us: deadline
                     .map(|time| gpu_owner::micros(started_at.saturating_duration_since(time))),

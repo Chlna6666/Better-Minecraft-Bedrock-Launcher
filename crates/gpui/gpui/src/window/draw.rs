@@ -943,6 +943,9 @@ impl Window {
             self.render_present_mode,
         );
         packet.window_id = self.handle.window_id().as_u64();
+        if !self.presentation_state.has_pending_scene() {
+            packet.dirty_started_at = self.active_dirty_to_present_started_at;
+        }
         packet.set_frame_interval(self.frame_clock.interval());
         packet
     }

@@ -697,6 +697,24 @@ mod tests {
     }
 
     #[test]
+    fn coalesced_damage_keeps_earliest_request_until_first_submission() {
+        use crate::diagnostics::gpu_owner::phases;
+        let start = Instant::now();
+        let mut earlier = empty_presentation_packet(start);
+        earlier.dirty_started_at = Some(start);
+        let mut newer = empty_presentation_packet(start);
+        newer.dirty_started_at = Some(start + Duration::from_millis(1));
+        newer.merge_pending_damage_from(&earlier);
+        assert_eq!(newer.dirty_started_at, Some(start));
+        phases::start(start);
+        newer.consume_submitted_damage();
+        assert!(phases::finish(Instant::now()).unwrap().dirty_to_submit_us.is_some());
+        phases::start(Instant::now());
+        newer.consume_submitted_damage();
+        assert!(phases::finish(Instant::now()).unwrap().dirty_to_submit_us.is_none());
+    }
+
+    #[test]
     fn merging_queued_packet_damage_preserves_both_scenes() {
         let frame_time = Instant::now();
         let mut previous_damage = DirtyRegion::empty();
@@ -1697,6 +1715,8 @@ pub struct PresentationPacket {
     packed_visual_samples: FxHashMap<SceneAnimationId, PackedVisualSample>,
     pub(crate) presentation_animation_timelines: SmallVec<[SceneAnimationTimeline; 4]>,
     pub(crate) frame_time: Instant,
+    // Earliest UI invalidation still owed a successful submission.
+    pub(crate) dirty_started_at: Option<Instant>,
     pub(crate) dirty_region: DirtyRegion,
     pub(crate) backdrop_blur_damage: BackdropBlurDamagePlan,
     pub(crate) partial_present_mode: PartialPresentMode,
@@ -1742,6 +1762,9 @@ impl PresentationPacket {
     /// Consume damage only after the renderer has successfully submitted this sample.
     /// Deferred submissions keep accumulating damage until it reaches the surface.
     pub(crate) fn consume_submitted_damage(&mut self) {
+        if let Some(start) = self.dirty_started_at.take() {
+            crate::diagnostics::gpu_owner::phases::record_dirty_submission(start);
+        }
         self.dirty_region = DirtyRegion::empty();
         self.backdrop_blur_damage = BackdropBlurDamagePlan::default();
         self.force_full_backdrop_blur_refresh = false;
@@ -1759,6 +1782,9 @@ impl PresentationPacket {
     /// to a full NEW-extent refresh, not every layout_epoch increment.
     #[doc(hidden)]
     pub fn merge_pending_damage_from(&mut self, previous: &Self) {
+        if let Some(start) = previous.dirty_started_at {
+            self.dirty_started_at = Some(self.dirty_started_at.map_or(start, |own| own.min(start)));
+        }
         let current_geometry = self.paint.geometry;
         let previous_geometry = previous.paint.geometry;
         let geometry_changed = current_geometry.layout_extent.is_some()
@@ -1833,6 +1859,7 @@ impl PresentationPacket {
         let scene_animation_ids = paint.scene.animation_ids();
         Self {
             window_id: 0,
+            dirty_started_at: None,
             paint,
             presentation_animation_values,
             sampled_active_presentation_animation: false,

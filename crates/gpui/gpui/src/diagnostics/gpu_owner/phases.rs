@@ -32,6 +32,8 @@ pub(crate) enum Phase {
 
 #[derive(Debug, Default)]
 pub(crate) struct Durations {
+    pub(crate) completed_main_pass_ns: Option<u64>,
+    pub(crate) dirty_to_submit_us: Option<u64>,
     pub(crate) other: Duration,
     pub(crate) readiness: Duration,
     pub(crate) native_pacing: Duration,
@@ -106,6 +108,24 @@ pub(crate) fn start(started_at: Instant) {
             since: started_at,
             durations: Durations::default(),
         })
+    });
+}
+
+pub(crate) fn record_dirty_submission(start: Instant) {
+    TRACE.with_borrow_mut(|trace| {
+        if let Some(trace) = trace {
+            trace.durations.dirty_to_submit_us = Some(super::micros(start.elapsed()));
+        }
+    });
+}
+
+/// Fence polling can retire multiple older submissions in one job. Report the
+/// latest native sample separately from this job's exclusive CPU phase times.
+pub(crate) fn record_completed_main_pass(ns: u64) {
+    TRACE.with_borrow_mut(|trace| {
+        if let Some(trace) = trace {
+            trace.durations.completed_main_pass_ns = Some(ns);
+        }
     });
 }
 
