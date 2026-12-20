@@ -317,14 +317,7 @@ enum ElementDrawPhase<RequestLayoutState, PrepaintState> {
         global_id: Option<GlobalElementId>,
         fast_layout_key: u64,
         inspector_id: Option<InspectorElementId>,
-        request_layout: RequestLayoutState,
-    },
-    LayoutComputed {
-        layout_id: LayoutId,
-        global_id: Option<GlobalElementId>,
-        fast_layout_key: u64,
-        inspector_id: Option<InspectorElementId>,
-        available_space: Size<AvailableSpace>,
+        available_space: Option<Size<AvailableSpace>>,
         request_layout: RequestLayoutState,
     },
     Prepaint {
@@ -413,6 +406,7 @@ impl<E: Element> Drawable<E> {
                 crate::fast::layout_key::pop_layout_key(window);
 
                 self.phase = ElementDrawPhase::RequestLayout {
+                    available_space: None,
                     layout_id,
                     global_id,
                     fast_layout_key,
@@ -428,13 +422,6 @@ impl<E: Element> Drawable<E> {
     pub(crate) fn prepaint(&mut self, window: &mut Window, cx: &mut App) {
         match mem::take(&mut self.phase) {
             ElementDrawPhase::RequestLayout {
-                layout_id,
-                global_id,
-                fast_layout_key,
-                inspector_id,
-                mut request_layout,
-            }
-            | ElementDrawPhase::LayoutComputed {
                 layout_id,
                 global_id,
                 fast_layout_key,
@@ -559,59 +546,14 @@ impl<E: Element> Drawable<E> {
             self.request_layout(window, cx);
         }
 
-        let (
-            layout_id,
-            global_id,
-            fast_layout_key,
-            inspector_id,
-            previous_available_space,
-            request_layout,
-        ) = match mem::take(&mut self.phase) {
-            ElementDrawPhase::RequestLayout {
-                layout_id,
-                global_id,
-                fast_layout_key,
-                inspector_id,
-                request_layout,
-            } => (
-                layout_id,
-                global_id,
-                fast_layout_key,
-                inspector_id,
-                None,
-                request_layout,
-            ),
-            ElementDrawPhase::LayoutComputed {
-                layout_id,
-                global_id,
-                fast_layout_key,
-                inspector_id,
-                available_space: previous_available_space,
-                request_layout,
-            } => (
-                layout_id,
-                global_id,
-                fast_layout_key,
-                inspector_id,
-                Some(previous_available_space),
-                request_layout,
-            ),
-            _ => panic!("cannot measure after painting"),
+        let ElementDrawPhase::RequestLayout { layout_id, available_space: previous, .. } = &mut self.phase else {
+            panic!("cannot measure after painting");
         };
-
-        if previous_available_space != Some(available_space) {
-            window.compute_layout(layout_id, available_space, cx);
+        if *previous != Some(available_space) {
+            window.compute_layout(*layout_id, available_space, cx);
+            *previous = Some(available_space);
         }
-        self.phase = ElementDrawPhase::LayoutComputed {
-            layout_id,
-            global_id,
-            fast_layout_key,
-            inspector_id,
-            available_space,
-            request_layout,
-        };
-
-        window.layout_bounds(layout_id).size
+        window.layout_bounds(*layout_id).size
     }
 }
 
