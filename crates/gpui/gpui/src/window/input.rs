@@ -799,13 +799,12 @@ impl Window {
         // special purposes, such as detecting events outside of a given Bounds.
         if event_type == TypeId::of::<MouseMoveEvent>() && !hit_test_unchanged {
             mouse_listeners.visit_move_capture(self, cx, |listener, window, cx| {
-                !listener.dispatch(event, DispatchPhase::Capture, window, cx) || cx.propagate_event
+                listener.dispatch(event, DispatchPhase::Capture, window, cx);
+                cx.propagate_event
             });
         } else {
             for listener in mouse_listeners.matching(event_type, hit_test_unchanged, DispatchPhase::Capture) {
-                if !listener.dispatch(event, DispatchPhase::Capture, self, cx) {
-                    continue;
-                }
+                listener.dispatch(event, DispatchPhase::Capture, self, cx);
                 if !cx.propagate_event {
                     break;
                 }
@@ -815,9 +814,7 @@ impl Window {
         // Bubble phase, where most normal handlers do their work.
         if cx.propagate_event {
             for listener in mouse_listeners.matching(event_type, hit_test_unchanged, DispatchPhase::Bubble).rev() {
-                if !listener.dispatch(event, DispatchPhase::Bubble, self, cx) {
-                    continue;
-                }
+                listener.dispatch(event, DispatchPhase::Bubble, self, cx);
                 if !cx.propagate_event {
                     break;
                 }

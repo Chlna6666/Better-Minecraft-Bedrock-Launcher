@@ -7,68 +7,58 @@ use std::{
 pub(crate) type AnyMouseListener =
     Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static>;
 
-/// Mouse listener storage shared only when a retained frame replays the listener into the next
-/// frame. Keeping the callback alive in the currently presented frame is essential: a progressive
-/// draw may later be abandoned, and destructive `take()` semantics would otherwise leave the old
-/// visible frame with a hitbox but no callback.
+/// Retained pages share mutable callbacks. A hover route needs only the
+/// geometry and hover state sampled during paint.
 #[derive(Clone)]
-pub(crate) struct MouseListener {
-    event_type: TypeId,
-    dispatch_on_unchanged_hit_test: bool,
-    callback: MouseCallback,
-}
-
-#[derive(Clone)]
-enum MouseCallback {
-    Dynamic(Rc<RefCell<Option<AnyMouseListener>>>),
-    HoverStyle(Rc<HoverStyleRoute>),
-}
-
-// The paint-time sample belongs to this retained style route, not to the
-// preceding mouse event. An owner may not have repainted yet.
-struct HoverStyleRoute {
-    hitbox: HitboxId,
-    was_hovered: bool,
-    owner: Option<EntityId>,
-    bounds: Bounds<Pixels>,
-    track_hitbox_bounds: bool,
+pub(crate) enum MouseListener {
+    Dynamic {
+        event_type: TypeId,
+        continuous: bool,
+        listener: Rc<RefCell<AnyMouseListener>>,
+    },
+    Hover {
+        hitbox: HitboxId,
+        was_hovered: bool,
+        owner: Option<EntityId>,
+        bounds: Bounds<Pixels>,
+        track_hitbox_bounds: bool,
+    },
 }
 
 impl MouseListener {
     pub(crate) fn new<Event: MouseEvent>(listener: AnyMouseListener) -> Self {
-        Self {
+        Self::Dynamic {
             event_type: TypeId::of::<Event>(),
-            dispatch_on_unchanged_hit_test: true,
-            callback: MouseCallback::Dynamic(Rc::new(RefCell::new(Some(listener)))),
+            continuous: true,
+            listener: Rc::new(RefCell::new(listener)),
         }
     }
 
     pub(crate) fn new_hit_test_transition<Event: MouseEvent>(listener: AnyMouseListener) -> Self {
-        Self {
+        Self::Dynamic {
             event_type: TypeId::of::<Event>(),
-            dispatch_on_unchanged_hit_test: false,
-            callback: MouseCallback::Dynamic(Rc::new(RefCell::new(Some(listener)))),
+            continuous: false,
+            listener: Rc::new(RefCell::new(listener)),
+        }
+    }
+
+    #[inline]
+    fn subscription(&self) -> (TypeId, bool) {
+        match self {
+            Self::Dynamic { event_type, continuous, .. } => (*event_type, *continuous),
+            Self::Hover { .. } => (TypeId::of::<MouseMoveEvent>(), false),
         }
     }
 
     pub(super) fn handles(&self, event_type: TypeId, hit_test_unchanged: bool) -> bool {
-        if self.event_type != event_type {
-            return false;
-        }
-        if event_type == TypeId::of::<MouseMoveEvent>() && hit_test_unchanged {
-            self.dispatch_on_unchanged_hit_test
-        } else {
-            true
-        }
+        let (target, continuous) = self.subscription();
+        target == event_type
+            && (continuous || !hit_test_unchanged || event_type != TypeId::of::<MouseMoveEvent>())
     }
 
-    /// Returns whether this is a framework-owned hit-test transition listener for the event.
-    ///
-    /// Input-modality changes reuse these listeners even when pointer geometry is unchanged, so
-    /// hover state can be reconciled without dispatching application MouseMove handlers or forcing
-    /// every cached view to refresh.
+    // An input modality change can alter hover without moving the pointer.
     pub(super) fn handles_input_modality_transition(&self, event_type: TypeId) -> bool {
-        self.event_type == event_type && !self.dispatch_on_unchanged_hit_test
+        self.subscription() == (event_type, false)
     }
 
     pub(super) fn new_hover_style(
@@ -78,57 +68,42 @@ impl MouseListener {
         bounds: Bounds<Pixels>,
         track_hitbox_bounds: bool,
     ) -> Self {
-        Self {
-            event_type: TypeId::of::<MouseMoveEvent>(),
-            dispatch_on_unchanged_hit_test: false,
-            callback: MouseCallback::HoverStyle(Rc::new(HoverStyleRoute {
-                hitbox, was_hovered, owner, bounds, track_hitbox_bounds,
-            })),
-        }
+        Self::Hover { hitbox, was_hovered, owner, bounds, track_hitbox_bounds }
     }
 
-    /// Only native routes painted unhovered can be excluded by hitbox identity.
-    /// Dynamic handlers and painted-hovered routes require conservative admission.
     pub(super) fn inactive_hover_target(&self) -> Option<HitboxId> {
-        match &self.callback {
-            MouseCallback::HoverStyle(route) if !route.was_hovered => Some(route.hitbox),
+        match self {
+            Self::Hover { hitbox, was_hovered: false, .. } => Some(*hitbox),
             _ => None,
         }
     }
 
     #[inline]
     pub(super) fn accepts_phase(&self, phase: DispatchPhase) -> bool {
-        phase == DispatchPhase::Capture || matches!(&self.callback, MouseCallback::Dynamic(_))
+        phase == DispatchPhase::Capture || matches!(self, Self::Dynamic { .. })
     }
 
     #[inline]
     pub(super) fn dispatch(
         &self, event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App,
-    ) -> bool {
-        match &self.callback {
-            MouseCallback::Dynamic(listener) => {
-                let mut listener = listener.borrow_mut();
-                let Some(listener) = listener.as_mut() else { return false; };
-                listener(event, phase, window, cx);
-            }
-            MouseCallback::HoverStyle(route) => {
-                if phase == DispatchPhase::Capture
-                    && route.hitbox.is_hovered(window) != route.was_hovered
-                {
-                    if let Some(owner) = route.owner {
-                        let bounds = if route.track_hitbox_bounds {
-                            window.rendered_hitbox_bounds(route.hitbox).unwrap_or(route.bounds)
+    ) {
+        match self {
+            Self::Dynamic { listener, .. } => listener.borrow_mut()(event, phase, window, cx),
+            Self::Hover { hitbox, was_hovered, owner, bounds, track_hitbox_bounds } => {
+                if phase == DispatchPhase::Capture && hitbox.is_hovered(window) != *was_hovered {
+                    if let Some(owner) = owner {
+                        let bounds = if *track_hitbox_bounds {
+                            window.rendered_hitbox_bounds(*hitbox).unwrap_or(*bounds)
                         } else {
-                            route.bounds
+                            *bounds
                         };
-                        window.notify_interactive_region(owner, bounds, cx);
+                        window.notify_interactive_region(*owner, bounds, cx);
                     } else {
                         window.refresh();
                     }
                 }
             }
         }
-        true
     }
 }
 
