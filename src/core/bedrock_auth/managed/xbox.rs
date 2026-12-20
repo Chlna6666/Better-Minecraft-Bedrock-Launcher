@@ -165,7 +165,7 @@ pub(super) async fn authenticate(
         match acquire_title_scoped_xsts(client, &identity.signing_key, &proof_key, &user).await {
             Ok(token) => Some(token),
             Err(error) => {
-                tracing::warn!(%error, "Minecraft XSTS 获取失败，回退到 Xbox 档案令牌");
+                tracing::warn!(%error, "Minecraft XSTS 获取失败，仅保留 Xbox 档案登录，启动时将重新认证");
                 None
             }
         };
@@ -841,6 +841,11 @@ fn bcrypt_private_blob(signing_key: &SigningKey) -> Result<Vec<u8>, AuthError> {
 impl XboxPreauth {
     pub(super) fn winegdk_json(&self) -> Result<Vec<u8>, AuthError> {
         let claims = &self.profile_token.claims;
+        #[cfg(target_os = "windows")]
+        let xbl = self.title_xsts.as_ref().ok_or(AuthError::InvalidResponse(
+            "未能获取 Minecraft 专用 Xbox 令牌，请检查网络后重试启动",
+        ))?;
+        #[cfg(not(target_os = "windows"))]
         let xbl = self.title_xsts.as_ref().unwrap_or(&self.profile_token);
         let mut value = json!({
             "device_id": self.device_id,

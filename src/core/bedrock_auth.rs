@@ -183,8 +183,8 @@ pub(crate) async fn prepare_launch(
 #[cfg(target_os = "windows")]
 pub(crate) async fn prepare_launch_windows() -> Result<Option<PreparedLaunchAuth>, String> {
     initialize();
-    let latest = managed::current_snapshot();
-    if system_account_is_selected(&latest) {
+    let selected = windows_launch_account()?;
+    if selected.as_deref() == Some(SYSTEM_LOCAL_ACCOUNT_ID) {
         let local = local_account_snapshot();
         tracing::info!(
             xbox_gamertag = %local.profile.gamertag,
@@ -193,7 +193,37 @@ pub(crate) async fn prepare_launch_windows() -> Result<Option<PreparedLaunchAuth
         );
         return Ok(None);
     }
-    managed::prepare_launch_windows().await
+    let auth = managed::prepare_launch_windows(selected.as_deref()).await?;
+    let current = windows_launch_account()?;
+    if current.as_deref() != auth.as_ref().map(|auth| auth.xuid.as_str()) {
+        return Err("启动期间 Xbox 账号已更改，请重新启动游戏".into());
+    }
+    Ok(auth)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_launch_account() -> Result<Option<String>, String> {
+    let pending = PENDING_MANAGED_SWITCH
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let snapshot = managed::current_snapshot();
+    launch_account(&snapshot, pending.is_some(), system_account_is_selected(&snapshot))
+}
+
+#[cfg(target_os = "windows")]
+fn launch_account(
+    snapshot: &AuthSnapshot,
+    switching: bool,
+    system: bool,
+) -> Result<Option<String>, String> {
+    if switching || (!system && snapshot.phase == AuthPhase::SwitchingAccount) {
+        return Err("Xbox 账号正在切换，请等待验证完成后再启动游戏".into());
+    }
+    if system {
+        return Ok(Some(SYSTEM_LOCAL_ACCOUNT_ID.into()));
+    }
+
+    Ok(snapshot.active_account_id.clone())
 }
 
 pub(crate) fn is_system_local_account(account_id: &str) -> bool {
@@ -623,6 +653,24 @@ fn cached_system_gamer_picture(xuid: u64) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn launch_does_not_use_previous_account_during_switch() {
+        let mut snapshot = AuthSnapshot::signed_out();
+        snapshot.active_account_id = Some("123".into());
+        assert!(launch_account(&snapshot, true, true).is_err());
+        assert!(launch_account(&snapshot, true, false).is_err());
+        snapshot.phase = AuthPhase::SwitchingAccount;
+        assert!(launch_account(&snapshot, false, false).is_err());
+        assert_eq!(
+            launch_account(&snapshot, false, true).unwrap().as_deref(),
+            Some(SYSTEM_LOCAL_ACCOUNT_ID)
+        );
+        snapshot.phase = AuthPhase::SignedIn;
+        snapshot.active_account_id = Some("456".into());
+        assert_eq!(launch_account(&snapshot, false, false).unwrap().as_deref(), Some("456"));
+    }
 
     #[test]
     fn local_account_id_is_reserved() {

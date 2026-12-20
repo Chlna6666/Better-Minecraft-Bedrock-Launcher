@@ -380,7 +380,9 @@ pub(crate) async fn prepare_launch(
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) async fn prepare_launch_windows() -> Result<Option<PreparedLaunchAuth>, String> {
+pub(crate) async fn prepare_launch_windows(
+    selected_xuid: Option<&str>,
+) -> Result<Option<PreparedLaunchAuth>, String> {
     let generation = FLOW_GENERATION.load(Ordering::Acquire);
     let active_account = crate::tasks::runtime::blocking::run_io(|| {
         let _guard = ACCOUNT_LOCK
@@ -395,12 +397,19 @@ pub(crate) async fn prepare_launch_windows() -> Result<Option<PreparedLaunchAuth
         return Ok(None);
     };
 
+    if selected_xuid.is_some_and(|id| id != expected_profile.xuid) {
+        return Err("启动账号与当前 Xbox 账号不一致，请重新选择账号".into());
+    }
+
     let cached_device_json = {
         let cache = PREAUTH_CACHE.lock().unwrap();
         cache
             .as_ref()
             .and_then(|(cached_xuid, cached_json, timestamp)| {
-                if cached_xuid == &expected_profile.xuid && timestamp.elapsed().as_secs() < 7200 {
+                if cached_xuid == &expected_profile.xuid
+                    && timestamp.elapsed().as_secs() < 7200
+                    && gdk_bridge::session_is_current(cached_json, cached_xuid)
+                {
                     Some(cached_json.clone())
                 } else {
                     None
@@ -668,10 +677,9 @@ async fn finish_authentication(
     if let Ok(mut cache) = VERIFIED_PROFILE.lock() {
         *cache = Some((profile.xuid.clone(), checked_at));
     }
-    if let Some(device_json) = device_json
-        && let Ok(mut cache) = PREAUTH_CACHE.lock()
-    {
-        *cache = Some((profile.xuid.clone(), device_json, checked_at));
+    if let Ok(mut cache) = PREAUTH_CACHE.lock() {
+        // A profile-only switch invalidates the previous full game session.
+        *cache = device_json.map(|json| (profile.xuid.clone(), json, checked_at));
     }
     Ok(AuthSnapshot::from_catalog(
         AuthPhase::SignedIn,
