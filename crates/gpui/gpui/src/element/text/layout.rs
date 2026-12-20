@@ -1,12 +1,11 @@
 use crate::{
-    App, Bounds, DecorationRun, LayoutId, Pixels, Point, SharedString, Size, TextOverflow, TextRun,
-    TextStyle, WhiteSpace, Window, WrappedLine, WrappedLineLayout,
+    App, Bounds, LayoutId, Pixels, Point, SharedString, Size, TextOverflow, TextRun,
+    TextStyle, TextRunCursor, WhiteSpace, Window, WrappedLine, WrappedLineLayout, push_decoration_run,
 };
 use smallvec::SmallVec;
 use std::{
     borrow::Cow,
     cell::RefCell,
-    cmp,
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
     rc::Rc,
@@ -27,8 +26,22 @@ struct TextLayoutInner {
     wrap_width: Option<Pixels>,
     wraps: bool,
     truncate_width: Option<Pixels>,
-    size: Option<Size<Pixels>>,
+    size: Size<Pixels>,
     bounds: Option<Bounds<Pixels>>,
+}
+
+impl TextLayoutInner {
+    fn line_at(&self, mut index: usize) -> Option<(&WrappedLine, usize, Point<Pixels>)> {
+        let mut origin = self.bounds.expect("prepaint has not been performed").origin;
+        for line in &self.lines {
+            if index <= line.len() {
+                return Some((line, index, origin));
+            }
+            index -= line.len() + 1;
+            origin.y += line.size(self.line_height).height;
+        }
+        None
+    }
 }
 
 impl TextLayout {
@@ -85,7 +98,6 @@ impl TextLayout {
             if let Some(text_layout) = element_state.as_mut()
                 && text_layout.cache_key == cache_key
                 && text_layout.paint_key != paint_key
-                && text_layout.size.is_some()
             {
                 let plain;
                 let paint_runs = match runs.as_deref() {
@@ -113,7 +125,7 @@ impl TextLayout {
             && crate::fast::layout_key::layout_key(window).is_some();
 
         let state_ready = self.0.borrow().as_ref().is_some_and(|layout| {
-            layout.cache_key == cache_key && layout.paint_key == paint_key && layout.size.is_some()
+            layout.cache_key == cache_key && layout.paint_key == paint_key
         });
         let replayable_measure = text_style.text_overflow.is_none();
         let measurement_key = (!require_measure).then(|| crate::layout::MeasurementKey::Text {
@@ -130,40 +142,27 @@ impl TextLayout {
                   available_space: Size<crate::AvailableSpace>,
                   window: &mut Window,
                   cx: &mut App| {
+                let available = match available_space.width {
+                    crate::AvailableSpace::Definite(width) => Some(width),
+                    _ => None,
+                };
                 let wrap_width = if text_style.white_space == WhiteSpace::Normal {
-                    known_dimensions.width.or(match available_space.width {
-                        crate::AvailableSpace::Definite(x) => Some(x),
-                        _ => None,
-                    })
+                    known_dimensions.width.or(available)
                 } else {
                     None
                 };
-
-                let (truncate_width, truncation_suffix) =
-                    if let Some(text_overflow) = text_style.text_overflow.clone() {
-                        let width = known_dimensions.width.or(match available_space.width {
-                            crate::AvailableSpace::Definite(x) => match text_style.line_clamp {
-                                Some(max_lines) => Some(x * max_lines),
-                                None => Some(x),
-                            },
-                            _ => None,
-                        });
-
-                        match text_overflow {
-                            TextOverflow::Truncate(s) => (width, s),
-                        }
-                    } else {
-                        (None, "".into())
-                    };
+                let suffix = text_style.text_overflow.as_ref().map(|TextOverflow::Truncate(s)| s);
+                let truncate_width = suffix.and_then(|_| {
+                    known_dimensions.width.or_else(|| available.map(|w| w * text_style.line_clamp.unwrap_or(1)))
+                });
 
                 if let Some(text_layout) = element_state.0.borrow().as_ref()
                     && text_layout.cache_key == cache_key
                     && text_layout.paint_key == paint_key
-                    && text_layout.size.is_some()
                     && wrap_width == text_layout.wrap_width
                     && truncate_width == text_layout.truncate_width
                 {
-                    return text_layout.size.unwrap();
+                    return text_layout.size;
                 }
 
                 // A measurement may run for several Taffy constraints. The
@@ -177,7 +176,7 @@ impl TextLayout {
                         Cow::Borrowed(&plain)
                     }
                 };
-                let text = if let Some(truncate_width) = truncate_width {
+                let text = if let (Some(truncate_width), Some(suffix)) = (truncate_width, suffix) {
                     let mut line_wrapper = {
                         let _work = crate::window::element_work::begin_named(
                             "text_wrapper_acquire",
@@ -192,7 +191,7 @@ impl TextLayout {
                     line_wrapper.truncate_line(
                         text.clone(),
                         truncate_width,
-                        &truncation_suffix,
+                        suffix,
                         shape_runs.to_mut(),
                     )
                 } else {
@@ -218,22 +217,7 @@ impl TextLayout {
                         )
                         .log_err()
                 };
-                let Some(lines) = shaped else {
-                    element_state.0.borrow_mut().replace(TextLayoutInner {
-                        cache_key,
-                        paint_key,
-                        lines: Default::default(),
-                        len: 0,
-                        line_height,
-                        wrap_width,
-                        wraps: text_style.white_space == WhiteSpace::Normal && text_style.text_overflow.is_none(),
-                        truncate_width,
-                        size: Some(Size::default()),
-                        bounds: None,
-                    });
-                    return Size::default();
-                };
-
+                let (lines, len) = shaped.map_or_else(Default::default, |lines| (lines, len));
                 let mut size: Size<Pixels> = Size::default();
                 for line in &lines {
                     let line_size = line.size(line_height);
@@ -250,7 +234,7 @@ impl TextLayout {
                     wrap_width,
                     wraps: text_style.white_space == WhiteSpace::Normal && text_style.text_overflow.is_none(),
                     truncate_width,
-                    size: Some(size),
+                    size,
                     bounds: None,
                 });
 
@@ -360,63 +344,17 @@ impl TextLayout {
 
     /// Get the pixel position for the given byte index.
     pub fn position_for_index(&self, index: usize) -> Option<Point<Pixels>> {
-        let element_state = self.0.borrow();
-        let element_state = element_state
-            .as_ref()
-            .expect("measurement has not been performed");
-        let bounds = element_state
-            .bounds
-            .expect("prepaint has not been performed");
-        let line_height = element_state.line_height;
-
-        let mut line_origin = bounds.origin;
-        let mut line_start_ix = 0;
-
-        for line in &element_state.lines {
-            let line_end_ix = line_start_ix + line.len();
-            if index < line_start_ix {
-                break;
-            } else if index > line_end_ix {
-                line_origin.y += line.size(line_height).height;
-                line_start_ix = line_end_ix + 1;
-                continue;
-            } else {
-                let ix_within_line = index - line_start_ix;
-                return Some(line_origin + line.position_for_index(ix_within_line, line_height)?);
-            }
-        }
-
-        None
+        let state = self.0.borrow();
+        let state = state.as_ref().expect("measurement has not been performed");
+        let (line, index, origin) = state.line_at(index)?;
+        Some(origin + line.position_for_index(index, state.line_height)?)
     }
 
     /// Retrieve the layout for the line containing the given byte index.
     pub fn line_layout_at(&self, index: usize) -> Option<Arc<WrappedLineLayout>> {
-        let element_state = self.0.borrow();
-        let element_state = element_state
-            .as_ref()
-            .expect("measurement has not been performed");
-        let bounds = element_state
-            .bounds
-            .expect("prepaint has not been performed");
-        let line_height = element_state.line_height;
-
-        let mut line_origin = bounds.origin;
-        let mut line_start_ix = 0;
-
-        for line in &element_state.lines {
-            let line_end_ix = line_start_ix + line.len();
-            if index < line_start_ix {
-                break;
-            } else if index > line_end_ix {
-                line_origin.y += line.size(line_height).height;
-                line_start_ix = line_end_ix + 1;
-                continue;
-            } else {
-                return Some(line.layout.clone());
-            }
-        }
-
-        None
+        let state = self.0.borrow();
+        let state = state.as_ref().expect("measurement has not been performed");
+        Some(state.line_at(index)?.0.layout.clone())
     }
 
     /// The bounds of this layout.
@@ -436,113 +374,34 @@ impl TextLayout {
 
     /// The text for this layout.
     pub fn text(&self) -> String {
-        self.0
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .lines
-            .iter()
-            .map(|s| s.text.to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
+        self.collect_text(false)
     }
 
     /// The text for this layout (with soft-wraps as newlines)
     pub fn wrapped_text(&self) -> String {
-        let mut lines = Vec::new();
-        for wrapped in self.0.borrow().as_ref().unwrap().lines.iter() {
-            let mut seen = 0;
-            for boundary in wrapped.layout.wrap_boundaries.iter() {
-                let index = wrapped.layout.unwrapped_layout.runs[boundary.run_ix].glyphs
-                    [boundary.glyph_ix]
-                    .index;
-
-                lines.push(wrapped.text[seen..index].to_string());
-                seen = index;
-            }
-            lines.push(wrapped.text[seen..].to_string());
-        }
-
-        lines.join("\n")
-    }
-}
-
-struct DecorationRunCursor<'a> {
-    runs: &'a [TextRun],
-    index: usize,
-    offset: usize,
-}
-
-impl<'a> DecorationRunCursor<'a> {
-    fn new(runs: &'a [TextRun]) -> Self {
-        Self {
-            runs,
-            index: 0,
-            offset: 0,
-        }
+        self.collect_text(true)
     }
 
-    fn append(&mut self, mut len: usize, target: &mut SmallVec<[DecorationRun; 32]>) -> bool {
-        while len > 0 {
-            self.skip_empty_runs();
-            let Some(run) = self.runs.get(self.index) else {
-                return false;
-            };
-            let available = run.len.saturating_sub(self.offset);
-            if available == 0 {
-                self.index += 1;
-                self.offset = 0;
-                continue;
+    fn collect_text(&self, soft_breaks: bool) -> String {
+        let state = self.0.borrow();
+        let state = state.as_ref().unwrap();
+        let mut text = String::with_capacity(state.len);
+        for (i, line) in state.lines.iter().enumerate() {
+            if i != 0 {
+                text.push('\n');
             }
-            let take = cmp::min(len, available);
-            push_cached_decoration_run(target, run, take);
-            self.offset += take;
-            len -= take;
-            if self.offset == run.len {
-                self.index += 1;
-                self.offset = 0;
+            let mut start = 0;
+            if soft_breaks {
+                for boundary in line.wrap_boundaries() {
+                    let end = line.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index;
+                    text.push_str(&line.text[start..end]);
+                    text.push('\n');
+                    start = end;
+                }
             }
+            text.push_str(&line.text[start..]);
         }
-        true
-    }
-
-    fn skip(&mut self, mut len: usize) -> bool {
-        while len > 0 {
-            self.skip_empty_runs();
-            let Some(run) = self.runs.get(self.index) else {
-                return false;
-            };
-            let available = run.len.saturating_sub(self.offset);
-            if available == 0 {
-                self.index += 1;
-                self.offset = 0;
-                continue;
-            }
-            let take = cmp::min(len, available);
-            self.offset += take;
-            len -= take;
-            if self.offset == run.len {
-                self.index += 1;
-                self.offset = 0;
-            }
-        }
-        true
-    }
-
-    fn is_exhausted(&mut self) -> bool {
-        self.skip_empty_runs();
-        self.index >= self.runs.len()
-    }
-
-    fn skip_empty_runs(&mut self) {
-        while self
-            .runs
-            .get(self.index)
-            .is_some_and(|run| run.len == self.offset)
-        {
-            self.index += 1;
-            self.offset = 0;
-        }
+        text
     }
 }
 
@@ -551,55 +410,20 @@ fn refresh_cached_decoration_runs(
     lines: &mut [WrappedLine],
     runs: &[TextRun],
 ) -> bool {
-    let mut source_lines = text.split('\n').peekable();
-    let mut cursor = DecorationRunCursor::new(runs);
-
-    for line in lines {
-        let Some(source_line) = source_lines.next() else {
-            return false;
-        };
-        if line.text.as_ref() != source_line {
+    let mut source = text.split('\n');
+    let mut cursor = TextRunCursor::new(runs);
+    for (index, line) in lines.iter_mut().enumerate() {
+        if source.next() != Some(line.text.as_str()) || (index > 0 && !cursor.consume(1, |_, _| {})) {
             return false;
         }
-
         line.decoration_runs.clear();
-        if !cursor.append(source_line.len(), &mut line.decoration_runs) {
-            return false;
-        }
-
-        if source_lines.peek().is_some() && !cursor.skip(1) {
+        if !cursor.consume(line.text.len(), |run, len| {
+            push_decoration_run(&mut line.decoration_runs, run, len);
+        }) {
             return false;
         }
     }
-
-    source_lines.next().is_none() && cursor.is_exhausted()
-}
-
-fn push_cached_decoration_run(
-    decoration_runs: &mut SmallVec<[DecorationRun; 32]>,
-    run: &TextRun,
-    len: usize,
-) {
-    if let Some(last_run) = decoration_runs.last_mut()
-        && last_run.color == run.color
-        && last_run.underline == run.underline
-        && last_run.strikethrough == run.strikethrough
-        && last_run.background_color == run.background_color
-        && last_run.background_corner_radius == run.background_corner_radius
-        && last_run.background_padding == run.background_padding
-    {
-        last_run.len += len as u32;
-    } else {
-        decoration_runs.push(DecorationRun {
-            len: len as u32,
-            color: run.color,
-            background_color: run.background_color,
-            background_corner_radius: run.background_corner_radius,
-            background_padding: run.background_padding,
-            underline: run.underline,
-            strikethrough: run.strikethrough,
-        });
-    }
+    source.next().is_none() && cursor.is_exhausted()
 }
 
 fn text_layout_cache_key(
@@ -726,13 +550,13 @@ mod tests {
         let mut short = StyledText::new("short");
         short.layout = layout.clone();
         visual.draw(point(px(0.), px(0.)), available_space, |_, _| short);
-        let short_size = layout.0.borrow().as_ref().unwrap().size.unwrap();
+        let short_size = layout.0.borrow().as_ref().unwrap().size;
 
         let mut long =
             StyledText::new("short short short short short short short short short short short");
         long.layout = layout.clone();
         visual.draw(point(px(0.), px(0.)), available_space, |_, _| long);
-        let long_size = layout.0.borrow().as_ref().unwrap().size.unwrap();
+        let long_size = layout.0.borrow().as_ref().unwrap().size;
 
         assert!(
             long_size.height > short_size.height,
@@ -886,14 +710,14 @@ mod tests {
         first.layout = layout.clone();
         visual.draw(point(px(0.), px(0.)), available_space, |_, _| first);
 
-        let first_size = layout.0.borrow().as_ref().and_then(|state| state.size);
+        let first_size = layout.0.borrow().as_ref().map(|state| state.size);
         assert!(first_size.is_some());
 
         let mut second = second;
         second.layout = layout.clone();
         visual.draw(point(px(0.), px(0.)), available_space, |_, _| second);
 
-        let second_size = layout.0.borrow().as_ref().and_then(|state| state.size);
+        let second_size = layout.0.borrow().as_ref().map(|state| state.size);
         assert!(second_size.is_some());
     }
 

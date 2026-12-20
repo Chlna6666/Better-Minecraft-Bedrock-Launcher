@@ -1,4 +1,4 @@
-use super::{DecorationRun, background::paint_line_background, paint};
+use super::{DecorationRun, DecorationRuns, paint};
 use crate::{App, LineLayout, Pixels, Point, Result, SharedString, TextAlign, Window, point, px};
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
@@ -12,7 +12,7 @@ pub struct ShapedLine {
     pub(crate) layout: Arc<LineLayout>,
     /// Original text.
     pub text: SharedString,
-    pub(crate) decoration_runs: SmallVec<[DecorationRun; 32]>,
+    pub(crate) decoration_runs: DecorationRuns,
 }
 
 impl ShapedLine {
@@ -139,14 +139,14 @@ impl ShapedLine {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
-    paint::line(
+        paint::line::<false>(
             origin,
             &self.layout,
             line_height,
             TextAlign::default(),
             None,
             &self.decoration_runs,
-            &[],
+            None,
             window,
             cx,
         )
@@ -160,14 +160,14 @@ impl ShapedLine {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
-        paint_line_background(
+        paint::line::<true>(
             origin,
             &self.layout,
             line_height,
             TextAlign::default(),
             None,
             &self.decoration_runs,
-            &[],
+            None,
             window,
             cx,
         )
@@ -189,14 +189,14 @@ impl LineLayout {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
-    paint::line(
+        paint::line::<false>(
             origin,
             self,
             line_height,
             align,
             align_width,
             decoration_runs,
-            &[],
+            None,
             window,
             cx,
         )
@@ -216,14 +216,14 @@ impl LineLayout {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
-        paint_line_background(
+        paint::line::<true>(
             origin,
             self,
             line_height,
             align,
             align_width,
             decoration_runs,
-            &[],
+            None,
             window,
             cx,
         )

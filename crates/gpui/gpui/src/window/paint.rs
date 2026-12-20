@@ -146,6 +146,7 @@ struct GlyphBatchMiss {
     indices: SmallVec<[usize; 4]>,
 }
 
+#[inline]
 fn raster_origin(
     baseline: Point<ScaledPixels>,
     bounds: Bounds<DevicePixels>,
@@ -154,6 +155,7 @@ fn raster_origin(
     baseline + bounds.origin.map(|pixel| downsample_raster_pixel(pixel, context.scene_text_raster_scale))
 }
 
+#[inline]
 fn glyph_visible(
     placement: GlyphPlacement,
     bounds: Bounds<DevicePixels>,
@@ -162,8 +164,16 @@ fn glyph_visible(
     if bounds.is_zero() {
         return false;
     }
+    let origin = raster_origin(placement.baseline, bounds, context);
+    // Most of a clamped paragraph can lie beyond the right edge. Only
+    // reject using the actual raster origin of an untransformed static glyph.
+    if context.animation_id.is_none() && placement.transform.is_none()
+        && origin.x >= context.content_mask.bounds.right()
+    {
+        return false;
+    }
     let bounds = glyph_clip_bounds(
-        raster_origin(placement.baseline, bounds, context),
+        origin,
         bounds.size,
         context.scene_text_raster_scale,
     );
@@ -790,11 +800,82 @@ impl Window {
         self.paint_glyph_request(&request, context)
     }
 
+    fn can_cull_static_text(&self, context: &GlyphPaintContext) -> bool {
+        context.animation_id.is_none()
+            && self.next_frame.painter.scroll_capture_index().is_none()
+            && !self.next_frame.painter.is_capturing_blur()
+            && self.visual_scale() == 1.0
+    }
+
+    /// A logical line box can miss a combining mark or a fallback font's ink.
+    /// Only reject when all possible raster rectangles miss the current mask.
+    pub(crate) fn glyph_line_is_clipped(
+        &self, context: &GlyphPaintContext, layout: &std::sync::Arc<crate::LineLayout>,
+        y: Pixels, line_height: Pixels, baseline: Pixels,
+    ) -> bool {
+        if !self.can_cull_static_text(context) {
+            return false;
+        }
+        let clip = context.content_mask.bounds;
+        if clip.is_empty() {
+            return true;
+        }
+        let device_y = |y| self.visual_point(point(Pixels::ZERO, y)).y.0 * context.scale_factor;
+        if device_y(y) < clip.bottom().0 && device_y(y + line_height) > clip.top().0 {
+            return false;
+        }
+        let Some(ink) = self.text_system().line_ink(
+            layout, context.raster_scale_factor, context.grayscale_antialiasing,
+        ) else {
+            return false;
+        };
+        // Keep the same addition order as glyph_request and glyph_clip_bounds.
+        // Floor/ceil enclose emoji, integer and subpixel baseline quantization.
+        let top = device_y(y + ink.offset_top + baseline);
+        let bottom = device_y(y + ink.offset_bottom + baseline);
+        let px = |value| downsample_raster_pixel(value, context.scene_text_raster_scale).0;
+        top >= i32::MIN as f32 && bottom < i32::MAX as f32
+            && (top.floor() + px(ink.top) >= clip.bottom().0
+                || bottom.ceil() + px(ink.max_origin_y)
+                    + px(DevicePixels(ink.max_height.0.saturating_add(1))) <= clip.top().0)
+    }
+
+    pub(crate) fn clipped_line_overhang(
+        &self,
+        context: &GlyphPaintContext,
+        wrapped: &crate::WrappedLineLayout,
+    ) -> Option<(Pixels, DevicePixels)> {
+        let width = context.content_mask.bounds.size.width.0;
+        if !self.can_cull_static_text(context)
+            || wrapped.unwrapped_layout.width.0 * context.scale_factor
+                <= width * (wrapped.wrap_boundaries.len() + 2) as f32
+        {
+            return None;
+        }
+        self.text_system().line_ink(
+            &wrapped.unwrapped_layout,
+            context.raster_scale_factor,
+            context.grayscale_antialiasing,
+        ).map(|ink| (ink.offset_x, ink.left))
+    }
+
+    pub(crate) fn glyph_suffix_is_clipped(
+        &self, context: &GlyphPaintContext, x: Pixels, left: DevicePixels,
+    ) -> bool {
+        // The baseline never rounds below floor(x). The proof covers every
+        // remaining glyph's render offset, raster origin and subpixel variant.
+        let x = self.visual_point(point(x, Pixels::ZERO)).x.0 * context.scale_factor;
+        x.is_finite() && x >= 0.0 && x < i32::MAX as f32
+            && x.floor() + downsample_raster_pixel(left, context.scene_text_raster_scale).0
+                >= context.content_mask.bounds.right().0
+    }
+
     pub(crate) fn supports_glyph_batch(&self) -> bool {
         self.sprite_atlas.supports_parallel_glyphs()
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub(crate) fn glyph_request(
         &self,
         origin: Point<Pixels>,
@@ -862,6 +943,13 @@ impl Window {
     ) -> Result<()> {
         let mut bounds = SmallVec::<[Option<Bounds<DevicePixels>>; 32]>::from_elem(None, requests.len());
         text.cached_raster_bounds_batch(requests.iter().map(|request| &request.params), &mut bounds);
+        // Avoid constructing atlas keys for a fully clipped batch. Unknown
+        // bounds still need raster analysis, even when the baseline is outside.
+        if requests.iter().zip(&bounds).all(|(request, bounds)| {
+            bounds.is_some_and(|b| !glyph_visible(request.placement(), b, context))
+        }) {
+            return Ok(());
+        }
         let keys: SmallVec<[Option<&RenderGlyphParams>; 32]> = requests.iter().zip(&bounds)
             .map(|(request, bounds)| {
                 match *bounds {
@@ -1054,6 +1142,7 @@ fn glyph_raster_scale_factor(device_scale_factor: f32, visual_scale: f32) -> Opt
     (visual_scale > 0.0).then_some(device_scale_factor * visual_scale)
 }
 
+#[inline]
 fn downsample_raster_pixel(pixel: DevicePixels, scene_text_raster_scale: f32) -> ScaledPixels {
     ScaledPixels(pixel.0 as f32 / scene_text_raster_scale)
 }
