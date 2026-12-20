@@ -19,7 +19,7 @@ struct NodeBounds<U: Coordinate> {
 }
 
 pub(crate) trait Coordinate:
-    Copy + Debug + Default + PartialOrd + Add<Output = Self> + Sub<Output = Self>
+    Copy + Debug + Default + Into<f32> + PartialOrd + Add<Output = Self> + Sub<Output = Self>
 {
     type Key: Copy + Debug + PartialOrd;
 
@@ -121,9 +121,113 @@ fn max_value<U: PartialOrd>(a: U, b: U) -> U {
     }
 }
 
+// After a run of independent inserts, index small rectangles by screen tile.
+// Each chain stores exact corners and a suffix maximum. Hash collisions and
+// boundaries on tile edges can only cause extra intersection tests.
+#[derive(Debug, Default)]
+struct Tiles<U: Coordinate> {
+    heads: Vec<u32>,
+    items: Vec<TileItem<U>>,
+    max_item: usize,
+    small_run: usize,
+}
+
+#[derive(Debug)]
+struct TileItem<U: Coordinate> {
+    bounds: NodeBounds<U>,
+    order: u32,
+    max_order: u32,
+    next: u32,
+}
+
+impl<U: Coordinate> Tiles<U> {
+    // Only the bucket heads are fixed (8 KiB, allocated on first use).
+    // Entries grow on demand and are never dropped on a hash collision.
+    const SLOTS: usize = 2048;
+    const EDGE: f32 = 24.;
+
+    #[inline]
+    fn range(bounds: &NodeBounds<U>) -> Option<[i32; 4]> {
+        let tile = |key| {
+            let value: f32 = U::decode(key).into();
+            value.is_finite().then(|| (value * (1. / Self::EDGE)).floor() as i32)
+        };
+        let x = tile(bounds.min_x)?;
+        let y = tile(bounds.min_y)?;
+        let right = tile(bounds.max_x)?;
+        let bottom = tile(bounds.max_y)?;
+        // Very large queries cost less as one scan. Invalid geometry follows
+        // the same comparison rules as the tree without any quantization.
+        (right.wrapping_sub(x) as u32 <= 12 && bottom.wrapping_sub(y) as u32 <= 12
+            && bounds.min_x < bounds.max_x && bounds.min_y < bounds.max_y)
+            .then_some([x, y, right, bottom])
+    }
+
+    #[inline]
+    fn slot(x: i32, y: i32) -> usize {
+        x.wrapping_add(y.wrapping_mul(71)) as usize & (Self::SLOTS - 1)
+    }
+
+    #[inline]
+    fn query(&self, bounds: &NodeBounds<U>, range: Option<[i32; 4]>) -> u32 {
+        let Some(top) = self.items.get(self.max_item) else { return 0 };
+        if top.bounds.intersects(bounds) {
+            return top.order;
+        }
+        let mut best = 0;
+        if let Some([x, y, right, bottom]) = range {
+            for row in y..=bottom {
+                for col in x..=right {
+                    let mut next = self.heads[Self::slot(col, row)];
+                    while next != 0 {
+                        let item = &self.items[next as usize - 1];
+                        if item.max_order <= best {
+                            break;
+                        }
+                        if item.order > best && item.bounds.intersects(bounds) {
+                            best = item.order;
+                        }
+                        next = item.next;
+                    }
+                }
+            }
+        } else {
+            for item in &self.items {
+                if item.order > best && item.bounds.intersects(bounds) {
+                    best = item.order;
+                }
+            }
+        }
+        best
+    }
+
+    #[inline]
+    fn push(&mut self, bounds: NodeBounds<U>, [x, y, right, bottom]: [i32; 4], order: u32) {
+        if self.items.is_empty() {
+            self.heads.resize(Self::SLOTS, 0);
+        }
+        if self.items.is_empty() || self.items[self.max_item].order <= order {
+            self.max_item = self.items.len();
+        }
+        for row in y..=bottom {
+            for col in x..=right {
+                let head = &mut self.heads[Self::slot(col, row)];
+                let max_order = if *head == 0 {
+                    order
+                } else {
+                    self.items[*head as usize - 1].max_order.max(order)
+                };
+                self.items.push(TileItem { bounds: bounds.clone(), order, max_order, next: *head });
+                *head = u32::try_from(self.items.len()).expect("tile index overflow");
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct BoundsTree<U: Coordinate> {
     root: Option<usize>,
+    tiles: Tiles<U>,
     // A local leaf witnessing the root's greatest order. Shared pages can
     // raise the maximum without leaving a local witness.
     max_leaf: Option<usize>,
@@ -139,6 +243,9 @@ pub(crate) struct BoundsTree<U: Coordinate> {
 
 impl<U: Coordinate> BoundsTree<U> {
     pub fn clear(&mut self) {
+        self.tiles.items.clear();
+        self.tiles.heads.clear();
+        self.tiles.small_run = 0;
         self.root = None;
         self.max_leaf = None;
         self.last_leaf = None;
@@ -149,6 +256,7 @@ impl<U: Coordinate> BoundsTree<U> {
 
     pub(crate) fn retained_capacity(&self) -> usize {
         self.nodes.capacity() + self.stack.capacity() + self.ordered_runs.capacity()
+            + self.tiles.items.capacity() + self.tiles.heads.capacity()
     }
 
     pub(crate) fn trim_for_reuse(&mut self, current: &Self, floor: usize, multiplier: usize) {
@@ -156,6 +264,13 @@ impl<U: Coordinate> BoundsTree<U> {
         let node_target = floor.max(current.nodes.len());
         if self.nodes.capacity() > node_target.saturating_mul(multiplier) {
             self.nodes.shrink_to(node_target);
+        }
+        let tile_target = floor.max(current.tiles.items.len());
+        if self.tiles.items.capacity() > tile_target.saturating_mul(multiplier) {
+            self.tiles.items.shrink_to(tile_target);
+        }
+        if current.tiles.items.is_empty() && self.tiles.items.is_empty() {
+            self.tiles.heads.shrink_to_fit();
         }
         let run_target = floor.min(8).max(current.ordered_runs.len());
         if self.ordered_runs.capacity() > run_target.saturating_mul(multiplier) {
@@ -267,11 +382,41 @@ impl<U: Coordinate> BoundsTree<U> {
     }
 
     fn insert_internal(&mut self, new_bounds: Bounds<U>, retained_order: Option<u32>) -> u32 {
+        let size = new_bounds.size;
         let new_bounds = NodeBounds::from_bounds(&new_bounds);
-        if retained_order.is_none()
-            && let Some(order) = self.extend_last_leaf(&new_bounds)
-        {
-            return order;
+        let mut nearby = 0;
+        if retained_order.is_none() {
+            if self.tiles.items.is_empty() {
+                if size.width.into() <= 2. * Tiles::<U>::EDGE
+                    && size.height.into() <= 2. * Tiles::<U>::EDGE
+                {
+                    self.tiles.small_run += 1;
+                } else {
+                    self.tiles.small_run = 0;
+                }
+            }
+            // Keep touching strips in the coalescing tree. Once the grid is
+            // active every new order must account for both sets of leaves.
+            if self.tiles.small_run >= 64 {
+                let range = Tiles::range(&new_bounds);
+                nearby = self.tiles.query(&new_bounds, range);
+                if let Some([x, y, right, bottom]) = range
+                    && right - x <= 1
+                    && bottom - y <= 1
+                {
+                    self.last_leaf = None;
+                    let root = self.root.expect("tile index requires an existing tree");
+                    let order = self.find_max_ordering(root, &new_bounds, nearby) + 1;
+                    self.tiles.push(new_bounds, [x, y, right, bottom], order);
+                    return order;
+                }
+            }
+            if let Some(order) = self.extend_last_leaf(&new_bounds, nearby) {
+                if self.tiles.items.is_empty() {
+                    self.tiles.small_run = 0;
+                }
+                return order;
+            }
         }
         self.stack.clear();
         self.last_leaf = None;
@@ -295,9 +440,9 @@ impl<U: Coordinate> BoundsTree<U> {
                 .max_leaf
                 .is_some_and(|leaf| new_bounds.intersects(self.nodes[leaf].bounds()))
         {
-            max_order
+            max_order.max(nearby)
         } else {
-            0
+            nearby
         };
         while let Node::Internal {
             left,
@@ -359,7 +504,7 @@ impl<U: Coordinate> BoundsTree<U> {
         ordering
     }
 
-    fn extend_last_leaf(&mut self, new_bounds: &NodeBounds<U>) -> Option<u32> {
+    fn extend_last_leaf(&mut self, new_bounds: &NodeBounds<U>, best: u32) -> Option<u32> {
         let leaf = self.last_leaf?;
         let Node::Leaf { bounds, order } = &self.nodes[leaf] else {
             unreachable!()
@@ -371,7 +516,7 @@ impl<U: Coordinate> BoundsTree<U> {
         // Touching geometry contributes no overlap. The rest of the tree
         // must assign the same order before the union can represent both.
         let order = *order;
-        if self.find_max_ordering(self.root?, new_bounds, 0) + 1 != order {
+        if self.find_max_ordering(self.root?, new_bounds, best) + 1 != order {
             return None;
         }
 
@@ -556,6 +701,7 @@ impl<U: Coordinate> Default for BoundsTree<U> {
     fn default() -> Self {
         BoundsTree {
             root: None,
+            tiles: Tiles::default(),
             max_leaf: None,
             last_leaf: None,
             nodes: Vec::new(),
@@ -839,6 +985,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tile_orders_match_linear_scan_across_collisions_pages_and_large_overlaps() {
+        let mut tree = BoundsTree::default();
+        let mut reference = Vec::<(Bounds<f32>, u32)>::new();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(631);
+        for i in 0..1800 {
+            if i == 500 {
+                let page = [(reference[31].0, 750), (reference[51].0, 755)];
+                tree.extend_ordered(500..502, None, page.into_iter());
+                reference.extend(page);
+            }
+            let size = match i {
+                100.. if i % 41 == 0 => 590.,
+                100.. if i % 19 == 0 => 91.,
+                _ => rng.random_range(0.5..20.),
+            };
+            let x = rng.random_range(-160.0..160.0);
+            let y = rng.random_range(-120.0..120.0);
+            let offset = if i % 7 == 0 { 2048. * 24. } else { 0. };
+            let bounds = Bounds::new(
+                Point { x: x + offset, y },
+                Size { width: size, height: size },
+            );
+            let expected = reference.iter()
+                .filter(|(old, _)| old.intersects(&bounds))
+                .map(|(_, order)| *order)
+                .max().unwrap_or(0) + 1;
+            assert_eq!(tree.insert(bounds), expected, "insert {i}");
+            reference.push((bounds, expected));
+        }
+        assert!(!tree.tiles.items.is_empty());
+        tree.clear();
+        assert_eq!(tree.insert(reference[0].0), 1);
     }
 
     #[test]
