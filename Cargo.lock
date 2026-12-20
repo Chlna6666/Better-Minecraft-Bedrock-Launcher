@@ -4498,6 +4498,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui-stress"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gpui",
+ "gpui_3d",
+ "gpui_platform",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gpui_3d"
 version = "0.1.0"
 dependencies = [

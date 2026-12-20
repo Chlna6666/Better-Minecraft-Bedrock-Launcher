@@ -170,6 +170,7 @@ members = [
     "crates/egpui-build",
     "crates/egpui-manifest",
     "crates/gpui/gpui",
+    "crates/gpui/gpui/benches/stress",
     "crates/gpui/gpui_3d",
     "crates/gpui/gpui_android",
     "crates/gpui/gpui_hooks",

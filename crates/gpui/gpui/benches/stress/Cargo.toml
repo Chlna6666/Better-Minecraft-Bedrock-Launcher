@@ -1,0 +1,36 @@
+[package]
+name = "gpui-stress"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# One executable for the interactive gallery and the automated cargo bench run.
+[[bin]]
+name = "gpui-stress"
+path = "main.rs"
+bench = true
+test = false
+harness = false
+
+[dependencies]
+anyhow = "1"
+gpui = { path = "../..", default-features = false }
+gpui_platform = { path = "../../../gpui_platform" }
+gpui_3d = { path = "../../../gpui_3d", default-features = false, features = ["gpui-sidecar", "gpui-shader-backends"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+gpui_3d = { path = "../../../gpui_3d", default-features = false, features = ["nova-gfx-dx11"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+gpui_3d = { path = "../../../gpui_3d", default-features = false, features = ["nova-gfx-vulkan"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_3d = { path = "../../../gpui_3d", default-features = false, features = ["nova-gfx-metal"] }
+
+[features]
+default = ["nova-gfx-dx12", "nova-gfx-vulkan", "nova-gfx-opengl"]
+nova-gfx-dx12 = ["gpui_3d/nova-gfx-dx12"]
+nova-gfx-vulkan = ["gpui_3d/nova-gfx-vulkan"]
+nova-gfx-opengl = ["gpui_3d/nova-gfx-opengl"]
