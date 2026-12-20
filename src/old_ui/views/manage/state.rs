@@ -605,3 +605,20 @@ impl ManagePageState {
         self.gdk_users = users.into();
     }
 }
+
+pub(crate) fn follow_account(xuid: u64, cx: &mut gpui::App) {
+    use gpui::BorrowAppContext as _;
+    let Some(state) = cx.try_global::<ManagePageState>() else { return };
+    if !state.versions.iter().any(|v| Some(&v.folder) == state.selected_folder.as_ref() && v.is_gdk()) {
+        return;
+    }
+    cx.update_global(|state: &mut ManagePageState, _| {
+        state.include_player(xuid);
+        let folder = state.account_folder(xuid);
+        if state.selected_gdk_user == folder {
+            return;
+        }
+        state.selected_gdk_user = folder;
+        state.selected_asset_keys.clear();
+    });
+}

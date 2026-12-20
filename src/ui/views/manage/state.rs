@@ -753,3 +753,21 @@ impl ManagePageState {
         self.gdk_users = users.into();
     }
 }
+
+pub(crate) fn follow_account(xuid: u64, cx: &mut gpui::App) {
+    use gpui::BorrowAppContext as _;
+    let Some(state) = cx.try_global::<ManagePageState>() else { return };
+    if !state.selected().is_some_and(ManagedVersionEntry::is_gdk) {
+        return;
+    }
+    cx.update_global(|state: &mut ManagePageState, _| {
+        state.include_player(xuid);
+        let folder = state.account_folder(xuid);
+        if state.selected_gdk_user == folder {
+            return;
+        }
+        state.selected_gdk_user = folder;
+        state.selected_asset_keys.clear();
+        state.asset_selection_mode = false;
+    });
+}

@@ -211,9 +211,10 @@ pub(crate) fn start_event_bridge(cx: &mut App) {
     })
     .detach();
 
+    let mut last_player = None;
     cx.spawn_stream(
         crate::core::bedrock_auth::event_stream(),
-        |mut snapshot, cx| {
+        move |mut snapshot, cx| {
             let mut profiles = snapshot.accounts.clone();
             if let Some(active_profile) = snapshot.profile.clone()
                 && !profiles
@@ -230,6 +231,14 @@ pub(crate) fn start_event_bridge(cx: &mut App) {
                 state.apply_snapshot(snapshot, Instant::now());
                 warm_avatar_images(state, cx);
             });
+            let player = crate::ui::components::gdk_player::active_xuid(cx);
+            if player != last_player {
+                last_player = player;
+                if let Some(xuid) = player {
+                    crate::ui::views::manage::state::follow_account(xuid, cx);
+                    crate::old_ui::views::manage::state::follow_account(xuid, cx);
+                }
+            }
         },
     )
     .detach();
