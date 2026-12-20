@@ -32,9 +32,6 @@ impl FrameUpload {
         // eight state changes; after the ninth we keep one continuing batch.
         // Invalid and clipped Quads do not enter GPU memory or the heuristic.
         for quad in quads {
-            if self.quads.len() / PACKED_QUAD_BYTES >= MAX_QUADS {
-                break;
-            }
             if clip_is_degenerate(&quad.content_mask) {
                 continue;
             }
@@ -132,6 +129,31 @@ impl RetainedChunkCache {
 mod static_dynamic_batch_tests {
 
     use super::*;
+
+    #[test]
+    fn dense_canvas_keeps_following_animated_quads() {
+        let rect = crate::bounds(
+            crate::point(crate::ScaledPixels(0.), crate::ScaledPixels(0.)),
+            crate::size(crate::ScaledPixels(8.), crate::ScaledPixels(8.)),
+        );
+        let plain = crate::Quad {
+            bounds: rect,
+            content_mask: crate::ContentMask::new(rect),
+            ..Default::default()
+        };
+        let animated = crate::Quad {
+            animation_id: Some(crate::SceneAnimationId(7)),
+            ..plain
+        };
+        let mut upload = FrameUpload::default();
+        let mut summary = FrameUploadSummary::default();
+        upload.encode_quad_range(std::iter::repeat_n(&plain, 24_576), false, &mut summary);
+        let count = upload.encode_quad_range(std::iter::repeat_n(&animated, 768), false, &mut summary);
+        assert_eq!(count, 768);
+        assert_eq!(summary.animation_binding_count, 768);
+        assert_eq!(summary.quad_count, 25_344);
+        assert_eq!(upload.quads.len(), 25_344 * PACKED_QUAD_BYTES);
+    }
 
 
     #[test]

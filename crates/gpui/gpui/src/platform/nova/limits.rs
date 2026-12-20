@@ -1,21 +1,6 @@
-pub(super) const MAX_QUADS: usize = 8192;
-/// Initial per-frame quad capacity. Grows geometrically up to `MAX_QUADS`.
+// The selected frame slot grows on demand up to the device binding range.
 pub(super) const INITIAL_QUADS: usize = 1024;
-pub(super) const MAX_SHADOWS: usize = 4096;
-pub(super) const MAX_PATH_VERTICES: usize = 65_535;
 pub(super) const INITIAL_PATH_VERTICES: usize = 6;
-pub(super) const MAX_PATH_SPRITES: usize = 4096;
-pub(super) const MAX_MONO_SPRITES: usize = 8192;
-pub(super) const MAX_POLY_SPRITES: usize = 4096;
-pub(super) const MAX_UNDERLINES: usize = 4096;
-pub(super) const MAX_BACKDROP_BLURS: usize = 1024;
-pub(super) const MAX_ANIMATION_BINDINGS: usize = MAX_QUADS
-    + MAX_SHADOWS
-    + MAX_MONO_SPRITES
-    + MAX_POLY_SPRITES
-    + MAX_UNDERLINES
-    + MAX_BACKDROP_BLURS;
-pub(super) const MAX_ANIMATION_VALUES: usize = MAX_ANIMATION_BINDINGS;
 // Small non-zero ranges keep every shader binding valid before its first draw.
 pub(super) const INITIAL_SHADOWS: usize = 64;
 pub(super) const INITIAL_PATH_SPRITES: usize = 64;

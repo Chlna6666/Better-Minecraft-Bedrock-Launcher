@@ -54,7 +54,7 @@ fn replace_static_buffer(renderer: &mut NovaRenderer) {
         .activate_frame_resources(1 - slot)
         .expect("other free slot");
     renderer
-        .prepare_static_buffers()
+        .prepare_frame_buffers()
         .expect("adopt resident streams");
     renderer
         .activate_frame_resources(slot)
@@ -73,7 +73,7 @@ fn replace_static_buffer(renderer: &mut NovaRenderer) {
         .retained_upload
         .invalidate_stream(1 - slot, BufferStream::MonoSprites);
     renderer
-        .prepare_static_buffers()
+        .prepare_frame_buffers()
         .expect("allocate static version");
     assert_ne!(renderer.mono_sprite_buffer, current.mono_sprite_buffer);
     renderer.frame_upload.mono_sprites.truncate(old_len);
@@ -91,7 +91,7 @@ fn grow_animation_buffer(renderer: &mut NovaRenderer) {
         0,
     );
     renderer
-        .ensure_stream_capacity()
+        .prepare_frame_buffers()
         .expect("grow indexed animation table");
     assert_ne!(
         renderer.animation_value_buffer,

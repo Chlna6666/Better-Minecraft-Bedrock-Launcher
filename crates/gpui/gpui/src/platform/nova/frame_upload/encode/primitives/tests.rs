@@ -124,8 +124,8 @@ fn animated_and_nested_shadow_sources_never_reuse_unproven_packed_indices() {
 }
 
 #[test]
-fn clipped_or_truncated_shadows_never_publish_a_packed_identity() {
-    for count in [1, MAX_SHADOWS + 1] {
+fn clipped_shadows_are_skipped_and_dense_payloads_remain_reusable() {
+    for count in [1, 4097] {
         let mut painter = crate::scene::Painter::default();
         let mut shadow = crate::Shadow {
             bounds: area(4.),
@@ -135,20 +135,18 @@ fn clipped_or_truncated_shadows_never_publish_a_packed_identity() {
         if count == 1 {
             shadow.content_mask.bounds.size.width = crate::ScaledPixels(0.);
         }
-        // Exercise the encoder's own clipping/limit boundary, independently of Painter culling.
+        // Exercise the encoder's own clipping and packing, independently of Painter culling.
         for _ in 0..count {
             painter.shadows.push(shadow);
         }
         painter.finish();
         let mut upload = FrameUpload::default();
-        for _ in 0..2 {
+        for pass in 0..2 {
             encode_paint(&mut upload, &painter);
-            assert!(upload.shadow_source.is_none());
-            assert_eq!(upload.reused_shadow_bytes, 0);
-            assert_eq!(
-                upload.shadows.len() / PACKED_SHADOW_BYTES,
-                if count == 1 { 0 } else { MAX_SHADOWS }
-            );
+            let visible = if count == 1 { 0 } else { count };
+            assert_eq!(upload.shadow_source.is_some(), visible > 0);
+            assert_eq!(upload.reused_shadow_bytes, pass * visible * PACKED_SHADOW_BYTES);
+            assert_eq!(upload.shadows.len() / PACKED_SHADOW_BYTES, visible);
         }
     }
 }

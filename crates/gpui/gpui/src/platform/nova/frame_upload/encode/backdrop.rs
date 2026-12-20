@@ -16,9 +16,6 @@ impl FrameUpload {
         let first = (self.backdrop_blurs.len() / PACKED_BACKDROP_BLUR_BYTES) as u32;
         let mut count = 0_u32;
         for blur in blurs {
-            if self.backdrop_blurs.len() / PACKED_BACKDROP_BLUR_BYTES >= MAX_BACKDROP_BLURS {
-                break;
-            }
             let Some(blur) = quality.adjusted_blur(blur) else {
                 continue;
             };
@@ -50,9 +47,6 @@ impl FrameUpload {
         let first = (self.quads.len() / PACKED_QUAD_BYTES) as u32;
         let mut count = 0_u32;
         for blur in blurs {
-            if self.quads.len() / PACKED_QUAD_BYTES >= MAX_QUADS {
-                break;
-            }
             let Some(mut tint) = blur.tint.filter(|tint| !tint.is_transparent()) else {
                 continue;
             };

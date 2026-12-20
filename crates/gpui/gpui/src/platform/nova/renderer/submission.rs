@@ -233,9 +233,7 @@ impl NovaRenderer {
             self.frame_upload.globals[16..24].copy_from_slice(&clock[16..24]);
         }
         self.frame_upload.rebuild_indexed_animation_values();
-        self.prepare_static_buffers()?;
-        // The selected slot is fence-safe; grow and rebind before writing its table.
-        self.ensure_stream_capacity()?;
+        self.prepare_frame_buffers()?;
         let values = &self.frame_upload.gpu_indexed_animation_values;
         let mut batch = BufferUploadBatch::default();
         if let Some(clock) = &clock {

@@ -40,62 +40,53 @@ impl BufferStream {
     pub(in crate::platform::nova) fn allocation(
         self,
         buffers: FrameResourceBuffers,
-    ) -> (BufferId, usize, usize, usize) {
+    ) -> (BufferId, usize, usize) {
         match self {
-            Self::TextRaster => (buffers.text_raster_buffer, 1, TEXT_RASTER_UPLOAD_BYTES, 1),
+            Self::TextRaster => (buffers.text_raster_buffer, 1, TEXT_RASTER_UPLOAD_BYTES),
             Self::Quad => (
                 buffers.quad_buffer,
                 buffers.quad_capacity,
                 PACKED_QUAD_BYTES,
-                MAX_QUADS,
             ),
             Self::Shadow => (
                 buffers.shadow_buffer,
                 buffers.shadow_capacity,
                 PACKED_SHADOW_BYTES,
-                MAX_SHADOWS,
             ),
             Self::PathVertices => (
                 buffers.path_rasterization_vertex_buffer,
                 buffers.path_rasterization_vertex_capacity,
                 PACKED_PATH_RASTERIZATION_VERTEX_BYTES,
-                MAX_PATH_VERTICES,
             ),
             Self::PathSprites => (
                 buffers.path_sprite_buffer,
                 buffers.path_sprite_capacity,
                 PACKED_PATH_SPRITE_BYTES,
-                MAX_PATH_SPRITES,
             ),
             Self::MonoSprites => (
                 buffers.mono_sprite_buffer,
                 buffers.mono_sprite_capacity,
                 PACKED_MONO_SPRITE_BYTES,
-                MAX_MONO_SPRITES,
             ),
             Self::PolySprites => (
                 buffers.poly_sprite_buffer,
                 buffers.poly_sprite_capacity,
                 PACKED_POLY_SPRITE_BYTES,
-                MAX_POLY_SPRITES,
             ),
             Self::Underlines => (
                 buffers.underline_buffer,
                 buffers.underline_capacity,
                 PACKED_UNDERLINE_BYTES,
-                MAX_UNDERLINES,
             ),
             Self::BlurPasses => (
                 buffers.backdrop_blur_pass_buffer,
                 buffers.backdrop_blur_pass_capacity,
                 BACKDROP_BLUR_PASS_BYTES,
-                MAX_BACKDROP_BLURS * 2,
             ),
             Self::BlurRecords => (
                 buffers.backdrop_blur_buffer,
                 buffers.backdrop_blur_capacity,
                 PACKED_BACKDROP_BLUR_BYTES,
-                MAX_BACKDROP_BLURS,
             ),
         }
     }

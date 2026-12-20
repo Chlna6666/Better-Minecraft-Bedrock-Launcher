@@ -15,10 +15,6 @@ impl FrameUpload {
                 continue;
             };
             if count == self.root_animation_value_count {
-                // A saturated table already truncated the remaining samples.
-                if count == MAX_ANIMATION_VALUES {
-                    break;
-                }
                 count += 1;
                 break;
             }
@@ -70,9 +66,6 @@ impl FrameUpload {
             let Some(property) = AnimationProperty::from_transition_property(value.property) else {
                 continue;
             };
-            if self.animation_values.len() / PACKED_ANIMATION_VALUE_BYTES >= MAX_ANIMATION_VALUES {
-                break;
-            }
             write_animation_value(
                 &mut self.animation_values,
                 value.animation_id,
@@ -100,11 +93,6 @@ impl FrameUpload {
                 continue;
             };
             for blur in &scene.blurs[range.clone()] {
-                if self.animation_values.len() / PACKED_ANIMATION_VALUE_BYTES
-                    >= MAX_ANIMATION_VALUES
-                {
-                    return;
-                }
                 self.append_retained_animation_values(&blur.content, &[], summary, false);
             }
         }

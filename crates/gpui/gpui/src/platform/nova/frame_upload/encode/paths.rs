@@ -23,12 +23,6 @@ impl FrameUpload {
             if path.vertices.is_empty() {
                 continue;
             }
-            let remaining_vertices = MAX_PATH_VERTICES.saturating_sub(
-                self.path_rasterization_vertices.len() / PACKED_PATH_RASTERIZATION_VERTEX_BYTES,
-            );
-            if path.vertices.len() > remaining_vertices {
-                break;
-            }
             self.encode_path_rasterization(path);
             vertex_count += path.vertices.len() as u32;
         }
@@ -56,9 +50,6 @@ impl FrameUpload {
             .is_some_and(|path| path.order == first_path.order)
         {
             for path in paths {
-                if self.path_sprites.len() / PACKED_PATH_SPRITE_BYTES >= MAX_PATH_SPRITES {
-                    break;
-                }
                 write_path_sprite(&mut self.path_sprites, &path.clipped_bounds());
                 count = count.saturating_add(1);
             }
@@ -67,10 +58,8 @@ impl FrameUpload {
             for path in paths.iter().skip(1) {
                 bounds = bounds.union(&path.clipped_bounds());
             }
-            if self.path_sprites.len() / PACKED_PATH_SPRITE_BYTES < MAX_PATH_SPRITES {
-                write_path_sprite(&mut self.path_sprites, &bounds);
-                count = 1;
-            }
+            write_path_sprite(&mut self.path_sprites, &bounds);
+            count = 1;
         }
         if count > 0 {
             self.batches.push(UploadedBatch::Paths { first, count });

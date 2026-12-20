@@ -226,8 +226,6 @@ impl FrameUpload {
         summary: &mut FrameUploadSummary,
     ) -> bool {
         if self.root_color.is_some()
-            || self.backdrop_blurs.len() / PACKED_BACKDROP_BLUR_BYTES >= MAX_BACKDROP_BLURS
-            || self.quads.len() / PACKED_QUAD_BYTES >= MAX_QUADS
             || drawable_size.width == 0
             || drawable_size.height == 0
         {
@@ -424,14 +422,6 @@ impl FrameUpload {
                     for blur in &scene.blurs[range.clone()] {
                         let blur_index =
                             (self.backdrop_blurs.len() / PACKED_BACKDROP_BLUR_BYTES) as u32;
-                        if self.backdrop_blurs.len() / PACKED_BACKDROP_BLUR_BYTES
-                            >= MAX_BACKDROP_BLURS
-                        {
-                            summary.unsupported_batches.backdrop_blurs =
-                                summary.unsupported_batches.backdrop_blurs.saturating_add(1);
-                            continue;
-                        }
-
                         self.element_blur_inputs
                             .push((blur_index, FilterSource::Element(blur.clone())));
                         write_paint_blur(&mut self.backdrop_blurs, blur, target_size);
@@ -580,9 +570,6 @@ fn register_scene_animated_primitive(
     let Some(primitive) = primitive else {
         return;
     };
-    if upload.animated_primitives.len() >= MAX_ANIMATION_VALUES {
-        return;
-    }
     #[cfg(test)]
     {
         let animation_id = primitive
@@ -611,9 +598,6 @@ fn write_scene_animation_value(
     let Some(property) = AnimationProperty::from_transition_property(value.property) else {
         return;
     };
-    if upload.animation_values.len() / PACKED_ANIMATION_VALUE_BYTES >= MAX_ANIMATION_VALUES {
-        return;
-    }
     write_animation_value(
         &mut upload.animation_values,
         value.animation_id,
@@ -1226,19 +1210,17 @@ mod retained_root_tests {
     }
 
     #[test]
-    fn retained_root_never_overruns_filter_or_quad_buffers() {
+    fn retained_root_can_follow_a_dense_filter_and_quad_stream() {
         let mut upload = FrameUpload::default();
-        let mut chunk_cache = RetainedChunkCache::default();
-        upload
-            .backdrop_blurs
-            .resize(MAX_BACKDROP_BLURS * PACKED_BACKDROP_BLUR_BYTES, 0);
+        upload.backdrop_blurs.resize(1024 * PACKED_BACKDROP_BLUR_BYTES, 0);
+        upload.quads.write(|bytes| bytes.resize(8192 * PACKED_QUAD_BYTES, 0));
         let mut summary = FrameUploadSummary::default();
-        let size = DrawableSize {
-            width: 8,
-            height: 8,
-        };
+        let size = DrawableSize { width: 8, height: 8 };
+        assert!(upload.append_root_color(size, size, &mut summary));
+        let root = upload.root_color.as_ref().unwrap();
+        assert_eq!((root.index, root.clear_quad), (1024, 8192));
+        assert_eq!(upload.backdrop_blurs.len(), 1025 * PACKED_BACKDROP_BLUR_BYTES);
+        assert_eq!(upload.quads.len(), 8193 * PACKED_QUAD_BYTES);
         assert!(!upload.append_root_color(size, size, &mut summary));
-        assert_eq!(summary.backdrop_blur_count, 0);
-        assert!(upload.root_color.is_none());
     }
 }

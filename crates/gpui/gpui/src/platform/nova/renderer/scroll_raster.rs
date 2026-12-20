@@ -302,23 +302,22 @@ impl StaticStreams {
 
     fn push(&mut self, primitive: PrimitiveRef<'_>, split: bool) -> Option<()> {
         macro_rules! append {
-            ($stream:ident, $bytes:ident, $limit:ident, $write:ident, $value:expr, $kind:expr) => {{
-                let first = self.$stream.len() / $bytes;
-                if first >= $limit { return None; }
+            ($stream:ident, $bytes:ident, $write:ident, $value:expr, $kind:expr) => {{
+                let first = u32::try_from(self.$stream.len() / $bytes).ok()?;
                 $write(&mut self.$stream, $value);
-                ($kind, first as u32)
+                ($kind, first)
             }};
         }
         let (kind, first) = match primitive {
-            PrimitiveRef::Quad(q) => append!(quads, PACKED_QUAD_BYTES, MAX_QUADS, write_quad, q, SourceKind::Quad),
-            PrimitiveRef::Shadow(s) => append!(shadows, PACKED_SHADOW_BYTES, MAX_SHADOWS, write_shadow, s, SourceKind::Shadow),
-            PrimitiveRef::Underline(u) => append!(underlines, PACKED_UNDERLINE_BYTES, MAX_UNDERLINES, write_underline, u, SourceKind::Underline),
+            PrimitiveRef::Quad(q) => append!(quads, PACKED_QUAD_BYTES, write_quad, q, SourceKind::Quad),
+            PrimitiveRef::Shadow(s) => append!(shadows, PACKED_SHADOW_BYTES, write_shadow, s, SourceKind::Shadow),
+            PrimitiveRef::Underline(u) => append!(underlines, PACKED_UNDERLINE_BYTES, write_underline, u, SourceKind::Underline),
             PrimitiveRef::MonochromeSprite(s) if s.tile.texture_id.kind == AtlasTextureKind::Monochrome
                 || (self.root_lcd && s.tile.texture_id.kind == AtlasTextureKind::Subpixel) =>
-                append!(mono, PACKED_MONO_SPRITE_BYTES, MAX_MONO_SPRITES, write_monochrome_sprite, s, SourceKind::Mono(s.tile.texture_id)),
+                append!(mono, PACKED_MONO_SPRITE_BYTES, write_monochrome_sprite, s, SourceKind::Mono(s.tile.texture_id)),
             PrimitiveRef::PolychromeSprite(s) if s.sampling < 2 &&
                 matches!(s.tile.texture_id.kind, AtlasTextureKind::Bgra | AtlasTextureKind::Rgba) =>
-                append!(poly, PACKED_POLY_SPRITE_BYTES, MAX_POLY_SPRITES, write_polychrome_sprite, s, SourceKind::Poly(s.tile.texture_id)),
+                append!(poly, PACKED_POLY_SPRITE_BYTES, write_polychrome_sprite, s, SourceKind::Poly(s.tile.texture_id)),
             _ => return None,
         };
         if !split && let Some(last) = self.runs.last_mut()

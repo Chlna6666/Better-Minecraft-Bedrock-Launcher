@@ -11,9 +11,6 @@ impl FrameUpload {
     ) {
         let mut count = 0_u32;
         for sprite in sprites {
-            if self.poly_sprites.len() / PACKED_POLY_SPRITE_BYTES >= MAX_POLY_SPRITES {
-                break;
-            }
             if clip_is_degenerate(&sprite.content_mask) {
                 continue;
             }

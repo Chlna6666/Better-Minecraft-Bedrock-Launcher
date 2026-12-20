@@ -103,11 +103,8 @@ fn upload_with_quad_bytes(
         BackdropBlurQuality::Full,
     );
     renderer
-        .prepare_static_buffers()
+        .prepare_frame_buffers()
         .expect("select static versions");
-    renderer
-        .ensure_stream_capacity()
-        .expect("animation table capacity");
     let dirty = renderer.retained_upload.static_upload_mask(slot);
     let plan = renderer
         .retained_upload
@@ -309,7 +306,7 @@ fn verify(backend: RendererBackend) {
         "native gate requires an unfinished old submission before switching versions"
     );
     assert!(
-        renderer.prepare_static_buffers().is_err(),
+        renderer.prepare_frame_buffers().is_err(),
         "cannot mutate the pending slot"
     );
     renderer.activate_frame_resources(0).expect("free slot");
@@ -325,7 +322,7 @@ fn verify(backend: RendererBackend) {
     let layout = renderer.quad_bind_group_layout;
     renderer.quad_bind_group_layout = BindGroupLayoutId::from_parts(u32::MAX, u32::MAX);
     assert!(
-        renderer.prepare_static_buffers().is_err(),
+        renderer.prepare_frame_buffers().is_err(),
         "rebind failure is reported"
     );
     renderer.quad_bind_group_layout = layout;

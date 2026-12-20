@@ -48,9 +48,6 @@ impl FrameUpload {
             if blur.animation_id.is_none() {
                 continue;
             }
-            if self.animated_primitives.len() >= MAX_ANIMATION_VALUES {
-                break;
-            }
             summary.animation_binding_count = summary.animation_binding_count.saturating_add(1);
             self.animated_primitives.push(AnimatedUpload::new(
                 crate::Primitive::Blur(blur.clone()),

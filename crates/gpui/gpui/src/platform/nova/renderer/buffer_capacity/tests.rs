@@ -30,9 +30,20 @@ fn frame_buffers() -> FrameResourceBuffers {
 #[test]
 fn every_dependent_binding_uses_the_replacement_buffer_and_actual_capacity() {
     let old = frame_buffers();
-    let ids = std::array::from_fn(|index| BufferId::from_parts(20 + index as u32, 1));
+    let ids: [BufferId; 5] = std::array::from_fn(|index| BufferId::from_parts(20 + index as u32, 1));
     let sizes = [128, 128, 512, 128, 256];
-    let grown = resized_buffers(old, ids, sizes);
+    let mut grown = old;
+    let streams = [
+        BufferStream::Shadow, BufferStream::PathSprites,
+        BufferStream::MonoSprites, BufferStream::PolySprites,
+    ];
+    for (index, stream) in streams.into_iter().enumerate() {
+        stream.replace(&mut grown, ids[index], sizes[index]);
+        assert_eq!(stream.allocation(grown).0, ids[index]);
+        assert_eq!(stream.allocation(grown).1, sizes[index]);
+    }
+    grown.animation_value_buffer = ids[4];
+    grown.animation_value_capacity = sizes[4];
     let view = TextureViewId::from_parts(1, 1);
     let sampler = SamplerId::from_parts(1, 1);
     let sets = [
@@ -52,12 +63,16 @@ fn every_dependent_binding_uses_the_replacement_buffer_and_actual_capacity() {
         128 * PACKED_POLY_SPRITE_BYTES,
         256 * PACKED_ANIMATION_VALUE_BYTES,
     ];
+    let replaced = [
+        old.shadow_buffer, old.path_sprite_buffer, old.mono_sprite_buffer,
+        old.poly_sprite_buffer, old.animation_value_buffer,
+    ];
     let mut references = [0; 5];
     for set in sets {
         for binding in set {
             if let BindingResource::Buffer(buffer) = binding.resource {
                 assert!(
-                    !buffer_ids(old).contains(&buffer.buffer),
+                    !replaced.contains(&buffer.buffer),
                     "old growable buffer must not remain bound"
                 );
                 if let Some(index) = ids.iter().position(|id| *id == buffer.buffer) {
@@ -68,16 +83,7 @@ fn every_dependent_binding_uses_the_replacement_buffer_and_actual_capacity() {
         }
     }
     assert_eq!(references, [1, 1, 1, 1, 7]);
-    assert_eq!(
-        capacities(old),
-        [
-            INITIAL_SHADOWS,
-            INITIAL_PATH_SPRITES,
-            INITIAL_MONO_SPRITES,
-            INITIAL_POLY_SPRITES,
-            INITIAL_ANIMATION_VALUES
-        ]
-    );
+    assert_eq!(old.animation_value_capacity, INITIAL_ANIMATION_VALUES);
 }
 
 #[test]
@@ -89,37 +95,37 @@ fn growth_rejects_an_in_flight_slot_and_accepts_the_other_slot() {
 }
 
 #[test]
-fn capacity_grows_only_when_needed_and_preserves_hard_limit() {
-    assert_eq!(next_capacity(64, 0, MAX_ANIMATION_VALUES).unwrap(), 64);
-    assert_eq!(next_capacity(64, 64, MAX_ANIMATION_VALUES).unwrap(), 64);
-    assert_eq!(next_capacity(64, 65, MAX_ANIMATION_VALUES).unwrap(), 128);
-    assert_eq!(next_capacity(64, 513, MAX_ANIMATION_VALUES).unwrap(), 1024);
-    assert_eq!(
-        next_capacity(16_384, MAX_ANIMATION_VALUES, MAX_ANIMATION_VALUES).unwrap(),
-        MAX_ANIMATION_VALUES
-    );
-    assert!(next_capacity(64, MAX_ANIMATION_VALUES + 1, MAX_ANIMATION_VALUES).is_err());
+fn growth_is_bounded_by_device_bytes_and_keeps_whole_triangles() {
+    let grow = |required| next_capacity(64, required, 64, 1, 1000 * 64);
+    assert_eq!(grow(0).unwrap(), 64);
+    assert_eq!(grow(64).unwrap(), 64);
+    assert_eq!(grow(65).unwrap(), 128);
+    assert_eq!(grow(513).unwrap(), 1000);
+    assert_eq!(grow(1000).unwrap(), 1000);
+    assert!(grow(1001).is_err());
+    assert!(grow(usize::MAX).is_err());
+    let stride = PACKED_PATH_RASTERIZATION_VERTEX_BYTES;
+    let bytes = (65_540 * stride) as u64;
+    assert_eq!(next_capacity(6, 65_538, stride, 3, bytes).unwrap(), 65_538);
+    assert!(next_capacity(6, 65_541, stride, 3, bytes).is_err());
 }
 
 #[test]
-fn initial_capacity_stays_small_for_every_growable_stream() {
-    for (initial, limit) in [
-        (INITIAL_SHADOWS, MAX_SHADOWS),
-        (INITIAL_PATH_SPRITES, MAX_PATH_SPRITES),
-        (INITIAL_MONO_SPRITES, MAX_MONO_SPRITES),
-        (INITIAL_POLY_SPRITES, MAX_POLY_SPRITES),
-        (INITIAL_UNDERLINES, MAX_UNDERLINES),
-        (INITIAL_BLUR_PASSES, MAX_BACKDROP_BLURS * 2),
-        (INITIAL_BLUR_RECORDS, MAX_BACKDROP_BLURS),
-        (INITIAL_ANIMATION_VALUES, MAX_ANIMATION_VALUES),
+fn every_stream_grows_past_the_old_frame_caps_from_small_allocations() {
+    let buffers = frame_buffers();
+    for (stream, old_limit) in [
+        (BufferStream::Quad, 8192), (BufferStream::Shadow, 4096),
+        (BufferStream::PathVertices, 65_535), (BufferStream::PathSprites, 4096),
+        (BufferStream::MonoSprites, 8192), (BufferStream::PolySprites, 4096),
+        (BufferStream::Underlines, 4096), (BufferStream::BlurPasses, 2048),
+        (BufferStream::BlurRecords, 1024),
     ] {
-        assert!(initial > 0 && initial < limit);
-        // Repeated growth reaches the complete previous supported workload.
-        let mut capacity = initial;
-        while capacity < limit {
-            let grown = next_capacity(capacity, capacity + 1, limit).unwrap();
-            assert!(grown > capacity && grown <= limit);
-            capacity = grown;
-        }
+        let (_, initial, stride) = stream.allocation(buffers);
+        let group = if stream == BufferStream::PathVertices { 3 } else { 1 };
+        assert!(initial > 0 && initial < old_limit);
+        let capacity = next_capacity(initial, old_limit + group, stride, group, 16 << 20).unwrap();
+        assert!(capacity > old_limit);
+        assert_eq!(capacity % group, 0);
     }
+    assert!(next_capacity(INITIAL_ANIMATION_VALUES, 40_000, 64, 1, 16 << 20).unwrap() >= 40_000);
 }

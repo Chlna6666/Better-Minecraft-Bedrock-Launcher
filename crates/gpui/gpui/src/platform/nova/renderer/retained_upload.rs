@@ -740,34 +740,6 @@ impl RetainedUpload {
         self.key = None;
     }
 
-    pub(super) fn invalidate_quad_slot(&mut self, slot: usize) {
-        if let Some(Some(signature)) = self.uploaded_slots.get_mut(slot) {
-            signature.quad = StaticStreamToken {
-                content: BufferContentToken {
-                    byte_len: usize::MAX,
-                    byte_hash: u64::MAX,
-                },
-                animation_topology: BufferContentToken::default(),
-            };
-        }
-        if let Some(layout) = self.uploaded_quad_layouts.get_mut(slot) {
-            *layout = None;
-        }
-    }
-
-    pub(super) fn invalidate_path_rasterization_slot(&mut self, slot: usize) {
-        let Some(Some(signature)) = self.uploaded_slots.get_mut(slot) else {
-            return;
-        };
-        signature.path_rasterization_vertex = StaticStreamToken {
-            content: BufferContentToken {
-                byte_len: usize::MAX,
-                byte_hash: u64::MAX,
-            },
-            animation_topology: BufferContentToken::default(),
-        };
-    }
-
     pub(super) fn static_upload_mask(&self, slot: usize) -> StaticUploadMask {
         let Some(current) = self.static_signature else {
             return StaticUploadMask::all();
@@ -1613,7 +1585,7 @@ mod tests {
             layouts(&upload),
         );
         retained.mark_uploaded(0);
-        retained.invalidate_quad_slot(0);
+        retained.invalidate_stream(0, BufferStream::Quad);
 
         assert!(retained.static_upload_mask(0).quad);
         assert_eq!(
@@ -1639,7 +1611,7 @@ mod tests {
             layouts(&upload),
         );
         retained.mark_uploaded(0);
-        retained.invalidate_path_rasterization_slot(0);
+        retained.invalidate_stream(0, BufferStream::PathVertices);
 
         let dirty = retained.static_upload_mask(0);
         assert!(dirty.path_rasterization_vertex);

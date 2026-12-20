@@ -96,9 +96,6 @@ fn ensure_gpu_indexed_slot(
         return Some(slot);
     }
     let slot = u32::try_from(slots.len()).ok()?;
-    if slot as usize >= MAX_ANIMATION_VALUES {
-        return None;
-    }
     slots.insert(animation_id, slot);
     Some(slot)
 }

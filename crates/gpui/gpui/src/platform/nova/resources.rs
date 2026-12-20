@@ -8,8 +8,10 @@ mod pipelines;
 mod renderer;
 mod shaders;
 
+#[cfg(test)]
+pub(in crate::platform::nova) use bind_groups::create_quad_bind_group;
+
 pub(in crate::platform::nova) use bind_groups::{
-    create_path_rasterization_bind_group, create_quad_bind_group,
     path_rasterization_resource_bindings, quad_resource_bindings, shadow_resource_bindings,
     underline_resource_bindings,
 };

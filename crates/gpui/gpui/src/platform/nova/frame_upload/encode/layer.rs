@@ -122,15 +122,11 @@ impl FrameUpload {
     pub(super) fn cached_layer_scene_fits(&self, cached: &CachedLayerSceneEncoding) -> bool {
         let quad_count = cached.quad_count as usize;
         let mono_sprite_count = cached.mono_sprite_count as usize;
-        let current_quad_count = self.quads.len() / PACKED_QUAD_BYTES;
-        let current_mono_sprite_count = self.mono_sprites.len() / PACKED_MONO_SPRITE_BYTES;
         cached.quads.as_ref().map_or(0, |bytes| bytes.len())
             == quad_count.saturating_mul(PACKED_QUAD_BYTES)
             && cached.mono_sprites.as_ref().map_or(0, |bytes| bytes.len())
                 == mono_sprite_count.saturating_mul(PACKED_MONO_SPRITE_BYTES)
             && cached.mono_atlas_tiles.len() == mono_sprite_count
-            && current_quad_count.saturating_add(quad_count) <= MAX_QUADS
-            && current_mono_sprite_count.saturating_add(mono_sprite_count) <= MAX_MONO_SPRITES
             && cached.batches.iter().all(|batch| match *batch {
                 CachedLayerBatch::SolidQuads {
                     relative_first,

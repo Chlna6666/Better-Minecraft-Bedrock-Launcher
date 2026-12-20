@@ -23,10 +23,7 @@ impl FrameUpload {
         target_size: DrawableSize,
         summary: &mut FrameUploadSummary,
     ) -> bool {
-        if self.root_color.is_some()
-            || self.backdrop_blurs.len() / PACKED_BACKDROP_BLUR_BYTES >= MAX_BACKDROP_BLURS
-            || self.batches.is_empty()
-        {
+        if self.root_color.is_some() || self.batches.is_empty() {
             return false;
         }
 
