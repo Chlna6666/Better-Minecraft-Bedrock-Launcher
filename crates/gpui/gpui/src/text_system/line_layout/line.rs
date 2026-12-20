@@ -1,7 +1,6 @@
 use crate::{Pixels, point, px};
 use itertools::Itertools as _;
 use smallvec::SmallVec;
-use std::ops::Range;
 
 use super::super::LineWrapper;
 use super::{ShapedRun, WrapBoundary};
@@ -140,90 +139,146 @@ impl LineLayout {
         text: &str,
         wrap_width: Pixels,
         max_lines: Option<usize>,
+        cached: &mut Option<Box<WrapPlan>>,
     ) -> SmallVec<[WrapBoundary; 1]> {
         let mut boundaries = SmallVec::new();
-        if self.width <= wrap_width {
+        let limit = max_lines.unwrap_or(usize::MAX).saturating_sub(1);
+        if self.width <= wrap_width || limit == 0 {
             return boundaries;
         }
 
+        let plan = cached.get_or_insert_with(|| Box::new(WrapPlan::new(self, text)));
+        let estimated = (self.width / wrap_width).ceil() as usize;
+        boundaries.reserve(estimated.min(limit).min(plan.steps.len()));
+        let mut sources = plan.sources.as_slice();
+        let mut previous = 0;
+        let mut predicted = 0;
+        let mut start = 0;
+        let mut x = Pixels::ZERO;
+        while start < plan.steps.len() {
+            let steps = &plan.steps[start..];
+            let overflow = |step: &WrapStep| step.end - x > wrap_width;
+            // Adjacent rows usually fit similar numbers of clusters. Check
+            // the previous row's length, then correct it in either direction.
+            // Reordered advances must keep the original first-overflow scan.
+            let count = if !plan.ordered {
+                steps.iter().position(overflow).unwrap_or(steps.len())
+            } else if start == 0 {
+                steps.partition_point(|step| !overflow(step))
+            } else {
+                let mut i = predicted.min(steps.len());
+                while i > 0 && overflow(&steps[i - 1]) {
+                    i -= 1;
+                }
+                while i < steps.len() && !overflow(&steps[i]) {
+                    i += 1;
+                }
+                i
+            };
+            let Some(visible) = steps.get(..=count) else {
+                break;
+            };
+            let offset = visible.iter().rposition(|step| step.soft).unwrap_or(count);
+            let chosen = start + offset;
+            while sources.len() > 1 && sources[1].0 <= chosen {
+                sources = &sources[1..];
+            }
+            let (from, mut boundary) = sources[0];
+            boundary.glyph_ix += chosen - from;
+            boundaries.push(boundary);
+            if boundaries.len() == limit {
+                break;
+            }
+            x = self.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
+                .position
+                .x;
+            // The original greedy scan has consumed all candidates through the overflow.
+            predicted = chosen - previous;
+            previous = chosen + 1;
+            start += count + 1;
+        }
+        boundaries
+    }
+}
+
+// Index only the clusters that can be wrapped. Consecutive glyphs share one
+// source address, so ordinary text needs no pair of usize indices per glyph.
+pub(super) struct WrapPlan {
+    steps: Vec<WrapStep>,
+    sources: SmallVec<[(usize, WrapBoundary); 1]>,
+    ordered: bool,
+}
+
+struct WrapStep {
+    end: Pixels,
+    soft: bool,
+}
+
+impl WrapPlan {
+    fn new(layout: &LineLayout, text: &str) -> Self {
         // Derived from Zed f126950f9d and GPUI Fast fd15f82 (Apache-2.0).
-        // ICU opportunities have to coincide with shaped glyph-cluster boundaries.
-        let mut clusters = SmallVec::<[usize; 32]>::new();
-        clusters.extend(
-            self.runs
-                .iter()
-                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index)),
-        );
-        clusters.sort_unstable();
-        let breaks: SmallVec<[usize; 16]> = LineWrapper::break_indices(text)
-            .filter(|index| clusters.binary_search(index).is_ok())
-            .collect();
-        let mut segment: Option<Range<usize>> = None;
-        let mut last_candidate = None;
-        let mut last_candidate_x = px(0.);
-        let mut last_boundary = WrapBoundary {
-            run_ix: 0,
-            glyph_ix: 0,
-        };
-        let mut last_boundary_x = px(0.);
-        let mut glyphs = self
+        // Only ICU opportunities at actual cluster starts survive shaping.
+        let mut flags = vec![0u8; text.len()];
+        for glyph in layout.runs.iter().flat_map(|run| &run.glyphs) {
+            if let Some(flag) = flags.get_mut(glyph.index) {
+                *flag = 1;
+            }
+        }
+        for index in LineWrapper::break_indices(text) {
+            if let Some(flag @ 1) = flags.get_mut(index) {
+                *flag = 2;
+            }
+        }
+
+        let mut clusters = layout
             .runs
             .iter()
             .enumerate()
             .flat_map(|(run_ix, run)| {
-                run.glyphs.iter().enumerate().map(move |(glyph_ix, glyph)| {
-                    (
-                        WrapBoundary { run_ix, glyph_ix },
-                        glyph.index,
-                        glyph.position.x,
-                    )
-                })
+                run.glyphs
+                    .iter()
+                    .enumerate()
+                    .map(move |(glyph_ix, glyph)| (WrapBoundary { run_ix, glyph_ix }, glyph))
             })
-            // GPUI upstream deduplicates adjacent shaped glyphs belonging
-            // to the same UTF-8 cluster before choosing a wrap boundary.
-            .dedup_by(|(_, previous_index, _), (_, index, _)| previous_index == index)
+            .dedup_by(|(_, a), (_, b)| a.index == b.index)
             .peekable();
 
-        while let Some((boundary, index, x)) = glyphs.next() {
+        let mut steps = Vec::with_capacity(layout.runs.iter().map(|run| run.glyphs.len()).sum());
+        let mut sources = SmallVec::new();
+        let mut previous = None;
+        let mut next = None;
+        while let Some((boundary, glyph)) = clusters.next() {
+            let index = glyph.index;
             let Some(&byte) = text.as_bytes().get(index) else {
                 continue;
             };
             if byte == b'\n' {
                 continue;
             }
-            if byte != b' '
-                && segment
-                    .as_ref()
-                    .is_none_or(|segment| !segment.contains(&index))
-            {
-                // Glyphs can be in visual order even when ICU's boundaries are logical.
-                let next = breaks.partition_point(|&opportunity| opportunity <= index);
-                if segment.is_some() {
-                    last_candidate = Some(boundary);
-                    last_candidate_x = x;
-                }
-                let start = if next == 0 { 0 } else { breaks[next - 1] };
-                segment = Some(start..breaks.get(next).copied().unwrap_or(text.len()));
+            // Adjacent visual glyphs can move in either logical direction.
+            let soft = byte != b' '
+                && previous.replace(index).is_some_and(|prev: usize| {
+                    flags[prev.min(index) + 1..=prev.max(index)].contains(&2)
+                });
+            if boundary.run_ix == 0 && boundary.glyph_ix == 0 {
+                continue;
             }
-            let next_x = glyphs.peek().map_or(self.width, |(_, _, x)| *x);
-            if next_x - last_boundary_x > wrap_width && boundary > last_boundary {
-                if max_lines.is_some_and(|limit| boundaries.len() >= limit.saturating_sub(1)) {
-                    break;
-                }
-                if let Some(candidate) = last_candidate
-                    .take()
-                    .filter(|candidate| *candidate > last_boundary)
-                {
-                    last_boundary = candidate;
-                    last_boundary_x = last_candidate_x;
-                } else {
-                    last_boundary = boundary;
-                    last_boundary_x = x;
-                }
-                boundaries.push(last_boundary);
+            if next != Some(boundary) {
+                sources.push((steps.len(), boundary));
             }
+            next = Some(WrapBoundary {
+                glyph_ix: boundary.glyph_ix + 1,
+                ..boundary
+            });
+            let end = clusters.peek().map_or(layout.width, |(_, g)| g.position.x);
+            steps.push(WrapStep { end, soft });
         }
-        boundaries
+        let ordered = steps.iter().map(|step| step.end).is_sorted();
+        Self {
+            steps,
+            sources,
+            ordered,
+        }
     }
 }
 
@@ -232,15 +287,15 @@ mod wrap_tests {
     use super::*;
     use crate::{FontId, GlyphId, ShapedGlyph};
 
-    #[test]
-    fn shaped_wrap_does_not_split_a_glyph_cluster() {
-        let layout = LineLayout {
-            width: px(30.),
-            len: 3,
+    fn line(len: usize, glyphs: &[(usize, f32)]) -> LineLayout {
+        LineLayout {
+            width: px(len as f32 * 10.),
+            len,
             runs: vec![ShapedRun {
                 font_id: FontId(0),
-                glyphs: [(0, 0.), (1, 10.), (1, 14.), (2, 20.)]
-                    .into_iter()
+                glyphs: glyphs
+                    .iter()
+                    .copied()
                     .map(|(index, x)| ShapedGlyph {
                         id: GlyphId(0),
                         index,
@@ -253,8 +308,30 @@ mod wrap_tests {
                     .collect(),
             }],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rewrap_preserves_visual_order_with_nonmonotonic_advances() {
+        let layout = line(5, &[(0, 0.), (1, 10.), (2, 25.), (3, 12.), (4, 39.)]);
+        let mut plan = None;
+        let mut wrap = |width, limit| {
+            layout
+                .compute_wrap_boundaries("abcde", px(width), limit, &mut plan)
+                .iter()
+                .map(|b| b.glyph_ix)
+                .collect::<Vec<_>>()
         };
-        let boundaries = layout.compute_wrap_boundaries("abc", px(17.), None);
+        assert_eq!(wrap(18., None), [1, 3, 4]);
+        assert_eq!(wrap(32., Some(2)), [3]);
+        assert_eq!(wrap(32., None), [3, 4]);
+        assert!(wrap(18., Some(1)).is_empty());
+    }
+
+    #[test]
+    fn shaped_wrap_does_not_split_a_glyph_cluster() {
+        let layout = line(3, &[(0, 0.), (1, 10.), (1, 14.), (2, 20.)]);
+        let boundaries = layout.compute_wrap_boundaries("abc", px(17.), None, &mut None);
         assert_eq!(
             boundaries[0],
             WrapBoundary {

@@ -3,7 +3,7 @@ use crate::{
     record_text_layout_cache_metrics,
 };
 use collections::FxHashMap;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 use std::{
     cell::{Cell, RefCell},
@@ -12,12 +12,12 @@ use std::{
     ops::Range,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
-        Arc, LazyLock,
+        Arc, LazyLock, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use super::key::{AsCacheKeyRef, CacheKey, CacheKeyRef};
+use super::key::{AsCacheKeyRef, CacheKey, CacheKeyRef, text_hash};
 use super::{FontRun, LineLayout};
 
 pub(crate) struct LineLayoutCache {
@@ -43,129 +43,60 @@ struct LineLayoutFlightKey {
     cache_key: Arc<CacheKey>,
 }
 
+type LineLayoutFlight = Arc<OnceLock<Arc<LineLayout>>>;
+
 #[derive(Default)]
 struct LineLayoutSingleflight {
-    flights: Mutex<FxHashMap<LineLayoutFlightKey, Arc<LineLayoutFlight>>>,
-}
-
-struct LineLayoutFlight {
-    state: Mutex<LineLayoutFlightState>,
-    ready: Condvar,
-    #[cfg(test)]
-    followers: std::sync::atomic::AtomicUsize,
-}
-
-impl Default for LineLayoutFlight {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(LineLayoutFlightState::Pending),
-            ready: Condvar::new(),
-            #[cfg(test)]
-            followers: std::sync::atomic::AtomicUsize::new(0),
-        }
-    }
-}
-
-enum LineLayoutFlightState {
-    Pending,
-    Ready(Arc<LineLayout>),
-    Cancelled,
+    flights: Mutex<FxHashMap<LineLayoutFlightKey, LineLayoutFlight>>,
 }
 
 impl LineLayoutSingleflight {
-    fn shape<F>(
+    fn shape(
         &self,
         platform_identity: usize,
         font_generation: u64,
         cache_key: Arc<CacheKey>,
-        shape: F,
-    ) -> Arc<LineLayout>
-    where
-        F: FnOnce() -> LineLayout,
-    {
-        let flight_key = LineLayoutFlightKey {
+        shape: impl FnOnce() -> LineLayout,
+    ) -> Arc<LineLayout> {
+        let key = LineLayoutFlightKey {
             platform_identity,
             font_generation,
             cache_key,
         };
-        let mut shape = Some(shape);
+        let (flight, follower) = {
+            let mut flights = self.flights.lock();
+            let entry = flights.entry(key.clone()).or_default();
+            let follower = Arc::strong_count(entry) > 1;
+            (Arc::clone(entry), follower)
+        };
 
-        loop {
-            let (flight, is_leader) = {
-                let mut flights = self.flights.lock();
-                if let Some(flight) = flights.get(&flight_key) {
-                    (flight.clone(), false)
-                } else {
-                    let flight = Arc::new(LineLayoutFlight::default());
-                    flights.insert(flight_key.clone(), flight.clone());
-                    (flight, true)
-                }
-            };
-
-            if is_leader {
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    (shape
-                        .take()
-                        .expect("line layout singleflight leader missing shaper"))(
-                    )
-                }));
-
-                match result {
-                    Ok(layout) => {
-                        let layout = Arc::new(layout);
-                        {
-                            let mut state = flight.state.lock();
-                            *state = LineLayoutFlightState::Ready(layout.clone());
-                            flight.ready.notify_all();
-                        }
-                        self.remove_if_current(&flight_key, &flight);
-                        return layout;
-                    }
-                    Err(payload) => {
-                        {
-                            let mut state = flight.state.lock();
-                            *state = LineLayoutFlightState::Cancelled;
-                            flight.ready.notify_all();
-                        }
-                        self.remove_if_current(&flight_key, &flight);
-                        resume_unwind(payload);
-                    }
-                }
-            }
-
-            #[cfg(test)]
-            flight
-                .followers
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-
-            let mut state = flight.state.lock();
-            loop {
-                if let LineLayoutFlightState::Ready(layout) = &*state {
-                    return layout.clone();
-                }
-                if matches!(&*state, LineLayoutFlightState::Cancelled) {
-                    break;
-                }
-                let _work = crate::window::element_work::begin_named(
+        // OnceLock lets one waiting caller retry with its own shaper if the
+        // initializer unwinds. Never hold the registry lock during shaping.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut wait = follower.then(|| {
+                crate::window::element_work::begin_named(
                     "text_singleflight_wait",
                     crate::window::element_work::ElementWorkPhase::Layout,
-                );
-                flight.ready.wait(&mut state);
-            }
-            drop(state);
-            // The leader panicked. Its flight has been removed and this caller still owns its
-            // unused shaping closure, so retry registration and allow one follower to take over.
-        }
-    }
+                )
+            });
+            flight
+                .get_or_init(|| {
+                    drop(wait.take());
+                    Arc::new(shape())
+                })
+                .clone()
+        }));
 
-    fn remove_if_current(&self, key: &LineLayoutFlightKey, flight: &Arc<LineLayoutFlight>) {
-        let mut flights = self.flights.lock();
-        if flights
-            .get(key)
-            .is_some_and(|current| Arc::ptr_eq(current, flight))
+        // All strong references are acquired and released under this lock.
+        // Remove the registry's reference together with the last caller's.
         {
-            flights.remove(key);
+            let mut flights = self.flights.lock();
+            if Arc::strong_count(&flight) == 2 {
+                flights.remove(&key);
+            }
+            drop(flight);
         }
+        result.unwrap_or_else(|panic| resume_unwind(panic))
     }
 
     #[cfg(test)]
@@ -183,8 +114,7 @@ impl LineLayoutSingleflight {
         self.flights
             .lock()
             .get(&key)
-            .map(|flight| flight.followers.load(std::sync::atomic::Ordering::Acquire))
-            .unwrap_or_default()
+            .map_or(0, |flight| Arc::strong_count(flight) - 2)
     }
 }
 
@@ -195,9 +125,9 @@ fn platform_text_system_identity(platform: &Arc<dyn PlatformTextSystem>) -> usiz
 mod access_log;
 use access_log::AccessLog;
 
-struct LayoutStore<V> {
+struct LayoutStore<V, M = ()> {
     keys: FxHashMap<Arc<CacheKey>, usize>,
-    slots: Vec<Option<LayoutEntry<V>>>,
+    slots: Vec<Option<LayoutEntry<V, M>>>,
     free: Vec<usize>,
     previous: AccessLog,
     current: AccessLog,
@@ -216,12 +146,13 @@ struct PreparedTextAccesses {
     retired: Vec<usize>,
 }
 
-struct LayoutEntry<V> {
+struct LayoutEntry<V, M> {
     layout: Arc<V>,
+    metadata: M,
     last_used: u64,
 }
 
-impl<V> Default for LayoutStore<V> {
+impl<V, M> Default for LayoutStore<V, M> {
     fn default() -> Self {
         Self {
             keys: FxHashMap::default(),
@@ -237,13 +168,13 @@ impl<V> Default for LayoutStore<V> {
     }
 }
 
-impl<V> LayoutStore<V> {
+impl<V, M: Default> LayoutStore<V, M> {
     #[cfg(test)]
     fn lookup(&mut self, key: &dyn AsCacheKeyRef, epoch: u64) -> Option<(Arc<V>, bool)> {
-        self.lookup_recorded(key, epoch, false)
+        self.lookup_recorded(key, epoch, false).map(|(layout, reused, _)| (layout, reused))
     }
 
-    fn lookup_recorded(&mut self, key: &dyn AsCacheKeyRef, epoch: u64, row_access: bool) -> Option<(Arc<V>, bool)> {
+    fn lookup_recorded(&mut self, key: &dyn AsCacheKeyRef, epoch: u64, row_access: bool) -> Option<(Arc<V>, bool, usize)> {
         let id = *self.keys.get(key)?;
         let entry = self.slots[id].as_mut().expect("live text layout slot");
         let reused = entry.last_used != epoch;
@@ -254,35 +185,24 @@ impl<V> LayoutStore<V> {
         // Rows can retire independently. Record repeated accesses inside
         // a row even if another owner already used the same immutable slot.
         if reused || row_access { self.current.push(id); }
-        Some((Arc::clone(&entry.layout), reused))
+        Some((Arc::clone(&entry.layout), reused, id))
     }
 
-    fn insert(&mut self, key: Arc<CacheKey>, layout: Arc<V>, epoch: u64) {
-        let entry = LayoutEntry { layout, last_used: epoch };
-        let id = if let Some(&id) = self.keys.get(&key) {
-            if self.slots[id].as_ref().expect("live text layout slot").last_used != epoch {
-                self.used_count += 1;
-            }
-            self.slots[id] = Some(entry);
-            id
-        } else {
-            let id = if let Some(id) = self.free.pop() {
-                debug_assert!(self.slots[id].is_none());
-                self.slots[id] = Some(entry);
-                id
-            } else {
-                let id = self.slots.len();
-                self.slots.push(Some(entry));
-                id
-            };
+    fn insert(&mut self, key: Arc<CacheKey>, layout: Arc<V>, epoch: u64) -> usize {
+        let id = *self.keys.entry(key).or_insert_with_key(|key| {
+            let id = self.free.pop().unwrap_or_else(|| {
+                self.slots.push(None);
+                self.slots.len() - 1
+            });
             if let Some(keys) = self.boundary_keys.as_mut() {
-                keys.insert(id, Arc::clone(&key));
+                keys.insert(id, Arc::clone(key));
             }
-            self.keys.insert(key, id);
-            self.used_count += 1;
             id
-        };
+        });
+        let previous = self.slots[id].replace(LayoutEntry { layout, metadata: M::default(), last_used: epoch });
+        self.used_count += usize::from(previous.is_none_or(|entry| entry.last_used != epoch));
         self.current.push(id);
+        id
     }
 
     fn replay(&mut self, range: Range<usize>, epoch: u64) -> usize {
@@ -571,7 +491,8 @@ impl<V> LayoutStore<V> {
 
 struct FrameCache {
     epoch: u64,
-    lines: LayoutStore<LineLayout>,
+    // A width-independent wrap plan retires with its shaped slot.
+    lines: LayoutStore<LineLayout, Option<Box<super::line::WrapPlan>>>,
     wrapped_lines: LayoutStore<WrappedLineLayout>,
     prepared_boundary: Option<(PreparedTextAccesses, PreparedTextAccesses)>,
 }
@@ -1107,8 +1028,10 @@ impl LineLayoutCache {
         SharedString: From<Text>,
     {
         let font_generation = self.clear_if_font_generation_changed();
+        let text_hash = text_hash(text.as_ref());
         let key = &CacheKeyRef {
             text: text.as_ref(),
+            text_hash,
             font_size,
             runs,
             wrap_width,
@@ -1118,7 +1041,7 @@ impl LineLayoutCache {
 
         let mut frame = self.frame.borrow_mut();
         let epoch = frame.epoch;
-        if let Some((layout, reused)) = frame.wrapped_lines.lookup_recorded(key, epoch, self.row_access_depth.get() != 0) {
+        if let Some((layout, reused, _)) = frame.wrapped_lines.lookup_recorded(key, epoch, self.row_access_depth.get() != 0) {
             if reused { self.frame_metrics.reuse(); } else { self.frame_metrics.hit(); }
             drop(frame);
             if self.font_generation.load(Ordering::Acquire) == font_generation {
@@ -1129,9 +1052,11 @@ impl LineLayoutCache {
         self.frame_metrics.miss();
         drop(frame);
         let text = SharedString::from(text);
-        let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None);
+        let (unwrapped_layout, slot) = self.line_slot::<&SharedString>(&text, text_hash, font_size, runs, None);
+        let mut frame = self.frame.borrow_mut();
         let wrap_boundaries = if let Some(wrap_width) = wrap_width {
-            unwrapped_layout.compute_wrap_boundaries(text.as_ref(), wrap_width, max_lines)
+            let entry = frame.lines.slots[slot].as_mut().expect("shaped line slot");
+            unwrapped_layout.compute_wrap_boundaries(&text, wrap_width, max_lines, &mut entry.metadata)
         } else {
             SmallVec::new()
         };
@@ -1142,6 +1067,7 @@ impl LineLayoutCache {
         });
         let key = Arc::new(CacheKey {
             text,
+            text_hash,
             font_size,
             runs: SmallVec::from(runs),
             wrap_width,
@@ -1149,13 +1075,6 @@ impl LineLayoutCache {
             force_width: None,
         });
 
-        if self.font_generation.load(Ordering::Acquire) != font_generation {
-            return self.layout_wrapped_line::<&SharedString>(
-                &key.text, font_size, runs, wrap_width, max_lines,
-            );
-        }
-
-        let mut frame = self.frame.borrow_mut();
         if self.font_generation.load(Ordering::Acquire) != font_generation {
             drop(frame);
             return self.layout_wrapped_line::<&SharedString>(
@@ -1179,9 +1098,26 @@ impl LineLayoutCache {
         Text: AsRef<str>,
         SharedString: From<Text>,
     {
+        let text_hash = text_hash(text.as_ref());
+        self.line_slot(text, text_hash, font_size, runs, force_width).0
+    }
+
+    fn line_slot<Text>(
+        &self,
+        text: Text,
+        text_hash: u64,
+        font_size: Pixels,
+        runs: &[FontRun],
+        force_width: Option<Pixels>,
+    ) -> (Arc<LineLayout>, usize)
+    where
+        Text: AsRef<str>,
+        SharedString: From<Text>,
+    {
         let font_generation = self.clear_if_font_generation_changed();
         let key = &CacheKeyRef {
             text: text.as_ref(),
+            text_hash,
             font_size,
             runs,
             wrap_width: None,
@@ -1191,13 +1127,13 @@ impl LineLayoutCache {
 
         let mut frame = self.frame.borrow_mut();
         let epoch = frame.epoch;
-        if let Some((layout, reused)) = frame.lines.lookup_recorded(key, epoch, self.row_access_depth.get() != 0) {
+        if let Some((layout, reused, slot)) = frame.lines.lookup_recorded(key, epoch, self.row_access_depth.get() != 0) {
             if reused { self.frame_metrics.reuse(); } else { self.frame_metrics.hit(); }
             drop(frame);
             if self.font_generation.load(Ordering::Acquire) == font_generation {
-                return layout;
+                return (layout, slot);
             }
-            return self.layout_line(text, font_size, runs, force_width);
+            return self.line_slot(text, text_hash, font_size, runs, force_width);
         }
 
         let recent_entry = if force_width.is_none() && text.as_ref().len() <= MAX_RECENT_TEXT_BYTES {
@@ -1209,19 +1145,20 @@ impl LineLayoutCache {
         } else { None };
         if let Some((key, entry)) = recent_entry {
             let layout = entry.clone();
-            frame.lines.insert(key, entry, epoch);
+            let slot = frame.lines.insert(key, entry, epoch);
             self.frame_metrics.reuse();
             drop(frame);
             if self.font_generation.load(Ordering::Acquire) == font_generation {
-                return layout;
+                return (layout, slot);
             }
-            return self.layout_line(text, font_size, runs, force_width);
+            return self.line_slot(text, text_hash, font_size, runs, force_width);
         }
         self.frame_metrics.miss();
         drop(frame);
         let text = SharedString::from(text);
         let key = Arc::new(CacheKey {
             text: text.clone(),
+            text_hash,
             font_size,
             runs: SmallVec::from(runs),
             wrap_width: None,
@@ -1245,18 +1182,14 @@ impl LineLayoutCache {
                 layout
             });
 
-        if self.font_generation.load(Ordering::Acquire) != font_generation {
-            return self.layout_line::<&SharedString>(&text, font_size, runs, force_width);
-        }
-
         let mut frame = self.frame.borrow_mut();
         if self.font_generation.load(Ordering::Acquire) != font_generation {
             drop(frame);
-            return self.layout_line::<&SharedString>(&text, font_size, runs, force_width);
+            return self.line_slot::<&SharedString>(&text, text_hash, font_size, runs, force_width);
         }
         let epoch = frame.epoch;
-        frame.lines.insert(key, layout.clone(), epoch);
-        layout
+        let slot = frame.lines.insert(key, layout.clone(), epoch);
+        (layout, slot)
     }
 }
 
@@ -1365,70 +1298,70 @@ mod tests {
         point, px,
     };
 
-    #[test]
-    fn line_layout_singleflight_deduplicates_concurrent_shape() {
-        let singleflight = Arc::new(LineLayoutSingleflight::default());
-        let key = Arc::new(CacheKey {
-            text: "shared".into(),
+    fn test_key(text: impl Into<SharedString>, runs: SmallVec<[FontRun; 1]>) -> Arc<CacheKey> {
+        let text = text.into();
+        Arc::new(CacheKey {
+            text_hash: text_hash(&text),
+            text,
             font_size: px(14.),
-            runs: SmallVec::from([FontRun {
-                len: 6,
-                font_id: FontId(1),
-            }]),
+            runs,
             wrap_width: None,
             max_lines: None,
             force_width: None,
+        })
+    }
+
+    #[test]
+    fn line_layout_singleflight_deduplicates_concurrent_shape() {
+        check_concurrent_shape(false);
+    }
+
+    #[test]
+    fn waiting_caller_retries_when_the_shaper_panics() {
+        check_concurrent_shape(true);
+    }
+
+    fn check_concurrent_shape(panic_first: bool) {
+        let singleflight = LineLayoutSingleflight::default();
+        let key = test_key("shared", SmallVec::from([FontRun {
+            len: 6,
+            font_id: FontId(1),
+        }]));
+        let started = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                singleflight.shape(7, 0, key.clone(), || {
+                    started.wait();
+                    while singleflight.follower_count(7, 0, &key) == 0 {
+                        std::thread::yield_now();
+                    }
+                    assert!(!panic_first, "shape failed");
+                    LineLayout { width: px(42.), ..Default::default() }
+                })
+            });
+            started.wait();
+            let second = singleflight.shape(7, 0, key.clone(), || {
+                assert!(panic_first, "follower must reuse the in-flight shaped layout");
+                LineLayout { width: px(24.), ..Default::default() }
+            });
+            if panic_first {
+                assert!(leader.join().is_err());
+                assert_eq!(second.width, px(24.));
+            } else {
+                assert!(Arc::ptr_eq(&leader.join().unwrap(), &second));
+                assert_eq!(second.width, px(42.));
+            }
         });
-        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
-        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-
-        let leader_singleflight = singleflight.clone();
-        let leader_key = key.clone();
-        let leader = std::thread::spawn(move || {
-            leader_singleflight.shape(7, 0, leader_key, || {
-                started_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                let mut layout = LineLayout::default();
-                layout.width = px(42.);
-                layout
-            })
-        });
-
-        started_rx.recv().unwrap();
-        let follower_singleflight = singleflight.clone();
-        let follower_key = key.clone();
-        let follower = std::thread::spawn(move || {
-            follower_singleflight.shape(7, 0, follower_key, || {
-                panic!("follower must reuse the in-flight shaped layout")
-            })
-        });
-
-        while singleflight.follower_count(7, 0, &key) == 0 {
-            std::thread::yield_now();
-        }
-        release_tx.send(()).unwrap();
-
-        let first = leader.join().unwrap();
-        let second = follower.join().unwrap();
-        assert!(Arc::ptr_eq(&first, &second));
-        assert_eq!(first.width, px(42.));
         assert!(singleflight.flights.lock().is_empty());
     }
 
     #[test]
     fn line_layout_singleflight_cleans_up_after_panicking_leader() {
         let singleflight = LineLayoutSingleflight::default();
-        let key = Arc::new(CacheKey {
-            text: "panic".into(),
-            font_size: px(14.),
-            runs: SmallVec::from([FontRun {
+        let key = test_key("panic", SmallVec::from([FontRun {
                 len: 5,
                 font_id: FontId(1),
-            }]),
-            wrap_width: None,
-            max_lines: None,
-            force_width: None,
-        });
+            }]));
 
         let result = catch_unwind(AssertUnwindSafe(|| {
             singleflight.shape(9, 0, key.clone(), || panic!("shape failed"))
@@ -1601,12 +1534,7 @@ mod tests {
         assert!(weak.upgrade().is_none());
         let mut recent = cache.recent_shapes.lock();
         for i in 0..3 {
-            let key = Arc::new(CacheKey {
-                text: format!("shape {i}").into(),
-                font_size: px(14.),
-                runs: SmallVec::new(),
-                wrap_width: None, max_lines: None, force_width: None,
-            });
+            let key = test_key(format!("shape {i}"), SmallVec::new());
             recent.insert(key, Arc::new(LineLayout::default()), RECENT_SHAPE_UNITS);
         }
         assert_eq!(recent.current.len(), 1);
@@ -1653,10 +1581,7 @@ mod tests {
     #[test]
     fn boundary_text_retirement_preserves_external_owners_and_reuses_free_slots() {
         use crate::window::RecordSplicePlan;
-        let key = |text: &'static str| Arc::new(CacheKey {
-            text: SharedString::from(text), font_size: px(14.), runs: SmallVec::new(),
-            wrap_width: None, max_lines: None, force_width: None,
-        });
+        let key = |text: &'static str| test_key(text, SmallVec::new());
         let mut store = LayoutStore::<LineLayout>::default();
         let a = key("shared");
         let b = key("unshared");
@@ -1695,10 +1620,7 @@ mod tests {
     fn boundary_text_count_delta_adopts_duplicate_replacement_ids() {
         use crate::window::RecordSplicePlan;
         let mut store = LayoutStore::<LineLayout>::default();
-        let key = |text: &'static str| Arc::new(CacheKey {
-            text: SharedString::from(text), font_size: px(14.), runs: SmallVec::new(),
-            wrap_width: None, max_lines: None, force_width: None,
-        });
+        let key = |text: &'static str| test_key(text, SmallVec::new());
         let a = key("old");
         let b = key("new");
         store.insert(a.clone(), Arc::new(LineLayout::default()), 1);
@@ -1847,10 +1769,7 @@ mod tests {
     fn boundary_text_pages_share_physical_slot_ids_across_successive_edits() {
         use crate::window::RecordSplicePlan;
         let mut store = LayoutStore::<LineLayout>::default();
-        let key = Arc::new(CacheKey {
-            text: SharedString::from("shared"), font_size: px(14.), runs: SmallVec::new(),
-            wrap_width: None, max_lines: None, force_width: None,
-        });
+        let key = test_key("shared", SmallVec::new());
         store.insert(key.clone(), Arc::new(LineLayout::default()), 1);
         for _ in 1..768 {
             store.lookup_recorded(key.as_ref(), 1, true).unwrap();
@@ -1872,10 +1791,7 @@ mod tests {
     fn row_scoped_text_hits_keep_independent_access_records() {
         use crate::window::RecordSplicePlan;
         let mut store = LayoutStore::<LineLayout>::default();
-        let key = Arc::new(CacheKey {
-            text: SharedString::from("shared"), font_size: px(14.), runs: SmallVec::new(),
-            wrap_width: None, max_lines: None, force_width: None,
-        });
+        let key = test_key("shared", SmallVec::new());
         store.insert(key.clone(), Arc::new(LineLayout::default()), 1);
         let id = store.current[0];
         assert!(!store.lookup_recorded(key.as_ref(), 1, false).unwrap().1);
@@ -1897,10 +1813,7 @@ mod tests {
     #[test]
     fn cancelled_boundary_text_accesses_can_be_recorded_again() {
         let mut store = LayoutStore::<LineLayout>::default();
-        let key = Arc::new(CacheKey {
-            text: SharedString::from("a"), font_size: px(14.), runs: SmallVec::new(),
-            wrap_width: None, max_lines: None, force_width: None,
-        });
+        let key = test_key("a", SmallVec::new());
         store.insert(key.clone(), Arc::new(LineLayout::default()), 1);
         store.finish(1, |_, _| {});
         let id = store.previous[0];
@@ -1918,10 +1831,7 @@ mod tests {
     fn text_access_splice_preserves_slots_duplicates_and_retained_liveness() {
         use crate::window::RecordSplicePlan;
         let mut store = LayoutStore::<LineLayout>::default();
-        let key = |text: &'static str| Arc::new(CacheKey {
-            text: SharedString::from(text), font_size: px(14.), runs: SmallVec::new(),
-            wrap_width: None, max_lines: None, force_width: None,
-        });
+        let key = |text: &'static str| test_key(text, SmallVec::new());
         let a = key("a");
         let b = key("b");
         let c = key("c");
@@ -1965,14 +1875,7 @@ mod tests {
     #[test]
     fn layout_store_retires_unused_slots_without_aliasing_replay_indices() {
         let mut store = LayoutStore::<LineLayout>::default();
-        let key = |text: &'static str| Arc::new(CacheKey {
-            text: SharedString::from(text),
-            font_size: px(14.),
-            runs: SmallVec::new(),
-            wrap_width: None,
-            max_lines: None,
-            force_width: None,
-        });
+        let key = |text: &'static str| test_key(text, SmallVec::new());
         let a = key("a");
         let b = key("b");
         let c = key("c");
@@ -2012,12 +1915,7 @@ mod tests {
     #[test]
     fn compacted_text_slots_rebase_both_access_logs_and_lookup_identity() {
         let mut store = LayoutStore::<LineLayout>::default();
-        let keys: Vec<_> = (0..128).map(|i| Arc::new(CacheKey {
-            text: format!("line {i}").into(),
-            font_size: px(14.),
-            runs: SmallVec::new(),
-            wrap_width: None, max_lines: None, force_width: None,
-        })).collect();
+        let keys: Vec<_> = (0..128).map(|i| test_key(format!("line {i}"), SmallVec::new())).collect();
         for key in &keys {
             store.insert(key.clone(), Arc::new(LineLayout::default()), 1);
         }

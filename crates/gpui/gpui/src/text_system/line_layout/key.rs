@@ -1,4 +1,5 @@
 use crate::{FontId, Pixels, SharedString};
+use itertools::Itertools as _;
 use smallvec::SmallVec;
 use std::{
     borrow::Borrow,
@@ -15,6 +16,14 @@ pub struct FontRun {
     pub font_id: FontId,
 }
 
+// Reuse this hash across the wrapped lookup, unwrapped lookup and insertions.
+// Cache hits always verify the full UTF-8 string, including on hash collisions.
+pub(super) fn text_hash(text: &str) -> u64 {
+    let mut state = collections::FxHasher::default();
+    text.hash(&mut state);
+    state.finish()
+}
+
 pub(super) trait AsCacheKeyRef {
     fn as_cache_key_ref(&self) -> CacheKeyRef<'_>;
 }
@@ -22,6 +31,7 @@ pub(super) trait AsCacheKeyRef {
 #[derive(Clone, Debug, Eq)]
 pub(super) struct CacheKey {
     pub(super) text: SharedString,
+    pub(super) text_hash: u64,
     pub(super) font_size: Pixels,
     pub(super) runs: SmallVec<[FontRun; 1]>,
     pub(super) wrap_width: Option<Pixels>,
@@ -32,6 +42,7 @@ pub(super) struct CacheKey {
 #[derive(Copy, Clone)]
 pub(super) struct CacheKeyRef<'a> {
     pub(super) text: &'a str,
+    pub(super) text_hash: u64,
     pub(super) font_size: Pixels,
     pub(super) runs: &'a [FontRun],
     pub(super) wrap_width: Option<Pixels>,
@@ -39,63 +50,28 @@ pub(super) struct CacheKeyRef<'a> {
     pub(super) force_width: Option<Pixels>,
 }
 
-/// Iterates the shaping identity of a font-run slice without allocating.
-///
-/// Decoration changes are intentionally not part of shaping. Treat adjacent runs using the same
-/// resolved font as one canonical run when hashing and comparing layout-cache keys. Zero-length
-/// runs are ignored as well. Normal WindowTextSystem callers already emit this canonical form;
-/// doing the same in the cache key keeps direct/internal callers safe without another allocation.
-#[derive(Clone)]
-struct CanonicalFontRuns<'a> {
-    runs: &'a [FontRun],
-    index: usize,
-}
-
-impl<'a> CanonicalFontRuns<'a> {
-    fn new(runs: &'a [FontRun]) -> Self {
-        Self { runs, index: 0 }
-    }
-}
-
-impl Iterator for CanonicalFontRuns<'_> {
-    type Item = FontRun;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.index < self.runs.len() && self.runs[self.index].len == 0 {
-            self.index += 1;
-        }
-        let first = *self.runs.get(self.index)?;
-        self.index += 1;
-
-        let mut len = first.len;
-        while self.index < self.runs.len() {
-            let run = self.runs[self.index];
-            if run.len == 0 {
-                self.index += 1;
-                continue;
+// Decoration boundaries and empty runs do not change the glyph geometry.
+fn canonical_runs(runs: &[FontRun]) -> impl Iterator<Item = FontRun> + '_ {
+    runs.iter()
+        .copied()
+        .filter(|run| run.len != 0)
+        .coalesce(|mut a, b| {
+            if a.font_id != b.font_id {
+                return Err((a, b));
             }
-            if run.font_id != first.font_id {
-                break;
-            }
-            len = len.saturating_add(run.len);
-            self.index += 1;
-        }
-
-        Some(FontRun {
-            len,
-            font_id: first.font_id,
+            a.len = a.len.saturating_add(b.len);
+            Ok(a)
         })
-    }
 }
 
 impl PartialEq for CacheKeyRef<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.text == other.text
-            && self.font_size == other.font_size
+        self.font_size == other.font_size
             && self.wrap_width == other.wrap_width
             && self.max_lines == other.max_lines
             && self.force_width == other.force_width
-            && CanonicalFontRuns::new(self.runs).eq(CanonicalFontRuns::new(other.runs))
+            && (std::ptr::eq(self.text, other.text) || self.text == other.text)
+            && canonical_runs(self.runs).eq(canonical_runs(other.runs))
     }
 }
 
@@ -103,12 +79,12 @@ impl Eq for CacheKeyRef<'_> {}
 
 impl Hash for CacheKeyRef<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.text.hash(state);
+        self.text_hash.hash(state);
         self.font_size.hash(state);
         self.wrap_width.hash(state);
         self.max_lines.hash(state);
         self.force_width.hash(state);
-        for run in CanonicalFontRuns::new(self.runs) {
+        for run in canonical_runs(self.runs) {
             run.hash(state);
         }
     }
@@ -132,6 +108,7 @@ impl AsCacheKeyRef for CacheKey {
     fn as_cache_key_ref(&self) -> CacheKeyRef<'_> {
         CacheKeyRef {
             text: &self.text,
+            text_hash: self.text_hash,
             font_size: self.font_size,
             runs: self.runs.as_slice(),
             wrap_width: self.wrap_width,
@@ -195,6 +172,7 @@ mod tests {
         }];
         let split_key = CacheKeyRef {
             text: "hello",
+            text_hash: text_hash("hello"),
             font_size: px(14.0),
             runs: &split,
             wrap_width: None,
@@ -228,6 +206,7 @@ mod tests {
         }];
         let first_key = CacheKeyRef {
             text: "hello",
+            text_hash: text_hash("hello"),
             font_size: px(14.0),
             runs: &first,
             wrap_width: None,
@@ -264,6 +243,7 @@ mod tests {
         }];
         let split_key = CacheKeyRef {
             text: "hello",
+            text_hash: text_hash("hello"),
             font_size: px(14.0),
             runs: &split,
             wrap_width: Some(px(100.0)),

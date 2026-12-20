@@ -100,88 +100,64 @@ impl WrappedLineLayout {
 
     fn _index_for_position(
         &self,
-        mut position: Point<Pixels>,
+        position: Point<Pixels>,
         line_height: Pixels,
         closest: bool,
     ) -> Result<usize, usize> {
-        let wrapped_line_ix = (position.y / line_height) as usize;
-
-        let wrapped_line_start_index;
-        let wrapped_line_start_x;
-        if wrapped_line_ix > 0 {
-            let Some(line_start_boundary) = self.wrap_boundaries.get(wrapped_line_ix - 1) else {
-                return Err(0);
-            };
-            let run = &self.unwrapped_layout.runs[line_start_boundary.run_ix];
-            let glyph = &run.glyphs[line_start_boundary.glyph_ix];
-            wrapped_line_start_index = glyph.index;
-            wrapped_line_start_x = glyph.position.x;
-        } else {
-            wrapped_line_start_index = 0;
-            wrapped_line_start_x = Pixels::ZERO;
-        };
-
-        let wrapped_line_end_index;
-        let wrapped_line_end_x;
-        if wrapped_line_ix < self.wrap_boundaries.len() {
-            let next_wrap_boundary_ix = wrapped_line_ix;
-            let next_wrap_boundary = self.wrap_boundaries[next_wrap_boundary_ix];
-            let run = &self.unwrapped_layout.runs[next_wrap_boundary.run_ix];
-            let glyph = &run.glyphs[next_wrap_boundary.glyph_ix];
-            wrapped_line_end_index = glyph.index;
-            wrapped_line_end_x = glyph.position.x;
-        } else {
-            wrapped_line_end_index = self.unwrapped_layout.len;
-            wrapped_line_end_x = self.unwrapped_layout.width;
-        };
-
-        let mut position_in_unwrapped_line = position;
-        position_in_unwrapped_line.x += wrapped_line_start_x;
-        if position_in_unwrapped_line.x < wrapped_line_start_x {
-            Err(wrapped_line_start_index)
-        } else if position_in_unwrapped_line.x >= wrapped_line_end_x {
-            Err(wrapped_line_end_index)
+        let row = (position.y / line_height) as usize;
+        if row > self.wrap_boundaries.len() {
+            return Err(0);
+        }
+        let (start, left) = row
+            .checked_sub(1)
+            .map_or((0, Pixels::ZERO), |i| self.row_end(i));
+        let (end, right) = self.row_end(row);
+        let x = position.x + left;
+        if x < left {
+            Err(start)
+        } else if x >= right {
+            Err(end)
         } else if closest {
-            Ok(self
-                .unwrapped_layout
-                .closest_index_for_x(position_in_unwrapped_line.x))
+            Ok(self.unwrapped_layout.closest_index_for_x(x))
         } else {
-            // A trailing zero-width wrap-boundary glyph can sit a few ulps past the shaped line
-            // width. In that sliver index_for_x legitimately returns None; treat it as the wrapped
-            // row end instead of panicking during hit testing.
-            self.unwrapped_layout
-                .index_for_x(position_in_unwrapped_line.x)
-                .ok_or(wrapped_line_end_index)
+            // A zero-width boundary glyph can sit a few ulps past the line width.
+            self.unwrapped_layout.index_for_x(x).ok_or(end)
+        }
+    }
+
+    fn row_end(&self, row: usize) -> (usize, Pixels) {
+        if let Some(boundary) = self.wrap_boundaries.get(row) {
+            let glyph = &self.runs()[boundary.run_ix].glyphs[boundary.glyph_ix];
+            (glyph.index, glyph.position.x)
+        } else {
+            (self.len(), self.unwrapped_layout.width)
         }
     }
 
     /// Returns the pixel position for the given byte index.
     pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
-        let mut line_start_ix = 0;
-        let line_end_indices = self
-            .wrap_boundaries
-            .iter()
-            .map(|wrap_boundary| {
-                let run = &self.unwrapped_layout.runs[wrap_boundary.run_ix];
-                let glyph = &run.glyphs[wrap_boundary.glyph_ix];
-                glyph.index
-            })
-            .chain([self.len()])
-            .enumerate();
-        for (ix, line_end_ix) in line_end_indices {
-            let line_y = ix as f32 * line_height;
-            if index < line_start_ix {
-                break;
-            } else if index > line_end_ix {
-                line_start_ix = line_end_ix;
+        let mut start = 0;
+        for row in 0..=self.wrap_boundaries.len() {
+            let (end, _) = self.row_end(row);
+            if index > end {
+                start = end;
                 continue;
-            } else {
-                let line_start_x = self.unwrapped_layout.x_for_index(line_start_ix);
-                let x = self.unwrapped_layout.x_for_index(index) - line_start_x;
-                return Some(point(x, line_y));
             }
-        }
 
+            // Visual order can differ from byte order. The first glyph at or
+            // beyond index must also be at or beyond start, so scan only once.
+            let mut glyphs = self.runs().iter().flat_map(|run| &run.glyphs);
+            let mut x = Pixels::ZERO;
+            if let Some(first) = glyphs.find(|glyph| glyph.index >= start)
+                && first.index < index
+            {
+                let target = glyphs
+                    .find(|glyph| glyph.index >= index)
+                    .map_or(self.unwrapped_layout.width, |glyph| glyph.position.x);
+                x = target - first.position.x;
+            }
+            return Some(point(x, row as f32 * line_height));
+        }
         None
     }
 }
