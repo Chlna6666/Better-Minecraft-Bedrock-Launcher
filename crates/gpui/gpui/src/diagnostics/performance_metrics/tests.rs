@@ -161,6 +161,7 @@ fn records_extended_gpu_metrics() {
     record_gpu_pass_metrics(1, 2, 1);
     record_frame_upload_breakdown(FrameUploadBreakdown {
         encoded_primitives: 23,
+        encoded_quads: 10,
         encoded_batches: 7,
         quad_bytes: 1920,
         shadow_bytes: 208,
@@ -198,6 +199,8 @@ fn records_extended_gpu_metrics() {
     assert_eq!(snapshot.gpu_surface_alpha_mode, "PreMultiplied");
     assert_eq!(snapshot.gpu_surface_present_mode, "Mailbox");
     assert_eq!(snapshot.atlas_upload_bytes, 96);
+    assert_eq!(snapshot.total_atlas_upload_bytes - before.total_atlas_upload_bytes, 96);
+    assert_eq!(snapshot.encoded_quads, 10);
     assert_eq!(snapshot.atlas_upload_tiles, 3);
     assert_eq!(snapshot.scene_pack_time, Some(Duration::from_micros(11)));
     assert_eq!(snapshot.scene_encode_time, Some(Duration::from_micros(7)));

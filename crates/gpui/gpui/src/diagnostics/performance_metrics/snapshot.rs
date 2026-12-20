@@ -30,6 +30,9 @@ pub struct PerformanceMetricsSnapshot {
     pub dirty_to_present_count: usize,
     /// Bytes uploaded into platform atlases during the latest reported frame.
     pub atlas_upload_bytes: usize,
+    /// Atlas bytes uploaded since process start, including frames between snapshots.
+    #[serde(default)]
+    pub total_atlas_upload_bytes: u64,
     /// Number of atlas tiles uploaded during the latest reported frame.
     pub atlas_upload_tiles: usize,
     /// Number of prepared draw items in the latest renderer submission.
@@ -44,6 +47,9 @@ pub struct PerformanceMetricsSnapshot {
     pub upload_bytes: usize,
     /// Scene primitives encoded by the latest Nova renderer submission.
     pub encoded_scene_primitives: usize,
+    /// Packed quads before the upload plan removes already resident ranges.
+    #[serde(default)]
+    pub encoded_quads: usize,
     /// Prepared scene batches encoded by the latest Nova renderer submission.
     pub encoded_scene_batches: usize,
     /// Bytes uploaded for quad instances by the latest Nova renderer submission.

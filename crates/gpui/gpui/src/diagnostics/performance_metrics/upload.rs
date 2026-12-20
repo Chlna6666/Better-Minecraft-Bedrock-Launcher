@@ -9,6 +9,8 @@ use super::store::shared_metrics;
 pub struct FrameUploadBreakdown {
     /// Number of encoded scene primitives.
     pub encoded_primitives: usize,
+    /// Quad count before partial uploads or buffer reuse.
+    pub encoded_quads: usize,
     /// Number of encoded prepared batches.
     pub encoded_batches: usize,
     /// Encoded quad bytes.
@@ -38,6 +40,7 @@ pub fn record_frame_upload_breakdown(breakdown: FrameUploadBreakdown) {
             breakdown.encoded_primitives,
         ),
         (&metrics.encoded_scene_batches, breakdown.encoded_batches),
+        (&metrics.encoded_quads, breakdown.encoded_quads),
         (&metrics.quad_upload_bytes, breakdown.quad_bytes),
         (&metrics.shadow_upload_bytes, breakdown.shadow_bytes),
         (&metrics.path_upload_bytes, breakdown.path_bytes),
@@ -63,6 +66,7 @@ pub fn record_frame_upload_breakdown(breakdown: FrameUploadBreakdown) {
 /// Records atlas upload work completed by the active renderer.
 pub fn record_atlas_upload_metrics(bytes: usize, tiles: usize, duration: Duration) {
     let metrics = shared_metrics();
+    metrics.total_atlas_upload_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
     metrics
         .atlas_upload_bytes
         .fetch_add(bytes as u64, Ordering::Relaxed);

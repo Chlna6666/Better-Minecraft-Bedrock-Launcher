@@ -209,6 +209,7 @@ pub fn snapshot() -> PerformanceMetricsSnapshot {
             .then(|| Duration::from_micros(dirty_to_present_max_micros)),
         dirty_to_present_count: dirty_to_present_count as usize,
         atlas_upload_bytes: shared_metrics().atlas_upload_bytes.load(Ordering::Relaxed) as usize,
+        total_atlas_upload_bytes: shared_metrics().total_atlas_upload_bytes.load(Ordering::Relaxed),
         atlas_upload_tiles: shared_metrics().atlas_upload_tiles.load(Ordering::Relaxed) as usize,
         prepared_command_count: shared_metrics()
             .prepared_command_count
@@ -223,6 +224,7 @@ pub fn snapshot() -> PerformanceMetricsSnapshot {
         encoded_scene_batches: shared_metrics()
             .encoded_scene_batches
             .load(Ordering::Relaxed) as usize,
+        encoded_quads: shared_metrics().encoded_quads.load(Ordering::Relaxed) as usize,
         quad_upload_bytes: shared_metrics().quad_upload_bytes.load(Ordering::Relaxed) as usize,
         shadow_upload_bytes: shared_metrics().shadow_upload_bytes.load(Ordering::Relaxed) as usize,
         path_upload_bytes: shared_metrics().path_upload_bytes.load(Ordering::Relaxed) as usize,

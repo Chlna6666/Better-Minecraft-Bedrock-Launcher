@@ -333,6 +333,7 @@ impl FrameUpload {
     ) -> crate::diagnostics::performance_metrics::FrameUploadBreakdown {
         crate::diagnostics::performance_metrics::FrameUploadBreakdown {
             encoded_primitives: self.encoded_primitive_count(),
+            encoded_quads: self.quads.len() / PACKED_QUAD_BYTES,
             encoded_batches: self.batches.len(),
             quad_bytes: self.quads.len(),
             shadow_bytes: self.shadows.len(),
