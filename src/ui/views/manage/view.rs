@@ -15,7 +15,7 @@ pub struct ManagePageView {
     pub(super) screenshot_scroll_handle: ScrollHandle,
     pub(super) server_scroll_handle: ScrollHandle,
     pub(super) statistics_scroll_handle: ScrollHandle,
-    pub(super) statistics_range: StatisticsRange,
+    pub(super) statistics_controls: StatisticsControls,
     pub(super) version_scroll_handle: ScrollHandle,
     pub(super) version_list_cache: VersionListRenderCache,
     pub(super) asset_list_cache: AssetListRenderCache,
@@ -127,7 +127,7 @@ impl ManagePageView {
             screenshot_scroll_handle: ScrollHandle::new(),
             server_scroll_handle: ScrollHandle::new(),
             statistics_scroll_handle: ScrollHandle::new(),
-            statistics_range: StatisticsRange::default(),
+            statistics_controls: StatisticsControls::default(),
             version_scroll_handle: ScrollHandle::new(),
             version_list_cache: VersionListRenderCache::default(),
             asset_list_cache: AssetListRenderCache::default(),
@@ -451,7 +451,7 @@ impl ManagePageView {
         // failed and ready states, and needs neither the asset toolbar nor its probe.
         if state.tab == ManageTab::Statistics {
             let body = render_statistics_tab(
-                colors, state, &self.statistics_scroll_handle, self.statistics_range, window, cx,
+                colors, state, &self.statistics_scroll_handle, &self.statistics_controls, window, cx,
             );
             return frame(paint(body));
         }

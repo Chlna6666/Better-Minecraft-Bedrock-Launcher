@@ -3,6 +3,7 @@ use crate::core::version::game_info::GameInfo;
 use crate::ui::components::skeleton::{static_block, text_lines};
 use chrono::{Datelike, Days, NaiveDate, Utc};
 
+mod calendar;
 mod chart;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,6 +19,30 @@ impl StatisticsRange {
             Self::Week => 7,
             Self::Fortnight => 14,
         }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct StatisticsControls {
+    range: StatisticsRange,
+    metric: chart::Metric,
+    selected: Option<(SharedString, NaiveDate)>,
+}
+
+impl StatisticsControls {
+    fn day_for(&self, path: &SharedString) -> Option<NaiveDate> {
+        self.selected
+            .as_ref()
+            .filter(|(instance, _)| instance == path)
+            .map(|(_, date)| *date)
+    }
+
+    fn select(&mut self, path: &SharedString, day: Option<NaiveDate>) -> bool {
+        if self.day_for(path) == day {
+            return false;
+        }
+        self.selected = day.map(|date| (path.clone(), date));
+        true
     }
 }
 
@@ -58,7 +83,7 @@ pub(super) fn render_statistics_tab(
     colors: &ThemeColors,
     state: &ManagePageState,
     scroll_handle: &ScrollHandle,
-    range: StatisticsRange,
+    controls: &StatisticsControls,
     window: &mut Window,
     cx: &mut Context<ManagePageView>,
 ) -> AnyElement {
@@ -115,12 +140,18 @@ pub(super) fn render_statistics_tab(
     let ready = version.filter(|_| phase == History::Ready);
     let info = ready.map(|version| &*version.game_info);
     let locale = cx.global::<I18n>().locale();
-    // Use one bounded, date-keyed projection for both plots. Only daily
-    // aggregates exist, and the writer splits sessions at UTC midnight.
     let today = Utc::now().date_naive();
+    let range = controls.range;
+    let metric = controls.metric;
+    let date = ready
+        .and_then(|version| controls.day_for(&version.path))
+        .filter(|date| (calendar::first_day(today)..=today).contains(date));
+    let selected = date.or_else(|| info.map(|info| calendar::recent_day(info, today)));
+    let end = date.map_or(today, |date| calendar::week_end(date, today));
     let days = info
-        .map(|info| recent_days(info, today, range))
+        .map(|info| recent_days(info, end, range))
         .unwrap_or_default();
+
     let summary = StatisticsSummary {
         metrics: [
             summary_metric(
@@ -148,104 +179,160 @@ pub(super) fn render_statistics_tab(
             ),
         ],
     };
-    let header = h_stack()
+
+    let activity = match (ready, selected) {
+        (Some(version), Some(selected)) => {
+            let (grid, active_days) = calendar::mount(
+                calendar::Source {
+                    path: &version.path,
+                    info: &version.game_info,
+                    today,
+                    selected,
+                    metric,
+                    locale,
+                },
+                colors,
+                window,
+                cx,
+            );
+            activity_panel(
+                colors,
+                div()
+                    .h(px(17.))
+                    .child(t!("ManagePage.stats_activity_window", days = active_days)),
+                metric_selector(colors, metric, cx),
+                grid,
+            )
+        }
+        _ => activity_panel(
+            colors,
+            div().h(px(17.)).items_center().flex().child(static_block(
+                px(133.),
+                px(10.),
+                px(3.),
+                colors.text_secondary,
+                0.10,
+            )),
+            metric_selector(colors, metric, cx),
+            div()
+                .h(calendar::height() + px(30.))
+                .w_full()
+                .pt(px(12.))
+                .pb(px(12.))
+                .child(div().size_full().rounded(px(6.)).bg(colors.surface)),
+        ),
+    };
+
+    let weak = cx.entity().downgrade();
+    let recent = ready.filter(|_| end != today).map(|version| {
+        let path = version.path.clone();
+        common::ghost_button(
+            colors,
+            "statistics-latest",
+            t!("ManagePage.stats_activity_latest"),
+        )
+        .on_click(move |_, _, cx| {
+            let _ = weak.update(cx, |page, cx| {
+                if page.statistics_controls.select(&path, None) {
+                    page.tab_body_view.update(cx, |_, cx| cx.notify());
+                }
+            });
+        })
+    });
+    let plot = metric.prepare(&days, range, locale);
+    let trend_caption = match (days.first(), plot.as_ref()) {
+        (Some(first), total) => h_stack()
+            .min_w(px(0.))
+            .flex_wrap()
+            .gap(px(8.))
+            .items_center()
+            .child(div().child(format!(
+                "{} – {} UTC",
+                first.date.format("%m/%d"),
+                end.format("%m/%d")
+            )))
+            .when_some(total, |row, plot| {
+                row.child(div().child("·")).child(
+                    div()
+                        .text_color(colors.text_primary)
+                        .child(t!("ManagePage.stats_range_total", value = &plot.total)),
+                )
+            })
+            .into_any_element(),
+        _ => h_stack()
+            .h(px(18.))
+            .items_center()
+            .child(static_block(
+                px(144.),
+                px(10.),
+                px(3.),
+                colors.text_secondary,
+                0.10,
+            ))
+            .into_any_element(),
+    };
+    let trend = h_stack()
         .w_full()
         .min_w(px(0.))
+        .min_h(px(36.))
+        .flex_wrap()
         .flex_none()
         .items_center()
         .justify_between()
-        .flex_wrap()
         .gap(px(8.))
-        .mt(px(10.))
-        .mb(px(9.))
+        .child(
+            v_stack()
+                .min_w(px(0.))
+                .child(section_title(colors, metric.title()))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(colors.text_secondary)
+                        .child(trend_caption),
+                ),
+        )
         .child(
             h_stack()
                 .items_center()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .text_size(px(17.))
-                        .line_height(px(24.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(t!("ManagePage.stats_play_trends")),
-                )
-                .when_some(days.first(), |title, first| {
-                    title.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(colors.text_secondary)
-                            .child(format!(
-                                "{} – {} UTC",
-                                first.date.format("%m/%d"),
-                                today.format("%m/%d")
-                            )),
-                    )
-                }),
-        )
-        .child(range_selector(colors, range, cx));
-
-    let mut stack = v_stack()
+                .gap(px(6.))
+                .children(recent)
+                .child(range_selector(colors, range, cx)),
+        );
+    let chart_view = match (ready, plot, selected) {
+        (Some(version), Some(plot), Some(selected)) => plot
+            .mount(&version.path, colors, state, selected, window, cx)
+            .into_any_element(),
+        (Some(_), _, _) => gpui::center()
+            .size_full()
+            .text_size(px(13.))
+            .text_color(colors.text_secondary)
+            .child(t!("ManagePage.stats_empty_range"))
+            .into_any_element(),
+        _ => div()
+            .size_full()
+            .py(px(11.))
+            .child(div().size_full().rounded(px(8.)).bg(colors.surface))
+            .into_any_element(),
+    };
+    let stack = v_stack()
         .w_full()
         .min_w(px(0.))
         .flex_none()
+        .gap(px(10.))
+        .pb(px(6.))
         .child(summary)
-        .child(header);
-    if let Some(version) = ready {
-        let mut plots = v_stack().w_full().gap(px(12.)).flex_none();
-        let mut count = 0;
-        for metric in [chart::Metric::Duration, chart::Metric::Launches] {
-            let Some(plot) = metric.prepare(&days, range, locale) else {
-                continue;
-            };
-            count += 1;
-            let total = t!("ManagePage.stats_range_total", value = &plot.total);
-            let title = metric.title();
-            let view = plot.mount(&version.path, colors, state, window, cx);
-            plots = plots.child(plot_section(
-                title,
+        .child(activity)
+        .child(
+            v_stack().w_full().child(trend).child(
                 div()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
-                    .text_color(colors.text_secondary)
-                    .child(total),
-                plot_height,
-                view,
-            ));
-        }
-        stack = if count == 0 {
-            stack.child(
-                div()
-                    .py(px(36.))
-                    .text_center()
-                    .text_size(px(14.))
-                    .text_color(colors.text_secondary)
-                    .child(t!("ManagePage.stats_empty_range")),
-            )
-        } else {
-            stack.child(plots)
-        };
-    } else {
-        // Do not fabricate bars while the initial snapshot or a retry is pending.
-        stack = stack.child(
-            v_stack().gap(px(12.)).children(
-                [chart::Metric::Duration, chart::Metric::Launches]
-                    .into_iter()
-                    .map(|metric| {
-                        plot_section(
-                            metric.title(),
-                            static_block(px(82.), px(12.), px(4.), colors.text_secondary, 0.10),
-                            plot_height,
-                            div().size_full().py(px(10.)).child(
-                                div()
-                                    .size_full()
-                                    .rounded(px(8.))
-                                    .bg(colors.text_secondary.alpha(0.045)),
-                            ),
-                        )
-                    }),
+                    .debug_selector(|| "statistics-trend-plot".into())
+                    .w_full()
+                    .h(plot_height)
+                    .flex_none()
+                    .child(chart_view),
             ),
         );
-    }
     div()
         .id("manage-statistics-scroll")
         .size_full()
@@ -258,32 +345,94 @@ pub(super) fn render_statistics_tab(
         .into_any_element()
 }
 
-fn plot_section(
-    title: SharedString,
-    total: impl IntoElement,
-    height: Pixels,
-    plot: impl IntoElement,
+fn section_title(colors: &ThemeColors, title: SharedString) -> Div {
+    div()
+        .text_size(px(16.))
+        .line_height(px(22.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(colors.text_primary)
+        .child(title)
+}
+
+fn activity_panel(
+    colors: &ThemeColors,
+    caption: impl IntoElement,
+    control: impl IntoElement,
+    body: impl IntoElement,
 ) -> Div {
     v_stack()
         .w_full()
         .min_w(px(0.))
         .flex_none()
+        .px(px(14.))
+        .pt(px(10.))
+        .pb(px(8.))
+        .gap(px(5.))
+        .rounded(px(11.))
+        .border_1()
+        .border_color(colors.border)
+        .bg(colors.paper)
         .child(
             h_stack()
                 .w_full()
-                .h(px(20.))
                 .items_center()
                 .justify_between()
+                .flex_wrap()
+                .gap(px(8.))
                 .child(
-                    div()
-                        .text_size(px(14.))
-                        .line_height(px(20.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
+                    v_stack()
+                        .child(section_title(
+                            colors,
+                            t!("ManagePage.stats_activity_calendar"),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(colors.text_secondary)
+                                .child(caption),
+                        ),
                 )
-                .child(total),
+                .child(control),
         )
-        .child(div().w_full().h(height).flex_none().child(plot))
+        .child(body)
+}
+
+fn metric_selector(
+    colors: &ThemeColors,
+    metric: chart::Metric,
+    cx: &Context<ManagePageView>,
+) -> Tabs {
+    let item = |id, label: SharedString, target| {
+        let view = cx.entity().downgrade();
+        TabItem::new(id, label, metric == target, move |_, cx| {
+            let _ = view.update(cx, |page, cx| {
+                if page.statistics_controls.metric != target {
+                    page.statistics_controls.metric = target;
+                    page.tab_body_view.update(cx, |_, cx| cx.notify());
+                }
+            });
+        })
+    };
+    Tabs::new(
+        "manage-statistics-metric",
+        &library_segmented_colors(colors),
+        vec![
+            item(
+                "manage-statistics-duration",
+                t!("ManagePage.stats_activity_duration"),
+                chart::Metric::Duration,
+            ),
+            item(
+                "manage-statistics-launches",
+                t!("ManagePage.stats_activity_launches"),
+                chart::Metric::Launches,
+            ),
+        ],
+    )
+    .height(px(32.))
+    .reference_segment()
+    .embedded()
 }
 
 fn range_selector(
@@ -295,8 +444,8 @@ fn range_selector(
         let view = cx.entity().downgrade();
         TabItem::new(id, label, range == target, move |_, cx| {
             let _ = view.update(cx, |page, cx| {
-                if page.statistics_range != target {
-                    page.statistics_range = target;
+                if page.statistics_controls.range != target {
+                    page.statistics_controls.range = target;
                     page.tab_body_view.update(cx, |_, cx| cx.notify());
                 }
             });
@@ -318,8 +467,7 @@ fn range_selector(
             ),
         ],
     )
-    .height(px(36.))
-    .item_width(px(82.))
+    .height(px(32.))
     .reference_segment()
     .embedded()
 }
@@ -332,7 +480,7 @@ fn summary_metric(
 ) -> AnyElement {
     let body = match value {
         Some(value) => div()
-            .text_size(px(20.))
+            .text_size(px(22.))
             .line_height(px(28.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(colors.text_primary)
@@ -412,23 +560,32 @@ fn recent_days(
     (0..range.days())
         .rev()
         .filter_map(|offset| today.checked_sub_days(Days::new(offset)))
-        .map(|date| {
-            let daily = info.daily.get(&date).cloned().unwrap_or_default();
-            DailyPoint {
-                date,
-                sessions: daily.sessions,
-                play_time: daily.play_time,
-            }
-        })
+        .map(|date| point_for(info, date))
         .collect()
 }
 
+fn point_for(info: &GameInfo, date: NaiveDate) -> DailyPoint {
+    let (sessions, play_time) = info
+        .daily
+        .get(&date)
+        .map_or((0, 0), |day| (day.sessions, day.play_time));
+    DailyPoint {
+        date,
+        sessions,
+        play_time,
+    }
+}
+
 fn day_label(date: NaiveDate, range: StatisticsRange, locale: crate::i18n::Locale) -> String {
-    use crate::i18n::Locale;
     if range == StatisticsRange::Fortnight {
         return date.format("%m/%d").to_string();
     }
-    let day = date.weekday().num_days_from_monday() as usize;
+    weekday_label(date.weekday(), locale).into()
+}
+
+fn weekday_label(weekday: chrono::Weekday, locale: crate::i18n::Locale) -> &'static str {
+    use crate::i18n::Locale;
+    let day = weekday.num_days_from_monday() as usize;
     match locale {
         Locale::ZhCn => ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][day],
         Locale::ZhTw => ["週一", "週二", "週三", "週四", "週五", "週六", "週日"][day],
@@ -436,7 +593,6 @@ fn day_label(date: NaiveDate, range: StatisticsRange, locale: crate::i18n::Local
         Locale::JaJp => ["月", "火", "水", "木", "金", "土", "日"][day],
         Locale::KoKr => ["월", "화", "수", "목", "금", "토", "일"][day],
     }
-    .to_owned()
 }
 
 fn format_duration(seconds: u64) -> SharedString {

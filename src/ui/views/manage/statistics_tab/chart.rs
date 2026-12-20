@@ -18,14 +18,15 @@ const CAP: f32 = GAP + CHIP + 2.;
 const MAX_DAYS: usize = 14;
 
 pub(super) fn plot_height(viewport: Size<Pixels>) -> Pixels {
-    // Keep both charts completely visible in the normal 1069×660 window.
-    // At very short heights the enclosing tab can scroll, never the plots.
+    // Leave room for the calendar and its two toolbars in the normal window.
+    // At very short heights the enclosing tab scrolls, never the plot.
     let chrome = crate::ui::components::page_shell::compact_chrome_extra(viewport.width);
-    ((viewport.height - chrome - px(384.)) / 2.).clamp(px(124.), px(228.))
+    (viewport.height - chrome - px(530.)).clamp(px(116.), px(216.))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Metric {
+    #[default]
     Duration,
     Launches,
 }
@@ -38,7 +39,7 @@ impl Metric {
         }
     }
 
-    fn value(self, day: &DailyPoint) -> u64 {
+    pub(super) fn value(self, day: &DailyPoint) -> u64 {
         match self {
             Self::Duration => day.play_time,
             Self::Launches => day.sessions,
@@ -147,6 +148,7 @@ impl Plot {
         path: &SharedString,
         colors: &ThemeColors,
         state: &ManagePageState,
+        day: NaiveDate,
         window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement + use<> {
@@ -175,6 +177,7 @@ impl Plot {
                                     this.transition.retarget(&this.plot, &self, now, motion);
                                 this.selected = None;
                             } else if this.colors == colors
+                                && this.day == day
                                 && (motion || this.transition.started.is_none())
                             {
                                 return;
@@ -183,6 +186,7 @@ impl Plot {
                                 this.transition.started = None;
                             }
                             this.colors = colors;
+                            this.day = day;
                             this.plot = Rc::new(self);
                             cx.notify();
                         });
@@ -200,6 +204,7 @@ impl Plot {
                             colors,
                             transition: Transition::start(now, enter),
                             selected: None,
+                            day,
                             focus,
                             _blur: blur,
                         }
@@ -264,6 +269,7 @@ struct PlotView {
     colors: ThemeColors,
     transition: Transition,
     selected: Option<usize>,
+    day: NaiveDate,
     focus: FocusHandle,
     _blur: Subscription,
 }
@@ -291,6 +297,7 @@ impl Render for PlotView {
         let data = self.plot.clone();
         let colors = self.colors;
         let selected = self.selected;
+        let day = self.day;
         let count = data.marks.len();
         // Fixed, contiguous columns including the whitespace directly above short
         // bars. Changing the mark/label cannot cover or perturb the hit region.
@@ -330,7 +337,7 @@ impl Render for PlotView {
                 canvas(
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
-                        data.paint(bounds, &colors, &ratios, selected, window, cx);
+                        data.paint(bounds, &colors, &ratios, selected, day, window, cx);
                     },
                 )
                 .absolute()
@@ -408,6 +415,7 @@ impl Plot {
         colors: &ThemeColors,
         ratios: &[f32; MAX_DAYS],
         selected: Option<usize>,
+        day: NaiveDate,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -429,11 +437,12 @@ impl Plot {
         let last = self.marks.len() - 1;
         for (i, mark) in self.marks.iter().enumerate() {
             let bar = geo.mark(i, ratios[i]);
-            let highlighted = selected == Some(i);
+            let highlighted = selected.map_or(mark.date == day, |active| active == i);
             if bar.size.height > px(0.) {
-                let color = match selected {
-                    Some(_) if !highlighted => colors.accent.alpha(0.36),
-                    _ => colors.accent,
+                let color = if highlighted {
+                    colors.accent
+                } else {
+                    colors.accent.alpha(0.40)
                 };
                 let radius = (bar.size.height / 2.).min(bar.size.width / 2.).min(px(5.));
                 window.paint_quad(fill(bar, color).corner_radii(Corners {
