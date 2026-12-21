@@ -99,7 +99,7 @@ pub(super) fn backend_present_mode(
         {
             gfx_core::PresentMode::Mailbox
         }
-        PresentModePreference::AutoVsync => gfx_core::PresentMode::Fifo,
+        PresentModePreference::AutoVsync | PresentModePreference::Fifo => gfx_core::PresentMode::Fifo,
         PresentModePreference::Mailbox => gfx_core::PresentMode::Mailbox,
         PresentModePreference::Immediate => gfx_core::PresentMode::Immediate,
     }

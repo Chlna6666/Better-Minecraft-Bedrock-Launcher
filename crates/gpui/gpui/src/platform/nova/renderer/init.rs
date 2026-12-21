@@ -74,7 +74,7 @@ impl NovaRenderer {
         initialization.map(|mut renderer| {
             renderer.diagnostics = NovaRenderDiagnostics::new(renderer_options.frame_metrics);
             renderer.adaptive_pacing.set_enabled(
-                matches!(renderer_options.present_mode, PresentModePreference::AutoVsync)
+                matches!(renderer_options.present_mode, PresentModePreference::AutoVsync | PresentModePreference::Fifo)
                     && submission_mode != GpuSubmissionMode::Synchronous,
             );
             renderer
@@ -109,7 +109,7 @@ impl NovaRenderer {
             .context("creating nova-gfx surface config")?;
         surface_config.present_mode = backend_present_mode(backend, renderer_options);
         if backend == RendererBackend::NovaOpenGl
-            && matches!(renderer_options.present_mode, PresentModePreference::AutoVsync)
+            && matches!(renderer_options.present_mode, PresentModePreference::AutoVsync | PresentModePreference::Fifo)
             && submission_mode != GpuSubmissionMode::Synchronous
         {
             // Match the already allocated GPUI frame-resource budget.

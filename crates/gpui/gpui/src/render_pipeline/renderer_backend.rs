@@ -58,6 +58,8 @@ pub enum PresentModePreference {
     /// Prefer vblank-paced presentation.
     #[default]
     AutoVsync,
+    /// Require FIFO (vblank queue) instead of the auto policy's synchronized DXGI mailbox.
+    Fifo,
     /// Prefer low-latency mailbox presentation where available.
     Mailbox,
     /// Present immediately where the backend supports it.
