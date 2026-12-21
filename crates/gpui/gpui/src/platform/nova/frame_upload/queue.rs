@@ -148,6 +148,8 @@ pub(in crate::platform::nova) struct AtlasUploadBatch {
     // after this point belong to the next batch, not the current GPU upload.
     texture_infos: Vec<NovaAtlasTextureInfo>,
     content_generation: u64,
+    // On an empty frame monitor the idle capacity without taking its storage.
+    idle_capacity: usize,
 }
 
 impl AtlasUploadBatch {
@@ -212,11 +214,13 @@ impl NovaAtlas {
     ) -> Result<AtlasUploadStats> {
         let mut stats = AtlasUploadStats {
             arena_used_bytes: batch.bytes.len(),
-            arena_capacity: batch.bytes.capacity(),
+            arena_capacity: batch.bytes.capacity().max(batch.idle_capacity),
             ..AtlasUploadStats::default()
         };
         if batch.uploads.is_empty() {
-            self.recycle_upload_batch(batch);
+            if !batch.bytes.pages.is_empty() {
+                self.recycle_upload_batch(batch);
+            }
             return Ok(stats);
         }
         let result = (|| {
@@ -263,6 +267,21 @@ impl NovaAtlas {
 
     fn take_pending_uploads(&self) -> AtlasUploadBatch {
         let mut state = self.state.lock().expect("nova atlas lock poisoned");
+        // A redraw often changes no atlas texel. Keep the reusable page and
+        // descriptor allocation attached to producers instead of moving
+        // them out and reallocating the page list on every such frame.
+        if state.pending_uploads.is_empty()
+            && (state.upload_bytes.pages.is_empty()
+                || (state.upload_bytes.active == Some(0)
+                    && state.upload_bytes.pages.len() == 1
+                    && state.upload_bytes.pages[0].is_empty()))
+        {
+            return AtlasUploadBatch {
+                content_generation: state.content_generation,
+                idle_capacity: state.upload_bytes.capacity(),
+                ..AtlasUploadBatch::default()
+            };
+        }
         let pending_ids: FxHashSet<_> = state
             .pending_uploads
             .iter()
@@ -287,6 +306,7 @@ impl NovaAtlas {
             uploads: std::mem::take(&mut state.pending_uploads),
             texture_infos,
             content_generation: state.content_generation,
+            idle_capacity: 0,
         }
     }
 
@@ -326,6 +346,9 @@ impl NovaAtlas {
     }
 
     fn restore_upload_batch(&self, mut batch: AtlasUploadBatch) {
+        if batch.uploads.is_empty() && batch.bytes.pages.is_empty() {
+            return;
+        }
         let mut state = self.state.lock().expect("nova atlas lock poisoned");
         // Producers may have queued a newer value while this batch was in
         // flight. Restore older writes BEFORE those values, preserving order.

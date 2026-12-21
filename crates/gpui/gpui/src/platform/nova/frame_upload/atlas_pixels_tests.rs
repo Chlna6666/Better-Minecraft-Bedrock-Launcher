@@ -94,3 +94,52 @@ fn atlas_padding_replicates_converted_edge_pixels() {
         }
     }
 }
+
+
+#[test]
+#[ignore = "manual shared atlas CPU kernel timing"]
+fn atlas_one_pixel_gutter_timing() {
+    use std::{hint::black_box, time::Instant};
+    for (side, repeats) in [(16usize, 1024usize), (256, 128), (1024, 16)] {
+        let row_bytes = side * 4;
+        let stride = row_bytes + 8;
+        let source: Vec<_> = (0..side * row_bytes).map(|i| (i * 31 + 17) as u8).collect();
+        let extent = size(DevicePixels(side as i32), DevicePixels(side as i32));
+        let mut older = vec![0; stride * (side + 2)];
+        let mut newer = older.clone();
+        let reference = |out: &mut [u8]| {
+            crate::copy_rgba_to_bgra_rows(
+                black_box(&source), &mut out[stride + 4..], row_bytes, stride, side,
+            ).unwrap();
+            for row in out[stride..].chunks_exact_mut(stride).take(side) {
+                row.copy_within(4..8, 0);
+                row.copy_within(row_bytes..row_bytes + 4, row_bytes + 4);
+            }
+            out.copy_within(stride..stride * 2, 0);
+            out.copy_within(stride * side..stride * (side + 1), stride * (side + 1));
+        };
+        let candidate = |out: &mut [u8]| {
+            encode_padded_atlas_upload(
+                out, extent, black_box(&source), AtlasTextureKind::Rgba, 1,
+            ).unwrap();
+        };
+        reference(&mut older);
+        candidate(&mut newer);
+        assert_eq!(older, newer);
+        let mut timings = [Vec::new(), Vec::new()];
+        for i in 0..24 {
+            for mode in [i % 2, 1 - i % 2] {
+                let now = Instant::now();
+                if mode == 0 {
+                    for _ in 0..repeats { reference(black_box(&mut older)); }
+                } else {
+                    for _ in 0..repeats { candidate(black_box(&mut newer)); }
+                }
+                timings[mode].push(now.elapsed().as_secs_f64() * 1e6 / repeats as f64);
+            }
+        }
+        for v in &mut timings { v.sort_by(f64::total_cmp); }
+        eprintln!("atlas-gutter side={side} p50_us={:.3}->{:.3} p95_us={:.3}->{:.3}",
+            timings[0][11], timings[1][11], timings[0][22], timings[1][22]);
+    }
+}

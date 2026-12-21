@@ -222,34 +222,49 @@ fn simd_rgba_rows<S: Simd>(simd: S, buffer: &mut [u8], row_bytes: usize, row_cou
 /// begin at their image interior, so callers can replicate already converted
 /// edge pixels without reading/writing the full upload a second time.
 pub(crate) fn copy_rgba_to_bgra_rows(
-    source: &[u8],
-    destination: &mut [u8],
-    row_bytes: usize,
-    destination_stride: usize,
-    rows: usize,
+    source: &[u8], destination: &mut [u8],
+    row_bytes: usize, destination_stride: usize, rows: usize,
+) -> Option<()> {
+    copy_rgba_rows::<false>(source, destination, row_bytes, destination_stride, rows)
+}
+
+/// Fill the one-pixel side gutters while converting the center of each row.
+/// This has the same swizzle and edge replication as the two-pass encoder.
+/// The caller still emits the top/bottom gutter from the completed rows.
+pub(crate) fn copy_rgba_to_bgra_rows_with_gutter(
+    source: &[u8], destination: &mut [u8],
+    row_bytes: usize, destination_stride: usize, rows: usize,
+) -> Option<()> {
+    copy_rgba_rows::<true>(source, destination, row_bytes, destination_stride, rows)
+}
+
+fn copy_rgba_rows<const GUTTER: bool>(
+    source: &[u8], destination: &mut [u8],
+    row_bytes: usize, destination_stride: usize, rows: usize,
 ) -> Option<()> {
     if rows == 0 || row_bytes == 0 { return Some(()); }
-    if row_bytes % 4 != 0 || destination_stride < row_bytes { return None; }
+    let written_row = row_bytes.checked_add(if GUTTER { 8 } else { 0 })?;
+    if row_bytes % 4 != 0 || destination_stride < written_row { return None; }
     let source = source.get(..row_bytes.checked_mul(rows)?)?;
-    let needed = destination_stride.checked_mul(rows - 1)?.checked_add(row_bytes)?;
+    let needed = destination_stride.checked_mul(rows - 1)?.checked_add(written_row)?;
     let destination = destination.get_mut(..needed)?;
     if row_bytes < SIMD_RGBA_ROW_BYTES {
-        scalar_copy_rgba_rows(source, destination, row_bytes, destination_stride);
+        scalar_copy_rgba_rows::<GUTTER>(source, destination, row_bytes, destination_stride);
         return Some(());
     }
     let level = *RGBA_SIMD_LEVEL;
     if level.is_fallback() {
-        scalar_copy_rgba_rows(source, destination, row_bytes, destination_stride);
+        scalar_copy_rgba_rows::<GUTTER>(source, destination, row_bytes, destination_stride);
         return Some(());
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if let Some(avx2) = level.as_avx2() {
-        dispatch!(Level::Avx2(avx2), simd => simd_copy_rgba_rows(
+        dispatch!(Level::Avx2(avx2), simd => simd_copy_rgba_rows::<_, GUTTER>(
             simd, source, destination, row_bytes, destination_stride
         ));
         return Some(());
     }
-    dispatch!(level, simd => simd_copy_rgba_rows(
+    dispatch!(level, simd => simd_copy_rgba_rows::<_, GUTTER>(
         simd, source, destination, row_bytes, destination_stride
     ));
     Some(())
@@ -262,18 +277,31 @@ fn scalar_copy_rgba_row(source: &[u8], destination: &mut [u8]) {
     }
 }
 
-fn scalar_copy_rgba_rows(source: &[u8], destination: &mut [u8], row_bytes: usize, stride: usize) {
+#[inline(always)]
+fn row_destination<'a, const GUTTER: bool>(input: &[u8], output: &'a mut [u8]) -> &'a mut [u8] {
+    let row_bytes = input.len();
+    if GUTTER {
+        let last = &input[row_bytes - 4..];
+        output[..4].copy_from_slice(&[input[2], input[1], input[0], input[3]]);
+        output[row_bytes + 4..row_bytes + 8].copy_from_slice(&[last[2], last[1], last[0], last[3]]);
+        &mut output[4..row_bytes + 4]
+    } else {
+        &mut output[..row_bytes]
+    }
+}
+
+fn scalar_copy_rgba_rows<const GUTTER: bool>(source: &[u8], destination: &mut [u8], row_bytes: usize, stride: usize) {
     for (input, output) in source.chunks_exact(row_bytes).zip(destination.chunks_mut(stride)) {
-        scalar_copy_rgba_row(input, &mut output[..row_bytes]);
+        scalar_copy_rgba_row(input, row_destination::<GUTTER>(input, output));
     }
 }
 
 #[inline(always)]
-fn simd_copy_rgba_rows<S: Simd>(
+fn simd_copy_rgba_rows<S: Simd, const GUTTER: bool>(
     simd: S, source: &[u8], destination: &mut [u8], row_bytes: usize, stride: usize,
 ) {
     for (input, output) in source.chunks_exact(row_bytes).zip(destination.chunks_mut(stride)) {
-        let output = &mut output[..row_bytes];
+        let output = row_destination::<GUTTER>(input, output);
         let mut inputs = input.chunks_exact(SIMD_RGBA_ROW_BYTES);
         let mut outputs = output.chunks_exact_mut(SIMD_RGBA_ROW_BYTES);
         for (input, output) in (&mut inputs).zip(&mut outputs) {
@@ -305,6 +333,26 @@ mod fused_copy_tests {
                     scalar_rgba_rows(&mut output[..row_bytes], row_bytes, 1);
                 }
                 copy_rgba_to_bgra_rows(&source, &mut destination, row_bytes, stride, rows).unwrap();
+                assert_eq!(destination, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn fused_gutters_match_reference_for_unaligned_and_wide_rows() {
+        for width in [1, 3, 7, 16, 31, 64, 65, 257, 1024] {
+            for rows in [1, 3, 17] {
+                let row_bytes = width * 4;
+                let stride = row_bytes + 12;
+                let source: Vec<_> = (0..row_bytes * rows).map(|n| (n * 53 + 17) as u8).collect();
+                let mut destination = vec![0xa5; stride * rows + 9];
+                let mut expected = destination.clone();
+                for (input, output) in source.chunks_exact(row_bytes).zip(expected.chunks_mut(stride)) {
+                    scalar_copy_rgba_row(input, &mut output[4..row_bytes+4]);
+                    output.copy_within(4..8, 0);
+                    output.copy_within(row_bytes..row_bytes+4, row_bytes+4);
+                }
+                copy_rgba_to_bgra_rows_with_gutter(&source, &mut destination, row_bytes, stride, rows).unwrap();
                 assert_eq!(destination, expected);
             }
         }

@@ -97,6 +97,30 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_frame_leaves_the_reusable_staging_page_with_producers() {
+        let atlas = NovaAtlas::new();
+        atlas.clear_pending_uploads_for_test();
+        queue(&atlas, 7, 10);
+        assert_eq!(upload_values(AtlasUpload::new(&atlas)), [7]);
+        let saved = {
+            let state = atlas.state.lock().unwrap();
+            state.upload_bytes.pages[state.upload_bytes.active.unwrap()].as_ptr()
+        };
+        let idle = AtlasUpload::new(&atlas);
+        queue(&atlas, 9, 10);
+        drop(idle);
+        AtlasUpload::new(&atlas).upload(
+            |_| Ok(TextureId::from_parts(0, 0)),
+            |writes| {
+                assert_eq!(writes.len(), 1);
+                assert_eq!(writes[0].data[0], 9);
+                assert_eq!(writes[0].data.as_ptr(), saved);
+                Ok(())
+            },
+        ).unwrap();
+    }
+
+    #[test]
     fn adopted_pages_preserve_allocation_and_retry_order() {
         let atlas = NovaAtlas::new();
         atlas.clear_pending_uploads_for_test();

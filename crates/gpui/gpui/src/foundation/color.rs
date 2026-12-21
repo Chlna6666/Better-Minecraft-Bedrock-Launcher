@@ -20,7 +20,7 @@ pub use hsla::{
 #[cfg(target_os = "macos")]
 pub use premultiplied::swap_rgba_pa_to_bgra_buffer;
 pub(crate) use premultiplied::swap_rgba_pa_to_bgra_buffer_background;
-pub(crate) use rgba::copy_rgba_to_bgra_rows;
+pub(crate) use rgba::{copy_rgba_to_bgra_rows, copy_rgba_to_bgra_rows_with_gutter};
 pub(crate) use rgba::swap_rgba_to_bgra_rows;
 #[cfg(any(test, feature = "bench-support"))]
 pub(crate) use rgba::swap_rgba_to_bgra_rows_scalar;

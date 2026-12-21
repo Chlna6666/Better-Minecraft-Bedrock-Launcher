@@ -1,5 +1,5 @@
 use super::*;
-use crate::copy_rgba_to_bgra_rows;
+use crate::{copy_rgba_to_bgra_rows, copy_rgba_to_bgra_rows_with_gutter};
 #[cfg(feature = "bench-support")]
 use crate::{swap_rgba_to_bgra_rows_scalar, swap_rgba_to_bgra_rows_simd};
 
@@ -371,6 +371,12 @@ fn encode_rgba_upload(
         return copy_rgba_to_bgra_rows(source, destination, source_len, source_len, 1);
     }
     let first_row = padding.checked_mul(upload_row_bytes)?;
+    if padding == 1 {
+        copy_rgba_to_bgra_rows_with_gutter(
+            source, &mut destination[first_row..], source_row_bytes, upload_row_bytes, height,
+        )?;
+        return replicate_vertical_padding(destination, upload_width, height, padding);
+    }
     let center_start = first_row.checked_add(padding.checked_mul(NOVA_ATLAS_BYTES_PER_PIXEL)?)?;
     copy_rgba_to_bgra_rows(source, &mut destination[center_start..], source_row_bytes, upload_row_bytes, height)?;
     for row in destination[first_row..].chunks_exact_mut(upload_row_bytes).take(height) {
