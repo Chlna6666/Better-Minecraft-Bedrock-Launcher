@@ -40,6 +40,46 @@ struct FontInfo {
     features: IDWriteTypography,
     fallbacks: Option<IDWriteFontFallback>,
     font_collection: IDWriteFontCollection1,
+    // The face, collection, fallback and factory locale are immutable for this
+    // FontInfo. Keep just its most recent exact size, never a text layout.
+    last_format: Mutex<Option<(u32, IDWriteTextFormat1)>>,
+}
+
+impl FontInfo {
+    fn format(
+        &self,
+        components: &DirectWriteComponents,
+        size: Pixels,
+    ) -> Result<IDWriteTextFormat1> {
+        let size = f32::from(size);
+        let key = size.to_bits();
+        if let Some((_, format)) = self.last_format.lock().as_ref().filter(|(bits, _)| *bits == key)
+        {
+            return Ok(format.clone());
+        }
+        // Don't serialize independent shaping calls while DirectWrite constructs
+        // a format. A racing miss may construct twice, but both are immutable.
+        let format = unsafe {
+            let format: IDWriteTextFormat1 = components
+                .factory
+                .CreateTextFormat(
+                    &self.font_family_h,
+                    &self.font_collection,
+                    self.font_face.GetWeight(),
+                    self.font_face.GetStyle(),
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    &components.locale,
+                )?
+                .cast()?;
+            if let Some(fallbacks) = &self.fallbacks {
+                format.SetFontFallback(fallbacks)?;
+            }
+            format
+        };
+        *self.last_format.lock() = Some((key, format.clone()));
+        Ok(format)
+    }
 }
 
 pub(crate) struct DirectWriteTextSystem {
@@ -412,6 +452,7 @@ impl DirectWriteState {
             features,
             fallbacks: None,
             font_collection,
+            last_format: Mutex::default(),
         });
         self.font_info_cache.insert(font_face_key, font_id);
 
@@ -634,6 +675,7 @@ impl DirectWriteState {
                     features: direct_write_features,
                     fallbacks,
                     font_collection: collection.clone(),
+                    last_format: Mutex::default(),
                 };
                 Some(font_info)
             });
@@ -664,22 +706,7 @@ impl DirectWriteState {
             let text_layout = {
                 let first_run = &font_runs[0];
                 let font_info = &state.fonts[first_run.font_id.0];
-                let collection = &font_info.font_collection;
-                let format: IDWriteTextFormat1 = components
-                    .factory
-                    .CreateTextFormat(
-                        &font_info.font_family_h,
-                        collection,
-                        font_info.font_face.GetWeight(),
-                        font_info.font_face.GetStyle(),
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        f32::from(font_size),
-                        &components.locale,
-                    )?
-                    .cast()?;
-                if let Some(ref fallbacks) = font_info.fallbacks {
-                    format.SetFontFallback(fallbacks)?;
-                }
+                let format = font_info.format(components, font_size)?;
 
                 let layout = {
                     let text_wide: SmallVec<[u16; 256]> = text.encode_utf16().collect();
@@ -2113,6 +2140,33 @@ mod tests {
         let layout = text_system.layout_line("Fallback", px(13.), &[FontRun { len: 8, font_id }]);
         assert!(layout.width > px(0.));
         assert!(!layout.runs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cached_format_preserves_mixed_glyphs_after_a_size_change() -> anyhow::Result<()> {
+        let system = DirectWriteTextSystem::new(RendererCapabilities::default())?;
+        let text = "Taiga · 针叶林 · العربية · 🌲";
+        let font_id = system.font_id(&font("Segoe UI"))?;
+        let runs = [FontRun { len: text.len(), font_id }];
+        let reference = system.layout_line(text, px(14.), &runs);
+        assert!(!reference.runs.is_empty());
+        let same = system.layout_line(text, px(14.), &runs);
+        let larger = system.layout_line(text, px(21.), &runs);
+        assert!(larger.width > reference.width);
+        let restored = system.layout_line(text, px(14.), &runs);
+        for layout in [same, restored] {
+            assert_eq!((layout.width, layout.ascent, layout.descent),
+                (reference.width, reference.ascent, reference.descent));
+            assert_eq!(layout.runs.len(), reference.runs.len());
+            for (a, b) in layout.runs.iter().zip(&reference.runs) {
+                assert_eq!(a.font_id, b.font_id);
+                assert_eq!(a.glyphs.len(), b.glyphs.len());
+                for (a, b) in a.glyphs.iter().zip(&b.glyphs) {
+                    assert_eq!((a.id, a.index, a.position), (b.id, b.index, b.position));
+                }
+            }
+        }
         Ok(())
     }
 
