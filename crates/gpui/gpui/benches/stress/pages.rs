@@ -29,6 +29,22 @@ pub enum Page {
     Mixed,
     Memory,
     Combined,
+    #[serde(rename = "retained-text")]
+    RetainedText,
+    #[serde(rename = "retained-elements")]
+    RetainedElements,
+    #[serde(rename = "local-matrix")]
+    LocalMatrix,
+    #[serde(rename = "local-workspace")]
+    LocalWorkspace,
+    #[serde(rename = "local-terminal")]
+    LocalTerminal,
+    #[serde(rename = "local-siblings")]
+    LocalSiblings,
+    #[serde(rename = "local-blur")]
+    LocalBlur,
+    #[serde(rename = "blur-motion")]
+    BlurMotion,
 }
 
 impl Page {
@@ -47,6 +63,22 @@ impl Page {
         Self::Combined,
     ];
 
+    pub fn available() -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().chain([Self::RetainedText, Self::RetainedElements, Self::LocalMatrix, Self::LocalWorkspace, Self::LocalTerminal, Self::LocalSiblings, Self::LocalBlur, Self::BlurMotion])
+    }
+
+    pub fn retained(self) -> bool {
+        matches!(self, Self::RetainedText | Self::RetainedElements | Self::LocalSiblings) || self.local()
+    }
+
+    pub(crate) fn local(self) -> bool {
+        matches!(self, Self::LocalMatrix | Self::LocalWorkspace | Self::LocalTerminal)
+    }
+
+    pub(crate) fn blur(self) -> bool {
+        matches!(self, Self::LocalBlur | Self::BlurMotion)
+    }
+
     pub fn next(self) -> Option<Self> {
         Self::ALL.get(self as usize + 1).copied()
     }
@@ -57,7 +89,7 @@ impl Page {
 
     pub fn includes(self, workload: Self) -> bool {
         self == workload
-            || (self == Self::Combined && workload != Self::Mixed)
+            || (self == Self::Combined && workload != Self::Mixed && !workload.retained() && !workload.blur())
             || (self == Self::Mixed
                 && matches!(
                     workload,
@@ -79,6 +111,14 @@ impl Page {
             Self::Mixed => "mixed",
             Self::Memory => "memory",
             Self::Combined => "combined",
+            Self::RetainedText => "retained-text",
+            Self::RetainedElements => "retained-elements",
+            Self::LocalMatrix => "local-matrix",
+            Self::LocalWorkspace => "local-workspace",
+            Self::LocalTerminal => "local-terminal",
+            Self::LocalSiblings => "local-siblings",
+            Self::LocalBlur => "local-blur",
+            Self::BlurMotion => "blur-motion",
         }
     }
 
@@ -96,6 +136,14 @@ impl Page {
             Self::Mixed => "综合场景",
             Self::Memory => "内存",
             Self::Combined => "联合压力",
+            Self::RetainedText => "单处文本更新",
+            Self::RetainedElements => "单元素更新",
+            Self::LocalMatrix => "更新矩阵",
+            Self::LocalWorkspace => "行情压测",
+            Self::LocalTerminal => "稳定终端",
+            Self::LocalSiblings => "同父级局部更新",
+            Self::LocalBlur => "高斯模糊",
+            Self::BlurMotion => "动态模糊",
         }
     }
 
@@ -113,14 +161,22 @@ impl Page {
             Self::Mixed => "世界预览、资源列表、下载进度与动画并行",
             Self::Memory => "交替换入 96 和 256 像素图片，释放旧图并跟踪图集",
             Self::Combined => "九个区域同时更新，两种列表滚动并循环替换图片",
+            Self::RetainedText => "非虚拟网格：每个更新仅改变一个标签的内容",
+            Self::RetainedElements => "非虚拟网格：每个更新仅改变一个元素的填充与圆角",
+            Self::LocalMatrix => "四区非虚拟树中的文本、颜色、布局与动画局部更新矩阵",
+            Self::LocalWorkspace => "旧布局对照：仿真行情、双盘口、逐笔与图表",
+            Self::LocalTerminal => "固定数字栏与独立滚动：验证实时行情不推挤相邻字段",
+            Self::LocalSiblings => "真实单父容器：更新、替换、删除、重插、重排与尺寸变化",
+            Self::LocalBlur => "背景与内容模糊：覆盖面积、σ 和局部变化位置",
+            Self::BlurMotion => "前景、后景和一至四块独立模糊板并行动画；分离/重叠",
         }
     }
 
     pub fn color(self) -> u32 {
         match self {
-            Self::Text | Self::Render | Self::Mixed | Self::Combined => 0x57dec2,
-            Self::Reflow | Self::List | Self::FullList | Self::World => 0x84b9ff,
-            Self::Memory | Self::Images | Self::Animation | Self::Elements => 0xc3a2ff,
+            Self::Text | Self::Render | Self::Mixed | Self::Combined | Self::LocalWorkspace | Self::LocalTerminal => 0x57dec2,
+            Self::Reflow | Self::List | Self::FullList | Self::World | Self::RetainedText => 0x84b9ff,
+            Self::Memory | Self::Images | Self::Animation | Self::Elements | Self::RetainedElements | Self::LocalMatrix | Self::LocalSiblings | Self::LocalBlur | Self::BlurMotion => 0xc3a2ff,
         }
     }
 }
@@ -159,6 +215,11 @@ pub struct Workload {
     images: Vec<Arc<RenderImage>>,
     pub replacements: usize,
     paragraphs: Vec<SharedString>,
+    pub(crate) retained: Option<crate::retained::Grid>,
+    pub(crate) local: Option<crate::local_updates::Workspace>,
+    pub(crate) siblings: Option<crate::siblings::Workspace>,
+    pub(crate) blur: Option<crate::local_blur::Blur>,
+    pub(crate) motion: Option<crate::motion_blur::Workspace>,
 }
 
 impl Workload {
@@ -188,6 +249,20 @@ impl Workload {
         Ok(work)
     }
 
+    pub(crate) fn mount_retained(&mut self, page: Page, load: usize, options: crate::local_updates::Options, siblings: crate::siblings::Options, blur: crate::local_blur::Options, motion: crate::motion_blur::Options, cx: &mut gpui::App) {
+        if page.local() {
+            self.local = Some(crate::local_updates::Workspace::new(options, load, matches!(page, Page::LocalWorkspace | Page::LocalTerminal), cx));
+        } else if page == Page::LocalSiblings {
+            self.siblings = Some(crate::siblings::Workspace::new(siblings, load, cx));
+        } else if page.retained() {
+            self.retained = Some(crate::retained::Grid::new(load, cx));
+        } else if page == Page::LocalBlur {
+            self.blur = Some(crate::local_blur::Blur::new(blur, load, cx));
+        } else if page == Page::BlurMotion {
+            self.motion = Some(crate::motion_blur::Workspace::new(motion, load, cx));
+        }
+    }
+
     pub fn advance(
         &mut self,
         page: Page,
@@ -195,8 +270,13 @@ impl Workload {
         load: usize,
         first_sample: bool,
         window: &mut gpui::Window,
+        cx: &mut gpui::App,
     ) -> Result<()> {
         self.tick = tick;
+        if let Some(blur) = &mut self.blur { blur.advance(cx); }
+        if let Some(grid) = &mut self.retained {
+            grid.advance(page == Page::RetainedText, cx);
+        }
         if page.includes(Page::Memory) && (first_sample || tick.is_multiple_of(4)) {
             // Alternate large and small textures in a bounded ring. A drop releases
             // our reference; the renderer retires tiles once retained scenes let go.
@@ -243,6 +323,11 @@ impl Workload {
             Page::Elements => format!("{} 个元素", self.cells),
             Page::List => format!("{} 万行", 10 * load),
             Page::FullList => format!("{} 行全部构建", FULL_ROWS * load),
+            Page::RetainedText | Page::RetainedElements => format!("{} 单元保持挂载 · 每次更新 1 个", self.cells),
+            Page::LocalMatrix | Page::LocalWorkspace | Page::LocalTerminal => format!("{} 个真实行 · 四个区域", self.cells),
+            Page::LocalSiblings => format!("单父 · {} 个真实子视图", self.cells),
+            Page::LocalBlur => format!("{} 个背景图元 · 局部铺叠", 32 * load),
+            Page::BlurMotion => format!("{} 后景 + {} 前景图元 · 独立移动模糊板", 112 * load, 28 * load),
             Page::Animation => format!("{} 个动画图层", 192 * load),
             Page::Render => format!("{} 个图元 + {} 条路径", self.quads, 12 * load),
             Page::Images => format!("{} 张缩略图", self.images.len()),
@@ -271,6 +356,11 @@ impl Workload {
             Page::Elements => self.elements(load, false).into_any_element(),
             Page::List => self.list(load, false),
             Page::FullList => self.full_list(load, false),
+            Page::RetainedText | Page::RetainedElements => self.retained.as_ref().expect("mounted retained grid").render().into_any_element(),
+            Page::LocalMatrix | Page::LocalWorkspace | Page::LocalTerminal => self.local.as_ref().expect("mounted local workspace").render().into_any_element(),
+            Page::LocalSiblings => div().size_full().overflow_hidden().child(self.siblings.as_ref().expect("mounted sibling workspace").render()).into_any_element(),
+            Page::LocalBlur => self.blur.as_ref().expect("mounted blur").render().into_any_element(),
+            Page::BlurMotion => self.motion.as_ref().expect("mounted animated blur").render().into_any_element(),
             Page::Animation => animation(8, 24 * load, running, false).into_any_element(),
             Page::Render => ribbons(self.tick, self.quads, 12 * load),
             Page::Images | Page::Memory => self.images(load).into_any_element(),

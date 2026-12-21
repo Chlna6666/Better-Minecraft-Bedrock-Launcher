@@ -249,6 +249,7 @@ impl Lab {
     }
 
     fn tabs(&self, cx: &Context<Self>) -> Div {
+        let extension = self.page.filter(|page| !Page::ALL.contains(page));
         row()
             .h(px(44.))
             .flex_shrink_0()
@@ -257,7 +258,7 @@ impl Lab {
             .border_color(rgb(EDGE))
             .children(
                 std::iter::once(None)
-                    .chain(Page::ALL.map(Some))
+                    .chain(Page::ALL.into_iter().map(Some))
                     .enumerate()
                     .map(|(i, page)| {
                         let selected = self.page == page;
@@ -281,6 +282,22 @@ impl Lab {
                             })
                             .child(page.map_or("总览", Page::title))
                     }),
+            )
+            .child(
+                row()
+                    .id("additional-stress-scenes")
+                    .h_full()
+                    .w(px(112.))
+                    .flex_none()
+                    .justify_center()
+                    .border_b_2()
+                    .border_color(rgb(if extension.is_some() { ACCENT } else { BG }))
+                    .text_color(rgb(if extension.is_some() { ACCENT } else { HINT }))
+                    .when(!self.config.auto, |button| {
+                        button.cursor_pointer().hover(|button| button.text_color(rgb(FG)))
+                            .on_click(cx.listener(|lab, _, _, cx| lab.start(None, false, cx)))
+                    })
+                    .child(extension.map_or_else(|| "扩展测试".into(), |page| format!("扩展 · {}", page.title()))),
             )
     }
 
@@ -328,7 +345,7 @@ impl Lab {
                             .child(column("峰值内存".into()))
                             .child(column("判定".into())),
                     )
-                    .children(Page::ALL.into_iter().enumerate().map(|(i, page)| {
+                    .children(Page::available().enumerate().map(|(i, page)| {
                         let result = self.report.get(page);
                         let status = result.map_or("待测", |r| r.status());
                         row()
@@ -379,8 +396,12 @@ impl Lab {
             )
     }
 
+    fn hud_run(&self) -> Option<&metrics::Run> {
+        self.run.as_ref().map(|run| self.oracle_hud.as_deref().unwrap_or(run))
+    }
+
     fn inspector(&self, page: Page, tall: bool, budget: f32) -> Div {
-        let live = self.run.as_ref();
+        let live = self.hud_run();
         let timing = self.config.timing;
         let result = self.report.get(page).filter(|_| live.is_none());
         let costs = live.map_or_else(
@@ -614,7 +635,7 @@ impl Render for Lab {
                 )
             },
         );
-        let backend = self.run.as_ref().map_or_else(
+        let backend = self.hud_run().map_or_else(
             || {
                 self.report.pages.last().map_or_else(
                     || self.config.backend.to_string(),
@@ -623,9 +644,7 @@ impl Render for Lab {
             },
             |r| r.snapshot.renderer_backend.to_string(),
         );
-        let memory = self
-            .run
-            .as_ref()
+        let memory = self.hud_run()
             .map(|r| r.memory)
             .or_else(|| self.page.and_then(|p| self.report.get(p)).map(|r| r.memory));
         let issue = self.error.as_deref().or_else(|| {

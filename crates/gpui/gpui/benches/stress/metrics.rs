@@ -192,6 +192,20 @@ struct Conditions {
     load: usize,
     refresh_ns: Option<u64>,
     timing: Timing,
+    #[serde(default)]
+    retained_reference: bool,
+    #[serde(default)]
+    retained_dirty_hud: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local: Option<crate::local_updates::Options>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    siblings: Option<crate::siblings::Options>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_oracle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blur: Option<crate::local_blur::Options>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    motion: Option<crate::motion_blur::Options>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -306,6 +320,16 @@ pub struct Measurement {
     pub rows_built: usize,
     pub scroll_distance_px: f32,
     pub full_rows_built: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retained_work: Option<crate::retained::Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) local_work: Option<crate::local_updates::Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sibling_work: Option<crate::siblings::Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) blur_work: Option<crate::local_blur::Stats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) motion_work: Option<crate::motion_blur::Report>,
     pub full_scroll_distance_px: f32,
     pub camera_samples: usize,
     pub changed_animation_samples: usize,
@@ -492,6 +516,8 @@ pub struct Run {
     native: TextCalls,
     rows: usize,
     full_rows: usize,
+    retained_before: crate::retained::Counts,
+    blur: crate::local_blur::Stats,
     scroll_y: f32,
     full_scroll_y: f32,
     cameras: usize,
@@ -531,6 +557,8 @@ impl Run {
             native: TextCalls::default(),
             rows: 0,
             full_rows: 0,
+            retained_before: Default::default(),
+            blur: Default::default(),
             scroll_y: 0.,
             full_scroll_y: 0.,
             cameras: 0,
@@ -610,6 +638,9 @@ impl Run {
         self.initialized = true;
         if let Some(before) = &self.before {
             self.samples += new;
+            if page.blur() {
+                self.blur.observe(&s);
+            }
             if drew && let Some(frame) = Frame::read(&s) {
                 self.frames.push(frame);
             }
@@ -660,6 +691,8 @@ impl Run {
             }
             self.rows = workload.rows.get();
             self.full_rows = workload.full_rows.get();
+            self.retained_before = workload.retained.as_ref().map_or_else(Default::default, |grid| grid.counts());
+            if page.blur() { self.blur.start(s.backdrop_blur_frame_count); }
             self.scroll_y = workload.scroll_y();
             self.full_scroll_y = workload.full_scroll.offset().y.into();
             self.cameras = workload.camera_samples();
@@ -853,6 +886,65 @@ impl Run {
                 "missing image atlas or grid",
             );
         }
+        if let Some(blur) = &workload.blur {
+            blur.finalize(&mut self.blur);
+            check(!self.blur.visible_filter_logical.contains(&0.), "blur panel did not get laid out");
+        }
+        let motion_work = workload.motion.as_ref().map(|motion| motion.finish().clone());
+        if let Some(motion) = &motion_work {
+            self.blur.canvas_logical = motion.canvas_logical;
+            self.blur.visible_filter_logical = motion.pane_logical;
+            check(motion.geometry_samples > 0 && motion.min_full_panes == config.motion.layers,
+                "animated blur fixture lost or clipped a pane");
+            check(motion.moved_back_frames + motion.moved_pane_frames + motion.moved_front_frames
+                >= motion.geometry_samples, "animated blur fixture did not move");
+            if config.motion.layers > 1 {
+                match config.motion.stacking {
+                    crate::motion_blur::Stacking::Disjoint =>
+                        check(motion.max_overlap_pairs == 0 && motion.max_interior_depth == 1,
+                            "disjoint control panes overlapped"),
+                    crate::motion_blur::Stacking::Overlap =>
+                        check(motion.min_interior_depth >= 2 && motion.max_interior_depth >= 3,
+                            "overlap case never produced the required stacked panes"),
+                }
+            }
+            if config.verify_local {
+                check(motion.scene_checks >= self.samples && motion.scene_transitions > 0,
+                    "animated blur Scene was not checked or never changed");
+            }
+        }
+        let sibling_work = workload.siblings.as_ref().map(|workspace| {
+            let report = workspace.report();
+            check(workspace.report_valid(), "sibling workload lost rows or never mutated");
+            if config.verify_local {
+                check(report.scene_checks >= self.samples && report.scene_transitions > 0,
+                    "sibling scene oracle did not observe all sampled frames and real visual changes");
+            }
+            report
+        });
+        let local_work = workload.local.as_ref().map(|workspace| workspace.report());
+        if let Some(local) = &local_work {
+            let totals = local.offered_since_warmup;
+            // Stable retained pages may request fewer new layout nodes than rows
+            // during samples. Check that the first actual native mount laid out and
+            // painted all rows, rather than forcing stable rows through layout again.
+            check(local.mounted_rows == 1024 * config.load
+                && local.warmup_callbacks.requested_layout >= local.mounted_rows
+                && local.warmup_callbacks.painted >= local.mounted_rows,
+                "non-virtual rows were not all mounted before measurement");
+            check(totals.consumed > 0 && totals.mutations == totals.consumed * config.local.targets
+                && local.pending_start + totals.offered == totals.consumed + local.pending_end,
+                "incomplete stream or packet accounting");
+            if config.local.geometry_check {
+                check(local.geometry.as_ref().is_some_and(|geometry| geometry.frames_checked >= self.samples
+                    && geometry.anchor_comparisons > 0),
+                    "terminal geometry probe did not sample displayed frames");
+            }
+            if config.verify_local {
+                check(local.scene_checks >= self.samples && local.scene_transitions != 0,
+                    "oracle did not compare every drawn frame or detected no visible state changes");
+            }
+        }
         Measurement {
             page,
             conditions: Conditions {
@@ -864,6 +956,13 @@ impl Run {
                 load: config.load,
                 refresh_ns: self.refresh.map(|t| t.as_nanos() as u64),
                 timing: config.timing,
+                retained_reference: (page.retained() || page == Page::BlurMotion) && config.retained_reference,
+                retained_dirty_hud: page.retained() && (!config.auto || config.retained_dirty_hud),
+                local: page.local().then_some(config.local),
+                siblings: (page == Page::LocalSiblings).then_some(config.siblings),
+                local_oracle: config.verify_local,
+                blur: (page == Page::LocalBlur).then_some(config.blur),
+                motion: (page == Page::BlurMotion).then_some(config.motion),
             },
             samples: self.samples,
             elapsed_ms: self.elapsed.as_millis() as u64,
@@ -900,6 +999,13 @@ impl Run {
             rows_built,
             scroll_distance_px: self.scroll_distance,
             full_rows_built,
+            retained_work: workload.retained.as_ref().map(|grid| crate::retained::Report {
+                mounted: grid.mounted(), callbacks: grid.counts().since(self.retained_before),
+            }),
+            local_work,
+            sibling_work,
+            blur_work: page.blur().then_some(self.blur),
+            motion_work,
             full_scroll_distance_px: self.full_scroll_distance,
             camera_samples,
             changed_animation_samples: changed,

@@ -3,8 +3,13 @@
 //! Pass --scenario=combined --seconds=300 to stress all workloads in one viewport.
 //! See --help for filters and comparison options. No launcher data or network is required.
 
+mod local_blur;
+mod local_updates;
 mod metrics;
+mod motion_blur;
 mod pages;
+mod retained;
+mod siblings;
 mod ui;
 mod world;
 
@@ -32,12 +37,42 @@ cargo bench -p gpui-stress -- [options]
   --auto                 Measure consecutive pages, print results and exit
   --scenario=NAME        text, reflow, elements, list, full-list, animation, render, images,
                          3d, mixed, memory, combined (all workloads at once), all (sequential)
+                         retained-text, retained-elements, local-matrix, local-workspace, local-terminal, local-siblings, local-blur, blur-motion
+  --local-mutation=TYPE   same-width, width, color, geometry, animation, mixed
+  --local-targets=N       1, 4 or 16 real rows per logical packet
+  --local-pattern=TYPE    cluster or spread (four panels)
+  --local-context=TYPE    stable, scroll, width or mixed (inner-panel resize, not OS)
+  --local-rate=N          Logical packets / s (0 = frame-driven; default). Queue never drops.
+  --local-burst=N         Paced packets per arrival batch (1..=32)
+  --local-labels=TYPE    repeated (reuse) or novel (deterministic new prices)
+  --local-columns=TYPE    stable or reflow-stress; local-terminal defaults to stable
+  --local-geometry-check=on|off  Probe actual column/header/scroll geometry; not for timing
+  --local-seed=N          Deterministic synthetic seed (default 82)
+  --siblings-operation=TYPE   patch, replace, remove-insert, reorder, bounds or mixed
+  --siblings-parent-update=none|paint|resize
+                         Optional simultaneous parent paint or width changes
+  --siblings-count=N       1, 4 or 16 real children of one parent; reorder uses disjoint pairs
+  --siblings-pattern=TYPE cluster or spread
+  --verify-local         Compare local/animated blur Scene with a forced draw; not a perf run
+  --retained-reference   Force complete redraw only for additional retained and local workloads
+  --retained-dirty-hud   Also notify the HUD root on every retained-scenario update
+  --blur-sigma=N         local-blur only: 0..=32, one decimal
+  --blur-coverage=TYPE   small, panel, titlebar or full
+  --blur-kind=TYPE       backdrop or filter
+  --blur-damage=TYPE     inside or outside (outside not valid for full)
+  --motion-panes=N        blur-motion only: 1 or 4 panes
+  --motion-stacking=TYPE  disjoint or overlap
+  --motion-where=TYPE     back, front, panes, back-front, all
+  --motion-size=TYPE      compact (218×150) or standard (332×218)
+  --motion-sigma=N        Gaussian sigma 0.1..=32.0, default 12
+  --viewport=WxH          Fixed native logical size, default 1180x780
   --seconds=60           Measure each scene for this many seconds after warmup
   --warmup-seconds=3     Discard this many seconds before measuring
   --frames=N             Use a fixed sample count instead of a duration
   --warmup=40            Warmup count for --frames (UI draws, or presents in animation/3d)
   --load=1               Workload multiplier, 1, 2 or 4
   --backend=auto         auto, nova-dx11, nova-dx12, nova-vulkan, nova-opengl, nova-metal
+  --fifo                 Explicit native FIFO; default keeps the original auto VSync policy
   --output=PATH          Write JSON with raw samples and summaries
   --baseline=PATH        Compare matching runs, fail for a p95 regression over 10%
   --strict               Fail if a page exceeds its frame budget
@@ -82,6 +117,16 @@ impl Timing {
 struct Config {
     auto: bool,
     strict: bool,
+    fifo: bool,
+    retained_reference: bool,
+    retained_dirty_hud: bool,
+    local: local_updates::Options,
+    local_columns_selected: bool,
+    siblings: siblings::Options,
+    viewport: [u16; 2],
+    blur: local_blur::Options,
+    motion: motion_blur::Options,
+    verify_local: bool,
     page: Option<Page>,
     timing: Timing,
     load: usize,
@@ -95,6 +140,16 @@ impl Config {
         let mut config = Self {
             auto: false,
             strict: false,
+            fifo: false,
+            retained_reference: false,
+            retained_dirty_hud: false,
+            local: Default::default(),
+            local_columns_selected: false,
+            siblings: Default::default(),
+            viewport: [1180, 780],
+            blur: Default::default(),
+            motion: Default::default(),
+            verify_local: false,
             page: None,
             timing: Timing::seconds(60),
             load: 1,
@@ -106,10 +161,18 @@ impl Config {
         let mut frames = None;
         let mut warmup = None;
         let mut timed = false;
+        let mut local_changed = false;
+        let mut siblings_changed = false;
+        let mut blur_changed = false;
+        let mut motion_changed = false;
         for arg in std::env::args().skip(1) {
             let (key, value) = arg.split_once('=').unwrap_or((&arg, ""));
             match key {
                 "--auto" | "--bench" if value.is_empty() => config.auto = true,
+                "--fifo" if value.is_empty() => config.fifo = true,
+                "--retained-reference" if value.is_empty() => config.retained_reference = true,
+                "--retained-dirty-hud" if value.is_empty() => config.retained_dirty_hud = true,
+                "--verify-local" if value.is_empty() => config.verify_local = true,
                 "--strict" if value.is_empty() => {
                     config.strict = true;
                     config.auto = true;
@@ -125,21 +188,39 @@ impl Config {
                     timed = true;
                 }
                 "--load" => config.load = value.parse()?,
+                "--viewport" => {
+                    let (width, height) = value.split_once('x').context("viewport must be WxH")?;
+                    config.viewport = [width.parse()?, height.parse()?];
+                    ensure!((920..=2400).contains(&config.viewport[0]) && (600..=1400).contains(&config.viewport[1]),
+                        "viewport must be within 920x600..2400x1400");
+                },
                 "--backend" => {
                     config.backend = value.parse().map_err(|e| anyhow::anyhow!("{e}"))?
                 }
                 "--scenario" if value == "all" => config.page = None,
                 "--scenario" => {
                     config.page = Some(
-                        Page::ALL
-                            .into_iter()
+                        Page::available()
                             .find(|p| p.key() == value)
                             .with_context(|| format!("unknown scenario {value}"))?,
                     )
                 }
                 "--output" if !value.is_empty() => config.output = Some(PathBuf::from(value)),
                 "--baseline" if !value.is_empty() => baseline = Some(PathBuf::from(value)),
-                _ => bail!("unknown or incomplete option {arg}\n{HELP}"),
+                _ => {
+                    if config.local.parse(key, value)? {
+                        local_changed = true;
+                        config.local_columns_selected |= key == "--local-columns";
+                    } else if config.siblings.parse(key, value)? {
+                        siblings_changed = true;
+                    } else if config.blur.parse(key, value)? {
+                        blur_changed = true;
+                    } else if config.motion.parse(key, value)? {
+                        motion_changed = true;
+                    } else {
+                        bail!("unknown or incomplete option {arg}\n{HELP}");
+                    }
+                },
             }
         }
         if frames.is_some() || warmup.is_some() {
@@ -176,6 +257,32 @@ impl Config {
             "native backend unavailable in this build, choose from {:?}",
             RendererBackend::available_backends()
         );
+        if local_changed {
+            ensure!(config.page.is_some_and(Page::local), "local options require --scenario=local-matrix, local-workspace or local-terminal");
+        }
+        if blur_changed {
+            ensure!(config.page == Some(Page::LocalBlur), "blur options require --scenario=local-blur");
+            ensure!(config.blur.coverage != local_blur::Coverage::Full
+                || config.blur.damage != local_blur::Damage::Outside,
+                "the outside damage control cannot be used on full coverage");
+        }
+        if motion_changed {
+            ensure!(config.page == Some(Page::BlurMotion), "motion options require --scenario=blur-motion");
+        }
+        if siblings_changed {
+            ensure!(config.page == Some(Page::LocalSiblings), "siblings options require --scenario=local-siblings");
+        }
+        if config.verify_local {
+            ensure!(config.page.is_some_and(|page| page.local() || matches!(page, Page::BlurMotion | Page::LocalSiblings)),
+                "scene verification requires a local update scenario or blur-motion");
+            ensure!(config.auto && config.timing.unit == Unit::Frames && config.local.rate == 0
+                && !config.retained_reference && config.timing.warmup > 0 && config.timing.samples >= 2
+                && !config.retained_dirty_hud && baseline.is_none(),
+                "--verify-local requires --auto, frame-driven sampling, a positive frame warmup, and no reference/baseline/HUD modifiers");
+        }
+        if config.local.burst > 1 {
+            ensure!(config.local.rate > 0, "--local-burst > 1 requires a positive --local-rate");
+        }
         if let Some(path) = baseline {
             if let Some(output) = &config.output
                 && output.exists()
@@ -207,6 +314,9 @@ struct Lab {
     error: Option<String>,
     exit: Rc<Cell<bool>>,
     last_progress: Instant,
+    local_oracle_draw: bool,
+    local_oracle: Option<gpui::RetainedSceneOracle>,
+    oracle_hud: Option<Box<Run>>,
 }
 
 impl Lab {
@@ -216,10 +326,23 @@ impl Lab {
         self.run = None;
         self.error = None;
         self.workload = Workload::default();
+        self.local_oracle_draw = false;
+        self.local_oracle = self.config.verify_local.then(Default::default);
+        // The extra reference draw must see exactly the HUD the retained root
+        // saw, even after observe() has advanced the live counters.
+        self.oracle_hud = self.config.verify_local.then(|| Box::new(Run::new(&self.config)));
         if let Some(page) = page {
             self.report.pages.retain(|r| r.page != page);
+            if !self.config.local_columns_selected {
+                self.config.local.columns = if page == Page::LocalTerminal {
+                    local_updates::Options::stable_workspace().columns
+                } else {
+                    local_updates::Options::default().columns
+                };
+            }
             match Workload::new(page, self.config.load) {
-                Ok(workload) => {
+                Ok(mut workload) => {
+                    workload.mount_retained(page, self.config.load, self.config.local, self.config.siblings, self.config.blur, self.config.motion, cx);
                     self.workload = workload;
                     self.run = Some(Run::new(&self.config));
                     self.last_progress = Instant::now();
@@ -246,9 +369,36 @@ impl Lab {
         }
         self.scheduled = true;
         let this = cx.weak_entity();
+        let verify = self.config.verify_local;
         window.on_next_frame(move |window, cx| {
+            // The full reference draw must not happen while Lab's root entity is borrowed.
+            let result = if verify {
+                this.update(cx, |lab, _| {
+                    if std::mem::take(&mut lab.local_oracle_draw) { lab.local_oracle.take() } else { None }
+                }).ok().flatten().map(|mut oracle| {
+                    let result = oracle.verify(window, cx);
+                    (oracle, result)
+                })
+            } else {
+                None
+            };
             let _ = this.update(cx, |lab, cx| {
                 lab.scheduled = false;
+                if let Some((oracle, outcome)) = result {
+                    lab.local_oracle = Some(oracle);
+                    match outcome {
+                        Ok(changed) => {
+                            if let Some(local) = &mut lab.workload.local {
+                                local.note_scene(changed);
+                            } else if let Some(siblings) = &mut lab.workload.siblings {
+                                siblings.note_scene(changed);
+                            } else {
+                                lab.workload.motion.as_mut().expect("animated blur oracle").note_scene(changed);
+                            }
+                        },
+                        Err(err) => { lab.fail(format!("{err:#}"), cx); return; }
+                    }
+                }
                 if let Err(err) = lab.advance(window, cx) {
                     lab.fail(format!("{err:#}"), cx);
                 }
@@ -272,21 +422,58 @@ impl Lab {
         )?;
         if run.step != previous {
             self.last_progress = Instant::now();
+            if let Some(siblings) = &mut self.workload.siblings {
+                siblings.measure_finished_frame(cx);
+            }
+            if self.config.local.geometry_check
+                && let Some(local) = &mut self.workload.local {
+                local.note_geometry(cx)?;
+            }
         }
         if !run.complete(self.config.timing) {
             // Compositor-only pages sample on the owner. Rebuild the HUD at most 5 times/s.
             if !page.presentation_only() || run.hud_due() {
                 let first_sample = warming && !run.warming_up();
-                if run.step != previous || first_sample {
+                if let Some(local) = &mut self.workload.local {
+                    if first_sample { local.start_measurement(); }
+                    if run.step != previous || first_sample || self.config.local.rate != 0 {
+                        if local.advance(cx) {
+                            self.local_oracle_draw = self.config.verify_local;
+                            if self.config.retained_reference { window.refresh(); }
+                        }
+                    }
+                } else if let Some(siblings) = &mut self.workload.siblings {
+                    if first_sample { siblings.start_measurement(cx); }
+                    if run.step != previous || first_sample {
+                        siblings.advance(cx);
+                        self.local_oracle_draw = self.config.verify_local;
+                        if self.config.retained_reference { window.refresh(); }
+                    }
+                } else if let Some(motion) = &mut self.workload.motion {
+                    if run.step != previous || first_sample {
+                        motion.advance(first_sample, cx);
+                        self.local_oracle_draw = self.config.verify_local;
+                        if self.config.retained_reference { window.refresh(); }
+                    }
+                } else if run.step != previous || first_sample {
                     self.workload.advance(
                         page,
                         run.step,
                         self.config.load,
                         first_sample,
                         window,
+                        cx,
                     )?;
+                    if self.config.retained_reference && page.retained() {
+                        window.refresh();
+                    }
                 }
-                cx.notify();
+                // The model entity already requested a frame. Notifying
+                // the lab root as well would instead test a local mutation
+                // combined with a complete HUD refresh.
+                if (!page.retained() && !page.blur()) || !self.config.auto || self.config.retained_dirty_hud {
+                    cx.notify();
+                }
             }
             return Ok(());
         }
@@ -330,19 +517,20 @@ fn main() -> Result<()> {
     }
     let config = Config::parse()?;
     let auto = config.auto;
+    let [width, height] = config.viewport;
     let exit = Rc::new(Cell::new(false));
     let success = exit.clone();
     let completed = exit.clone();
     let options = RendererOptions {
         backend: config.backend,
-        present_mode: PresentModePreference::AutoVsync,
+        present_mode: if config.fifo { PresentModePreference::Fifo } else { PresentModePreference::AutoVsync },
         fallback: RendererFallback::Disabled,
         frame_metrics: true,
         ..Default::default()
     };
     gpui_platform::application_with_renderer_options(options).run(move |cx: &mut App| {
         cx.on_window_closed(move |cx| cx.quit()).detach();
-        let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
+        let bounds = Bounds::centered(None, size(px(f32::from(width)), px(f32::from(height))), cx);
         let result = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -365,6 +553,9 @@ fn main() -> Result<()> {
                         report: Report::default(),
                         error: None,
                         last_progress: Instant::now(),
+                        local_oracle_draw: false,
+                        local_oracle: None,
+                        oracle_hud: None,
                     };
                     let all = auto && lab.config.page.is_none();
                     lab.start(
