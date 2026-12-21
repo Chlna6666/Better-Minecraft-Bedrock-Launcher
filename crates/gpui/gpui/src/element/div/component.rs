@@ -196,6 +196,26 @@ impl Div {
         }
     }
 
+    pub(in crate::element) fn collect_passive_paint(
+        &mut self, layout: &DivLayout, paint: &mut crate::PassiveView, root: bool,
+    ) -> bool {
+        let base = &self.interactivity.base_style;
+        if !layout.direct || layout.direct_rect_clip || self.interactivity.hover_style.is_some()
+            || base.text.as_ref().is_some_and(|text| text.is_some())
+        {
+            return false;
+        }
+        if let Some(background) = base.background.as_ref().and_then(Fill::color)
+            && !background.is_transparent()
+        {
+            if !root { return false; }
+            let mut corners = crate::Corners::<crate::AbsoluteLength>::default();
+            corners.refine(&base.corner_radii);
+            paint.fill = Some((background, corners, base.border_style.unwrap_or_default()));
+        }
+        self.children.iter_mut().all(|child| child.collect_passive_paint(paint, false))
+    }
+
     fn interactivity_can_move(&self, capture: ScrollCapture) -> bool {
         let interactivity = &self.interactivity;
         let restore_input = capture == ScrollCapture::View;
@@ -213,19 +233,10 @@ impl Div {
             && interactivity.group_hover_style.is_none()
             && (restore_input || interactivity.active_style.is_none())
             && interactivity.group_active_style.is_none()
-            && interactivity.drag_over_styles.is_empty()
-            && interactivity.group_drag_over_styles.is_empty()
-            && (restore_buttons || (interactivity.mouse_down_listeners.is_empty()
-                && interactivity.mouse_up_listeners.is_empty()))
-            && interactivity.mouse_move_listeners.is_empty()
-            && interactivity.scroll_wheel_listeners.is_empty()
-            && interactivity.key_down_listeners.is_empty()
-            && interactivity.key_up_listeners.is_empty()
-            && interactivity.modifiers_changed_listeners.is_empty()
-            && interactivity.action_listeners.is_empty()
-            && interactivity.drop_listeners.is_empty()
+            && interactivity.input.as_deref().is_none_or(|input| {
+                input.can_move(restore_input, restore_buttons)
+            })
             && interactivity.can_drop_predicate.is_none()
-            && (restore_input || interactivity.click_listeners.is_empty())
             && interactivity.drag_listener.is_none()
             && interactivity.hover_listener.is_none()
             && (restore_input || interactivity.tooltip_builder.is_none())
@@ -286,6 +297,7 @@ pub struct DivLayout {
     pub(crate) child_layout_ids: SmallVec<[LayoutId; 2]>,
     pub(in crate::element) passive_leaf: bool,
     direct: bool,
+    direct_rect_clip: bool,
     fresh_hover: bool,
 }
 
@@ -316,6 +328,12 @@ fn style_allows_traversal_only(style: &Style, window: &Window, cx: &App) -> bool
                 true
             }
         }
+}
+
+fn static_rect_clip_mask(bounds: Bounds<Pixels>) -> crate::ContentMask<Pixels> {
+    // Match Style::overflow_mask for a two-axis, unbordered rectangle.
+    let bounds = Bounds::from_corners(bounds.origin, bounds.bottom_right());
+    crate::ContentMask { bounds, corner_bounds: bounds, corner_radii: Default::default() }
 }
 
 fn style_has_self_scene_primitives(style: &Style) -> bool {
@@ -365,6 +383,10 @@ impl Element for Div {
     type RequestLayoutState = DivLayout;
     type PrepaintState = DivPrepaint;
 
+    fn retained_div(&mut self) -> Option<&mut Div> {
+        Some(self)
+    }
+
     fn id(&self) -> Option<ElementId> {
         self.interactivity.element_id.clone()
     }
@@ -382,10 +404,10 @@ impl Element for Div {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let hover = self.interactivity.hover_style.is_some();
+        let clipped = clips_content(&self.interactivity.base_style);
         let simple = inspector_id.is_none()
             && self.prepaint_listener.is_none()
             && self.interactivity.base_style.mouse_cursor.is_none()
-            && !clips_content(&self.interactivity.base_style)
             && (if hover {
                 self.children.is_empty() && !cfg!(debug_assertions)
             } else {
@@ -394,10 +416,11 @@ impl Element for Div {
             && self.interactivity_can_move(ScrollCapture::Row);
         // A hover-only leaf with no history needs a hitbox, but no state slot.
         // An existing ID still has to resolve clicks and retire old tooltips.
-        let fresh_hover = simple && hover && global_id.is_some_and(|id| {
+        let fresh_hover = simple && !clipped && hover && global_id.is_some_and(|id| {
             !window.has_element_state::<super::state::InteractiveElementState>(id)
         });
         let mut direct = false;
+        let mut direct_rect_clip = false;
         let mut child_layout_ids = SmallVec::new();
         let image_cache = self
             .image_cache
@@ -415,7 +438,35 @@ impl Element for Div {
                         && style_allows_traversal_only(&style, window, cx)
                         && style.box_shadow.is_empty()
                         && !style.is_border_visible();
+                    if direct && clipped {
+                        // A passive clipped cell has no state to refine again
+                        // in prepaint/paint. Keep the same exact content mask
+                        // in both phases, including descendant hit testing.
+                        // Rounded, single-axis, interactive and scroll clips
+                        // keep the general route.
+                        direct_rect_clip = !hover
+                            && style.overflow.x == Overflow::Hidden
+                            && style.overflow.y == Overflow::Hidden
+                            && style.background.is_none()
+                            && style.corner_radii.top_left.is_zero()
+                            && style.corner_radii.top_right.is_zero()
+                            && style.corner_radii.bottom_left.is_zero()
+                            && style.corner_radii.bottom_right.is_zero();
+                        direct = direct_rect_clip;
+                    }
                     window.with_text_style(style.text_style().cloned(), |window| {
+                        // Simple containers don't observe child geometry during prepaint.
+                        // Stage a typical row's child IDs on the stack instead of retaining
+                        // a spilled SmallVec until paint. Still request and attach every
+                        // child, in order. Scroll handles, inspectors and bounds listeners
+                        // keep the complete original list below.
+                        if direct && (3..=8).contains(&self.children.len()) {
+                            let child_ids: SmallVec<[LayoutId; 8]> = self.children
+                                .iter_mut()
+                                .map(|child| child.request_layout(window, cx))
+                                .collect();
+                            return window.request_layout_slice(&style, &child_ids);
+                        }
                         child_layout_ids = self
                             .children
                             .iter_mut()
@@ -431,8 +482,9 @@ impl Element for Div {
             layout_id,
             DivLayout {
                 child_layout_ids,
-                passive_leaf: simple && !hover && self.children.is_empty(),
+                passive_leaf: simple && !clipped && !hover && self.children.is_empty(),
                 direct,
+                direct_rect_clip,
                 fresh_hover,
             },
         )
@@ -467,10 +519,13 @@ impl Element for Div {
             };
             if !self.children.is_empty() {
                 let text = self.interactivity.base_style.text.as_ref().filter(|text| text.is_some());
+                let mask = request_layout.direct_rect_clip.then(|| static_rect_clip_mask(bounds));
                 window.with_text_style(text.cloned(), |window| {
-                    for child in &mut self.children {
-                        child.prepaint(window, cx);
-                    }
+                    window.with_content_mask(mask, |window| {
+                        for child in &mut self.children {
+                            child.prepaint(window, cx);
+                        }
+                    });
                 });
             }
             return DivPrepaint {
@@ -641,16 +696,23 @@ impl Element for Div {
             }
         {
             self.interactivity.hovered = prepaint.hitbox.as_ref().map(|_| false);
-            self.paint_fill(bounds, window, cx);
+            // The general route emits no traversal-only scene record for
+            // a clipped box. Preserve that distinction for scroll replay.
+            if !request_layout.direct_rect_clip {
+                self.paint_fill(bounds, window, cx);
+            }
             if let Some(hitbox) = &prepaint.hitbox {
                 Interactivity::register_hover_style(hitbox, false, window);
             }
             if !self.children.is_empty() {
                 let text = self.interactivity.base_style.text.as_ref().filter(|text| text.is_some());
+                let mask = request_layout.direct_rect_clip.then(|| static_rect_clip_mask(bounds));
                 window.with_text_style(text.cloned(), |window| {
-                    for child in &mut self.children {
-                        child.paint(window, cx);
-                    }
+                    window.with_content_mask(mask, |window| {
+                        for child in &mut self.children {
+                            child.paint(window, cx);
+                        }
+                    });
                 });
             }
             return;
@@ -713,6 +775,90 @@ impl IntoElement for Div {
 
     fn into_element(self) -> Self::Element {
         self
+    }
+}
+
+#[cfg(test)]
+mod child_layout_tests {
+    use super::*;
+    use crate::{TestAppContext, canvas, px, size};
+    use std::{cell::RefCell, rc::Rc};
+
+    #[gpui::test]
+    fn static_rect_clip_preserves_child_bounds_and_masks_in_both_phases(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let render = |slow: bool, cx: &mut crate::VisualTestContext| {
+            let prepaint = Rc::new(RefCell::new(None));
+            let paint = Rc::new(RefCell::new(None));
+            let (state, _) = cx.draw(
+                point(px(11.), px(9.)),
+                size(px(80.), px(40.)),
+                |_, _| {
+                    let pre = prepaint.clone();
+                    let out = paint.clone();
+                    let inner = div().w(px(45.)).h(px(20.)).overflow_hidden()
+                        .child(canvas(
+                            move |bounds, window, _| {
+                                *pre.borrow_mut() = Some((bounds, window.content_mask(),
+                                    window.visual_content_mask()));
+                            },
+                            move |bounds, (), window, _| {
+                                *out.borrow_mut() = Some((bounds, window.content_mask(),
+                                    window.visual_content_mask()));
+                            },
+                        ).w(px(100.)).h(px(30.)));
+                    if slow { inner.on_children_prepainted(|_, _, _| {}) } else { inner }
+                },
+            );
+            assert_eq!(state.direct_rect_clip, !slow);
+            (prepaint.take().unwrap(), paint.take().unwrap())
+        };
+        let fast = render(false, cx);
+        let slow = render(true, cx);
+        assert_eq!(fast, slow);
+        assert_eq!(fast.0.1.bounds.size, size(px(45.), px(20.)));
+    }
+
+
+    #[gpui::test]
+    fn row_staging_preserves_bounds_order_and_paint_for_every_child(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for count in [2, 3, 6, 8, 9] {
+            let render = |observed: bool, cx: &mut crate::VisualTestContext| {
+                let geometry = Rc::new(RefCell::new(Vec::new()));
+                let paints = Rc::new(RefCell::new(Vec::new()));
+                let listener_bounds = Rc::new(RefCell::new(Vec::new()));
+                let (layout, _) = cx.draw(
+                    point(px(2.), px(3.)),
+                    size(px(160.), px(40.)),
+                    |_, _| {
+                        let row = div().flex().children((0..count).map(|i| {
+                            let pre = geometry.clone();
+                            let paint = paints.clone();
+                            canvas(
+                                move |bounds, _, _| pre.borrow_mut().push((i, bounds)),
+                                move |_, (), _, _| paint.borrow_mut().push(i),
+                            ).w(px(9. + i as f32)).h(px(11.))
+                        }));
+                        if observed {
+                            let target = listener_bounds.clone();
+                            row.on_children_prepainted(move |bounds, _, _| {
+                                *target.borrow_mut() = bounds;
+                            })
+                        } else { row }
+                    },
+                );
+                assert_eq!(paints.take(), (0..count).collect::<Vec<_>>());
+                let geometry = geometry.take();
+                assert_eq!(geometry.len(), count);
+                if observed {
+                    assert_eq!(layout.child_layout_ids.len(), count);
+                    assert_eq!(listener_bounds.take(), geometry.iter().map(|(_, b)| *b).collect::<Vec<_>>());
+                }
+                geometry
+            };
+            assert_eq!(render(false, cx), render(true, cx));
+        }
     }
 }
 

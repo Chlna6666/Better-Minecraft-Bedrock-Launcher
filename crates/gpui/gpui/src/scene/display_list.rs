@@ -162,6 +162,69 @@ impl Scene {
         Some(self.with_shared_root_draws(operations))
     }
 
+    /// Substitute just the changed draws of independent leaf ranges. A layer
+    /// contributes its bounds once to the ordering tree. Inside it the ink
+    /// may change, but the original draw slots and batches must still agree.
+    pub(crate) fn with_leaf_edits(
+        &self, fresh: &Self, edits: &[(Range<usize>, Range<usize>)],
+    ) -> Option<Self> {
+        use super::{Operations, PaintOperation, PaintOperationRef as Op, PrimitiveRef as Draw};
+
+        let mut delta = Operations::default();
+        let mut positions = Vec::new();
+        let mut rebatch = false;
+        let mut quads = Vec::new();
+        let mut mono = Vec::new();
+        let mut poly = Vec::new();
+        for (old, new) in edits {
+            if old.len() != new.len() || !self.paint_operations.range_is_replayable(old.clone()) {
+                return None;
+            }
+            let mut depth = 0usize;
+            let before = self.paint_operations.get_range(old.clone())?.views();
+            let after = fresh.paint_operations.get_range(new.clone())?.views();
+            for (i, (a, b)) in before.zip(after).enumerate() {
+                match (a, b) {
+                    (Op::StartLayer(a), Op::StartLayer(b)) if a == b => depth += 1,
+                    (Op::EndLayer, Op::EndLayer) => depth = depth.checked_sub(1)?,
+                    (Op::Primitive(a), Op::Primitive(b)) => {
+                        if a.animation_id().is_some() || b.animation_id().is_some()
+                            || depth == 0 && super::Painter::ordering_bounds(a) != super::Painter::ordering_bounds(b)
+                        {
+                            return None;
+                        }
+                        let mut draw = b.to_primitive();
+                        draw.set_order(a.order());
+                        if a.visually_eq(draw.as_ref()) { continue; }
+                        if std::mem::discriminant(&a) != std::mem::discriminant(&b) { return None; }
+                        rebatch |= !a.has_same_batch_topology(draw.as_ref());
+                        let j = positions.len();
+                        match a {
+                            Draw::Quad(q) => quads.push((self.quads.position_of(q)?, j)),
+                            Draw::MonochromeSprite(g) => mono.push((self.monochrome_sprites.position_of(g)?, j)),
+                            Draw::PolychromeSprite(g) => poly.push((self.polychrome_sprites.position_of(g)?, j)),
+                            _ => return None,
+                        }
+                        positions.push(old.start + i);
+                        delta.push(PaintOperation::Primitive(draw));
+                    }
+                    _ => return None,
+                }
+            }
+            if depth != 0 { return None; }
+        }
+        delta.finish();
+        let operations = self.paint_operations.replaced(&delta, &positions)?;
+        let mut result = self.with_shared_root_draws(operations);
+        result.quads.patch(&delta, &mut quads, false, |r, s| r.share_quad_run(s))?;
+        let source = if rebatch { &result.paint_operations } else { &delta };
+        result.monochrome_sprites.patch(source, &mut mono, rebatch, |r, s| r.share_mono_run(s))?;
+        result.polychrome_sprites.patch(source, &mut poly, rebatch, |r, s| r.share_poly_run(s))?;
+        if rebatch { result.prepare_batches(); }
+        result.replayed_primitives -= positions.len();
+        Some(result)
+    }
+
     /// Both equal-length placement and marker-only boundary candidates
     /// have exactly the same ordinary root draw topology.
     fn with_shared_root_draws(&self, operations: super::Operations) -> Self {

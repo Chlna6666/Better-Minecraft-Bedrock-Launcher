@@ -543,7 +543,10 @@ impl TaffyLayoutEngine {
         trim_to_working_set!(self.committed_claim_log, claim_count);
         trim_to_working_set!(self.layout_bounds_scratch_space, node_working_set);
         trim_to_working_set!(self.bounds_mutations, node_working_set);
+        self.reset_frame_metrics();
+    }
 
+    fn reset_frame_metrics(&mut self) {
         self.nodes_requested = 0;
         self.measured_nodes_requested = 0;
         self.roots_computed = 0;
@@ -955,6 +958,16 @@ impl TaffyLayoutEngine {
         spans: &LayoutClaimBlocks,
         root: LayoutId,
     ) -> Option<LayoutClaimBlocks> {
+        // The frequent case for sibling views is one short native request
+        // packet, with no lazy Prepaint claims. Admit it without scanning or
+        // looking up its native owners twice.
+        if self.detached_boundary.is_none()
+            && let ([span], []) = (spans.request_blocks(), spans.prepaint_blocks())
+            && let Some(adopted) = self.try_keep_short_request(span.clone(), root)
+        {
+            return Some(LayoutClaimBlocks::request(adopted));
+        }
+
         let start = self.claimed_key_log.len();
         let first_len: usize = spans.request_blocks().iter().map(Range::len).sum();
         let intervals: smallvec::SmallVec<[Range<usize>; 4]> = spans.iter().cloned().collect();
@@ -963,6 +976,50 @@ impl TaffyLayoutEngine {
         let mut result = LayoutClaimBlocks::request(start..middle);
         result.push_prepaint(middle..kept.end);
         Some(result)
+    }
+
+    fn try_keep_short_request(
+        &mut self, span: Range<usize>, root: LayoutId,
+    ) -> Option<Range<usize>> {
+        const INLINE_CLAIMS: usize = 12;
+        let source = self.committed_claim_log.get(span)?;
+        if source.is_empty() || source.len() > INLINE_CLAIMS { return None; }
+
+        let mut previous = [0; INLINE_CLAIMS];
+        let mut visited = 0;
+        let mut has_root = false;
+        let mut committed = 0;
+        for (index, entry) in source.iter().enumerate() {
+            if let Some(claim) = entry {
+                let Some(node) = self.persistent_nodes.get_mut(&claim.key) else { break; };
+                if node.id != claim.id || node.offscreen || node.claimed_in_frame == self.request_frame
+                    || self.robbed_parents.contains(&node.id)
+                {
+                    break;
+                }
+                previous[index] = node.claimed_in_frame;
+                node.claimed_in_frame = self.request_frame;
+                has_root |= node.id == root;
+                committed += 1;
+            }
+            visited = index + 1;
+        }
+        if visited != source.len() || !has_root {
+            // A missing/stale root or duplicate must leave precisely the old
+            // generations behind. No layout or claim-log order has changed.
+            // The slow path also preserves the accepted duplicate-log case.
+            for (entry, &generation) in source[..visited].iter().zip(&previous) {
+                if let Some(claim) = entry {
+                    self.persistent_nodes.get_mut(&claim.key).expect("visited claim").claimed_in_frame = generation;
+                }
+            }
+            return None;
+        }
+
+        let start = self.claimed_key_log.len();
+        self.claimed_this_frame += committed;
+        self.claimed_key_log.extend_from_slice(source);
+        Some(start..self.claimed_key_log.len())
     }
 
     fn claims_valid(&self, claims: &[Option<LayoutClaim>]) -> bool {
@@ -1039,6 +1096,49 @@ impl TaffyLayoutEngine {
             }
         }
         Some(held)
+    }
+
+    /// A passive content edit keeps the committed claims and their offsets.
+    /// A normal layout request records every changed native input in layout_changes.
+    pub(crate) fn patch_revision(&self) -> Option<u64> {
+        (self.detached_boundary.is_none() && self.claimed_key_log.is_empty()
+            && self.anonymous_nodes.is_empty() && self.pending_replays.is_empty()
+            && self.claimed_this_frame == 0).then_some(self.layout_changes)
+    }
+
+    pub(crate) fn same_patch_nodes(
+        &self, previous: &LayoutClaimBlocks, current: &LayoutClaimBlocks, root: LayoutId,
+    ) -> bool {
+        let ([old], [new], [], []) = (previous.request_blocks(), current.request_blocks(),
+            previous.prepaint_blocks(), current.prepaint_blocks()) else { return false; };
+        let Some(nodes) = self.committed_claim_log.get(old.clone()) else { return false; };
+        self.claimed_key_log.get(new.clone()) == Some(nodes)
+            && nodes.iter().flatten().any(|node| node.id == root)
+            && !self.robbed_parents.contains(&root)
+            && self.native_layout.dirty(root.into()).is_ok_and(|dirty| !dirty)
+    }
+
+    pub(crate) fn settle_patch(&mut self, revision: u64, window: &mut Window, cx: &mut App) -> bool {
+        if self.layout_changes != revision || !self.anonymous_nodes.is_empty() { return false; }
+        self.replay_pending_measures(window, cx);
+        self.layout_changes == revision && self.pending_replays.is_empty()
+    }
+
+    /// Only the probed nodes advanced to the next request epoch. Retire those
+    /// probes without rotating the committed log or sweeping unrelated nodes.
+    pub(crate) fn finish_patch(&mut self) {
+        for claim in self.claimed_key_log.drain(..).flatten() {
+            let node = self.persistent_nodes.get_mut(&claim.key).expect("verified layout claim");
+            debug_assert_eq!(node.id, claim.id);
+            node.claimed_in_frame = self.request_frame.wrapping_sub(1);
+        }
+        self.claimed_this_frame = 0;
+        self.persistent_layout_reuses = 0;
+        self.reset_frame_metrics();
+    }
+
+    pub(crate) fn requested_size(&self, id: LayoutId) -> Option<taffy::Size<taffy::Dimension>> {
+        self.native_layout.style(id.into()).ok().map(|style| style.size)
     }
 
     pub(crate) fn layout_parent(&self, id: LayoutId) -> Option<LayoutId> {
@@ -1606,6 +1706,17 @@ impl TaffyLayoutEngine {
             &mut App,
         ) -> Size<Pixels> + 'static,
     ) -> LayoutId {
+        let (native, fingerprint) = {
+            let cached = self.default_measured_style(rem_size, scale_factor);
+            (cached.native.clone(), cached.fingerprint)
+        };
+        self.request_native_measured_node(
+            owner, lingers, native, fingerprint,
+            key, replayable, state_ready, measure,
+        )
+    }
+
+    fn default_measured_style(&mut self, rem_size: Pixels, scale_factor: f32) -> &DefaultMeasuredStyle {
         if self.default_measured_style.as_ref().is_none_or(|cached| {
             cached.rem_size.0.to_bits() != rem_size.0.to_bits()
                 || cached.scale_bits != scale_factor.to_bits()
@@ -1620,10 +1731,39 @@ impl TaffyLayoutEngine {
                 fingerprint: hasher.finish(),
             });
         }
-        let cached = self.default_measured_style.as_ref().expect("default measured style");
-        self.request_native_measured_node(
-            owner, lingers, cached.native.clone(), cached.fingerprint,
-            key, replayable, state_ready, measure,
+        self.default_measured_style.as_ref().expect("default measured style")
+    }
+
+    /// Text with intrinsic size always uses the default native style. This
+    /// shares the same exact rem/DPI fingerprint as ordinary measured text,
+    /// without building or hashing a Style for each unchanged label.
+    pub(crate) fn request_intrinsic_text_size(
+        &mut self,
+        owner: Option<u64>,
+        lingers: bool,
+        rem_size: Pixels,
+        scale_factor: f32,
+        measured: Size<Pixels>,
+    ) -> LayoutId {
+        let _work = crate::window::element_work::begin_named(
+            "layout_intrinsic_text_request",
+            crate::window::element_work::ElementWorkPhase::Layout,
+        );
+        self.nodes_requested = self.nodes_requested.saturating_add(1);
+        self.measured_nodes_requested = self.measured_nodes_requested.saturating_add(1);
+        let fingerprint = self.default_measured_style(rem_size, scale_factor).fingerprint;
+        self.request_persistent_node(
+            owner,
+            lingers,
+            &[],
+            Some(MeasureRequest {
+                key: Some(MeasurementKey::Size(SizeMeasurement::Intrinsic(measured))),
+                replayable: false,
+                state_ready: true,
+                build: || None,
+            }),
+            Some(fingerprint),
+            || Style::default().to_taffy(rem_size, scale_factor),
         )
     }
 
@@ -2126,6 +2266,37 @@ mod tests {
         ])
     }
 
+    #[test]
+    fn short_sibling_request_admission_rolls_back_exact_stamps_and_keeps_tombstones() {
+        let mut engine = TaffyLayoutEngine::new();
+        let left_key = owner(&row_id(444));
+        let right_key = owner(&row_id(445));
+        let left = engine.request_layout(Some(left_key), true, Style::default(), crate::px(16.), 1., &[]);
+        let right = engine.request_layout(Some(right_key), true, Style::default(), crate::px(16.), 1., &[]);
+        let left_claim = LayoutClaim { key: left_key, id: left };
+        let right_claim = LayoutClaim { key: right_key, id: right };
+        engine.committed_claim_log = vec![Some(left_claim), None, Some(right_claim)];
+        engine.claimed_key_log.clear();
+        engine.claimed_this_frame = 0;
+        engine.request_frame = 99;
+        engine.persistent_nodes.get_mut(&left_key).unwrap().claimed_in_frame = 17;
+        engine.persistent_nodes.get_mut(&right_key).unwrap().claimed_in_frame = 99;
+        assert!(engine.try_keep_short_request(0..3, left).is_none()); // conflict at final claim
+        assert_eq!(engine.persistent_nodes[&left_key].claimed_in_frame, 17);
+        assert_eq!(engine.persistent_nodes[&right_key].claimed_in_frame, 99);
+        assert!(engine.claimed_key_log.is_empty());
+        assert_eq!(engine.claimed_this_frame, 0);
+        engine.persistent_nodes.get_mut(&right_key).unwrap().claimed_in_frame = 31;
+        let unknown = engine.request_layout(None, false, Style::default(), crate::px(16.), 1., &[]);
+        let start = engine.claimed_key_log.len();
+        assert!(engine.try_keep_short_request(0..3, unknown).is_none()); // fully seen, no root
+        assert_eq!(engine.persistent_nodes[&left_key].claimed_in_frame, 17);
+        assert_eq!(engine.persistent_nodes[&right_key].claimed_in_frame, 31);
+        assert_eq!(engine.try_keep_short_request(0..3, right), Some(start..start+3));
+        assert!(engine.claimed_key_log[start+1].is_none());
+        assert_eq!(engine.claimed_this_frame, 2);
+    }
+
     fn list_id() -> GlobalElementId {
         GlobalElementId::from_path(&[ElementId::from("list")])
     }
@@ -2456,6 +2627,31 @@ mod tests {
     }
 
     #[test]
+    fn default_intrinsic_text_style_matches_general_layout_across_rem_and_dpi() {
+        let mut engine = TaffyLayoutEngine::new();
+        let fast_key = owner(&row_id(0));
+        let reference_key = owner(&row_id(1));
+        let mut ids = None;
+        for (rem_size, scale_factor, width) in [(16., 1., 20.), (16., 1., 23.), (19., 1.25, 19.), (12., 2., 30.), (16., 1., 20.)] {
+            let measured = crate::size(crate::px(width), crate::px(13.));
+            let rem_size = crate::px(rem_size);
+            let fast = engine.request_intrinsic_text_size(Some(fast_key), false, rem_size, scale_factor, measured);
+            let reference = engine.request_size_layout(
+                Some(reference_key), false, Style::default(), rem_size, scale_factor,
+                SizeMeasurement::Intrinsic(measured),
+            );
+            assert_eq!(engine.native_layout.style(fast.into()), engine.native_layout.style(reference.into()));
+            assert_eq!(engine.persistent_nodes[&fast_key].style_fingerprint,
+                engine.persistent_nodes[&reference_key].style_fingerprint);
+            assert!(engine.has_measure_context(fast));
+            assert!(engine.has_measure_context(reference));
+            if let Some(prior) = ids { assert_eq!((fast, reference), prior); }
+            ids = Some((fast, reference));
+            engine.clear();
+        }
+    }
+
+    #[test]
     fn measurement_context_follows_native_node_lifetime() {
         let mut engine = TaffyLayoutEngine::new();
         let key = owner(&list_id());
@@ -2679,5 +2875,146 @@ mod tests {
 
         assert!(engine.root_constraints.capacity() < roots_capacity);
         assert!(engine.absolute_layout_bounds.capacity() < bounds_capacity);
+    }
+
+    // Compare the retained GPUI adapter with an independently constructed
+    // layout for each effective model, not merely a forced draw with the same
+    // underlying native cache. Both dimensions and actual sibling origins matter.
+    #[gpui::test]
+    fn child_parent_cache_retained_gpui_matches_fresh_flex_and_grid(cx: &mut crate::TestAppContext) {
+        #[derive(Clone, Copy)]
+        struct Model {
+            intrinsic: Option<(u64, f32, f32)>,
+            fixed: (f32, f32),
+            reversed: bool,
+        }
+        type Geometry = [Option<Bounds<Pixels>>; 5];
+        fn sample(
+            engine: &mut TaffyLayoutEngine,
+            arrangement: crate::Display,
+            model: Model,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (Geometry, [Option<LayoutId>; 5]) {
+            let rem = crate::px(16.);
+            let scale = window.scale_factor();
+            let fixed_style = |w: f32, h: f32| Style {
+                size: size(crate::px(w).into(), crate::px(h).into()),
+                flex_shrink: 0.,
+                ..Style::default()
+            };
+            let container = |display| Style {
+                display,
+                flex_direction: crate::FlexDirection::Column,
+                align_items: Some(crate::AlignItems::FlexStart),
+                flex_shrink: 0.,
+                ..Style::default()
+            };
+            let child = model.intrinsic.map(|(key, w, h)| {
+                engine.request_intrinsic_text_size(
+                    Some(key), true, rem, scale, size(crate::px(w), crate::px(h)),
+                )
+            });
+            let fixed = engine.request_layout(Some(3), true, fixed_style(model.fixed.0, model.fixed.1), rem, scale, &[]);
+            let footer = engine.request_layout(Some(4), true, fixed_style(11., 7.), rem, scale, &[]);
+            let mut children: Vec<_> = child.into_iter().chain([fixed]).collect();
+            if model.reversed { children.reverse(); }
+            let branch = engine.request_layout(Some(5), true, container(arrangement), rem, scale, &children);
+            let root = engine.request_layout(Some(6), false, container(crate::Display::Flex), rem, scale, &[branch, footer]);
+            engine.compute_layout(root, size(AvailableSpace::MaxContent, AvailableSpace::MaxContent), window, cx);
+            let ids = [Some(root), Some(branch), child, Some(fixed), Some(footer)];
+            (ids.map(|id| id.map(|id| engine.layout_bounds(id, scale))), ids)
+        }
+        let initial = Model { intrinsic: Some((1, 20., 15.)), fixed: (13., 10.), reversed: false };
+        let text_edit = Model { intrinsic: Some((1, 48., 27.)), ..initial };
+        let style_edit = Model { fixed: (59., 14.), ..text_edit };
+        let identity_replaced = Model { intrinsic: Some((2, 34., 12.)), ..style_edit };
+        let removed = Model { intrinsic: None, ..identity_replaced };
+        let reinserted = Model { intrinsic: Some((1, 44., 29.)), ..removed };
+        let reordered = Model { reversed: true, ..reinserted };
+        let visual = cx.add_empty_window();
+        visual.update(|window, cx| {
+            for arrangement in [crate::Display::Flex, crate::Display::Grid] {
+                let mut persistent = TaffyLayoutEngine::new();
+                let mut seen = Vec::new();
+                for (step, model) in [
+                    initial, text_edit, style_edit, identity_replaced, removed, reinserted, reordered, reordered,
+                ].into_iter().enumerate() {
+                    let (retained, ids) = sample(&mut persistent, arrangement, model, window, cx);
+                    let (fresh, _) = sample(&mut TaffyLayoutEngine::new(), arrangement, model, window, cx);
+                    assert_eq!(retained, fresh, "{arrangement:?} geometry stale at step {step}");
+                    if let Some((baseline, previous)) = seen.last() {
+                        let baseline: &Geometry = baseline;
+                        let previous: &[Option<LayoutId>; 5] = previous;
+                        assert_eq!(ids[0], previous[0], "root must remain persistent");
+                        assert_eq!(ids[1], previous[1], "parent must remain persistent");
+                        assert_eq!(ids[3], previous[3], "unchanged fixed node identity");
+                        match step {
+                            1 => {
+                                assert_eq!(ids[2], previous[2]);
+                                assert!(retained[0].unwrap().size.width > baseline[0].unwrap().size.width);
+                                assert!(retained[4].unwrap().origin.y > baseline[4].unwrap().origin.y);
+                            },
+                            2 => {
+                                assert!(retained[0].unwrap().size.width > baseline[0].unwrap().size.width);
+                                assert!(retained[4].unwrap().origin.y > baseline[4].unwrap().origin.y);
+                            },
+                            3 => assert_ne!(ids[2], previous[2], "replacement must have a different native identity"),
+                            4 => assert!(retained[4].unwrap().origin.y < baseline[4].unwrap().origin.y),
+                            5 => assert!(retained[4].unwrap().origin.y > baseline[4].unwrap().origin.y),
+                            6 => assert_ne!(retained[3].unwrap().origin, baseline[3].unwrap().origin),
+                            7 => assert!(persistent.layout_cache_reused_roots > 0, "must actually reuse the cached root"),
+                            _ => unreachable!(),
+                        }
+                    }
+                    seen.push((retained, ids));
+                    persistent.clear();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn child_parent_cache_upstream_context_topology_invalidates_auto_parent() {
+        use taffy::{
+            AlignItems, FlexDirection, LayoutOutput, Style as TaffyStyle, TaffyTree,
+            geometry::Size as NativeSize,
+        };
+        let inner = TaffyStyle {
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::FLEX_START,
+            ..TaffyStyle::default()
+        };
+        let mut native = TaffyTree::<NativeSize<f32>>::new();
+        let leaf_style = TaffyStyle::default();
+        let measured = native.new_leaf_with_context(leaf_style.clone(), NativeSize { width: 19., height: 12. }).unwrap();
+        let next = native.new_leaf_with_context(leaf_style.clone(), NativeSize { width: 7., height: 8. }).unwrap();
+        let branch = native.new_with_children(inner.clone(), &[measured, next]).unwrap();
+        let root = native.new_with_children(inner, &[branch]).unwrap();
+        let settle = |native: &mut TaffyTree<NativeSize<f32>>| {
+            native.compute_layout_with_measure(root, NativeSize { width: taffy::AvailableSpace::MaxContent, height: taffy::AvailableSpace::MaxContent }, |inputs, _, context, _| {
+                let size = context.unwrap();
+                LayoutOutput::from_outer_size(NativeSize {
+                    width: inputs.known_dimensions.width.unwrap_or(size.width),
+                    height: inputs.known_dimensions.height.unwrap_or(size.height),
+                })
+            }).unwrap();
+            let actual = native.layout(root).unwrap().size;
+            let sibling_y = native.layout(next).unwrap().location.y;
+            (actual.width, actual.height, sibling_y)
+        };
+        assert_eq!(settle(&mut native), (19., 20., 12.));
+        native.set_node_context(measured, Some(NativeSize { width: 41., height: 29. })).unwrap();
+        assert!(native.dirty(root).unwrap(), "upstream context-change propagation");
+        assert_eq!(settle(&mut native), (41., 37., 29.));
+        native.set_children(branch, &[next]).unwrap();
+        assert_eq!(settle(&mut native), (7., 8., 0.));
+        let substitute = native.new_leaf_with_context(leaf_style, NativeSize { width: 24., height: 13. }).unwrap();
+        native.set_children(branch, &[next, substitute]).unwrap();
+        assert_eq!(settle(&mut native), (24., 21., 0.));
+        native.set_children(branch, &[substitute, next]).unwrap();
+        assert_eq!(settle(&mut native), (24., 21., 13.));
+        native.set_children(branch, &[measured, next]).unwrap();
+        assert_eq!(settle(&mut native), (41., 37., 29.));
     }
 }

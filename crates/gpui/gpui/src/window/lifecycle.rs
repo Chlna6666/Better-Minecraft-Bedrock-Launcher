@@ -761,6 +761,15 @@ impl WindowInvalidator {
         removed
     }
 
+    pub(super) fn preserves_view_reads(&self, owner: EntityId, reads: &crate::RenderDependencies) -> bool {
+        let inner = self.inner.borrow();
+        match inner.view_reads.get(&Some(owner)) {
+            Some(old) => old.route == Some(owner) && old.reads.same_routes(reads)
+                && old.reads.states == reads.states,
+            None => reads.entities.is_empty() && reads.globals.is_empty() && reads.states.is_empty(),
+        }
+    }
+
     pub(in crate::window) fn commit_frame_dependencies(
         &self,
         log: &mut crate::AppDependencies,

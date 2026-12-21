@@ -641,6 +641,25 @@ impl Operations {
                     })))
     }
 
+    /// A fixed-size replacement keeps the logical occurrence of each slot,
+    /// even when its payload moves to a different physical page.
+    pub(super) fn replaced(&self, delta: &Self, positions: &[usize]) -> Option<Self> {
+        if delta.len != positions.len() || !delta.pending.is_empty() { return None; }
+        let mut result = Self::default();
+        let mut cursor = 0;
+        for (i, &position) in positions.iter().enumerate() {
+            if position < cursor || position >= self.len { return None; }
+            result.share_impl(self, cursor..position, ShareIdentity::Retained);
+            let (_, start, segment) = delta.segments.locate(i);
+            let segment = segment?;
+            let slot = segment.range.start + i - start;
+            result.append_identified(Arc::clone(&segment.owner), slot..slot + 1, self.logical_identity(position)?);
+            cursor = position + 1;
+        }
+        result.share_impl(self, cursor..self.len, ShareIdentity::Retained);
+        Some(result)
+    }
+
     /// Replace sorted, distinct scroll markers using sparse tree slices. All changed
     /// markers share one new physical page; untouched ranges keep their
     /// owners and prefix states. Failure never mutates the source.

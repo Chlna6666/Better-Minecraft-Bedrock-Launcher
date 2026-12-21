@@ -506,7 +506,7 @@ impl Painter {
         )
     }
 
-    fn ordering_bounds(primitive: PrimitiveRef<'_>) -> Bounds<ScaledPixels> {
+    pub(super) fn ordering_bounds(primitive: PrimitiveRef<'_>) -> Bounds<ScaledPixels> {
         // A retained animation can move geometry into its fixed clip after paint.
         // Reserve ordering across that clip so replay cannot discard the primitive
         // or reorder static siblings when the presentation sample changes.

@@ -5,6 +5,10 @@ use crate::{
 };
 use anyhow::Result;
 use crate::layout::LayoutClaimBlocks;
+use crate::window::{
+    PrepaintStateIndex, RetainedPaintContext, RetainedViewRecord, StateAccessBlocks, ViewRebuild,
+    ViewRetentionSlot, ViewSplice,
+};
 use crate::window::scroll_views::{ScrollBinding, ScrollViewCapture};
 use std::{any::TypeId, fmt, ops::Range, rc::Rc};
 
@@ -61,11 +65,11 @@ impl AnyView {
 
     #[inline(never)]
     fn render_element(&self, window: &mut Window, cx: &mut App) -> AnyElement {
+        let type_name = cx.entities.type_name_for_id(self.entity_id()).unwrap_or("unknown");
+        window.record_rendered_view(self.entity_id(), type_name);
         let _work = if crate::window::element_work::enabled() {
             crate::window::element_work::begin_named(
-                cx.entities
-                    .type_name_for_id(self.entity_id())
-                    .unwrap_or("unknown"),
+                type_name,
                 crate::window::element_work::ElementWorkPhase::Render,
             )
         } else {
@@ -126,97 +130,94 @@ impl IntoElement for ViewElement {
     }
 }
 
+/// Native text nodes and the optional backdrop of a passive leaf view.
+/// The layout engine owns their measurements. Never retain arena elements.
+#[derive(Default)]
+pub(crate) struct PassiveView {
+    pub(super) fill: Option<(crate::Background, crate::Corners<crate::AbsoluteLength>, crate::BorderStyle)>,
+    pub(super) text: Vec<(LayoutId, crate::TextLayout)>,
+}
+
+impl PassiveView {
+    pub(crate) fn prepaint(&self, window: &mut Window, cx: &mut App) {
+        for (id, text) in &self.text {
+            let bounds = window.layout_bounds(*id);
+            text.prepaint(bounds, "retained plain text", *id, window, cx);
+        }
+    }
+
+    pub(crate) fn paint(&self, bounds: Bounds<crate::Pixels>, window: &mut Window, cx: &mut App) {
+        if let Some((background, corners, border)) = self.fill
+            && !window.static_quad_is_outside_clip(bounds)
+        {
+            let radii = corners.to_pixels(window.rem_size()).clamp_radii_for_quad_size(bounds.size);
+            crate::paint_background_fill(window, bounds, background, radii, border);
+        }
+        for (_, text) in &self.text {
+            text.paint("retained plain text", window, cx);
+        }
+    }
+}
+
 /// Frame-local state for an automatically retained view.
 #[doc(hidden)]
 pub struct ViewRequestLayout {
-    kind: ViewRequestLayoutKind,
-    rebuild: Option<Rc<crate::window::ViewRebuild>>,
+    kind: ViewBody,
+    root: LayoutId,
+    claims: LayoutClaimBlocks,
+    states: StateAccessBlocks,
+    pub(crate) rebuild: Option<Rc<ViewRebuild>>,
     splice_safe: bool,
-    scroll_capture: Option<Box<ScrollViewCapture>>,
     scroll_read_start: Option<usize>,
+    prepared: Option<PreparedView>,
+}
+
+enum ViewBody {
+    Built(AnyElement),
+    Spliced(Box<ViewSplice>),
+    Retained {
+        record: RetainedViewRecord,
+        source: usize,
+        scrolled: Option<(u64, ScrollBinding)>,
+    },
+}
+
+/// All paths reserve the same position before prepainting descendants and
+/// publish it only once their paint and scene ranges are known.
+struct PreparedView {
+    slot: Option<ViewRetentionSlot>,
+    descendant_count: usize,
+    range: Range<PrepaintStateIndex>,
+    context: Rc<RetainedPaintContext>,
+    capture: Option<Box<ScrollViewCapture>>,
 }
 
 impl ViewRequestLayout {
-    /// Only a freshly built, already prepainted View subtree can enter
-    /// a visible row capture. Every actual descendant must qualify; a
-    /// retained root replay or an independent scroll source is rejected.
+    /// Only newly built, prepainted subtrees without an independent scroll source qualify.
     pub(crate) fn can_capture_row_view(&mut self) -> bool {
-        if self.scroll_capture.is_some() { return false; }
-        let ViewRequestLayoutKind::Built { element, retention, .. } = &mut self.kind else {
-            return false;
-        };
-        retention.slot.is_some()
+        let ViewBody::Built(element) = &mut self.kind else { return false; };
+        matches!(&self.prepared, Some(PreparedView { slot: Some(_), capture: None, .. }))
             && element.can_capture_scrolling_subtree_with_views(crate::ScrollCapture::Row, true)
     }
 
-    /// Transfer the gap's complete request-layout span. Nested lifecycle
-    /// states resolve relocated offsets at release/commit.
     pub(crate) fn adopt_prebuilt_layout(
-        &mut self, window: &mut Window,
-        claims: &LayoutClaimBlocks, states: &crate::window::StateAccessBlocks,
+        &mut self, window: &mut Window, claims: &LayoutClaimBlocks, states: &StateAccessBlocks,
     ) -> bool {
-        let ViewRequestLayoutKind::Built { layout_root, layout_claims, layout_state_range, .. } = &mut self.kind else {
-            return false;
-        };
-        if layout_claims != claims || layout_state_range != states {
+        if !matches!(self.kind, ViewBody::Built(_)) || &self.claims != claims || &self.states != states {
             return false;
         }
-        let Some((moved_claims, moved_states)) = window.adopt_gap_layout_spans(*layout_root, claims, states) else {
+        let Some(spans) = window.adopt_gap_layout_spans(self.root, claims, states) else {
             return false;
         };
-        *layout_claims = moved_claims;
-        *layout_state_range = moved_states;
+        (self.claims, self.states) = spans;
         true
     }
-}
-
-enum ViewRequestLayoutKind {
-    /// The view's committed layout was claimed and its subtree is drawn again unless prepaint
-    /// finds that what it inherits changed.
-    Retained {
-        admission: crate::window::RetainedViewRecord,
-        // Logical position in the immutable committed frame for this draw.
-        source_index: Option<usize>,
-        layout_claims: LayoutClaimBlocks,
-        layout_state_range: crate::window::StateAccessBlocks,
-        retention: RetentionDraft,
-        reused: Option<ReusedView>,
-        allow_reuse: bool,
-    },
-    Spliced {
-        splice: Option<Box<crate::window::ViewSplice>>,
-        retention: RetentionDraft,
-        prepaint_range: Option<Range<crate::window::PrepaintStateIndex>>,
-        context: Option<Rc<crate::window::RetainedPaintContext>>,
-    },
-    /// The view was built this frame and will be recorded for the next one.
-    Built {
-        element: AnyElement,
-        layout_root: LayoutId,
-        layout_claims: LayoutClaimBlocks,
-        prepaint_range: Option<Range<crate::window::PrepaintStateIndex>>,
-        context: Option<Rc<crate::window::RetainedPaintContext>>,
-        layout_state_range: crate::window::StateAccessBlocks,
-        retention: RetentionDraft,
-    },
-}
-
-/// This frame's record position and the views drawn inside it.
-#[derive(Default)]
-struct RetentionDraft {
-    slot: Option<crate::window::ViewRetentionSlot>,
-    nested: Range<usize>,
-}
-
-struct ReusedView {
-    prepaint_range: Range<crate::window::PrepaintStateIndex>,
-    context: Rc<crate::window::RetainedPaintContext>,
-    scrolled: Option<(u64, ScrollBinding)>,
 }
 
 impl Element for ViewElement {
     type RequestLayoutState = ViewRequestLayout;
     type PrepaintState = ();
+
     fn id(&self) -> Option<ElementId> {
         Some(ElementId::View(self.view.entity_id()))
     }
@@ -234,85 +235,52 @@ impl Element for ViewElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let entity_id = self.view.entity_id();
         let splice_safe = window.splice_context_supported();
-        let retained_key = crate::fast::layout_key::layout_key(window);
-        if let Some(key) = retained_key {
+        if let Some(key) = crate::fast::layout_key::layout_key(window) {
             if let Some(prebuilt) = window.take_prebuilt_gap(key, id, entity_id) {
                 return prebuilt;
             }
-            if let Some(splice) = window.try_splice_view(key, entity_id, id, cx) {
-                return (splice.anchor.layout_root, ViewRequestLayout {
-                    rebuild: splice.anchor.rebuild.clone(), splice_safe,
-                    scroll_capture: None, scroll_read_start: None,
-                    kind: ViewRequestLayoutKind::Spliced {
-                        splice: Some(Box::new(splice)), retention: RetentionDraft::default(),
-                        prepaint_range: None, context: None,
-                    },
+            if let Some((splice, claims, states)) = window.try_splice_view(key, entity_id, id, cx) {
+                let root = splice.anchor.layout_root;
+                return (root, ViewRequestLayout {
+                    root, claims, states,
+                    rebuild: splice.anchor.rebuild.clone(), splice_safe, scroll_read_start: None,
+                    kind: ViewBody::Spliced(Box::new(splice)), prepared: None,
                 });
             }
-        }
-        if let Some(key) = retained_key
-            && let Some((admission, layout_claims, source_index)) = window.admit_retained_view(key, entity_id, id, cx)
-        {
-            let layout_root = admission.layout_root;
-            let layout_state_range = window.replay_view_layout_states(&admission.layout_state_range);
-            return (
-                layout_root,
-                ViewRequestLayout {
-                    rebuild: admission.rebuild.clone(),
-                    scroll_capture: None,
-                    scroll_read_start: None,
-                    splice_safe: splice_safe && admission.splice_safe,
-                    kind: ViewRequestLayoutKind::Retained {
-                        admission,
-                        source_index: Some(source_index),
-                        layout_claims,
-                        layout_state_range,
-                        retention: RetentionDraft::default(),
-                        reused: None,
-                        allow_reuse: true,
-                    },
-                },
-            );
-        }
-        #[cfg(feature = "bench-support")]
-        if retained_key.is_none() {
+            if let Some((record, claims, source)) = window.admit_retained_view(key, entity_id, id, cx) {
+                let root = record.layout_root;
+                return (root, ViewRequestLayout {
+                    root, claims, states: window.replay_view_layout_states(&record.layout_state_range),
+                    rebuild: record.rebuild.clone(), splice_safe: splice_safe && record.splice_safe,
+                    kind: ViewBody::Retained { record, source, scrolled: None },
+                    scroll_read_start: None, prepared: None,
+                });
+            }
+        } else {
             #[cfg(feature = "bench-support")]
             crate::diagnostics::retention_miss::record(crate::diagnostics::retention_miss::Miss::ViewNoKey);
         }
-        let rebuild = window.capture_view_rebuild(&self.view, id);
-        let claim_start = window.claim_log_len();
-        let element_state_start = window.begin_view_element_states();
-        let type_name = cx.entities.type_name_for_id(entity_id).unwrap_or("unknown");
-        let scroll_read_start = window.scroll_row_replay_is_enabled()
-            .then(|| cx.entities.state_read_index());
+        let mut rebuild = window.capture_view_rebuild(&self.view, id);
+        let start = window.claim_log_len();
+        let states = window.begin_view_element_states();
+        let scroll_read_start = window.scroll_row_replay_is_enabled().then(|| cx.entities.state_read_index());
         let previous = cx.entities.set_render_dependency_owner(Some(entity_id));
-        let (layout_id, element) = window.with_rendered_view(entity_id, |window| {
-            window.record_rendered_view(entity_id, type_name);
+        let (root, mut element) = window.with_rendered_view(entity_id, |window| {
             let mut element = self.view.render_element(window, cx);
-            let layout_id = element.request_layout(window, cx);
-            (layout_id, element)
+            (element.request_layout(window, cx), element)
         });
         let _ = cx.entities.set_render_dependency_owner(previous);
-        let layout_claims = LayoutClaimBlocks::request(claim_start..window.claim_log_len());
-        let layout_state_range = window.view_layout_state_range(element_state_start);
-        (
-            layout_id,
-            ViewRequestLayout {
-                rebuild,
-                scroll_capture: None,
-                scroll_read_start,
-                splice_safe,
-                kind: ViewRequestLayoutKind::Built {
-                    element,
-                    layout_root: layout_id,
-                    layout_claims,
-                    prepaint_range: None,
-                    context: None,
-                    layout_state_range,
-                    retention: RetentionDraft::default(),
-                },
-            },
-        )
+        if splice_safe && let Some(rebuild) = rebuild.as_mut().and_then(Rc::get_mut) {
+            let mut paint = PassiveView::default();
+            if element.collect_passive_paint(&mut paint, true) {
+                rebuild.passive = Some(Box::new(paint));
+            }
+        }
+        (root, ViewRequestLayout {
+            root, claims: LayoutClaimBlocks::request(start..window.claim_log_len()),
+            states: window.view_layout_state_range(states), rebuild, splice_safe, scroll_read_start,
+            kind: ViewBody::Built(element), prepared: None,
+        })
     }
 
     fn prepaint(
@@ -326,171 +294,105 @@ impl Element for ViewElement {
     ) {
         let entity_id = self.view.entity_id();
         state.splice_safe &= window.splice_context_supported();
-        if let ViewRequestLayoutKind::Spliced { splice, .. } = &mut state.kind {
-            if !window.can_prepaint_view_splice(splice.as_ref().expect("pending splice"), bounds) {
-                let anchor = window.abandon_view_splice(*splice.take().expect("pending splice"));
-                state.kind = ViewRequestLayoutKind::Retained {
-                    admission: anchor, source_index: None, layout_claims: LayoutClaimBlocks::default(), layout_state_range: crate::window::StateAccessBlocks::default(),
-                    retention: RetentionDraft::default(), reused: None, allow_reuse: false,
-                };
-            }
-        }
+        let abandon = if let ViewBody::Spliced(splice) = &mut state.kind
+            && !window.can_prepaint_view_splice(splice, bounds)
+        {
+            window.abandon_view_splice(splice);
+            true
+        } else {
+            false
+        };
         window.set_view_id(entity_id);
-        let prepaint_start = window.prepaint_index();
-        let mut retention = Some(RetentionDraft {
-            slot: crate::fast::layout_key::prepaint_layout_key(window)
-                .map(|key| window.reserve_view_retention(key, entity_id)),
-            nested: 0..0,
-        });
+        let start = window.prepaint_index();
+        let key = crate::fast::layout_key::prepaint_layout_key(window);
+        let slot = key.map(|key| window.reserve_view_retention(key, entity_id));
         let previous = cx.entities.set_render_dependency_owner(Some(entity_id));
-        window.with_rendered_view(entity_id, |window| {
-            let context = Rc::new(window.current_retained_paint_context());
-            let key = crate::fast::layout_key::prepaint_layout_key(window);
-            match &mut state.kind {
-                ViewRequestLayoutKind::Retained {
-                    admission,
-                    source_index,
-                    layout_claims,
-                    layout_state_range,
-                    reused,
-                    allow_reuse,
-                    ..
-                } => {
-                    if *allow_reuse && window.retained_view_context_matches(admission, bounds)
-                        && let Some(index) = *source_index
-                        && let Some(prepaint_range) = window.reuse_retained_view_prepaint(admission, index)
+        let (range, context, capture) = window.with_rendered_view(entity_id, |window| {
+            let context = window.shared_view_context();
+            let first_claim = window.claim_log_len();
+            let invalid = match &mut state.kind {
+                ViewBody::Built(element) => { element.prepaint(window, cx); None }
+                ViewBody::Spliced(splice) if !abandon => { window.prepaint_view_splice(splice, cx); None }
+                ViewBody::Spliced(splice) => {
+                    #[cfg(feature = "bench-support")]
+                    crate::diagnostics::retention_miss::record(crate::diagnostics::retention_miss::Miss::ViewSplicePrepaint);
+                    Some(&splice.anchor)
+                }
+                ViewBody::Retained { record, source, scrolled } => {
+                    if window.retained_view_context_matches(record, bounds)
+                        && let Some(range) = window.reuse_retained_view_prepaint(record, *source)
                     {
-                        *reused = Some(ReusedView { prepaint_range, context, scrolled: None });
-                        return;
+                        return (range, context, None);
                     }
-                    if *allow_reuse
-                        && let Some(key) = key
-                        && let Some((prepaint_range, binding)) = window.prepaint_scrolled_view(
-                            key, entity_id, admission, &context, bounds, cx,
+                    if state.splice_safe && bounds != record.bounds
+                        && let Some(paint) = window.movable_view(record, &context, cx)
+                        && let Some(mut range) = window.reuse_retained_view_prepaint(record, *source)
+                    {
+                        paint.prepaint(window, cx);
+                        range.end = window.prepaint_index();
+                        return (range, context, None);
+                    }
+                    if let Some(key) = key
+                        && let Some((range, binding)) = window.prepaint_scrolled_view(
+                            key, entity_id, record, &context, bounds, cx,
                         )
                     {
-                        *reused = Some(ReusedView { prepaint_range, context, scrolled: Some((key, binding)) });
-                        return;
+                        *scrolled = Some((key, binding));
+                        return (range, context, None);
                     }
                     #[cfg(feature = "bench-support")]
-                    crate::diagnostics::retention_miss::record(if *allow_reuse {
-                        crate::diagnostics::retention_miss::Miss::ViewPrepaintRebuild
-                    } else {
-                        crate::diagnostics::retention_miss::Miss::ViewSplicePrepaint
-                    });
-                    // The committed layout no longer describes what this view inherits. Give the
-                    // nodes back and draw the content into the slot the parent allocated.
-                    window.release_retained_view(layout_claims);
-                    window.cancel_view_layout_states(layout_state_range);
-                    // A layout rebuilt in Prepaint cannot vouch for RequestLayout inheritance.
-                    if window.scroll_view_translation(admission, &context, bounds, cx).is_none() {
-                        state.rebuild = None;
-                    }
-                    state.scroll_read_start = window.scroll_row_replay_is_enabled()
-                        .then(|| cx.entities.state_read_index());
-                    let layout_root = admission.layout_root;
-                    let claim_start = window.claim_log_len();
-                    let mut element = {
-                        let type_name =
-                            cx.entities.type_name_for_id(entity_id).unwrap_or("unknown");
-                        window.record_rendered_view(entity_id, type_name);
-                        self.view.render_element(window, cx)
-                    };
-                    let rebuilt_root = window.with_layout_key_of_prepainting_element(|window| {
-                        let rebuilt_root = element.request_layout(window, cx);
-                        let available_space = crate::size(
-                            crate::AvailableSpace::Definite(bounds.size.width),
-                            crate::AvailableSpace::Definite(bounds.size.height),
-                        );
-                        if rebuilt_root == layout_root {
-                            // The parent has already positioned this native node.
-                            // Do not lay it out as an independent root and add its
-                            // absolute position again.
-                            if window.relayout_retained_root(rebuilt_root, available_space, cx) {
-                                window.request_animation_frame();
-                            }
-                            element.prepaint(window, cx);
-                        } else {
-                            element.layout_as_root(available_space, window, cx);
-                            let native_origin =
-                                window.layout_bounds(rebuilt_root).origin - window.element_offset();
-                            element.prepaint_at(bounds.origin - native_origin, window, cx);
+                    crate::diagnostics::retention_miss::record(crate::diagnostics::retention_miss::Miss::ViewPrepaintRebuild);
+                    window.release_retained_view(&state.claims);
+                    window.cancel_view_layout_states(&state.states);
+                    Some(&*record)
+                }
+            };
+            if let Some(record) = invalid {
+                // A layout rebuilt in Prepaint cannot vouch for RequestLayout inheritance.
+                if window.scroll_view_translation(record, &context, bounds, cx).is_none() {
+                    state.rebuild = None;
+                }
+                state.scroll_read_start = window.scroll_row_replay_is_enabled().then(|| cx.entities.state_read_index());
+                state.states = StateAccessBlocks::default();
+                let claim_start = window.claim_log_len();
+                let mut element = self.view.render_element(window, cx);
+                state.claims = window.with_layout_key_of_prepainting_element(|window| {
+                    let root = element.request_layout(window, cx);
+                    let space = crate::size(
+                        crate::AvailableSpace::Definite(bounds.size.width),
+                        crate::AvailableSpace::Definite(bounds.size.height),
+                    );
+                    if root == state.root {
+                        // The parent already positioned this node. Do not add its origin twice.
+                        if window.relayout_retained_root(root, space, cx) {
                             window.request_animation_frame();
                         }
-                        rebuilt_root
-                    });
-                    let mut layout_claims = LayoutClaimBlocks::prepaint(claim_start..window.claim_log_len());
-                    if rebuilt_root != layout_root {
-                        // The parent still references the admitted root. Do not publish
-                        // a reusable record for that root after replacing its subtree.
-                        layout_claims = LayoutClaimBlocks::default();
+                        element.prepaint(window, cx);
+                        LayoutClaimBlocks::prepaint(claim_start..window.claim_log_len())
+                    } else {
+                        element.layout_as_root(space, window, cx);
+                        let origin = window.layout_bounds(root).origin - window.element_offset();
+                        element.prepaint_at(bounds.origin - origin, window, cx);
+                        window.request_animation_frame();
+                        // The parent still refers to the old root. Never publish claims for it.
+                        LayoutClaimBlocks::default()
                     }
-                    state.kind = ViewRequestLayoutKind::Built {
-                        element,
-                        layout_root,
-                        layout_claims,
-                        prepaint_range: Some(prepaint_start.clone()..window.prepaint_index()),
-                        context: Some(context),
-                        layout_state_range: crate::window::StateAccessBlocks::default(),
-                        retention: retention.take().expect("view retention slot"),
-                    };
-                }
-                ViewRequestLayoutKind::Spliced { splice, retention: draft, prepaint_range, context: recorded_context } => {
-                    let splice = splice.as_mut().expect("admitted splice");
-                    let start = window.claim_log_len();
-                    window.prepaint_view_splice(splice, cx);
-                    splice.claims.push_prepaint(start..window.claim_log_len());
-                    *prepaint_range = Some(prepaint_start.clone()..window.prepaint_index());
-                    *recorded_context = Some(context);
-                    *draft = retention.take().expect("view retention slot");
-                }
-                ViewRequestLayoutKind::Built {
-                    element,
-                    layout_claims,
-                    prepaint_range,
-                    context: recorded_context,
-                    retention: state_retention,
-                    ..
-                } => {
-                    let claim_start = window.claim_log_len();
-                    element.prepaint(window, cx);
-                    layout_claims.push_prepaint(claim_start..window.claim_log_len());
-                    *prepaint_range = Some(prepaint_start.clone()..window.prepaint_index());
-                    *recorded_context = Some(context);
-                    *state_retention = retention.take().expect("view retention slot");
-                }
+                });
+                state.kind = ViewBody::Built(element);
+            } else {
+                state.claims.push_prepaint(first_claim..window.claim_log_len());
             }
-            if let ViewRequestLayoutKind::Built { element, prepaint_range: Some(range), .. } = &mut state.kind
-                && let Some(read_start) = state.scroll_read_start
-            {
-                state.scroll_capture = window.plan_scroll_view_capture(
-                    key, element, range, bounds, read_start, cx,
-                );
-            }
+            let range = start..window.prepaint_index();
+            let capture = match (&mut state.kind, state.scroll_read_start) {
+                (ViewBody::Built(element), Some(read_start)) =>
+                    window.plan_scroll_view_capture(key, element, &range, bounds, read_start, cx),
+                _ => None,
+            };
+            (range, context, capture)
         });
         let _ = cx.entities.set_render_dependency_owner(previous);
-
-        match &mut state.kind {
-            ViewRequestLayoutKind::Retained {
-                retention: state_retention,
-                reused,
-                ..
-            } => {
-                if reused.is_some() {
-                    let mut draft = retention.take().expect("view retention slot");
-                    if let Some(slot) = draft.slot.as_ref() {
-                        draft.nested = window.finish_view_retention_scope(slot);
-                    }
-                    *state_retention = draft;
-                }
-            }
-            ViewRequestLayoutKind::Built { retention: state_retention, .. }
-            | ViewRequestLayoutKind::Spliced { retention: state_retention, .. } => {
-                if let Some(slot) = state_retention.slot.as_ref() {
-                    state_retention.nested = window.finish_view_retention_scope(slot);
-                }
-            }
-        }
+        let descendant_count = slot.as_ref().map_or(0, |s| window.finish_view_retention_scope(s).len());
+        state.prepared = Some(PreparedView { slot, descendant_count, range, context, capture });
     }
 
     fn paint(
@@ -505,100 +407,47 @@ impl Element for ViewElement {
     ) {
         let entity_id = self.view.entity_id();
         let previous = cx.entities.set_render_dependency_owner(Some(entity_id));
-        let scene_segments_start = window.next_frame.retained_scene_segments.len();
-        let splice_safe = state.splice_safe;
-        let rebuild = state.rebuild.clone();
-        window.with_rendered_view(entity_id, |window| match &mut state.kind {
-            ViewRequestLayoutKind::Retained { admission, source_index, layout_claims, layout_state_range, retention, reused, .. } => {
-                let Some(reused) = reused.as_mut() else {
-                    unreachable!("an admitted view is either drawn again or rebuilt in prepaint")
-                };
-                let Some(slot) = retention.slot.as_ref() else {
-                    return;
-                };
-                let start = window.paint_index();
-                if let Some((key, binding)) = reused.scrolled.take() {
-                    window.paint_scrolled_view(key, binding, admission, &reused.context, cx);
-                } else {
-                    window.replay_retained_view_paint(entity_id, admission);
+        let segments = window.next_frame.retained_scene_segments.len();
+        let PreparedView { slot, descendant_count, range, context, capture } =
+            state.prepared.take().expect("view prepainted before paint");
+        window.with_rendered_view(entity_id, |window| {
+            let start = window.paint_index();
+            let reused = match &mut state.kind {
+                ViewBody::Retained { record, source, scrolled } => {
+                    if slot.is_none() { return; }
+                    if let Some((key, binding)) = scrolled.take() {
+                        window.paint_scrolled_view(key, binding, record, &context, cx);
+                    } else if bounds != record.bounds {
+                        let paint = record.rebuild.as_ref().and_then(|r| r.passive.as_deref());
+                        paint.expect("prepainted passive view").paint(bounds, window, cx);
+                    } else {
+                        window.replay_retained_view_paint(entity_id, record);
+                    }
+                    window.record_debug_view_cache_status(bounds, crate::window::debug_visualization::ViewCacheDebugStatus::Hit, cx);
+                    Some((&*record, *source))
                 }
-                window.record_debug_view_cache_status(bounds, crate::window::debug_visualization::ViewCacheDebugStatus::Hit, cx);
-                let end = window.paint_index();
-                window.commit_view_retention(
-                    slot,
-                    crate::window::RetainedViewRecord {
-                        layout_root: admission.layout_root,
-                        layout_claims: layout_claims.clone(),
-                        prepaint_range: reused.prepaint_range.clone(),
-                        paint_range: start..end,
-                        bounds,
-                        context: reused.context.clone(),
-                        rebuild: rebuild.clone(),
-                        splice_safe: splice_safe && window.splice_paint_context_matches(&reused.context),
-                        descendant_count: retention.nested.len(),
-                        scene_segments: scene_segments_start..window.next_frame.retained_scene_segments.len(),
-                        layout_state_range: layout_state_range.clone(),
-                    },
-                    Some((admission, source_index.expect("admitted replay source"))),
-                );
-            }
-            ViewRequestLayoutKind::Spliced { splice, retention, prepaint_range, context } => {
-                let splice = splice.as_mut().expect("prepainted splice");
-                let start = window.paint_index();
-                window.paint_view_splice(splice, entity_id, cx);
-                let end = window.paint_index();
-                let (Some(slot), Some(prepaint_range), Some(context)) = (retention.slot.as_ref(), prepaint_range.as_ref(), context.as_ref()) else { return; };
-                window.commit_view_retention(slot, crate::window::RetainedViewRecord {
-                    layout_root: splice.anchor.layout_root, layout_claims: splice.claims.clone(),
-                    prepaint_range: prepaint_range.clone(), paint_range: start..end, bounds,
-                    context: context.clone(), rebuild: rebuild.clone(),
-                    splice_safe: splice_safe && window.splice_paint_context_matches(context),
-                    descendant_count: retention.nested.len(),
-                    scene_segments: scene_segments_start..window.next_frame.retained_scene_segments.len(),
-                    layout_state_range: splice.states.clone(),
-                }, None);
-            }
-            ViewRequestLayoutKind::Built {
-                element,
-                layout_root,
-                layout_claims,
-                prepaint_range,
-                context,
-                layout_state_range,
-                retention,
-                ..
-            } => {
-                let start = window.paint_index();
-                if let (Some(capture), Some(range), Some(context)) =
-                    (state.scroll_capture.take(), prepaint_range.as_ref(), context.as_ref())
-                {
-                    window.paint_scroll_view(*capture, entity_id, element, range, context, cx);
-                } else {
-                    element.paint(window, cx);
+                ViewBody::Spliced(splice) => {
+                    window.paint_view_splice(splice, entity_id, cx);
+                    None
                 }
-                let end = window.paint_index();
-                let (Some(slot), Some(prepaint_range), Some(context)) =
-                    (retention.slot.as_ref(), prepaint_range.as_ref(), context.as_ref())
-                else {
-                    return;
-                };
-                window.commit_view_retention(
-                    slot,
-                    crate::window::RetainedViewRecord {
-                        layout_root: *layout_root,
-                        layout_claims: layout_claims.clone(),
-                        prepaint_range: prepaint_range.clone(),
-                        paint_range: start..end,
-                        bounds,
-                        context: context.clone(),
-                        rebuild: rebuild.clone(),
-                        splice_safe: splice_safe && window.splice_paint_context_matches(context),
-                        descendant_count: retention.nested.len(),
-                        scene_segments: scene_segments_start..window.next_frame.retained_scene_segments.len(),
-                        layout_state_range: layout_state_range.clone(),
-                    },
-                    None,
-                );
+                ViewBody::Built(element) => {
+                    if let Some(capture) = capture {
+                        window.paint_scroll_view(*capture, entity_id, element, &range, &context, cx);
+                    } else {
+                        element.paint(window, cx);
+                    }
+                    None
+                }
+            };
+            if let Some(slot) = slot {
+                window.commit_view_retention(&slot, RetainedViewRecord {
+                    layout_root: state.root, layout_claims: std::mem::take(&mut state.claims),
+                    layout_state_range: std::mem::take(&mut state.states), prepaint_range: range,
+                    paint_range: start..window.paint_index(), bounds, descendant_count,
+                    scene_segments: segments..window.next_frame.retained_scene_segments.len(),
+                    splice_safe: state.splice_safe && window.splice_paint_context_matches(&context),
+                    context, rebuild: state.rebuild.take(),
+                }, reused);
             }
         });
         let _ = cx.entities.set_render_dependency_owner(previous);

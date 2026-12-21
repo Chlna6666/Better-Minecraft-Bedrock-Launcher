@@ -1,0 +1,835 @@
+//! A full (non-virtual) 1024-cell view differential, independent of the stress benchmark.
+use super::*;
+use crate::{
+    DevicePixels, Div, Font, FontId, FontMetrics, FontRun, GlyphId, GlyphRasterization, Hsla,
+    LayoutId, LineLayout, NoopTextSystem, PlatformTextSystem, RenderGlyphParams, SharedString,
+    TextSystem, WindowTextSystem,
+    primitives::{MonochromeSprite, Quad},
+    scene::{PaintOperationRef, PrimitiveRef, Scene},
+};
+use std::path::PathBuf;
+
+const CELL_COUNT: usize = 1024;
+const TEXT_TARGET: usize = 35;
+const STYLE_TARGET: usize = 513;
+const REMOVED: usize = 208;
+
+// The default test text backend produces no bitmap. Supply deterministic masks so
+// real GPUI text layout/paint and Scene sprite placement remain observable on CI,
+// without any platform font or GPU dependency.
+struct OracleTextSystem;
+
+impl PlatformTextSystem for OracleTextSystem {
+    fn add_fonts(&self, _: Vec<Cow<'static, [u8]>>) -> crate::Result<()> {
+        Ok(())
+    }
+
+    fn add_font_paths(&self, _: Vec<PathBuf>) -> crate::Result<()> {
+        Ok(())
+    }
+
+    fn platform_font_family(&self) -> SharedString {
+        "Oracle Sans".into()
+    }
+
+    fn all_font_names(&self) -> Vec<String> {
+        vec!["Oracle Sans".into(), "Oracle Alternate".into()]
+    }
+
+    fn font_id(&self, font: &Font) -> crate::Result<FontId> {
+        Ok(FontId(usize::from(
+            font.family.as_ref() == "Oracle Alternate",
+        )))
+    }
+
+    fn font_metrics(&self, font: FontId) -> FontMetrics {
+        NoopTextSystem.font_metrics(font)
+    }
+
+    fn typographic_bounds(&self, font: FontId, glyph: GlyphId) -> crate::Result<Bounds<f32>> {
+        NoopTextSystem.typographic_bounds(font, glyph)
+    }
+
+    fn advance(&self, _: FontId, _: GlyphId) -> crate::Result<Size<f32>> {
+        Ok(size(600., 0.))
+    }
+
+    fn glyph_for_char(&self, _: FontId, ch: char) -> Option<GlyphId> {
+        Some(GlyphId(ch as u32))
+    }
+
+    fn glyph_raster_bounds(
+        &self,
+        params: &RenderGlyphParams,
+    ) -> crate::Result<Bounds<DevicePixels>> {
+        let em = params.font_size.0 * params.scale_factor;
+        let w = DevicePixels((em * 0.45).ceil() as i32);
+        let h = DevicePixels((em * 0.7).ceil() as i32);
+        Ok(Bounds::new(
+            point(DevicePixels(0), DevicePixels(-h.0)),
+            size(w, h),
+        ))
+    }
+
+    fn rasterize_glyph(
+        &self,
+        params: &RenderGlyphParams,
+        bounds: Bounds<DevicePixels>,
+    ) -> crate::Result<GlyphRasterization> {
+        let len = (bounds.size.width.0 * bounds.size.height.0) as usize;
+        Ok(GlyphRasterization::Bitmap {
+            size: bounds.size,
+            bytes: vec![64 + (params.glyph_id.0 % 128) as u8; len],
+        })
+    }
+
+    fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+        let mut layout = NoopTextSystem.layout_line(text, font_size, runs);
+        for run in &mut layout.runs {
+            if let Some(font) = runs.first() {
+                run.font_id = font.font_id;
+            }
+            for glyph in &mut run.glyphs {
+                glyph.id = GlyphId(text[glyph.index..].chars().next().unwrap() as u32);
+            }
+        }
+        layout
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CellWork {
+    rebuilt: usize,
+    requested_layout: usize,
+    prepainted: usize,
+    repainted: usize,
+}
+
+type Counter = Rc<Cell<CellWork>>;
+
+fn record(counter: &Counter, bump: impl FnOnce(&mut CellWork)) {
+    let mut value = counter.get();
+    bump(&mut value);
+    counter.set(value);
+}
+
+// Count direct lifecycle callbacks without replacing the actual Div or text
+// implementation. These counters do not count visits to retained nodes which
+// never enter a callback.
+struct CountedCell {
+    inner: Div,
+    counter: Counter,
+}
+
+impl IntoElement for CountedCell {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for CountedCell {
+    type RequestLayoutState = <Div as Element>::RequestLayoutState;
+    type PrepaintState = <Div as Element>::PrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        Element::id(&self.inner)
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        self.inner.source_location()
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        record(&self.counter, |work| work.requested_layout += 1);
+        self.inner.request_layout(id, inspector, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        record(&self.counter, |work| work.prepainted += 1);
+        self.inner
+            .prepaint(id, inspector, bounds, layout, window, cx)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        record(&self.counter, |work| work.repainted += 1);
+        self.inner
+            .paint(id, inspector, bounds, layout, prepaint, window, cx);
+    }
+}
+
+struct GridCell {
+    text: SharedString,
+    highlighted: bool,
+    counter: Counter,
+}
+
+impl Render for GridCell {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        record(&self.counter, |work| work.rebuilt += 1);
+        CountedCell {
+            inner: crate::div()
+                .flex_none()
+                .w(px(30.))
+                .h(px(20.))
+                .bg(if self.highlighted {
+                    crate::blue()
+                } else {
+                    crate::white()
+                })
+                .rounded(px(if self.highlighted { 4. } else { 0. }))
+                .child(self.text.clone()),
+            counter: self.counter.clone(),
+        }
+    }
+}
+
+struct FullGrid {
+    cells: Vec<Entity<GridCell>>,
+    width: Pixels,
+    ink: Hsla,
+    font: &'static str,
+    font_size: Pixels,
+}
+
+impl Render for FullGrid {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        crate::div()
+            .flex()
+            .flex_wrap()
+            .w(self.width)
+            .text_color(self.ink)
+            .font_family(self.font)
+            .text_size(self.font_size)
+            .children(self.cells.iter().cloned())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum VisualOp {
+    Quad(Quad),
+    Glyph(MonochromeSprite),
+    StartLayer(Bounds<ScaledPixels>),
+    EndLayer,
+}
+
+fn visual_operations(scene: &Scene) -> Vec<VisualOp> {
+    // Preserve painter order, clipping, glyph atlas identity within this
+    // window, and all visual parameters. Ignore the derived numeric batch
+    // order and physical Scene/operation identities, not the stream order.
+    scene
+        .paint_operations
+        .views()
+        .map(|op| match op {
+            PaintOperationRef::Primitive(PrimitiveRef::Quad(quad)) => {
+                VisualOp::Quad(Quad { order: 0, ..*quad })
+            }
+            PaintOperationRef::Primitive(PrimitiveRef::MonochromeSprite(sprite)) => {
+                VisualOp::Glyph(MonochromeSprite {
+                    order: 0,
+                    ..*sprite
+                })
+            }
+            PaintOperationRef::StartLayer(bounds) => VisualOp::StartLayer(*bounds),
+            PaintOperationRef::EndLayer => VisualOp::EndLayer,
+            _ => panic!("grid emitted an unexpected Scene operation"),
+        })
+        .collect()
+}
+
+fn total(counters: &[Counter]) -> CellWork {
+    counters
+        .iter()
+        .map(|counter| counter.get())
+        .fold(CellWork::default(), |mut a, b| {
+            a.rebuilt += b.rebuilt;
+            a.requested_layout += b.requested_layout;
+            a.prepainted += b.prepainted;
+            a.repainted += b.repainted;
+            a
+        })
+}
+
+fn draw_grid(window: &mut Window, cx: &mut App, counters: &[Counter]) -> (Vec<VisualOp>, CellWork) {
+    for counter in counters {
+        counter.set(CellWork::default());
+    }
+    // Measure committed frames, not the progressive work that can be aborted by
+    // wall-clock budget when the test runner is loaded.
+    window.last_input_timestamp.set(Instant::now());
+    window.with_critical_draw(|window| window.draw(cx).clear());
+    assert!(
+        !window.draw_was_degraded(),
+        "oracle requires a committed candidate"
+    );
+    (
+        visual_operations(window.rendered_frame.scene()),
+        total(counters),
+    )
+}
+
+#[gpui::test]
+fn full_grid_incremental_frames_match_forced_full_scene(cx: &mut TestAppContext) {
+    let counters = (0..CELL_COUNT)
+        .map(|_| Counter::default())
+        .collect::<Vec<_>>();
+    let mut cells = Vec::new();
+    let (root, visual) = cx.add_window_view(|_, cx| {
+        cells = counters
+            .iter()
+            .map(|counter| {
+                cx.new(|_| GridCell {
+                    text: "abc".into(),
+                    highlighted: false,
+                    counter: counter.clone(),
+                })
+            })
+            .collect();
+        FullGrid {
+            cells: cells.clone(),
+            width: px(960.),
+            ink: crate::black(),
+            font: "Oracle Sans",
+            font_size: px(10.),
+        }
+    });
+    visual.simulate_resize(size(px(1200.), px(800.)));
+    visual.update(|window, cx| {
+        window.text_system = Rc::new(WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(
+            OracleTextSystem,
+        )))));
+        window.refresh();
+        let (mut previous, _) = draw_grid(window, cx, &counters);
+        let counts = |ops: &[VisualOp]| {
+            let quads = ops
+                .iter()
+                .filter(|op| matches!(op, VisualOp::Quad(_)))
+                .count();
+            let glyphs = ops
+                .iter()
+                .filter(|op| matches!(op, VisualOp::Glyph(_)))
+                .count();
+            (quads, glyphs)
+        };
+        assert_eq!(counts(&previous), (CELL_COUNT, CELL_COUNT * 3));
+        for (step, name) in [
+            "text",
+            "element-style",
+            "parent-width",
+            "parent-theme",
+            "parent-font",
+            "remove",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            match step {
+                0 => cells[TEXT_TARGET].update(cx, |view, cx| {
+                    view.text = "xyz".into(); // Same length; checks glyph identity, not just bounds.
+                    cx.notify();
+                }),
+                1 => cells[STYLE_TARGET].update(cx, |view, cx| {
+                    view.highlighted = true;
+                    cx.notify();
+                }),
+                _ => root.update(cx, |view, cx| {
+                    match step {
+                        2 => view.width = px(900.),
+                        3 => view.ink = crate::red(),
+                        4 => {
+                            view.font = "Oracle Alternate";
+                            view.font_size = px(12.);
+                        }
+                        5 => {
+                            view.cells.remove(REMOVED);
+                        }
+                        _ => unreachable!(),
+                    }
+                    cx.notify();
+                }),
+            }
+
+            let (retained, incremental) = draw_grid(window, cx, &counters);
+            let incremental_layout = window.last_generation_stats.layout;
+            let target_work = match step {
+                0 => Some(counters[TEXT_TARGET].get()),
+                1 => Some(counters[STYLE_TARGET].get()),
+                _ => None,
+            };
+            // refresh() disables view-cache admission/replay; force_full_redraw
+            // also makes the presentation reference independent of damage.
+            window.refresh();
+            window.force_full_redraw.set(true);
+            let (full, forced) = draw_grid(window, cx, &counters);
+            let full_layout = window.last_generation_stats.layout;
+            eprintln!(
+                "{name}: incremental {incremental:?}, layout {incremental_layout:?}; \
+                 forced {forced:?}, layout {full_layout:?}; total visits and actual \
+                 per-cell layout recomputes are not exposed"
+            );
+
+            let expected = CELL_COUNT - usize::from(step == 5);
+            assert_eq!(
+                counts(&full),
+                (expected, expected * 3),
+                "{name}: fixture incomplete"
+            );
+            assert_eq!(
+                forced,
+                CellWork {
+                    rebuilt: expected,
+                    requested_layout: expected,
+                    prepainted: expected,
+                    repainted: expected,
+                },
+                "{name}: reference did not rebuild all mounted cells"
+            );
+            assert!(
+                previous != full,
+                "{name}: edit failed to change the reference Scene"
+            );
+            assert_eq!(retained.len(), full.len(), "{name}: Scene operation count");
+            for (index, (candidate, reference)) in retained.iter().zip(&full).enumerate() {
+                assert_eq!(candidate, reference, "{name}: Scene operation {index}");
+            }
+            if let Some(target) = target_work {
+                assert!(
+                    target.rebuilt > 0 && target.repainted > 0,
+                    "{name}: target was skipped"
+                );
+                assert!(
+                    incremental.rebuilt < forced.rebuilt,
+                    "{name}: full view rebuild"
+                );
+                assert!(
+                    incremental.requested_layout < forced.requested_layout,
+                    "{name}: full layout request"
+                );
+                assert!(
+                    incremental.repainted < forced.repainted,
+                    "{name}: full paint"
+                );
+            }
+            previous = full;
+        }
+    });
+}
+
+#[gpui::test]
+fn passive_siblings_follow_native_layout_without_rebuilding(cx: &mut TestAppContext) {
+    use crate::prelude::*;
+    struct Row(usize, Pixels, Counter);
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            record(&self.2, |work| work.rebuilt += 1);
+            crate::div().flex_none().flex().items_center().h(self.1).rounded(px(3.))
+                .bg(if self.0 % 2 == 0 { crate::blue() } else { crate::white() })
+                .child(crate::div().w(px(38.)).child(format!("{:03}", self.0)))
+                .child("native sibling")
+        }
+    }
+    struct Rows(Vec<Entity<Row>>, Pixels, Hsla);
+    impl Render for Rows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            crate::div().w(self.1).flex().flex_col().text_color(self.2)
+                .text_size(px(12.)).children(self.0.iter().cloned())
+        }
+    }
+    let counters = [Counter::default()];
+    let (root, visual) = cx.add_window_view(|_, cx| {
+        Rows((0..128).map(|i| cx.new(|_| Row(i, px(20.), counters[0].clone()))).collect(),
+            px(320.), crate::black())
+    });
+    visual.simulate_resize(size(px(380.), px(194.)));
+    visual.update(|window, cx| {
+        window.text_system = Rc::new(WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(OracleTextSystem)))));
+        window.refresh();
+        let (mut previous, _) = draw_grid(window, cx, &counters);
+        let first = root.read(cx).0[0].clone();
+        // Keep the previous Paint alive while both a visible and a clipped
+        // leaf change. Check the GPU-facing streams as well as logical Paint.
+        let last = root.read(cx).0[127].clone();
+        for step in 1..=32 {
+            let old = window.rendered_frame.published_paint();
+            for row in [&first, &last] {
+                row.update(cx, |row, cx| { row.0 += 1; cx.notify(); });
+            }
+            let (ops, work) = draw_grid(window, cx, &counters);
+            assert_eq!(work.rebuilt, 2);
+            assert_eq!(visual_operations(&old.scene), previous);
+            assert_ne!(ops, previous);
+            let scene = window.rendered_frame.scene();
+            assert_eq!(window.last_generation_stats.layout.roots, 0, "patch {step}");
+            assert_eq!(scene.len(), old.scene.len());
+            for i in 0..scene.len() {
+                assert_eq!(old.scene.paint_operations.logical_identity(i),
+                    scene.paint_operations.logical_identity(i), "patch {step}, slot {i}");
+            }
+            previous = ops;
+        }
+        let retained = window.rendered_frame.published_paint();
+        window.refresh();
+        window.force_full_redraw.set(true);
+        let (full, _) = draw_grid(window, cx, &counters);
+        assert_eq!(previous, full);
+        let reference = window.rendered_frame.scene();
+        assert!(retained.scene.quads.iter().eq(reference.quads.iter()));
+        assert!(retained.scene.monochrome_sprites.iter().eq(reference.monochrome_sprites.iter()));
+        assert_eq!(retained.scene.prepared_batches.as_slice(), reference.prepared_batches.as_slice());
+        for step in 0..6 {
+            if step < 2 {
+                first.update(cx, |row, cx| { row.1 += px(7.); cx.notify(); });
+            } else {
+                root.update(cx, |rows, cx| {
+                    match step {
+                        2 => rows.0.rotate_left(1),
+                        3 => rows.1 = px(128.),
+                        4 => rows.0.swap(0, 125),
+                        _ => rows.2 = crate::red(),
+                    }
+                    cx.notify();
+                });
+            }
+            let (ops, work) = draw_grid(window, cx, &counters);
+            assert_ne!(ops, previous, "mutation {step} must affect the visible scene");
+            assert_eq!(work.rebuilt, match step { 0 | 1 => 1, 5 => 128, _ => 0 }, "mutation {step}");
+            if step != 0 {
+                window.refresh();
+                window.force_full_redraw.set(true);
+                let (full, forced) = draw_grid(window, cx, &counters);
+                assert_eq!(forced.rebuilt, 128);
+                assert_eq!(ops, full, "mutation {step} differs from full paint");
+            }
+            previous = ops;
+        }
+    });
+}
+
+struct SiblingInteraction {
+    serial: usize,
+    focus: FocusHandle,
+    clicks: Rc<RefCell<Vec<usize>>>,
+    tall: bool,
+}
+
+impl Render for SiblingInteraction {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        use crate::prelude::*;
+        let serial = self.serial;
+        let clicks = self.clicks.clone();
+        crate::div()
+            .id(("native-sibling", serial))
+            .debug_selector(move || format!("native-sibling-{serial}"))
+            .when(serial == 4, |row| row.track_focus(&self.focus))
+            .w(px(222.))
+            .h(px(if self.tall { 33. } else { 17. }))
+            .flex_none()
+            .bg(crate::rgb(if self.tall { 0x364d63 } else { 0x233549 }))
+            .on_click(move |_, _, _| clicks.borrow_mut().push(serial))
+    }
+}
+
+struct SiblingInteractionParent(Vec<Entity<SiblingInteraction>>);
+
+impl Render for SiblingInteractionParent {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        use crate::prelude::*;
+        crate::div().flex().flex_col().children(self.0.iter().cloned())
+    }
+}
+
+#[gpui::test]
+fn sibling_replacement_reorder_and_geometry_keep_exact_focus_and_hit_targets(cx: &mut TestAppContext) {
+    let clicks = Rc::new(RefCell::new(Vec::new()));
+    let (view, visual) = cx.add_window_view(|_, cx| {
+        SiblingInteractionParent((0..1024).map(|serial| {
+            cx.new(|cx| SiblingInteraction { serial, focus: cx.focus_handle(), clicks: clicks.clone(), tall: false })
+        }).collect())
+    });
+    visual.simulate_resize(size(px(1100.), px(760.)));
+    let draw = |window: &mut Window, cx: &mut App| {
+        window.last_input_timestamp.set(Instant::now());
+        window.with_critical_draw(|window| window.draw(cx).clear());
+        assert!(!window.draw_was_degraded());
+        visual_operations(window.rendered_frame.scene())
+    };
+    let focus = view.read_with(visual, |view, cx| view.0[4].read(cx).focus.clone());
+    visual.update(|window, cx| {
+        focus.focus(window, cx);
+        draw(window, cx);
+        assert!(focus.is_focused(window));
+    });
+    let stable_before = visual.debug_bounds("native-sibling-4").unwrap();
+    let replaced_before = visual.debug_bounds("native-sibling-1").unwrap();
+    let swapped_before = visual.debug_bounds("native-sibling-8").unwrap();
+
+    let original = view.update(visual, |view, cx| {
+        let old = std::mem::replace(&mut view.0[1], cx.new(|cx| SiblingInteraction {
+            serial: 2048, focus: cx.focus_handle(), clicks: clicks.clone(), tall: false
+        }));
+        view.0.swap(8, 10);
+        cx.notify();
+        old
+    });
+    let compare_frame = |visual: &mut crate::VisualTestContext| {
+        visual.update(|window, cx| {
+            let retained = draw(window, cx);
+            assert!(focus.is_focused(window));
+            window.refresh();
+            window.force_full_redraw.set(true);
+            assert_eq!(retained, draw(window, cx));
+        });
+    };
+    compare_frame(visual);
+    assert_eq!(visual.debug_bounds("native-sibling-4"), Some(stable_before));
+    assert_eq!(visual.debug_bounds("native-sibling-2048"), Some(replaced_before));
+    visual.simulate_click(replaced_before.center(), Modifiers::default());
+    assert_eq!(clicks.borrow_mut().pop(), Some(2048));
+    assert_eq!(visual.debug_bounds("native-sibling-10"), Some(swapped_before));
+    visual.simulate_click(swapped_before.center(), Modifiers::default());
+    assert_eq!(clicks.borrow_mut().pop(), Some(10));
+
+    view.update(&mut visual.clone(), |view, cx| {
+        view.0.remove(1);
+        cx.notify();
+    });
+    compare_frame(visual);
+    assert_ne!(visual.debug_bounds("native-sibling-4"), Some(stable_before));
+    visual.simulate_click(replaced_before.center(), Modifiers::default());
+    assert_eq!(clicks.borrow_mut().pop(), Some(2));
+
+    view.update(&mut visual.clone(), |view, cx| {
+        view.0.insert(1, original);
+        cx.notify();
+    });
+    let first = view.read_with(visual, |view, _| view.0[0].clone());
+    first.update(visual, |row, cx| { row.tall = true; cx.notify(); });
+    compare_frame(visual);
+    let stable_after = visual.debug_bounds("native-sibling-4").unwrap();
+    assert_eq!(stable_after.origin.y, stable_before.origin.y + px(16.));
+    visual.simulate_click(stable_after.center(), Modifiers::default());
+    assert_eq!(clicks.borrow_mut().pop(), Some(4));
+    let reinserted = visual.debug_bounds("native-sibling-1").unwrap();
+    visual.simulate_click(reinserted.center(), Modifiers::default());
+    assert_eq!(clicks.borrow_mut().pop(), Some(1));
+    assert!(clicks.borrow().is_empty());
+}
+
+
+#[derive(Clone)]
+struct SiblingTextInput(Rc<RefCell<String>>);
+
+impl crate::InputHandler for SiblingTextInput {
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut App) -> Option<crate::Utf16Selection> { None }
+
+    fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> { None }
+
+    fn text_for_range(&mut self, _: Range<usize>, _: &mut Option<Range<usize>>, _: &mut Window, _: &mut App) -> Option<String> { None }
+
+    fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, _: &mut App) {
+        self.0.borrow_mut().push_str(text);
+    }
+
+    fn replace_and_mark_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: Option<Range<usize>>, _: &mut Window, _: &mut App) {
+        self.0.borrow_mut().push_str(text);
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+
+    fn bounds_for_range(&mut self, _: Range<usize>, _: &mut Window, _: &mut App) -> Option<Bounds<Pixels>> { None }
+
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut App) -> Option<usize> { None }
+}
+
+struct BatchedLeaf {
+    serial: usize,
+    changed: bool,
+    selection: Option<(FocusHandle, SiblingTextInput)>,
+    clicks: Rc<RefCell<Vec<usize>>>,
+}
+
+impl Render for BatchedLeaf {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        use crate::prelude::*;
+        let serial = self.serial;
+        let clicks = self.clicks.clone();
+        crate::div()
+            .id(("batch-leaf", serial))
+            .debug_selector(move || format!("batch-leaf-{serial}"))
+            .flex_none()
+            .h(px(18.))
+            .w(px(210.))
+            .bg(crate::rgb(if self.changed { 0x365799 } else { 0x1a344d }))
+            .on_click(move |_, _, _| clicks.borrow_mut().push(serial))
+            .when_some(self.selection.clone(), |row, (focus, input)| {
+                row.track_focus(&focus)
+                    .child(crate::canvas(|_, _, _| (), move |_, (), window, cx| {
+                        window.set_input_handler(&focus, input, cx);
+                    }).absolute().inset_0())
+            })
+    }
+}
+
+struct BatchedLeafParent(Vec<Entity<BatchedLeaf>>);
+
+impl Render for BatchedLeafParent {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        use crate::prelude::*;
+        crate::div().flex().flex_col()
+            .children(self.0.iter().cloned())
+    }
+}
+
+// The window root is rendered directly. Put the list below it, as the stress
+// lab does, so an entity boundary can retain and splice the list's children.
+struct BatchedLeafRoot(Entity<BatchedLeafParent>);
+
+impl Render for BatchedLeafRoot {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        use crate::prelude::*;
+        crate::div().h(px(190.)).w(px(220.)).overflow_hidden().child(self.0.clone())
+    }
+}
+
+#[gpui::test]
+fn batched_prepaint_leaf_replay_preserves_clip_focus_and_ime(cx: &mut TestAppContext) {
+    let edits = SiblingTextInput(Rc::new(RefCell::new(String::new())));
+    let clicks = Rc::new(RefCell::new(Vec::new()));
+    let (parent, visual) = cx.add_window_view(|_, cx| {
+        BatchedLeafRoot(cx.new(|cx| {
+            BatchedLeafParent((0..1024).map(|serial| cx.new(|cx| BatchedLeaf {
+                serial, changed: false, clicks: clicks.clone(),
+                selection: (serial == 5).then(|| (cx.focus_handle(), edits.clone())),
+            })).collect())
+        }))
+    });
+    visual.simulate_resize(size(px(900.), px(650.)));
+    let (focus, dirty) = parent.read_with(visual, |root, cx| {
+        let view = root.0.read(cx);
+        let focus = view.0[5].read(cx).selection.as_ref().unwrap().0.clone();
+        (focus, [1, 7, 300, 940].map(|n| view.0[n].clone()))
+    });
+    let draw = |window: &mut Window, cx: &mut App| {
+        window.last_input_timestamp.set(Instant::now());
+        window.with_critical_draw(|window| window.draw(cx).clear());
+        assert!(!window.draw_was_degraded());
+        visual_operations(window.rendered_frame.scene())
+    };
+    let previous = visual.update(|window, cx| {
+        focus.focus(window, cx);
+        window.activate_window();
+        draw(window, cx)
+    });
+    let visible = visual.debug_bounds("batch-leaf-5").unwrap();
+    let clipped = visual.debug_bounds("batch-leaf-12").unwrap();
+    super::super::view_splice::take_batched_leaves();
+    for leaf in &dirty {
+        leaf.update(visual, |leaf, cx| { leaf.changed = true; cx.notify(); });
+    }
+    visual.update(|window, cx| {
+        let retained = draw(window, cx);
+        assert!(super::super::view_splice::take_batched_leaves() >= 1000,
+            "fixture must actually exercise the batched clean range, not a full fallback");
+        assert_ne!(retained, previous, "visible same-size mutation must repaint");
+        assert!(focus.is_focused(window));
+        retained
+    });
+    let ime = |visual: &mut crate::VisualTestContext, text: &str, marked: bool| {
+        use crate::PlatformWindow;
+        let mut platform = visual.test_window(visual.window_handle());
+        let mut handler = platform.take_input_handler().expect("focused descendant IME handler");
+        if marked {
+            handler.replace_and_mark_text_in_range(None, text, Some(0..text.encode_utf16().count()));
+        } else {
+            handler.replace_text_in_range(None, text);
+        }
+        platform.set_input_handler(handler);
+    };
+    ime(visual, "中🙂", true);
+    assert_eq!(edits.0.borrow().as_str(), "中🙂");
+    visual.simulate_click(visible.center(), Modifiers::default());
+    visual.simulate_click(clipped.center(), Modifiers::default());
+    assert_eq!(clicks.borrow().as_slice(), &[5]);
+
+    visual.update(|window, cx| {
+        let retained = draw(window, cx);
+        window.refresh();
+        window.force_full_redraw.set(true);
+        assert_eq!(retained, draw(window, cx));
+        assert!(focus.is_focused(window));
+    });
+    ime(visual, "文", false);
+    assert_eq!(edits.0.borrow().as_str(), "中🙂文");
+}
+
+
+#[gpui::test]
+fn shared_sibling_context_requires_exact_clip_offsets_and_text_inheritance(cx: &mut TestAppContext) {
+    struct ContextProbe(Rc<Cell<bool>>);
+    impl Render for ContextProbe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let ran = self.0.clone();
+            crate::canvas(move |_, window, _| {
+                let a = window.shared_view_context();
+                assert!(Rc::ptr_eq(&a, &window.shared_view_context()));
+                assert_eq!(a.as_ref(), &window.current_retained_paint_context());
+
+                let mask = crate::ContentMask::new(Bounds::new(point(px(3.), px(4.)), size(px(14.), px(18.))));
+                window.with_content_mask(Some(mask), |window| {
+                    let b = window.shared_view_context();
+                    assert!(!Rc::ptr_eq(&a, &b));
+                    assert_ne!(a.content_mask, b.content_mask);
+                    assert!(Rc::ptr_eq(&b, &window.shared_view_context()));
+                });
+                window.with_element_offset(point(px(0.), px(5.)), |window| {
+                    let shifted = window.shared_view_context();
+                    assert_ne!(a.element_offset, shifted.element_offset);
+                    assert_eq!(shifted.as_ref(), &window.current_retained_paint_context());
+                });
+                let refined = crate::TextStyleRefinement {
+                    color: Some(crate::rgb(0xa0ddff).into()),
+                    ..Default::default()
+                };
+                window.with_text_style(Some(refined), |window| {
+                    let b = window.shared_view_context();
+                    assert_ne!(a.text_style, b.text_style);
+                    assert!(Rc::ptr_eq(&b, &window.shared_view_context()));
+                });
+                window.with_element_opacity(Some(0.75), |window| {
+                    assert_ne!(a.opacity, window.shared_view_context().opacity);
+                });
+                assert_eq!(a.as_ref(), window.shared_view_context().as_ref());
+                ran.set(true);
+            }, |_, (), _, _| ()).size_full()
+        }
+    }
+    let ran = Rc::new(Cell::new(false));
+    let (_, visual) = cx.add_window_view(|_, _| ContextProbe(ran.clone()));
+    visual.simulate_resize(size(px(610.), px(440.)));
+    visual.update(|window, cx| window.with_critical_draw(|window| window.draw(cx).clear()));
+    assert!(ran.get(), "inherited contexts checked during real prepaint");
+}

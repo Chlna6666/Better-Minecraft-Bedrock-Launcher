@@ -14,7 +14,7 @@
 //! full suite of Dom-like events and Tailwind-like styling that you can use to build your own
 //! custom elements. Div is constructed by combining these two systems into an all-in-one element.
 
-use crate::fast::interactivity::{LazyVec, Rare};
+use crate::fast::interactivity::Rare;
 use crate::{
     App, Bounds, ElementId, Fill, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior,
     InspectorElementId, KeyContext, LayoutId, Pixels, Point, Rgba, SharedString, Size, Style,
@@ -61,6 +61,54 @@ impl From<StyleRefinement> for HoverStyle {
     }
 }
 
+// Most frame-arena Divs are decorative. Keep event vectors out of their hot
+// record. An actual listener pays for this group instead of a boxed Vec
+// header per listener type; its storage is still empty until registered.
+#[derive(Default)]
+pub(crate) struct InputHandlers {
+    pub(crate) drag_over_styles: Vec<(
+        TypeId,
+        Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> StyleRefinement>,
+    )>,
+    pub(crate) group_drag_over_styles: Vec<(TypeId, GroupStyle)>,
+    pub(crate) mouse_down_listeners: Vec<MouseDownListener>,
+    pub(crate) mouse_up_listeners: Vec<MouseUpListener>,
+    pub(crate) mouse_move_listeners: Vec<MouseMoveListener>,
+    pub(crate) scroll_wheel_listeners: Vec<ScrollWheelListener>,
+    pub(crate) key_down_listeners: Vec<KeyDownListener>,
+    pub(crate) key_up_listeners: Vec<KeyUpListener>,
+    pub(crate) modifiers_changed_listeners: Vec<ModifiersChangedListener>,
+    pub(crate) action_listeners: Vec<(TypeId, ActionListener)>,
+    pub(crate) drop_listeners: Vec<(TypeId, DropListener)>,
+    pub(crate) click_listeners: Vec<ClickListener>,
+}
+
+impl InputHandlers {
+    fn wants_pointer_target(&self) -> bool {
+        !self.mouse_up_listeners.is_empty()
+            || !self.mouse_down_listeners.is_empty()
+            || !self.mouse_move_listeners.is_empty()
+            || !self.click_listeners.is_empty()
+            || !self.scroll_wheel_listeners.is_empty()
+            || !self.drop_listeners.is_empty()
+    }
+
+    pub(super) fn can_move(&self, restore_input: bool, restore_buttons: bool) -> bool {
+        self.drag_over_styles.is_empty()
+            && self.group_drag_over_styles.is_empty()
+            && (restore_buttons || (self.mouse_down_listeners.is_empty()
+                && self.mouse_up_listeners.is_empty()))
+            && self.mouse_move_listeners.is_empty()
+            && self.scroll_wheel_listeners.is_empty()
+            && self.key_down_listeners.is_empty()
+            && self.key_up_listeners.is_empty()
+            && self.modifiers_changed_listeners.is_empty()
+            && self.action_listeners.is_empty()
+            && self.drop_listeners.is_empty()
+            && (restore_input || self.click_listeners.is_empty())
+    }
+}
+
 /// The interactivity struct. Powers all of the general-purpose interactivity in the `Div` element.
 #[derive(Default)]
 pub struct Interactivity {
@@ -88,22 +136,8 @@ pub struct Interactivity {
     pub(crate) group_hover_style: Rare<GroupStyle>,
     pub(crate) active_style: Option<Box<StyleRefinement>>,
     pub(crate) group_active_style: Rare<GroupStyle>,
-    pub(crate) drag_over_styles: LazyVec<(
-        TypeId,
-        Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> StyleRefinement>,
-    )>,
-    pub(crate) group_drag_over_styles: LazyVec<(TypeId, GroupStyle)>,
-    pub(crate) mouse_down_listeners: LazyVec<MouseDownListener>,
-    pub(crate) mouse_up_listeners: LazyVec<MouseUpListener>,
-    pub(crate) mouse_move_listeners: LazyVec<MouseMoveListener>,
-    pub(crate) scroll_wheel_listeners: LazyVec<ScrollWheelListener>,
-    pub(crate) key_down_listeners: LazyVec<KeyDownListener>,
-    pub(crate) key_up_listeners: LazyVec<KeyUpListener>,
-    pub(crate) modifiers_changed_listeners: LazyVec<ModifiersChangedListener>,
-    pub(crate) action_listeners: LazyVec<(TypeId, ActionListener)>,
-    pub(crate) drop_listeners: LazyVec<(TypeId, DropListener)>,
+    pub(crate) input: Option<Box<InputHandlers>>,
     pub(crate) can_drop_predicate: Rare<CanDropPredicate>,
-    pub(crate) click_listeners: LazyVec<ClickListener>,
     pub(crate) drag_listener: Rare<(Arc<dyn Any>, DragListener)>,
     pub(crate) hover_listener: Rare<Box<dyn Fn(&bool, &mut Window, &mut App)>>,
     pub(crate) hover_listener_mode: HoverListenerMode,
@@ -122,6 +156,10 @@ pub struct Interactivity {
 }
 
 impl Interactivity {
+    pub(super) fn input_mut(&mut self) -> &mut InputHandlers {
+        self.input.get_or_insert_with(Default::default)
+    }
+
     pub(crate) fn should_insert_hitbox(&self, style: &Style, window: &Window, cx: &App) -> bool {
         self.hitbox_behavior != HitboxBehavior::Normal
             || self.window_control.is_some()
@@ -132,13 +170,8 @@ impl Interactivity {
             || self.hover_style.is_some()
             || self.group_hover_style.is_some()
             || self.hover_listener.is_some()
-            || !self.mouse_up_listeners.is_empty()
-            || !self.mouse_down_listeners.is_empty()
-            || !self.mouse_move_listeners.is_empty()
-            || !self.click_listeners.is_empty()
-            || !self.scroll_wheel_listeners.is_empty()
+            || self.input.as_deref().is_some_and(InputHandlers::wants_pointer_target)
             || self.drag_listener.is_some()
-            || !self.drop_listeners.is_empty()
             || self.tooltip_builder.is_some()
             || window.is_inspector_picking(cx)
     }
@@ -254,8 +287,10 @@ impl Interactivity {
                                         || self.group_active_style.is_some()
                                         || self.focus_style.is_some()
                                         || self.in_focus_style.is_some()
-                                        || !self.drag_over_styles.is_empty()
-                                        || !self.group_drag_over_styles.is_empty()),
+                                        || self.input.as_deref().is_some_and(|input| {
+                                            !input.drag_over_styles.is_empty()
+                                                || !input.group_drag_over_styles.is_empty()
+                                        })),
                                     |window| f(&style, scroll_offset, hitbox, window, cx),
                                 );
                                 if let (Some(viewport), Some(offset)) = (viewport, self.scroll_offset.as_ref()) {
@@ -401,5 +436,34 @@ impl Interactivity {
                 (style, element_state)
             },
         );
+    }
+}
+
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn cold_input_allocation_and_dispatch_permissions() {
+        let mut element = Interactivity::default();
+        assert!(element.input.is_none());
+        let input = element.input_mut();
+        assert!(!input.wants_pointer_target());
+        assert!(input.can_move(false, false));
+
+        input.mouse_down_listeners.push(Box::new(|_, _, _, _, _| {}));
+        assert!(input.wants_pointer_target());
+        assert!(!input.can_move(false, false));
+        assert!(input.can_move(false, true));
+
+        input.mouse_down_listeners.clear();
+        input.click_listeners.push(Rc::new(|_, _, _| {}));
+        assert!(input.wants_pointer_target());
+        assert!(!input.can_move(false, true));
+        assert!(input.can_move(true, false));
+
+        input.key_down_listeners.push(Box::new(|_, _, _, _| {}));
+        assert!(!input.can_move(true, true));
     }
 }

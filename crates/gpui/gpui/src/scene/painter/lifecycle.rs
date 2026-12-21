@@ -153,12 +153,12 @@ impl Painter {
                     super::super::display_list::next_scene_revision()
                 };
             } else {
-                self.prepare_batches();
+                self.scene.prepare_batches();
                 self.scene.revision = super::super::display_list::next_scene_revision();
             }
             (same_paint, physical_reuse == Some(false))
         } else {
-            self.prepare_batches();
+            self.scene.prepare_batches();
             self.scene.revision = super::super::display_list::next_scene_revision();
             (false, false)
         }
@@ -307,9 +307,11 @@ impl Painter {
         self.recent_peak_paint_operations = self.scene.paint_operations.len();
         self.recent_peak_primitives = self.primitive_count();
     }
+}
 
-    fn prepare_batches(&mut self) {
-        let mut prepared = self.scene.prepared_batches.take_scratch();
+impl Scene {
+    pub(in crate::scene) fn prepare_batches(&mut self) {
+        let mut prepared = self.prepared_batches.take_scratch();
         prepared.clear();
         for batch in self.batches() {
             if let PrimitiveBatch::Shadows { range, .. } = batch {
@@ -392,10 +394,10 @@ impl Painter {
                     unreachable!("quad batches are split before this match")
                 }
                 PrimitiveBatch::Paths(paths) => {
-                    PreparedSceneBatch::Paths(slice_range(&self.scene.paths, paths))
+                    PreparedSceneBatch::Paths(slice_range(&self.paths, paths))
                 }
                 PrimitiveBatch::Underlines(underlines) => {
-                    PreparedSceneBatch::Underlines(slice_range(&self.scene.underlines, underlines))
+                    PreparedSceneBatch::Underlines(slice_range(&self.underlines, underlines))
                 }
                 PrimitiveBatch::MonochromeSprites { .. } => {
                     unreachable!("glyph segments are merged before this match")
@@ -404,26 +406,26 @@ impl Painter {
                     unreachable!("color sprite segments are merged before this match")
                 },
                 PrimitiveBatch::Surfaces(surfaces) => {
-                    PreparedSceneBatch::Surfaces(slice_range(&self.scene.surfaces, surfaces))
+                    PreparedSceneBatch::Surfaces(slice_range(&self.surfaces, surfaces))
                 }
                 PrimitiveBatch::BackdropBlurs(blurs) => {
                     PreparedSceneBatch::BackdropBlurs(PreparedBackdropBlurGroup {
-                        range: slice_range(&self.scene.backdrop_blurs, blurs),
+                        range: slice_range(&self.backdrop_blurs, blurs),
                     })
                 }
                 PrimitiveBatch::Blurs(blurs) => {
-                    PreparedSceneBatch::Blurs(slice_range(&self.scene.blurs, blurs))
+                    PreparedSceneBatch::Blurs(slice_range(&self.blurs, blurs))
                 }
                 PrimitiveBatch::RendererExtensions(extensions) => {
                     PreparedSceneBatch::RendererExtensions(slice_range(
-                        &self.scene.renderer_extensions,
+                        &self.renderer_extensions,
                         extensions,
                     ))
                 }
             });
         }
 
-        self.scene
+        self
             .prepared_batches
             .finish(prepared, self.primitive_count());
     }

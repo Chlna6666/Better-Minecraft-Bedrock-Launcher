@@ -115,6 +115,17 @@ impl Window {
         )
     }
 
+    pub(crate) fn request_intrinsic_text_size(&mut self, measured: Size<Pixels>) -> LayoutId {
+        self.invalidator.debug_assert_prepaint();
+        let rem_size = self.rem_size();
+        let scale_factor = self.scale_factor();
+        let owner = crate::fast::layout_key::layout_key(self);
+        let lingers = crate::fast::layout_key::is_laying_out_list_row(self);
+        self.layout_engine.as_mut().unwrap().request_intrinsic_text_size(
+            owner, lingers, rem_size, scale_factor, measured,
+        )
+    }
+
     pub(crate) fn request_default_measured_layout<
         F: FnMut(Size<Option<Pixels>>, Size<AvailableSpace>, &mut Window, &mut App) -> Size<Pixels>
             + 'static,

@@ -71,7 +71,7 @@ impl Interactivity {
             }
 
             if can_drop {
-                for (state_type, group_drag_style) in &self.group_drag_over_styles {
+                for (state_type, group_drag_style) in self.input.iter().flat_map(|input| &input.group_drag_over_styles) {
                     if let Some(group_hitbox_id) = GroupHitboxes::get(&group_drag_style.group, cx)
                         && *state_type == drag.value.as_ref().type_id()
                         && group_hitbox_id.is_hovered(window)
@@ -81,7 +81,7 @@ impl Interactivity {
                     }
                 }
 
-                for (state_type, build_drag_over_style) in &self.drag_over_styles {
+                for (state_type, build_drag_over_style) in self.input.iter().flat_map(|input| &input.drag_over_styles) {
                     if *state_type == drag.value.as_ref().type_id() && hitbox.is_hovered(window) {
                         record_style_refine(1);
                         style.refine(&build_drag_over_style(drag.value.as_ref(), window, cx));
@@ -99,7 +99,7 @@ impl Interactivity {
         &mut self,
         f: impl 'static + Fn(StyleRefinement, &S, &mut Window, &mut App) -> StyleRefinement,
     ) {
-        self.drag_over_styles.push((
+        self.input_mut().drag_over_styles.push((
             TypeId::of::<S>(),
             Box::new(move |currently_dragged: &dyn Any, window, cx| {
                 f(
@@ -119,7 +119,7 @@ impl Interactivity {
         group_name: impl Into<SharedString>,
         f: impl FnOnce(StyleRefinement) -> StyleRefinement,
     ) {
-        self.group_drag_over_styles.push((
+        self.input_mut().group_drag_over_styles.push((
             state_type,
             GroupStyle {
                 group: group_name.into(),
@@ -135,7 +135,7 @@ impl Interactivity {
     ) where
         T: 'static,
     {
-        self.mouse_move_listeners
+        self.input_mut().mouse_move_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == crate::DispatchPhase::Capture
                     && let Some(drag) = &cx.active_drag
@@ -157,7 +157,7 @@ impl Interactivity {
 
     #[allow(missing_docs)]
     pub fn on_drop<T: 'static>(&mut self, listener: impl Fn(&T, &mut Window, &mut App) + 'static) {
-        self.drop_listeners.push((
+        self.input_mut().drop_listeners.push((
             TypeId::of::<T>(),
             Box::new(move |dragged_value, window, cx| {
                 listener(dragged_value.downcast_ref().unwrap(), window, cx);
@@ -198,7 +198,7 @@ impl Interactivity {
 
 pub(crate) fn bind_drop_listeners(
     hitbox: &Hitbox,
-    drop_listeners: crate::fast::interactivity::LazyVec<(TypeId, DropListener)>,
+    drop_listeners: Vec<(TypeId, DropListener)>,
     can_drop_predicate: crate::fast::interactivity::Rare<CanDropPredicate>,
     window: &mut Window,
 ) {

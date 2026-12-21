@@ -38,7 +38,7 @@ impl Interactivity {
         button: MouseButton,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_down_listeners
+        self.input_mut().mouse_down_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == crate::DispatchPhase::Bubble
                     && event.button == button
@@ -54,7 +54,7 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_down_listeners
+        self.input_mut().mouse_down_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == crate::DispatchPhase::Capture && hitbox.is_hovered(window) {
                     (listener)(event, window, cx);
@@ -67,7 +67,7 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_down_listeners
+        self.input_mut().mouse_down_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == crate::DispatchPhase::Bubble && hitbox.is_hovered(window) {
                     (listener)(event, window, cx);
@@ -81,7 +81,7 @@ impl Interactivity {
         button: MouseButton,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_up_listeners
+        self.input_mut().mouse_up_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == crate::DispatchPhase::Bubble
                     && event.button == button
@@ -97,7 +97,7 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_up_listeners
+        self.input_mut().mouse_up_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == crate::DispatchPhase::Capture && hitbox.is_hovered(window) {
                     (listener)(event, window, cx);
@@ -110,7 +110,7 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_up_listeners
+        self.input_mut().mouse_up_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == crate::DispatchPhase::Bubble && hitbox.is_hovered(window) {
                     (listener)(event, window, cx);
@@ -123,7 +123,7 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_down_listeners
+        self.input_mut().mouse_down_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == crate::DispatchPhase::Capture
                     && !hitbox.contains(&window.mouse_position())
@@ -139,7 +139,7 @@ impl Interactivity {
         button: MouseButton,
         listener: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_up_listeners
+        self.input_mut().mouse_up_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == crate::DispatchPhase::Capture
                     && event.button == button
@@ -155,7 +155,7 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.mouse_move_listeners
+        self.input_mut().mouse_move_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == crate::DispatchPhase::Bubble && hitbox.is_hovered(window) {
                     (listener)(event, window, cx);
@@ -168,7 +168,7 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&ScrollWheelEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.scroll_wheel_listeners
+        self.input_mut().scroll_wheel_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == crate::DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     (listener)(event, window, cx);
@@ -181,7 +181,7 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&A, &mut Window, &mut App) + 'static,
     ) {
-        self.action_listeners.push((
+        self.input_mut().action_listeners.push((
             TypeId::of::<A>(),
             Box::new(move |action, phase, window, cx| {
                 let action = action.downcast_ref().unwrap();
@@ -197,7 +197,7 @@ impl Interactivity {
     #[allow(missing_docs)]
     #[inline(always)]
     pub fn on_action<A: Action>(&mut self, listener: impl Fn(&A, &mut Window, &mut App) + 'static) {
-        self.action_listeners.push((
+        self.input_mut().action_listeners.push((
             TypeId::of::<A>(),
             Box::new(move |action, phase, window, cx| {
                 if phase == crate::DispatchPhase::Bubble {
@@ -214,7 +214,7 @@ impl Interactivity {
         listener: impl Fn(&dyn Action, &mut Window, &mut App) + 'static,
     ) {
         let action = action.boxed_clone();
-        self.action_listeners.push((
+        self.input_mut().action_listeners.push((
             (*action).type_id(),
             Box::new(move |_, phase, window, cx| {
                 if phase == crate::DispatchPhase::Bubble {
@@ -229,7 +229,7 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.key_down_listeners
+        self.input_mut().key_down_listeners
             .push(Box::new(move |event, phase, window, cx| {
                 if phase == crate::DispatchPhase::Bubble {
                     (listener)(event, window, cx);
@@ -242,7 +242,7 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.key_down_listeners
+        self.input_mut().key_down_listeners
             .push(Box::new(move |event, phase, window, cx| {
                 if phase == crate::DispatchPhase::Capture {
                     listener(event, window, cx);
@@ -252,7 +252,7 @@ impl Interactivity {
 
     #[allow(missing_docs)]
     pub fn on_key_up(&mut self, listener: impl Fn(&KeyUpEvent, &mut Window, &mut App) + 'static) {
-        self.key_up_listeners
+        self.input_mut().key_up_listeners
             .push(Box::new(move |event, phase, window, cx| {
                 if phase == crate::DispatchPhase::Bubble {
                     listener(event, window, cx);
@@ -265,7 +265,7 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&KeyUpEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.key_up_listeners
+        self.input_mut().key_up_listeners
             .push(Box::new(move |event, phase, window, cx| {
                 if phase == crate::DispatchPhase::Capture {
                     listener(event, window, cx);
@@ -279,7 +279,7 @@ impl Interactivity {
         &mut self,
         listener: impl Fn(&ModifiersChangedEvent, &mut Window, &mut App) + 'static,
     ) {
-        self.modifiers_changed_listeners.push(Box::new(listener));
+        self.input_mut().modifiers_changed_listeners.push(Box::new(listener));
     }
 
     #[allow(missing_docs)]
@@ -288,7 +288,7 @@ impl Interactivity {
     where
         Self: Sized,
     {
-        self.click_listeners.push(Rc::new(listener));
+        self.input_mut().click_listeners.push(Rc::new(listener));
     }
 
     #[allow(missing_docs)]

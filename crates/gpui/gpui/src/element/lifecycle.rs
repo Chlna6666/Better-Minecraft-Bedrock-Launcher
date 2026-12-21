@@ -87,6 +87,16 @@ impl ElementIdStack {
         self.ids.push(id);
     }
 
+    /// Restore the frame's layout identity without consulting the element a second time.
+    /// Unnamed elements don't touch the stack, including inside a deferred prefix.
+    #[inline]
+    fn push_layout_id(&mut self, id: Option<&GlobalElementId>) {
+        if let Some(path) = id {
+            self.push(path.last().expect("named layout has a nonempty path").clone());
+            debug_assert!(self.matches(path));
+        }
+    }
+
     pub(crate) fn pop(&mut self) -> Option<ElementId> {
         self.hashes.pop();
         self.ids.pop()
@@ -283,6 +293,8 @@ pub(super) trait ElementObject {
 
     fn built_view_layout(&mut self) -> Option<&mut crate::ViewRequestLayout>;
 
+    fn collect_passive_paint(&mut self, paint: &mut super::PassiveView, root: bool) -> bool;
+
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId;
 
     fn prepaint(&mut self, window: &mut Window, cx: &mut App);
@@ -430,12 +442,7 @@ impl<E: Element> Drawable<E> {
                 ..
             } => {
                 let bounds = window.layout_bounds(layout_id);
-                if let Some(element_id) = self.element.id() {
-                    window.element_id_stack.push(element_id);
-                    debug_assert!(window.element_id_stack.matches(
-                        global_id.as_ref().expect("element id must have a corresponding global id").0.as_ref()
-                    ));
-                }
+                window.element_id_stack.push_layout_id(global_id.as_ref());
                 // Passive built-in leaves can paint under their ancestor's
                 // route. Keep native records for isolated roots and list
                 // rows, whose placement proofs can use their dispatch span.
@@ -500,12 +507,7 @@ impl<E: Element> Drawable<E> {
                 mut request_layout,
                 mut prepaint,
             } => {
-                if let Some(element_id) = self.element.id() {
-                    window.element_id_stack.push(element_id);
-                    debug_assert!(window.element_id_stack.matches(
-                        global_id.as_ref().expect("element id must have a corresponding global id").0.as_ref()
-                    ));
-                }
+                window.element_id_stack.push_layout_id(global_id.as_ref());
                 window.record_debug_element_paint(bounds, cx);
                 window.next_frame.dispatch_tree.set_active_node(node_id);
                 let previous = window.paint_layout_key.replace(fast_layout_key);
@@ -566,6 +568,21 @@ where
         &mut self.element
     }
 
+    fn collect_passive_paint(&mut self, paint: &mut super::PassiveView, root: bool) -> bool {
+        let ElementDrawPhase::RequestLayout { request_layout, global_id: None, inspector_id: None, .. } = &self.phase else {
+            return false;
+        };
+        let state = request_layout as &dyn Any;
+        if TypeId::of::<E>() == TypeId::of::<crate::SharedString>()
+            || TypeId::of::<E>() == TypeId::of::<&'static str>()
+        {
+            paint.text.push(state.downcast_ref::<(LayoutId, crate::TextLayout)>().unwrap().clone());
+            return true;
+        }
+        let Some(layout) = state.downcast_ref::<crate::DivLayout>() else { return false; };
+        self.element.retained_div().is_some_and(|div| div.collect_passive_paint(layout, paint, root))
+    }
+
     fn built_view_layout(&mut self) -> Option<&mut crate::ViewRequestLayout> {
         if !(&self.element as &dyn Any).is::<crate::ViewElement>() {
             return None;
@@ -601,6 +618,21 @@ where
 #[cfg(test)]
 mod global_element_id_hash_tests {
     use super::*;
+
+    #[test]
+    fn layout_identity_replays_named_and_anonymous_scopes_under_a_deferred_prefix() {
+        let root = GlobalElementId::from_path(&[ElementId::from("root")]);
+        let row = GlobalElementId::from_path(&[ElementId::from("root"), ElementId::from(29u64)]);
+        let mut stack = ElementIdStack::from_prefix(root.clone());
+        stack.push_layout_id(None);
+        assert_eq!(stack.global_id(), root);
+        stack.push_layout_id(Some(&row));
+        assert_eq!(stack.global_id(), row);
+        stack.push_layout_id(None);
+        assert_eq!(stack.global_id(), row);
+        assert_eq!(stack.pop(), Some(ElementId::from(29u64)));
+        assert_eq!(stack.global_id(), root);
+    }
 
     #[test]
     fn incremental_stack_matches_arbitrary_path_and_restores_prefixes() {

@@ -124,9 +124,17 @@ impl TextLayout {
             && text_style.text_overflow.is_none()
             && crate::fast::layout_key::layout_key(window).is_some();
 
-        let state_ready = self.0.borrow().as_ref().is_some_and(|layout| {
-            layout.cache_key == cache_key && layout.paint_key == paint_key
+        let matched_size = self.0.borrow().as_ref().and_then(|layout| {
+            (layout.cache_key == cache_key && layout.paint_key == paint_key)
+                .then_some((layout.size, layout.wrap_width, layout.truncate_width))
         });
+        if intrinsic_only && let Some((size, None, None)) = matched_size {
+            // The exact content, style, and font-generation keys were
+            // verified above; reuse the settled size without preparing a
+            // measure closure that could only return it.
+            return window.request_intrinsic_text_size(size);
+        }
+        let state_ready = matched_size.is_some();
         let replayable_measure = text_style.text_overflow.is_none();
         let measurement_key = (!require_measure).then(|| crate::layout::MeasurementKey::Text {
             state: Rc::as_ptr(&self.0) as usize,
@@ -248,16 +256,13 @@ impl TextLayout {
                 window,
                 cx,
             );
-            window.request_size_layout(
-                Default::default(),
-                crate::layout::SizeMeasurement::Intrinsic(measured),
-            )
+            window.request_intrinsic_text_size(measured)
         } else {
             window.request_default_measured_layout(measurement_key, replayable_measure, state_ready, measure)
         }
     }
 
-    pub(super) fn prepaint(&self, bounds: Bounds<Pixels>, text: &str, id: LayoutId, window: &mut Window, cx: &mut App) {
+    pub(in crate::element) fn prepaint(&self, bounds: Bounds<Pixels>, text: &str, id: LayoutId, window: &mut Window, cx: &mut App) {
         // Taffy can reuse the final placement but still take a different sizing
         // probe. Restore the text's paint state before it is consumed.
         let needs_settle = self.0.borrow().as_ref().is_none_or(|layout| {
@@ -273,7 +278,7 @@ impl TextLayout {
         element_state.bounds = Some(bounds);
     }
 
-    pub(super) fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
+    pub(in crate::element) fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
         let element_state = self.0.borrow();
         let element_state = element_state.as_ref().unwrap_or_else(|| {
             panic!("measurement has not been performed on {text}");

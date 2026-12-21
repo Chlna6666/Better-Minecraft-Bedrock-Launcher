@@ -41,44 +41,48 @@ impl Interactivity {
             });
         }
 
-        for listener in self.mouse_down_listeners.drain(..) {
-            let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                listener(event, phase, &hitbox, window, cx);
-            });
-        }
+        if let Some(input) = self.input.as_deref_mut() {
+            for listener in input.mouse_down_listeners.drain(..) {
+                let hitbox = hitbox.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    listener(event, phase, &hitbox, window, cx);
+                });
+            }
 
-        for listener in self.mouse_up_listeners.drain(..) {
-            let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                listener(event, phase, &hitbox, window, cx);
-            });
-        }
+            for listener in input.mouse_up_listeners.drain(..) {
+                let hitbox = hitbox.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    listener(event, phase, &hitbox, window, cx);
+                });
+            }
 
-        for listener in self.mouse_move_listeners.drain(..) {
-            let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                listener(event, phase, &hitbox, window, cx);
-            });
-        }
+            for listener in input.mouse_move_listeners.drain(..) {
+                let hitbox = hitbox.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    listener(event, phase, &hitbox, window, cx);
+                });
+            }
 
-        for listener in self.scroll_wheel_listeners.drain(..) {
-            let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
-                listener(event, phase, &hitbox, window, cx);
-            });
+            for listener in input.scroll_wheel_listeners.drain(..) {
+                let hitbox = hitbox.clone();
+                window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                    listener(event, phase, &hitbox, window, cx);
+                });
+            }
         }
 
         let hover_changes_style = self.hover_style.is_some()
-            || cx.active_drag.is_some() && !self.drag_over_styles.is_empty();
+            || cx.active_drag.is_some()
+                && self.input.as_deref().is_some_and(|input| !input.drag_over_styles.is_empty());
         if hover_changes_style {
             Self::register_hover_style(hitbox, hitbox.is_hovered(window), window);
         }
         let drag_cursor_style = self.base_style.mouse_cursor;
 
         let drag_listener = self.drag_listener.take();
-        let drop_listeners = mem::take(&mut self.drop_listeners);
-        let click_listeners = mem::take(&mut self.click_listeners);
+        let (drop_listeners, click_listeners) = self.input.as_deref_mut().map(|input| {
+            (mem::take(&mut input.drop_listeners), mem::take(&mut input.click_listeners))
+        }).unwrap_or_default();
         let can_drop_predicate = mem::take(&mut self.can_drop_predicate);
         let has_active_style = self.active_style.is_some() || self.group_active_style.is_some();
 
@@ -353,13 +357,14 @@ impl Interactivity {
     }
 
     pub(crate) fn paint_keyboard_listeners(&mut self, window: &mut Window, _cx: &mut App) {
-        let key_down_listeners = std::mem::take(&mut self.key_down_listeners);
-        let key_up_listeners = std::mem::take(&mut self.key_up_listeners);
-        let modifiers_changed_listeners = std::mem::take(&mut self.modifiers_changed_listeners);
-        let action_listeners = std::mem::take(&mut self.action_listeners);
         if let Some(context) = self.key_context.clone() {
             window.set_key_context(context);
         }
+        let Some(input) = self.input.as_deref_mut() else { return; };
+        let key_down_listeners = mem::take(&mut input.key_down_listeners);
+        let key_up_listeners = mem::take(&mut input.key_up_listeners);
+        let modifiers_changed_listeners = mem::take(&mut input.modifiers_changed_listeners);
+        let action_listeners = mem::take(&mut input.action_listeners);
 
         for listener in key_down_listeners {
             window.on_key_event(move |event: &KeyDownEvent, phase, window, cx| {

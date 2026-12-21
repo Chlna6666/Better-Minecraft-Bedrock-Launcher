@@ -182,6 +182,10 @@ impl AnyElement {
         self.0.inner_element().downcast_mut::<T>()
     }
 
+    pub(super) fn collect_passive_paint(&mut self, paint: &mut super::PassiveView, root: bool) -> bool {
+        self.0.collect_passive_paint(paint, root)
+    }
+
     pub(crate) fn is_direct_view(&mut self) -> bool {
         self.0.inner_element().is::<crate::ViewElement>()
     }

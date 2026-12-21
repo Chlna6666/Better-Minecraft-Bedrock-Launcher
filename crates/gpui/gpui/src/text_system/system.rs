@@ -915,6 +915,9 @@ impl WindowTextSystem {
                     return entry.ink;
                 }
             } else {
+                // A leaf update does not sweep the window. Reclaim expired
+                // weak references before growing this table.
+                if cache.len() == cache.capacity() { cache.retain(|_, entry| entry.layout.strong_count() != 0); }
                 cache.insert(id, LineOverhang {
                     layout: Arc::downgrade(layout), key, measured: false, ink: None,
                 });
@@ -1030,6 +1033,16 @@ impl WindowTextSystem {
         self.line_overhangs.borrow_mut().retain(|_, entry| entry.layout.strong_count() != 0);
         self.text_system.raster_bounds.read().finish_frame();
         self.line_layout_cache.commit_boundary_layouts()
+    }
+
+    pub(crate) fn begin_leaf_update(&self) -> Option<u64> {
+        self.line_layout_cache.begin_leaf_update()
+    }
+
+    pub(crate) fn finish_leaf_update(&self, generation: u64) -> Option<LineLayoutFrameMetrics> {
+        let metrics = self.line_layout_cache.finish_leaf_update(generation)?;
+        self.text_system.raster_bounds.read().finish_frame();
+        Some(metrics)
     }
 
     pub(crate) fn cancel_boundary_layouts(&self) {

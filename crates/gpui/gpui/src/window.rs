@@ -78,6 +78,8 @@ mod dirty_region_tests;
 mod dispatch;
 mod display;
 mod draw;
+#[doc(hidden)]
+pub use draw::RetainedSceneOracle;
 mod draw_reuse;
 mod element_context;
 mod element_id;

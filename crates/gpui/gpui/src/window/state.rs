@@ -482,6 +482,9 @@ pub struct Window {
     /// Only these views skipped their lifecycle and need their old read sets.
     pub(super) replayed_view_owners: FxHashSet<EntityId>,
     pub(super) prebuilt_gaps: FxHashMap<u64, super::view_splice::PrebuiltGap>,
+    // Adjacent siblings commonly inherit identical metrics, clip and text
+    // style. At most one recent value is kept alive beyond its View records.
+    pub(super) recent_view_context: Option<Rc<super::frame::RetainedPaintContext>>,
     pub(super) prebuilt_state_relocations: crate::layout::SpanRelocations,
     pub(super) splice_building: bool,
     pub(crate) input_dependency_owner: Option<EntityId>,

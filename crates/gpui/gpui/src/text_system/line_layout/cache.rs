@@ -133,6 +133,7 @@ struct LayoutStore<V, M = ()> {
     current: AccessLog,
     // Unique slots touched this epoch, not the length of the replay log.
     used_count: usize,
+    leaf_keys: Option<SmallVec<[Arc<CacheKey>; 4]>>,
     // Allocated only after the first independent text boundary.
     boundary_counts: Option<FxHashMap<usize, usize>>,
     // Lazily built reverse key ownership; no extra Arc clones on ordinary inserts.
@@ -161,6 +162,7 @@ impl<V, M> Default for LayoutStore<V, M> {
             previous: AccessLog::default(),
             current: AccessLog::default(),
             used_count: 0,
+            leaf_keys: None,
             boundary_counts: None,
             boundary_keys: None,
             boundary_inactive_limit: 0,
@@ -194,6 +196,7 @@ impl<V, M: Default> LayoutStore<V, M> {
                 self.slots.push(None);
                 self.slots.len() - 1
             });
+            if let Some(added) = &mut self.leaf_keys { added.push(Arc::clone(key)); }
             if let Some(keys) = self.boundary_keys.as_mut() {
                 keys.insert(id, Arc::clone(key));
             }
@@ -386,7 +389,22 @@ impl<V, M: Default> LayoutStore<V, M> {
         reused
     }
 
+    fn finish_leaf_update(&mut self, mut retire: impl FnMut(&Arc<CacheKey>, Arc<V>)) {
+        // Only newly inserted slots are absent from every committed access
+        // range. Existing entries become eligible again in the next epoch.
+        self.current.clear();
+        self.used_count = 0;
+        for key in self.leaf_keys.take().expect("active leaf update") {
+            let id = self.keys.remove(&key).expect("new leaf slot");
+            if let Some(keys) = &mut self.boundary_keys { keys.remove(&id); }
+            let entry = self.slots[id].take().expect("new leaf slot");
+            retire(&key, entry.layout);
+            self.free.push(id);
+        }
+    }
+
     fn finish(&mut self, epoch: u64, mut retire: impl FnMut(&Arc<CacheKey>, Arc<V>)) {
+        if self.leaf_keys.is_some() { return self.finish_leaf_update(retire); }
         self.boundary_counts = None;
         self.boundary_keys = None;
         self.boundary_inactive_limit = 0;
@@ -415,6 +433,7 @@ impl<V, M: Default> LayoutStore<V, M> {
     }
 
     fn clear(&mut self) {
+        self.leaf_keys = None;
         self.boundary_counts = None;
         self.boundary_keys = None;
         self.boundary_inactive_limit = 0;
@@ -431,6 +450,7 @@ impl<V, M: Default> LayoutStore<V, M> {
     /// rewriting every live index before exposing the compacted table.
     fn compact_slots(&mut self) {
         if self.free.is_empty() { return; }
+        self.leaf_keys = None;
         self.boundary_counts = None;
         self.boundary_keys = None;
         self.boundary_inactive_limit = 0;
@@ -925,6 +945,30 @@ impl LineLayoutCache {
         Some(())
     }
 
+    /// The leaf already owns its shaped lines. Its measurements must not
+    /// shift the committed access ranges of the rest of the window.
+    pub(crate) fn begin_leaf_update(&self) -> Option<u64> {
+        let generation = self.cached_font_generation.load(Ordering::Acquire);
+        let mut frame = self.frame.borrow_mut();
+        if frame.epoch == u64::MAX || frame.prepared_boundary.is_some()
+            || frame.lines.used_count != 0 || frame.wrapped_lines.used_count != 0
+            || !frame.lines.current.is_empty() || !frame.wrapped_lines.current.is_empty()
+        {
+            return None;
+        }
+        frame.lines.leaf_keys = Some(SmallVec::new());
+        frame.wrapped_lines.leaf_keys = Some(SmallVec::new());
+        Some(generation)
+    }
+
+    pub(crate) fn finish_leaf_update(&self, generation: u64) -> Option<LineLayoutFrameMetrics> {
+        if !self.boundary_layouts_ready(generation, false) { return None; }
+        let mut frame = self.frame.borrow_mut();
+        if frame.lines.leaf_keys.is_none() || frame.wrapped_lines.leaf_keys.is_none() { return None; }
+        frame.finish(&self.recent_shapes, generation, &self.font_generation);
+        Some(self.frame_metrics.finish_frame())
+    }
+
     /// Stage both streams without changing their committed access logs or
     /// active counts. The final placement lease may still reject.
     pub(crate) fn prepare_boundary_layouts(
@@ -1011,7 +1055,11 @@ impl LineLayoutCache {
 
     pub fn finish_frame(&self) -> LineLayoutFrameMetrics {
         let generation = self.clear_if_font_generation_changed();
-        self.frame.borrow_mut().finish(&self.recent_shapes, generation, &self.font_generation);
+        let mut frame = self.frame.borrow_mut();
+        // A failed leaf probe was incorporated into the ordinary traversal.
+        frame.wrapped_lines.leaf_keys = None;
+        frame.lines.leaf_keys = None;
+        frame.finish(&self.recent_shapes, generation, &self.font_generation);
         self.frame_metrics.finish_frame()
     }
 

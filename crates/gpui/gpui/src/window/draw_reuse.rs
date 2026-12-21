@@ -490,6 +490,17 @@ impl Window {
         );
     }
 
+    pub(crate) fn shared_view_context(&mut self) -> Rc<RetainedPaintContext> {
+        if let Some(previous) = self.recent_view_context.as_ref()
+            && self.retained_paint_context_matches(previous)
+        {
+            return Rc::clone(previous);
+        }
+        let context = Rc::new(self.current_retained_paint_context());
+        self.recent_view_context = Some(Rc::clone(&context));
+        context
+    }
+
     pub(crate) fn current_retained_paint_context(&self) -> RetainedPaintContext {
         RetainedPaintContext {
             device_scale_factor: self.scale_factor(),

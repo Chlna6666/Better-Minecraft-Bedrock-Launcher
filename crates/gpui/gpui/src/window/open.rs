@@ -541,6 +541,7 @@ impl Window {
             rendered_entity_stack: Vec::new(),
             replayed_view_owners: FxHashSet::default(),
             prebuilt_gaps: FxHashMap::default(),
+            recent_view_context: None,
             prebuilt_state_relocations: Default::default(),
             splice_building: false,
             input_dependency_owner: None,

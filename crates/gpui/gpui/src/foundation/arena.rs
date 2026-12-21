@@ -281,6 +281,7 @@ impl<T: ?Sized> ArenaBox<T> {
     }
 
     #[track_caller]
+    #[inline]
     fn validate(&self) {
         assert!(
             self.valid.get(),

@@ -29,6 +29,14 @@ pub trait Element: 'static + IntoElement {
     /// inspector and navigate to their source code.
     fn source_location(&self) -> Option<&'static panic::Location<'static>>;
 
+    /// The underlying container, if this element transparently delegates all
+    /// three phases to one [`crate::Div`]. A clean view may then repaint its
+    /// passive contents at new native positions without calling the wrapper.
+    /// Leave this unset for custom geometry, input or drawing.
+    fn retained_div(&mut self) -> Option<&mut crate::Div> {
+        None
+    }
+
     /// Before an element can be painted, we need to know where it's going to be and how big it is.
     /// Use this method to request a layout from Taffy and initialize the element's state.
     fn request_layout(

@@ -72,6 +72,8 @@ pub use app::*;
 pub use assets::*;
 pub use ctor::ctor;
 pub(crate) use diagnostics::*;
+#[doc(hidden)]
+pub use diagnostics::inspector::InspectorElementId;
 pub use element::*;
 pub use foundation::*;
 pub use geometry::*;

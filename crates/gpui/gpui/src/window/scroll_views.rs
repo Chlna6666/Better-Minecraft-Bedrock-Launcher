@@ -756,43 +756,9 @@ impl Window {
         damage: impl IntoIterator<Item = Bounds<crate::ScaledPixels>>,
         stale_input: bool, started: Instant, cx: &mut App,
     ) {
-        self.mouse_hit_test = self.pointer_hit_test(&self.rendered_frame, self.mouse_position);
-        if let Some(started_at) = self.invalidator.take_dirty_to_present_start() {
-            self.active_dirty_to_present_started_at = Some(
-                self.active_dirty_to_present_started_at.map_or(started_at, |active| active.min(started_at)));
-        }
-        if !self.needs_present.get() {
-            self.render_dirty_region = super::DirtyRegion::empty();
-        }
-        for bounds in damage {
-            self.render_dirty_region.push(bounds);
-        }
-        let viewport = Bounds::new(Point::default(), self.viewport_size).scale(self.scale_factor);
-        self.render_dirty_region.coalesce_if_large(viewport, super::DIRTY_REGION_FULL_REDRAW_RATIO);
-        self.render_present_mode = if self.render_dirty_region.is_full() {
-            super::PartialPresentMode::FullRedraw
-        } else { super::PartialPresentMode::Partial };
-        self.render_trim_policy = super::RetainedResourceTrimPolicy::None;
-        self.idle_render_frames = 0;
-        self.backdrop_blur_damage = Default::default();
-        self.presentation_state.publish_pending(paint, Vec::new());
-        self.needs_present.set(true);
-        self.refreshing = false;
-        self.dirty_frame_scheduled = false;
-        self.draw_was_degraded = false;
-        self.frame_can_degrade = false;
-        self.draw_deadline = None;
+        self.publish_retained_paint(paint, damage, started, cx);
         self.checked_scroll_generation = Some(crate::state_generation());
         self.mounted_scroll_routing.get_mut().acknowledge_all();
-        self.last_generation_stats = super::state::FrameGenerationStats::default();
-        self.last_generation_stats.scene = self.rendered_frame.scene().frame_metrics();
-        self.last_generation_stats.frame_retained_capacity = self.rendered_frame.retained_capacity();
-        self.last_generation_stats.scene_finish_elapsed = started.elapsed();
-        self.last_generation_stats.finalize_elapsed = started.elapsed();
-        super::record_dirty_region_metrics(self.render_dirty_region.rect_count(), self.render_dirty_region.area() as usize);
-        super::record_scene_frame_metrics(self.last_generation_stats.scene);
-        super::record_frame_retained_capacity(self.last_generation_stats.frame_retained_capacity);
-        self.reset_cursor_style(cx);
         if stale_input {
             self.schedule_scroll_hover_restore(cx);
         }
@@ -828,6 +794,10 @@ impl Window {
         let result = prepaint(self);
         self.next_frame.scroll_views.viewport = previous;
         result
+    }
+
+    pub(super) fn has_scroll_view(&self, key: u64) -> bool {
+        self.next_frame.scroll_views.viewport.is_some() || self.rendered_frame.scroll_views.views.contains_key(&key)
     }
 
     fn scroll_viewport(&self, cx: &App) -> Option<&ScrollViewport> {

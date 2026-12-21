@@ -176,6 +176,7 @@ pub(crate) struct Frame {
     pub(super) retained_scene_index: FxHashMap<EntityId, Entry>,
     /// Native key lookup; ambiguous keys cannot be admitted.
     /// The actual records remain in prepaint order, with page-local identities.
+    pub(super) view_positions: std::cell::OnceCell<FxHashMap<EntityId, usize>>,
     pub(crate) view_retentions: FxHashMap<u64, RecordId>,
     pub(crate) view_retention_records: RecordPages<super::view_retention::ViewRecordSlot>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1283,6 +1284,7 @@ impl Frame {
             cursor_styles: Vec::new(),
             retained_scene_segments: RecordPages::default(),
             retained_scene_index: FxHashMap::default(),
+            view_positions: Default::default(),
             view_retentions: FxHashMap::default(),
             view_retention_records: RecordPages::default(),
 
@@ -1327,6 +1329,7 @@ impl Frame {
         self.cursor_styles.clear();
         self.retained_scene_segments.clear();
         self.retained_scene_index.clear();
+        self.view_positions.take();
         self.view_retentions.clear();
         self.view_retention_records.clear();
         self.hitboxes.clear();
@@ -1609,6 +1612,7 @@ impl Frame {
             + self.cursor_styles.capacity()
             + self.retained_scene_segments.capacity()
             + self.retained_scene_index.capacity()
+            + self.view_positions.get().map_or(0, FxHashMap::capacity)
             + self.view_retentions.capacity()
             + self.view_retention_records.capacity()
             + self.tab_stops.retained_capacity()

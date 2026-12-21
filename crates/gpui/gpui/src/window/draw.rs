@@ -106,7 +106,94 @@ fn for_each_changed_fragment_count_bounds(
     }
 }
 
+/// Opaque differential oracle for native stress tools. Kept out of timed sampling.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct RetainedSceneOracle {
+    previous: Option<Arc<frame::Paint>>,
+}
+
+impl RetainedSceneOracle {
+    /// Compare the committed retained scene with an extra complete draw of the same model state.
+    /// Call outside the root view's update and never during a performance sample.
+    pub fn verify(&mut self, window: &mut Window, cx: &mut App) -> anyhow::Result<bool> {
+        fn mismatch(observed: &Scene, expected: &Scene) -> Option<usize> {
+            use crate::scene::{PaintOperationRef::Primitive, PrimitiveRef};
+            observed.paint_operations.views().zip(expected.paint_operations.views())
+                .position(|(a, b)| match (a, b) {
+                    // IDs and cache generations are storage identities which differ on
+                    // freshly tessellated paths. Compare all drawn path data instead.
+                    (Primitive(PrimitiveRef::Path(a)), Primitive(PrimitiveRef::Path(b))) => {
+                        a.bounds != b.bounds || a.content_mask != b.content_mask
+                            || a.vertices != b.vertices || a.color != b.color
+                            || a.animation_id.and_then(|id| observed.animation_value(id))
+                                != b.animation_id.and_then(|id| expected.animation_value(id))
+                    }
+                    _ => !crate::paint::paint_operations_match(observed, a, expected, b),
+                })
+                .or_else(|| (observed.len() != expected.len()).then(|| observed.len().min(expected.len())))
+        }
+
+        anyhow::ensure!(!window.draw_was_degraded(), "oracle observed an incomplete progressive draw");
+        let observed = window.rendered_frame.published_paint();
+        window.refresh();
+        window.force_full_redraw.set(true);
+        window.with_critical_draw(|window| window.draw(cx).clear());
+        anyhow::ensure!(!window.draw_was_degraded(), "oracle full draw did not commit");
+        let reference = window.rendered_frame.scene();
+        if let Some(at) = mismatch(&observed.scene, reference) {
+            anyhow::bail!("retained scene differs from full rebuild at item {at}: {} vs {} operations",
+                observed.scene.len(), reference.len());
+        }
+        let changed = self.previous.as_ref().is_some_and(|previous| mismatch(&observed.scene, &previous.scene).is_some());
+        self.previous = Some(observed);
+        Ok(changed)
+    }
+}
+
 impl Window {
+    pub(super) fn publish_retained_paint(
+        &mut self, paint: Arc<super::Paint>,
+        damage: impl IntoIterator<Item = Bounds<crate::ScaledPixels>>,
+        started: Instant, cx: &mut App,
+    ) {
+        self.mouse_hit_test = self.pointer_hit_test(&self.rendered_frame, self.mouse_position);
+        if let Some(started_at) = self.invalidator.take_dirty_to_present_start() {
+            self.active_dirty_to_present_started_at = Some(
+                self.active_dirty_to_present_started_at.map_or(started_at, |active| active.min(started_at)));
+        }
+        if !self.needs_present.get() {
+            self.render_dirty_region = super::DirtyRegion::empty();
+        }
+        for bounds in damage {
+            self.render_dirty_region.push(bounds);
+        }
+        let viewport = Bounds::new(Point::default(), self.viewport_size).scale(self.scale_factor);
+        self.render_dirty_region.coalesce_if_large(viewport, super::DIRTY_REGION_FULL_REDRAW_RATIO);
+        self.render_present_mode = if self.render_dirty_region.is_full() {
+            super::PartialPresentMode::FullRedraw
+        } else { super::PartialPresentMode::Partial };
+        self.render_trim_policy = super::RetainedResourceTrimPolicy::None;
+        self.idle_render_frames = 0;
+        self.backdrop_blur_damage = Default::default();
+        self.presentation_state.publish_pending(paint, Vec::new());
+        self.needs_present.set(true);
+        self.refreshing = false;
+        self.dirty_frame_scheduled = false;
+        self.draw_was_degraded = false;
+        self.frame_can_degrade = false;
+        self.draw_deadline = None;
+        self.last_generation_stats = super::state::FrameGenerationStats::default();
+        self.last_generation_stats.scene = self.rendered_frame.scene().frame_metrics();
+        self.last_generation_stats.frame_retained_capacity = self.rendered_frame.retained_capacity();
+        self.last_generation_stats.scene_finish_elapsed = started.elapsed();
+        self.last_generation_stats.finalize_elapsed = started.elapsed();
+        super::record_dirty_region_metrics(self.render_dirty_region.rect_count(), self.render_dirty_region.area() as usize);
+        super::record_scene_frame_metrics(self.last_generation_stats.scene);
+        super::record_frame_retained_capacity(self.last_generation_stats.frame_retained_capacity);
+        self.reset_cursor_style(cx);
+    }
+
     /// Produces a new frame and assigns it to `rendered_frame`. To actually show
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
@@ -137,6 +224,16 @@ impl Window {
             // One recording scope covers all phases, including state reads
             // in measurement, prepaint and paint outside View::render.
             let _state_reads = cx.entities.begin_state_reads();
+            if !force_full_redraw && restored_input_handler_index.is_none()
+                && let Some(mut metrics) = self.try_patch_views(&directly_dirty_views, cx)
+            {
+                metrics.build = frame_started_at.elapsed();
+                self.record_debug_frame_time(metrics.build, cx);
+                #[cfg(feature = "bench-support")]
+                self.trace_frame_tail("patch", metrics);
+                record_draw_phase_metrics(metrics);
+                return ArenaClearNeeded::new();
+            }
             self.draw_roots(cx)
         };
         self.next_frame.window_active = self.active.get();

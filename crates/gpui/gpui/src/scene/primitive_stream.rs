@@ -290,6 +290,51 @@ impl<T: Ordered> PrimitiveStream<T> {
             .last()
             .or_else(|| self.segments.last()?.slice().last())
     }
+    /// The operation and sorted draw list usually share their payload.
+    /// Only accept a unique physical occurrence within its sort key.
+    pub(super) fn position_of(&self, value: &T) -> Option<usize> {
+        let key = value.sort_key();
+        let first = self.segments.partition_point(|s| s.slice().last().unwrap().sort_key() < key);
+        let mut found = None;
+        for segment in &self.segments[first..] {
+            let values = segment.slice();
+            if values[0].sort_key() > key { break; }
+            if values.as_ptr_range().contains(&std::ptr::from_ref(value)) {
+                if found.is_some() { return None; }
+                found = Some(segment.start() + super::geometry::slice_range(values, std::slice::from_ref(value)).start);
+            }
+        }
+        found
+    }
+
+    pub(super) fn patch(
+        &mut self, delta: &super::Operations, edits: &mut [(usize, usize)],
+        regroup: bool, append: impl Fn(super::OperationRun<'_>, &mut Self) -> bool,
+    ) -> Option<()> {
+        if edits.is_empty() { return Some(()); }
+        let mut patched = Self::default();
+        if regroup {
+            // An atlas change can reorder equal-depth glyphs. Recover their
+            // stable tie order from the logical stream, sharing each owner.
+            for run in delta.all().runs() {
+                for i in 0..run.len() { append(run.range(i..i + 1), &mut patched); }
+            }
+            if patched.len() != self.len() { return None; }
+            patched.finish();
+            *self = patched;
+            return Some(());
+        }
+        edits.sort_unstable();
+        for &(position, i) in edits.iter() {
+            if position < patched.len() { return None; }
+            patched.share(self, patched.len()..position);
+            if !append(delta.range(i..i + 1).runs().next()?, &mut patched) { return None; }
+        }
+        patched.share(self, patched.len()..self.len());
+        *self = patched;
+        Some(())
+    }
+
     pub(crate) fn partition_point(&self, mut predicate: impl FnMut(&T) -> bool) -> usize {
         // Partition the immutable runs first, then the one candidate run.
         // Indexing the logical stream at every binary-search step would

@@ -57,7 +57,7 @@ impl Interactivity {
         // invalidate only affected retained regions instead of requiring a Window::refresh.
         if let Some(active_drag) = cx.active_drag.as_ref() {
             let drag_type = active_drag.value.as_ref().type_id();
-            for (state_type, group_drag_style) in &self.group_drag_over_styles {
+            for (state_type, group_drag_style) in self.input.iter().flat_map(|input| &input.group_drag_over_styles) {
                 if *state_type != drag_type {
                     continue;
                 }

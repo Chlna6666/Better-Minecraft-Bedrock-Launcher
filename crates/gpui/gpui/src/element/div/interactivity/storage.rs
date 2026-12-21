@@ -23,6 +23,7 @@ impl InteractivityBox {
 impl Deref for InteractivityBox {
     type Target = Interactivity;
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Arena(value) => value,
@@ -32,6 +33,7 @@ impl Deref for InteractivityBox {
 }
 
 impl DerefMut for InteractivityBox {
+    #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
             Self::Arena(value) => value,

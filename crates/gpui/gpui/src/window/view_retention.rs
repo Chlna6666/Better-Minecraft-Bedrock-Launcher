@@ -140,8 +140,9 @@ pub(crate) struct ViewRebuild {
     pub(super) view: crate::AnyWeakView,
     pub(super) application_id: GlobalElementId,
     pub(super) parent_layout_key: Option<u64>,
-    pub(super) layout: RetainedPaintContext,
+    pub(super) layout: Rc<RetainedPaintContext>,
     pub(super) splice_supported: bool,
+    pub(crate) passive: Option<Box<crate::PassiveView>>,
 }
 
 /// Everything needed to draw one view subtree again without building it.
@@ -418,6 +419,19 @@ impl Frame {
                 }
             },
         );
+    }
+
+    /// Build once per committed topology. Repeated mounts have no unique patch target.
+    pub(super) fn unique_view_position(&self, owner: EntityId) -> Option<usize> {
+        let positions = self.view_positions.get_or_init(|| {
+            let mut positions = FxHashMap::default();
+            positions.reserve(self.view_retention_records.len());
+            for (i, slot) in self.view_retention_records.iter().enumerate() {
+                positions.entry(slot.owner).and_modify(|value| *value = usize::MAX).or_insert(i);
+            }
+            positions
+        });
+        positions.get(&owner).copied().filter(|i| *i != usize::MAX)
     }
 
     pub(super) fn view_record_position(&self, key: u64) -> Option<usize> {
@@ -803,6 +817,7 @@ impl<'a> ViewSlotSplice<'a> {
     }
 
     pub(super) fn adopt(self, old: &mut Frame, replacement: &mut Frame) -> RecordPages<ViewRecordSlot> {
+        old.view_positions.take();
         let retired = self.owners.adopt(
             &mut old.view_retention_records,
             &mut replacement.view_retention_records,
@@ -2213,7 +2228,7 @@ impl Window {
 
     /// Keep a weak view handle, so a committed frame does not extend entity lifetimes.
     pub(crate) fn capture_view_rebuild(
-        &self,
+        &mut self,
         view: &crate::AnyView,
         application_id: Option<&GlobalElementId>,
     ) -> Option<Rc<ViewRebuild>> {
@@ -2221,8 +2236,9 @@ impl Window {
             view: view.downgrade(),
             application_id: application_id?.clone(),
             parent_layout_key: crate::fast::layout_key::parent_layout_key(self),
-            layout: self.current_retained_paint_context(),
+            layout: self.shared_view_context(),
             splice_supported: self.splice_context_supported(),
+            passive: None,
         }))
     }
 
@@ -2455,6 +2471,23 @@ impl Window {
             && self.retained_paint_context_matches(&record.context)
     }
 
+    /// Only a fully passive leaf can move without replaying absolute input or scene coordinates.
+    pub(crate) fn movable_view<'a>(
+        &self, record: &'a RetainedViewRecord, context: &RetainedPaintContext, cx: &App,
+    ) -> Option<&'a crate::PassiveView> {
+        let passive = record.rebuild.as_ref()?.passive.as_deref()?;
+        let before = &record.prepaint_range;
+        if self.force_view_cache_refresh || !record.splice_safe || record.context.as_ref() != context
+            || record.descendant_count != 0 || !record.scene_segments.is_empty()
+            || before.start.hitboxes_index != before.end.hitboxes_index
+            || self.has_scroll_view(crate::fast::layout_key::prepaint_layout_key(self)?)
+            || self.debug_visualization(cx).show_layout_bounds || self.debug_visualization(cx).show_element_updates
+        {
+            return None;
+        }
+        Some(passive)
+    }
+
     /// Copies the committed prepaint and paint ranges, returning the new prepaint range.
     ///
     /// Both ranges are validated before anything is moved, so a failure leaves the frame as it
@@ -2586,7 +2619,9 @@ impl Window {
                 }
             }
             let scene_segments = record.scene_segments.start..self.next_frame.retained_scene_segments.len();
-            if scene_segments.len() == source.scene_segments.len() {
+            // The retained leaf has no nested records to remap. Do not
+            // build claim/state projection maps only to iterate an empty span.
+            if !source_nested.is_empty() && scene_segments.len() == source.scene_segments.len() {
                 self.copy_nested_view_records(source, &source_nested, &target_nested, &record.layout_claims, &record.prepaint_range, &record.paint_range, &record.layout_state_range, &scene_segments);
             }
         }
