@@ -714,4 +714,36 @@ mod tests {
         let next = tree.new_leaf(Style::default()).unwrap();
         assert_ne!(a, next);
     }
+
+    #[test]
+    fn child_parent_cache_known_cross_min_height_matches_full_layout() {
+        // Isolate the upstream Flex size-only versus full-layout discrepancy
+        // through the same NativeLayoutPass used in GPUI, with no cached root.
+        let mut tree = NativeLayoutTree::new();
+        let child = tree.new_leaf(sized(Display::Flex, 11., 9.)).unwrap();
+        let parent = tree.new_leaf(Style {
+            display: Display::Flex,
+            min_size: Size { width: LengthPercentageAuto::auto(), height: LengthPercentageAuto::length(30.) },
+            ..Style::default()
+        }).unwrap();
+        tree.set_children(parent, &[child]).unwrap();
+        let mut pass = NativeLayoutPass {
+            tree: &mut tree,
+            measure: |_: LayoutInput, _: NodeId, _: &Style| LayoutOutput::from_outer_size(Size::ZERO),
+            writes: None,
+        };
+        let inputs = LayoutInput {
+            known_dimensions: Size { width: Some(100.), height: Some(20.) },
+            axis: taffy::RequestedAxis::Both,
+            run_mode: RunMode::PerformLayout,
+            ..LayoutInput::HIDDEN
+        };
+        let full = compute_flexbox_layout(&mut pass, parent, inputs).size;
+        let measure = compute_flexbox_layout(&mut pass, parent, LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            ..inputs
+        }).size;
+        assert_eq!(full, Size { width: 100., height: 30. });
+        assert_eq!(measure, full, "a size-only child measurement must enforce the same min-height");
+    }
 }
