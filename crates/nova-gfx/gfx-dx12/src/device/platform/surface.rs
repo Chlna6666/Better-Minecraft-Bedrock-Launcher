@@ -210,6 +210,7 @@ impl Dx12Device {
         swapchain.render_targets.clear();
         swapchain.rtv_heap = None;
         swapchain.config = config;
+        swapchain.applied_source_extent = None;
 
         // SAFETY: Swapchain is valid and all references to previous backbuffers were dropped.
         if let Err(error) = unsafe {

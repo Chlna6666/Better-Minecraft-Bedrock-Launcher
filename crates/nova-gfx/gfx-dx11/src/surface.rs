@@ -24,6 +24,7 @@ pub(crate) struct Swapchain {
     pub(crate) view: Option<ID3D11RenderTargetView>,
     pub(crate) config: SurfaceConfig,
     pub(crate) source_extent: Extent2d,
+    applied_source_extent: Option<Extent2d>,
     surface: SurfaceId,
     composition: Option<Composition>,
     pub(crate) latency: HANDLE,
@@ -135,6 +136,7 @@ impl SurfaceDevice for Dx11Device {
             view: None,
             config,
             source_extent,
+            applied_source_extent: None,
             surface,
             composition: None,
             latency,
@@ -245,6 +247,7 @@ impl Dx11Device {
         }
         let flush_elapsed = resize_started.elapsed().saturating_sub(cancel_elapsed);
         chain.view = None;
+        chain.applied_source_extent = None;
         // SAFETY: backbuffer references were released; flags preserve the waitable chain.
         let result = unsafe {
             chain.native.ResizeBuffers(
@@ -401,11 +404,17 @@ impl Dx11Device {
         self.end_frame_timestamps();
         let command_record = record_started.elapsed();
         let chain = self.swapchains.get_mut(id)?;
-        let source: IDXGISwapChain2 = chain.native.cast().map_err(backend)?;
-        // Apply the source rectangle only after drawing the matching new-size scene. Before this
-        // Present, DXGI continues showing the previously committed frame.
-        unsafe { source.SetSourceSize(chain.source_extent.width(), chain.source_extent.height()) }
-            .map_err(backend)?;
+        // Apply the source rectangle only for a new extent or buffer generation,
+        // after drawing the matching Scene. Keep the last frame's rectangle
+        // intact during resize until that frame reaches Present.
+        if chain.applied_source_extent != Some(chain.source_extent) {
+            let source: IDXGISwapChain2 = chain.native.cast().map_err(backend)?;
+            // SAFETY: the chain owns a live flip-model swapchain and source_extent
+            // was bounded by the drawable extent.
+            unsafe { source.SetSourceSize(chain.source_extent.width(), chain.source_extent.height()) }
+                .map_err(backend)?;
+            chain.applied_source_extent = Some(chain.source_extent);
+        }
         let interval = if chain.config.present_mode == PresentMode::Fifo {
             1
         } else {

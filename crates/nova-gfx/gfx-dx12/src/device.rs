@@ -683,6 +683,7 @@ mod platform {
                 surface,
                 config,
                 source_extent,
+                applied_source_extent: None,
                 swapchain,
                 composition,
                 rtv_heap: None,
@@ -2967,18 +2968,20 @@ mod platform {
                     swapchain.creation_flags & (DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32) != 0;
                 let (sync_interval, flags) =
                     present_mode_to_dxgi(swapchain.config.present_mode, supports_tearing);
-                let source: IDXGISwapChain2 = swapchain
-                    .swapchain
-                    .cast()
+                // Apply only when the native rectangle must change, at Present
+                // when a frame matching the new drawable is ready.
+                if swapchain.applied_source_extent != Some(swapchain.source_extent) {
+                    let source: IDXGISwapChain2 = swapchain
+                        .swapchain
+                        .cast()
+                        .map_err(|error| Error::Backend(error.to_string()))?;
+                    // SAFETY: source_extent was validated against the allocated backbuffers.
+                    unsafe {
+                        source.SetSourceSize(swapchain.source_extent.width(), swapchain.source_extent.height())
+                    }
                     .map_err(|error| Error::Backend(error.to_string()))?;
-                // Keep the old source rectangle active until the matching frame reaches Present.
-                unsafe {
-                    source.SetSourceSize(
-                        swapchain.source_extent.width(),
-                        swapchain.source_extent.height(),
-                    )
+                    swapchain.applied_source_extent = Some(swapchain.source_extent);
                 }
-                .map_err(|error| Error::Backend(error.to_string()))?;
                 let result = if let Some(damage) = damage.filter(|_| swapchain.partial_presentation)
                 {
                     let mut rect = Self::damage_to_dxgi_rect(damage)?;
@@ -8622,6 +8625,7 @@ mod platform {
         surface: SurfaceId,
         config: SurfaceConfig,
         source_extent: gfx_core::Extent2d,
+        applied_source_extent: Option<gfx_core::Extent2d>,
         swapchain: IDXGISwapChain3,
         composition: Option<Dx12Composition>,
         rtv_heap: Option<ID3D12DescriptorHeap>,
