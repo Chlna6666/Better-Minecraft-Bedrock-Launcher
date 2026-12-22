@@ -1,5 +1,29 @@
 use super::*;
 
+/// Pixel damage is not a render route. Only hints paired with an explicit
+/// owner notification can travel through the owner-only paint transaction.
+#[derive(Default, Deref)]
+pub(super) struct PendingSceneDamage {
+    #[deref]
+    region: DirtyRegion,
+    external: bool,
+}
+
+impl PendingSceneDamage {
+    pub(super) fn push(&mut self, bounds: Bounds<ScaledPixels>) {
+        self.external |= !bounds.is_empty();
+        self.push_view_hint(bounds);
+    }
+
+    pub(super) fn push_view_hint(&mut self, bounds: Bounds<ScaledPixels>) {
+        self.region.push(bounds);
+    }
+
+    pub(super) fn blocks_view_patch(&self) -> bool {
+        self.external
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct LayoutCacheFrameMetrics {
     pub(super) hits: usize,
@@ -481,6 +505,8 @@ pub struct Window {
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     /// Only these views skipped their lifecycle and need their old read sets.
     pub(super) replayed_view_owners: FxHashSet<EntityId>,
+    pub(super) active_column: Option<Box<super::view_splice::Column>>,
+    pub(super) rendered_parent: Option<(EntityId, GlobalElementId, crate::AnyElement)>,
     pub(super) prebuilt_gaps: FxHashMap<u64, super::view_splice::PrebuiltGap>,
     // Adjacent siblings commonly inherit identical metrics, clip and text
     // style. At most one recent value is kept alive beyond its View records.
@@ -525,7 +551,7 @@ pub struct Window {
     pub(super) element_states: super::element_states::ElementStates,
     pub(super) presentation_state: PresentationState,
     pub(super) render_dirty_region: DirtyRegion,
-    pub(super) animation_dirty_region: DirtyRegion,
+    pub(super) animation_dirty_region: PendingSceneDamage,
     pub(super) render_present_mode: PartialPresentMode,
     pub(super) render_trim_policy: RetainedResourceTrimPolicy,
     pub(super) backdrop_blur_damage: BackdropBlurDamagePlan,

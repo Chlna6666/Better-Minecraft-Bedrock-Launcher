@@ -202,7 +202,7 @@ impl Window {
         #[cfg(feature = "bench-support")]
         let _retention_miss_scope = crate::diagnostics::retention_miss::FrameScope::begin();
         let frame_started_at = Instant::now();
-        if self.try_commit_scroll_placement(cx) {
+        if self.active_column.is_none() && self.try_commit_scroll_placement(cx) {
             let metrics = FramePhaseMetrics {
                 build: frame_started_at.elapsed(),
                 scene_finish: self.last_generation_stats.scene_finish_elapsed,
@@ -218,7 +218,8 @@ impl Window {
         self.next_frame_epoch = self.viewport_epoch;
         let previous_scene_was_empty = self.rendered_frame.scene().len() == 0;
         let debug_force_full_redraw = self.begin_debug_visualization_frame(cx);
-        let force_full_redraw = self.force_full_redraw.get() || debug_force_full_redraw;
+        let mut force_full_redraw = self.force_full_redraw.get() || debug_force_full_redraw;
+        let had_column = self.active_column.is_some();
         let (restored_input_handler_index, directly_dirty_views) = self.begin_draw_cycle(cx);
         let mut phase_metrics = {
             // One recording scope covers all phases, including state reads
@@ -233,6 +234,13 @@ impl Window {
                 self.trace_frame_tail("patch", metrics);
                 record_draw_phase_metrics(metrics);
                 return ArenaClearNeeded::new();
+            }
+            if had_column {
+                // Generic records carry the original placement. A change outside
+                // the isolated column must rebuild those records before reuse.
+                self.active_column = None;
+                self.force_view_cache_refresh = true;
+                force_full_redraw = true;
             }
             self.draw_roots(cx)
         };
@@ -654,7 +662,7 @@ impl Window {
         } else {
             self.dirty_views.clear();
             self.direct_dirty_views.clear();
-            self.animation_dirty_region = DirtyRegion::empty();
+            self.animation_dirty_region = Default::default();
         }
         self.finish_debug_visualization_frame(cx);
         self.draw_deadline = None;

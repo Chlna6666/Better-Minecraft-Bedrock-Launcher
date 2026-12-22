@@ -174,6 +174,8 @@ pub(crate) struct Frame {
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
     pub(crate) retained_scene_segments: RecordPages<RetainedSceneSegment>,
     pub(super) retained_scene_index: FxHashMap<EntityId, Entry>,
+    /// Sole children of plain, fixed, two-axis clips requested in this frame.
+    pub(crate) isolated_columns: SmallVec<[LayoutId; 2]>,
     /// Native key lookup; ambiguous keys cannot be admitted.
     /// The actual records remain in prepaint order, with page-local identities.
     pub(super) view_positions: std::cell::OnceCell<FxHashMap<EntityId, usize>>,
@@ -645,6 +647,13 @@ fn rebase_index(value: usize, source: usize, target: usize) -> Option<usize> {
 }
 
 impl Window {
+    /// Resident node count in this window's native layout tree. This is not
+    /// the per-frame layout request count or a count of visible primitives.
+    #[doc(hidden)]
+    pub fn retained_layout_node_count(&self) -> Option<usize> {
+        self.layout_engine.as_ref().map(|engine| engine.retained_layout_node_count())
+    }
+
     /// Samples known root Scene and Hitbox backing allocations in the committed
     /// and build frames, deduplicating physical storage across both.
     /// Intended for diagnostics, not the per-frame hot path.
@@ -1284,6 +1293,7 @@ impl Frame {
             cursor_styles: Vec::new(),
             retained_scene_segments: RecordPages::default(),
             retained_scene_index: FxHashMap::default(),
+            isolated_columns: SmallVec::new(),
             view_positions: Default::default(),
             view_retentions: FxHashMap::default(),
             view_retention_records: RecordPages::default(),
@@ -1329,6 +1339,7 @@ impl Frame {
         self.cursor_styles.clear();
         self.retained_scene_segments.clear();
         self.retained_scene_index.clear();
+        self.isolated_columns.clear();
         self.view_positions.take();
         self.view_retentions.clear();
         self.view_retention_records.clear();

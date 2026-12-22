@@ -6,6 +6,7 @@ use crate::{Bounds, LayoutId, Pixels};
 use collections::FxHashSet;
 use slotmap::{DefaultKey, SlotMap};
 use smallvec::SmallVec;
+use std::num::NonZeroU64;
 use taffy::{
     AvailableSpace, Cache, CacheTree, ClearState, DetailedGridInfo, DetailedLayoutInfo,
     Display, Layout, LayoutBlockContainer, LayoutContainingBlock, LayoutFlexboxContainer,
@@ -23,7 +24,11 @@ type Result<T> = std::result::Result<T, TaffyError>;
 // payloads occupy dense columns, not sparse generational slots.
 struct NativeLayoutNode {
     dense: usize,
-    parent: Option<NodeId>,
+    // Native IDs from live generational slots are nonzero. Store that same
+    // identity directly instead of repacking the key on every ancestor read.
+    parent: Option<NonZeroU64>,
+    robbed: bool,
+    style_stale: bool,
     children: SmallVec<[NodeId; 1]>,
 }
 
@@ -65,6 +70,8 @@ impl NativeLayoutTree {
         let id = NodeId::from(self.nodes.insert(NativeLayoutNode {
             dense,
             parent: None,
+            robbed: false,
+            style_stale: false,
             children: SmallVec::new(),
         }));
         self.identities.push(id);
@@ -100,13 +107,49 @@ impl NativeLayoutTree {
     }
 
     pub(super) fn parent(&self, id: NodeId) -> Option<NodeId> {
-        self.nodes.get(key(id)).and_then(|node| node.parent)
+        self.nodes.get(key(id)).and_then(|node| node.parent.map(|id| NodeId::from(id.get())))
+    }
+
+    pub(super) fn is_robbed(&self, id: NodeId) -> bool {
+        self.nodes.get(key(id)).is_some_and(|node| node.robbed)
+    }
+
+    pub(super) fn has_stale_style(&self, id: NodeId) -> bool {
+        self.nodes.get(key(id)).is_some_and(|node| node.style_stale)
+    }
+
+    pub(super) fn requires_request(&self, id: NodeId) -> bool {
+        self.nodes.get(key(id)).is_none_or(|node| node.robbed || node.style_stale)
+    }
+
+    // A full request owns the node, so it consumes the old admission markers
+    // and checks the current ordered edges in the same generational lookup.
+    pub(super) fn begin_request(&mut self, id: NodeId, children: &[NodeId]) -> Result<(bool, bool)> {
+        let node = self.node_mut(id)?;
+        let stale = node.style_stale;
+        if stale || node.robbed {
+            node.style_stale = false;
+            node.robbed = false;
+        }
+        Ok((stale, node.children.as_slice() == children))
+    }
+
+    // A percentage-passthrough parent may rewrite a child's actual
+    // style without replacing the child's original style declaration.
+    pub(super) fn set_style_from_parent(&mut self, id: NodeId, style: Style) -> Result<()> {
+        let node = self.node_mut(id)?;
+        node.style_stale = true;
+        let dense = node.dense;
+        self.styles[dense] = style;
+        self.mark_dirty(id)
     }
 
     pub(super) fn remove(&mut self, id: NodeId) -> Result<NodeId> {
         let node = self.nodes.remove(key(id)).ok_or(TaffyError::InvalidInputNode(id))?;
-        if let Some(parent) = node.parent {
-            self.node_mut(parent)?.children.retain(|child| *child != id);
+        if let Some(parent) = node.parent.map(|id| NodeId::from(id.get())) {
+            let previous = self.node_mut(parent)?;
+            previous.children.retain(|child| *child != id);
+            previous.robbed = true;
             self.mark_dirty(parent)?;
         }
         for child in node.children {
@@ -124,11 +167,28 @@ impl NativeLayoutTree {
         Ok(id)
     }
 
+    /// A detached column owns paint order until the next ordinary layout
+    /// rebuilds the child list. Remove a retired slot without shifting its tail.
+    pub(super) fn detach_unordered(&mut self, id: NodeId, parent: NodeId) {
+        let index = self.layouts[self.dense(id)].order as usize;
+        let previous = &mut self.nodes[key(parent)];
+        previous.robbed = true;
+        let siblings = &mut previous.children;
+        if siblings.get(index) != Some(&id) { return; } // remove() will locate it.
+        siblings.swap_remove(index);
+        if let Some(&moved) = siblings.get(index) {
+            self.layouts[self.nodes[key(moved)].dense].order = index as u32;
+        }
+        self.nodes[key(id)].parent = None;
+        self.mark_dirty(parent).expect("live column");
+    }
+
     pub(super) fn remove_child(&mut self, parent: NodeId, child: NodeId) -> Result<NodeId> {
         let node = self.node_mut(parent)?;
         let index = node.children.iter().position(|id| *id == child)
             .ok_or(TaffyError::InvalidChildNode(child))?;
         node.children.remove(index);
+        node.robbed = true;
         self.node_mut(child)?.parent = None;
         self.mark_dirty(parent)?;
         Ok(child)
@@ -175,7 +235,9 @@ impl NativeLayoutTree {
                 Some(previous) => { self.remove_child(previous, child)?; }
                 None => {}
             }
-            self.node_mut(child)?.parent = Some(parent);
+            self.node_mut(child)?.parent = Some(
+                NonZeroU64::new(parent.into()).expect("live parent slot is nonzero"),
+            );
         }
 
         // Rewrite only the changed middle; relocate a stable suffix once if
@@ -229,7 +291,7 @@ impl NativeLayoutTree {
                 break;
             }
             let Some(parent) = parent else { break; };
-            id = parent;
+            id = parent.get().into();
         }
         Ok(())
     }
@@ -245,7 +307,6 @@ impl NativeLayoutTree {
         self.cold.shrink_to(target);
     }
 
-    #[cfg(test)]
     pub(super) fn total_node_count(&self) -> usize {
         self.nodes.len()
     }
@@ -532,6 +593,32 @@ mod tests {
 
     // The official high-level tree is a test oracle only. Both paths run the
     // same published algorithms with rounding disabled, just as GPUI does.
+    #[test]
+    fn request_consumes_actual_node_markers_and_checks_child_order_once() {
+        let mut tree = NativeLayoutTree::new();
+        let left = tree.new_leaf(Style::default()).unwrap();
+        let right = tree.new_leaf(Style::default()).unwrap();
+        let parent = tree.new_with_children(Style::default(), &[left, right]).unwrap();
+        let _other = tree.new_with_children(Style::default(), &[left]).unwrap();
+        tree.set_style_from_parent(parent, Style {
+            size: Size { width: taffy::Dimension::percent(1.), height: taffy::Dimension::auto() },
+            ..Style::default()
+        }).unwrap();
+
+        assert!(tree.is_robbed(parent));
+        assert!(tree.has_stale_style(parent));
+        assert_eq!(tree.begin_request(parent, &[left, right]).unwrap(), (true, false));
+        assert!(!tree.requires_request(parent));
+        assert_eq!(tree.begin_request(parent, &[right]).unwrap(), (false, true));
+
+        tree.set_style_from_parent(parent, Style::default()).unwrap();
+        tree.remove(parent).unwrap();
+        let new = tree.new_leaf(Style::default()).unwrap();
+        assert_ne!(new, parent);
+        assert!(tree.begin_request(parent, &[]).is_err());
+        assert_eq!(tree.begin_request(new, &[]).unwrap(), (false, true));
+    }
+
     #[test]
     fn mixed_layout_matches_official_tree_after_mutation() {
         let mut official = TaffyTree::<()>::new();

@@ -221,6 +221,13 @@ pub(crate) struct LayoutClaim {
     pub(crate) id: LayoutId,
 }
 
+/// A column borrows the original frame's claims. Rows added between full
+/// traversals own just their current claims, never a growing history of edits.
+pub(crate) enum PatchNodes {
+    Committed(Range<usize>),
+    Inserted(Box<[Option<LayoutClaim>]>),
+}
+
 /// GPUI Fast's held native layouts (fast/layout.rs, retained_layouts and
 /// layouts_unchanged), with the claim and parent needed by the current
 /// multi-slot retained layout representation.
@@ -275,12 +282,6 @@ pub struct TaffyLayoutEngine {
     // Index directly by the layout node rather than Taffy's separate context key.
     contexts: SecondaryMap<DefaultKey, NodeContext>,
     persistent_nodes: FxHashMap<u64, PersistentLayoutNode>,
-    /// Nodes whose native style was rewritten by a percentage-passthrough parent.
-    ///
-    /// Their stored fingerprint describes the style they asked for, not what the node holds,
-    /// so it must not be trusted until the next request compares and rewrites. Kept as a set
-    /// so the passthrough path does not have to search the node map.
-    stale_style_fingerprints: FxHashSet<LayoutId>,
     anonymous_nodes: Vec<LayoutId>,
     persistent_layout_reuses: usize,
     request_frame: u64,
@@ -295,7 +296,6 @@ pub struct TaffyLayoutEngine {
     pending_replays: Vec<LayoutId>,
     layout_changes: u64,
     remeasures: u64,
-    robbed_parents: FxHashSet<LayoutId>,
     default_measured_style: Option<DefaultMeasuredStyle>,
     pub(super) absolute_layout_bounds: LayoutIdMap<Bounds<Pixels>>,
     unrounded_layout_origins: LayoutIdMap<(f32, f32)>,
@@ -355,7 +355,6 @@ impl TaffyLayoutEngine {
             native_layout,
             contexts: SecondaryMap::new(),
             persistent_nodes: FxHashMap::default(),
-            stale_style_fingerprints: FxHashSet::default(),
             anonymous_nodes: Vec::new(),
             persistent_layout_reuses: 0,
             request_frame: 1,
@@ -368,7 +367,6 @@ impl TaffyLayoutEngine {
             pending_replays: Vec::new(),
             layout_changes: 0,
             remeasures: 0,
-            robbed_parents: FxHashSet::default(),
             default_measured_style: None,
             absolute_layout_bounds: LayoutIdMap::default(),
             unrounded_layout_origins: LayoutIdMap::default(),
@@ -443,12 +441,6 @@ impl TaffyLayoutEngine {
     }
 
     fn remove_native_node(&mut self, id: LayoutId) {
-        if let Some(parent) = self.native_layout.parent(id.into()) {
-            self.robbed_parents.insert(parent.into());
-            self.native_layout.mark_dirty(parent).expect(EXPECT_MESSAGE);
-        }
-        self.stale_style_fingerprints.remove(&id);
-        self.robbed_parents.remove(&id);
         // Removing a parent can detach surviving children. Revoke the
         // old origin proof before Taffy changes their parent links.
         Self::invalidate_origin_subtree(
@@ -582,8 +574,6 @@ impl TaffyLayoutEngine {
             let native_layout = &mut self.native_layout;
             let contexts = &mut self.contexts;
             let root_constraints = &mut self.root_constraints;
-            let stale_styles = &mut self.stale_style_fingerprints;
-            let robbed_parents = &mut self.robbed_parents;
             let layout_changes = &mut self.layout_changes;
             let origins = &mut self.unrounded_layout_origins;
             let bounds = &mut self.absolute_layout_bounds;
@@ -593,15 +583,9 @@ impl TaffyLayoutEngine {
                     // Memory pressure may detach a surviving child just like
                     // normal retirement. Invalidate before removing the node.
                     Self::invalidate_origin_subtree(native_layout, origins, bounds, stack, node.id);
-                    if let Some(parent) = native_layout.parent(node.id.into()) {
-                        robbed_parents.insert(parent.into());
-                        native_layout.mark_dirty(parent).expect(EXPECT_MESSAGE);
-                    }
                     contexts.remove(node_key(node.id.into()));
                     native_layout.remove(node.id.into()).expect(EXPECT_MESSAGE);
                     root_constraints.remove(&node.id);
-                    stale_styles.remove(&node.id);
-                    robbed_parents.remove(&node.id);
                     *layout_changes = layout_changes.wrapping_add(1);
                     false
                 } else {
@@ -670,7 +654,7 @@ impl TaffyLayoutEngine {
             for claim in claims {
                 let claim = claim.as_ref()?;
                 let node = self.persistent_nodes.get(&claim.key)?;
-                if !node.lingers || self.stale_style_fingerprints.contains(&claim.id) { return None; }
+                if !node.lingers || self.native_layout.has_stale_style(claim.id.into()) { return None; }
                 if claim.id == *root {
                     if self.layout_parent(*root).is_some() { return None; }
                     roots += 1;
@@ -899,8 +883,7 @@ impl TaffyLayoutEngine {
             let node = self.persistent_nodes.get(&claim.key)?;
             if node.id != claim.id || node.claimed_in_frame != self.request_frame
                 || !node.lingers || node.offscreen
-                || self.robbed_parents.contains(&claim.id)
-                || self.stale_style_fingerprints.contains(&claim.id)
+                || self.native_layout.requires_request(claim.id.into())
             {
                 return None;
             }
@@ -993,7 +976,7 @@ impl TaffyLayoutEngine {
             if let Some(claim) = entry {
                 let Some(node) = self.persistent_nodes.get_mut(&claim.key) else { break; };
                 if node.id != claim.id || node.offscreen || node.claimed_in_frame == self.request_frame
-                    || self.robbed_parents.contains(&node.id)
+                    || self.native_layout.is_robbed(node.id.into())
                 {
                     break;
                 }
@@ -1025,7 +1008,7 @@ impl TaffyLayoutEngine {
     fn claims_valid(&self, claims: &[Option<LayoutClaim>]) -> bool {
         claims.iter().flatten().all(|claim| self.persistent_nodes.get(&claim.key).is_some_and(|node| {
             node.id == claim.id && node.claimed_in_frame != self.request_frame
-                && !node.offscreen && !self.robbed_parents.contains(&node.id)
+                && !node.offscreen && !self.native_layout.is_robbed(node.id.into())
         }))
     }
 
@@ -1089,7 +1072,7 @@ impl TaffyLayoutEngine {
         for span in kept.iter() {
             for claim in self.claimed_key_log.get(span.clone())?.iter().flatten() {
                 let id = claim.id;
-                if self.native_layout.dirty(id.into()).ok()? || self.stale_style_fingerprints.contains(&id) {
+                if self.native_layout.dirty(id.into()).ok()? || self.native_layout.has_stale_style(id.into()) {
                     return None;
                 }
                 held.push((*claim, *self.native_layout.layout(id.into()).ok()?, self.layout_parent(id)));
@@ -1107,15 +1090,159 @@ impl TaffyLayoutEngine {
     }
 
     pub(crate) fn same_patch_nodes(
-        &self, previous: &LayoutClaimBlocks, current: &LayoutClaimBlocks, root: LayoutId,
+        &self, previous: &PatchNodes, current: &LayoutClaimBlocks, root: LayoutId,
     ) -> bool {
-        let ([old], [new], [], []) = (previous.request_blocks(), current.request_blocks(),
-            previous.prepaint_blocks(), current.prepaint_blocks()) else { return false; };
-        let Some(nodes) = self.committed_claim_log.get(old.clone()) else { return false; };
-        self.claimed_key_log.get(new.clone()) == Some(nodes)
-            && nodes.iter().flatten().any(|node| node.id == root)
-            && !self.robbed_parents.contains(&root)
-            && self.native_layout.dirty(root.into()).is_ok_and(|dirty| !dirty)
+        let Some(new) = current.single_request() else { return false; };
+        let nodes = match previous {
+            PatchNodes::Committed(span) => self.committed_claim_log.get(span.clone()),
+            PatchNodes::Inserted(nodes) => Some(nodes.as_ref()),
+        };
+        nodes.is_some_and(|nodes| self.claimed_key_log.get(new) == Some(nodes)
+            && nodes.iter().flatten().any(|node| node.id == root))
+            && !self.native_layout.is_robbed(root.into())
+    }
+
+    pub(crate) fn persistent_count(&self) -> usize { self.persistent_nodes.len() }
+
+    pub(crate) fn retained_layout_node_count(&self) -> usize {
+        self.native_layout.total_node_count()
+    }
+
+    /// An entering row must have created all of its own native nodes.
+    /// Never borrow a claim from an unrelated live or lingering tree.
+    pub(crate) fn inserted_row(&self, before: usize, claims: &LayoutClaimBlocks, root: LayoutId)
+        -> Option<PatchNodes>
+    {
+        let nodes = self.claimed_key_log.get(claims.single_request()?)?;
+        if nodes.is_empty() || before + nodes.len() != self.persistent_nodes.len()
+            || self.layout_parent(root).is_some()
+            || !nodes.iter().all(|node| node.is_some_and(|n| n.id == root || self.layout_reaches(root, n.id)))
+        { return None; }
+        Some(PatchNodes::Inserted(nodes.into()))
+    }
+
+    pub(crate) fn retire_column_row(&mut self, root: LayoutId, claims: PatchNodes) {
+        if let Some(parent) = self.layout_parent(root) {
+            self.native_layout.detach_unordered(root.into(), parent.into());
+        }
+        let count = match &claims {
+            PatchNodes::Committed(span) => span.len(),
+            PatchNodes::Inserted(nodes) => nodes.len(),
+        };
+        for i in (0..count).rev() {
+            let claim = match &claims {
+                PatchNodes::Committed(span) => self.committed_claim_log[span.start + i].take(),
+                PatchNodes::Inserted(nodes) => nodes[i],
+            };
+            if let Some(claim) = claim {
+                let node = self.persistent_nodes.remove(&claim.key).expect("committed row claim");
+                assert_eq!(claim.id, node.id);
+                self.computed_layouts.remove(&claim.id);
+                self.remove_native_node(claim.id);
+            }
+        }
+    }
+
+    pub(crate) fn clean_root(&self, root: LayoutId) -> bool {
+        self.native_layout.dirty(root.into()).is_ok_and(|dirty| !dirty)
+    }
+
+    /// A flex-none, stretched border box is independent of its siblings'
+    /// intrinsic sizes. Fractional offsets still need native rounding.
+    pub(crate) fn column_height(&self, root: LayoutId) -> Option<Pixels> {
+        let s = self.native_layout.style(root.into()).ok()?;
+        let height = s.size.height.into_raw().value();
+        let default: &taffy::Style = &taffy::Style::DEFAULT;
+        (height > 0. && height.fract() == 0. && s.size.height == taffy::Dimension::length(height)
+            && s.size.width.is_auto() && s.position == taffy::Position::Relative
+            && s.inset == default.inset && s.margin == default.margin && s.align_self.is_none()
+            && s.min_size == default.min_size && s.max_size == default.max_size
+            && s.flex_basis.is_auto() && s.flex_grow == 0. && s.flex_shrink == 0.
+            && s.aspect_ratio.is_none() && s.box_sizing == taffy::BoxSizing::BorderBox)
+            .then_some(Pixels(height))
+    }
+
+    /// Width available to the sole in-flow child of a clipped block.
+    /// Fractional origins require the ordinary absolute rounding chain.
+    pub(crate) fn column_width(&mut self, root: LayoutId) -> Option<Pixels> {
+        let parent = self.layout_parent(root)?;
+        let (x, y) = self.unrounded_layout_origin(root);
+        let layout = self.native_layout.layout(parent.into()).ok()?;
+        let width = layout.size.width;
+        (x.fract() == 0. && y.fract() == 0. && width.fract() == 0.
+            && layout.padding.left + layout.padding.right + layout.border.left + layout.border.right == 0.)
+            .then_some(Pixels(width))
+    }
+
+    /// A start-aligned, single-line flex row with no flexible children
+    /// consumes extra space only at its trailing edge. Intrinsic children
+    /// must be native measured leaves. Fixed cells retain their own widths.
+    pub(crate) fn trailing_space_start(&self, root: LayoutId) -> Option<Pixels> {
+        let s = self.native_layout.style(root.into()).ok()?;
+        let default: &taffy::Style = &taffy::Style::DEFAULT;
+        let absolute = |len: taffy::LengthPercentage| {
+            let value = len.into_raw().value();
+            (len == taffy::LengthPercentage::length(value)).then_some(value)
+        };
+        if s.display != taffy::Display::Flex || s.flex_direction != taffy::FlexDirection::Row
+            || s.flex_wrap != taffy::FlexWrap::NoWrap || s.justify_content != default.justify_content
+            || s.border != default.border || s.direction != default.direction
+        { return None; }
+        let mut end = absolute(s.padding.left)?;
+        let gap = absolute(s.gap.width)?;
+        absolute(s.padding.top)?;
+        absolute(s.padding.bottom)?;
+        for (i, child) in self.native_layout.child_ids(root.into()).enumerate() {
+            let style = self.native_layout.style(child).ok()?;
+            let layout = self.native_layout.layout(child).ok()?;
+            if i != 0 { end += gap; }
+            let measured = style.size.width.is_auto() && self.contexts.get(node_key(child)).is_some();
+            if style.flex_grow != 0. || !style.flex_basis.is_auto() || style.position != taffy::Position::Relative
+                || style.margin != default.margin || style.inset != default.inset
+                || style.min_size != default.min_size || style.max_size != default.max_size
+                || style.aspect_ratio.is_some() || layout.location.x != end
+                || (!measured && style.size.width != taffy::Dimension::length(layout.size.width))
+            { return None; }
+            end += layout.size.width;
+        }
+        let used = end + absolute(s.padding.right)?;
+        (used < self.native_layout.layout(root.into()).ok()?.size.width).then_some(Pixels(used))
+    }
+
+    pub(crate) fn layout_column_row(&mut self, id: LayoutId, width: Pixels, window: &mut Window, cx: &mut App)
+        -> Option<Pixels>
+    {
+        let height = self.column_height(id)?;
+        self.replay_pending_measures(window, cx);
+        if !self.anonymous_nodes.is_empty() || self.native_layout.is_robbed(id.into()) { return None; }
+        let bounds = taffy::Size { width: width.0, height: height.0 };
+        if !self.clean_root(id) || self.native_layout.layout(id.into()).ok()?.size != bounds {
+            self.layout_box(id, bounds,
+                size(AvailableSpace::Definite(width), AvailableSpace::Definite(height)), window, cx);
+        }
+        (self.native_layout.layout(id.into()).ok()?.size == bounds).then_some(height)
+    }
+
+    /// Certify the cross-axis placement independently of the new width.
+    /// Each centered child is either plain text or a single text block,
+    /// with no independent vertical offsets, sizing or clipping.
+    pub(crate) fn centered_text_row(&self, root: LayoutId) -> bool {
+        let tree = &self.native_layout;
+        let Ok(s) = tree.style(root.into()) else { return false; };
+        let d: &taffy::Style = &taffy::Style::DEFAULT;
+        if s.display != taffy::Display::Flex || s.flex_direction != taffy::FlexDirection::Row
+            || s.flex_wrap != taffy::FlexWrap::NoWrap || s.align_items != taffy::AlignItems::CENTER
+            || s.padding.top != d.padding.top || s.padding.bottom != d.padding.bottom || s.border != d.border
+        { return false; }
+        let measured = |id| self.contexts.get(node_key(id)).is_some();
+        tree.child_ids(root.into()).all(|id| {
+            let Ok(s) = tree.style(id) else { return false; };
+            s.display == taffy::Display::Block && s.position == taffy::Position::Relative
+                && s.inset == d.inset && s.size.height.is_auto() && s.min_size.height.is_auto()
+                && s.max_size.height.is_auto() && s.aspect_ratio.is_none() && s.align_self.is_none()
+                && s.margin == d.margin && s.padding == d.padding && s.border == d.border
+                && (measured(id) || matches!(tree.children(id), Ok([text]) if measured(*text)))
+        })
     }
 
     pub(crate) fn settle_patch(&mut self, revision: u64, window: &mut Window, cx: &mut App) -> bool {
@@ -1141,6 +1268,10 @@ impl TaffyLayoutEngine {
         self.native_layout.style(id.into()).ok().map(|style| style.size)
     }
 
+    pub(crate) fn layout_child(&self, id: LayoutId, index: usize) -> Option<LayoutId> {
+        self.native_layout.children(id.into()).ok()?.get(index).copied().map(LayoutId::from)
+    }
+
     pub(crate) fn layout_parent(&self, id: LayoutId) -> Option<LayoutId> {
         self.native_layout.parent(id.into()).map(LayoutId::from)
     }
@@ -1154,8 +1285,7 @@ impl TaffyLayoutEngine {
     pub(crate) fn retained_topology_matches(&self, held: &[HeldLayout]) -> bool {
         held.iter().all(|(claim, _, parent)| {
             let id = claim.id;
-            !self.robbed_parents.contains(&id)
-                && !self.stale_style_fingerprints.contains(&id)
+            !self.native_layout.requires_request(id.into())
                 && self.persistent_nodes.get(&claim.key).is_some_and(|node| {
                     node.id == id && node.claimed_in_frame == self.request_frame
                 })
@@ -1388,7 +1518,9 @@ impl TaffyLayoutEngine {
             self.claimed_this_frame += 1;
             let id = node.id;
             self.claimed_key_log.push(Some(LayoutClaim { key, id }));
-            self.robbed_parents.remove(&id);
+            let (style_is_stale, child_order_unchanged) = self.native_layout
+                .begin_request(id.into(), LayoutId::to_taffy_slice(children))
+                .expect(EXPECT_MESSAGE);
             // Compare the actual native inputs. GPUI interaction/scroll flags
             // can change without changing Taffy's layout style; they must not
             // clear native measurement caches. This also detects a child style
@@ -1397,7 +1529,6 @@ impl TaffyLayoutEngine {
             // A matching fingerprint means the requested layout style is identical to the
             // one the node already holds, so the style is never converted to Taffy's
             // representation and the full-struct compare is skipped.
-            let style_is_stale = self.stale_style_fingerprints.remove(&id);
             let changed_style = if !style_is_stale
                 && style_fingerprint.is_some()
                 && node.style_fingerprint == style_fingerprint
@@ -1426,18 +1557,13 @@ impl TaffyLayoutEngine {
                 self.native_layout.mark_dirty(id.into()).expect(EXPECT_MESSAGE);
                 self.layout_changes = self.layout_changes.wrapping_add(1);
             }
-            // GPUI owns the topology. Compare its contiguous child slice
-            // directly instead of resolving the parent slot for every edge.
-            let child_order_unchanged = self.native_layout.children(id.into())
-                .expect(EXPECT_MESSAGE) == LayoutId::to_taffy_slice(children);
             if !child_order_unchanged {
                 Self::invalidate_changed_child_origins(
                     &self.native_layout, &mut self.unrounded_layout_origins,
                     &mut self.absolute_layout_bounds, &mut self.layout_bounds_scratch_space,
                     Some(id), children,
                 );
-                Self::detach_reparented_children(&mut self.native_layout, &mut self.robbed_parents,
-                    Some(id), children);
+                Self::detach_reparented_children(&mut self.native_layout, Some(id), children);
                 self.layout_changes = self.layout_changes.wrapping_add(1);
                 self.native_layout
                     .set_children(id.into(), LayoutId::to_taffy_slice(children))
@@ -1515,7 +1641,6 @@ impl TaffyLayoutEngine {
     // Copyright 2022 - 2025 Zed Industries, Inc. Copyright 2026 Longbridge.
     fn detach_reparented_children(
         native_layout: &mut NativeLayoutTree,
-        robbed_parents: &mut FxHashSet<LayoutId>,
         new_parent: Option<LayoutId>,
         children: &[LayoutId],
     ) {
@@ -1524,7 +1649,6 @@ impl TaffyLayoutEngine {
             if let Some(parent) = native_layout.parent(child)
                 && Some(LayoutId::from(parent)) != new_parent
             {
-                robbed_parents.insert(parent.into());
                 // Fast uses set_children for adoption because new_with_children
                 // leaves the previous parent's child entry intact.
                 native_layout.remove_child(parent, child).expect(EXPECT_MESSAGE);
@@ -1552,8 +1676,7 @@ impl TaffyLayoutEngine {
             &mut self.absolute_layout_bounds, &mut self.layout_bounds_scratch_space,
             None, children,
         );
-        Self::detach_reparented_children(&mut self.native_layout, &mut self.robbed_parents,
-            None, children);
+        Self::detach_reparented_children(&mut self.native_layout, None, children);
         let id: LayoutId = match measure {
             Some(context) => {
                 let id = self.native_layout.new_leaf(style).expect(EXPECT_MESSAGE);
@@ -1859,23 +1982,31 @@ impl TaffyLayoutEngine {
         self.observe_boundary_write(id);
         self.replay_pending_measures(window, cx);
         if !self.native_layout.dirty(id.into()).expect(EXPECT_MESSAGE)
-            && !self.robbed_parents.contains(&id)
+            && !self.native_layout.is_robbed(id.into())
         {
             return false;
         }
 
+        let placement = *self.native_layout.layout(id.into()).expect(EXPECT_MESSAGE);
+        self.layout_box(id, placement.size, available_space, window, cx);
+        true
+    }
+
+    fn layout_box(&mut self, id: LayoutId, bounds: taffy::Size<f32>,
+        available_space: Size<AvailableSpace>, window: &mut Window, cx: &mut App,
+    ) {
         let placement = *self.native_layout.layout(id.into()).expect(EXPECT_MESSAGE);
         let original = self.native_layout.style(id.into()).expect(EXPECT_MESSAGE).clone();
         let mut held = original.clone();
         // Retain the actual device-pixel border box, including a size assigned
         // by flex/grid stretch rather than the subtree's intrinsic size.
         held.size = taffy::geometry::Size {
-            width: taffy::style::Dimension::length(placement.size.width),
-            height: taffy::style::Dimension::length(placement.size.height),
+            width: taffy::style::Dimension::length(bounds.width),
+            height: taffy::style::Dimension::length(bounds.height),
         };
         held.min_size = taffy::geometry::Size {
-            width: taffy::style::LengthPercentageAuto::length(placement.size.width),
-            height: taffy::style::LengthPercentageAuto::length(placement.size.height),
+            width: taffy::style::LengthPercentageAuto::length(bounds.width),
+            height: taffy::style::LengthPercentageAuto::length(bounds.height),
         };
         held.max_size = held.min_size;
         held.box_sizing = taffy::style::BoxSizing::BorderBox;
@@ -1885,7 +2016,6 @@ impl TaffyLayoutEngine {
         self.native_layout.restore_placement(id.into(), &placement);
         self.bounds_mutations.push(BoundsMutation { id, moved: true });
         self.invalidate_changed_bounds();
-        true
     }
 
     #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
@@ -1914,7 +2044,7 @@ impl TaffyLayoutEngine {
         );
         let parent = self.native_layout.parent(id.into());
         let reusable = parent.is_none()
-            && !self.robbed_parents.contains(&id)
+            && !self.native_layout.is_robbed(id.into())
             && self.root_constraints.get(&id) == Some(&constraints)
             && !self.native_layout.dirty(id.into()).expect(EXPECT_MESSAGE);
         if reusable {
@@ -2204,11 +2334,8 @@ impl TaffyLayoutEngine {
         }
         if child != &native {
             self.observe_boundary_write(child_id);
-            self.native_layout.set_style(child_id.into(), native).expect(EXPECT_MESSAGE);
+            self.native_layout.set_style_from_parent(child_id.into(), native).expect(EXPECT_MESSAGE);
             self.layout_changes = self.layout_changes.wrapping_add(1);
-            // Rewritten child styles must be restored on their next request;
-            // never allow a retained claim to bypass that restoration.
-            self.stale_style_fingerprints.insert(child_id);
         }
     }
 
@@ -2601,12 +2728,18 @@ mod tests {
         let mut engine = TaffyLayoutEngine::new();
         let root = list_id();
         let start = engine.claim_log_len();
-        let id = engine.request_layout(Some(owner(&root)), false, Style::default(), crate::px(16.), 1., &[]);
+        let rem = crate::px(16.);
+        let child = engine.request_layout(Some(57), false, Style::default(), rem, 1., &[]);
+        let id = engine.request_layout(Some(owner(&root)), false, Style::default(), rem, 1., &[child]);
         let claims = LayoutClaimBlocks::request(start..engine.claim_log_len());
         engine.clear();
-        engine.robbed_parents.insert(id);
+        let new_parent = engine.request_layout(Some(58), false, Style::default(), rem, 1., &[child]);
+        assert_ne!(new_parent, id);
+        assert!(engine.native_layout.is_robbed(id.into()));
         assert!(engine.try_keep_retained(&claims, id).is_none());
-        assert_eq!(engine.claimed_this_frame, 0);
+        assert_eq!(engine.claimed_this_frame, 1);
+        assert_eq!(engine.request_layout(Some(owner(&root)), false, Style::default(), rem, 1., &[]), id);
+        assert!(!engine.native_layout.is_robbed(id.into()));
     }
 
     #[test]
@@ -2707,11 +2840,11 @@ mod tests {
         let next = engine.request_layout(None, false, Style::default(), crate::px(16.), 1., &[child]);
         assert_eq!(engine.native_layout.parent(child.into()), Some(next.into()));
         assert_eq!(engine.native_layout.child_count(old.into()), 0);
-        assert!(engine.robbed_parents.contains(&old));
+        assert!(engine.native_layout.is_robbed(old.into()));
         assert!(engine.native_layout.dirty(old.into()).unwrap());
         assert!(engine.native_layout.dirty(ancestor.into()).unwrap());
         engine.clear();
-        assert!(engine.robbed_parents.is_empty());
+        assert!(!engine.native_layout.is_robbed(old.into()));
     }
 
     #[test]
@@ -2785,7 +2918,7 @@ mod tests {
         assert!(engine.unrounded_layout_origins.get(&leaf).is_none());
         assert!(engine.absolute_layout_bounds.get(&leaf).is_none());
         assert_eq!(engine.absolute_layout_bounds.get(&sibling), Some(&sibling_bounds));
-        assert!(engine.robbed_parents.contains(&root));
+        assert!(engine.native_layout.is_robbed(root.into()));
     }
 
     #[test]

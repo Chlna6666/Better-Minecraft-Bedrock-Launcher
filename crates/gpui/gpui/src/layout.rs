@@ -18,7 +18,7 @@ mod placement_tests;
 pub use builders::{absolute_fill, center, h_stack, relative_fill, v_stack};
 pub(crate) use convert::snap_logical_to_device_pixel;
 pub use engine::TaffyLayoutEngine;
-pub(crate) use engine::{HeldLayout, MeasurementKey, SizeMeasurement};
+pub(crate) use engine::{HeldLayout, MeasurementKey, PatchNodes, SizeMeasurement};
 use std::ops::Range;
 
 /// References into the double-buffered native claim log, not copies of nodes.
@@ -31,6 +31,11 @@ pub(crate) struct LayoutClaimBlocks {
 }
 
 impl LayoutClaimBlocks {
+    pub(crate) fn single_request(&self) -> Option<std::ops::Range<usize>> {
+        let ([span], []) = (self.request_blocks(), self.prepaint_blocks()) else { return None; };
+        Some(span.clone())
+    }
+
     pub(crate) fn request(range: Range<usize>) -> Self {
         let mut result = Self::default();
         result.push_request(range);

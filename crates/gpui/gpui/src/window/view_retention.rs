@@ -143,6 +143,7 @@ pub(crate) struct ViewRebuild {
     pub(super) layout: Rc<RetainedPaintContext>,
     pub(super) splice_supported: bool,
     pub(crate) passive: Option<Box<crate::PassiveView>>,
+    pub(crate) column: Option<Box<crate::ViewColumn>>,
 }
 
 /// Everything needed to draw one view subtree again without building it.
@@ -2238,7 +2239,7 @@ impl Window {
             parent_layout_key: crate::fast::layout_key::parent_layout_key(self),
             layout: self.shared_view_context(),
             splice_supported: self.splice_context_supported(),
-            passive: None,
+            passive: None, column: None,
         }))
     }
 

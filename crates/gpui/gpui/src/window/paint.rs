@@ -800,6 +800,12 @@ impl Window {
         self.paint_glyph_request(&request, context)
     }
 
+    pub(super) fn static_text_grayscale(&self) -> bool {
+        glyphs_require_grayscale_antialiasing(
+            self.platform_window.background_appearance(), false, self.text_rendering_mode.get(), false,
+        )
+    }
+
     fn can_cull_static_text(&self, context: &GlyphPaintContext) -> bool {
         context.animation_id.is_none()
             && self.next_frame.painter.scroll_capture_index().is_none()
@@ -825,7 +831,7 @@ impl Window {
             return false;
         }
         let Some(ink) = self.text_system().line_ink(
-            layout, context.raster_scale_factor, context.grayscale_antialiasing,
+            layout, context.raster_scale_factor, context.grayscale_antialiasing, true,
         ) else {
             return false;
         };
@@ -855,7 +861,7 @@ impl Window {
         self.text_system().line_ink(
             &wrapped.unwrapped_layout,
             context.raster_scale_factor,
-            context.grayscale_antialiasing,
+            context.grayscale_antialiasing, true,
         ).map(|ink| (ink.offset_x, ink.left))
     }
 

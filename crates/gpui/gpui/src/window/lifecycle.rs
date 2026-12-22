@@ -51,7 +51,9 @@ impl Window {
             .reset_dirty_to_present_epoch(restart_if_dirty);
     }
 
-    /// Invalidate the owning view and its previous visual damage region.
+    /// Invalidate an owning view; `bounds` is only a pixel-damage hint.
+    /// Bare children share their view's lifetime even when they have element
+    /// IDs. A separately retained child must notify its own view owner.
     pub(crate) fn notify_interactive_region(
         &mut self,
         view_id: EntityId,
@@ -59,6 +61,20 @@ impl Window {
         _cx: &mut App,
     ) {
         self.invalidate_interactive_region(view_id, bounds, true);
+    }
+
+    /// Notify one committed owner through the same route as input-produced damage.
+    #[doc(hidden)]
+    pub fn benchmark_notify_view_region(&mut self, owner: EntityId, cx: &mut App) -> bool {
+        let Some(bounds) = self.rendered_frame.unique_view_position(owner)
+            .and_then(|index| self.rendered_frame.view_retention_records.get(index))
+            .and_then(|slot| slot.record.as_ref())
+            .map(|record| record.bounds.intersect(&record.context.content_mask.bounds))
+        else {
+            return false;
+        };
+        self.notify_interactive_region(owner, bounds, cx);
+        true
     }
 
     /// An animation callback already running inside a platform frame does
@@ -81,7 +97,7 @@ impl Window {
     ) {
         if !bounds.is_empty() {
             self.animation_dirty_region
-                .push(bounds.scale(self.scale_factor));
+                .push_view_hint(bounds.scale(self.scale_factor));
         }
         self.idle_render_frames = 0;
         self.render_trim_policy = RetainedResourceTrimPolicy::None;
@@ -761,11 +777,15 @@ impl WindowInvalidator {
         removed
     }
 
-    pub(super) fn preserves_view_reads(&self, owner: EntityId, reads: &crate::RenderDependencies) -> bool {
+    pub(super) fn preserves_view_reads(&self, owner: EntityId, mut reads: crate::RenderDependencies, replayed: bool) -> bool {
         let inner = self.inner.borrow();
         match inner.view_reads.get(&Some(owner)) {
-            Some(old) => old.route == Some(owner) && old.reads.same_routes(reads)
-                && old.reads.states == reads.states,
+            Some(old) => {
+                // The retained child walk still owns its layout and paint reads.
+                // Only a new route or changed state observation needs a full commit.
+                if replayed { reads.merge_replayed(&old.reads); }
+                old.route == Some(owner) && old.reads.same_routes(&reads) && old.reads.states == reads.states
+            }
             None => reads.entities.is_empty() && reads.globals.is_empty() && reads.states.is_empty(),
         }
     }

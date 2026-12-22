@@ -726,6 +726,13 @@ fn project_primitive(
         }
         mask
     };
+    move_primitive(primitive, delta, mask)
+}
+
+pub(super) fn move_primitive(
+    primitive: PrimitiveRef<'_>, delta: Point<ScaledPixels>,
+    mask: impl FnOnce(ContentMask<ScaledPixels>) -> ContentMask<ScaledPixels>,
+) -> Primitive {
     macro_rules! project {
         ($primitive:ident, $kind:ident) => {{
             let mut primitive = *$primitive;

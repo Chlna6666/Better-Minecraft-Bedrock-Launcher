@@ -278,6 +278,37 @@ impl TextLayout {
         element_state.bounds = Some(bounds);
     }
 
+    /// Enclose both the line layer and all subpixel raster variants. Only
+    /// integer, unit-scale translations may use this relative interval.
+    pub(in crate::element) fn row_ink(&self, bounds: Bounds<Pixels>, window: &Window, grayscale: bool)
+        -> Option<(std::ops::Range<Pixels>, Pixels)>
+    {
+        let state = self.0.borrow();
+        let state = state.as_ref()?;
+        let [line] = state.lines.as_slice() else { return None; };
+        if state.truncate_width.is_some() || state.line_height <= Pixels::ZERO
+            || line.decoration_runs.iter().any(|run|
+            run.background_color.is_some() || run.underline.is_some() || run.strikethrough.is_some()
+        ) { return None; }
+        let layout = &line.unwrapped_layout;
+        let ink = window.text_system().line_ink(layout, 1., grayscale, false)?;
+        let origin = state.bounds?.top() - bounds.top();
+        let baseline = origin + (state.line_height - layout.ascent - layout.descent) / 2. + layout.ascent;
+        // Baseline rounding and floor/ceil of the per-glyph origin can each
+        // contribute a device pixel, even for combining marks and fallback fonts.
+        let start = baseline + ink.offset_top + Pixels(ink.top.0 as f32 - 2.);
+        let end = baseline + ink.offset_bottom
+            + Pixels(ink.max_origin_y.0 as f32 + ink.max_height.0 as f32 + 3.);
+        let interval = origin.min(start)..(origin + state.line_height).max(end)
+            + state.line_height * line.wrap_boundaries.len() as f32;
+        // Every additional soft line consumes a glyph boundary. A centered
+        // auto-height cell cannot start above the tallest possible wrapping.
+        let breaks = if state.wraps { layout.runs.iter().map(|run| run.glyphs.len()).sum::<usize>() } else { 0 };
+        let height = (state.line_height * (breaks + 1) as f32).ceil();
+        let earliest = (bounds.size.height - height) / 2. + (interval.start - origin) - Pixels(2.);
+        Some((interval, earliest))
+    }
+
     pub(in crate::element) fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
         let element_state = self.0.borrow();
         let element_state = element_state.as_ref().unwrap_or_else(|| {

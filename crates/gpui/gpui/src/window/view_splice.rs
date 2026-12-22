@@ -2,13 +2,15 @@
 //! (Apache-2.0; Zed Industries and Longbridge). Recompute native layout when
 //! needed and prove clean placement before replaying the retained fragments.
 
+mod column;
+pub(super) use column::Column;
 use super::*;
 use crate::{Element, IntoElement, TextAccessSource, ViewElement, ViewRequestLayout};
-use crate::layout::{HeldLayout, LayoutClaimBlocks};
+use crate::layout::{HeldLayout, LayoutClaimBlocks, PatchNodes};
 
 pub(super) struct PrebuiltGap {
     key: u64,
-    old: RetainedViewRecord,
+    rebuild: Rc<ViewRebuild>,
     view: ViewElement,
     layout_id: LayoutId,
     state: ViewRequestLayout,
@@ -36,7 +38,7 @@ struct SplicePrepaintWork {
 
 enum SplicePart {
     Clean(CleanPart),
-    Dirty(Box<PrebuiltGap>),
+    Dirty(RetainedViewRecord, Box<PrebuiltGap>),
     Ancestor(AncestorPart),
 }
 
@@ -69,7 +71,7 @@ impl SplicePart {
     fn old(&self) -> &RetainedViewRecord {
         match self {
             Self::Clean(part) => &part.old,
-            Self::Dirty(part) => &part.old,
+            Self::Dirty(old, _) => old,
             Self::Ancestor(part) => &part.old,
         }
     }
@@ -111,15 +113,16 @@ impl Window {
             return None;
         }
         // A colliding key must not consume another subtree's speculative claims.
-        let rebuild = self.prebuilt_gaps.get(&key)?.old.rebuild.as_ref()?;
+        let rebuild = &self.prebuilt_gaps.get(&key)?.rebuild;
         if crate::fast::layout_key::parent_layout_key(self) != rebuild.parent_layout_key { return None; }
         let mut gap = self.prebuilt_gaps.remove(&key)?;
-        let compatible = gap.old.rebuild.as_ref().is_some_and(|rebuild| {
+        let compatible = {
+            let rebuild = &gap.rebuild;
             rebuild.view.entity_id() == owner
                 && id == Some(&rebuild.application_id)
                 && self.splice_context_supported()
                 && self.retained_paint_context_matches(&rebuild.layout)
-        });
+        };
         if !compatible || !gap.state.adopt_prebuilt_layout(self, &gap.claims, &gap.states) {
             self.release_retained_view(&gap.claims);
             self.cancel_view_layout_states(&gap.states);
@@ -150,6 +153,7 @@ impl Window {
 
     /// Arena-backed elements and their candidate claims never survive a frame.
     pub(super) fn discard_prebuilt_gaps(&mut self) {
+        self.rendered_parent = None;
         if self.prebuilt_gaps.is_empty() {
             return;
         }
@@ -169,7 +173,7 @@ impl Window {
 
     fn stash_prebuilt_gaps(&mut self, parts: Vec<SplicePart>) {
         for part in parts {
-            if let SplicePart::Dirty(gap) = part {
+            if let SplicePart::Dirty(_, gap) = part {
                 let previous = self.prebuilt_gaps.insert(gap.key, *gap);
                 debug_assert!(previous.is_none(), "splice plan contains duplicate native keys");
                 if let Some(previous) = previous {
@@ -178,6 +182,45 @@ impl Window {
                 }
             }
         }
+    }
+
+    pub(crate) fn take_rendered_parent(
+        &mut self, owner: EntityId, id: Option<&GlobalElementId>,
+    ) -> Option<crate::AnyElement> {
+        let (entity, path, _) = self.rendered_parent.as_ref()?;
+        if owner != *entity || Some(path) != id { return None; }
+        self.rendered_parent.take().map(|(_, _, element)| element)
+    }
+
+    /// Probe the real rendering callback once. A rejected candidate hands
+    /// the unrequested element to the ordinary traversal under the same ID.
+    fn render_column(&mut self, key: u64, rebuild: &ViewRebuild, order: &[EntityId], cx: &mut App)
+        -> Option<(column::ColumnEdit, Option<crate::Background>)>
+    {
+        let view = rebuild.view.upgrade()?;
+        let owner = view.entity_id();
+        let start = cx.entities.dependency_read_index();
+        let previous = cx.entities.set_render_dependency_owner(Some(owner));
+        let element = self.with_gap_scope(&rebuild.application_id, &rebuild.layout.text_style, |window| {
+            window.with_parent_layout_key(rebuild.parent_layout_key, |window| {
+                let actual = crate::fast::layout_key::push_layout_key(window, rebuild.application_id.last());
+                debug_assert_eq!(key, actual);
+                let element = window.with_rendered_view(owner, |window| view.render_element(window, cx));
+                crate::fast::layout_key::pop_layout_key(window);
+                element
+            })
+        });
+        let _ = cx.entities.set_render_dependency_owner(previous);
+        self.rendered_parent = Some((owner, rebuild.application_id.clone(), element));
+        if self.input_readers.get(&owner) != self.next_input_readers.get_mut().get(&owner)
+            || !self.invalidator.preserves_view_reads(owner, cx.entities.dependency_reads_since(start), true)
+        {
+            return None;
+        }
+        let div = self.rendered_parent.as_mut()?.2.downcast_mut::<crate::Div>()?;
+        let (count, width, overlay, color) = div.view_column_shape()?;
+        let rows = column::reconcile_order(order, count, |index| div.column_row_owner(index))?;
+        Some((column::ColumnEdit { width, overlay, rows }, color))
     }
 
     /// Update passive leaf views without visiting the unaffected dispatch,
@@ -194,7 +237,7 @@ impl Window {
             || self.focus != frame.focus || frame.window_active != self.active.get()
             || !frame.deferred_draws.is_empty() || !frame.tooltip_requests.is_empty()
             || !frame.scroll_views.is_empty() || !frame.mounted_scroll_sources.is_empty()
-            || self.scene_animation_needs_commit.get() || !self.animation_dirty_region.is_empty()
+            || self.scene_animation_needs_commit.get() || self.animation_dirty_region.blocks_view_patch()
             || self.animation_engine.borrow().has_active_timelines()
             || !scene.animation_values.is_empty() || !scene.surfaces.is_empty()
             || !scene.backdrop_blurs.is_empty() || !scene.blurs.is_empty()
@@ -205,8 +248,34 @@ impl Window {
             return None;
         }
         let revision = self.layout_engine.as_ref()?.patch_revision()?;
+        let mut gaps = Vec::with_capacity(owners.len());
+        let started = Instant::now();
+        self.invalidator.set_phase(DrawPhase::Prepaint);
+        let result = if let Some(mut column) = self.active_column.take() {
+            let result = column.update(self, owners, &mut gaps, started, cx);
+            if result.is_some() { self.active_column = Some(column); }
+            result
+        } else {
+            self.patch_records(owners, &mut gaps, revision, started, cx)
+        };
+        if result.is_none() {
+            self.invalidator.set_phase(DrawPhase::Prepaint);
+            self.next_frame.painter.clear();
+            for gap in gaps {
+                self.prebuilt_gaps.insert(gap.key, *gap);
+            }
+        }
+        result
+    }
+
+    fn patch_records(
+        &mut self, owners: &[EntityId], gaps: &mut Vec<Box<PrebuiltGap>>, revision: u64,
+        started: Instant, cx: &mut App,
+    ) -> Option<FramePhaseMetrics> {
+        let frame = &self.rendered_frame;
         let inherited = self.current_retained_paint_context();
         let text = self.text_system.text_accesses(TextAccessSource::Committed);
+        let mut parent = None;
         let mut targets = Vec::with_capacity(owners.len());
         for &owner in owners {
             let index = frame.unique_view_position(owner)?;
@@ -217,9 +286,8 @@ impl Window {
             let after = &old.paint_range;
             let mut side = after.start.clone();
             side.scene_index = after.end.scene_index;
-            if !old.splice_safe || !rebuild.splice_supported || rebuild.passive.is_none()
+            if !old.splice_safe || !rebuild.splice_supported
                 || rebuild.view.entity_id() != owner || frame.view_record_position(slot.key) != Some(index)
-                || old.descendant_count != 0 || !old.scene_segments.is_empty()
                 || old.layout_state_range.iter().next().is_some()
                 || before.start.hitboxes_index != before.end.hitboxes_index
                 || before.start.accessed_element_states_index != before.end.accessed_element_states_index
@@ -229,54 +297,70 @@ impl Window {
             {
                 return None;
             }
-            let view = rebuild.view.upgrade()?.into_element();
-            targets.push((index, slot.key, old, view));
+            if let Some(column) = rebuild.column.as_ref() {
+                if parent.is_some() || column.rows.len() != old.descendant_count { return None; }
+                parent = Some((index, slot.key, old));
+                continue;
+            }
+            if rebuild.passive.is_none() || old.descendant_count != 0 || !old.scene_segments.is_empty() {
+                return None;
+            }
+            targets.push((index, slot.key, old));
+        }
+        let mut decoration = None;
+        let mut changed = None;
+        if let Some((index, key, old)) = parent {
+            let rebuild = old.rebuild.as_ref()?;
+            let original = rebuild.column.as_deref()?;
+            let (column, color) = self.render_column(key, rebuild, &original.rows, cx)?;
+            if column.changed(original) {
+                changed = Some((index, column, color));
+            } else if let Some(color) = color {
+                let end = old.paint_range.end.scene_index;
+                let tail = self.rendered_frame.view_retention_records.get(index + old.descendant_count)?;
+                let scene = self.rendered_frame.scene();
+                let range = tail.record.as_ref()?.paint_range.scene_range(scene)?;
+                if range.end + 1 != end { return None; }
+                let root = self.layout_engine.as_ref()?.layout_child(old.layout_root, old.descendant_count)?;
+                decoration = Some((index, range.end, self.layout_bounds(root), old.context, color));
+            }
         }
         let generation = self.text_system.begin_leaf_update()?;
-        targets.sort_unstable_by_key(|(index, _, _, _)| *index);
-        let started = Instant::now();
-        self.invalidator.set_phase(DrawPhase::Prepaint);
-        let mut gaps = Vec::with_capacity(targets.len());
-        let mut valid = true;
-        for (index, key, old, view) in targets {
-            let start = cx.entities.dependency_read_index();
-            let gap = self.request_gap(key, old, view, cx);
-            let owner = gap.old.rebuild.as_ref().unwrap().view.entity_id();
-            valid = gap.layout_id == gap.old.layout_root
-                && gap.state.rebuild.as_ref().is_some_and(|r| r.passive.is_some())
-                && gap.states.iter().next().is_none()
-                && self.layout_engine.as_ref().unwrap().same_patch_nodes(&gap.old.layout_claims, &gap.claims, gap.layout_id)
-                && self.input_readers.get(&owner) == self.next_input_readers.get_mut().get(&owner)
-                && self.invalidator.preserves_view_reads(owner, &cx.entities.dependency_reads_since(start));
-            gaps.push((index, gap));
-            if !valid { break; }
+        targets.sort_unstable_by_key(|(index, _, _)| *index);
+        for (_, key, old) in &targets {
+            let nodes = PatchNodes::Committed(old.layout_claims.single_request()?);
+            self.request_patch(*key, old.rebuild.clone()?, old.layout_root, &nodes, gaps, cx)?;
         }
-        if valid && self.global_ids.get_mut().can_finish_partial_frame()
-            && let Some(metrics) = self.paint_view_patch(&mut gaps, revision, generation, started, cx)
-        {
-            return Some(metrics);
-        }
-        self.invalidator.set_phase(DrawPhase::Prepaint);
-        self.next_frame.painter.clear();
-        for (_, gap) in gaps {
-            self.prebuilt_gaps.insert(gap.key, *gap);
-        }
-        None
-    }
-
-    fn paint_view_patch(
-        &mut self, gaps: &mut [(usize, Box<PrebuiltGap>)], revision: u64, generation: u64,
-        started: Instant, cx: &mut App,
-    ) -> Option<FramePhaseMetrics> {
+        if !self.global_ids.get_mut().can_finish_partial_frame() { return None; }
         let layout_start = Instant::now();
         let mut engine = self.layout_engine.take()?;
-        let settled = engine.settle_patch(revision, self, cx);
+        let settled = changed.is_none() && gaps.iter().all(|gap| engine.clean_root(gap.layout_id))
+            && engine.settle_patch(revision, self, cx);
         self.layout_engine = Some(engine);
-        if !settled { return None; }
         let layout = layout_start.elapsed();
-        for (_, gap) in gaps.iter() {
+        if !settled {
+            let index = if let Some((index, ..)) = &changed { *index } else {
+                let row = gaps.first()?.rebuild.view.entity_id();
+                let parent = self.rendered_frame.dispatch_tree.view_path_reversed(row).nth(1)?;
+                self.rendered_frame.unique_view_position(parent)?
+            };
+            // A color-only parent change can share this publication with
+            // child relayout, but the decoration from another column cannot.
+            let overlay_color = match decoration.as_ref() {
+                Some((owner, _, _, _, color)) if *owner == index => Some(*color),
+                Some(_) => return None,
+                None => None,
+            };
+            let mut column = Column::open(self, index, overlay_color)?;
+            let edits = if let Some((_, next, color)) = changed {
+                column.reconcile(self, next, color, gaps, cx)?
+            } else { Default::default() };
+            let result = column.paint(self, gaps, edits, generation, started, cx)?;
+            self.active_column = Some(column);
+            return Some(result);
+        }
+        for ((_, _, record), gap) in targets.iter().zip(gaps.iter()) {
             let body = gap.state.rebuild.as_ref()?.passive.as_ref()?;
-            let record = &gap.old;
             let context = &record.context;
             self.with_gap_scope(&record.rebuild.as_ref()?.application_id, &context.text_style, |window| {
                 window.with_content_mask(Some(context.content_mask), |window| {
@@ -294,8 +378,7 @@ impl Window {
         let paint_start = Instant::now();
         let mut edits = SmallVec::<[_; 4]>::new();
         let mut damage = SmallVec::<[_; 4]>::new();
-        for (_, gap) in gaps.iter() {
-            let record = &gap.old;
+        for ((_, _, record), gap) in targets.iter().zip(gaps.iter()) {
             let range = record.paint_range.start.scene_index..record.paint_range.end.scene_index;
             let start = self.next_frame.painter.len();
             let body = gap.state.rebuild.as_ref()?.passive.as_ref()?;
@@ -310,10 +393,17 @@ impl Window {
             damage.extend(bounds);
             if !range.is_empty() { edits.push((range, fresh)); }
         }
-        if self.force_view_cache_refresh || self.invalidator.is_dirty() || self.draw_was_degraded
-        {
-            return None;
+        if let Some((_, position, bounds, context, color)) = decoration {
+            let start = self.next_frame.painter.len();
+            self.with_content_mask(Some(context.content_mask), |window| {
+                crate::paint_background_fill(window, bounds, color, Default::default(), Default::default());
+            });
+            if self.next_frame.painter.len() != start + 1 { return None; }
+            damage.extend(self.next_frame.scene().bounds_for_range(start..start + 1));
+            edits.push((position..position + 1, start..start + 1));
+            edits.sort_unstable_by_key(|(old, _)| old.start);
         }
+        if !self.can_finish_view_patch() { return None; }
         let paint = paint_start.elapsed();
         let finish = Instant::now();
         let old = self.rendered_frame.published_paint();
@@ -324,10 +414,44 @@ impl Window {
             Arc::new(super::Paint::new(scene, old.geometry))
         };
         let text_layout = self.text_system.finish_leaf_update(generation)?;
-        for (index, gap) in gaps {
-            self.rendered_frame.view_retention_records[*index].record.as_mut()
+        for ((index, _, _), gap) in targets.into_iter().zip(gaps) {
+            self.rendered_frame.view_retention_records[index].record.as_mut()
                 .expect("validated patch slot").rebuild = gap.state.rebuild.take();
         }
+        self.finish_patch(result, damage, text_layout, FramePhaseMetrics {
+            prepaint, layout, paint, ..Default::default()
+        }, finish, cx)
+    }
+
+    fn request_patch(
+        &mut self, key: u64, rebuild: Rc<ViewRebuild>, root: LayoutId, claims: &PatchNodes,
+        gaps: &mut Vec<Box<PrebuiltGap>>, cx: &mut App,
+    ) -> Option<()> {
+        let view = rebuild.view.upgrade()?.into_element();
+        let owner = view.owner();
+        let start = cx.entities.dependency_read_index();
+        let gap = self.request_gap(rebuild, view, cx);
+        let valid = gap.key == key && gap.layout_id == root
+            && gap.state.rebuild.as_ref().is_some_and(|r| r.passive.is_some())
+            && gap.states.iter().next().is_none()
+            && self.layout_engine.as_ref().unwrap().same_patch_nodes(claims, &gap.claims, root)
+            && self.input_readers.get(&owner) == self.next_input_readers.get_mut().get(&owner)
+            && self.invalidator.preserves_view_reads(owner, cx.entities.dependency_reads_since(start), false);
+        gaps.push(gap);
+        valid.then_some(())
+    }
+
+    fn can_finish_view_patch(&self) -> bool {
+        !self.force_view_cache_refresh && !self.invalidator.is_dirty() && !self.draw_was_degraded
+            && !self.animation_dirty_region.blocks_view_patch()
+            && self.invalidator.row_replay_revision().is_some_and(|(_, placement)| !placement)
+    }
+
+    fn finish_patch(
+        &mut self, result: Arc<Paint>, damage: impl IntoIterator<Item=Bounds<crate::ScaledPixels>>,
+        text_layout: LineLayoutFrameMetrics, mut metrics: FramePhaseMetrics, finish: Instant, cx: &mut App,
+    ) -> Option<FramePhaseMetrics> {
+        self.rendered_parent = None;
         let engine = self.layout_engine.as_mut().unwrap();
         let work = engine.frame_metrics();
         engine.finish_patch();
@@ -338,35 +462,38 @@ impl Window {
         self.dirty_views.clear();
         self.direct_dirty_views.clear();
         self.invalidator.set_phase(DrawPhase::None);
-        self.publish_retained_paint(result, damage, finish, cx);
+        // Consume hints only after the candidate geometry and immutable Paint
+        // have committed. A rejected patch leaves them for ordinary traversal.
+        let hints = mem::take(&mut self.animation_dirty_region);
+        self.publish_retained_paint(result, damage.into_iter().chain(
+            hints.rects().iter().map(|rect| rect.bounds)), finish, cx);
         self.last_generation_stats.layout = work;
         self.last_generation_stats.text_layout = text_layout;
         record_layout_frame_metrics(work);
         self.finish_debug_visualization_frame(cx);
-        Some(FramePhaseMetrics { prepaint, layout, paint, scene_finish: finish.elapsed(), ..Default::default() })
+        metrics.scene_finish = finish.elapsed();
+        Some(metrics)
     }
 
     fn request_gap(
-        &mut self, gap_key: u64, old: RetainedViewRecord, mut view: ViewElement, cx: &mut App,
+        &mut self, rebuild: Rc<ViewRebuild>, mut view: ViewElement, cx: &mut App,
     ) -> Box<PrebuiltGap> {
         self.splice_building = true;
         let gap_start = self.claim_log_len();
         let state_start = self.begin_view_element_states();
-        let rebuild = old.rebuild.as_ref().expect("validated gap");
-        let (layout_id, state) = self.with_gap_scope(&rebuild.application_id, &rebuild.layout.text_style, |window| {
+        let (key, (layout_id, state)) = self.with_gap_scope(&rebuild.application_id, &rebuild.layout.text_style, |window| {
             window.with_parent_layout_key(rebuild.parent_layout_key, |window| {
                 let element_id = rebuild.application_id.last().expect("retained view element id");
                 let key = crate::fast::layout_key::push_layout_key(window, Some(element_id));
-                debug_assert_eq!(key, gap_key);
                 let result = view.request_layout(Some(&rebuild.application_id), None, window, cx);
                 crate::fast::layout_key::pop_layout_key(window);
-                result
+                (key, result)
             })
         });
         self.splice_building = false;
         let states = self.view_layout_state_range(state_start);
         Box::new(PrebuiltGap {
-            key: gap_key, old, view, layout_id, state,
+            key, rebuild, view, layout_id, state,
             claims: LayoutClaimBlocks::request(gap_start..self.claim_log_len()), states, node: None,
         })
     }
@@ -378,7 +505,7 @@ impl Window {
         id: Option<&GlobalElementId>, cx: &mut App,
     ) -> Option<(ViewSplice, LayoutClaimBlocks, StateAccessBlocks)> {
         if self.view_dirty_scope(owner) != Some(ViewDirtyScope::TraversalAncestor)
-            || self.splice_building || !self.prebuilt_gaps.is_empty()
+            || self.splice_building || self.rendered_parent.is_some() || !self.prebuilt_gaps.is_empty()
             || cfg!(gpui_hot_reload) || self.force_view_cache_refresh
             || cx.has_active_drag() || self.is_inspector_picking(cx)
             || !self.splice_context_supported()
@@ -570,10 +697,10 @@ impl Window {
             };
             let gap_start = self.claim_log_len();
             let previous_size = self.layout_engine.as_ref().unwrap().requested_size(old.layout_root);
-            let gap = self.request_gap(gap_key, old, view, cx);
+            let gap = self.request_gap(old.rebuild.clone().expect("validated gap"), view, cx);
             // A new size can move all following siblings. Hand the gap back
             // during layout, while the original inherited scopes are live.
-            let compatible = gap.layout_id == gap.old.layout_root
+            let compatible = gap.key == gap_key && gap.layout_id == old.layout_root
                 && previous_size == self.layout_engine.as_ref().unwrap().requested_size(gap.layout_id)
                 && !self.force_view_cache_refresh;
             let gap_claims = gap_start..self.claim_log_len();
@@ -584,7 +711,7 @@ impl Window {
                     ancestor.states.push(span.clone());
                 }
             }
-            parts.push(SplicePart::Dirty(gap));
+            parts.push(SplicePart::Dirty(old, gap));
             if !compatible {
                 self.release_retained_view(&kept);
                 self.cancel_view_layout_states(&kept_states);
@@ -636,7 +763,7 @@ impl Window {
         // use the original placement and let ordinary traversal rebuild a
         // moved slot. No second native-subtree ownership scan is needed.
         splice.parts.iter().all(|part| match part {
-            SplicePart::Dirty(gap) => self.layout_bounds(gap.layout_id) == gap.old.bounds,
+            SplicePart::Dirty(old, gap) => self.layout_bounds(gap.layout_id) == old.bounds,
             SplicePart::Clean(_) | SplicePart::Ancestor(_) => true,
         })
     }
@@ -742,8 +869,7 @@ impl Window {
                     clean.prepaint = Some(start..self.prepaint_index());
                     cursor = clean.old.prepaint_range.end.clone();
                 }
-                SplicePart::Dirty(gap) => {
-                    let old = &gap.old;
+                SplicePart::Dirty(old, gap) => {
                     let wrapper = DispatchNodeId(old.prepaint_range.start.dispatch_tree_index - 1);
                     let node = relocate_dispatch(Some(wrapper), parent, relocated).expect("validated gap wrapper");
                     self.next_frame.dispatch_tree.set_active_node(node);
@@ -807,8 +933,7 @@ impl Window {
                         clean.prepaint.take().expect("prepaint range"), paint, std::mem::take(&mut clean.states));
                     cursor = clean.old.paint_range.end.clone();
                 }
-                SplicePart::Dirty(gap) => {
-                    let old = &gap.old;
+                SplicePart::Dirty(old, gap) => {
                     self.next_frame.dispatch_tree.set_active_node(gap.node.expect("prepainted gap"));
                     let rebuild = old.rebuild.as_ref().expect("validated gap");
                     self.with_gap_scope(&rebuild.application_id, &old.context.text_style, |window| {
@@ -850,14 +975,17 @@ impl Window {
 }
 
 fn same_splice_geometry(a: &RetainedPaintContext, b: &RetainedPaintContext) -> bool {
+    a.content_mask == b.content_mask && a.visual_content_mask == b.visual_content_mask
+        && same_splice_geometry_except_clip(a, b)
+}
+
+fn same_splice_geometry_except_clip(a: &RetainedPaintContext, b: &RetainedPaintContext) -> bool {
     a.device_scale_factor == b.device_scale_factor
         && a.opacity == b.opacity
         && a.scale == b.scale
         && a.translation == b.translation
         && a.element_offset == b.element_offset
         && a.text_raster_scale == b.text_raster_scale
-        && a.content_mask == b.content_mask
-        && a.visual_content_mask == b.visual_content_mask
         && a.rem_size == b.rem_size
 }
 

@@ -64,7 +64,7 @@ impl AnyView {
     }
 
     #[inline(never)]
-    fn render_element(&self, window: &mut Window, cx: &mut App) -> AnyElement {
+    pub(crate) fn render_element(&self, window: &mut Window, cx: &mut App) -> AnyElement {
         let type_name = cx.entities.type_name_for_id(self.entity_id()).unwrap_or("unknown");
         window.record_rendered_view(self.entity_id(), type_name);
         let _work = if crate::window::element_work::enabled() {
@@ -109,6 +109,9 @@ pub struct ViewElement {
 }
 
 impl ViewElement {
+    pub(crate) fn owner(&self) -> EntityId { self.view.entity_id() }
+    pub(super) fn handle(&self) -> &AnyView { &self.view }
+
     #[inline]
     fn new(view: AnyView) -> Self {
         Self { view }
@@ -130,6 +133,13 @@ impl IntoElement for ViewElement {
     }
 }
 
+#[derive(PartialEq)]
+pub(crate) struct ViewColumn {
+    pub(crate) rows: Vec<EntityId>,
+    pub(crate) width: Option<crate::Length>,
+    pub(crate) overlay: Option<crate::AbsoluteLength>,
+}
+
 /// Native text nodes and the optional backdrop of a passive leaf view.
 /// The layout engine owns their measurements. Never retain arena elements.
 #[derive(Default)]
@@ -139,6 +149,20 @@ pub(crate) struct PassiveView {
 }
 
 impl PassiveView {
+    pub(crate) fn ink(&self, bounds: Bounds<crate::Pixels>, window: &Window, grayscale: bool)
+        -> Option<(std::ops::Range<crate::Pixels>, crate::Pixels)>
+    {
+        let mut ink = crate::Pixels::ZERO..bounds.size.height;
+        let mut earliest = crate::Pixels::ZERO;
+        for (_, text) in &self.text {
+            let (line, top) = text.row_ink(bounds, window, grayscale)?;
+            ink.start = ink.start.min(line.start);
+            ink.end = ink.end.max(line.end);
+            earliest = earliest.min(top);
+        }
+        Some((ink, earliest))
+    }
+
     pub(crate) fn prepaint(&self, window: &mut Window, cx: &mut App) {
         for (id, text) in &self.text {
             let bounds = window.layout_bounds(*id);
@@ -146,13 +170,18 @@ impl PassiveView {
         }
     }
 
-    pub(crate) fn paint(&self, bounds: Bounds<crate::Pixels>, window: &mut Window, cx: &mut App) {
+    pub(crate) fn paint_fill(&self, bounds: Bounds<crate::Pixels>, window: &mut Window) -> bool {
         if let Some((background, corners, border)) = self.fill
             && !window.static_quad_is_outside_clip(bounds)
         {
             let radii = corners.to_pixels(window.rem_size()).clamp_radii_for_quad_size(bounds.size);
             crate::paint_background_fill(window, bounds, background, radii, border);
-        }
+            true
+        } else { false }
+    }
+
+    pub(crate) fn paint(&self, bounds: Bounds<crate::Pixels>, window: &mut Window, cx: &mut App) {
+        self.paint_fill(bounds, window);
         for (_, text) in &self.text {
             text.paint("retained plain text", window, cx);
         }
@@ -266,7 +295,8 @@ impl Element for ViewElement {
         let scroll_read_start = window.scroll_row_replay_is_enabled().then(|| cx.entities.state_read_index());
         let previous = cx.entities.set_render_dependency_owner(Some(entity_id));
         let (root, mut element) = window.with_rendered_view(entity_id, |window| {
-            let mut element = self.view.render_element(window, cx);
+            let mut element = window.take_rendered_parent(entity_id, id)
+                .unwrap_or_else(|| self.view.render_element(window, cx));
             (element.request_layout(window, cx), element)
         });
         let _ = cx.entities.set_render_dependency_owner(previous);
@@ -274,6 +304,10 @@ impl Element for ViewElement {
             let mut paint = PassiveView::default();
             if element.collect_passive_paint(&mut paint, true) {
                 rebuild.passive = Some(Box::new(paint));
+            } else if let Some(div) = element.downcast_mut::<crate::Div>()
+                && let Some((column, _)) = div.view_column()
+            {
+                rebuild.column = Some(Box::new(column));
             }
         }
         (root, ViewRequestLayout {
@@ -474,6 +508,10 @@ fn render_entity<V: Render>(
 impl<V: 'static + Render> IntoElement for Entity<V> {
     type Element = ViewElement;
 
+    fn extend_div(div: &mut crate::Div, children: impl Iterator<Item = Self>) {
+        div.extend_views(children.map(AnyView::from));
+    }
+
     #[inline]
     fn into_element(self) -> Self::Element {
         ViewElement::from_entity(self)
@@ -488,6 +526,10 @@ impl<V: 'static + Render> IntoElement for Entity<V> {
 
 impl IntoElement for AnyView {
     type Element = ViewElement;
+
+    fn extend_div(div: &mut crate::Div, children: impl Iterator<Item = Self>) {
+        div.extend_views(children);
+    }
 
     #[inline]
     fn into_element(self) -> Self::Element {

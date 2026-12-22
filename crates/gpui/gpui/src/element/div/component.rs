@@ -29,6 +29,7 @@ pub fn div() -> Div {
         interactivity,
         source_location: core::panic::Location::caller(),
         children: SmallVec::default(),
+        views: Box::default(),
         prepaint_listener: None,
         image_cache: None,
     }
@@ -43,11 +44,34 @@ pub struct Div {
     interactivity: InteractivityBox,
     source_location: &'static core::panic::Location<'static>,
     children: SmallVec<[StackSafe<AnyElement>; 2]>,
+    // The leading homogeneous run retains real handles until this Div is
+    // requested. A parent-only publication can inspect it without allocating
+    // a full Drawable and request/prepaint state for every unchanged view.
+    views: Box<[crate::AnyView]>,
     prepaint_listener: Option<Box<dyn Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static>>,
     image_cache: Option<Box<dyn ImageCacheProvider>>,
 }
 
 impl Div {
+    pub(in crate::element) fn extend_views(&mut self, views: impl Iterator<Item = crate::AnyView>) {
+        if self.children.is_empty() && self.views.is_empty()
+            && self.interactivity.base_style.flex_direction == Some(crate::FlexDirection::Column)
+            && views.size_hint().0 > 1
+        {
+            self.views = views.collect();
+        } else {
+            self.extend(views.map(IntoElement::into_any_element));
+        }
+    }
+
+    fn materialize_views(&mut self) {
+        if self.views.is_empty() { return; }
+        let tail = std::mem::take(&mut self.children);
+        let views = std::mem::take(&mut self.views).into_vec();
+        self.extend(views.into_iter().map(IntoElement::into_any_element));
+        self.children.extend(tail);
+    }
+
     // A single retained View can own all of the moving paint through any
     // number of layout-only Divs. A wrapper with its own paint, input or
     // clipping would need its own position update and breaks this proof.
@@ -87,6 +111,7 @@ impl Div {
     pub(crate) fn can_capture_scrolling_subtree(
         &mut self, capture: ScrollCapture, allow_built_views: bool,
     ) -> bool {
+        self.materialize_views();
         let base = &self.interactivity.base_style;
         let descendants = if capture == ScrollCapture::RoundedViewport && clips_content(base) {
             ScrollCapture::ClippedRow
@@ -127,7 +152,7 @@ impl Div {
     ) -> Result<impl IntoElement, crate::VisualAnimationError> {
         use crate::AnimationExt;
         let style = &self.interactivity.base_style;
-        if !self.children.is_empty()
+        if !self.children.is_empty() || !self.views.is_empty()
             || self.prepaint_listener.is_some()
             || !self.interactivity_is_reconciliation_transparent()
             || style
@@ -194,6 +219,68 @@ impl Div {
         {
             window.record_element_traversal_only(bounds, cx);
         }
+    }
+
+    pub(crate) fn column_view(&mut self, index: usize) -> Option<crate::AnyView> {
+        if let Some(view) = self.views.get(index) { return Some(view.clone()); }
+        Some(self.children.get_mut(index - self.views.len())?.downcast_mut::<crate::ViewElement>()?.handle().clone())
+    }
+
+    pub(crate) fn column_row_owner(&mut self, index: usize) -> Option<crate::EntityId> {
+        if let Some(view) = self.views.get(index) { return Some(view.entity_id()); }
+        Some(self.children.get_mut(index - self.views.len())?.downcast_mut::<crate::ViewElement>()?.owner())
+    }
+
+    /// Check the column and its optional final overlay separately from row
+    /// identity. A caller must still check every supplied row is an entity.
+    pub(crate) fn view_column_shape(
+        &mut self,
+    ) -> Option<(usize, Option<crate::Length>, Option<crate::AbsoluteLength>, Option<crate::Background>)> {
+        let plain = |div: &Div| div.interactivity.element_id.is_none()
+            && div.interactivity_is_reconciliation_transparent() && div.prepaint_listener.is_none()
+            && div.image_cache.is_none();
+        let style = &self.interactivity.base_style;
+        if self.views.len() + self.children.len() < 2 || style.flex_direction != Some(crate::FlexDirection::Column)
+            || style.position.is_some_and(|p| p != crate::Position::Relative) || !plain(self)
+        {
+            return None;
+        }
+        let mut expected = StyleRefinement::default();
+        expected.display = Some(Display::Flex);
+        expected.flex_direction = style.flex_direction;
+        expected.position = style.position;
+        expected.size.width = style.size.width;
+        if *style != expected { return None; }
+        let count = self.views.len() + self.children.len();
+        let width = style.size.width;
+        let Some(last) = self.children.last_mut() else { return Some((count, width, None, None)); };
+        if last.downcast_mut::<crate::ViewElement>().is_some() {
+            return Some((count, width, None, None));
+        }
+        let div = last.downcast_mut::<Div>()?;
+        let fill = &div.interactivity.base_style;
+        if !plain(div) || !div.children.is_empty() || !div.views.is_empty()
+            || fill.position != Some(crate::Position::Absolute) { return None; }
+        let mut shape = StyleRefinement::default();
+        shape.position = fill.position;
+        let crate::Length::Definite(crate::DefiniteLength::Absolute(overlay)) = fill.size.width? else { return None; };
+        shape.inset.top = Some(crate::px(0.).into());
+        shape.inset.bottom = shape.inset.top;
+        shape.inset.left = shape.inset.top;
+        shape.size.width = fill.size.width;
+        shape.background = fill.background.clone();
+        if *fill != shape { return None; }
+        let color = shape.background.take()?.color().filter(|c| !c.is_transparent())?;
+        Some((count - 1, width, Some(overlay), Some(color)))
+    }
+
+    /// Cold admission records the identity of each original row.
+    pub(crate) fn view_column(&mut self) -> Option<(crate::ViewColumn, Option<crate::Background>)> {
+        let (count, width, overlay, color) = self.view_column_shape()?;
+        let mut rows = Vec::with_capacity(count);
+        rows.extend(self.views.iter().map(crate::AnyView::entity_id));
+        for i in self.views.len()..count { rows.push(self.column_row_owner(i)?); }
+        Some((crate::ViewColumn { rows, width, overlay }, color))
     }
 
     pub(in crate::element) fn collect_passive_paint(
@@ -370,6 +457,11 @@ impl InteractiveElement for Div {
 }
 
 impl ParentElement for Div {
+    fn children(mut self, children: impl IntoIterator<Item = impl IntoElement>) -> Self {
+        <_ as IntoElement>::extend_div(&mut self, children.into_iter());
+        self
+    }
+
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
         #[cfg(feature = "stacker")]
         self.children
@@ -403,6 +495,7 @@ impl Element for Div {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        self.materialize_views();
         let hover = self.interactivity.hover_style.is_some();
         let clipped = clips_content(&self.interactivity.base_style);
         let simple = inspector_id.is_none()
@@ -472,6 +565,14 @@ impl Element for Div {
                             .iter_mut()
                             .map(|child| child.request_layout(window, cx))
                             .collect::<SmallVec<_>>();
+                        if direct_rect_clip && style.display == Display::Block
+                            && style.size.width == crate::relative(1.).into()
+                            && style.size.height == crate::relative(1.).into()
+                            && let [root] = child_layout_ids.as_slice()
+                            && self.children[0].downcast_mut::<crate::ViewElement>().is_some()
+                        {
+                            window.next_frame.isolated_columns.push(*root);
+                        }
                         window.request_layout_slice(&style, &child_layout_ids)
                     })
                 },

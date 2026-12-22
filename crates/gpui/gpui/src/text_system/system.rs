@@ -902,7 +902,7 @@ impl WindowTextSystem {
     /// Query only on a potentially clipped line. Defer phase enumeration until
     /// the second use, so transient labels only pay for the glyphs they draw.
     pub(crate) fn line_ink(
-        &self, layout: &Arc<LineLayout>, scale: f32, grayscale: bool,
+        &self, layout: &Arc<LineLayout>, scale: f32, grayscale: bool, defer_first: bool,
     ) -> Option<LineInk> {
         let id = Arc::as_ptr(layout) as usize;
         let key = (self.font_generation(), scale.to_bits(), grayscale);
@@ -921,7 +921,7 @@ impl WindowTextSystem {
                 cache.insert(id, LineOverhang {
                     layout: Arc::downgrade(layout), key, measured: false, ink: None,
                 });
-                return None;
+                if defer_first { return None; }
             }
         }
         let ink = Self::measure_ink(layout, scale, grayscale, |params| self.raster_bounds(params).ok());

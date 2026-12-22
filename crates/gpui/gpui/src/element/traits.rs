@@ -87,6 +87,12 @@ pub trait IntoElement: Sized {
     /// Convert self into a type that implements [`Element`].
     fn into_element(self) -> Self::Element;
 
+    /// Extend a Div while the iterator's element type is still available.
+    #[doc(hidden)]
+    fn extend_div(div: &mut crate::Div, children: impl Iterator<Item = Self>) {
+        crate::ParentElement::extend(div, children.map(Self::into_any_element));
+    }
+
     /// Convert self into a dynamically-typed [`AnyElement`].
     #[track_caller]
     fn into_any_element(self) -> AnyElement {

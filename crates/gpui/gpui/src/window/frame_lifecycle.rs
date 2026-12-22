@@ -184,10 +184,14 @@ impl Window {
     }
 
     pub(super) fn mark_view_dirty(&mut self, view_id: EntityId) {
+        // A newly mounted passive row has no input node. Its notification
+        // still belongs to that row and traverses the real column's ancestors.
+        let route = self.active_column.as_ref()
+            .and_then(|column| column.parent_of(view_id)).unwrap_or(view_id);
         let has_view_route = self
             .rendered_frame
             .dispatch_tree
-            .view_path_reversed(view_id)
+            .view_path_reversed(route)
             .next()
             .is_some();
         // A data Entity has no dispatch route of its own. Only a view that
@@ -209,7 +213,7 @@ impl Window {
         for view_id in self
             .rendered_frame
             .dispatch_tree
-            .view_path_reversed(view_id)
+            .view_path_reversed(route)
         {
             if !self.dirty_views.insert(view_id) {
                 break;

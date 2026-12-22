@@ -529,6 +529,189 @@ fn passive_siblings_follow_native_layout_without_rebuilding(cx: &mut TestAppCont
     });
 }
 
+#[gpui::test]
+fn regional_notification_keeps_native_sibling_patch_and_consumes_damage(cx: &mut TestAppContext) {
+    use crate::prelude::*;
+    struct Row(usize, Counter);
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            record(&self.1, |work| work.rebuilt += 1);
+            crate::div().w(px(120.)).h(px(10.)).flex_none()
+                .bg(if self.0 % 2 == 0 { crate::red() } else { crate::blue() })
+                .child(format!("{:03}", self.0))
+        }
+    }
+    struct Rows(Vec<Entity<Row>>, Rc<Cell<usize>>);
+    impl Render for Rows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.1.set(self.1.get() + 1);
+            crate::div().flex().flex_col().children(self.0.iter().cloned())
+        }
+    }
+    let counters = [Counter::default()];
+    let builds = Rc::new(Cell::new(0));
+    let (root, visual) = cx.add_window_view(|_, cx| {
+        Rows((0..128).map(|i| cx.new(|_| Row(i, counters[0].clone()))).collect(), builds.clone())
+    });
+    visual.simulate_resize(size(px(380.), px(194.)));
+    visual.update(|window, cx| {
+        window.text_system = Rc::new(WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(OracleTextSystem)))));
+        window.refresh();
+        let (mut previous, _) = draw_grid(window, cx, &counters);
+        let owned = root.read(cx).0[0].clone();
+        let hint = Bounds::new(point(px(290.), px(130.)), size(px(9.), px(8.)));
+        for step in 0..4 {
+            let index = window.rendered_frame.unique_view_position(owned.entity_id()).unwrap();
+            let owned_bounds = window.rendered_frame.view_retention_records[index].record
+                .as_ref().unwrap().bounds;
+            owned.update(cx, |row, _| row.0 += 1);
+            window.needs_present.set(false);
+            window.notify_interactive_region(owned.entity_id(), owned_bounds, cx);
+            window.notify_interactive_region(owned.entity_id(), hint, cx);
+            let before = builds.get();
+            if step == 3 {
+                window.animation_dirty_region.push(hint.scale(window.scale_factor));
+                assert!(window.animation_dirty_region.blocks_view_patch());
+            }
+            let (scene, work) = draw_grid(window, cx, &counters);
+            assert_eq!(work.rebuilt, 1, "only the named owner may be rebuilt");
+            if step == 3 {
+                // The ordinary splice is also allowed to retain the root's
+                // render callback. Its root traversal metric is distinct
+                // from the transaction that publishes a patch in place.
+                assert_ne!(window.last_generation_stats.prepaint_breakdown.root, Duration::ZERO,
+                    "external damage must take the ordinary splice/traversal path");
+            } else {
+                assert_eq!(builds.get(), before, "regional hint must not visit its stable ancestors");
+                assert_eq!(window.last_generation_stats.layout.roots, 0,
+                    "regional hint must not require ancestor traversal on step {step}");
+            }
+            assert_ne!(scene, previous);
+            assert!(window.render_dirty_region.rects().iter()
+                .any(|rect| rect.bounds.contains(&hint.center().scale(window.scale_factor))));
+            assert!(window.animation_dirty_region.is_empty());
+            previous = scene;
+        }
+        let retained = window.rendered_frame.published_paint();
+        window.refresh();
+        window.force_full_redraw.set(true);
+        let (full, work) = draw_grid(window, cx, &counters);
+        assert_eq!(work.rebuilt, 128);
+        assert_eq!(previous, full);
+        let reference = window.rendered_frame.scene();
+        assert!(retained.scene.quads.iter().eq(reference.quads.iter()));
+        assert!(retained.scene.monochrome_sprites.iter().eq(reference.monochrome_sprites.iter()));
+    });
+}
+
+#[gpui::test]
+fn damage_hint_is_not_authority_to_skip_owner_children(cx: &mut TestAppContext) {
+    use crate::prelude::*;
+    struct Unsplit(bool);
+    impl Render for Unsplit {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            crate::div().flex()
+                .child(crate::div().w(px(80.)).h(px(40.))
+                    .bg(if self.0 { crate::red() } else { crate::blue() }))
+                .child(crate::div().w(px(80.)).h(px(40.)).bg(crate::white()))
+        }
+    }
+    let (root, visual) = cx.add_window_view(|_, _| Unsplit(false));
+    visual.update(|window, cx| {
+        window.refresh();
+        let (old, _) = draw_grid(window, cx, &[]);
+        root.update(cx, |root, _| root.0 = true);
+        // Damage points at the unchanged right child, but the owner changed
+        // the left. Skipping by rectangle would leave the old blue Scene.
+        let hint = Bounds::new(point(px(126.), px(4.)), size(px(8.), px(8.)));
+        window.notify_interactive_region(root.entity_id(), hint, cx);
+        let (next, _) = draw_grid(window, cx, &[]);
+        assert_ne!(old, next);
+        window.refresh();
+        window.force_full_redraw.set(true);
+        assert_eq!(next, draw_grid(window, cx, &[]).0);
+    });
+}
+
+#[gpui::test]
+fn clipped_column_tracks_membership_wrapping_and_dirty_owners(cx: &mut TestAppContext) {
+    use crate::prelude::*;
+
+    struct Row(usize, Pixels, Counter, Option<Entity<usize>>);
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            record(&self.2, |work| work.rebuilt += 1);
+            let value = self.3.as_ref().map_or(self.0, |v| *v.read(cx));
+            crate::div().flex_none().flex().items_center().h(self.1)
+                .bg(if value % 2 == 0 { crate::blue() } else { crate::white() })
+                .child(crate::div().w(px(48.)).child(format!("{value:03}")))
+                .child(crate::div().flex_1().min_w_0().child("a long line of words that wraps"))
+        }
+    }
+    struct Rows(Vec<Entity<Row>>, f32);
+    impl Render for Rows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            crate::div().flex().flex_col().w(crate::relative(self.1)).children(self.0.iter().cloned())
+        }
+    }
+    struct Root(Entity<Rows>);
+    impl Render for Root {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            crate::div().size_full().overflow_hidden().child(self.0.clone())
+        }
+    }
+    let counters = [Counter::default()];
+    let row = |i| Row(i, px(18.), counters[0].clone(), None);
+    let (root, visual) = cx.add_window_view(|_, cx| {
+        Root(cx.new(|cx| Rows((0..96).map(|i| cx.new(|_| row(i))).collect(), 1.)))
+    });
+    // This oracle exercises the native clipped-column path, which is only certified at 1x.
+    visual.simulate_scale_factor_change(1.);
+    visual.simulate_resize(size(px(380.), px(194.)));
+    visual.update(|window, cx| {
+        window.text_system = Rc::new(WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(OracleTextSystem)))));
+        window.refresh();
+        let (mut previous, _) = draw_grid(window, cx, &counters);
+        let rows = root.read(cx).0.clone();
+        let first = rows.read(cx).0[0].clone();
+        let value = cx.new(|_| 130usize);
+        let added = cx.new(|_| Row(99, px(24.), counters[0].clone(), Some(value.clone())));
+        for (step, expected) in [0, 1, 1, 1, 1, 0, 1, 0, 0].into_iter().enumerate() {
+            let old = window.rendered_frame.published_paint();
+            match step {
+                0 => rows.update(cx, |rows, cx| { rows.0.remove(0); rows.1 = 0.28; cx.notify(); }),
+                1 => {
+                    first.update(cx, |r, _| { r.0 = 125; r.1 = px(35.); });
+                    rows.update(cx, |rows, cx| { rows.0.insert(2, first.clone()); cx.notify(); });
+                }
+                2 => rows.update(cx, |rows, cx| { rows.0[1] = added.clone(); cx.notify(); }),
+                3 => added.update(cx, |r, cx| { r.1 = px(25.); cx.notify(); }),
+                4 => value.update(cx, |v, cx| { *v += 1; cx.notify(); }),
+                5 => rows.update(cx, |rows, cx| { rows.0.swap(0, 90); cx.notify(); }),
+                6 => first.update(cx, |r, cx| { r.1 = px(18.); cx.notify(); }),
+                7 => rows.update(cx, |rows, cx| { rows.1 = 0.96; cx.notify(); }),
+                _ => rows.update(cx, |rows, cx| { rows.0.rotate_left(1); rows.1 = 0.28; cx.notify(); }),
+            }
+            let (ops, work) = draw_grid(window, cx, &counters);
+            assert_eq!(visual_operations(&old.scene), previous);
+            assert_eq!(work.rebuilt, expected, "step {step}");
+            assert!(window.active_column.is_some(), "full traversal on step {step}");
+            assert_ne!(ops, previous, "no visible change on step {step}");
+            previous = ops;
+        }
+        let retained = window.rendered_frame.published_paint();
+        window.refresh();
+        window.force_full_redraw.set(true);
+        let (full, forced) = draw_grid(window, cx, &counters);
+        assert_eq!(forced.rebuilt, 96);
+        assert_eq!(previous, full);
+        let reference = window.rendered_frame.scene();
+        assert!(retained.scene.quads.iter().eq(reference.quads.iter()));
+        assert!(retained.scene.monochrome_sprites.iter().eq(reference.monochrome_sprites.iter()));
+        assert_eq!(retained.scene.prepared_batches.as_slice(), reference.prepared_batches.as_slice());
+    });
+}
+
 struct SiblingInteraction {
     serial: usize,
     focus: FocusHandle,

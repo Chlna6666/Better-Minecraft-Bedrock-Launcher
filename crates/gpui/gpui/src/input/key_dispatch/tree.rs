@@ -27,10 +27,7 @@ pub(crate) struct DispatchTree {
     nodes: NodeStore,
     // Dense topology is independent of immutable listener/context payload.
     parents: ParentStore,
-    // The sparse route stream owns occurrence runs in dispatch order.
-    // The two authoritative maps use stable logical identities, never
-    // ranks. No route is re-registered solely because its rank shifts.
-    route_nodes: RouteOrder,
+    // Native identities in these authoritative maps never embed ranks.
     focusable_node_ids: FxHashMap<FocusId, OccurrenceId>,
     view_node_ids: FxHashMap<EntityId, OccurrenceId>,
     // The normal unique-route case can undo a suffix without rebuilding
@@ -55,11 +52,22 @@ pub(crate) struct DispatchNode {
 // One reference per bounded page, never per node. Rc is intentional: event
 // callbacks are UI-thread-owned and must not acquire atomic references.
 const NODE_PAGE_LEN: usize = 128;
+const _: () = assert!(NODE_PAGE_LEN <= u128::BITS as usize);
 const NO_PARENT: u32 = u32::MAX;
+
+fn low_route_bits(len: usize) -> u128 {
+    u128::MAX.checked_shr(u128::BITS - len as u32).unwrap_or(0)
+}
+
+#[derive(Clone)]
+struct NodePage {
+    nodes: Vec<DispatchNode>,
+    routed: u128,
+}
 
 #[derive(Clone)]
 struct NodeSpan {
-    owner: Rc<Vec<DispatchNode>>,
+    owner: Rc<NodePage>,
     start: usize,
     len: usize,
     first: OccurrenceId,
@@ -79,7 +87,7 @@ impl NodeSpan {
     fn records(&self, base: usize, range: Range<usize>) -> &[DispatchNode] {
         let start = self.start + range.start.max(base) - base;
         let end = self.start + range.end.min(base+self.len) - base;
-        &self.owner[start..end]
+        &self.owner.nodes[start..end]
     }
 }
 
@@ -87,6 +95,7 @@ impl NodeSpan {
 struct NodeStore {
     spans: OccurrenceDirectory<NodeSpan>,
     pending: Vec<DispatchNode>,
+    pending_routed: u128,
     pending_first: Option<OccurrenceId>,
     writer: OccurrenceWriter,
     len: usize,
@@ -111,18 +120,19 @@ impl NodeStore {
         self.spans.resolve(id)
     }
 
-    fn push(&mut self, node: DispatchNode) {
+    fn push(&mut self) {
         self.pack_sparse_tail();
-        self.push_pending(node);
+        self.push_pending(DispatchNode::default(), false);
     }
 
     #[inline]
-    fn push_pending(&mut self, node: DispatchNode) {
+    fn push_pending(&mut self, node: DispatchNode, routed: bool) {
         let id = self.writer.reserve(1);
         if self.pending_first.is_some_and(|first| first.advance(self.pending.len()) != id) {
             self.seal_pending();
         }
         if self.pending.is_empty() { self.pending_first = Some(id); }
+        if routed { self.pending_routed |= 1_u128 << self.pending.len(); }
         self.pending.push(node);
         self.len += 1;
         if self.pending.len() == NODE_PAGE_LEN { self.seal_pending(); }
@@ -131,10 +141,11 @@ impl NodeStore {
     fn pack_sparse_tail(&mut self) {
         if !self.pending.is_empty() { return; }
         let Some(last) = self.spans.last() else { return; };
-        if last.len * 4 >= last.owner.len() || !self.writer.can_append(last.first.advance(last.len), 1) { return; }
+        if last.len * 4 >= last.owner.nodes.len() || !self.writer.can_append(last.first.advance(last.len), 1) { return; }
         let last = self.spans.pop_last().unwrap();
         self.pending_first = Some(last.first);
-        self.pending.extend_from_slice(&last.owner[last.start..last.start+last.len]);
+        self.pending_routed = (last.owner.routed >> last.start) & low_route_bits(last.len);
+        self.pending.extend_from_slice(&last.owner.nodes[last.start..last.start+last.len]);
     }
 
     fn freeze(&mut self) {
@@ -146,7 +157,9 @@ impl NodeStore {
         if self.pending.is_empty() { return; }
         let nodes = std::mem::take(&mut self.pending);
         let len = nodes.len();
-        self.spans.push(NodeSpan { owner: Rc::new(nodes), start: 0, len,
+        // The writer's mask already follows node moves and route edits.
+        let routed = std::mem::take(&mut self.pending_routed);
+        self.spans.push(NodeSpan { owner: Rc::new(NodePage { nodes, routed }), start: 0, len,
             first: self.pending_first.take().expect("pending dispatch identity") });
     }
 
@@ -182,8 +195,10 @@ impl NodeStore {
                 continue;
             }
             self.pack_sparse_tail();
-            if !self.pending.is_empty() && len * 4 < span.owner.len() {
-                for node in &span.owner[start..start+len] { self.push_pending(node.clone()); }
+            if !self.pending.is_empty() && len * 4 < span.owner.nodes.len() {
+                for (offset, node) in span.owner.nodes[start..start+len].iter().enumerate() {
+                    self.push_pending(node.clone(), (span.owner.routed & (1_u128 << (start + offset))) != 0);
+                }
                 continue;
             }
             self.seal_pending();
@@ -191,8 +206,9 @@ impl NodeStore {
             self.spans.push(NodeSpan { owner: span.owner.clone(), start, len, first: self.writer.reserve(len) });
         }
         let pending_start = source.len - source.pending.len();
-        for node in &source.pending[range.start.saturating_sub(pending_start)..range.end.saturating_sub(pending_start)] {
-            self.push(node.clone());
+        for i in range.start.saturating_sub(pending_start)..range.end.saturating_sub(pending_start) {
+            self.pack_sparse_tail();
+            self.push_pending(source.pending[i].clone(), (source.pending_routed & (1_u128 << i)) != 0);
         }
     }
 
@@ -207,16 +223,68 @@ impl NodeStore {
         let pending_start = self.spans.weight();
         if index >= pending_start { return self.pending.get(index - pending_start); }
         let (span, offset) = self.spans.locate(index)?;
-        span.owner.get(span.start + offset)
+        span.owner.nodes.get(span.start + offset)
     }
 
+    // Route-bearing fields must go through edit_route to keep the page mask exact.
     fn get_mut(&mut self, index: usize) -> &mut DispatchNode {
         assert!(index < self.len);
         let pending_start = self.spans.weight();
         if index >= pending_start { return &mut self.pending[index - pending_start]; }
         let (span, offset) = self.spans.payload_mut(index).expect("dispatch occurrence");
         // Detach just the owning native directory path and one payload page.
-        &mut Rc::make_mut(&mut span.owner)[span.start + offset]
+        &mut Rc::make_mut(&mut span.owner).nodes[span.start + offset]
+    }
+
+    // A copied slice carries its own route membership in its physical
+    // payload page; no second directory or positional rank search is needed.
+    fn routed(&self, range: Range<usize>) -> impl Iterator<Item = (usize, OccurrenceId, &DispatchNode)> {
+        assert!(range.start <= range.end && range.end <= self.len);
+        let sealed = self.spans.weight();
+        // A short replay reads only its actual nodes, not two range cursors.
+        let short = range.len() <= 4;
+        let pages = (!short).then(|| self.spans.range(range.clone()));
+        let direct = if short { range.clone() } else if self.pending_routed == 0 { 0..0 }
+            else { range.start.max(sealed)..range.end };
+        pages.into_iter().flatten().flat_map(move |(base, span)| {
+            let begin = range.start.max(base) - base;
+            let len = range.end.min(base + span.len) - base - begin;
+            let first = span.start + begin;
+            let mut bits = span.owner.routed >> first;
+            std::iter::from_fn(move || {
+                let n = bits.trailing_zeros() as usize;
+                if n >= len { return None; }
+                bits &= bits - 1;
+                Some((base + begin + n, span.first.advance(begin + n), &span.owner.nodes[first + n]))
+            })
+        }).chain(direct.filter_map(move |rank| {
+            if rank < sealed {
+                let (span, i) = self.spans.locate(rank)?;
+                let bit = 1_u128 << (span.start + i);
+                return (span.owner.routed & bit != 0)
+                    .then(|| (rank, span.first.advance(i), &span.owner.nodes[span.start + i]));
+            }
+            let local = rank - sealed;
+            (self.pending_routed & (1_u128 << local) != 0)
+                .then(|| (rank, self.pending_first.unwrap().advance(local), &self.pending[local]))
+        }))
+    }
+
+    fn edit_route<T>(&mut self, rank: usize, edit: impl FnOnce(&mut DispatchNode) -> T) -> (OccurrenceId, T) {
+        let sealed = self.spans.weight();
+        let (i, id, node, mask) = if rank >= sealed {
+            let i = rank - sealed;
+            (i, self.pending_first.unwrap().advance(i), &mut self.pending[i], &mut self.pending_routed)
+        } else {
+            let (span, offset) = self.spans.payload_mut(rank).expect("dispatch occurrence");
+            let i = span.start + offset;
+            let page = Rc::make_mut(&mut span.owner);
+            (i, span.first.advance(offset), &mut page.nodes[i], &mut page.routed)
+        };
+        let result = edit(node);
+        *mask = (*mask & !(1_u128 << i))
+            | (u128::from(node.view_id.is_some() || node.focus_id.is_some()) << i);
+        (id, result)
     }
 
     fn truncate(&mut self, len: usize) {
@@ -225,10 +293,12 @@ impl NodeStore {
         let pending_start = self.spans.weight();
         if len >= pending_start {
             self.pending.truncate(len - pending_start);
+            self.pending_routed &= low_route_bits(self.pending.len());
             if self.pending.is_empty() { self.pending_first = None; }
             else { self.seal_pending(); }
         } else {
             self.pending.clear();
+            self.pending_routed = 0;
             self.pending_first = None;
             self.spans.truncate(len);
         }
@@ -237,13 +307,14 @@ impl NodeStore {
 
     fn clear(&mut self) {
         self.pending.clear();
+        self.pending_routed = 0;
         let pending = &mut self.pending;
         self.spans.clear(|span| {
-            if let Ok(mut nodes) = Rc::try_unwrap(span.owner)
-                && nodes.capacity() > pending.capacity()
+            if let Ok(mut page) = Rc::try_unwrap(span.owner)
+                && page.nodes.capacity() > pending.capacity()
             {
-                nodes.clear();
-                *pending = nodes;
+                page.nodes.clear();
+                *pending = page.nodes;
             }
         });
         self.pending_first = None;
@@ -261,99 +332,6 @@ impl Index<usize> for NodeStore {
     type Output = DispatchNode;
     fn index(&self, index: usize) -> &DispatchNode {
         self.get(index).expect("valid dispatch node")
-    }
-}
-
-/// Sparse, ordered runs of routed native nodes. This replaces the old
-/// absolute rank vector; it is not an additional index of every node.
-#[derive(Clone)]
-struct RouteRun {
-    first: OccurrenceId,
-    len: usize,
-}
-
-impl OccurrencePage for RouteRun {
-    fn len(&self) -> usize { self.len }
-    fn first(&self) -> OccurrenceId { self.first }
-    fn slice(&self, range: Range<usize>) -> Self {
-        Self { first: self.first.advance(range.start), len: range.len() }
-    }
-}
-
-#[derive(Default)]
-struct RouteOrder(OccurrenceDirectory<RouteRun>);
-
-impl RouteOrder {
-    fn len(&self) -> usize { self.0.weight() }
-    fn last_id(&self) -> Option<OccurrenceId> {
-        self.0.last().map(|run| run.first.advance(run.len - 1))
-    }
-    fn capacity(&self) -> usize { self.0.capacity() }
-    fn clear(&mut self) { self.0.clear(|_| {}); }
-
-    fn lower_bound(&self, nodes: &NodeStore, rank: usize) -> usize {
-        let mut lo = 0;
-        let mut hi = self.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let id = self.0.identity_at(mid).expect("live route occurrence");
-            let at = nodes.resolve_identity(id).expect("live routed node");
-            if at < rank { lo = mid + 1; } else { hi = mid; }
-        }
-        lo
-    }
-
-    fn ordered_range(&self, nodes: &NodeStore, range: Range<usize>) -> Range<usize> {
-        self.lower_bound(nodes, range.start)..self.lower_bound(nodes, range.end)
-    }
-
-    // A run certifies consecutive occurrence IDs *and* consecutive
-    // logical node ranks. Fresh writer blocks can resume after adopting
-    // an unrelated retained partition, so ID adjacency alone is not proof.
-    fn append(&mut self, id: OccurrenceId, adjacent_rank: bool) {
-        if adjacent_rank && self.0.last().is_some_and(|run| run.first.advance(run.len) == id) {
-            self.0.extend_last(|run| run.len += 1);
-        } else {
-            self.0.push(RouteRun { first: id, len: 1 });
-        }
-    }
-
-    fn register(&mut self, nodes: &NodeStore, rank: usize, id: OccurrenceId) {
-        let previous = rank.checked_sub(1).and_then(|rank| nodes.identity_at(rank));
-        let last = self.last_id();
-        if rank + 1 == nodes.len()
-            || last.is_none_or(|last| nodes.resolve_identity(last).expect("live route tail") < rank)
-        {
-            self.append(id, last.is_some() && last == previous);
-            return;
-        }
-        // Deferred prepaint may register a route on an earlier node.
-        let at = self.lower_bound(nodes, rank);
-        if self.0.identity_at(at) != Some(id) {
-            self.0.insert(at, RouteRun { first: id, len: 1 });
-        }
-    }
-
-    fn append_retained(&mut self, source: &Self, nodes: &NodeStore, range: Range<usize>) {
-        let ordered = source.ordered_range(nodes, range);
-        self.0.append_slice(&source.0, ordered);
-    }
-
-    fn positions<'a>(&'a self, nodes: &'a NodeStore, range: Range<usize>) -> impl Iterator<Item = usize> + 'a {
-        let ordered = self.ordered_range(nodes, range);
-        self.0.range(ordered.clone()).flat_map(move |(base, run)| {
-            let start = ordered.start.max(base) - base;
-            let end = ordered.end.min(base + run.len) - base;
-            let rank = nodes.resolve_identity(run.first.advance(start)).expect("live routed run");
-            rank..rank + end - start
-        })
-    }
-
-    fn truncate(&mut self, len: usize) { self.0.truncate(len); }
-
-    #[cfg(test)]
-    fn ranks(&self, nodes: &NodeStore) -> Vec<u32> {
-        self.positions(nodes, 0..nodes.len()).map(|rank| rank as u32).collect()
     }
 }
 
@@ -458,7 +436,6 @@ impl DispatchTree {
             view_stack: Vec::new(),
             nodes: NodeStore::default(),
             parents: ParentStore::default(),
-            route_nodes: RouteOrder::default(),
             focusable_node_ids: FxHashMap::default(),
             view_node_ids: FxHashMap::default(),
             focus_routes_may_shadow: false,
@@ -474,7 +451,6 @@ impl DispatchTree {
         self.view_stack.clear();
         self.nodes.clear();
         self.parents.clear();
-        self.route_nodes.clear();
         self.focusable_node_ids.clear();
         self.view_node_ids.clear();
         self.focus_routes_may_shadow = false;
@@ -487,7 +463,6 @@ impl DispatchTree {
             + self.view_stack.capacity()
             + self.nodes.capacity()
             + self.parents.capacity()
-            + self.route_nodes.capacity()
             + self.focusable_node_ids.capacity()
             + self.view_node_ids.capacity()
     }
@@ -548,7 +523,7 @@ impl DispatchTree {
 
         assert!(node_id.0 < NO_PARENT as usize, "dispatch node index overflow");
         self.parents.push(parent);
-        self.nodes.push(DispatchNode::default());
+        self.nodes.push();
         self.node_stack.push(node_id);
         node_id
     }
@@ -598,11 +573,6 @@ impl DispatchTree {
         self.context_stack.push(context);
     }
 
-    fn record_route_node(&mut self, node_id: DispatchNodeId) {
-        let id = self.nodes.identity_at(node_id.0).expect("live dispatch node");
-        self.route_nodes.register(&self.nodes, node_id.0, id);
-    }
-
     fn view_node_id(&self, view: EntityId) -> Option<DispatchNodeId> {
         self.nodes.resolve_identity(*self.view_node_ids.get(&view)?).map(DispatchNodeId)
     }
@@ -613,12 +583,8 @@ impl DispatchTree {
 
     pub fn set_focus_id(&mut self, focus_id: FocusId) {
         let node_id = *self.node_stack.last().unwrap();
-        let node = self.nodes.get_mut(node_id.0);
-        let new_route = node.focus_id.is_none() && node.view_id.is_none();
-        self.focus_routes_may_shadow |= node.focus_id.is_some_and(|old| old != focus_id);
-        node.focus_id = Some(focus_id);
-        if new_route { self.record_route_node(node_id); }
-        let id = self.nodes.identity_at(node_id.0).expect("live focus node");
+        let (id, old) = self.nodes.edit_route(node_id.0, |node| node.focus_id.replace(focus_id));
+        self.focus_routes_may_shadow |= old.is_some_and(|old| old != focus_id);
         self.focus_routes_may_shadow |= self.focusable_node_ids
             .insert(focus_id, id).is_some_and(|old| old != id);
     }
@@ -626,12 +592,8 @@ impl DispatchTree {
     pub fn set_view_id(&mut self, view_id: EntityId) {
         if self.view_stack.last().copied() != Some(view_id) {
             let node_id = *self.node_stack.last().unwrap();
-            let node = self.nodes.get_mut(node_id.0);
-            let new_route = node.focus_id.is_none() && node.view_id.is_none();
-            self.view_routes_may_shadow |= node.view_id.is_some_and(|old| old != view_id);
-            node.view_id = Some(view_id);
-            if new_route { self.record_route_node(node_id); }
-            let id = self.nodes.identity_at(node_id.0).expect("live view node");
+            let (id, old) = self.nodes.edit_route(node_id.0, |node| node.view_id.replace(view_id));
+            self.view_routes_may_shadow |= old.is_some_and(|old| old != view_id);
             self.view_routes_may_shadow |= self.view_node_ids
                 .insert(view_id, id).is_some_and(|old| old != id);
             self.view_stack.push(view_id);
@@ -766,7 +728,6 @@ impl DispatchTree {
                     } else {
                         result.nodes.seal_pending();
                         result.nodes.share_boundary(&self.nodes, range.clone());
-                        result.route_nodes.append_retained(&self.route_nodes, &self.nodes, range.clone());
                         true
                     }
                 }
@@ -802,8 +763,7 @@ impl DispatchTree {
         let mut retired_focus = FxHashSet::default();
         let mut retired_views = FxHashSet::default();
         for range in plan.edited_ranges(false) {
-            for rank in self.route_nodes.positions(&self.nodes, range) {
-                let node = &self.nodes[rank];
+            for (_, _, node) in self.nodes.routed(range) {
                 if let Some(id) = node.focus_id { retired_focus.insert(id); }
                 if let Some(id) = node.view_id { retired_views.insert(id); }
             }
@@ -836,6 +796,10 @@ impl DispatchTree {
         external_parent: impl FnMut(Option<DispatchNodeId>) -> Option<DispatchNodeId>,
     ) -> ReusedSubtree {
         assert!(self.nodes.len() + old_range.len() <= NO_PARENT as usize, "dispatch node index overflow");
+        if old_range.start == old_range.end {
+            assert!(old_range.end <= source.len());
+            return ReusedSubtree { contains_focus: false };
+        }
         self.parents.replay(&source.parents, old_range.clone(), external_parent);
         self.replay_segment_nodes(old_range, source, focus)
     }
@@ -849,16 +813,8 @@ impl DispatchTree {
         let mut contains_focus = false;
         // Ordinary replay generates distinct identities. The payload must
         // be installed before registering the sparse route occurrences.
-        self.nodes.share(&source.nodes, old_range.clone());
-        let mut previous_route = start.checked_sub(1).filter(|&rank| {
-            self.route_nodes.last_id().is_some_and(|last| self.nodes.identity_at(rank) == Some(last))
-        });
-        for old_rank in source.route_nodes.positions(&source.nodes, old_range.clone()) {
-            let rank = start + old_rank - old_range.start;
-            let id = self.nodes.identity_at(rank).expect("replayed route occurrence");
-            let node = &source.nodes[old_rank];
-            self.route_nodes.append(id, previous_route.is_some_and(|previous: usize| previous + 1 == rank));
-            previous_route = Some(rank);
+        self.nodes.share(&source.nodes, old_range);
+        for (_, id, node) in self.nodes.routed(start..self.nodes.len()) {
             if let Some(focus_id) = node.focus_id {
                 self.focus_routes_may_shadow |= self.focusable_node_ids
                     .insert(focus_id, id).is_some_and(|old| old != id);
@@ -887,11 +843,9 @@ impl DispatchTree {
         while self.active_node_id().is_some_and(|node| node.0 >= index) {
             self.pop_node();
         }
-        let first_removed = self.route_nodes.lower_bound(&self.nodes, index);
         let mut restore_focus = false;
         let mut restore_views = false;
-        for rank in self.route_nodes.positions(&self.nodes, index..self.nodes.len()) {
-            let node = &self.nodes[rank];
+        for (_, _, node) in self.nodes.routed(index..self.nodes.len()) {
             if let Some(focus) = node.focus_id {
                 if self.focus_routes_may_shadow {
                     restore_focus = true;
@@ -907,7 +861,6 @@ impl DispatchTree {
                 }
             }
         }
-        self.route_nodes.truncate(first_removed);
         self.nodes.truncate(index);
         self.parents.truncate(index);
 
@@ -922,9 +875,7 @@ impl DispatchTree {
             self.view_routes_may_shadow = false;
         }
         if restore_focus || restore_views {
-            for rank in self.route_nodes.positions(&self.nodes, 0..self.nodes.len()) {
-                let node = &self.nodes[rank];
-                let node_id = self.nodes.identity_at(rank).expect("retained route occurrence");
+            for (_, node_id, node) in self.nodes.routed(0..self.nodes.len()) {
                 if restore_focus && let Some(id) = node.focus_id {
                     self.focus_routes_may_shadow |= self.focusable_node_ids.insert(id, node_id).is_some();
                 }
@@ -1274,14 +1225,14 @@ mod node_page_tests {
     #[test]
     fn retained_payload_pages_share_and_detach_without_editing_source() {
         let mut source = NodeStore::default();
-        for _ in 0..NODE_PAGE_LEN * 2 + 3 { source.push(DispatchNode::default()); }
+        for _ in 0..NODE_PAGE_LEN * 2 + 3 { source.push(); }
         source.freeze();
         let mut target = NodeStore::default();
-        target.push(DispatchNode::default());
+        target.push();
         target.share(&source, 0..NODE_PAGE_LEN * 2);
         assert!(std::ptr::eq(&source[0], &target[1]));
         assert!(std::ptr::eq(&source[NODE_PAGE_LEN], &target[NODE_PAGE_LEN + 1]));
-        target.get_mut(1).view_id = Some(EntityId::from(7_u64));
+        target.edit_route(1, |node| node.view_id = Some(EntityId::from(7_u64)));
         assert!(source[0].view_id.is_none());
         assert_eq!(target[1].view_id, Some(EntityId::from(7_u64)));
         assert!(std::ptr::eq(&source[NODE_PAGE_LEN], &target[NODE_PAGE_LEN + 1]));
@@ -1312,7 +1263,7 @@ mod node_page_tests {
     #[test]
     fn boundary_node_payloads_preserve_native_identity_and_normal_replay_does_not() {
         let mut old = NodeStore::default();
-        for _ in 0..NODE_PAGE_LEN * 4 { old.push(DispatchNode::default()); }
+        for _ in 0..NODE_PAGE_LEN * 4 { old.push(); }
         old.freeze();
         let saved = OccurrenceSpan::capture(old.len(), NODE_PAGE_LEN*2..NODE_PAGE_LEN*2+2,
             |index| old.identity_at(index)).unwrap();
@@ -1329,17 +1280,17 @@ mod node_page_tests {
         whole.share_boundary(&old, 0..old.len());
         assert!(whole.spans.shared_root(&old.spans));
         let end = next.len();
-        next.push(DispatchNode::default());
+        next.push();
         let removed = next.identity_at(end).unwrap();
         next.truncate(end);
-        next.push(DispatchNode::default());
+        next.push();
         assert_ne!(next.identity_at(end), Some(removed));
     }
 
     #[test]
     fn single_node_replays_share_contiguous_page() {
         let mut source = NodeStore::default();
-        for _ in 0..NODE_PAGE_LEN { source.push(DispatchNode::default()); }
+        for _ in 0..NODE_PAGE_LEN { source.push(); }
         source.freeze();
         let mut target = NodeStore::default();
         for index in 0..NODE_PAGE_LEN { target.share(&source, index..index+1); }
@@ -1352,7 +1303,7 @@ mod node_page_tests {
     #[test]
     fn sparse_fragments_do_not_pin_large_payload_pages() {
         let mut source = NodeStore::default();
-        for _ in 0..NODE_PAGE_LEN * 2 { source.push(DispatchNode::default()); }
+        for _ in 0..NODE_PAGE_LEN * 2 { source.push(); }
         let mut target = NodeStore::default();
         target.share(&source, 0..1);
         target.share(&source, NODE_PAGE_LEN..NODE_PAGE_LEN + 1);
@@ -1365,6 +1316,49 @@ mod node_page_tests {
 #[cfg(test)]
 mod sparse_route_tests {
     use super::*;
+
+    fn route_ranks(tree: &DispatchTree) -> Vec<u32> {
+        tree.nodes.routed(0..tree.len()).map(|(rank, _, _)| rank as u32).collect()
+    }
+
+    #[test]
+    fn routed_page_bits_follow_slices_fresh_ids_and_deferred_edits() {
+        let mut nodes = NodeStore::default();
+        for _ in 0..NODE_PAGE_LEN * 2 + 5 { nodes.push(); }
+        for rank in [0, 64, 127, 129, 199, 256, 260] {
+            nodes.edit_route(rank, |node| node.view_id = Some(EntityId::from((rank + 1) as u64)));
+        }
+        let test = |nodes: &NodeStore, range: Range<usize>| {
+            let expected: Vec<_> = range.clone().filter(|&rank| nodes[rank].view_id.is_some()).collect();
+            let actual: Vec<_> = nodes.routed(range).map(|(rank, id, _)| {
+                assert_eq!(nodes.identity_at(rank), Some(id));
+                rank
+            }).collect();
+            assert_eq!(actual, expected);
+        };
+        for start in 0..=nodes.len() {
+            test(&nodes, start..(start + 7).min(nodes.len()));
+        }
+        let mut pending = NodeStore::default();
+        pending.share(&nodes, 255..nodes.len());
+        test(&pending, 0..pending.len());
+        pending.truncate(4);
+        pending.push();
+        test(&pending, 0..pending.len());
+        pending.clear();
+        pending.push();
+        test(&pending, 0..pending.len());
+        nodes.freeze();
+        test(&nodes, 0..nodes.len());
+        let mut moved = NodeStore::default();
+        moved.share(&nodes, 58..nodes.len());
+        test(&moved, 0..moved.len());
+        moved.edit_route(3, |node| node.view_id = Some(EntityId::from(1000_u64)));
+        assert!(nodes[61].view_id.is_none());
+        test(&moved, 0..moved.len());
+        moved.truncate(128);
+        test(&moved, 0..moved.len());
+    }
 
     #[test]
     fn replay_relocates_sparse_routes_and_truncate_restores_shadowed_ids() {
@@ -1383,15 +1377,15 @@ mod sparse_route_tests {
         source.set_view_id(owner);
         source.pop_node();
         source.freeze();
-        assert_eq!(source.route_nodes.ranks(&source.nodes), vec![0, last.0 as u32]);
+        assert_eq!(route_ranks(&source), vec![0, last.0 as u32]);
         let mut target = DispatchTree::new(keymap, actions);
         target.push_node();
         target.replay_segment(0..source.len(), &source, None, |_| Some(DispatchNodeId(0)));
-        assert_eq!(target.route_nodes.ranks(&target.nodes), vec![1, last.0 as u32 + 1]);
+        assert_eq!(route_ranks(&target), vec![1, last.0 as u32 + 1]);
         assert_eq!(target.view_node_id(owner), Some(DispatchNodeId(last.0 + 1)));
         target.truncate(last.0 + 1);
         assert_eq!(target.view_node_id(owner), Some(DispatchNodeId(1)));
-        assert_eq!(target.route_nodes.ranks(&target.nodes), vec![1]);
+        assert_eq!(route_ranks(&target), vec![1]);
     }
 
     #[test]
@@ -1407,7 +1401,7 @@ mod sparse_route_tests {
         tree.truncate(1022);
         assert!(!tree.view_routes_may_shadow);
         assert_eq!(tree.view_node_ids.len(), 1022);
-        assert_eq!(tree.route_nodes.len(), 1022);
+        assert_eq!(tree.nodes.routed(0..tree.len()).count(), 1022);
         for id in 1..=1022_u64 {
             assert_eq!(tree.view_node_id(EntityId::from(id)), Some(DispatchNodeId(id as usize - 1)));
         }
@@ -1489,7 +1483,7 @@ mod sparse_route_tests {
         assert_eq!(old.view_node_ids[&owner], original);
         assert_eq!(old.view_node_id(owner), Some(DispatchNodeId(4001)));
         assert_eq!(old.view_node_ids.len(), 4097);
-        assert_eq!(old.route_nodes.len(), 4097);
+        assert_eq!(old.nodes.routed(0..old.len()).count(), 4097);
         // Hash-table capacity may reflect tombstones even when the
         // original allocation survives; no capacity equality assumption.
         assert!(!old.has_view_route(EntityId::from(3_u64)));
@@ -1503,7 +1497,7 @@ mod sparse_route_tests {
         drop(candidate.adopt(&mut old));
         assert_eq!(old.view_node_id(owner), Some(DispatchNodeId(3996)));
         assert_eq!(old.view_node_ids[&owner], original);
-        assert_eq!(old.route_nodes.ranks(&old.nodes), (1..old.len() as u32).collect::<Vec<_>>());
+        assert_eq!(route_ranks(&old), (1..old.len() as u32).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1572,11 +1566,11 @@ mod sparse_route_tests {
         let plan = RecordSplicePlan::new(5, 2, &[(1..1, 0..1), (4..4, 1..2)]).unwrap();
         let prepared = old.prepare_spliced_forests(&fresh, &plan, &[(None, DispatchNodeId(0))]).unwrap();
         drop(prepared.adopt(&mut old));
-        assert_eq!(old.route_nodes.ranks(&old.nodes), vec![1, 5]);
+        assert_eq!(route_ranks(&old), vec![1, 5]);
         assert_eq!(old.view_node_id(EntityId::from(10_u64)), Some(DispatchNodeId(1)));
         assert_eq!(old.view_node_id(EntityId::from(11_u64)), Some(DispatchNodeId(5)));
         old.truncate(5);
-        assert_eq!(old.route_nodes.ranks(&old.nodes), vec![1]);
+        assert_eq!(route_ranks(&old), vec![1]);
         assert!(!old.has_view_route(EntityId::from(11_u64)));
     }
 
@@ -1637,6 +1631,6 @@ mod sparse_route_tests {
         tree.set_active_node(first);
         tree.set_view_id(EntityId::from(7_u64));
         tree.set_active_node(root);
-        assert_eq!(tree.route_nodes.ranks(&tree.nodes), vec![1, 2]);
+        assert_eq!(route_ranks(&tree), vec![1, 2]);
     }
 }
