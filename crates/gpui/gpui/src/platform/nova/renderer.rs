@@ -674,6 +674,10 @@ impl NovaRenderer {
                 force_full_drawable_damage(packet, self.active_size);
                 self.observe_presentation_packet(packet);
             }
+            // Root Color uses the same packed descriptor stream, but has no
+            // Filter target. A queued real filter cancels expiry before Present.
+            let uses_filter_targets = !self.frame_upload.backdrop_blur_configs().is_empty();
+            self.filters.cancel_idle_release_if_used(uses_filter_targets);
             if !self.frame_submission_is_ready(&packet.paint)? {
                 return Ok(false);
             }
@@ -691,7 +695,17 @@ impl NovaRenderer {
                 self.ensure_backdrop_blur_targets()?;
             }
             let _phase = gpu_owner::phases::enter(gpu_owner::phases::Phase::DrawPresent);
-            self.draw_present(upload, packet, original.as_deref(), backdrop_blur_quality, presentation_timing)
+            let result = self.draw_present(upload, packet, original.as_deref(), backdrop_blur_quality, presentation_timing);
+            if result.as_ref().is_ok_and(|submitted| *submitted) && self.filters.targets.is_some()
+                && !uses_filter_targets
+            {
+                let now = Instant::now();
+                // Busy windows can reach the grace deadline between owner
+                // wakes. Reclaim here too, without waiting for a quiet queue.
+                self.filters.note_submitted_without_filters(now);
+                self.release_inactive_filter_targets(now);
+            }
+            result
         })();
         if let Some(original) = original {
             packet.paint = original;
@@ -889,7 +903,8 @@ impl NovaRenderer {
 
     fn ensure_backdrop_blur_targets(&mut self) -> Result<()> {
         self.ensure_root_color()?;
-        if self.frame_upload.backdrop_blur_configs().is_empty() && self.filters.targets.is_none() {
+        if self.frame_upload.backdrop_blur_configs().is_empty() {
+            // Root-only composition must not rebind or replace an idle Filter chain.
             return Ok(());
         }
         if self.filters.targets.as_ref().is_some_and(|targets| {
@@ -1611,7 +1626,26 @@ impl NovaRenderer {
         }
     }
 
+    /// Owner-only maintenance deadline; hidden or idle windows don't need a UI
+    /// frame or an animation tick to release an unused full-size filter chain.
+    pub(crate) fn inactive_filter_deadline(&self) -> Option<Instant> {
+        self.filters.inactive_release_deadline()
+    }
+
+    pub(crate) fn release_inactive_filter_targets(&mut self, now: Instant) -> bool {
+        if !self.inactive_filter_deadline().is_some_and(|deadline| deadline <= now) {
+            return false;
+        }
+        // Encoded CPU commands can still hold the old bind-group IDs. Native
+        // readers retain the old physical generation until exact fence completion.
+        self.invalidate_command_cache();
+        self.destroy_backdrop_blur_targets();
+        self.sample_memory(true, None);
+        true
+    }
+
     fn destroy_backdrop_blur_targets(&mut self) {
+        self.filters.clear_idle_release();
         self.invalidate_backdrop_blur_cache();
         if let Some(targets) = self.filters.targets.take() {
             // Reuse the same exact-submission retirement protocol for memory

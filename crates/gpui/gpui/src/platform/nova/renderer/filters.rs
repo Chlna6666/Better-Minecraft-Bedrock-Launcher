@@ -33,6 +33,8 @@ pub(super) struct FilterRegistry {
     pub(super) element_blur_inputs: Vec<RetainedFilterSource>,
     next_content_version: u64,
     valid: bool,
+    /// Delay physical eviction across quick close/reopen transitions.
+    idle_release_at: Option<Instant>,
 }
 
 impl FilterRegistry {
@@ -47,7 +49,28 @@ impl FilterRegistry {
             quality: None,
             element_blur_inputs: Vec::new(),
             next_content_version: 0,
+            idle_release_at: None,
         }
+    }
+
+    pub(super) fn cancel_idle_release_if_used(&mut self, used: bool) {
+        if used {
+            self.clear_idle_release();
+        }
+    }
+
+    pub(super) fn clear_idle_release(&mut self) {
+        self.idle_release_at = None;
+    }
+
+    pub(super) fn note_submitted_without_filters(&mut self, now: Instant) {
+        // One deadline per idle period; ordinary new frames cannot postpone it.
+        self.idle_release_at.get_or_insert(now + std::time::Duration::from_secs(2));
+    }
+
+    pub(super) fn inactive_release_deadline(&self) -> Option<Instant> {
+        self.targets.as_ref()?;
+        self.idle_release_at
     }
 
     pub(super) fn refresh_required(&self, quality: BackdropBlurQuality) -> bool {
@@ -527,6 +550,22 @@ impl FilterRegistry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inactive_filter_grace_does_not_slide_and_active_use_cancels() {
+        let now = std::time::Instant::now();
+        let delay = std::time::Duration::from_secs(2);
+        let mut filters = super::FilterRegistry::new(None);
+        filters.note_submitted_without_filters(now);
+        assert_eq!(filters.idle_release_at, Some(now + delay));
+        filters.note_submitted_without_filters(now + std::time::Duration::from_secs(1));
+        assert_eq!(filters.idle_release_at, Some(now + delay));
+        filters.cancel_idle_release_if_used(true);
+        assert_eq!(filters.idle_release_at, None);
+        filters.note_submitted_without_filters(now + delay);
+        assert_eq!(filters.idle_release_at, Some(now + delay * 2));
+        assert_eq!(filters.inactive_release_deadline(), None, "no native chain is owned");
+    }
+
     use super::*;
 
     fn completed_version(filters: &FilterRegistry, index: u32) -> Option<TextureContentVersion> {

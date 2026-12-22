@@ -148,23 +148,25 @@ fn append_blur_bindings<'a>(
         ));
     }
     for variant in &mut targets.variants {
-        let source_view = variant
-            .levels
-            .last()
-            .expect("every blur variant owns at least one target")
-            .texture_view;
+        if let Some(source) = variant.direct_source_bind_groups.get_mut(slot) {
+            bindings.push((
+                source,
+                layouts.0,
+                backdrop_blur_pass_resource_bindings(buffers, variant.output.texture_view, sampler),
+            ));
+        }
         bindings.push((
             &mut variant.target_bind_groups[slot],
             layouts.1,
-            backdrop_blur_resource_bindings(buffers, source_view, sampler),
+            backdrop_blur_resource_bindings(buffers, variant.output.texture_view, sampler),
         ));
-        for level in &mut variant.levels {
-            bindings.push((
-                &mut level.pass_bind_groups[slot],
-                layouts.0,
-                backdrop_blur_pass_resource_bindings(buffers, level.texture_view, sampler),
-            ));
-        }
+    }
+    for ping in &mut targets.horizontal {
+        bindings.push((
+            &mut ping.pass_bind_groups[slot],
+            layouts.0,
+            backdrop_blur_pass_resource_bindings(buffers, ping.target.texture_view, sampler),
+        ));
     }
 }
 

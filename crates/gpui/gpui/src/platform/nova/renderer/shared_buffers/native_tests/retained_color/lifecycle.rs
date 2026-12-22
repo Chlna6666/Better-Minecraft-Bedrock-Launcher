@@ -84,14 +84,17 @@ pub(super) fn verify(
         assert!(local == full, "reopened popup must match a complete redraw");
     }
     verify_root_reactivation(renderer, open, target);
-    verify_root_without_filters(renderer, target);
+    verify_root_without_filters(renderer, open, target);
 }
 
-fn verify_root_without_filters(renderer: &mut NovaRenderer, target: (TextureId, TextureViewId)) {
-    renderer
-        .wait_pending_submissions()
-        .expect("retire Filter readers");
-    renderer.destroy_backdrop_blur_targets();
+fn verify_root_without_filters(
+    renderer: &mut NovaRenderer,
+    open: &Arc<crate::window::Paint>,
+    target: (TextureId, TextureViewId),
+) {
+    let popup = [popup_sample(0.8, PopupPlacement::Sibling)];
+    let blurred_before = pixels(renderer, open, target, 0.8, popup, true);
+    assert!(renderer.filters.targets.is_some());
     let viewport = bounds(
         0.,
         0.,
@@ -114,10 +117,16 @@ fn verify_root_without_filters(renderer: &mut NovaRenderer, target: (TextureId, 
     let expected = pixels(renderer, &scene, target, 0.8, [sample(0.8)], true);
     assert!(renderer.frame_upload.root_color.is_some());
     assert!(renderer.frame_upload.backdrop_blur_configs().is_empty());
-    assert!(
-        renderer.filters.targets.is_none(),
-        "Root-only needs no Filter target chain"
-    );
+    let deadline = renderer.inactive_filter_deadline().expect("filter-free present arms expiry");
+    assert!(!renderer.release_inactive_filter_targets(deadline - std::time::Duration::from_millis(1)));
+    assert!(renderer.filters.targets.is_some(), "brief transitions keep a warm chain");
+    let root = renderer.root_color.identity();
+    let root_version = renderer.root_color.content_version();
+    assert!(renderer.release_inactive_filter_targets(deadline));
+    assert!(renderer.filters.targets.is_none(), "a long-idle chain must release");
+    assert_eq!(root, renderer.root_color.identity());
+    assert_eq!(root_version, renderer.root_color.content_version());
+    renderer.wait_pending_submissions().expect("retire filter readers");
     let version = renderer
         .root_color
         .content_version()
@@ -142,6 +151,8 @@ fn verify_root_without_filters(renderer: &mut NovaRenderer, target: (TextureId, 
         local, complete,
         "Root-owned samples must repair animation damage without Filters"
     );
+    let reopened = pixels(renderer, open, target, 0.8, popup, true);
+    assert!(reopened == blurred_before, "reopening after expiry must rebuild identical pixels");
     eprintln!(
         "root-only gate backend={} filter_targets=0 unchanged_source_pixels=0 native_present=full pixels_equal=true",
         renderer.backend_info.label()

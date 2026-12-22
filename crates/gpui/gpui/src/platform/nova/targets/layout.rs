@@ -105,10 +105,6 @@ fn target_fits(variant: &BackdropBlurVariantTargets, config: BackdropBlurConfig)
     let gaussian = config.radius() > 0.0;
     gaussian == (variant.config.radius() > 0.0)
         && (!gaussian || variant.config.downsample() == config.downsample())
-        && variant.levels.len() == blur_variant_level_count(config)
+        && variant.horizontal.is_some() == gaussian
         && !variant.target_bind_groups.is_empty()
-        && variant
-            .levels
-            .iter()
-            .all(|level| level.pass_bind_groups.len() == variant.target_bind_groups.len())
 }

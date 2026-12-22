@@ -548,6 +548,8 @@ pub(super) fn scaled_pixels_ceil_u32(value: crate::ScaledPixels) -> u32 {
 pub(super) struct BackdropBlurRenderPass {
     pub(super) config: BackdropBlurConfig,
     pub(super) horizontal: bool,
+    /// A shared scratch attachment has no pixels owned by this variant until H runs.
+    pub(super) clear_before_draw: bool,
     pub(super) target_texture_view: TextureViewId,
     pub(super) step: RenderCommand,
 }
@@ -619,11 +621,12 @@ pub(super) fn encode_blur_source_passes(
         };
         // A sampled backdrop (unlike an isolated element) cannot draw straight into
         // its final target. Preserve the scene snapshot once, with a center tap only.
-        if let [identity] = variant.levels.as_slice() {
+        let Some(slot) = variant.horizontal else {
             passes.push(BackdropBlurRenderPass {
                 config: *config,
                 horizontal: false,
-                target_texture_view: identity.texture_view,
+                clear_before_draw: false,
+                target_texture_view: variant.output.texture_view,
                 step: RenderCommand::Draw(DrawCommand {
                     pipeline: pipelines.backdrop_blur_downsample,
                     bind_groups: bind_group_list([source_bind_group]),
@@ -635,10 +638,8 @@ pub(super) fn encode_blur_source_passes(
                 }),
             });
             continue;
-        }
-        let [horizontal, vertical] = variant.levels.as_slice() else {
-            continue;
         };
+        let horizontal = &targets.horizontal[slot];
         let Some(horizontal_bind_group) = horizontal
             .pass_bind_groups
             .get(frame_resource_index)
@@ -649,7 +650,8 @@ pub(super) fn encode_blur_source_passes(
         passes.push(BackdropBlurRenderPass {
             config: *config,
             horizontal: true,
-            target_texture_view: horizontal.texture_view,
+            clear_before_draw: horizontal.owners > 1,
+            target_texture_view: horizontal.target.texture_view,
             step: RenderCommand::Draw(DrawCommand {
                 pipeline: pipelines.backdrop_blur_downsample,
                 bind_groups: bind_group_list([source_bind_group]),
@@ -663,7 +665,8 @@ pub(super) fn encode_blur_source_passes(
         passes.push(BackdropBlurRenderPass {
             config: *config,
             horizontal: false,
-            target_texture_view: vertical.texture_view,
+            clear_before_draw: false,
+            target_texture_view: variant.output.texture_view,
             step: RenderCommand::Draw(DrawCommand {
                 pipeline: pipelines.backdrop_blur_upsample,
                 bind_groups: bind_group_list([horizontal_bind_group]),

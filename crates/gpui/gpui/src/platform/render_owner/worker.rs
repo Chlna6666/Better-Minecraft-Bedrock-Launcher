@@ -72,8 +72,7 @@ impl Worker {
             .values()
             .filter_map(|entry| {
                 entry
-                    .schedule
-                    .deadline()
+                    .next_deadline()
                     .filter(|_| !entry.queue.has_commands())
             })
             .min()
@@ -86,8 +85,7 @@ impl Worker {
             .iter()
             .filter_map(|(id, entry)| {
                 entry
-                    .schedule
-                    .deadline()
+                    .next_deadline()
                     .filter(|deadline| *deadline <= now && !entry.queue.has_commands())
                     .map(|deadline| (*id, deadline))
             })
@@ -98,6 +96,18 @@ impl Worker {
             && let Some(entry) = self.entries.get_mut(&id)
         {
             let _dispatch = gpu_owner::Dispatch::start();
+            if entry.renderer.release_inactive_filter_targets(now) {
+                // A resource-only wake must not tick animations, emit a
+                // present or overwrite a visual submission retry.
+                if !entry.schedule.is_retrying_submission()
+                    && entry.renderer.has_pollable_offscreen_retirements()
+                {
+                    entry.schedule.retry_work(now, false, true, None);
+                }
+                if entry.schedule.deadline().is_none_or(|deadline| deadline > now) {
+                    return;
+                }
+            }
             entry.execute_timed(Command::Continue(now), None, Some(deadline));
         }
     }
@@ -212,6 +222,11 @@ impl Entry {
             #[cfg(not(target_os = "windows"))]
             presentation_clock: None,
         }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.schedule.deadline().into_iter()
+            .chain(self.renderer.inactive_filter_deadline()).min()
     }
 
     fn execute_timed(

@@ -2109,16 +2109,30 @@ fn nova_surface_preserves_partial_plan_only_for_native_damage_path() {
     assert!(!no_blur_refresh_packet.force_full_backdrop_blur_refresh);
 }
 
+fn test_blur_ping(index: u32, owners: usize) -> BackdropBlurHorizontalTarget {
+    BackdropBlurHorizontalTarget {
+        size: Extent2d::new(32, 32).unwrap(),
+        target: RenderTarget {
+            byte_size: 32 * 32 * 4,
+            texture: test_texture_id(index),
+            texture_view: test_texture_view_id(index),
+        },
+        pass_bind_groups: vec![test_bind_group_id(index)],
+        owners,
+    }
+}
+
 #[test]
 fn auto_static_target_keeps_exact_native_view_across_popup_reorders() {
     let make_variant = |index: u32| BackdropBlurVariantTargets {
         config: test_zero_radius_blur_config(index),
-        levels: vec![BackdropBlurLevelTarget {
+        horizontal: None,
+        output: RenderTarget {
             byte_size: 64 * 32 * 4,
             texture: test_texture_id(index + 1),
             texture_view: test_texture_view_id(index + 1),
-            pass_bind_groups: vec![test_bind_group_id(index + 1)],
-        }],
+        },
+        direct_source_bind_groups: vec![test_bind_group_id(index + 1)],
         target_bind_groups: vec![test_bind_group_id(index + 11)],
     };
     let mut targets = BackdropBlurTargets {
@@ -2126,6 +2140,8 @@ fn auto_static_target_keeps_exact_native_view_across_popup_reorders() {
         source_pass_bind_groups: Vec::new(),
         isolated_sources: Vec::new(),
         active_isolated_source_count: 0,
+        horizontal: Vec::new(),
+        size: Extent2d::new(64, 32).unwrap(),
         variants: (0..5).map(make_variant).collect(),
         active_variant_count: 5,
     };
@@ -2146,14 +2162,14 @@ fn auto_static_target_keeps_exact_native_view_across_popup_reorders() {
     let views = targets
         .variants
         .iter()
-        .map(|variant| variant.levels[0].texture_view)
+        .map(|variant| variant.output.texture_view)
         .collect::<Vec<_>>();
     assert!(!targets.reuse_layout(&shorter, &[], false, Some((99, 1))));
     assert_eq!(
         targets
             .variants
             .iter()
-            .map(|variant| variant.levels[0].texture_view)
+            .map(|variant| variant.output.texture_view)
             .collect::<Vec<_>>(),
         views,
         "an invalid relocation cannot mutate resources"
@@ -2164,12 +2180,13 @@ fn auto_static_target_keeps_exact_native_view_across_popup_reorders() {
 fn child_only_zero_radius_popup_slots_rebind_across_count_changes() {
     let make_variant = |index: u32| BackdropBlurVariantTargets {
         config: test_zero_radius_blur_config(index),
-        levels: vec![BackdropBlurLevelTarget {
+        horizontal: None,
+        output: RenderTarget {
             byte_size: 64 * 32 * 4,
             texture: test_texture_id(index + 1),
             texture_view: test_texture_view_id(index + 1),
-            pass_bind_groups: vec![test_bind_group_id(index + 1)],
-        }],
+        },
+        direct_source_bind_groups: vec![test_bind_group_id(index + 1)],
         target_bind_groups: vec![test_bind_group_id(index + 11)],
     };
     let mut targets = BackdropBlurTargets {
@@ -2177,13 +2194,15 @@ fn child_only_zero_radius_popup_slots_rebind_across_count_changes() {
         source_pass_bind_groups: Vec::new(),
         isolated_sources: Vec::new(),
         active_isolated_source_count: 0,
+        horizontal: Vec::new(),
+        size: Extent2d::new(64, 32).unwrap(),
         variants: (0..5).map(make_variant).collect(),
         active_variant_count: 5,
     };
     let texture_ids = targets
         .variants
         .iter()
-        .map(|variant| variant.levels[0].texture_view)
+        .map(|variant| variant.output.texture_view)
         .collect::<Vec<_>>();
     for count in [3_u32, 4, 2, 5] {
         let configs = (0..count)
@@ -2195,7 +2214,7 @@ fn child_only_zero_radius_popup_slots_rebind_across_count_changes() {
             targets
                 .variants
                 .iter()
-                .map(|variant| variant.levels[0].texture_view)
+                .map(|variant| variant.output.texture_view)
                 .collect::<Vec<_>>(),
             texture_ids,
         );
@@ -2206,7 +2225,7 @@ fn child_only_zero_radius_popup_slots_rebind_across_count_changes() {
 
 #[test]
 fn warmed_gaussian_sources_survive_popup_shrink_and_regrowth() {
-    // Six allocations are already resident. Shrinking and expanding must
+    // All outputs and one shared H allocation are already resident. Shrinking and expanding must
     // change only CPU bindings and the active prefix, not native textures.
     let make_variant = |index: u32| {
         let config = if index == 5 {
@@ -2216,14 +2235,13 @@ fn warmed_gaussian_sources_survive_popup_shrink_and_regrowth() {
         };
         BackdropBlurVariantTargets {
             config,
-            levels: (0..(if index == 5 { 1 } else { 2 }))
-                .map(|axis| BackdropBlurLevelTarget {
-                    byte_size: 64 * 32 * 4,
-                    texture: test_texture_id(100 + index * 2 + axis),
-                    texture_view: test_texture_view_id(100 + index * 2 + axis),
-                    pass_bind_groups: vec![test_bind_group_id(100 + index * 2 + axis)],
-                })
-                .collect(),
+            horizontal: (index != 5).then_some(0),
+            output: RenderTarget {
+                byte_size: 64 * 32 * 4,
+                texture: test_texture_id(100 + index * 2),
+                texture_view: test_texture_view_id(100 + index * 2),
+            },
+            direct_source_bind_groups: if index != 5 { Vec::new() } else { vec![test_bind_group_id(100 + index * 2)] },
             target_bind_groups: vec![test_bind_group_id(index + 40)],
         }
     };
@@ -2241,6 +2259,8 @@ fn warmed_gaussian_sources_survive_popup_shrink_and_regrowth() {
         source_pass_bind_groups: Vec::new(),
         isolated_sources: (0..5).map(source).collect(),
         active_isolated_source_count: 5,
+        horizontal: vec![test_blur_ping(301, 5)],
+        size: Extent2d::new(64, 32).unwrap(),
         variants: (0..6).map(make_variant).collect(),
         active_variant_count: 6,
     };
@@ -2252,7 +2272,7 @@ fn warmed_gaussian_sources_survive_popup_shrink_and_regrowth() {
     let original_output_views = targets
         .variants
         .iter()
-        .flat_map(|variant| variant.levels.iter().map(|level| level.texture_view))
+        .map(|variant| variant.output.texture_view)
         .collect::<std::collections::HashSet<_>>();
     let build = |count: u32| {
         (0..count)
@@ -2287,7 +2307,7 @@ fn warmed_gaussian_sources_survive_popup_shrink_and_regrowth() {
             targets
                 .variants
                 .iter()
-                .flat_map(|variant| variant.levels.iter().map(|level| level.texture_view))
+                .map(|variant| variant.output.texture_view)
                 .collect::<std::collections::HashSet<_>>(),
             original_output_views,
         );
@@ -2311,14 +2331,13 @@ fn filter_reindex_preserves_compatible_source_and_output_allocations() {
             } else {
                 test_zero_radius_blur_config(index)
             },
-            levels: (0..if gaussian { 2 } else { 1 })
-                .map(|axis| BackdropBlurLevelTarget {
-                    byte_size: 64 * 32 * 4,
-                    texture: test_texture_id(10 + index * 2 + axis),
-                    texture_view: test_texture_view_id(10 + index * 2 + axis),
-                    pass_bind_groups: vec![test_bind_group_id(10 + index * 2 + axis)],
-                })
-                .collect(),
+            horizontal: (gaussian).then_some(0),
+            output: RenderTarget {
+                byte_size: 64 * 32 * 4,
+                texture: test_texture_id(10 + index * 2),
+                texture_view: test_texture_view_id(10 + index * 2),
+            },
+            direct_source_bind_groups: if gaussian { Vec::new() } else { vec![test_bind_group_id(10 + index * 2)] },
             target_bind_groups: vec![test_bind_group_id(100 + index)],
         }
     };
@@ -2337,13 +2356,15 @@ fn filter_reindex_preserves_compatible_source_and_output_allocations() {
             })
             .collect(),
         active_isolated_source_count: 2,
+        horizontal: vec![test_blur_ping(300, 2)],
+        size: Extent2d::new(64, 32).unwrap(),
         variants: (0..3).map(variant).collect(),
         active_variant_count: 3,
     };
     let old_views: Vec<_> = targets
         .variants
         .iter()
-        .map(|v| v.levels[0].texture_view)
+        .map(|v| v.output.texture_view)
         .collect();
     let source_views: Vec<_> = targets
         .isolated_sources
@@ -2360,7 +2381,7 @@ fn filter_reindex_preserves_compatible_source_and_output_allocations() {
         targets
             .variants
             .iter()
-            .map(|v| v.levels[0].texture_view)
+            .map(|v| v.output.texture_view)
             .collect::<Vec<_>>(),
         vec![old_views[1], old_views[2], old_views[0]]
     );
@@ -2379,7 +2400,7 @@ fn filter_reindex_preserves_compatible_source_and_output_allocations() {
     let before: Vec<_> = targets
         .variants
         .iter()
-        .map(|v| (v.config, v.levels[0].texture_view))
+        .map(|v| (v.config, v.output.texture_view))
         .collect();
     let incompatible = [test_backdrop_blur_config(41, 3), next[1], next[2]];
     assert!(!targets.reuse_layout(&incompatible, &[0, 41], false, None));
@@ -2389,7 +2410,7 @@ fn filter_reindex_preserves_compatible_source_and_output_allocations() {
             .iter()
             .zip(before)
             .all(|(now, (config, view))| {
-                now.config.same_target_slot(config) && now.levels[0].texture_view == view
+                now.config.same_target_slot(config) && now.output.texture_view == view
             }),
         "failed preflight must not mutate live target ownership"
     );
@@ -2403,14 +2424,13 @@ fn zero_radius_fallback_never_steals_gaussian_or_mutates_failed_layout() {
         } else {
             test_gaussian_capture_config(index)
         },
-        levels: (0..if index == 2 { 1 } else { 2 })
-            .map(|axis| BackdropBlurLevelTarget {
+        horizontal: (index != 2).then_some(0),
+            output: RenderTarget {
                 byte_size: 64 * 32 * 4,
-                texture: test_texture_id(40 + index * 2 + axis),
-                texture_view: test_texture_view_id(40 + index * 2 + axis),
-                pass_bind_groups: vec![test_bind_group_id(40 + index * 2 + axis)],
-            })
-            .collect(),
+                texture: test_texture_id(40 + index * 2),
+                texture_view: test_texture_view_id(40 + index * 2),
+            },
+            direct_source_bind_groups: if index != 2 { Vec::new() } else { vec![test_bind_group_id(40 + index * 2)] },
         target_bind_groups: vec![test_bind_group_id(70 + index)],
     };
     let make_source = |index: u32| IsolatedBlurSource {
@@ -2427,18 +2447,15 @@ fn zero_radius_fallback_never_steals_gaussian_or_mutates_failed_layout() {
         source_pass_bind_groups: Vec::new(),
         isolated_sources: (0..2).map(make_source).collect(),
         active_isolated_source_count: 2,
+        horizontal: vec![test_blur_ping(300, 2)],
+        size: Extent2d::new(64, 32).unwrap(),
         variants: (0..3).map(make_variant).collect(),
         active_variant_count: 3,
     };
     let before_views = targets
         .variants
         .iter()
-        .map(|v| {
-            v.levels
-                .iter()
-                .map(|level| level.texture_view)
-                .collect::<Vec<_>>()
-        })
+        .map(|v| (v.horizontal, v.output.texture_view))
         .collect::<Vec<_>>();
     let before_configs = targets
         .variants
@@ -2467,11 +2484,7 @@ fn zero_radius_fallback_never_steals_gaussian_or_mutates_failed_layout() {
         targets
             .variants
             .iter()
-            .map(|v| v
-                .levels
-                .iter()
-                .map(|level| level.texture_view)
-                .collect::<Vec<_>>())
+            .map(|v| (v.horizontal, v.output.texture_view))
             .collect::<Vec<_>>(),
         before_views
     );
@@ -2497,16 +2510,17 @@ fn gaussian_source_capacity_overflow_keeps_layout_unchanged() {
             pass_bind_groups: vec![test_bind_group_id(80)],
         }],
         active_isolated_source_count: 1,
+        horizontal: vec![test_blur_ping(90, 1)],
+        size: Extent2d::new(64, 32).unwrap(),
         variants: vec![BackdropBlurVariantTargets {
             config,
-            levels: (0..2)
-                .map(|axis| BackdropBlurLevelTarget {
-                    byte_size: 256,
-                    texture: test_texture_id(90 + axis),
-                    texture_view: test_texture_view_id(90 + axis),
-                    pass_bind_groups: vec![test_bind_group_id(90 + axis)],
-                })
-                .collect(),
+            horizontal: Some(0),
+            output: RenderTarget {
+                byte_size: 256,
+                texture: test_texture_id(91),
+                texture_view: test_texture_view_id(91),
+            },
+            direct_source_bind_groups: Vec::new(),
             target_bind_groups: vec![test_bind_group_id(91)],
         }],
         active_variant_count: 1,
@@ -2522,14 +2536,13 @@ fn gaussian_source_capacity_overflow_keeps_layout_unchanged() {
 fn gaussian_capture_count_churn_reuses_unified_gpu_target_layout() {
     let make_variant = |index: u32| BackdropBlurVariantTargets {
         config: test_gaussian_capture_config(index),
-        levels: (0..2)
-            .map(|axis| BackdropBlurLevelTarget {
+        horizontal: (true).then_some(0),
+            output: RenderTarget {
                 byte_size: 64 * 32 * 4,
-                texture: test_texture_id(index * 2 + axis + 1),
-                texture_view: test_texture_view_id(index * 2 + axis + 1),
-                pass_bind_groups: vec![test_bind_group_id(index * 2 + axis + 1)],
-            })
-            .collect(),
+                texture: test_texture_id(index * 2 + 1),
+                texture_view: test_texture_view_id(index * 2 + 1),
+            },
+            direct_source_bind_groups: if true { Vec::new() } else { vec![test_bind_group_id(index * 2 + 1)] },
         target_bind_groups: vec![test_bind_group_id(index + 20)],
     };
     let mut targets = BackdropBlurTargets {
@@ -2541,13 +2554,15 @@ fn gaussian_capture_count_churn_reuses_unified_gpu_target_layout() {
         source_pass_bind_groups: vec![test_bind_group_id(30)],
         isolated_sources: Vec::new(),
         active_isolated_source_count: 0,
+        horizontal: vec![test_blur_ping(300, 4)],
+        size: Extent2d::new(64, 32).unwrap(),
         variants: (0..4).map(make_variant).collect(),
         active_variant_count: 4,
     };
     let original_views: Vec<_> = targets
         .variants
         .iter()
-        .flat_map(|variant| variant.levels.iter().map(|level| level.texture_view))
+        .map(|variant| variant.output.texture_view)
         .collect();
     for count in [2_u32, 3, 4, 1, 4] {
         let configs = (0..count)
@@ -2563,7 +2578,7 @@ fn gaussian_capture_count_churn_reuses_unified_gpu_target_layout() {
             targets
                 .variants
                 .iter()
-                .flat_map(|variant| variant.levels.iter().map(|level| level.texture_view))
+                .map(|variant| variant.output.texture_view)
                 .collect::<Vec<_>>(),
             original_views,
         );
@@ -2581,14 +2596,13 @@ fn gaussian_capture_count_churn_reuses_unified_gpu_target_layout() {
 fn gaussian_capture_reorder_reuses_views_without_mutating_gpu_allocations() {
     let make_variant = |index: u32| BackdropBlurVariantTargets {
         config: test_gaussian_capture_config(index),
-        levels: (0..2)
-            .map(|axis| BackdropBlurLevelTarget {
+        horizontal: (true).then_some(0),
+            output: RenderTarget {
                 byte_size: 64 * 32 * 4,
-                texture: test_texture_id(index * 2 + axis + 1),
-                texture_view: test_texture_view_id(index * 2 + axis + 1),
-                pass_bind_groups: vec![test_bind_group_id(index * 2 + axis + 1)],
-            })
-            .collect(),
+                texture: test_texture_id(index * 2 + 1),
+                texture_view: test_texture_view_id(index * 2 + 1),
+            },
+            direct_source_bind_groups: if true { Vec::new() } else { vec![test_bind_group_id(index * 2 + 1)] },
         target_bind_groups: vec![test_bind_group_id(index + 20)],
     };
     let mut targets = BackdropBlurTargets {
@@ -2600,13 +2614,15 @@ fn gaussian_capture_reorder_reuses_views_without_mutating_gpu_allocations() {
         source_pass_bind_groups: vec![test_bind_group_id(30)],
         isolated_sources: Vec::new(),
         active_isolated_source_count: 0,
+        horizontal: vec![test_blur_ping(300, 4)],
+        size: Extent2d::new(64, 32).unwrap(),
         variants: (0..4).map(make_variant).collect(),
         active_variant_count: 4,
     };
     let original_views = targets
         .variants
         .iter()
-        .map(|variant| variant.levels[0].texture_view)
+        .map(|variant| variant.output.texture_view)
         .collect::<Vec<_>>();
     let backing_allocation = targets.variants.as_ptr();
     let requested = [2_u32, 0, 3, 1];
@@ -2622,7 +2638,7 @@ fn gaussian_capture_reorder_reuses_views_without_mutating_gpu_allocations() {
         targets
             .variants
             .iter()
-            .map(|v| v.levels[0].texture_view)
+            .map(|v| v.output.texture_view)
             .collect::<Vec<_>>(),
         requested
             .map(|index| original_views[index as usize])
@@ -2632,7 +2648,7 @@ fn gaussian_capture_reorder_reuses_views_without_mutating_gpu_allocations() {
     let before = targets
         .variants
         .iter()
-        .map(|v| (v.config, v.levels[0].texture_view))
+        .map(|v| (v.config, v.output.texture_view))
         .collect::<Vec<_>>();
     assert!(!targets.reuse_layout(&[test_backdrop_blur_config(99, 2)], &[], true, None));
     assert!(
@@ -2641,7 +2657,7 @@ fn gaussian_capture_reorder_reuses_views_without_mutating_gpu_allocations() {
             .iter()
             .zip(before)
             .all(|(variant, (config, view))| {
-                variant.config.same_target_slot(config) && variant.levels[0].texture_view == view
+                variant.config.same_target_slot(config) && variant.output.texture_view == view
             })
     );
     assert_eq!(targets.variants.as_ptr(), backing_allocation);
@@ -2661,22 +2677,20 @@ fn backdrop_blur_render_passes_blur_each_axis() {
         source_pass_bind_groups: vec![test_bind_group_id(11)],
         isolated_sources: Vec::new(),
         active_isolated_source_count: 0,
+        horizontal: vec![BackdropBlurHorizontalTarget {
+            pass_bind_groups: vec![test_bind_group_id(12)],
+            ..test_blur_ping(2, 1)
+        }],
+        size: Extent2d::new(64, 32).unwrap(),
         variants: vec![BackdropBlurVariantTargets {
             config,
-            levels: vec![
-                BackdropBlurLevelTarget {
-                    byte_size: 0,
-                    texture: test_texture_id(2),
-                    texture_view: test_texture_view_id(2),
-                    pass_bind_groups: vec![test_bind_group_id(12)],
-                },
-                BackdropBlurLevelTarget {
-                    byte_size: 0,
-                    texture: test_texture_id(3),
-                    texture_view: test_texture_view_id(3),
-                    pass_bind_groups: vec![test_bind_group_id(13)],
-                },
-            ],
+            horizontal: Some(0),
+            output: RenderTarget {
+                byte_size: 0,
+                texture: test_texture_id(3),
+                texture_view: test_texture_view_id(3),
+            },
+            direct_source_bind_groups: Vec::new(),
             target_bind_groups: vec![test_bind_group_id(15)],
         }],
     };
@@ -2728,14 +2742,17 @@ fn zero_sigma_backdrop_copies_scene_pixels_once() {
         source_pass_bind_groups: vec![test_bind_group_id(11)],
         isolated_sources: Vec::new(),
         active_isolated_source_count: 0,
+        horizontal: Vec::new(),
+        size: Extent2d::new(64, 32).unwrap(),
         variants: vec![BackdropBlurVariantTargets {
             config,
-            levels: vec![BackdropBlurLevelTarget {
+            horizontal: None,
+            output: RenderTarget {
                 byte_size: 0,
                 texture: test_texture_id(2),
                 texture_view: test_texture_view_id(2),
-                pass_bind_groups: vec![test_bind_group_id(12)],
-            }],
+            },
+            direct_source_bind_groups: vec![test_bind_group_id(12)],
             target_bind_groups: vec![test_bind_group_id(15)],
         }],
     };
@@ -2763,6 +2780,8 @@ fn backdrop_blur_render_passes_are_empty_without_levels() {
         source_pass_bind_groups: vec![test_bind_group_id(11)],
         isolated_sources: Vec::new(),
         active_isolated_source_count: 0,
+        horizontal: Vec::new(),
+        size: Extent2d::new(64, 32).unwrap(),
         variants: Vec::new(),
     };
 

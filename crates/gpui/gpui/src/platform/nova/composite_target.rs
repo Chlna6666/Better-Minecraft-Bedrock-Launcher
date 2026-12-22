@@ -24,10 +24,9 @@ impl BackdropBlurTargets {
             .iter()
             .take(self.active_variant_count)
             .find(|variant| variant.config.covers(config))?;
-        let target = variant.levels.last()?;
         Some(DirectCompositeTarget {
-            texture_view: target.texture_view,
-            source_bind_group: *target.pass_bind_groups.get(frame_resource_index)?,
+            texture_view: variant.output.texture_view,
+            source_bind_group: *variant.direct_source_bind_groups.get(frame_resource_index)?,
         })
     }
 }

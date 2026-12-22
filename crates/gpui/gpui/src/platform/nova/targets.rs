@@ -28,6 +28,10 @@ pub(super) struct BackdropBlurTargets {
     /// Only the active prefix participates in the current filter graph. Spare
     /// scratch targets remain GPU-resident across popup insertion/removal.
     pub(super) active_isolated_source_count: usize,
+    /// Physical H scratch is shared by every sequential H→V pair of this extent.
+    /// This registry owns the textures and their per-slot sampled descriptors once.
+    pub(super) horizontal: Vec<BackdropBlurHorizontalTarget>,
+    pub(super) size: Extent2d,
     pub(super) variants: Vec<BackdropBlurVariantTargets>,
     /// Live prefix; spare popup targets remain allocated until the chain is replaced or trimmed.
     pub(super) active_variant_count: usize,
@@ -54,29 +58,19 @@ impl BackdropBlurTargets {
         if candidates.next().is_some()
             || !variant.config.exclusively_contains_member_index(index)
             || variant.config.radius() != 0.0
-            || variant.levels.len() != 1
+            || variant.horizontal.is_some()
         {
             return None;
         }
-        Some(variant.levels[0].texture_view)
+        Some(variant.output.texture_view)
     }
 
     pub(super) fn byte_size(&self) -> u64 {
-        let mut textures = FxHashSet::default();
-        self.isolated_sources
-            .iter()
-            .fold(
-                self.source.map_or(0, |source| source.byte_size),
-                |total, source| total.saturating_add(source.target.byte_size),
-            )
-            .saturating_add(
-                self.variants
-                    .iter()
-                    .flat_map(|variant| &variant.levels)
-                    .filter(|level| textures.insert(level.texture))
-                    .map(|level| level.byte_size)
-                    .sum::<u64>(),
-            )
+        self.isolated_sources.iter().map(|source| source.target)
+            .chain(self.source)
+            .chain(self.horizontal.iter().map(|ping| ping.target))
+            .chain(self.variants.iter().map(|variant| variant.output))
+            .fold(0u64, |bytes, target| bytes.saturating_add(target.byte_size))
     }
 }
 
@@ -90,21 +84,22 @@ pub(super) struct IsolatedBlurSource {
 #[derive(Clone)]
 pub(super) struct BackdropBlurVariantTargets {
     pub(super) config: BackdropBlurConfig,
-    /// Positive-radius Gaussian filters own two axis-specific targets:
-    /// levels[0] = X-blurred target at `(W/downsample, H)`;
-    /// levels[1] = Y-blurred final target at `(W/downsample, H/downsample)`.
-    /// Zero-filter compositor layers own only levels[0], a full-resolution retained final texture;
-    /// they execute no Gaussian passes and render their captured subtree directly into that target.
-    pub(super) levels: Vec<BackdropBlurLevelTarget>,
+    /// Slot of the horizontal scratch, absent for direct color/identity layers.
+    pub(super) horizontal: Option<usize>,
+    /// Each variant retains its own filtered result. Only H is scratch.
+    pub(super) output: RenderTarget,
+    /// Identity captures can themselves be the scene-color input to nested backdrops.
+    pub(super) direct_source_bind_groups: Vec<BindGroupId>,
     pub(super) target_bind_groups: Vec<BindGroupId>,
 }
 
 #[derive(Clone)]
-pub(super) struct BackdropBlurLevelTarget {
-    pub(super) byte_size: u64,
-    pub(super) texture: TextureId,
-    pub(super) texture_view: TextureViewId,
+pub(super) struct BackdropBlurHorizontalTarget {
+    pub(super) size: Extent2d,
+    pub(super) target: RenderTarget,
     pub(super) pass_bind_groups: Vec<BindGroupId>,
+    /// Counts allocated variants, including dormant slots reused after edits.
+    pub(super) owners: usize,
 }
 
 pub(super) struct BackdropBlurTargetDescriptor {
@@ -134,12 +129,14 @@ fn blur_requires_isolated_source(configs: &[BackdropBlurConfig], index: u32) -> 
         .any(|config| config.contains_member_index(index) && config.radius() > 0.0)
 }
 
-#[inline]
-fn blur_variant_level_count(config: BackdropBlurConfig) -> usize {
-    if config.radius() > 0.0 { 2 } else { 1 }
-}
-
 impl BackdropBlurTargets {
+    pub(super) fn shares_horizontal(&self, config: BackdropBlurConfig) -> bool {
+        self.variants[..self.active_variant_count].iter()
+            .find(|variant| variant.config == config)
+            .and_then(|variant| variant.horizontal)
+            .is_some_and(|slot| self.horizontal[slot].owners > 1)
+    }
+
     pub(super) fn config_bind_group(
         &self,
         config: BackdropBlurConfig,
@@ -209,7 +206,7 @@ impl BackdropBlurTargets {
                 .zip(next)
                 .all(|(variant, config)| {
                     variant.config.same_target_slot(*config)
-                        && variant.levels.len() == blur_variant_level_count(*config)
+                        && variant.horizontal.is_some() == (config.radius() > 0.0)
                 })
     }
 }
@@ -301,6 +298,31 @@ where
     build_backdrop_blur_targets(device, label, descriptor, &configs)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FILTER_REFERENCE_DEDICATED_HORIZONTAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn with_filter_reference_dedicated_horizontal<T>(reference: impl FnOnce() -> T) -> T {
+    FILTER_REFERENCE_DEDICATED_HORIZONTAL.with(|mode| {
+        struct Restore<'a>(&'a std::cell::Cell<bool>, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) { self.0.set(self.1); }
+        }
+        let _restore = Restore(mode, mode.replace(true));
+        reference()
+    })
+}
+
+fn filter_horizontal_can_share() -> bool {
+    #[cfg(test)]
+    if FILTER_REFERENCE_DEDICATED_HORIZONTAL.get() {
+        return false;
+    }
+    true
+}
+
 fn build_backdrop_blur_targets<D>(
     device: &mut D,
     label: &str,
@@ -386,6 +408,8 @@ where
             });
         }
 
+        let mut horizontal: Vec<BackdropBlurHorizontalTarget> = Vec::new();
+        let share_horizontal = filter_horizontal_can_share();
         let mut variants = Vec::with_capacity(configs.len());
         for (variant_index, config) in configs.iter().copied().enumerate() {
             let downsample = u32::from(config.downsample().max(1));
@@ -403,44 +427,57 @@ where
                 // resolution even if stale quality metadata happens to carry a downsample factor.
                 descriptor.size
             };
-            let pass_sizes = if config.radius() > 0.0 {
-                [horizontal_size, final_size]
+            let horizontal_slot = if config.radius() <= 0.0 {
+                None
+            } else if let Some(slot) = share_horizontal.then(|| {
+                horizontal.iter().position(|ping| ping.size == horizontal_size)
+            }).flatten() {
+                horizontal[slot].owners += 1;
+                Some(slot)
             } else {
-                [final_size, final_size]
-            };
-            let pass_count = blur_variant_level_count(config);
-            let mut levels = Vec::with_capacity(pass_count);
-            for (pass_index, target_size) in pass_sizes.into_iter().take(pass_count).enumerate() {
+                let slot = horizontal.len();
                 let target = allocate_texture(
                     device,
-                    &format!("{label} backdrop variant {variant_index} target {pass_index}"),
-                    target_size,
+                    &format!("{label} backdrop horizontal scratch {slot}"),
+                    horizontal_size,
                     descriptor.format,
                 )?;
                 let mut pass_bind_groups = Vec::with_capacity(descriptor.frame_buffers.len());
                 for (frame_index, buffers) in descriptor.frame_buffers.iter().copied().enumerate() {
                     pass_bind_groups.push(allocate_set(device, &BindGroupDescriptor {
-                        label: Some(format!("{label} filter target {variant_index}/{pass_index} frame {frame_index}")),
+                        label: Some(format!("{label} horizontal scratch {slot} frame {frame_index}")),
                         layout: descriptor.pass_bind_group_layout,
                         entries: backdrop_blur_pass_resource_bindings(
                             &buffers, target.texture_view, descriptor.sampler,
                         ),
                     })?);
                 }
-                levels.push(BackdropBlurLevelTarget {
-                    byte_size: target.byte_size,
-                    texture: target.texture,
-                    texture_view: target.texture_view,
-                    pass_bind_groups,
+                horizontal.push(BackdropBlurHorizontalTarget {
+                    size: horizontal_size, target, pass_bind_groups, owners: 1,
                 });
-            }
+                Some(slot)
+            };
+            let output = allocate_texture(
+                device,
+                &format!("{label} backdrop variant {variant_index} output"),
+                final_size,
+                descriptor.format,
+            )?;
 
+            let mut direct_source_bind_groups = Vec::new();
+            if horizontal_slot.is_none() {
+                for (frame_index, buffers) in descriptor.frame_buffers.iter().copied().enumerate() {
+                    direct_source_bind_groups.push(allocate_set(device, &BindGroupDescriptor {
+                        label: Some(format!("{label} direct filter source {variant_index} frame {frame_index}")),
+                        layout: descriptor.pass_bind_group_layout,
+                        entries: backdrop_blur_pass_resource_bindings(
+                            &buffers, output.texture_view, descriptor.sampler,
+                        ),
+                    })?);
+                }
+            }
             let mut target_bind_groups = Vec::with_capacity(descriptor.frame_buffers.len());
             for (frame_index, buffers) in descriptor.frame_buffers.iter().copied().enumerate() {
-                let source_texture_view = levels
-                    .last()
-                    .expect("every filter owns at least one target")
-                    .texture_view;
                 target_bind_groups.push(allocate_set(
                     device,
                     &BindGroupDescriptor {
@@ -450,16 +487,14 @@ where
                         layout: descriptor.blur_bind_group_layout,
                         entries: backdrop_blur_resource_bindings(
                             &buffers,
-                            source_texture_view,
+                            output.texture_view,
                             descriptor.sampler,
                         ),
                     },
                 )?);
             }
             variants.push(BackdropBlurVariantTargets {
-                config,
-                levels,
-                target_bind_groups,
+                config, horizontal: horizontal_slot, output, direct_source_bind_groups, target_bind_groups,
             });
         }
 
@@ -468,6 +503,8 @@ where
             source_pass_bind_groups,
             active_isolated_source_count: isolated_sources.len(),
             isolated_sources,
+            horizontal,
+            size: descriptor.size,
             variants,
             active_variant_count: configs.len(),
         })
@@ -511,31 +548,21 @@ pub(super) fn destroy_backdrop_blur_target_chain<D>(
         }
         destroy_render_texture_target(device, source.target, backend_name);
     }
-    let mut physical_targets = Vec::new();
-    let mut gathered_textures = FxHashSet::default();
     for variant in targets.variants {
-        for set in variant.target_bind_groups {
+        for set in variant.target_bind_groups.into_iter().chain(variant.direct_source_bind_groups) {
             if let Err(error) = device.destroy_bind_group(set) {
                 log::debug!("failed to retire {backend_name} filter composite set: {error}");
             }
         }
-        for level in variant.levels {
-            for set in level.pass_bind_groups {
-                if let Err(error) = device.destroy_bind_group(set) {
-                    log::debug!("failed to retire {backend_name} filter pass set: {error}");
-                }
-            }
-            if gathered_textures.insert(level.texture) {
-                physical_targets.push(RenderTarget {
-                    byte_size: level.byte_size,
-                    texture: level.texture,
-                    texture_view: level.texture_view,
-                });
+        destroy_render_texture_target(device, variant.output, backend_name);
+    }
+    for ping in targets.horizontal {
+        for set in ping.pass_bind_groups {
+            if let Err(error) = device.destroy_bind_group(set) {
+                log::debug!("failed to retire {backend_name} horizontal scratch binding: {error}");
             }
         }
-    }
-    for target in physical_targets {
-        destroy_render_texture_target(device, target, backend_name);
+        destroy_render_texture_target(device, ping.target, backend_name);
     }
     if let Some(source) = targets.source {
         destroy_render_texture_target(device, source, backend_name);

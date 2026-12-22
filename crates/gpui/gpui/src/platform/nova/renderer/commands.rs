@@ -262,6 +262,7 @@ impl NovaRenderer {
                     self.active_size,
                     damage,
                     force_full || *group_full_refresh,
+                    Some(targets),
                 )
             })
             .reduce(union_scissor_rects);
@@ -321,6 +322,7 @@ impl NovaRenderer {
                     self.active_size,
                     damage,
                     group_force_full,
+                    targets,
                     &mut filter_passes,
                 );
             }
@@ -520,6 +522,7 @@ impl NovaRenderer {
                             self.active_size,
                             damage,
                             layer_force_full,
+                            targets,
                         )
                     };
                 let Some(outer_source_scissor) = outer_source_scissor else {
@@ -562,6 +565,7 @@ impl NovaRenderer {
                             self.active_size,
                             &barrier.damage,
                             barrier.force_full,
+                            targets,
                         )
                     })
                     .fold(outer_source_scissor, union_scissor_rects);
@@ -626,6 +630,7 @@ impl NovaRenderer {
                         self.active_size,
                         damage,
                         layer_force_full,
+                        targets.expect("isolated filter has targets"),
                         &mut filter_passes,
                     );
                 }
@@ -731,6 +736,7 @@ impl NovaRenderer {
                 self.active_size,
                 dirty_region,
                 force_full,
+                targets,
                 &mut filter_passes,
             );
         }
@@ -1012,32 +1018,168 @@ fn blur_source_scissor_for_refresh(
     drawable_size: DrawableSize,
     dirty_region: &DirtyRegion,
     force_full: bool,
+    targets: Option<&BackdropBlurTargets>,
 ) -> Option<ScissorRect> {
     if force_full {
-        blur_full_source_scissor(config, drawable_size)
-    } else {
-        scissors(config, drawable_size, dirty_region).map(|damage| damage.source_capture)
+        return blur_full_source_scissor(config, drawable_size);
     }
+    let damage = scissors(config, drawable_size, dirty_region)?;
+    if let Some(targets) = targets.filter(|targets| targets.shares_horizontal(config)) {
+        return match shared_horizontal_refresh(config, drawable_size, targets.size, damage) {
+            Some(refresh) => Some(refresh.source),
+            None => blur_full_source_scissor(config, drawable_size),
+        };
+    }
+    Some(damage.source_capture)
+}
+
+/// An H texture used by another filter contains no reusable pixels. The V
+/// sub-rectangle first tells us which physical H rows and columns it can sample.
+/// Then we reconstruct the necessary scene color for those H writes. If that
+/// cannot be proved inside the ordinary full capture, rebuild only this filter
+/// with its original full capture/H/V plan instead of sampling foreign pixels.
+struct SharedHorizontalRefresh {
+    source: ScissorRect,
+    horizontal: ScissorRect,
+    vertical: ScissorRect,
+}
+
+fn shared_horizontal_refresh(
+    config: BackdropBlurConfig,
+    drawable: DrawableSize,
+    allocation: Extent2d,
+    damage: BlurDamageScissors,
+) -> Option<SharedHorizontalRefresh> {
+    if allocation.width() != drawable.width || allocation.height() != drawable.height
+        || config.animation_slot_plus_one() != 0
+    {
+        // Pending geometry and GPU-owned kernel samples use the conservative
+        // path. The physical texture must not be inferred from logical damage.
+        return None;
+    }
+    let factor = config.downsample();
+    let width = drawable.width.div_ceil(u32::from(factor)).max(1);
+    let h_size = DrawableSize { width, height: drawable.height };
+    let v_size = DrawableSize { width, height: drawable.height.div_ceil(u32::from(factor)).max(1) };
+    let complete_source = blur_full_source_scissor(config, drawable)?;
+    let complete_h = downsample_x_scissor(complete_source, factor, drawable);
+    let v = downsample_scissor(damage.final_output, factor, drawable);
+    // The kernel has 3 sigma support. Pad the projected range for bilinear
+    // neighbors and rounding at the actual (possibly odd) texture sizes.
+    let support = (config.radius() * 3.0).ceil() as u32;
+    let support = support.saturating_add(1);
+    let v_input = dilate_scissor(project_filter_rect(v, v_size, h_size), 1, support, h_size);
+    let h = intersect_scissor_rects(complete_h, v_input);
+    if h.is_empty() {
+        return None;
+    }
+    // Clear establishes transparent texels outside complete_h, just like
+    // its dedicated full pass. All potentially sampled texels *inside*
+    // complete_h must be written by this H pass, not taken from another layer.
+    let h_input = dilate_scissor(project_filter_rect(h, h_size, drawable), support, 1, drawable);
+    if intersect_scissor_rects(complete_source, h_input) != h_input {
+        return None;
+    }
+    Some(SharedHorizontalRefresh {
+        source: union_scissor_rects(damage.source_capture, h_input),
+        horizontal: h,
+        vertical: v,
+    })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FILTER_REFERENCE_FULL_OUTPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(in crate::platform::nova) fn with_filter_reference_full_output<T>(reference: impl FnOnce() -> T) -> T {
+    FILTER_REFERENCE_FULL_OUTPUT.with(|mode| {
+        struct Restore<'a>(&'a std::cell::Cell<bool>, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) { self.0.set(self.1); }
+        }
+        let _restore = Restore(mode, mode.replace(true));
+        reference()
+    })
+}
+
+/// Map packed source bounds to the actual texture extent used by the compositor.
+/// Ceil-divided textures (odd sizes and scale changes) are not exactly 1/factor
+/// of the drawable. Pad the normalized footprint by one *target* texel for
+/// bilinear neighbors. Packed lens bounds already include optical displacement.
+fn project_filter_rect(rect: ScissorRect, from: DrawableSize, to: DrawableSize) -> ScissorRect {
+    let axis = |origin: u32, extent: u32, src_size: u32, dst_size: u32| {
+        let size = u64::from(src_size.max(1));
+        let target = u64::from(dst_size);
+        let first = (u64::from(origin) * target / size).min(target);
+        let last = (u64::from(origin.saturating_add(extent)) * target)
+            .div_ceil(size)
+            .min(target);
+        (first as u32, last.saturating_sub(first) as u32)
+    };
+    let (x, width) = axis(rect.x, rect.width, from.width, to.width);
+    let (y, height) = axis(rect.y, rect.height, from.height, to.height);
+    ScissorRect { x, y, width, height }
+}
+
+fn sampled_filter_output(rect: ScissorRect, factor: u8, drawable: DrawableSize) -> ScissorRect {
+    let factor = u32::from(factor.max(1));
+    let target = DrawableSize {
+        width: drawable.width.max(1).div_ceil(factor),
+        height: drawable.height.max(1).div_ceil(factor),
+    };
+    dilate_scissor(project_filter_rect(rect, drawable, target), 1, 1, target)
+}
+
+fn full_refresh_vertical_output(
+    config: BackdropBlurConfig,
+    drawable_size: DrawableSize,
+    reference_scissor: ScissorRect,
+) -> ScissorRect {
+    #[cfg(test)]
+    if FILTER_REFERENCE_FULL_OUTPUT.get() {
+        return reference_scissor;
+    }
+    let Some(output) = blur_output_scissor(config, drawable_size) else {
+        return reference_scissor;
+    };
+    // The upstream capture and horizontal halo are still unchanged. Keep
+    // the legacy extent as an upper bound even for unusual sampling metadata.
+    intersect_scissor_rects(
+        reference_scissor,
+        sampled_filter_output(output, config.downsample(), drawable_size),
+    )
 }
 
 fn apply_filter_refresh_scissors(
     drawable_size: DrawableSize,
     dirty_region: &DirtyRegion,
     force_full: bool,
+    targets: &BackdropBlurTargets,
     passes: &mut [BackdropBlurRenderPass],
 ) {
     for pass in passes {
         let config = pass.config;
-        let rect = if force_full {
+        let mut full = force_full;
+        let rect = if full {
             blur_full_source_scissor(config, drawable_size)
         } else {
-            scissors(config, drawable_size, dirty_region).map(|damage| {
-                if pass.horizontal {
-                    damage.horizontal_output
-                } else {
-                    damage.final_output
+            let Some(damage) = scissors(config, drawable_size, dirty_region) else { continue };
+            if targets.shares_horizontal(config) {
+                if let Some(refresh) = shared_horizontal_refresh(config, drawable_size, targets.size, damage) {
+                    let rect = if pass.horizontal { refresh.horizontal } else { refresh.vertical };
+                    pass.step.set_scissor(Some(clip_scissor(pass.step.scissor(), rect)));
+                    continue;
                 }
-            })
+                // H and V both use their old full plan for this filter only.
+                // This also prevents any old V pixels being loaded outside it.
+                full = true;
+                pass.clear_before_draw = true;
+                blur_full_source_scissor(config, drawable_size)
+            } else {
+                Some(if pass.horizontal { damage.horizontal_output } else { damage.final_output })
+            }
         };
         let Some(rect) = rect else { continue };
         let downsample = if config.radius() == 0.0 {
@@ -1049,6 +1191,11 @@ fn apply_filter_refresh_scissors(
             downsample_x_scissor(rect, downsample, drawable_size)
         } else {
             downsample_scissor(rect, downsample, drawable_size)
+        };
+        let rect = if full && !pass.horizontal && config.radius() > 0.0 {
+            full_refresh_vertical_output(config, drawable_size, rect)
+        } else {
+            rect
         };
         pass.step
             .set_scissor(Some(clip_scissor(pass.step.scissor(), rect)));
@@ -1172,6 +1319,26 @@ fn downsample_scissor(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vertical_output_includes_normalized_neighbors_on_odd_textures() {
+        use super::{sampled_filter_output, DrawableSize, ScissorRect};
+        // 19 / 3 allocates a seven-texel target, not a 6.33-texel target.
+        // A composite reaching screen x=15 samples texel 6; dividing by
+        // the nominal factor and simply expanding by 3 would omit it.
+        let r = sampled_filter_output(
+            ScissorRect { x: 8, y: 3, width: 7, height: 9 },
+            3,
+            DrawableSize { width: 19, height: 17 },
+        );
+        assert_eq!(r, ScissorRect { x: 1, y: 0, width: 6, height: 6 });
+        let r = sampled_filter_output(
+            ScissorRect { x: 0, y: 15, width: 2, height: 2 },
+            1,
+            DrawableSize { width: 19, height: 17 },
+        );
+        assert_eq!(r, ScissorRect { x: 0, y: 14, width: 3, height: 3 });
+    }
+
     #[test]
     fn cached_filter_barriers_do_not_force_empty_source_render_passes() {
         let mut groups = (0..4)
@@ -1397,6 +1564,28 @@ mod tests {
     }
 
     #[test]
+    fn shared_ping_reconstructs_odd_texel_footprint_and_rejects_stale_extent() {
+        let config = test_backdrop_blur_config(3, 2);
+        let drawable = DrawableSize { width: 97, height: 75 };
+        let allocation = Extent2d::new(97, 75).unwrap();
+        let boundary = scissors(config, drawable, &dirty_region(23., 9., 2., 2.))
+            .expect("local filter damage");
+        assert!(shared_horizontal_refresh(config, drawable, allocation, boundary).is_none());
+        let damage = BlurDamageScissors {
+            final_output: ScissorRect { x: 10, y: 4, width: 8, height: 6 },
+            ..boundary
+        };
+        let refresh = shared_horizontal_refresh(config, drawable, allocation, damage)
+            .expect("covered shared H footprint");
+        let full = blur_full_source_scissor(config, drawable).unwrap();
+        assert_eq!(intersect_scissor_rects(refresh.source, full), refresh.source);
+        assert!(!refresh.horizontal.is_empty());
+        assert_eq!(refresh.vertical, downsample_scissor(damage.final_output, 3, drawable));
+        let stale = Extent2d::new(96, 74).unwrap();
+        assert!(shared_horizontal_refresh(config, drawable, stale, damage).is_none());
+    }
+
+    #[test]
     fn partial_blur_source_scissor_is_smaller_than_full_refresh() {
         let config = test_backdrop_blur_config(2, 1);
         let drawable_size = DrawableSize {
@@ -1404,9 +1593,9 @@ mod tests {
             height: 600,
         };
         let damage = dirty_region(24.0, 12.0, 2.0, 2.0);
-        let full = blur_source_scissor_for_refresh(config, drawable_size, &damage, true)
+        let full = blur_source_scissor_for_refresh(config, drawable_size, &damage, true, None)
             .expect("full blur source scissor");
-        let partial = blur_source_scissor_for_refresh(config, drawable_size, &damage, false)
+        let partial = blur_source_scissor_for_refresh(config, drawable_size, &damage, false, None)
             .expect("partial blur source scissor");
         assert!(partial.width <= full.width);
         assert!(partial.height <= full.height);

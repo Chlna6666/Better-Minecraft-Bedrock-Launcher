@@ -190,7 +190,12 @@ impl NovaRenderer {
 
     pub(crate) fn poll_offscreen_retirements(&mut self) -> Result<()> {
         if self.has_pollable_offscreen_retirements() {
+            let retired = self.retired_offscreen_targets.len();
             self.poll_pending_submissions()?;
+            if retired != self.retired_offscreen_targets.len() {
+                // No new Present may follow an owner-only retirement.
+                self.sample_memory(true, None);
+            }
         }
         Ok(())
     }
