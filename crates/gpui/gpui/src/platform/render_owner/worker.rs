@@ -178,6 +178,8 @@ pub(super) struct Entry {
     /// a scene waiting for submission. It releases producer credit only.
     #[cfg(target_os = "windows")]
     producer_credit_only: bool,
+    #[cfg(target_os = "windows")]
+    producer_credit_wake_generation: Arc<AtomicU64>,
     schedule: Schedule,
     job_outcome: GpuOwnerJobOutcome,
     #[cfg(not(target_os = "windows"))]
@@ -217,6 +219,8 @@ impl Entry {
             ready_poll_required: false,
             #[cfg(target_os = "windows")]
             producer_credit_only: false,
+            #[cfg(target_os = "windows")]
+            producer_credit_wake_generation: Arc::new(AtomicU64::new(0)),
             schedule: Schedule::default(),
             job_outcome: GpuOwnerJobOutcome::Control,
             #[cfg(not(target_os = "windows"))]
@@ -429,9 +433,20 @@ impl Entry {
                     && self.scene.is_none()
                 {
                     self.producer_credit_only = false;
-                    // An available queue slot is not a display tick. Release
-                    // the producer and let the native cadence select a frame.
-                    self.report(&Ok(false), smallvec::SmallVec::new());
+                    // Default: let the display clock choose the next UI frame.
+                    // Opaque HWND DXGI FIFO can use a real credit to wake a
+                    // latched UI commit instead of also waiting an extra VBlank.
+                    // A timeout, stale generation, or fence grants no credit.
+                    let wake = self.producer_credit_wake_generation.swap(0, Ordering::AcqRel);
+                    let credit_at = (wake != 0
+                        && wake == self.next_ready_registration
+                        && self.renderer.dxgi_hwnd_fifo()
+                        && !self.resize_awaiting_draw
+                        && !self.schedule.is_hidden()
+                        && !self.renderer.has_pending_drawable_size()
+                        && matches!(self.renderer.poll_native_frame_credit(), Ok(true)))
+                        .then_some(now);
+                    self.report_with_credit(&Ok(false), smallvec::SmallVec::new(), credit_at);
                     return;
                 }
                 // Physical Root/Filter retirement is not a visual frame.
@@ -786,6 +801,9 @@ impl Entry {
             // otherwise a callback can overtake an in-flight deferred report and
             // restore a stale waiting=true status after ready was already signaled.
             let autonomous = self.schedule.is_enabled() || cfg!(target_os = "windows");
+            #[cfg(target_os = "windows")]
+            let credit_generation = self.renderer.dxgi_hwnd_fifo()
+                .then(|| self.producer_credit_wake_generation.clone());
             let queue = self.queue.clone();
             let id = self.id;
             let callback = Box::new(move || {
@@ -796,6 +814,10 @@ impl Entry {
                     return;
                 }
                 if autonomous {
+                    #[cfg(target_os = "windows")]
+                    if let Some(credit_generation) = credit_generation {
+                        credit_generation.store(generation, Ordering::Release);
+                    }
                     let result = queue.enqueue(Command::Continue(Instant::now()), || {
                         super::sender()?
                             .send(Box::new(move |worker| worker.drain(id)))
@@ -863,7 +885,16 @@ impl Entry {
     fn report(
         &mut self,
         result: &Result<bool>,
+        completed_animations: smallvec::SmallVec<[crate::SceneAnimationCompletion; 4]>,
+    ) {
+        self.report_with_credit(result, completed_animations, None);
+    }
+
+    fn report_with_credit(
+        &mut self,
+        result: &Result<bool>,
         mut completed_animations: smallvec::SmallVec<[crate::SceneAnimationCompletion; 4]>,
+        credit_at: Option<Instant>,
     ) {
         let _phase = gpu_owner::phases::enter(gpu_owner::phases::Phase::Report);
         self.job_outcome = match result {
@@ -929,7 +960,7 @@ impl Entry {
                         || (self.schedule.is_retrying_submission()
                             && (self.renderer.has_submission_retry() || self.ready_poll_required)))),
             failed: result.is_err(),
-            ready_enqueued_at: None,
+            ready_enqueued_at: credit_at,
             completed_animations,
         });
     }

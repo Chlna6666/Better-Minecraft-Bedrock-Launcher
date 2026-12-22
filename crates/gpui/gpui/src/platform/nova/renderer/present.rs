@@ -1808,7 +1808,15 @@ impl NovaRenderer {
             if sample_due && let Some(limit) = self.adaptive_pacing.observe(feedback) {
                 // Native latency is a separate, optional actuator. GPU admission remains
                 // fence-safe even if a platform cannot adjust its display queue.
-                let native_result = lock_backend(&self.backend).set_frame_latency_limit(self.swapchain, limit as u32);
+                #[cfg(target_os = "windows")]
+                let fixed_native_queue = self.dxgi_hwnd_fifo();
+                #[cfg(not(target_os = "windows"))]
+                let fixed_native_queue = false;
+                let native_result = if fixed_native_queue {
+                    Ok(Some(self.surface_config.desired_maximum_frame_latency))
+                } else {
+                    lock_backend(&self.backend).set_frame_latency_limit(self.swapchain, limit as u32)
+                };
                 match native_result {
                     Ok(native_limit) => log::debug!(target: "gpui_present_feedback",
                         "window={:?} gpu_frame_limit={} native_frame_limit={native_limit:?}", packet.window_id, limit),

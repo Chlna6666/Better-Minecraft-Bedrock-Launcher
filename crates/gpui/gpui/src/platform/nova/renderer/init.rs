@@ -118,6 +118,10 @@ impl NovaRenderer {
         }
         let surface_alpha = Self::alpha_state_on_backend(backend, transparent);
         surface_config.alpha_mode = surface_alpha.swapchain_mode;
+        #[cfg(target_os = "windows")]
+        if matches!(backend, RendererBackend::NovaDx11 | RendererBackend::NovaDx12) {
+            super::tune_dxgi_fifo_surface(&mut surface_config);
+        }
         let present_mode = surface_config.present_mode;
         crate::diagnostics::performance_metrics::record_gpu_surface_metrics(
             &format!("{:?}", surface_config.format),

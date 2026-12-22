@@ -29,6 +29,25 @@ pub(crate) fn present_mode(mode: &str) -> PresentModePreference {
     }
 }
 
+pub(crate) fn renderer_present_mode(
+    mode: &str,
+    backend: gpui::RendererBackend,
+) -> PresentModePreference {
+    let resolved = if backend == gpui::RendererBackend::Auto {
+        gpui::RendererBackend::platform_default()
+    } else {
+        backend
+    };
+    if cfg!(target_os = "windows")
+        && matches!(resolved, gpui::RendererBackend::NovaDx11 | gpui::RendererBackend::NovaDx12)
+        && normalized_mode(mode) == "vsync"
+    {
+        PresentModePreference::Fifo
+    } else {
+        present_mode(mode)
+    }
+}
+
 /// Launch flags affect only this process. The user's persisted preference is never overwritten.
 pub(crate) fn effective_mode<'a>(
     persisted_mode: &'a str,
@@ -73,6 +92,21 @@ mod tests {
         assert_eq!(present_mode("vsync"), PresentModePreference::AutoVsync);
         assert!(frame_clock("auto", 300).fps().is_none());
         assert!(frame_clock("unknown", 300).fps().is_none());
+    }
+
+    #[test]
+    fn strict_fifo_is_only_used_by_windows_dxgi_vsync() {
+        use gpui::RendererBackend::{NovaDx11, NovaDx12, NovaVulkan};
+        let expected = if cfg!(target_os = "windows") {
+            PresentModePreference::Fifo
+        } else {
+            PresentModePreference::AutoVsync
+        };
+        assert_eq!(renderer_present_mode("vsync", NovaDx11), expected);
+        assert_eq!(renderer_present_mode("vsync", NovaDx12), expected);
+        assert_eq!(renderer_present_mode("vsync", NovaVulkan), PresentModePreference::AutoVsync);
+        assert_eq!(renderer_present_mode("custom", NovaDx11), PresentModePreference::AutoVsync);
+        assert_eq!(renderer_present_mode("unlimited", NovaDx11), PresentModePreference::Immediate);
     }
 
     #[test]

@@ -168,7 +168,9 @@ impl GpuReportMailbox {
             previous.pending = incoming.pending;
             previous.waiting_for_frame_ready = incoming.waiting_for_frame_ready;
             previous.failed |= incoming.failed;
-            if previous.ready_enqueued_at.is_none() {
+            if incoming.waiting_for_frame_ready || incoming.submitted || incoming.failed {
+                previous.ready_enqueued_at = None;
+            } else if incoming.ready_enqueued_at.is_some() {
                 previous.ready_enqueued_at = incoming.ready_enqueued_at;
             }
             previous
@@ -798,6 +800,16 @@ fn should_use_no_redirection_bitmap(
         )
 }
 
+fn prefers_opaque_fifo_hwnd(
+    renderer_options: &RendererOptions,
+    backend: RendererBackend,
+    transparent: bool,
+) -> bool {
+    !transparent
+        && matches!(backend, RendererBackend::NovaDx11 | RendererBackend::NovaDx12)
+        && renderer_options.present_mode == PresentModePreference::Fifo
+}
+
 fn renderer_backend_candidates(
     renderer_options: &RendererOptions,
     resolved_backend: RendererBackend,
@@ -1330,6 +1342,7 @@ fn create_windows_renderer(initialization: WindowsRendererInitialization) -> Res
         transparent,
         atlas,
         no_redirection_bitmap_for_transparency,
+        composed,
     } = initialization;
     let drawable_size = logical_size
         .to_device_pixels(scale_factor)
@@ -1338,23 +1351,37 @@ fn create_windows_renderer(initialization: WindowsRendererInitialization) -> Res
     let mut last_error = None;
 
     for (candidate_index, candidate) in renderer_backend_candidates.into_iter().enumerate() {
-        // DX11/DX12 windows are composed: the previous visual survives ResizeBuffers, so
-        // a live resize never exposes an undefined client area.
-        let candidate_composed =
+        let composition_available =
             should_use_no_redirection_bitmap(disable_direct_composition, true, candidate);
-        configure_renderer_window_style(&window, candidate_composed)?;
-        match NovaRenderer::with_atlas(
-            &window,
-            candidate,
-            &renderer_options,
-            GpuSubmissionMode::Deferred,
-            drawable_size,
-            transparent || candidate_composed,
-            atlas.clone(),
-        ) {
+        let prefer_hwnd = prefers_opaque_fifo_hwnd(&renderer_options, candidate, transparent);
+        let mut candidate_composed = composition_available && !prefer_hwnd;
+        let create = |use_composition| {
+            configure_renderer_window_style(&window, use_composition)?;
+            NovaRenderer::with_atlas(
+                &window,
+                candidate,
+                &renderer_options,
+                GpuSubmissionMode::Deferred,
+                drawable_size,
+                transparent || use_composition,
+                atlas.clone(),
+            )
+        };
+        let result = match create(candidate_composed) {
+            Err(error) if prefer_hwnd && composition_available => {
+                // Keep the existing DirectComposition path if this adapter
+                // cannot create the opaque HWND FIFO swapchain.
+                log::warn!("opaque FIFO HWND unavailable on {candidate:?}; falling back to DirectComposition: {error:#}");
+                candidate_composed = true;
+                create(true)
+            }
+            result => result,
+        };
+        match result {
             Ok(renderer) => {
+                composed.store(candidate_composed, Ordering::Release);
                 no_redirection_bitmap_for_transparency.store(
-                    should_use_no_redirection_bitmap(disable_direct_composition, true, candidate),
+                    composition_available,
                     Ordering::Release,
                 );
                 let gpu_specs = renderer.gpu_specs();
@@ -1542,6 +1569,7 @@ struct WindowsRendererInitialization {
     transparent: bool,
     atlas: NovaRendererAtlas,
     no_redirection_bitmap_for_transparency: Arc<AtomicBool>,
+    composed: Arc<AtomicBool>,
 }
 
 struct WindowsRendererWindowHandle {
@@ -1639,7 +1667,7 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) pending_renderer_size: Cell<Option<PendingWindowsResize>>,
     /// DirectComposition-backed presentation: the previous visual stays published and is
     /// stretched across a native resize, so the client area never shows undefined black.
-    composed: bool,
+    composed: Arc<AtomicBool>,
     fallback_corner_radius: Option<Pixels>,
     pub(crate) winit_window: OnceCell<Arc<WinitWindow>>,
     pending_scene: RefCell<Option<QueuedScene>>,
@@ -1797,8 +1825,10 @@ impl WindowsWindow {
         }
         // Readiness reports release latched producer work even when the submitted
         // scene has no retained animation and therefore no presentation continuation.
+        let pending_request = self.0.state.borrow().pending_frame_request.get();
         if !frame.waiting_for_frame_ready
-            && self.0.state.borrow().pending_frame_request.get().requires_frame()
+            && pending_request.requires_frame()
+            && !frame.ready_enqueued_at.is_some_and(|ready_at| self.dispatch_dxgi_credit_ui_commit(ready_at))
             && !self.request_native_frame_tick()
         {
             self.window().request_redraw();
@@ -1812,11 +1842,42 @@ impl WindowsWindow {
         }
     }
 
+    fn dispatch_dxgi_credit_ui_commit(&self, ready_at: Instant) -> bool {
+        // The graphics owner emits this marker only for a verified DXGI slot.
+        // Treat it as a one-shot producer wake, not a fabricated VBlank. Resize,
+        // unfocused/hidden windows, background and presentation-only animation
+        // retain the original display cadence. A delayed mailbox event can
+        // never initiate an immediate draw against a replaced surface.
+        if self.0.frame_dispatch_in_progress.get()
+            || self.0.pending_resize.get().is_some()
+            || self.0.pending_renderer_size.get().is_some()
+            || self.0.pending_native_size_retry.get()
+            || self.0.size_epoch.get() != self.0.committed_epoch.get()
+            || ready_at.elapsed() > Duration::from_millis(4)
+            || !self.0.vsync_scheduler.uses_display_clock()
+            || !self.window().has_focus()
+            || self.current_visibility() != WindowVisibility::Visible
+            || self.ui_frame_backpressured()
+            || !self.0.state.try_borrow().is_ok_and(|state| {
+                state.pending_frame_request.get().ui_commit_required()
+            })
+        {
+            return false;
+        }
+        self.dispatch_pending_update_with_vsync(None);
+        true
+    }
+
     fn submit_render_packet(
         &self,
         packet: PresentationPacket,
         framebuffer_only: bool,
     ) -> PlatformFrameResult {
+        // A redraw already in transit can outlive minimization. Keep its latest
+        // damage latched rather than sending another draw to the GPU owner.
+        if self.is_content_ready() && self.current_visibility() != WindowVisibility::Visible {
+            return defer_scene_until_native_frame(self, packet, framebuffer_only);
+        }
         // The early presentation phase still owns the previous layout. Only
         // a real UI Draw may consume the new native extent; framebuffer replay
         // here would acknowledge a resized surface containing an old-size scene.
@@ -1923,8 +1984,8 @@ impl WindowsWindow {
                 .log_err()
         });
         let transparent_background = should_use_transparent_background(&params);
-        let composed =
-            should_use_no_redirection_bitmap(disable_direct_composition, true, renderer_backend);
+        let composed = should_use_no_redirection_bitmap(disable_direct_composition, true, renderer_backend)
+            && !prefers_opaque_fifo_hwnd(&renderer_options, renderer_backend, transparent_background);
         let use_native_decorations = should_use_native_decorations(&params);
         let client_corner_preference =
             corner_preference_to_windows(params.window_corner_preference);
@@ -2022,6 +2083,7 @@ impl WindowsWindow {
         let winit_window = Arc::new(winit_window);
         let renderer_atlas = NovaRendererAtlas::new();
         let no_redirection_bitmap_for_transparency = Arc::new(AtomicBool::new(false));
+        let composed = Arc::new(AtomicBool::new(composed));
         let renderer_initialization = WindowsRendererInitialization {
             window: WindowsRendererWindowHandle::new(winit_window.clone())?,
             logical_size: actual_logical_size,
@@ -2033,6 +2095,7 @@ impl WindowsWindow {
             transparent: transparent_background,
             atlas: renderer_atlas.clone(),
             no_redirection_bitmap_for_transparency: no_redirection_bitmap_for_transparency.clone(),
+            composed: composed.clone(),
         };
         let cell = OnceCell::new();
         cell.set(winit_window)
@@ -2177,7 +2240,7 @@ impl WindowsWindow {
                     != WindowBackgroundAppearance::Opaque;
                 // A composed opaque window still uses the premultiplied composition
                 // surface; its fully opaque root makes the output visually identical.
-                let composition = transparent || self.0.composed;
+                let composition = transparent || self.0.composed.load(Ordering::Acquire);
                 if let Err(error) = self.configure_renderer_transparency_style(composition) {
                     self.finish_renderer_initialization(Err(error));
                     return;
@@ -2342,7 +2405,7 @@ impl WindowsWindow {
     fn request_native_resize_cover(&self, size: Size<DevicePixels>) {
         // Composition keeps the old pixels at 1:1 while the exposed margin waits
         // for its matching Scene. Do not queue whole-window stretch/reset work.
-        if self.0.composed
+        if self.0.composed.load(Ordering::Acquire)
             && self
                 .0
                 .no_redirection_bitmap_for_transparency
@@ -2520,6 +2583,9 @@ impl WindowsWindow {
         &self,
         vsync_timing: Option<(crate::vsync::VSyncEventTiming, Instant)>,
     ) {
+        if self.is_content_ready() && self.current_visibility() != WindowVisibility::Visible {
+            return;
+        }
         // A frame callback may synchronously pump another native message. Leave any newly queued
         // resize/frame request in its latest-wins slot for the next timer or redraw instead of
         // taking it while the callback is temporarily removed from `Callbacks`.
@@ -3072,13 +3138,19 @@ impl PlatformWindow for WindowsWindow {
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         let transparent = background_appearance != WindowBackgroundAppearance::Opaque;
         let old_transparent = self.background_appearance() != WindowBackgroundAppearance::Opaque;
+        // Keep a working opaque DirectComposition fallback on repeated opaque
+        // appearance updates; an actual transparency change still switches paths.
+        let composition = transparent
+            || (!old_transparent && self.0.composed.load(Ordering::Acquire));
         let renderer_ready = matches!(&*self.0.renderer.borrow(), WindowsRendererState::Ready(_));
         self.window().set_transparent(transparent);
         if renderer_ready
-            && let Err(error) = self.configure_renderer_transparency_style(transparent)
+            && let Err(error) = self.configure_renderer_transparency_style(composition)
         {
             self.window().set_transparent(old_transparent);
-            if let Err(restore_error) = self.configure_renderer_transparency_style(old_transparent)
+            if let Err(restore_error) = self.configure_renderer_transparency_style(
+                old_transparent || self.0.composed.load(Ordering::Acquire),
+            )
             {
                 log::warn!("failed to restore Windows renderer style: {restore_error:#}");
             }
@@ -3100,7 +3172,11 @@ impl PlatformWindow for WindowsWindow {
             apply_window_background_appearance(hwnd, background_appearance);
         }
         if let WindowsRendererState::Ready(renderer) = &mut *self.0.renderer.borrow_mut() {
-            renderer.update_transparency(transparent);
+            self.0.composed.store(
+                composition && self.0.no_redirection_bitmap_for_transparency.load(Ordering::Acquire),
+                Ordering::Release,
+            );
+            renderer.update_transparency(composition);
         }
     }
 

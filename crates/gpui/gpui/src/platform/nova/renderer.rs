@@ -105,6 +105,22 @@ pub(super) fn backend_present_mode(
     }
 }
 
+// Two DXGI credits let the opaque FIFO producer overlap the compositor's
+// current flip while the existing GPU fence limit still owns frame resources.
+#[cfg(target_os = "windows")]
+fn tune_dxgi_fifo_surface(config: &mut SurfaceConfig) {
+    if config.present_mode == gfx_core::PresentMode::Fifo {
+        let (images, credits) = if config.alpha_mode == gfx_core::CompositeAlphaMode::Opaque {
+            (3, 2)
+        } else {
+            // Transparent DirectComposition retains its established contract.
+            (0, 0)
+        };
+        config.desired_image_count = images;
+        config.desired_maximum_frame_latency = credits;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DrawableSize {
     pub(super) width: u32,
@@ -443,6 +459,13 @@ impl NovaRenderer {
     #[cfg(target_os = "windows")]
     pub(crate) fn poll_native_frame_credit(&mut self) -> Result<bool> {
         lock_backend(&self.backend).check_present_readiness(self.swapchain)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn dxgi_hwnd_fifo(&self) -> bool {
+        matches!(self.backend_info.label(), "nova-dx11" | "nova-dx12")
+            && self.surface_config.present_mode == gfx_core::PresentMode::Fifo
+            && self.surface_config.alpha_mode == gfx_core::CompositeAlphaMode::Opaque
     }
 
     pub(crate) fn reset_pacing_evidence(&mut self) {

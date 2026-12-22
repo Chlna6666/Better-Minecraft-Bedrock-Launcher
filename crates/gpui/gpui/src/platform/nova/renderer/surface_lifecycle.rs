@@ -694,6 +694,14 @@ impl NovaRenderer {
             desired_image_count: self.surface_config.desired_image_count,
             desired_maximum_frame_latency: self.surface_config.desired_maximum_frame_latency,
         };
+        #[cfg(target_os = "windows")]
+        let config = {
+            let mut config = config;
+            if matches!(self.backend_info.label(), "nova-dx11" | "nova-dx12") {
+                super::tune_dxgi_fifo_surface(&mut config);
+            }
+            config
+        };
         let next_path_mask_size = self.path_texture_size;
         let path_mask_target_descriptor = self.path_mask_target_descriptor(next_path_mask_size);
         let backdrop_blur_target_descriptor = self.backdrop_blur_target_descriptor(config.size);
@@ -874,6 +882,7 @@ impl NovaRenderer {
         self.invalidate_backdrop_blur_cache();
         self.swapchain_warmup_frames = SWAPCHAIN_WARMUP_FRAME_COUNT;
         self.activate_frame_resources(self.current_frame_resource_index)?;
+        self.surface_config = config;
         self.surface_alpha = alpha;
         self.adaptive_pacing.surface_changed();
         Ok(())

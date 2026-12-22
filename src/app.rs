@@ -293,7 +293,7 @@ pub(crate) fn run(bootstrap: AppBootstrap) -> Result<()> {
     // coalesce per window. Only unlimited selects Immediate before GPU creation.
     gpui::set_default_frame_clock(crate::frame_rate::frame_clock(frame_mode, frame_fps));
     let renderer_options = gpui::RendererOptions {
-        present_mode: crate::frame_rate::present_mode(frame_mode),
+        present_mode: crate::frame_rate::renderer_present_mode(frame_mode, bootstrap.renderer_backend),
         backend: bootstrap.renderer_backend,
         adapter_name: bootstrap.gpu_adapter_name.clone(),
         power_preference: gpu_power_preference_for_adapter(bootstrap.gpu_adapter_name.as_deref()),
