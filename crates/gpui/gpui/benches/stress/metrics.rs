@@ -278,6 +278,16 @@ impl Memory {
 #[derive(Default, Serialize, Deserialize)]
 pub struct Report {
     pub pages: Vec<Measurement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_cycle: Vec<MemoryCyclePoint>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct MemoryCyclePoint {
+    pub stage: usize,
+    pub page: Page,
+    pub point: String,
+    pub snapshot: gpui::GpuiMemorySnapshot,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -291,6 +301,8 @@ pub struct Measurement {
     pub vsync_wakes: usize,
     pub vsync_refresh_us: usize,
     pub vsync_interval_us: usize,
+    #[serde(default)]
+    pub backend_ready_wakes: usize,
     pub build_us: Distribution,
     pub layout_us: Distribution,
     prepaint_us: Distribution,
@@ -466,7 +478,9 @@ impl Report {
             jobs.drain(..jobs.len().saturating_sub(120));
             jobs.shrink_to_fit();
         }
-        self.pages.retain(|r| r.page != result.page);
+        if !config.memory_cycle {
+            self.pages.retain(|r| r.page != result.page);
+        }
         self.pages.push(result);
     }
 
@@ -482,6 +496,11 @@ impl Report {
 
 fn presents(s: &PerformanceMetricsSnapshot) -> usize {
     s.direct_present_count + s.retained_present_count
+}
+
+// Cadenced diagnostic draws exercise several successive retained commits.
+fn required_scene_checks(config: &Config, samples: usize) -> usize {
+    if config.verify_local_every == 1 { samples } else { (samples / config.verify_local_every).max(2) }
 }
 
 fn viewport(s: &PerformanceMetricsSnapshot) -> [usize; 3] {
@@ -897,7 +916,7 @@ impl Run {
             check(motion.geometry_samples > 0 && motion.min_full_panes == config.motion.layers,
                 "animated blur fixture lost or clipped a pane");
             check(motion.moved_back_frames + motion.moved_pane_frames + motion.moved_front_frames
-                >= motion.geometry_samples, "animated blur fixture did not move");
+                + motion.changed_glass_frames >= motion.geometry_samples, "animated blur fixture did not move");
             if config.motion.layers > 1 {
                 match config.motion.stacking {
                     crate::motion_blur::Stacking::Disjoint =>
@@ -909,7 +928,7 @@ impl Run {
                 }
             }
             if config.verify_local {
-                check(motion.scene_checks >= self.samples && motion.scene_transitions > 0,
+                check(motion.scene_checks >= required_scene_checks(config, self.samples) && motion.scene_transitions > 0,
                     "animated blur Scene was not checked or never changed");
             }
         }
@@ -917,7 +936,7 @@ impl Run {
             let report = workspace.report();
             check(workspace.report_valid(), "sibling workload lost rows or never mutated");
             if config.verify_local {
-                check(report.scene_checks >= self.samples && report.scene_transitions > 0,
+                check(report.scene_checks >= required_scene_checks(config, self.samples) && report.scene_transitions > 0,
                     "sibling scene oracle did not observe all sampled frames and real visual changes");
             }
             report
@@ -941,7 +960,7 @@ impl Run {
                     "terminal geometry probe did not sample displayed frames");
             }
             if config.verify_local {
-                check(local.scene_checks >= self.samples && local.scene_transitions != 0,
+                check(local.scene_checks >= required_scene_checks(config, self.samples) && local.scene_transitions != 0,
                     "oracle did not compare every drawn frame or detected no visible state changes");
             }
         }
@@ -971,6 +990,11 @@ impl Run {
             vsync_wakes: vsync.map_or(0, |v| v.wake_count.saturating_sub(previous_wakes)),
             vsync_refresh_us: vsync.map_or(0, |v| v.refresh_period_p50_micros),
             vsync_interval_us: vsync.map_or(0, |v| v.wake_interval_p50_micros),
+            backend_ready_wakes: s.window_metrics.first().map_or(0, |w| {
+                w.backend_ready.wake_count.saturating_sub(
+                    before.window_metrics.first().map_or(0, |b| b.backend_ready.wake_count)
+                )
+            }),
             build_us,
             owner_us,
             gpu_main_pass_us: distribution(self.owner.completed_main_pass_ns.iter().map(|ns| ns / 1000)),

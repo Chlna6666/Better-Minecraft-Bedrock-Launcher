@@ -247,3 +247,23 @@ Default `none` does not change any existing case. Under `--verify-local`, compar
 both parent and child changes against a full rebuild before collecting A/B
 latencies with the Windows FIFO helper. A frame that changes constraints is
 allowed to remeasure and place children.
+
+### Large non-virtual sibling tree
+
+`--scenario=local-siblings --load=4 --siblings-rows=16700 --siblings-count=16 --siblings-pattern=spread`
+changes the number of real sibling views without changing the default workload. Each row has
+multiple native layout nodes. The JSON separates attached row count, resident native tree node
+count, per-frame layout requests, and Scene primitives; a clipped row need not produce a visible
+primitive. Start with the normal and intermediate sizes before trying 100000 actual rows.
+Use `--siblings-operation=replace`, `remove-insert`, `reorder` or `mixed` to keep the structural
+workload, and `--siblings-parent-update=width-sweep` to add a real parent width mutation.
+
+Use `--siblings-notify=regional` to send row model changes through the exact
+committed owner plus its clipped damage region, rather than a plain entity
+Notify. The default route and row/scene workload are unchanged. In this mode
+`region_deliveries` records [owners notified this way, entity Notify fallbacks]
+since the end of warmup. `region_dispatch_us` records [total, maximum individual]
+notification wall time, separate from CPU frame construction. Parent structural
+notifications are unchanged.
+
+For alternating remove/insert Scene checks, choose an odd cadence such as --verify-local-every=7; even cadences can inspect only one phase.

@@ -21,8 +21,16 @@ pub(crate) struct Options {
     #[serde(default, skip_serializing_if = "ParentUpdate::is_none")]
     parent_update: ParentUpdate,
     pub count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<usize>,
     pub spread: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    wrap_probe: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    regional_notify: bool,
 }
+
+fn disabled(enabled: &bool) -> bool { !enabled }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -31,6 +39,7 @@ enum ParentUpdate {
     None,
     Paint,
     Resize,
+    WidthSweep,
 }
 
 impl ParentUpdate {
@@ -39,7 +48,7 @@ impl ParentUpdate {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { operation: Operation::Patch, parent_update: ParentUpdate::None, count: 1, spread: false }
+        Self { operation: Operation::Patch, parent_update: ParentUpdate::None, count: 1, rows: None, spread: false, wrap_probe: false, regional_notify: false }
     }
 }
 
@@ -59,11 +68,27 @@ impl Options {
                 "none" => ParentUpdate::None,
                 "paint" => ParentUpdate::Paint,
                 "resize" => ParentUpdate::Resize,
-                _ => anyhow::bail!("siblings parent update must be none, paint or resize"),
+                "width-sweep" => ParentUpdate::WidthSweep,
+                _ => anyhow::bail!("siblings parent update must be none, paint, resize or width-sweep"),
+            },
+            "--siblings-notify" => self.regional_notify = match value {
+                "entity" => false,
+                "regional" => true,
+                _ => anyhow::bail!("siblings notify must be entity or regional"),
+            },
+            "--siblings-text" => self.wrap_probe = match value {
+                "default" => false,
+                "wrap" => true,
+                _ => anyhow::bail!("siblings text must be default or wrap"),
             },
             "--siblings-count" => {
                 self.count = value.parse()?;
                 anyhow::ensure!(matches!(self.count, 1 | 4 | 16), "siblings count must be 1, 4 or 16");
+            }
+            "--siblings-rows" => {
+                let rows = value.parse()?;
+                anyhow::ensure!((1024..=100_000).contains(&rows), "siblings rows must be 1024..=100000");
+                self.rows = Some(rows);
             }
             "--siblings-pattern" => self.spread = match value {
                 "cluster" => false,
@@ -96,11 +121,12 @@ struct Model {
 struct Row {
     model: Model,
     counter: Counter,
+    wrap_probe: bool,
 }
 
 impl Row {
-    fn mount(model: Model, counter: &Counter, cx: &mut App) -> Entity<Self> {
-        cx.new(|_| Self { model, counter: counter.clone() })
+    fn mount(model: Model, counter: &Counter, wrap_probe: bool, cx: &mut App) -> Entity<Self> {
+        cx.new(|_| Self { model, counter: counter.clone(), wrap_probe })
     }
 }
 
@@ -108,9 +134,7 @@ impl Render for Row {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         record(&self.counter, |c| c.rebuilt += 1);
         let Model { serial, ticks, tall } = self.model;
-        CountedDiv {
-            inner: div()
-                .flex_none()
+        let row = div().flex_none()
                 .flex()
                 .items_center()
                 .gap_4()
@@ -121,10 +145,13 @@ impl Render for Row {
                     (true, false) => 0x274f63, (false, false) => 0x3b4668,
                 }))
                 .child(div().w(px(80.)).child(format!("R{serial:06}")))
-                .child(div().w(px(72.)).child(format!("{:05}", ticks % 100_000)))
-                .child("GPUI   ·   native sibling row"),
-            counter: self.counter.clone(),
-        }
+                .child(div().w(px(72.)).child(format!("{:05}", ticks % 100_000)));
+        // Keep the legacy load intact. This extra fixture winds several
+        // words into a narrow flex cell and deliberately overflows fixed rows.
+        let inner = if self.wrap_probe {
+            row.child(div().flex_1().min_w_0().child("Wrapped letter groups change height at tiny widths"))
+        } else { row.child("GPUI   ·   native sibling row") };
+        CountedDiv { inner, counter: self.counter.clone() }
     }
 }
 
@@ -133,6 +160,7 @@ pub(crate) struct Parent {
     rebuilds: usize,
     parent_update: ParentUpdate,
     parent_odd: bool,
+    probe_width: f32,
 }
 
 impl Render for Parent {
@@ -143,11 +171,12 @@ impl Render for Parent {
         if self.parent_update.is_none() { return root; }
         // This absolute overlay follows the rows in paint order. It does
         // not participate in sizing any row or in ordinary child indices.
-        let root = if self.parent_update == ParentUpdate::Resize && self.parent_odd {
-            root.w(gpui::relative(0.96))
-        } else {
-            root
+        let ratio = match self.parent_update {
+            ParentUpdate::Resize if self.parent_odd => 0.96,
+            ParentUpdate::WidthSweep => self.probe_width,
+            _ => 1.0,
         };
+        let root = if ratio == 1.0 { root } else { root.w(gpui::relative(ratio)) };
         root.relative().child(div().absolute().left(px(0.)).top(px(0.)).bottom(px(0.)).w(px(2.))
             .bg(rgb(if self.parent_odd { 0x78baf7 } else { 0x566793 })))
     }
@@ -158,12 +187,23 @@ pub(crate) struct Report {
     pub expected_rows: usize,
     pub mounted_min: usize,
     pub mounted_max: usize,
+    pub native_nodes_at_measure_start: Option<usize>,
+    pub native_nodes_min: Option<usize>,
+    pub native_nodes_max: Option<usize>,
     pub scene_checks: usize,
     pub scene_transitions: usize,
     pub callbacks: Counts,
     pub warmup_callbacks: Counts,
     pub parent_rebuilt: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    region_deliveries: Option<[usize; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    region_dispatch_us: Option<[u64; 2]>,
     pub mutation_digest: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    width_first_measured_step: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    width_end_measured_step: Option<usize>,
     operations: Operations,
 }
 
@@ -177,6 +217,8 @@ pub(crate) struct Workspace {
     detached: Vec<(usize, Entity<Row>)>,
     parent_start: usize,
     parent_sample: usize,
+    region_deliveries: [usize; 2],
+    region_dispatch_ns: [u64; 2],
     step: usize,
     serial: usize,
     counters: Operations,
@@ -185,23 +227,29 @@ pub(crate) struct Workspace {
     max: usize,
     scene_checks: usize,
     scene_transitions: usize,
+    native_nodes_at_measure_start: Option<usize>,
+    native_nodes_min: Option<usize>,
+    native_nodes_max: Option<usize>,
 }
 
 impl Workspace {
     pub(crate) fn new(options: Options, load: usize, cx: &mut App) -> Self {
-        let total = 1024 * load;
+        let total = options.rows.unwrap_or(1024 * load);
         let counter = Counter::default();
         let rows = (0..total)
-            .map(|serial| Row::mount(Model { serial, ..Model::default() }, &counter, cx))
+            .map(|serial| Row::mount(Model { serial, ..Model::default() }, &counter, options.wrap_probe, cx))
             .collect();
         Self {
             options, total, counter,
-            parent: cx.new(|_| Parent { rows, rebuilds: 0, parent_update: options.parent_update, parent_odd: false }),
+            parent: cx.new(|_| Parent { rows, rebuilds: 0, parent_update: options.parent_update, parent_odd: false, probe_width: 1.0 }),
             counter_start: Counts::default(), cut: None,
             detached: Vec::with_capacity(options.count),
-            parent_start: 0, parent_sample: 0, step: 0, serial: total,
+            parent_start: 0, parent_sample: 0, region_deliveries: [0; 2], region_dispatch_ns: [0; 2], step: 0, serial: total,
             counters: Operations::default(), digest: 0, min: total, max: total,
             scene_checks: 0, scene_transitions: 0,
+            native_nodes_at_measure_start: None,
+            native_nodes_min: None,
+            native_nodes_max: None,
         }
     }
 
@@ -209,9 +257,14 @@ impl Workspace {
         self.parent.clone()
     }
 
-    pub(crate) fn start_measurement(&mut self, cx: &App) {
+    pub(crate) fn start_measurement(&mut self, cx: &App, native_nodes: Option<usize>) {
+        self.native_nodes_at_measure_start = native_nodes;
+        self.native_nodes_min = native_nodes;
+        self.native_nodes_max = native_nodes;
         self.cut = Some(self.step);
         self.counter_start = self.counter.get();
+        self.region_deliveries = [0; 2];
+        self.region_dispatch_ns = [0; 2];
         self.parent_start = self.parent.read(cx).rebuilds;
         let current = self.parent.read(cx).rows.len();
         self.min = current;
@@ -223,11 +276,15 @@ impl Workspace {
         self.scene_transitions += usize::from(changed);
     }
 
-    pub(crate) fn measure_finished_frame(&mut self, cx: &App) {
+    pub(crate) fn measure_finished_frame(&mut self, cx: &App, native_nodes: Option<usize>) {
+        if self.cut.is_some() && let Some(nodes) = native_nodes {
+            self.native_nodes_min = Some(self.native_nodes_min.map_or(nodes, |old| old.min(nodes)));
+            self.native_nodes_max = Some(self.native_nodes_max.map_or(nodes, |old| old.max(nodes)));
+        }
         self.parent_sample = self.parent.read(cx).rebuilds;
     }
 
-    pub(crate) fn advance(&mut self, cx: &mut App) {
+    pub(crate) fn advance(&mut self, window: &mut Window, cx: &mut App) {
         let op = if !self.detached.is_empty() {
             Operation::RemoveInsert
         } else if self.options.operation == Operation::Mixed {
@@ -263,7 +320,18 @@ impl Workspace {
                         row.model.tall = !row.model.tall;
                     }
                     apply_digest(index, row.model);
-                    cx.notify();
+                    let regional = if self.options.regional_notify {
+                        let start = std::time::Instant::now();
+                        let sent = window.benchmark_notify_view_region(cx.entity_id(), cx);
+                        let ns = start.elapsed().as_nanos() as u64;
+                        self.region_dispatch_ns[0] = self.region_dispatch_ns[0].saturating_add(ns);
+                        self.region_dispatch_ns[1] = self.region_dispatch_ns[1].max(ns);
+                        self.region_deliveries[usize::from(!sent)] += 1;
+                        sent
+                    } else {
+                        false
+                    };
+                    if !regional { cx.notify(); }
                 });
             }
             changed[if op == Operation::Patch { 0 } else { 5 }] = n;
@@ -275,7 +343,7 @@ impl Workspace {
                             let old = parent.rows[index].read(cx).model;
                             let model = Model { serial: self.serial, ticks: old.ticks + 1, tall: old.tall };
                             self.serial += 1;
-                            parent.rows[index] = Row::mount(model, &self.counter, cx);
+                            parent.rows[index] = Row::mount(model, &self.counter, self.options.wrap_probe, cx);
                             apply_digest(index, model);
                         }
                         changed[1] = n;
@@ -312,8 +380,18 @@ impl Workspace {
             });
         }
         if !self.options.parent_update.is_none() {
+            let probe_min = if self.options.wrap_probe { 0.28 } else { 0.15 };
             self.parent.update(cx, |parent, cx| {
                 parent.parent_odd = !parent.parent_odd;
+                if parent.parent_update == ParentUpdate::WidthSweep {
+                    // First edit children at the native width, then alternate a
+                    // small slack-only change with a real below-minimum reflow.
+                    parent.probe_width = match (step / 4) % 6 {
+                        2 | 4 => 0.96,
+                        3 => probe_min,
+                        _ => 1.0,
+                    };
+                }
                 cx.notify();
             });
             self.digest = self.digest.rotate_left(11) ^ (0x9e37 + (step % 2) as u64);
@@ -338,12 +416,19 @@ impl Workspace {
             expected_rows: self.total,
             mounted_min: self.min,
             mounted_max: self.max,
+            native_nodes_at_measure_start: self.native_nodes_at_measure_start,
+            native_nodes_min: self.native_nodes_min,
+            native_nodes_max: self.native_nodes_max,
             scene_checks: self.scene_checks,
             scene_transitions: self.scene_transitions,
             callbacks: self.counter.get().since(self.counter_start),
             warmup_callbacks: self.counter_start,
             parent_rebuilt: self.parent_sample.saturating_sub(self.parent_start),
+            region_deliveries: self.options.regional_notify.then_some(self.region_deliveries),
+            region_dispatch_us: self.options.regional_notify.then(|| self.region_dispatch_ns.map(|ns| ns / 1_000)),
             mutation_digest: self.digest,
+            width_first_measured_step: if self.options.parent_update == ParentUpdate::WidthSweep { self.cut } else { None },
+            width_end_measured_step: (self.options.parent_update == ParentUpdate::WidthSweep).then_some(self.step),
             operations: self.counters,
         }
     }
@@ -358,7 +443,9 @@ impl Workspace {
         // The cold frame processed all rows, and only an explicit removal
         // may alter the number attached to the actual parent.
         self.counter_start.rebuilt >= self.total
+            && self.counter_start.requested_layout >= self.total
             && self.counter_start.painted >= self.total
+            && self.native_nodes_min.is_some_and(|nodes| nodes >= attached_min)
             && self.min >= attached_min && self.max == self.total
             && self.counter.get().changed > self.counter_start.changed
     }

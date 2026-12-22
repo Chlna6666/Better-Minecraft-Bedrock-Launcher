@@ -13,6 +13,8 @@ pub(crate) enum Motion {
     Front,
     Panes,
     BackFront,
+    TopGlass,
+    BottomGlass,
     #[default]
     All,
 }
@@ -25,6 +27,13 @@ impl Motion {
     }
     fn panes(self) -> bool {
         matches!(self, Self::Panes | Self::All)
+    }
+    fn glass_pane(self, layers: usize) -> Option<usize> {
+        match self {
+            Self::TopGlass => layers.checked_sub(1),
+            Self::BottomGlass => Some(0),
+            _ => None,
+        }
     }
 }
 
@@ -82,6 +91,8 @@ impl Options {
                     "front" => Motion::Front,
                     "panes" => Motion::Panes,
                     "back-front" => Motion::BackFront,
+                    "top-glass" => Motion::TopGlass,
+                    "bottom-glass" => Motion::BottomGlass,
                     "all" => Motion::All,
                     _ => bail!("unknown blur motion {value}"),
                 }
@@ -155,6 +166,8 @@ pub(crate) struct Report {
     pub(crate) moved_pane_frames: usize,
     pub(crate) moved_back_frames: usize,
     pub(crate) moved_front_frames: usize,
+    #[serde(default)]
+    pub(crate) changed_glass_frames: usize,
     pub(crate) background_quads_per_draw: usize,
     pub(crate) foreground_quads_per_draw: usize,
     pub(crate) min_full_panes: usize,
@@ -300,6 +313,12 @@ impl Render for Pane {
         let [w, h] = self.options.size();
         let tint = [0.59, 0.73, 0.50, 0.99][self.index];
         let title = ["Forecast", "Intervals", "Volume", "Control"][self.index];
+        let mut glass = gpui::BackdropBlurStyle::new(px(self.options.sigma_tenths as f32 / 10.));
+        if self.options.motion.glass_pane(self.options.layers) == Some(self.index) {
+            let t = 0.5 + 0.5 * wave(self.phase, 0, 94);
+            glass = glass.tint(hsla(tint, 0.62, 0.48, 0.12 + 0.46 * t))
+                .saturation(0.6 + 1.2 * t);
+        }
         div()
             .id(("motion-blur-pane", self.index))
             .absolute()
@@ -312,7 +331,7 @@ impl Render for Pane {
             .rounded(px(14.))
             .border_1()
             .border_color(hsla(tint, 0.68, 0.84, 0.46))
-            .background_blur(px(self.options.sigma_tenths as f32 / 10.))
+            .background_blur(glass)
             .bg(hsla(tint, 0.43, 0.22, 0.28))
             .text_color(rgb(0xeff5ff))
             .text_size(px(12.))
@@ -412,6 +431,12 @@ impl Workspace {
                 cx.notify();
             });
         }
+        if let Some(index) = self.options.motion.glass_pane(self.options.layers) {
+            self.panes[index].update(cx, |pane, cx| {
+                pane.phase = phase;
+                cx.notify();
+            });
+        }
         if self.measuring {
             self.measure_geometry(phase);
         }
@@ -478,6 +503,7 @@ impl Workspace {
         stats.moved_back_frames += usize::from(self.options.motion.back());
         stats.moved_front_frames += usize::from(self.options.motion.front());
         stats.moved_pane_frames += usize::from(self.options.motion.panes());
+        stats.changed_glass_frames += usize::from(self.options.motion.glass_pane(self.options.layers).is_some());
         stats.max_overlap_pairs = stats.max_overlap_pairs.max(pairs);
         stats.max_pair_overlap_px2 = stats.max_pair_overlap_px2.max(pair_area);
         stats.max_total_visible_area_px2 = stats.max_total_visible_area_px2.max(sum);

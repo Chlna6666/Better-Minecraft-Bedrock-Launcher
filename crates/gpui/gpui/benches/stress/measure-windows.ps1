@@ -49,7 +49,7 @@ if ($Fifo) { $argsForLab += '--fifo' }
 if ($RetainedReference) { $argsForLab += '--retained-reference' }
 if ($RetainedDirtyHud) { $argsForLab += '--retained-dirty-hud' }
 foreach ($option in $LabOptions) {
-    if ($option -cnotmatch '^--(?:local-(?:mutation|targets|pattern|context|rate|burst|seed|labels|columns|geometry-check)|siblings-(?:operation|count|pattern|parent-update)|viewport|blur-(?:sigma|coverage|kind|damage)|motion-(?:panes|stacking|where|size|sigma))=[a-zA-Z0-9.-]+$') {
+    if ($option -cnotmatch '^--(?:local-(?:mutation|targets|pattern|context|rate|burst|seed|labels|columns|geometry-check)|siblings-(?:operation|count|pattern|parent-update|text|rows|notify)|viewport|blur-(?:sigma|coverage|kind|damage)|motion-(?:panes|stacking|where|size|sigma))=[a-zA-Z0-9.-]+$') {
         throw "Unsupported lab option: $option"
     }
     $argsForLab += $option
@@ -117,7 +117,16 @@ $end = [long]$frames[-1].QPCTime
 $lower = $end - [long](($page.elapsed_ms / 1000.0 - .5)*$hz)
 $upper = $end - [long](.5*$hz)
 $steady = @($frames|Where-Object {[long]$_.QPCTime -ge $lower -and [long]$_.QPCTime -le $upper})
-$displayed = @($steady | Where-Object { $_.Dropped -eq '0' -and [double]$_.msBetweenDisplayChange -gt 0 })
+# Displayed FPS is the number of observed new frames in the fixed measurement
+# interval, not the local pace of whatever subset of presents was displayed.
+# Use the actual display timestamp; a present can cross either edge.
+$displayed = @($frames | Where-Object {
+    if ($_.Dropped -eq '0' -and [double]$_.msBetweenDisplayChange -gt 0) {
+        $at = [long]$_.QPCTime + [double]$_.msUntilDisplayed * $hz / 1000.0
+        $at -ge $lower -and $at -lt $upper
+    }
+})
+$displaySeconds = ($upper - $lower) / $hz
 $threads = @($samples | Where-Object { $_.qpc -ge $lower -and $_.qpc -le $upper })
 $uiPercent = $null; $processCpuCores = $null
 if ($threads.Count -gt 1 -and $threads[0].tid -eq $threads[-1].tid) {
@@ -126,7 +135,12 @@ if ($threads.Count -gt 1 -and $threads[0].tid -eq $threads[-1].tid) {
     $processCpuCores = [math]::Round(($threads[-1].process_ms-$threads[0].process_ms)/$dt,3)
 }
 $intervals = @($displayed|ForEach-Object {[double]$_.msBetweenDisplayChange})
-$sum = ($intervals|Measure-Object -Sum).Sum
+$displaySpan = if ($displayed.Count -gt 1) {
+    $displayTimes = $displayed | ForEach-Object {
+        [long]$_.QPCTime + [double]$_.msUntilDisplayed * $hz / 1000.0
+    } | Measure-Object -Minimum -Maximum
+    ($displayTimes.Maximum - $displayTimes.Minimum) / $hz
+}
 $observed = [ordered]@{
     scenario=$Scenario; backend=$page.conditions.backend; adapter=$page.conditions.adapter; mode=$page.conditions.mode;
     executable_sha256=(Get-FileHash -LiteralPath $exe.FullName).Hash; load=$Load; viewport=$page.conditions.viewport;
@@ -134,11 +148,15 @@ $observed = [ordered]@{
     refresh_ns=$page.conditions.refresh_ns; etw_present_modes=@($steady.PresentMode|Sort-Object -Unique);
     sync_intervals=@($steady.SyncInterval|Sort-Object -Unique); allows_tearing=@($steady.AllowsTearing|Sort-Object -Unique);
     present_count=$steady.Count; displayed_count=$displayed.Count; dropped_count=@($steady|Where-Object Dropped -eq '1').Count;
-    displayed_fps=$(if($sum -gt 0){[math]::Round(1000*$intervals.Count/$sum,2)});
+    displayed_fps=$(if($displayed.Count -gt 0 -and $displaySeconds -gt 0){[math]::Round($displayed.Count/$displaySeconds,2)});
+    display_measurement_seconds=$displaySeconds; display_observed_span_seconds=$displaySpan;
+    unobserved_refresh_slots=$(if($displayed.Count -gt 0 -and $displaySeconds -gt 0 -and ($page.conditions.refresh_ns -gt 0)) {
+        [math]::Max(0, [math]::Round($displaySeconds * 1e9 / $page.conditions.refresh_ns) - $displayed.Count)
+    });
     display_interval_ms=(Summarize $intervals);
     present_to_display_ms=(Summarize @($displayed|ForEach-Object {[double]$_.msUntilDisplayed}));
     ui_thread_one_core_percent=$uiPercent; process_equivalent_cores=$processCpuCores; cpu_samples=$threads.Count;
-    note='Present-to-display is ETW presentation latency, not input-to-photon. Memory in the benchmark JSON is sampled process working set/private bytes, not VRAM.'
+    note='Displayed FPS counts ETW-confirmed frames in a fixed interval, null when none are confirmed. Unobserved refresh slots are not PresentMon Dropped events. Present-to-display is not input-to-photon. Benchmark working set/private bytes are not VRAM.'
 }
 $observed|ConvertTo-Json -Depth 5|Set-Content -LiteralPath ($prefix+'.observer.json') -Encoding utf8
 $observed|ConvertTo-Json -Depth 5 -Compress

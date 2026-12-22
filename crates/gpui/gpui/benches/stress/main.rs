@@ -48,10 +48,13 @@ cargo bench -p gpui-stress -- [options]
   --local-columns=TYPE    stable or reflow-stress; local-terminal defaults to stable
   --local-geometry-check=on|off  Probe actual column/header/scroll geometry; not for timing
   --local-seed=N          Deterministic synthetic seed (default 82)
+  --siblings-notify=MODE    entity (default) or regional for committed row owners
   --siblings-operation=TYPE   patch, replace, remove-insert, reorder, bounds or mixed
-  --siblings-parent-update=none|paint|resize
+  --siblings-parent-update=none|paint|resize|width-sweep
+  --siblings-text=default|wrap  Additional width-dependent text/overflow fixture
                          Optional simultaneous parent paint or width changes
   --siblings-count=N       1, 4 or 16 real children of one parent; reorder uses disjoint pairs
+  --siblings-rows=N        Attached native sibling rows (1024..100000); default is 1024 x --load
   --siblings-pattern=TYPE cluster or spread
   --verify-local         Compare local/animated blur Scene with a forced draw; not a perf run
   --retained-reference   Force complete redraw only for additional retained and local workloads
@@ -62,9 +65,12 @@ cargo bench -p gpui-stress -- [options]
   --blur-damage=TYPE     inside or outside (outside not valid for full)
   --motion-panes=N        blur-motion only: 1 or 4 panes
   --motion-stacking=TYPE  disjoint or overlap
-  --motion-where=TYPE     back, front, panes, back-front, all
+  --motion-where=TYPE     back, front, panes, back-front, all, top-glass, bottom-glass
   --motion-size=TYPE      compact (218×150) or standard (332×218)
   --motion-sigma=N        Gaussian sigma 0.1..=32.0, default 12
+  --memory-cycle         Same window: full list, blur, recovery, resize, and reuse
+                         Records renderer/device snapshots; use timed auto mode
+  --restore-probe       Windows only: minimize, restore, then request native activation
   --viewport=WxH          Fixed native logical size, default 1180x780
   --seconds=60           Measure each scene for this many seconds after warmup
   --warmup-seconds=3     Discard this many seconds before measuring
@@ -118,6 +124,8 @@ struct Config {
     auto: bool,
     strict: bool,
     fifo: bool,
+    memory_cycle: bool,
+    restore_probe: bool,
     retained_reference: bool,
     retained_dirty_hud: bool,
     local: local_updates::Options,
@@ -127,6 +135,7 @@ struct Config {
     blur: local_blur::Options,
     motion: motion_blur::Options,
     verify_local: bool,
+    verify_local_every: usize,
     page: Option<Page>,
     timing: Timing,
     load: usize,
@@ -141,6 +150,8 @@ impl Config {
             auto: false,
             strict: false,
             fifo: false,
+            memory_cycle: false,
+            restore_probe: false,
             retained_reference: false,
             retained_dirty_hud: false,
             local: Default::default(),
@@ -150,6 +161,7 @@ impl Config {
             blur: Default::default(),
             motion: Default::default(),
             verify_local: false,
+            verify_local_every: 1,
             page: None,
             timing: Timing::seconds(60),
             load: 1,
@@ -170,9 +182,16 @@ impl Config {
             match key {
                 "--auto" | "--bench" if value.is_empty() => config.auto = true,
                 "--fifo" if value.is_empty() => config.fifo = true,
+                "--memory-cycle" if value.is_empty() => config.memory_cycle = true,
+                "--restore-probe" if value.is_empty() => config.restore_probe = true,
                 "--retained-reference" if value.is_empty() => config.retained_reference = true,
                 "--retained-dirty-hud" if value.is_empty() => config.retained_dirty_hud = true,
                 "--verify-local" if value.is_empty() => config.verify_local = true,
+                "--verify-local-every" => {
+                    config.verify_local_every = value.parse()?;
+                    anyhow::ensure!(config.verify_local_every > 0, "verification cadence must be nonzero");
+                    config.verify_local = true;
+                }
                 "--strict" if value.is_empty() => {
                     config.strict = true;
                     config.auto = true;
@@ -257,6 +276,24 @@ impl Config {
             "native backend unavailable in this build, choose from {:?}",
             RendererBackend::available_backends()
         );
+        if config.memory_cycle {
+            ensure!(
+                config.auto && config.page.is_none() && config.timing.unit == Unit::Seconds
+                    && config.timing.samples >= 3 && config.timing.warmup >= 1
+                    && !config.verify_local && !config.retained_reference && !config.retained_dirty_hud
+                    && baseline.is_none(),
+                "--memory-cycle requires --auto, no single scenario or baseline, warmup >= 1s and duration >= 3s"
+            );
+        }
+        if config.restore_probe {
+            ensure!(
+                cfg!(windows) && config.auto && config.fifo && config.page.is_some()
+                    && config.timing.unit == Unit::Seconds && config.timing.samples >= 9
+                    && config.timing.warmup <= 2
+                    && !config.memory_cycle && !config.verify_local && baseline.is_none(),
+                "--restore-probe requires Windows, --auto --fifo, one scenario, warmup <= 2s and duration >= 9s"
+            );
+        }
         if local_changed {
             ensure!(config.page.is_some_and(Page::local), "local options require --scenario=local-matrix, local-workspace or local-terminal");
         }
@@ -267,7 +304,7 @@ impl Config {
                 "the outside damage control cannot be used on full coverage");
         }
         if motion_changed {
-            ensure!(config.page == Some(Page::BlurMotion), "motion options require --scenario=blur-motion");
+            ensure!(config.memory_cycle || config.page == Some(Page::BlurMotion), "motion options require --scenario=blur-motion or --memory-cycle");
         }
         if siblings_changed {
             ensure!(config.page == Some(Page::LocalSiblings), "siblings options require --scenario=local-siblings");
@@ -302,6 +339,20 @@ impl Config {
     }
 }
 
+// Move real existing workloads through the same native surface. Keep two
+// transitions at identical size so releasing a blur chain isn't confused
+// with the backend's normal swapchain/attachment resize retirement.
+const MEMORY_CYCLE: [(Page, bool); 8] = [
+    (Page::FullList, false),
+    (Page::BlurMotion, false),
+    (Page::FullList, false),
+    (Page::BlurMotion, false),
+    (Page::BlurMotion, true),
+    (Page::FullList, true),
+    (Page::FullList, false),
+    (Page::BlurMotion, false),
+];
+
 struct Lab {
     config: Config,
     page: Option<Page>,
@@ -309,6 +360,7 @@ struct Lab {
     run: Option<Run>,
     report: Report,
     sequence: bool,
+    memory_cycle_stage: usize,
     repeat: bool,
     scheduled: bool,
     error: Option<String>,
@@ -332,7 +384,9 @@ impl Lab {
         // saw, even after observe() has advanced the live counters.
         self.oracle_hud = self.config.verify_local.then(|| Box::new(Run::new(&self.config)));
         if let Some(page) = page {
-            self.report.pages.retain(|r| r.page != page);
+            if !self.config.memory_cycle {
+                self.report.pages.retain(|r| r.page != page);
+            }
             if !self.config.local_columns_selected {
                 self.config.local.columns = if page == Page::LocalTerminal {
                     local_updates::Options::stable_workspace().columns
@@ -423,14 +477,28 @@ impl Lab {
         if run.step != previous {
             self.last_progress = Instant::now();
             if let Some(siblings) = &mut self.workload.siblings {
-                siblings.measure_finished_frame(cx);
+                siblings.measure_finished_frame(cx, window.retained_layout_node_count());
             }
             if self.config.local.geometry_check
                 && let Some(local) = &mut self.workload.local {
                 local.note_geometry(cx)?;
             }
         }
+        if self.config.memory_cycle && warming && !run.warming_up() {
+            self.report.memory_cycle.push(metrics::MemoryCyclePoint {
+                stage: self.memory_cycle_stage,
+                page,
+                point: "after-warmup".into(),
+                snapshot: cx.gpui_memory_snapshot(),
+            });
+        }
         if !run.complete(self.config.timing) {
+            // A new retained pane in an existing window can have just one
+            // initial Draw. Bootstrap its model clock during warmup only;
+            // measured updates still drive themselves as in the single page.
+            if self.config.memory_cycle && run.step == 0 && run.warming_up() {
+                window.refresh();
+            }
             // Compositor-only pages sample on the owner. Rebuild the HUD at most 5 times/s.
             if !page.presentation_only() || run.hud_due() {
                 let first_sample = warming && !run.warming_up();
@@ -438,21 +506,21 @@ impl Lab {
                     if first_sample { local.start_measurement(); }
                     if run.step != previous || first_sample || self.config.local.rate != 0 {
                         if local.advance(cx) {
-                            self.local_oracle_draw = self.config.verify_local;
+                            self.local_oracle_draw = self.config.verify_local && run.step % self.config.verify_local_every == 0;
                             if self.config.retained_reference { window.refresh(); }
                         }
                     }
                 } else if let Some(siblings) = &mut self.workload.siblings {
-                    if first_sample { siblings.start_measurement(cx); }
+                    if first_sample { siblings.start_measurement(cx, window.retained_layout_node_count()); }
                     if run.step != previous || first_sample {
-                        siblings.advance(cx);
-                        self.local_oracle_draw = self.config.verify_local;
+                        siblings.advance(window, cx);
+                        self.local_oracle_draw = self.config.verify_local && run.step % self.config.verify_local_every == 0;
                         if self.config.retained_reference { window.refresh(); }
                     }
                 } else if let Some(motion) = &mut self.workload.motion {
                     if run.step != previous || first_sample {
                         motion.advance(first_sample, cx);
-                        self.local_oracle_draw = self.config.verify_local;
+                        self.local_oracle_draw = self.config.verify_local && run.step % self.config.verify_local_every == 0;
                         if self.config.retained_reference { window.refresh(); }
                     }
                 } else if run.step != previous || first_sample {
@@ -480,6 +548,26 @@ impl Lab {
         let run = self.run.take().expect("running page");
         let result = run.finish(page, &self.config, &self.workload);
         self.report.push(result, &self.config);
+        if self.config.memory_cycle {
+            self.report.memory_cycle.push(metrics::MemoryCyclePoint {
+                stage: self.memory_cycle_stage,
+                page,
+                point: "steady".into(),
+                snapshot: cx.gpui_memory_snapshot(),
+            });
+            let next = self.memory_cycle_stage + 1;
+            if let Some(&(next_page, expanded)) = MEMORY_CYCLE.get(next) {
+                if MEMORY_CYCLE[self.memory_cycle_stage].1 != expanded {
+                    let [width, height] = self.config.viewport;
+                    let [dx, dy] = if expanded { [144, 96] } else { [0, 0] };
+                    window.resize(size(px(f32::from((width + dx).min(2400))),
+                        px(f32::from((height + dy).min(1400)))));
+                }
+                self.memory_cycle_stage = next;
+                self.start(Some(next_page), false, cx);
+                return Ok(());
+            }
+        }
         if self.sequence
             && let Some(next) = page.next()
         {
@@ -508,6 +596,36 @@ impl Lab {
         }
         Ok(())
     }
+}
+
+// The opt-in probe acts on the benchmark's own native window. The platform may
+// deny foreground activation, so report the observed state without pretending
+// that a visible, inactive window has become active.
+fn probe_window_lifecycle<T: 'static>(window: &mut Window, cx: &mut Context<T>) {
+    window.spawn(cx, async move |cx| {
+        let mut probe = |phase, action: fn(&Window)| {
+            cx.update(|window, _| {
+                let q = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_micros();
+                println!(
+                    "restore_probe,{phase},{q},{},{}",
+                    window.is_window_active(),
+                    window.is_minimized()
+                );
+                action(window);
+            })
+        };
+        Timer::after(Duration::from_millis(3000)).await;
+        if probe("minimize", Window::minimize_window).is_err() { return; }
+        Timer::after(Duration::from_millis(900)).await;
+        if probe("restore", Window::restore_window).is_err() { return; }
+        Timer::after(Duration::from_millis(1500)).await;
+        if probe("activate", Window::activate_window).is_err() { return; }
+        Timer::after(Duration::from_millis(1200)).await;
+        let _ = probe("after_activation", |_| {});
+    }).detach();
 }
 
 fn main() -> Result<()> {
@@ -548,6 +666,7 @@ fn main() -> Result<()> {
                         run: None,
                         workload: Workload::default(),
                         sequence: false,
+                        memory_cycle_stage: 0,
                         repeat: false,
                         scheduled: false,
                         report: Report::default(),
@@ -557,10 +676,14 @@ fn main() -> Result<()> {
                         local_oracle: None,
                         oracle_hud: None,
                     };
+                    if lab.config.restore_probe {
+                        probe_window_lifecycle(window, cx);
+                    }
                     let all = auto && lab.config.page.is_none();
                     lab.start(
-                        lab.config.page.or_else(|| all.then_some(Page::ALL[0])),
-                        all,
+                        if lab.config.memory_cycle { Some(MEMORY_CYCLE[0].0) }
+                        else { lab.config.page.or_else(|| all.then_some(Page::ALL[0])) },
+                        all && !lab.config.memory_cycle,
                         cx,
                     );
                     cx.spawn(async move |weak, cx| {
