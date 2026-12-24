@@ -54,8 +54,7 @@ pub(crate) const MAIN_WINDOW_MIN_SIZE: Size<Pixels> = size(px(760.), px(600.));
 
 const STARTUP_ROUTE_BOOTSTRAP_DELAY: Duration = Duration::from_millis(80);
 const STARTUP_UPDATE_CHECK_DELAY: Duration = Duration::from_millis(900);
-const STARTUP_INTERACTION_WARMUP_DELAY: Duration = Duration::from_millis(1500);
-const STARTUP_INTERACTION_WARMUP_STEP_DELAY: Duration = Duration::from_millis(80);
+const STARTUP_TASKS_PREWARM_DELAY: Duration = Duration::from_millis(1580);
 
 pub(crate) fn preload_background_bytes(
     background_option: &str,

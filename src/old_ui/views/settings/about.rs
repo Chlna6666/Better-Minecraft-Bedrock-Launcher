@@ -24,9 +24,6 @@ const IMG_USTINIANA: &str = "images/about/Ustiniana1641.jpg";
 const IMG_GITHUB: &str = "images/about/github.png";
 const IMG_AFDIAN: &str = "images/about/afdian.png";
 
-pub(crate) const ABOUT_INTERACTION_PRELOAD_RESOURCES: &[&str] =
-    &[IMG_LOGO, IMG_DEV, IMG_FUFUHA, IMG_USTINIANA];
-
 pub(super) fn render_about_tab(
     colors: &ThemeColors,
     window_width: Pixels,

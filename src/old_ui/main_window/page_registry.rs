@@ -609,18 +609,8 @@ impl MainWindowView {
                 }
             }
 
-            Timer::after(STARTUP_INTERACTION_WARMUP_DELAY).await;
-            if let Err(error) = handle.update(cx, |_this, cx| {
-                let preloaded = crate::old_ui::views::settings::preload_static_assets(cx);
-                tracing::debug!(
-                    "startup interaction warmup scheduled: settings_images={}",
-                    preloaded
-                );
-            }) {
-                warn!("startup interaction warmup failed: {error:?}");
-            }
-
-            Timer::after(STARTUP_INTERACTION_WARMUP_STEP_DELAY).await;
+            // About images load at their real target size when the user opens the page.
+            Timer::after(STARTUP_TASKS_PREWARM_DELAY).await;
             if let Err(error) = handle.update(cx, |this, cx| {
                 this.prewarm_page(AppRoute::Tasks, cx);
                 tracing::debug!("startup interaction warmup scheduled: tasks_view=true");

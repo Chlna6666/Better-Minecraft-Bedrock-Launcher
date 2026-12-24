@@ -40,19 +40,6 @@ pub(crate) fn open_cloud_storage(cx: &mut App) {
     crate::old_ui::navigation::navigate_to(cx, crate::old_ui::navigation::AppRoute::Settings);
 }
 
-const STATIC_ASSET_PRELOAD_LIMIT: usize = 4;
-
-pub(crate) fn preload_static_assets(cx: &mut App) -> usize {
-    cx.preload_image_resources(
-        about::ABOUT_INTERACTION_PRELOAD_RESOURCES
-            .iter()
-            .copied()
-            .take(STATIC_ASSET_PRELOAD_LIMIT)
-            .map(|path| AssetLocation::Embedded(SharedString::from(path))),
-    )
-    .len()
-}
-
 pub struct SettingsPageView {
     _subscriptions: Vec<Subscription>,
     content_view: Entity<SettingsContentView>,

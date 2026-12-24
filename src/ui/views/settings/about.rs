@@ -28,17 +28,6 @@ const IMG_MCIM: &str = "images/about/MCIM.png";
 const IMG_BL_CORE: &str = "images/about/BedrockLauncher.Core.webp";
 const IMG_EASYTIER: &str = "images/about/easytier.png";
 
-pub(crate) const ABOUT_INTERACTION_PRELOAD_RESOURCES: &[&str] = &[
-    IMG_LOGO,
-    IMG_DEV,
-    IMG_FUFUHA,
-    IMG_USTINIANA,
-    IMG_MCAPPX,
-    IMG_MCIM,
-    IMG_BL_CORE,
-    IMG_EASYTIER,
-];
-
 const PROJECT: &str = "https://github.com/BMCBL/Better-Minecraft-Bedrock-Launcher";
 const LICENSE: &str =
     "https://github.com/BMCBL/Better-Minecraft-Bedrock-Launcher/blob/master/LICENSE";
