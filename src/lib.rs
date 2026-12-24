@@ -63,6 +63,17 @@ fn exit_parse_error(error: clap::Error) -> ! {
 
 
 pub fn run() -> anyhow::Result<()> {
+    #[cfg(all(windows,debug_assertions))]
+    if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--statistics-ui-smoke")) && std::env::args_os().len()==2{
+        return ui::views::manage::native_statistics_fixture();
+    }
+    #[cfg(all(windows, debug_assertions))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--world3d-ui-smoke"))
+        && (std::env::args_os().len() == 2
+            || (std::env::args_os().len() == 3 && std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--2d"))))
+    {
+        return ui::window::map_viewer::world3d::native_interaction_fixture();
+    }
     let args = migrate_legacy_invocation(std::env::args_os().collect());
     let is_cli = cli::is_cli_invocation(&args);
 
