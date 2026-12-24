@@ -1,27 +1,30 @@
 //! One local paint surface per metric. Grid, bars, and the active annotation
 //! share a baseline and one frame timestamp; annotations never create hitboxes.
-use super::{DailyPoint, StatisticsRange, day_label, format_duration};
+use super::{
+    DailyPoint, ManagePageView, StatisticsRange, day_label, format_duration, paint_day_detail,
+};
 use crate::i18n::Locale;
 use crate::ui::animation::statistics_entrance_spec;
 use crate::ui::theme::ThemeColors;
 use crate::ui::views::manage::state::ManagePageState;
 use chrono::NaiveDate;
 use gpui::*;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
 
 const AXIS: f32 = 68.;
-const DATES: f32 = 22.;
-const GAP: f32 = 6.;
-const CHIP: f32 = 24.;
-const CAP: f32 = GAP + CHIP + 2.;
+const DATES: f32 = 28.;
+// A local annotation stays inside the chart without reserving a large empty
+// strip above every bar. Leave enough headroom for the upper tick and label.
+const CAP: f32 = 24.;
 const MAX_DAYS: usize = 14;
 
 pub(super) fn plot_height(viewport: Size<Pixels>) -> Pixels {
     // Leave room for the calendar and its two toolbars in the normal window.
     // At very short heights the enclosing tab scrolls, never the plot.
     let chrome = crate::ui::components::page_shell::compact_chrome_extra(viewport.width);
-    (viewport.height - chrome - px(530.)).clamp(px(116.), px(216.))
+    (viewport.height - chrome - px(540.)).clamp(px(116.), px(216.))
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -95,7 +98,11 @@ impl Metric {
         locale: Locale,
     ) -> Option<Plot> {
         let maximum = days.iter().map(|day| self.value(day)).max()?;
-        if maximum == 0 {
+        if maximum == 0
+            && days
+                .iter()
+                .all(|day| day.play_time == 0 && day.sessions == 0)
+        {
             return None;
         }
         let (step, divisions) = self.scale(maximum);
@@ -110,15 +117,15 @@ impl Metric {
                 let value = self.value(day);
                 total = total.saturating_add(value);
                 Mark {
-                    date: day.date,
+                    day: *day,
                     ratio: value as f32 / ceiling as f32,
                     label: day_label(day.date, range, locale).into(),
-                    value: self.label(value),
                 }
             })
             .collect();
         Some(Plot {
             metric: self,
+            locale,
             total: self.label(total),
             ticks,
             marks,
@@ -128,15 +135,15 @@ impl Metric {
 
 #[derive(PartialEq)]
 struct Mark {
-    date: NaiveDate,
+    day: DailyPoint,
     ratio: f32,
     label: SharedString,
-    value: SharedString,
 }
 
 #[derive(PartialEq)]
 pub(super) struct Plot {
     metric: Metric,
+    locale: Locale,
     pub(super) total: SharedString,
     ticks: Vec<SharedString>,
     marks: Vec<Mark>,
@@ -150,8 +157,9 @@ impl Plot {
         state: &ManagePageState,
         day: NaiveDate,
         window: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<ManagePageView>,
     ) -> impl IntoElement + use<> {
+        let owner = cx.entity().downgrade();
         let id = match self.metric {
             Metric::Duration => "statistics-duration-plot",
             Metric::Launches => "statistics-launches-plot",
@@ -167,15 +175,18 @@ impl Plot {
                 let view = match prior {
                     Some(view) => {
                         view.update(cx, |this, cx| {
+                            this.owner = owner.clone();
                             if this.path != *path || this.sequence != state.tab_anim_seq {
                                 this.path = path.clone();
                                 this.sequence = state.tab_anim_seq;
                                 this.transition = Transition::start(now, enter);
-                                this.selected = None;
+                                this.hover = None;
+                                this.cursor = None;
                             } else if *this.plot != self {
                                 this.transition =
                                     this.transition.retarget(&this.plot, &self, now, motion);
-                                this.selected = None;
+                                this.hover = None;
+                                this.cursor = None;
                             } else if this.colors == colors
                                 && this.day == day
                                 && (motion || this.transition.started.is_none())
@@ -195,15 +206,19 @@ impl Plot {
                     None => cx.new(|cx| {
                         let focus = cx.focus_handle().tab_stop(true);
                         let blur = cx.on_blur(&focus, window, |this: &mut PlotView, _, cx| {
-                            this.select(None, cx);
+                            if this.cursor.take().is_some() | this.hover.take().is_some() {
+                                cx.notify();
+                            }
                         });
                         PlotView {
+                            owner,
                             path: path.clone(),
                             sequence: state.tab_anim_seq,
                             plot: Rc::new(self),
                             colors,
                             transition: Transition::start(now, enter),
-                            selected: None,
+                            hover: None,
+                            cursor: None,
                             day,
                             focus,
                             _blur: blur,
@@ -251,7 +266,7 @@ impl Transition {
             let from = old
                 .marks
                 .iter()
-                .position(|prev| prev.date == mark.date)
+                .position(|prev| prev.day.date == mark.day.date)
                 .map_or(0., |j| shown[j]);
             result.from[i] = from;
             if motion && from != mark.ratio {
@@ -263,23 +278,81 @@ impl Transition {
 }
 
 struct PlotView {
+    owner: WeakEntity<ManagePageView>,
     path: SharedString,
     sequence: u64,
     plot: Rc<Plot>,
     colors: ThemeColors,
     transition: Transition,
-    selected: Option<usize>,
+    hover: Option<usize>,
+    cursor: Option<usize>,
     day: NaiveDate,
     focus: FocusHandle,
     _blur: Subscription,
 }
 
 impl PlotView {
-    fn select(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
-        if self.selected != index {
-            self.selected = index;
+    fn inspect(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        let pointer_takes_over = index.is_some() && self.cursor.take().is_some();
+        if self.hover != index || pointer_takes_over {
+            self.hover = index;
             cx.notify();
         }
+    }
+
+    fn activate(&self, index: usize, cx: &mut Context<Self>) {
+        let Some(mark) = self.plot.marks.get(index) else {
+            return;
+        };
+        let Some(last) = self.plot.marks.last() else {
+            return;
+        };
+        let date = mark.day.date;
+        let end = last.day.date;
+        let _ = self.owner.update(cx, |page, cx| {
+            if page
+                .statistics_controls
+                .select_from_plot(&self.path, date, end)
+            {
+                page.tab_body_view.update(cx, |_, cx| cx.notify());
+            }
+        });
+    }
+
+    fn navigate(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let last = self.plot.marks.len() - 1;
+        let current = self
+            .cursor
+            .or_else(|| {
+                self.plot
+                    .marks
+                    .iter()
+                    .position(|mark| mark.day.date == self.day)
+            })
+            .unwrap_or(last);
+        let next = match key {
+            "left" => current.saturating_sub(1),
+            "right" => (current + 1).min(last),
+            "home" => 0,
+            "end" => last,
+            "enter" | "space" => {
+                self.activate(current, cx);
+                return true;
+            }
+            "escape" => {
+                self.cursor = None;
+                self.hover = None;
+                cx.notify();
+                return true;
+            }
+            _ => return false,
+        };
+        if self.cursor != Some(next) || self.hover.is_some() {
+            self.cursor = Some(next);
+            self.hover = None;
+            cx.notify();
+        }
+        true
     }
 }
 
@@ -296,52 +369,58 @@ impl Render for PlotView {
         }
         let data = self.plot.clone();
         let colors = self.colors;
-        let selected = self.selected;
+        let inspected = self
+            .hover
+            .or(self.cursor.filter(|_| self.focus.is_focused(window)));
         let day = self.day;
-        let count = data.marks.len();
-        // Fixed, contiguous columns including the whitespace directly above short
-        // bars. Changing the mark/label cannot cover or perturb the hit region.
-        h_stack()
+        let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+        let capture = bounds.clone();
+        let pointer = bounds.clone();
+        // The single native canvas owns one stable hit region. Bar height,
+        // tooltips and animation never move or cover the hit columns.
+        div()
+            .on_children_prepainted(move |children, _, _| capture.set(children.first().copied()))
             .id("daily-plot")
-            .relative()
+            .debug_selector(|| "statistics-daily-cells".into())
             .size_full()
-            .pr(px(AXIS))
             .track_focus(&self.focus)
+            .cursor_pointer()
             .focus_visible(|s| s.bg(colors.accent.alpha(0.045)))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                let last = count - 1;
-                let index = match event.keystroke.key.as_str() {
-                    "left" => Some(this.selected.map_or(last, |i| i.saturating_sub(1))),
-                    "right" => Some(this.selected.map_or(0, |i| (i + 1).min(last))),
-                    "home" => Some(0),
-                    "end" => Some(last),
-                    "escape" => None,
-                    _ => return,
-                };
-                this.select(index, cx);
-                cx.stop_propagation();
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                let index = pointer.get().and_then(|bounds| {
+                    Geometry::new(bounds, this.plot.marks.len()).hit(event.position)
+                });
+                this.inspect(index, cx);
             }))
-            .children((0..count).map(|i| {
-                div()
-                    .id(("daily-column", i))
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h_full()
-                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                        if *over || this.selected == Some(i) {
-                            this.select(over.then_some(i), cx);
-                        }
-                    }))
+            .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                if !*inside {
+                    this.inspect(None, cx);
+                }
+            }))
+            .on_scroll_wheel(cx.listener(|this, _, _, cx| this.inspect(None, cx)))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if let Some(index) = bounds.get().and_then(|bounds| {
+                    Geometry::new(bounds, this.plot.marks.len()).hit(event.position())
+                }) {
+                    this.cursor = None;
+                    this.inspect(Some(index), cx);
+                    this.focus.focus(window, cx);
+                    this.activate(index, cx);
+                    cx.notify();
+                }
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.navigate(event.keystroke.key.as_str(), cx) {
+                    cx.stop_propagation();
+                }
             }))
             .child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
-                        data.paint(bounds, &colors, &ratios, selected, day, window, cx);
+                        data.paint(bounds, &colors, &ratios, inspected, day, window, cx);
                     },
                 )
-                .absolute()
-                .inset_0()
                 .size_full(),
             )
     }
@@ -380,20 +459,20 @@ impl Geometry {
         )
     }
 
-    fn chip(&self, bar: Bounds<Pixels>, width: Pixels) -> Bounds<Pixels> {
-        let width = width.min(self.area.size.width);
-        let left = (bar.center().x - width / 2.).round().clamp(
-            self.area.left(),
-            (self.area.right() - width).max(self.area.left()),
-        );
-        Bounds::new(
-            point(left, bar.top() - px(GAP + CHIP)),
-            size(width, px(CHIP)),
-        )
+    fn hit(&self, position: Point<Pixels>) -> Option<usize> {
+        if self.pitch < px(1.)
+            || position.x < self.area.left()
+            || position.x >= self.area.right() - px(AXIS)
+            || position.y < self.area.top()
+            || position.y >= self.area.bottom()
+        {
+            return None;
+        }
+        Some(((position.x - self.area.left()) / self.pitch).floor() as usize)
     }
 }
 
-fn line(
+pub(super) fn line(
     window: &Window,
     text: &SharedString,
     color: Hsla,
@@ -414,7 +493,7 @@ impl Plot {
         bounds: Bounds<Pixels>,
         colors: &ThemeColors,
         ratios: &[f32; MAX_DAYS],
-        selected: Option<usize>,
+        inspected: Option<usize>,
         day: NaiveDate,
         window: &mut Window,
         cx: &mut App,
@@ -437,10 +516,14 @@ impl Plot {
         let last = self.marks.len() - 1;
         for (i, mark) in self.marks.iter().enumerate() {
             let bar = geo.mark(i, ratios[i]);
-            let highlighted = selected.map_or(mark.date == day, |active| active == i);
+            let locked = mark.day.date == day;
+            let active = inspected == Some(i);
+            let highlighted = locked || active;
             if bar.size.height > px(0.) {
-                let color = if highlighted {
+                let color = if locked {
                     colors.accent
+                } else if active {
+                    colors.accent.alpha(0.72)
                 } else {
                     colors.accent.alpha(0.40)
                 };
@@ -452,6 +535,23 @@ impl Plot {
                     bottom_right: radius.min(px(1.)),
                 }));
             }
+            if highlighted && bar.size.height == px(0.) {
+                let dot = Bounds::new(
+                    point(bar.center().x - px(2.5), geo.baseline - px(2.5)),
+                    size(px(5.), px(5.)),
+                );
+                window.paint_quad(
+                    fill(
+                        dot,
+                        if locked {
+                            colors.text_muted
+                        } else {
+                            colors.text_muted.alpha(0.72)
+                        },
+                    )
+                    .corner_radii(px(2.5)),
+                );
+            }
             if (last - i).is_multiple_of(every) {
                 let ink = if highlighted {
                     colors.text_primary
@@ -462,25 +562,21 @@ impl Plot {
                 let x = (bar.center().x - text.width / 2.)
                     .max(bounds.left())
                     .round();
-                let _ = text.paint(point(x, geo.baseline + px(5.)), px(17.), window, cx);
+                let _ = text.paint(point(x, geo.baseline + px(4.)), px(17.), window, cx);
             }
         }
 
-        // Last paint, never a hit target. Clamp horizontally to the chart, but
-        // always anchor vertically to the exact currently painted top (zero too).
-        if let Some(i) = selected
+        // Paint last, inside the existing chart. The marker uses the exact
+        // animated top, including a day with zero starts or zero play time.
+        if let Some(i) = inspected
             && let Some(mark) = self.marks.get(i)
         {
             let bar = geo.mark(i, ratios[i]);
-            let text = line(window, &mark.value, colors.paper, 12., FontWeight::MEDIUM);
-            let chip = geo.chip(bar, text.width.ceil() + px(16.));
-            window.paint_quad(fill(chip, colors.text_primary).corner_radii(px(7.)));
-            let _ = text.paint(
-                point(chip.left() + px(8.), chip.top()),
-                px(CHIP),
-                window,
-                cx,
+            let anchor = Bounds::new(
+                point(bar.center().x - px(1.), bar.top()),
+                size(px(2.), px(1.)),
             );
+            paint_day_detail(bounds, anchor, mark.day, self.locale, colors, window, cx);
         }
     }
 }
@@ -533,28 +629,54 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn hover_label_stays_on_the_drawn_edge_throughout_growth_and_at_the_ends() {
+    fn full_day_card_fits_the_plot_and_hit_columns_are_stable_through_growth() {
+        use super::super::detail_card_bounds;
         for n in [7, 14] {
             for width in [320., 680., 1003., 1120.] {
-                for height in [124., 138., 228.] {
+                for height in [116., 138., 228.] {
                     let bounds = Bounds::new(point(px(33.), px(147.)), size(px(width), px(height)));
                     let geo = Geometry::new(bounds, n);
                     for index in 0..n {
                         for step in 0..=100 {
                             let bar = geo.mark(index, step as f32 * 0.01);
-                            let chip = geo.chip(bar, px(92.));
-                            assert_eq!(bar.top() - chip.bottom(), px(GAP));
-                            assert!(chip.left() >= bounds.left() && chip.right() <= bounds.right());
-                            assert!(chip.top() >= bounds.top());
+                            let anchor = Bounds::new(
+                                point(bar.center().x - px(1.), bar.top()),
+                                size(px(2.), px(1.)),
+                            );
+                            let card = detail_card_bounds(bounds, anchor, size(px(160.), px(60.)))
+                                .unwrap();
+                            assert!(card.left() >= bounds.left() && card.right() <= bounds.right());
+                            assert!(card.top() >= bounds.top() && card.bottom() <= bounds.bottom());
+                            assert_eq!(
+                                geo.hit(point(bar.center().x, geo.baseline + px(4.))),
+                                Some(index)
+                            );
                             assert_eq!(bar.bottom(), geo.baseline);
                             assert_eq!(bar.size.height > px(0.), step > 0);
                         }
                     }
+                    assert_eq!(
+                        geo.hit(point(bounds.right() - px(AXIS) + px(1.), geo.baseline)),
+                        None
+                    );
                 }
             }
         }
     }
 
+    #[::core::prelude::v1::test]
+    fn zero_launches_do_not_hide_recorded_play_duration() {
+        let day = DailyPoint {
+            date: NaiveDate::from_ymd_opt(2026, 12, 16).unwrap(),
+            play_time: 240,
+            sessions: 0,
+        };
+        let plot = Metric::Launches
+            .prepare(&[day], StatisticsRange::Week, Locale::EnUs)
+            .unwrap();
+        assert_eq!(plot.marks[0].day, day);
+        assert_eq!(plot.marks[0].ratio, 0.);
+    }
     #[::core::prelude::v1::test]
     fn ticks_are_distinct_and_cover_all_positive_values() {
         for metric in [Metric::Duration, Metric::Launches] {

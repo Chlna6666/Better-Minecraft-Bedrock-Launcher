@@ -1,6 +1,6 @@
 //! Daily aggregate projection and one focusable GPUI surface for the activity calendar.
 use super::chart::Metric;
-use super::{DailyPoint, StatisticsRange, day_label, format_duration, point_for, weekday_label};
+use super::{DailyPoint, day_detail, paint_day_detail, point_for, weekday_label};
 use crate::core::version::game_info::GameInfo;
 use crate::i18n::Locale;
 use crate::ui::theme::ThemeColors;
@@ -13,11 +13,12 @@ use std::sync::Arc;
 
 const WEEK: usize = 7;
 const LABEL: f32 = 32.;
-const GRID_TOP: f32 = 17.;
+const GRID_TOP: f32 = 3.;
+const MONTH_AXIS: f32 = 18.;
 const ROW: f32 = 14.;
 
 pub(super) fn height() -> Pixels {
-    px(GRID_TOP + WEEK as f32 * ROW + 2.)
+    px(GRID_TOP + WEEK as f32 * ROW + MONTH_AXIS)
 }
 
 pub(super) fn first_day(today: NaiveDate) -> NaiveDate {
@@ -64,7 +65,9 @@ impl DaysInView {
         for (i, date) in first.iter_days().take(count).enumerate() {
             let entry = point_for(info, date);
             active += usize::from(entry.play_time > 0 || entry.sessions > 0);
-            if i == 0 || date.day() == 1 {
+            // Keep the leading partial month in the data and in the date-range
+            // caption, not as a duplicate tick displacing the next full month.
+            if date.day() == 1 {
                 let label = match locale {
                     Locale::EnUs => date.format("%b").to_string(),
                     Locale::KoKr => format!("{}월", date.month()),
@@ -237,6 +240,7 @@ pub(super) fn mount(
             let view = match previous {
                 Some(view) => {
                     view.update(cx, |this, cx| {
+                        this.owner = owner.clone();
                         let changed_instance = this.path != *source.path;
                         let changed_projection = changed_instance
                             || this.data.today != source.today
@@ -274,7 +278,7 @@ pub(super) fn mount(
                 None => cx.new(|cx| {
                     let focus = cx.focus_handle().tab_stop(true);
                     let blur = cx.on_blur(&focus, window, |this: &mut CalendarView, _, cx| {
-                        if this.cursor.take().is_some() {
+                        if this.cursor.take().is_some() | this.hover.take().is_some() {
                             cx.notify();
                         }
                     });
@@ -318,7 +322,8 @@ pub(super) struct CalendarView {
 
 impl CalendarView {
     fn inspect(&mut self, date: Option<NaiveDate>, cx: &mut Context<Self>) {
-        if self.hover != date {
+        let pointer_takes_over = date.is_some() && self.cursor.take().is_some();
+        if self.hover != date || pointer_takes_over {
             self.hover = date;
             cx.notify();
         }
@@ -345,8 +350,9 @@ impl CalendarView {
                 self.activate(current, cx);
                 return true;
             }
-            "escape" if self.cursor.is_some() => {
-                self.cursor = None;
+            "escape" if self.cursor.is_some() || self.hover.is_some() => {
+                self.cursor=None;
+                self.hover=None;
                 cx.notify();
                 return true;
             }
@@ -369,7 +375,11 @@ impl Render for CalendarView {
         let selected = self.selected;
         let hover = self.hover;
         let cursor = self.cursor.filter(|_| self.focus.is_focused(window));
-        let detail = self.data.entry(hover.or(cursor).unwrap_or(selected));
+        let inspected = hover.or(cursor);
+        let detail = self
+            .data
+            .entry(inspected.unwrap_or(selected))
+            .map(|day| day_detail(*day, locale));
         // One mouse/focus region shared by the whole grid. Hover invalidates
         // only this widget, not the surrounding tab or the animated bar plot.
         let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
@@ -395,13 +405,17 @@ impl Render for CalendarView {
                     this.inspect(None, cx);
                 }
             }))
+            .on_scroll_wheel(cx.listener(|this, _, _, cx| this.inspect(None, cx)))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if let Some(date) = bounds
                     .get()
                     .and_then(|bounds| Grid::new(bounds, this.data.weeks).hit(event.position()))
                     .and_then(|slot| this.data.date_at(slot))
                 {
-                    this.cursor = Some(date);
+                    // Lock the actual day, not the popup. Pointer leave must
+                    // dismiss the transient annotation while keeping the date.
+                    this.cursor = None;
+                    this.inspect(Some(date), cx);
                     this.focus.focus(window, cx);
                     this.activate(date, cx);
                     cx.notify();
@@ -421,7 +435,7 @@ impl Render for CalendarView {
                             Grid::new(bounds, data.weeks),
                             metric,
                             selected,
-                            hover.or(cursor),
+                            inspected,
                             &colors,
                             locale,
                             window,
@@ -453,24 +467,19 @@ impl Render for CalendarView {
                             .text_size(px(12.))
                             .line_height(px(18.))
                             .text_color(colors.text_secondary)
-                            .when_some(detail, |row, day| {
+                            .flex_wrap()
+                            .min_w(px(0.))
+                            .when_some(detail, |row, detail| {
                                 row.child(
                                     div()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(colors.text_primary)
-                                        .child(format!(
-                                            "{} {}",
-                                            day.date.format("%Y-%m-%d"),
-                                            day_label(day.date, StatisticsRange::Week, locale)
-                                        )),
+                                        .child(detail.date),
                                 )
-                                .child(div().child("·"))
-                                .child(div().child(format_duration(day.play_time)))
-                                .child(div().child("·"))
-                                .child(div().child(t!(
-                                    "ManagePage.stats_activity_launch_value",
-                                    count = day.sessions
-                                )))
+                                .child("·")
+                                .child(detail.duration)
+                                .child("·")
+                                .child(detail.launches)
                             }),
                     )
                     .child(legend(&colors)),
@@ -478,21 +487,12 @@ impl Render for CalendarView {
     }
 }
 
-fn label_at(
-    text: SharedString,
-    color: Hsla,
-    position: Point<Pixels>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Pixels {
+fn label_line(text: SharedString, color: Hsla, window: &Window) -> ShapedLine {
     let mut style = window.text_style();
     style.color = color;
-    let line =
-        window
-            .text_system()
-            .shape_line(text.clone(), px(11.), &[style.to_run(text.len())], None);
-    let _ = line.paint(position, px(14.), window, cx);
-    line.width
+    window
+        .text_system()
+        .shape_line(text.clone(), px(11.), &[style.to_run(text.len())], None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -510,20 +510,19 @@ fn paint(
     if grid.cell < px(1.) {
         return;
     }
-    let mut next_label = grid.left();
-    for (week, month) in &data.months {
+    // Fit the trailing partial month's label inside the grid first. At narrow
+    // widths nudge the preceding label instead of dropping a whole month.
+    let mut right = grid.bounds.right();
+    for (week, month) in data.months.iter().rev() {
         let x = grid.left() + grid.pitch * *week as f32 + (grid.pitch - grid.cell) / 2.;
-        if x < next_label || x + px(25.) > grid.bounds.right() {
+        let line = label_line(month.clone(), colors.text_secondary, window);
+        let x = x.min(right - line.width);
+        if x < grid.left() {
             continue;
         }
-        let width = label_at(
-            month.clone(),
-            colors.text_secondary,
-            point(x, grid.bounds.top()),
-            window,
-            cx,
-        );
-        next_label = x + width + px(8.);
+        let y = grid.top() + px(ROW * WEEK as f32 + 2.);
+        let _ = line.paint(point(x, y), px(14.), window, cx);
+        right = x - px(3.);
     }
     for (row, name) in [
         (0, Weekday::Mon),
@@ -531,10 +530,14 @@ fn paint(
         (4, Weekday::Fri),
         (6, Weekday::Sun),
     ] {
-        label_at(
+        let line = label_line(
             weekday_label(name, locale).into(),
             colors.text_secondary,
+            window,
+        );
+        let _ = line.paint(
             point(grid.bounds.left(), grid.center(row, 0).y - px(7.)),
+            px(14.),
             window,
             cx,
         );
@@ -542,23 +545,38 @@ fn paint(
     let colors_by_level = palette(colors);
     let selected = data.slot(selected);
     let inspected = inspected.and_then(|date| data.slot(date));
-    let ring_color = colors.system_actions().accent_text;
     for (index, day) in data.entries.iter().enumerate() {
         let slot = index + data.leading;
         let cell = grid.cell(slot);
-        if selected == Some(slot) || inspected == Some(slot) {
-            let ring = Bounds::new(
-                point(cell.left() - px(1.), cell.top() - px(1.)),
-                size(cell.size.width + px(2.), cell.size.height + px(2.)),
+        window.paint_quad(fill(cell, colors_by_level[intensity(metric, day)]).corner_radii(px(3.)));
+        // Use a neutral, single-pixel outline. The locked date is stronger
+        // than the transient hover, including when they share a cell.
+        let ring = if selected == Some(slot) {
+            Some(colors.text_muted)
+        } else if inspected == Some(slot) {
+            Some(colors.text_muted.alpha(0.72))
+        } else {
+            None
+        };
+        if let Some(ring) = ring {
+            window.paint_quad(
+                outline(cell.dilate(px(0.5)), ring, BorderStyle::default()).corner_radii(px(3.)),
             );
-            let color = if inspected == Some(slot) {
-                colors.text_primary
-            } else {
-                ring_color
-            };
-            window.paint_quad(fill(ring, color).corner_radii(px(3.)));
         }
-        window.paint_quad(fill(cell, colors_by_level[intensity(metric, day)]).corner_radii(px(2.)));
+    }
+    if let Some(slot) = inspected
+        && let Some(date) = data.date_at(slot)
+        && let Some(day) = data.entry(date)
+    {
+        paint_day_detail(
+            grid.bounds,
+            grid.cell(slot),
+            *day,
+            locale,
+            colors,
+            window,
+            cx,
+        );
     }
 }
 
@@ -596,6 +614,19 @@ mod tests {
         assert_eq!(week_end(date(2024, 2, 19), today), date(2024, 2, 25));
         assert_eq!(days.shift(days.first, -7), days.first);
         assert_eq!(days.shift(today, 7), today);
+    }
+
+    #[::core::prelude::v1::test]
+    fn month_axis_starts_at_january_even_if_december_has_only_one_column() {
+        for locale in Locale::all() {
+            for today in [date(2026, 12, 22), date(2026, 12, 30), date(2026, 12, 31)] {
+                let days = DaysInView::new(&GameInfo::default(), today, *locale);
+                assert_eq!(days.months.len(), 12);
+                let january = date(2026, 1, 1);
+                assert_eq!(days.months[0].0, days.slot(january).unwrap() / WEEK);
+                assert!(days.months.windows(2).all(|m| m[0].0 + 4 <= m[1].0));
+            }
+        }
     }
 
     #[::core::prelude::v1::test]
@@ -713,14 +744,28 @@ mod tests {
             Probe { owner, tab }
         });
         let owner = probe.read_with(visual, |probe, _| probe.owner.clone());
-        for width in [1069., 764., 1200.] {
+        for (width, scale, dark) in [
+            (1069., 1., false),
+            (764., 1.25, true),
+            (460., 1., false),
+            (1200., 1.5, true),
+        ] {
+            visual.update(|_, cx| {
+                cx.update_global(|theme: &mut ThemeState, _| {
+                    theme.target_dark = dark;
+                    theme.from = if dark { 1. } else { 0. };
+                    theme.to = theme.from;
+                });
+            });
+            visual.simulate_scale_factor_change(scale);
             visual.simulate_resize(size(px(width), px(660.)));
             visual.run_until_parked();
             let bounds = visual
                 .debug_bounds("statistics-activity-cells")
                 .expect("calendar painted");
             assert!(bounds.right() <= px(width) && bounds.top() >= px(182.));
-            assert_eq!(bounds.size.height, height());
+            // GPUI snaps logical bounds to device pixels at fractional DPI.
+            assert!((bounds.size.height - height()).abs() <= px(1. / scale));
             let trend = visual
                 .debug_bounds("statistics-trend-plot")
                 .expect("trend painted");
@@ -749,6 +794,45 @@ mod tests {
                     .day_for(&SharedString::from("statistics-fixture/beta"))
                     .is_none()
             }));
+            if width == 1069. {
+                // The active plot range is changed by the calendar, but selecting
+                // an existing bar locks its date without jumping to another week.
+                let today_cell = grid.cell(data.slot(today).unwrap()).center();
+                visual.simulate_click(today_cell, Modifiers::default());
+                visual.run_until_parked();
+                let plot = visual
+                    .debug_bounds("statistics-daily-cells")
+                    .expect("interactive plot painted");
+                let index = 2usize;
+                let date = today.checked_sub_days(Days::new(6 - index as u64)).unwrap();
+                let x = plot.left() + (plot.size.width - px(68.)) / 7. * (index as f32 + 0.5);
+                let click = point(x, plot.top() + px(8.));
+                visual.simulate_mouse_move(click, None, Modifiers::default());
+                assert_eq!(
+                    owner.read_with(visual, |page, _| page.statistics_controls.day_for(&path)),
+                    Some(today)
+                );
+                visual.simulate_click(click, Modifiers::default());
+                assert_eq!(
+                    owner.read_with(visual, |page, _| page.statistics_controls.day_for(&path)),
+                    Some(date)
+                );
+                assert_eq!(
+                    owner.read_with(visual, |page, _| page
+                        .statistics_controls
+                        .plot_end_for(&path)),
+                    Some(today)
+                );
+                visual.simulate_mouse_move(
+                    point(plot.right() + px(2.), plot.top()),
+                    None,
+                    Modifiers::default(),
+                );
+                assert_eq!(
+                    owner.read_with(visual, |page, _| page.statistics_controls.day_for(&path)),
+                    Some(date)
+                );
+            }
         }
     }
 }

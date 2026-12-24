@@ -58,6 +58,8 @@ mod skin_pack_data;
 pub(crate) mod snapshots;
 pub mod state;
 mod statistics_tab;
+#[cfg(all(windows, debug_assertions))]
+pub(crate) use statistics_tab::native_statistics_fixture;
 mod tab_body;
 mod thumbnail;
 mod version_settings;
