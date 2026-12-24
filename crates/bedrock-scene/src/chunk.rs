@@ -103,6 +103,8 @@ pub struct ChunkBlocks {
 /// Neighbor-only data retained after the full column has been released.
 /// Compact edge data for building adjoining chunk geometry.
 pub struct ChunkBoundary {
+    /// True only when the original complete column contained ordinary cube geometry.
+    pub plain_opaque: bool,
     pub(super) classes: FxHashMap<i32, Box<[u8; 2048]>>,
     // Neighbor-only summaries store partial levels at the 16x16 boundary,
     // so different-height fluid seams remain correct after block eviction.
@@ -326,6 +328,12 @@ impl ChunkBlocks {
         compact_vec(&mut self.lava_blocks);
     }
 
+    /// Only this class has bounded cube geometry and a one-cell neighbour halo.
+    pub fn is_plain_opaque(&self) -> bool {
+        self.glass.is_empty() && self.water.is_empty() && self.lava.is_empty()
+            && self.detail_blocks.is_empty() && self.glass_detail_blocks.is_empty()
+    }
+
     pub fn boundary_snapshot(&mut self) -> ChunkBoundary {
         self.rebuild_neighbor_indexes();
         let mut classes = FxHashMap::<i32, Box<[u8; 2048]>>::default();
@@ -353,6 +361,7 @@ impl ChunkBlocks {
             z: key.z.div_euclid(4),
         };
         ChunkBoundary {
+            plain_opaque: self.is_plain_opaque(),
             classes,
             // The builder only asks a different chunk for immediate neighbor
             // cells, so discard every interior partial height in its halo.

@@ -78,13 +78,7 @@ impl SceneBuilder {
     pub fn stream_is_plain_opaque(&self, pos: ChunkPos) -> bool {
         self.block_chunks
             .get(&ChunkKey::from_pos(pos))
-            .is_some_and(|blocks| {
-                blocks.glass.is_empty()
-                    && blocks.water.is_empty()
-                    && blocks.lava.is_empty()
-                    && blocks.detail_blocks.is_empty()
-                    && blocks.glass_detail_blocks.is_empty()
-            })
+            .is_some_and(|blocks| blocks.is_plain_opaque())
     }
 
     /// Creates a builder for incremental per-chunk streaming face extraction.

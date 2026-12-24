@@ -193,6 +193,90 @@ fn gpu_fluid_halo_defers_unknown_seams_but_retains_known_air() {
 }
 
 #[test]
+fn fused_halo_classification_matches_previous_probes() {
+    let pos = ChunkPos {
+        x: -1,
+        z: -1,
+        dimension: bedrock_world::Dimension::Overworld,
+    };
+    for liquids in [false, true] {
+        let mut builder = SceneBuilder::new_stream(SlimeChunkBounds {
+            dimension: pos.dimension,
+            min_chunk_x: -2,
+            max_chunk_x: 0,
+            min_chunk_z: -2,
+            max_chunk_z: 0,
+        });
+        builder.insert_stream_chunk(pos, ChunkBlocks::test_cubes(&[[-16, -1, -16], [-1, 0, -1]]));
+        builder.insert_stream_chunk(ChunkPos { x: 0, ..pos }, ChunkBlocks::default());
+        let own = ChunkKey::from_pos(pos);
+        let blocks = builder.block_chunks.get_mut(&own).unwrap();
+        if liquids {
+            let key = |x, y, z| BlockKey { x, y, z };
+            blocks.ao_exclusions.insert(key(-16, -1, -16));
+            blocks.glass.insert(key(-15, -1, -16));
+            blocks.waterlogged_water.insert(key(-15, -1, -16));
+            blocks.water.insert(key(-14, -1, -16));
+            blocks.lava.insert(key(-14, -1, -16));
+            blocks.lava.insert(key(-13, -1, -16));
+            blocks.waterlogged_lava.insert(key(-12, -1, -16));
+        }
+        let blocks = builder.block_chunks.get(&own).unwrap();
+        let bands = builder.gpu_cube_bands(pos, None).unwrap();
+        assert!(bands.len() >= 2);
+        for band in bands {
+            for z in 0..band.size[2] {
+                for y in 0..band.size[1] {
+                    for x in 0..band.size[0] {
+                        let key = BlockKey {
+                            x: pos.x * 16 + band.origin.x as i32 + x as i32,
+                            y: band.origin.y as i32 + y as i32,
+                            z: pos.z * 16 + band.origin.z as i32 + z as i32,
+                        };
+                        let column = ChunkKey::from_block(key);
+                        let class = if column == own {
+                            blocks.class_at(key)
+                        } else {
+                            builder.block_class_at(key)
+                        };
+                        let ao = if column == own {
+                            blocks.occupied.contains(&key) && !blocks.ao_exclusions.contains(&key)
+                        } else {
+                            builder.ambient_occludes_at(key)
+                        };
+                        let unknown = column != own
+                            && !builder.block_chunks.contains_key(&column)
+                            && !builder.boundary_chunks.contains_key(&column);
+                        let base = match class {
+                            Some(BlockClass::Opaque) => 1,
+                            Some(BlockClass::TransparentGlass) => 2,
+                            Some(BlockClass::Water) => 4,
+                            Some(BlockClass::Lava) => 8,
+                            _ => 0,
+                        };
+                        let fluid = if blocks.water.contains(&key)
+                            || blocks.waterlogged_water.contains(&key)
+                        {
+                            4
+                        } else if blocks.lava.contains(&key)
+                            || blocks.waterlogged_lava.contains(&key)
+                        {
+                            8
+                        } else {
+                            0
+                        };
+                        let class = if unknown { 12 } else { base | fluid };
+                        let i = ((z * band.size[1] + y) * band.size[0] + x) as usize;
+                        assert_eq!(band.classes[i], class | if ao { 16 } else { 0 }, "{key:?}");
+                        assert_eq!(band.cells[i] != 0, class & 1 != 0, "{key:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn completely_hidden_plain_cube_column_never_expands_model_templates() {
     let pos = ChunkPos {
         x: 0,

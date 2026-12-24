@@ -37,7 +37,8 @@ impl SceneBuilder {
         selection: Option<&BandSelection>,
         hidden: &std::collections::BTreeSet<i32>,
     ) -> Option<Vec<GpuCubeBand>> {
-        let blocks = self.block_chunks.get(&ChunkKey::from_pos(pos))?;
+        let own_col = ChunkKey::from_pos(pos);
+        let blocks = self.block_chunks.get(&own_col)?;
         // Sodium/vanilla skip compiling known-empty render sections before
         // block-model expansion. Apply the same fast exit to fully hidden
         // vanilla cube/fluid columns: every possible face band (including
@@ -90,6 +91,12 @@ impl SceneBuilder {
                 }
             }
         }
+        let no_fluid = blocks.water.is_empty()
+            && blocks.lava.is_empty()
+            && blocks.waterlogged_water.is_empty()
+            && blocks.waterlogged_lava.is_empty();
+        let plain = no_fluid && blocks.glass.is_empty();
+        let all_opaque_ao = blocks.ao_exclusions.is_empty();
         let mut output = Vec::new();
         for (band, records) in bands {
             let mut min = [i32::MAX; 3];
@@ -132,51 +139,69 @@ impl SceneBuilder {
                         // two global ChunkKey -> FxHashMap probes per cell (one
                         // for material class, another for ambient occlusion).
                         // Only the one-cell halo needs cross-column lookups.
-                        let (block_class, ao) =
-                            if ChunkKey::from_block(key) == ChunkKey::from_pos(pos) {
-                                (
-                                    blocks.class_at(key),
-                                    blocks.occupied.contains(&key)
-                                        && !blocks.ao_exclusions.contains(&key),
-                                )
+                        let col = ChunkKey::from_block(key);
+                        let (class, ao) = if col == own_col {
+                            let solid = blocks.occupied.contains(&key);
+                            let ao =
+                                solid && (all_opaque_ao || !blocks.ao_exclusions.contains(&key));
+                            if plain {
+                                (u32::from(solid), ao)
                             } else {
-                                (self.block_class_at(key), self.ambient_occludes_at(key))
-                            };
-                        // An absent neighbor column is *unknown*, not
-                        // certified air. Mark its halo with only the fluid
-                        // bits so water/lava side instances cannot emit
-                        // full-height walls into unloaded Chunk seams.
-                        // Opaque cubes still see the cell as non-occluding.
-                        // When the neighbor is later decoded, ordinary seam
-                        // invalidation re-creates the correct exposed faces.
-                        let neighbour_column = ChunkKey::from_block(key);
-                        let unknown_column = neighbour_column != ChunkKey::from_pos(pos)
-                            && !self.block_chunks.contains_key(&neighbour_column)
-                            && !self.boundary_chunks.contains_key(&neighbour_column);
-                        // Waterlogged cells carry a liquid layer: fluid-side
-                        // instances must see them as same-fluid neighbours even
-                        // though their primary block is a detail/solid block,
-                        // otherwise adjacent waterlogged pairs paint coplanar
-                        // walls through each other's faces.
-                        let fluid_bits = match (blocks.water.contains(&key)
-                            || blocks.waterlogged_water.contains(&key), blocks.lava.contains(&key)
-                            || blocks.waterlogged_lava.contains(&key))
-                        {
-                            (true, _) => 4,
-                            (_, true) => 8,
-                            _ => 0,
-                        };
-                        let class = if unknown_column {
-                            4 | 8
+                                let water = !no_fluid && blocks.water.contains(&key);
+                                let lava = !no_fluid && blocks.lava.contains(&key);
+                                let base = if solid {
+                                    1
+                                } else if blocks.glass.contains(&key) {
+                                    2
+                                } else if water {
+                                    4
+                                } else if lava {
+                                    8
+                                } else {
+                                    0
+                                };
+                                let fluid = if no_fluid {
+                                    0
+                                } else if water || blocks.waterlogged_water.contains(&key) {
+                                    4
+                                } else if lava || blocks.waterlogged_lava.contains(&key) {
+                                    8
+                                } else {
+                                    0
+                                };
+                                (base | fluid, ao)
+                            }
                         } else {
-                            let base = match block_class {
-                                Some(BlockClass::Opaque) => 1,
-                                Some(BlockClass::TransparentGlass) => 2,
-                                Some(BlockClass::Water) => 4,
-                                Some(BlockClass::Lava) => 8,
-                                _ => 0,
-                            };
-                            base | fluid_bits
+                            let ao = self.ambient_occludes_at(key);
+                            let unknown = !self.block_chunks.contains_key(&col)
+                                && !self.boundary_chunks.contains_key(&col);
+                            if unknown {
+                                // Unknown seams suppress fluid walls, not solid geometry.
+                                (4 | 8, ao)
+                            } else {
+                                let base = match self.block_class_at(key) {
+                                    Some(BlockClass::Opaque) => 1,
+                                    Some(BlockClass::TransparentGlass) => 2,
+                                    Some(BlockClass::Water) => 4,
+                                    Some(BlockClass::Lava) => 8,
+                                    _ => 0,
+                                };
+                                // Keep target-column waterlogged spill semantics for the halo.
+                                let fluid = if no_fluid {
+                                    0
+                                } else if blocks.water.contains(&key)
+                                    || blocks.waterlogged_water.contains(&key)
+                                {
+                                    4
+                                } else if blocks.lava.contains(&key)
+                                    || blocks.waterlogged_lava.contains(&key)
+                                {
+                                    8
+                                } else {
+                                    0
+                                };
+                                (base | fluid, ao)
+                            }
                         };
                         let index = ((z * size[1] + y) * size[0] + x) as usize;
                         classes[index] = class | if ao { 16 } else { 0 };
