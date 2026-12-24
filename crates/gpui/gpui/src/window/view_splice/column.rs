@@ -152,7 +152,7 @@ pub(super) fn reconcile_order(
 
 #[derive(Default)]
 pub(super) struct Membership {
-    retired: Vec<(LayoutId, PatchNodes)>,
+    retired: Vec<(EntityId, u64, LayoutId, PatchNodes)>,
     reads: Vec<super::super::lifecycle::BoundaryRowReads>,
     entities: Vec<EntityId>,
 }
@@ -160,13 +160,28 @@ pub(super) struct Membership {
 impl Membership {
     fn commit(self, window: &mut Window, cx: &mut App) {
         if self.reads.is_empty() { return; }
-        let engine = window.layout_engine.as_mut().expect("column layout");
-        for (root, claims) in self.retired {
-            engine.retire_column_row(root, claims);
+        for (owner, key, root, claims) in self.retired {
+            window.layout_engine.as_mut().expect("column layout").retire_column_row(root, claims);
+            release_previous_rebuild(&mut window.rendered_frame, owner, key);
         }
         let retired = window.invalidator.commit_boundary_row_reads_batch(self.reads);
         cx.unregister_boundary_entities(window.handle, &retired);
         cx.register_boundary_entities(window.handle, window.invalidator.clone(), &self.entities);
+    }
+}
+
+/// The native column owns the live rebuild after publication. Keep the
+/// original dispatch/placement identities, not the obsolete passive text
+/// and background payload. Leaving the column always rebuilds generic records.
+fn release_previous_rebuild(frame: &mut Frame, owner: EntityId, key: u64) {
+    let Some(&id) = frame.view_retentions.get(&key) else { return; };
+    let Some((_, slot)) = frame.view_retention_records.resolve(id) else { return; };
+    if slot.key == key && slot.owner == owner
+        && slot.record.as_ref().is_some_and(|record| record.rebuild.is_some())
+        && let Some(record) = frame.view_retention_records.get_mut_by_identity(id)
+            .and_then(|slot| slot.record.as_mut())
+    {
+        record.rebuild = None;
     }
 }
 
@@ -341,7 +356,7 @@ impl Column {
             for owner in removed {
                 let row = self.rows.remove(&owner)?;
                 self.bounds.size.height -= row.height;
-                changes.retired.push((row.root, row.claims));
+                changes.retired.push((owner, row.key, row.root, row.claims));
                 changes.reads.push(window.invalidator.prepare_boundary_captured_owner(owner, &[owner], None)?);
             }
         }
@@ -475,6 +490,9 @@ impl Column {
         });
         let result = Arc::new(Paint::new(scene, previous.geometry));
         membership.commit(window, cx);
+        for gap in gaps {
+            release_previous_rebuild(&mut window.rendered_frame, gap.view.owner(), gap.key);
+        }
         self.scene.end = scene_end;
         self.scratch = mem::replace(&mut self.visible, next);
         window.finish_patch(result, [mask.bounds.scale(window.scale_factor)], text,

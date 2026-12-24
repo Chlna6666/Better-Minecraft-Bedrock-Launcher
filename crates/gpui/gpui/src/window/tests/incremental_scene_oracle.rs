@@ -674,12 +674,25 @@ fn clipped_column_tracks_membership_wrapping_and_dirty_owners(cx: &mut TestAppCo
         let (mut previous, _) = draw_grid(window, cx, &counters);
         let rows = root.read(cx).0.clone();
         let first = rows.read(cx).0[0].clone();
+        let changed = rows.read(cx).0[2].clone();
+        let stable = rows.read(cx).0[3].clone();
+        let previous_rebuild = |owner| {
+            let slot = window.rendered_frame.unique_view_position(owner).unwrap();
+            Rc::downgrade(window.rendered_frame.view_retention_records[slot].record
+                .as_ref().unwrap().rebuild.as_ref().unwrap())
+        };
+        let retired_rebuild = previous_rebuild(first.entity_id());
+        let changed_rebuild = previous_rebuild(changed.entity_id());
+        let stable_rebuild = previous_rebuild(stable.entity_id());
         let value = cx.new(|_| 130usize);
         let added = cx.new(|_| Row(99, px(24.), counters[0].clone(), Some(value.clone())));
-        for (step, expected) in [0, 1, 1, 1, 1, 0, 1, 0, 0].into_iter().enumerate() {
+        for (step, expected) in [1, 1, 1, 1, 1, 0, 1, 0, 0].into_iter().enumerate() {
             let old = window.rendered_frame.published_paint();
             match step {
-                0 => rows.update(cx, |rows, cx| { rows.0.remove(0); rows.1 = 0.28; cx.notify(); }),
+                0 => {
+                    changed.update(cx, |row, cx| { row.0 += 1; cx.notify(); });
+                    rows.update(cx, |rows, cx| { rows.0.remove(0); rows.1 = 0.28; cx.notify(); });
+                }
                 1 => {
                     first.update(cx, |r, _| { r.0 = 125; r.1 = px(35.); });
                     rows.update(cx, |rows, cx| { rows.0.insert(2, first.clone()); cx.notify(); });
@@ -696,6 +709,9 @@ fn clipped_column_tracks_membership_wrapping_and_dirty_owners(cx: &mut TestAppCo
             assert_eq!(visual_operations(&old.scene), previous);
             assert_eq!(work.rebuilt, expected, "step {step}");
             assert!(window.active_column.is_some(), "full traversal on step {step}");
+            assert!(retired_rebuild.upgrade().is_none(), "removed row kept its old draw payload");
+            assert!(changed_rebuild.upgrade().is_none(), "updated row kept its original draw payload");
+            assert!(stable_rebuild.upgrade().is_some(), "unaffected row lost its draw payload");
             assert_ne!(ops, previous, "no visible change on step {step}");
             previous = ops;
         }
@@ -709,6 +725,16 @@ fn clipped_column_tracks_membership_wrapping_and_dirty_owners(cx: &mut TestAppCo
         assert!(retained.scene.quads.iter().eq(reference.quads.iter()));
         assert!(retained.scene.monochrome_sprites.iter().eq(reference.monochrome_sprites.iter()));
         assert_eq!(retained.scene.prepared_batches.as_slice(), reference.prepared_batches.as_slice());
+    });
+    visual.simulate_scale_factor_change(2.);
+    visual.update(|window, cx| {
+        let rows = root.read(cx).0.clone();
+        rows.update(cx, |rows, cx| { rows.0.swap(0, 1); cx.notify(); });
+        let (scaled, _) = draw_grid(window, cx, &counters);
+        assert!(window.active_column.is_none(), "unexpected 2x column admission");
+        window.refresh();
+        window.force_full_redraw.set(true);
+        assert_eq!(scaled, draw_grid(window, cx, &counters).0);
     });
 }
 
