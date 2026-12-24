@@ -30,6 +30,7 @@ struct RenderState {
     device_login_dialog_open: bool,
     rows: Vec<Row>,
     reduced_motion: bool,
+    immediate_press: bool,
     pending_delete: Option<String>,
     switching_to: Option<String>,
     feedback: Option<String>,
@@ -67,7 +68,8 @@ impl RenderState {
             snapshot: state.snapshot.clone(),
             device_login_dialog_open: state.device_login_dialog_open,
             rows,
-            reduced_motion: immediate,
+            reduced_motion,
+            immediate_press: immediate,
             pending_delete: state.pending_delete_account_id.clone(),
             switching_to: (state.snapshot.phase == AuthPhase::SwitchingAccount)
                 .then(|| state.retry_account_id.clone())
@@ -219,6 +221,57 @@ pub(in crate::ui::main_window) fn render_login_overlay(
 
 fn icon(path: &'static str, color: Hsla, size: f32) -> Svg {
     svg().path(path).size(px(size)).text_color(color)
+}
+
+#[derive(IntoElement)]
+struct BusyIndicator {
+    id: &'static str,
+    ink: Hsla,
+    edge: f32,
+    reduced_motion: bool,
+}
+
+impl RenderOnce for BusyIndicator {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let glyph = BusyGlyph {
+            ink: self.ink,
+            edge: self.edge,
+        };
+        if self.reduced_motion {
+            return glyph.svg().into_any_element();
+        }
+        // Keep the animation frame scoped to the small glyph, not AccountPage.
+        let view = window.use_keyed_state(self.id, cx, |_, _| glyph);
+        if *view.read(cx) != glyph {
+            view.update(cx, |state, cx| {
+                *state = glyph;
+                cx.notify();
+            });
+        }
+        view.into_any_element()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct BusyGlyph {
+    ink: Hsla,
+    edge: f32,
+}
+
+impl BusyGlyph {
+    fn svg(self) -> Svg {
+        icon(lucide_gpui::icon!(loader_circle), self.ink, self.edge)
+    }
+}
+
+impl Render for BusyGlyph {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.svg().with_animation(
+            "spin",
+            crate::ui::animation::repeating_linear_motion(std::time::Duration::from_millis(900)),
+            |svg, progress| svg.with_transformation(Transformation::rotate(percentage(progress))),
+        )
+    }
 }
 
 fn avatar(profile: Option<&XboxProfile>, color: Hsla, size: f32) -> AnyElement {
@@ -403,6 +456,26 @@ mod panel_state_tests {
             cx.notify();
         });
         assert!(visual.debug_bounds("titlebar-avatar-status").is_none());
+    }
+
+    #[gpui::test]
+    fn keyboard_switch_keeps_busy_motion_unless_reduced_motion_is_enabled(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{BedrockAuthState, RenderState};
+        let mut auth = BedrockAuthState::default();
+        auth.keyboard_navigation = true;
+        auth.snapshot.phase = AuthPhase::SwitchingAccount;
+        auth.retry_account_id = Some("fixture".into());
+        cx.update(|cx| {
+            for reduced in [false, true] {
+                let view =
+                    RenderState::new(&auth, std::time::Instant::now(), reduced, cx.focus_handle());
+                assert_eq!(view.reduced_motion, reduced);
+                assert!(view.immediate_press);
+                assert_eq!(view.switching_to.as_deref(), Some("fixture"));
+            }
+        });
     }
 
     #[test]

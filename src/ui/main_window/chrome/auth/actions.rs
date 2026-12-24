@@ -36,7 +36,7 @@ pub(super) fn button_with_hover(
 ) -> Stateful<Div> {
     let hover = hover.unwrap_or_else(|| colors.text_primary.opacity(0.06));
     let accent = colors.accent;
-    let reduced_motion = state.reduced_motion;
+    let immediate_press = state.immediate_press;
     let page_focus = state.page_focus.clone();
     let button = div()
         .id(id)
@@ -59,7 +59,7 @@ pub(super) fn button_with_hover(
         .focus_visible(move |style| style.border_1().border_color(accent))
         .active(move |style| {
             let style = style.opacity(0.8);
-            if reduced_motion {
+            if immediate_press {
                 style
             } else {
                 style.scale(motion::PRESS_SCALE)

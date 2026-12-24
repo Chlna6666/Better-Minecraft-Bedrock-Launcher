@@ -323,7 +323,12 @@ fn account(row: &Row, state: &RenderState, c: &ThemeColors, divided: bool) -> An
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(lucide_gpui::icon!(loader_circle), c.accent_text, 17.))
+                .child(BusyIndicator {
+                    id: "account-switch-spinner",
+                    ink: c.accent_text,
+                    edge: 17.,
+                    reduced_motion: state.reduced_motion,
+                })
                 .into_any_element()
         } else if active && !system && crate::core::bedrock_auth::managed_game_running() {
             Tooltip::new(t!("Auth.revalidate_account"))

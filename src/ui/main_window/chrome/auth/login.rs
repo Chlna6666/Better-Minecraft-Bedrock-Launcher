@@ -1,6 +1,6 @@
 use super::*;
 use crate::ui::components::{dialog, modal};
-use std::{rc::Rc, time::Duration};
+use std::rc::Rc;
 
 pub(super) fn overlay(state: &RenderState, c: &ThemeColors) -> AnyElement {
     let phase = state.snapshot.phase;
@@ -246,22 +246,6 @@ fn success(state: &RenderState, c: &ThemeColors) -> AnyElement {
 }
 
 pub(super) fn busy(state: &RenderState, colors: &ThemeColors) -> AnyElement {
-    let spinner = icon(lucide_gpui::icon!(loader_circle), colors.accent_text, 16.);
-    let spinner = if state.reduced_motion {
-        spinner.into_any_element()
-    } else {
-        spinner
-            .with_visual_animation(
-                "xbox-auth-busy-spinner",
-                crate::ui::animation::repeating_linear_motion(Duration::from_millis(900))
-                    .with_property(AnimationProperty::rotation(
-                        radians(0.0),
-                        radians(std::f32::consts::TAU),
-                    )),
-            )
-            .expect("auth rotation is a renderer visual property")
-            .into_any_element()
-    };
     div()
         .h(px(42.))
         .rounded(px(10.))
@@ -272,7 +256,12 @@ pub(super) fn busy(state: &RenderState, colors: &ThemeColors) -> AnyElement {
         .gap(px(9.))
         .text_size(px(12.))
         .text_color(colors.accent_text)
-        .child(spinner)
+        .child(BusyIndicator {
+            id: "xbox-auth-busy-spinner",
+            ink: colors.accent_text,
+            edge: 16.,
+            reduced_motion: state.reduced_motion,
+        })
         .child(status_label(&state.snapshot))
         .into_any_element()
 }
