@@ -4,6 +4,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static HISTORY_ORDER: AtomicU64 = AtomicU64::new(0);
 
 const HISTORY_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 const HISTORY_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -43,6 +46,12 @@ pub(crate) enum MapHistoryEntryKind {
 pub(crate) struct MapHistoryEntry {
     pub(super) id: String,
     pub(super) timestamp_secs: u64,
+    /// Monotonic, high-resolution creation order; older indexes have zero.
+    #[serde(default)]
+    order_micros: u64,
+    /// Order of the last successful undo/redo, separate from creation order.
+    #[serde(default)]
+    status_micros: u64,
     pub(super) kind: MapHistoryEntryKind,
     pub(super) label: String,
     pub(super) message: String,
@@ -455,6 +464,7 @@ fn default_history_storage_format() -> String {
 pub(crate) struct MapHistoryCapture {
     id: String,
     timestamp_secs: u64,
+    order_micros: u64,
     kind: MapHistoryEntryKind,
     label: String,
     world_path: PathBuf,
@@ -498,6 +508,14 @@ pub(super) struct MapHistoryApplyProgress {
 }
 
 impl MapHistoryEntry {
+    fn creation_order(&self) -> u64 {
+        if self.order_micros == 0 {
+            self.timestamp_secs.saturating_mul(1_000_000)
+        } else {
+            self.order_micros
+        }
+    }
+
     pub(super) fn short_status(&self) -> SharedString {
         match self.status {
             MapHistoryEntryStatus::Success => {
@@ -597,6 +615,7 @@ pub(super) fn capture_before_in_world(
     Ok(MapHistoryCapture {
         id: new_history_id(),
         timestamp_secs: now_secs(),
+        order_micros: next_history_order(),
         kind: spec.kind,
         label: spec.label,
         world_path: spec.world_path,
@@ -680,6 +699,8 @@ pub(super) fn complete_after_in_world(
     let mut entry = MapHistoryEntry {
         id: capture.id,
         timestamp_secs: capture.timestamp_secs,
+        order_micros: capture.order_micros,
+        status_micros: capture.order_micros,
         kind: capture.kind,
         label: capture.label,
         message: message.into(),
@@ -724,6 +745,8 @@ pub(crate) fn complete_failed(
     let mut entry = MapHistoryEntry {
         id: capture.id,
         timestamp_secs: capture.timestamp_secs,
+        order_micros: capture.order_micros,
+        status_micros: capture.order_micros,
         kind: capture.kind,
         label: capture.label,
         message: error.clone(),
@@ -790,9 +813,13 @@ pub(super) fn list_history(world_path: &Path) -> Result<Vec<MapHistoryEntry>, St
             )
             .to_string()
         })?;
+        HISTORY_ORDER.fetch_max(parsed.creation_order().max(parsed.status_micros), Ordering::Relaxed);
         entries.push(parsed);
     }
-    entries.sort_by(|left, right| right.timestamp_secs.cmp(&left.timestamp_secs));
+    entries.sort_by(|left, right| {
+        right.creation_order().cmp(&left.creation_order())
+            .then_with(|| right.id.cmp(&left.id))
+    });
     Ok(entries)
 }
 
@@ -1403,19 +1430,43 @@ pub(super) fn apply_undo(
     })
 }
 
+/// Redo is a stack of the most recently *undone* entries, not a stack sorted
+/// by original edit time. Any successful new edit starts a new branch and the
+/// previous redo stack becomes ineligible without deleting its history files.
+/// Old indexes lack undo order; retain deterministic oldest-undone fallback
+/// until a new ordered history entry is created. Transaction preconditions
+/// still reject incompatible old snapshots.
+pub(super) fn redo_entry(entries: &[MapHistoryEntry]) -> Option<&MapHistoryEntry> {
+    let changes_world = |entry: &MapHistoryEntry| entry.status != MapHistoryEntryStatus::Failed
+        && entry.kind != MapHistoryEntryKind::RestorePoint
+        && (entry.raw_delta_count != 0 || entry.level_dat_changed);
+    let latest_edit = entries.iter().filter(|entry| changes_world(entry))
+        .map(MapHistoryEntry::creation_order).max().unwrap_or(0);
+    let has_ordered_edit = entries.iter().any(|entry|
+        entry.order_micros != 0 && changes_world(entry));
+    entries.iter()
+        .filter(|entry| entry.status == MapHistoryEntryStatus::Undone)
+        .filter(|entry| if entry.status_micros == 0 {
+            !has_ordered_edit
+        } else {
+            entry.status_micros > latest_edit
+        })
+        .max_by(|left, right| left.status_micros.cmp(&right.status_micros)
+            .then_with(|| right.creation_order().cmp(&left.creation_order()))
+            .then_with(|| right.id.cmp(&left.id)))
+}
+
 pub(super) fn apply_redo(
     world_path: &Path,
     cancel: &CancelFlag,
     progress: impl FnMut(MapHistoryApplyProgress),
 ) -> Result<MapHistoryApplyOutcome, String> {
-    let Some(entry) = list_history(world_path)?
-        .into_iter()
-        .find(|entry| entry.status == MapHistoryEntryStatus::Undone)
-    else {
+    let entries = list_history(world_path)?;
+    let Some(entry) = redo_entry(&entries) else {
         return Err(t!("MapViewer.history.map_history.redo_unavailable").to_string());
     };
     let applied_change =
-        apply_history_entry(world_path, &entry, HistoryDirection::Redo, cancel, progress)?;
+        apply_history_entry(world_path, entry, HistoryDirection::Redo, cancel, progress)?;
     mark_entry_status(world_path, &entry.id, MapHistoryEntryStatus::Success, None)?;
     Ok(MapHistoryApplyOutcome {
         affected_chunks: applied_change.affected_chunks,
@@ -1512,21 +1563,23 @@ pub(super) fn prune_history(
             .ok()
             .and_then(|raw| serde_json::from_str::<MapHistoryEntry>(&raw).ok());
         let timestamp = entry.as_ref().map_or(0, |entry| entry.timestamp_secs);
-        entries.push((path, timestamp, size));
+        let order = entry.as_ref().map_or(0, MapHistoryEntry::creation_order);
+        HISTORY_ORDER.fetch_max(order.max(entry.as_ref().map_or(0, |entry| entry.status_micros)), Ordering::Relaxed);
+        entries.push((path, timestamp, order, size));
     }
-    for (path, timestamp, _) in &entries {
+    for (path, timestamp, _, _) in &entries {
         if timestamp.saturating_add(max_age_secs) < now {
             remove_dir_all_if_exists(path)?;
         }
     }
-    entries.retain(|(path, timestamp, _)| {
+    entries.retain(|(path, timestamp, _, _)| {
         path.exists() && timestamp.saturating_add(max_age_secs) >= now
     });
-    entries.sort_by_key(|(_, timestamp, _)| *timestamp);
+    entries.sort_by_key(|(_, _, order, _)| *order);
     let mut total = entries
         .iter()
-        .fold(0u64, |total, (_, _, size)| total.saturating_add(*size));
-    for (path, _, size) in entries {
+        .fold(0u64, |total, (_, _, _, size)| total.saturating_add(*size));
+    for (path, _, _, size) in entries {
         if total <= max_bytes {
             break;
         }
@@ -1782,6 +1835,8 @@ fn complete_snapshot(
     let mut entry = MapHistoryEntry {
         id: capture.id,
         timestamp_secs: capture.timestamp_secs,
+        order_micros: capture.order_micros,
+        status_micros: capture.order_micros,
         kind: capture.kind,
         label: capture.label,
         message: message.into(),
@@ -2269,6 +2324,7 @@ fn mark_entry_status(
         .to_string()
     })?;
     entry.status = status;
+    entry.status_micros = next_history_order();
     entry.error = error;
     let encoded = serde_json::to_vec_pretty(&entry).map_err(|error| {
         t!(
@@ -2415,6 +2471,16 @@ fn world_history_id(world_path: &Path) -> String {
 
 fn new_history_id() -> String {
     format!("{}-{}", now_secs(), uuid::Uuid::new_v4())
+}
+
+fn next_history_order() -> u64 {
+    let micros = UNIX_EPOCH.elapsed().map_or(0, |elapsed| {
+        u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+    });
+    let previous = HISTORY_ORDER.try_update(Ordering::Relaxed, Ordering::Relaxed,
+        |last| Some(micros.max(last.saturating_add(1))))
+        .expect("history clock always advances");
+    micros.max(previous.saturating_add(1))
 }
 
 fn now_secs() -> u64 {
@@ -2569,6 +2635,7 @@ mod tests {
         let capture = MapHistoryCapture {
             id: "snapshot".to_string(),
             timestamp_secs: now_secs(),
+            order_micros: super::next_history_order(),
             kind: MapHistoryEntryKind::RestorePoint,
             label: "protect".to_string(),
             world_path: test_world_path("map-history-snapshot-world"),
@@ -2595,6 +2662,7 @@ mod tests {
         let first_capture = MapHistoryCapture {
             id: "first".to_string(),
             timestamp_secs: now_secs(),
+            order_micros: super::next_history_order(),
             kind: MapHistoryEntryKind::RestorePoint,
             label: "first".to_string(),
             world_path: test_world_path("map-history-object-world-1"),
@@ -2609,6 +2677,7 @@ mod tests {
         let second_capture = MapHistoryCapture {
             id: "second".to_string(),
             timestamp_secs: now_secs(),
+            order_micros: super::next_history_order(),
             kind: MapHistoryEntryKind::RestorePoint,
             label: "second".to_string(),
             world_path: test_world_path("map-history-object-world-2"),
@@ -2642,6 +2711,7 @@ mod tests {
         let capture = MapHistoryCapture {
             id: "kept".to_string(),
             timestamp_secs: now_secs(),
+            order_micros: super::next_history_order(),
             kind: MapHistoryEntryKind::RestorePoint,
             label: "kept".to_string(),
             world_path: test_world_path("map-history-prune-world"),

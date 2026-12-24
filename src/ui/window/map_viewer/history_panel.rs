@@ -367,11 +367,7 @@ impl View {
             .entries
             .iter()
             .any(|entry| entry.status == MapHistoryEntryStatus::Success);
-        let has_redo = self
-            .history
-            .entries
-            .iter()
-            .any(|entry| entry.status == MapHistoryEntryStatus::Undone);
+        let has_redo = super::map_history::redo_entry(&self.history.entries).is_some();
         let can_restore =
             selected.is_some_and(|entry| entry.status != MapHistoryEntryStatus::Failed);
         let can_clear = !self.history.entries.is_empty();
