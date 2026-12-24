@@ -500,6 +500,7 @@ pub struct ChunkServiceInfo {
     pub block_model_count: usize,
     pub resource_pack_count: usize,
     pub texture_resolver_errors: usize,
+    pub(super) catalog: Arc<super::super::block_catalog::BlockCatalog>,
 }
 
 /// Streaming command sent from the UI thread to the background chunk worker.
@@ -523,6 +524,7 @@ pub enum ChunkServiceCommand {
     Invalidate {
         generation: u64,
         chunks: Vec<ChunkPos>,
+        extent: Option<([i32; 3], [i32; 3])>,
     },
     Shutdown,
 }
@@ -552,7 +554,6 @@ pub struct World3dEditOutcome {
     pub request_id: u64,
     pub ok: bool,
     pub message: String,
-    pub affected_chunks: Vec<ChunkPos>,
 }
 
 /// A block edit requested by the 3D editor and executed by the owning map document.
@@ -563,6 +564,10 @@ pub struct World3dBlockEditRequest {
     pub min: [i32; 3],
     pub max: [i32; 3],
     pub kind: World3dBlockEditKind,
+    /// Separate world-space boxes for one area transaction; empty is the legacy extent.
+    pub regions: Vec<World3dSelection>,
+    /// Explicit palette state selected by the 3D material picker. Legacy 2D requests omit it.
+    pub material: Option<BlockState>,
 }
 
 /// Supported 3D edit operations routed through the shared map edit history.
@@ -570,58 +575,20 @@ pub struct World3dBlockEditRequest {
 pub enum World3dBlockEditKind {
     Fill { block_name: String },
     Ellipsoid { block_name: String },
+    /// Replace only the queried primary block identifier, never unrelated blocks.
+    Replace { source: String, block_name: String },
+    /// One continuous pointer stroke, committed as one sparse edit.
+    Stroke { positions: Vec<[i32; 3]>, block_name: String },
     Clear,
 }
 
-/// Built-in brush palette entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct World3dBrush {
-    pub label: &'static str,
-    pub block_name: &'static str,
-}
-
-/// Common blocks offered by the 3D editor's brush palette.
-pub const WORLD3D_BRUSHES: [World3dBrush; 10] = [
-    World3dBrush {
-        label: "石头",
-        block_name: "minecraft:stone",
-    },
-    World3dBrush {
-        label: "泥土",
-        block_name: "minecraft:dirt",
-    },
-    World3dBrush {
-        label: "草方块",
-        block_name: "minecraft:grass_block",
-    },
-    World3dBrush {
-        label: "橡木木板",
-        block_name: "minecraft:oak_planks",
-    },
-    World3dBrush {
-        label: "玻璃",
-        block_name: "minecraft:glass",
-    },
-    World3dBrush {
-        label: "水",
-        block_name: "minecraft:water",
-    },
-    World3dBrush {
-        label: "沙子",
-        block_name: "minecraft:sand",
-    },
-    World3dBrush {
-        label: "圆石",
-        block_name: "minecraft:cobblestone",
-    },
-    World3dBrush {
-        label: "发光石",
-        block_name: "minecraft:glowstone",
-    },
-    World3dBrush {
-        label: "空气",
-        block_name: "minecraft:air",
-    },
+/// Known entity-free replacements for which the editor may remove obsolete
+/// block-entity data at precisely the changed coordinates. This is a write
+/// safety list, not the editor's material directory.
+pub const ENTITY_FREE_REPLACEMENTS: &[&str] = &[
+    "minecraft:stone", "minecraft:dirt", "minecraft:grass_block", "minecraft:oak_planks",
+    "minecraft:glass", "minecraft:water", "minecraft:sand", "minecraft:cobblestone",
+    "minecraft:glowstone", "minecraft:air",
 ];
 
 /// Active left-toolbar tool.
@@ -636,8 +603,14 @@ pub enum World3dTool {
     Import,
     /// Place the active brush on the clicked face.
     Place,
+    /// Accumulate distinct hit blocks until release; commit one history entry.
+    Brush,
     /// Fill the active selection with the brush.
     Fill,
+    /// Fill an ellipsoid inside the active selection.
+    Ellipsoid,
+    /// Sample a block identifier, then replace matching blocks in the selection.
+    Replace,
     /// Clear the active selection to air.
     Clear,
 }
@@ -650,7 +623,10 @@ impl World3dTool {
             Self::Select => t!("MapViewer.world3d.types.tool_select"),
             Self::Import => t!("MapViewer.world3d.types.tool_import"),
             Self::Place => t!("MapViewer.world3d.types.tool_place"),
+            Self::Brush => t!("MapViewer.world3d.types.tool_brush"),
             Self::Fill => t!("MapViewer.world3d.types.tool_fill"),
+            Self::Ellipsoid => t!("MapViewer.world3d.types.tool_ellipsoid"),
+            Self::Replace => t!("MapViewer.world3d.types.tool_replace"),
             Self::Clear => t!("MapViewer.world3d.types.tool_clear"),
         }
     }

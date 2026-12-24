@@ -11,17 +11,19 @@ use super::registry::{
     unregister,
 };
 use super::types::{
-    ChunkServiceEvent, ChunkServiceInfo, ChunkServiceStatus, TeleportHeightMode, WORLD3D_BRUSHES,
+    ChunkServiceEvent, ChunkServiceInfo, ChunkServiceStatus, TeleportHeightMode,
     WORLD3D_MAX_EDIT_BLOCKS, WORLD3D_MAX_VIEW_RADIUS, World3dBlockEditKind,
     World3dBlockEditRequest, World3dCameraSnapshot, World3dChunkMesh, World3dChunkProbe,
     World3dEditOutcome, World3dProjectionKind, World3dSelection, World3dTargetBlock, World3dTool,
     World3dWorldKey, WorldNavigationTarget, dimension_label,
 };
-use crate::ui::components::slider::Slider;
+use crate::ui::components::{slider::Slider,scroll::ScrollableElement as _,tooltip::Tooltip};
+use super::super::block_picker as material_picker;
 use crate::ui::state::theme::ThemeState;
 use crate::ui::theme::ThemeColors;
 use crate::ui::views::settings::state::SettingsPageState;
 use crate::ui::window::map_viewer::model::View;
+use super::super::state::{MapViewerRightPanel,ImportWorkspaceMode,ImportInspectorPage,Workspace};
 use bedrock_world::{ChunkPos, Dimension};
 use gpui::diagnostics::gpu_owner::{
     GpuOwnerJobKind, GpuOwnerJobOutcome, GpuOwnerJobPhases, GpuOwnerJobSample,
@@ -39,13 +41,56 @@ use std::sync::{Arc, mpsc::{self, Receiver, TryRecvError}};
 use std::time::{Duration, Instant};
 mod rendering;
 pub(in super::super) mod scene_registry;
-#[cfg(all(test, windows))]
+#[cfg(all(windows, any(test, debug_assertions)))]
 mod presentation_test;
+#[cfg(all(windows, debug_assertions))]
+pub(crate) use presentation_test::native_interaction_fixture;
 
 const TOP_BAR_HEIGHT: f32 = 46.0;
 const STATUS_BAR_HEIGHT: f32 = 26.0;
-const LEFT_RAIL_WIDTH: f32 = 62.0;
-const RIGHT_PANEL_WIDTH: f32 = 320.0;
+const LEFT_RAIL_WIDTH: f32 = 74.0;
+const INSPECTOR_MIN_WIDTH: f32 = 304.0;
+const INSPECTOR_MAX_WIDTH: f32 = 560.0;
+const INSPECTOR_SPLITTER: f32 = 5.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum InspectorPage {
+    #[default]
+    Tool,
+    Selection,
+    View,
+    Render,
+}
+fn inspector_width(total: f32, left: f32, preferred: Option<f32>) -> f32 {
+    let max =
+        (total - left - INSPECTOR_SPLITTER - 340.).clamp(INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_WIDTH);
+    preferred
+        .unwrap_or_else(|| (total * 0.245).clamp(328., 400.))
+        .clamp(INSPECTOR_MIN_WIDTH, max)
+}
+#[cfg(test)]
+mod inspector_layout_tests {
+    use super::{
+        INSPECTOR_MAX_WIDTH, INSPECTOR_MIN_WIDTH, INSPECTOR_SPLITTER, LEFT_RAIL_WIDTH,
+        inspector_width,
+    };
+    #[test]
+    fn inspector_preserves_a_usable_stage_and_respects_width_preference() {
+        for total in [960., 1040., 1360., 1920., 2560.] {
+            for desired in [None, Some(100.), Some(450.), Some(1400.)] {
+                let width = inspector_width(total, LEFT_RAIL_WIDTH, desired);
+                assert!((INSPECTOR_MIN_WIDTH..=INSPECTOR_MAX_WIDTH).contains(&width));
+                assert!(total - LEFT_RAIL_WIDTH - width - INSPECTOR_SPLITTER >= 340.);
+            }
+        }
+        assert_eq!(inspector_width(1360., LEFT_RAIL_WIDTH, Some(450.)), 450.);
+        assert!(
+            inspector_width(1920., LEFT_RAIL_WIDTH, None)
+                > inspector_width(1040., LEFT_RAIL_WIDTH, None)
+        );
+    }
+}
+
 const MIN_WINDOW_WIDTH: f32 = 960.0;
 const MIN_WINDOW_HEIGHT: f32 = 620.0;
 const VIEW_UPDATE_INTERVAL: Duration = Duration::from_millis(120);
@@ -53,6 +98,9 @@ const SNAPSHOT_PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 const NAVIGATION_UI_INTERVAL: Duration = Duration::from_millis(100);
 const POLL_INTERVAL: Duration = Duration::from_millis(16);
 const PICK_INTERVAL: Duration = Duration::from_micros(33_334);
+// Bound preview geometry and edit cost independently of cursor speed.
+pub(super) const MAX_STROKE_BLOCKS: usize = 512;
+pub(super) const MAX_STROKE_CHUNKS: usize = 16;
 const MAX_MESH_EVENTS_PER_POLL: usize = 16;
 const MESH_SUBMIT_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 const MESH_GPU_OWNER_SUBMIT_BUDGET_US: u64 = 2_000;
@@ -476,11 +524,25 @@ pub struct World3dEditorInit {
     pub view_radius: i32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct SelectionDrag {
     anchor: [i32; 3],
     last: [i32; 3],
     previous: Option<World3dSelection>,
+    previous_anchor: Option<[i32;3]>,
+    previous_regions: Vec<World3dSelection>,
+    start_pointer: Point<Pixels>,
+    last_pointer: Point<Pixels>,
+    moved: bool,
+    stage: (f32, f32, f32, f32),
+}
+
+struct BrushStroke {
+    points: BTreeSet<[i32; 3]>,
+    chunks: BTreeSet<(i32, i32)>,
+    last: Point<Pixels>,
+    stage: (f32, f32, f32, f32),
+    block_name: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -824,7 +886,11 @@ pub struct World3dEditorView {
     focus: FocusHandle,
     look_drag: Option<LookDrag>,
     selection_drag: Option<SelectionDrag>,
+    brush_stroke: Option<BrushStroke>,
     axis_drag: Option<gizmo::AxisDrag>,
+    selection_transform: gizmo::SelectionTransform,
+    select_single: bool,
+    replace_source: Option<String>,
     last_frame_at: Option<Instant>,
     last_navigation_ui_at: Option<Instant>,
     navigation_ui_dirty: bool,
@@ -869,13 +935,14 @@ pub struct World3dEditorView {
     texture_table_dirty: bool,
     scene_view: Option<Arc<SceneView>>,
     scene_nodes: scene_registry::ChunkScene,
-    scene_has_preview: bool,
+    preview_nodes: Option<(Vec<NodeId>, Arc<super::super::preview_3d::Preview3dMesh>)>,
     render_settings: super::rendering::RenderSettings,
     last_light_tick: Option<Instant>,
     last_pick_at: Option<Instant>,
     target_scene_view: Option<Arc<SceneView>>,
     target_outline_mesh: Option<Arc<Mesh>>,
     target_outline_material: Arc<Material>,
+    selection_outline_width: f32,
     scene_dirty: bool,
     scene_rebuild_required: bool,
     scene_retry_at: Option<Instant>,
@@ -886,8 +953,13 @@ pub struct World3dEditorView {
     render_origin: [i32; 3],
     stage_size: (f32, f32),
     tool: World3dTool,
-    brush_index: usize,
+    material_picker: Entity<material_picker::MaterialPicker>,
+    brush_material: Option<bedrock_world::BlockState>,
     selection: Option<World3dSelection>,
+    selection_anchor: Option<[i32;3]>,
+    extra_selections: Vec<World3dSelection>,
+    other_outline_widths: Vec<f32>,
+    other_outline_material: Arc<Material>,
     target: Option<World3dTargetBlock>,
     pointer_position: Option<Point<Pixels>>,
     last_pick_camera: Option<World3dCameraSnapshot>,
@@ -897,6 +969,13 @@ pub struct World3dEditorView {
     hud_visible: bool,
     chunk_clipboard_count: usize,
     right_panel_open: bool,
+    import_tools_open: bool,
+    import_page: ImportInspectorPage,
+    import_structure_selected: bool,
+    inspector_page: InspectorPage,
+    inspector_preferred_width: Option<f32>,
+    inspector_resizing: bool,
+    import_pick_target: bool,
     left_rail_open: bool,
     status: SharedString,
     status_kind: StatusKind,
@@ -947,9 +1026,22 @@ impl World3dEditorView {
         camera.position[1] = camera.position[1].clamp(-256.0, 900.0);
         let view_size = window.viewport_size();
         let stage_size = (
-            (view_size.width / px(1.0) - LEFT_RAIL_WIDTH - RIGHT_PANEL_WIDTH).max(1.0),
+            (view_size.width / px(1.0) - LEFT_RAIL_WIDTH - inspector_width(view_size.width/px(1.),LEFT_RAIL_WIDTH,None)-INSPECTOR_SPLITTER).max(1.0),
             (view_size.height / px(1.0) - TOP_BAR_HEIGHT - STATUS_BAR_HEIGHT).max(1.0),
         );
+        let focus = cx.focus_handle().tab_stop(true);
+        let material_picker = cx.new(|cx| material_picker::MaterialPicker::new(focus.clone(), true, window, cx));
+        let material_subscription = cx.subscribe(&material_picker, |this, _, event: &material_picker::MaterialChanged, cx| {
+            this.brush_material = event.0.clone();
+            cx.notify();
+        });
+        let viewport_focus=focus.clone();
+        let editor=cx.weak_entity();
+        let material_keys=cx.intercept_keystrokes(move|event,window,app|{
+            let key=event.keystroke.key.as_str();
+            if !viewport_focus.is_focused(window) || event.keystroke.modifiers.secondary() || event.keystroke.modifiers.alt || !matches!(key,"m"|"q"){return;}
+            if editor.update(app,|this,cx|this.material_shortcut(key,window,cx)).unwrap_or(false){app.stop_propagation();}
+        });
         let mut this = Self {
             session_id,
             world_key: init.world_key.clone(),
@@ -964,10 +1056,14 @@ impl World3dEditorView {
             camera,
             navigation: World3dNavigation::new(camera),
             saved_cameras: BTreeMap::new(),
-            focus: cx.focus_handle().tab_stop(true),
+            focus,
             look_drag: None,
             selection_drag: None,
+            brush_stroke: None,
             axis_drag: None,
+            selection_transform: gizmo::SelectionTransform::Resize,
+            select_single: false,
+            replace_source: None,
             last_frame_at: None,
             last_navigation_ui_at: None,
             navigation_ui_dirty: false,
@@ -1003,13 +1099,14 @@ impl World3dEditorView {
             texture_table_dirty: true,
             scene_view: None,
             scene_nodes: scene_registry::ChunkScene::default(),
-            scene_has_preview: false,
+            preview_nodes: None,
             render_settings: super::rendering::RenderSettings::default(),
             last_light_tick: None,
             last_pick_at: None,
             target_scene_view: None,
             target_outline_mesh: block_outline_mesh().map(Arc::new),
             target_outline_material: selection_material(AlphaMode::Blend),
+            selection_outline_width: 0.0,
             scene_dirty: true,
             scene_rebuild_required: false,
             scene_retry_at: None,
@@ -1020,8 +1117,13 @@ impl World3dEditorView {
             render_origin: world_render_origin(camera.position, None),
             stage_size,
             tool: World3dTool::Navigate,
-            brush_index: 0,
-            selection: init.initial_selection,
+            material_picker,
+            brush_material: None,
+            selection: init.initial_selection.filter(|selection| selection.dimension == init.dimension),
+            selection_anchor: init.initial_selection.filter(|selection|selection.dimension==init.dimension).map(|s|s.min),
+            extra_selections: Vec::new(),
+            other_outline_widths: Vec::new(),
+            other_outline_material: other_selection_material(),
             target: None,
             pointer_position: None,
             last_pick_camera: None,
@@ -1031,6 +1133,13 @@ impl World3dEditorView {
             hud_visible: true,
             chunk_clipboard_count: 0,
             right_panel_open: true,
+            import_tools_open:false,
+            import_page:ImportInspectorPage::Source,
+            import_structure_selected:false,
+            inspector_page:InspectorPage::Tool,
+            inspector_preferred_width:None,
+            inspector_resizing:false,
+            import_pick_target:false,
             left_rail_open: true,
             status: SharedString::from("正在启动 3D 区块流..."),
             status_kind: StatusKind::Info,
@@ -1064,10 +1173,15 @@ impl World3dEditorView {
             view_radius: init.view_radius.clamp(1, WORLD3D_MAX_VIEW_RADIUS),
             pending_view_radius: None,
             last_chunk_update_at: None,
-            _subscriptions: vec![cx.observe_global::<ThemeState>(|_this, cx| cx.notify())],
+            _subscriptions: vec![cx.observe_global::<ThemeState>(|_this, cx| cx.notify()), material_subscription,material_keys],
         };
         this.camera.view_distance = ((this.view_radius + 1) * 16).max(320) as f32;
         this.navigation.set_camera(this.camera);
+        if let Some(owner)=this.owner.as_ref().and_then(|o|o.upgrade()){
+            this._subscriptions.push(cx.observe(&owner,|this,_,cx|{
+                if this.import_tools_open {cx.notify();}
+            }));
+        }
         this._subscriptions
             .push(cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
@@ -1170,6 +1284,7 @@ impl World3dEditorView {
             });
             match event {
                 ChunkServiceEvent::Ready(info) => {
+                    self.material_picker.update(cx, |picker,cx| picker.set_catalog(info.catalog.clone(),cx));
                     self.worker_info = info;
                     self.texture_table_dirty = true;
                     self.status = SharedString::from(format!(
@@ -1642,8 +1757,7 @@ impl World3dEditorView {
             // Drain optional fusion only when the next streaming publication
             // is due. Worker completions cannot independently trigger a new
             // upload on every poll tick. Local edits still use scene_dirty.
-            let fused = self.import_preview.is_none()
-                && self.scene_nodes.harvest_finished_fusions();
+            let fused = self.scene_nodes.harvest_finished_fusions();
             self.scene_dirty |= self.stream_scene_pending || fused;
         }
         if self.scene_dirty {
@@ -1727,11 +1841,7 @@ impl World3dEditorView {
         let base = self
             .scene_view
             .as_ref()
-            .filter(|_| {
-                !self.scene_rebuild_required
-                    && self.import_preview.is_none()
-                    && !self.scene_has_preview
-            })
+            .filter(|_| !self.scene_rebuild_required)
             .map(|view| view.scene().as_ref());
         let mut scene = match self.scene_nodes.update(
             base,
@@ -1766,12 +1876,38 @@ impl World3dEditorView {
         // overlay. Never fork a Scene merely to change Node::visible.
         let hidden_draw_nodes =
             Arc::new(self.scene_nodes.hidden_draw_nodes(&self.hidden_sections));
-        if let Some(preview) = self.import_preview.as_ref()
-            && preview.target_anchor.dimension == self.dimension
-            && let Err(error) = preview
-                .mesh
-                .append_world_preview(&mut scene, preview.scene_transform(next_origin))
-        {
+        // Independent preview root leaves preserve GPUI3D's incremental
+        // scene delta. A hierarchical root transform would force its full
+        // walker, even if only the preview moved.
+        if base.is_none() {
+            self.preview_nodes = None;
+        }
+        let preview = self.import_preview.as_ref().filter(|p| p.target_anchor.dimension == self.dimension);
+        let retained = self.preview_nodes.as_ref().is_some_and(|(nodes, mesh)| {
+            preview.is_some_and(|p| Arc::ptr_eq(mesh, &p.mesh))
+                && nodes.iter().all(|id| scene.node(*id).is_some())
+        });
+        let preview_result = (|| -> Result<(), String> {
+            if retained {
+                let (nodes, _) = self.preview_nodes.as_ref().expect("retained preview nodes");
+                let preview = preview.expect("retained preview");
+                preview.mesh.update_world_preview(&mut scene, nodes, preview.scene_transform(next_origin))?;
+            } else {
+                if let Some((nodes, _)) = self.preview_nodes.take() {
+                    for id in nodes {
+                        if scene.node(id).is_some() {
+                            scene.remove(id).map_err(|error| error.to_string())?;
+                        }
+                    }
+                }
+                if let Some(preview) = preview {
+                    let nodes = preview.mesh.append_world_preview(&mut scene, preview.scene_transform(next_origin))?;
+                    self.preview_nodes = Some((nodes, preview.mesh.clone()));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = preview_result {
             self.scene_nodes = scene_registry::ChunkScene::default();
             self.scene_rebuild_required = true;
             self.scene_retry_at = Some(Instant::now() + STREAM_SCENE_INTERVAL);
@@ -1841,7 +1977,6 @@ impl World3dEditorView {
         if origin_changed {
             self.update_target_scene();
         }
-        self.scene_has_preview = self.import_preview.is_some();
         self.texture_table_dirty = false;
         self.dirty_sections.clear();
         self.dirty_light_chunks.clear();
@@ -1898,17 +2033,24 @@ impl World3dEditorView {
         let appeared = self.import_preview.is_none() && preview.is_some();
         self.import_preview = preview;
         if appeared {
+            self.cancel_gestures(cx);
             self.tool = World3dTool::Import;
             self.right_panel_open = true;
+            if !self.import_tools_open{self.inspector_page=InspectorPage::Tool;}
         } else if self.import_preview.is_none() && self.tool == World3dTool::Import {
             self.axis_drag = None;
             self.tool = World3dTool::Navigate;
         }
         self.scene_dirty = true;
+        self.update_target_scene();
         cx.notify();
     }
 
     fn request_import_action(&mut self, action: World3dImportAction, cx: &mut Context<Self>) {
+        if !matches!(action,World3dImportAction::Cancel|World3dImportAction::StartAt(_)) &&
+            self.import_preview.as_ref().is_some_and(|preview|preview.target_anchor.dimension!=self.dimension){
+            self.status="预览属于另一维度；切换到该维度后再确认".into();self.status_kind=StatusKind::Warning;cx.notify();return;
+        }
         if self
             .import_preview
             .as_ref()
@@ -1927,6 +2069,18 @@ impl World3dEditorView {
         };
         cx.defer(move |cx| {
             let _ = owner.update(cx, |main, cx| {
+                // A native 3D click is an explicit placement action. The
+                // converter may have published its default preview while 2D
+                // was still showing its source/result stage; activate the
+                // shared placement state before recording the chosen position.
+                if matches!(action,World3dImportAction::MoveTo(..)|World3dImportAction::Nudge(..))
+                    && main.import_active()
+                    && matches!(main.ui_state.active_right_panel,MapViewerRightPanel::Generator|MapViewerRightPanel::ImageGenerator)
+                    && main.ui_state.import_workspace_mode!=ImportWorkspaceMode::Placement
+                    && !main.map_write_busy()
+                {
+                    main.set_import_workspace_mode(ImportWorkspaceMode::Placement,cx);
+                }
                 main.apply_import_action(action, cx);
             });
         });
@@ -1960,7 +2114,7 @@ impl World3dEditorView {
             return;
         };
         let chunks = if let Some(selection) = self.selection {
-            selection.chunk_positions()
+            self.extra_selections.iter().copied().chain([selection]).flat_map(|region|region.chunk_positions()).collect::<BTreeSet<_>>().into_iter().collect()
         } else if let Some(target) = self.target.as_ref() {
             vec![target.chunk]
         } else {
@@ -1980,6 +2134,9 @@ impl World3dEditorView {
     }
 
     fn copy_selection_to_map(&mut self, cx: &mut Context<Self>) {
+        if !self.extra_selections.is_empty(){
+            self.status="体积剪贴板暂只支持单个矩形框；多框请分别复制，避免把间隙也写入".into();self.status_kind=StatusKind::Warning;cx.notify();return;
+        }
         let Some(selection) = self.selection else {
             self.status = SharedString::from("请先在 3D 中建立包含高度的选区");
             self.status_kind = StatusKind::Warning;
@@ -2031,6 +2188,10 @@ impl World3dEditorView {
         cx.notify();
     }
 
+    fn inspector_width(&self,window:&Window)->f32{
+        inspector_width(window.viewport_size().width/px(1.),if self.left_rail_open{LEFT_RAIL_WIDTH}else{0.},self.inspector_preferred_width)
+    }
+
     fn stage_rect(&self, window: &Window) -> (f32, f32, f32, f32) {
         let size = window.viewport_size();
         let width = (size.width / px(1.0)).max(1.0);
@@ -2041,7 +2202,7 @@ impl World3dEditorView {
             0.0
         };
         let right = if self.right_panel_open {
-            RIGHT_PANEL_WIDTH
+            self.inspector_width(window)+INSPECTOR_SPLITTER
         } else {
             0.0
         };
@@ -2075,8 +2236,7 @@ impl World3dEditorView {
 
     fn navigate(&mut self, target: WorldNavigationTarget, cx: &mut Context<Self>) {
         self.camera = self.navigation.camera();
-        self.finish_axis_drag(cx);
-        self.selection_drag = None;
+        self.cancel_gestures(cx);
         self.nav_generation = target.request_generation;
         if target.dimension != self.dimension {
             self.saved_cameras.insert(self.dimension, self.camera);
@@ -2126,6 +2286,8 @@ impl World3dEditorView {
                 .is_some_and(|selection| selection.dimension != target.dimension)
         {
             self.selection = None;
+            self.selection_anchor=None;
+            self.extra_selections.clear();
         }
         self.update_target_scene();
         self.last_pick_camera = None;
@@ -2149,9 +2311,9 @@ impl World3dEditorView {
         if dimension == self.dimension {
             return;
         }
+        self.cancel_gestures(cx);
+        self.navigation.clear_keys();
         self.camera = self.navigation.camera();
-        self.finish_axis_drag(cx);
-        self.selection_drag = None;
         self.saved_cameras.insert(self.dimension, self.camera);
         self.dimension = dimension;
         self.clear_streamed_scene();
@@ -2184,10 +2346,17 @@ impl World3dEditorView {
             });
         self.navigation.set_camera(self.camera);
         self.selection = None;
+        self.selection_anchor=None;
+        self.extra_selections.clear();
+        self.import_pick_target=false;
+        self.replace_source = None;
+        self.pointer_position = None;
+        self.last_pick_camera = None;
         self.request_view_update(true, cx);
         self.publish_camera_snapshot(cx);
         self.status = SharedString::from(format!("切换到{}", dimension_label(dimension)));
         self.status_kind = StatusKind::Info;
+        self.update_target_scene();
         cx.notify();
     }
 
@@ -2202,6 +2371,7 @@ impl World3dEditorView {
         self.texture_prune_pending = false;
         self.texture_table_dirty = true;
         self.scene_view = None;
+        self.preview_nodes = None;
         self.scene_retry_at = None;
         self.target_scene_view = None;
         self.target = None;
@@ -2252,10 +2422,13 @@ impl World3dEditorView {
             return;
         }
         self.selection_drag = None;
-        if self.tool == World3dTool::Select {
+        if self.tool == World3dTool::Select || tool_area(self.tool) {
             self.axis_drag = None;
         }
+        self.navigation.clear_keys();
+        self.extra_selections.clear();
         self.selection = selection;
+        self.selection_anchor=selection.map(|value|value.min);
         self.update_target_scene();
         cx.notify();
     }
@@ -2309,7 +2482,8 @@ impl World3dEditorView {
         }
         let ndc_x = (local_x / width) * 2.0 - 1.0;
         let ndc_y = 1.0 - (local_y / height) * 2.0;
-        let (origin, direction) = self.camera.ray(ndc_x, ndc_y, self.stage_aspect());
+        let camera = self.navigation.presented_camera();
+        let (origin, direction) = camera.ray(ndc_x, ndc_y, width / height);
         self.raycast_world(origin, direction)
     }
 
@@ -2343,13 +2517,68 @@ impl World3dEditorView {
         changed
     }
 
+    fn material_shortcut(&mut self,key:&str,window:&mut Window,cx:&mut Context<Self>)->bool{
+        if self.axis_drag.is_some()||self.selection_drag.is_some()||self.look_drag.is_some()||self.brush_stroke.is_some(){return false;}
+        if key=="m" {
+            let remount=self.import_tools_open || !self.right_panel_open || self.inspector_page!=InspectorPage::Tool;
+            if self.import_tools_open {self.toggle_import_tools(cx);}
+            if remount {
+                self.right_panel_open=true;
+                self.inspector_page=InspectorPage::Tool;
+                cx.on_next_frame(window,|this,window,cx|this.material_picker.update(cx,|picker,cx|picker.open(window,cx)));
+            } else {self.material_picker.update(cx,|picker,cx|picker.open(window,cx));}
+        } else if key=="q"{self.sample_material(window,cx);}else{return false;}
+        cx.notify();true
+    }
+
+    fn material_name(&mut self,cx:&mut Context<Self>)->Option<String> {
+        if let Some(state)=self.brush_material.as_ref(){return Some(state.name.clone());}
+        self.status="先选择有效画笔材质（M 搜索或 Q 取样）".into();
+        self.status_kind=StatusKind::Warning;
+        cx.notify();
+        None
+    }
+
+    fn sample_material(&mut self,window:&Window,cx:&mut Context<Self>){
+        let sampled=self.pointer_position.and_then(|position|self.raycast_at(position,window))
+            .and_then(|target| self.probes.get(&target.chunk).and_then(|probe|probe.block_at(target.position[0],target.position[1],target.position[2])))
+            .map(|block|block.state.clone()).filter(|state|state.version.is_some() && super::super::block_catalog::valid_id(&state.name));
+        if let Some(state)=sampled {
+            self.status=format!("已取样 {}",state.name).into();self.status_kind=StatusKind::Success;
+            self.material_picker.update(cx,|picker,cx|picker.sample(state,cx));
+        } else {
+            self.status="将鼠标移到已加载、可取样的方块上".into();self.status_kind=StatusKind::Warning;
+        }
+        cx.notify();
+    }
+
+    fn map_import_pick_armed(&self,cx:&App)->bool{
+        self.import_pick_target || (self.import_tools_open && self.owner.as_ref().and_then(|owner|owner.upgrade()).is_some_and(|owner|{
+            let main=owner.read(cx);
+            main.world3d.import_controls_3d && main.dimension==self.dimension && main.ui_state.active_right_panel==MapViewerRightPanel::MapImage && main.map_image.picking_frame_center
+        }))
+    }
+
     fn primary_click(
         &mut self,
         position: Point<Pixels>,
+        modifiers: Modifiers,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let extend_selection=modifiers.shift;
+        let add_selection=modifiers.secondary();
+        let remove_selection=modifiers.alt;
+        let import_pick=self.map_import_pick_armed(cx);
+        // Clicking out of a draft material search must not place the old brush.
+        if self.material_picker.read(cx).is_focused(window,cx) {
+            self.material_picker.update(cx,|picker,cx|picker.cancel(window,cx));
+            return;
+        }
         self.focus.focus(window, cx);
+        if self.look_drag.is_some() || self.axis_drag.is_some() || self.selection_drag.is_some() || self.brush_stroke.is_some() {
+            return;
+        }
         self.pointer_position = Some(position);
         if self.tool == World3dTool::Import
             && self
@@ -2362,7 +2591,7 @@ impl World3dEditorView {
             cx.notify();
             return;
         }
-        if self.start_axis_drag(position, window) {
+        if !import_pick && !extend_selection && !add_selection && !remove_selection && self.start_axis_drag(position, window) {
             cx.notify();
             return;
         }
@@ -2374,6 +2603,46 @@ impl World3dEditorView {
             }
             return;
         };
+        if import_pick {
+            self.import_pick_target=false;
+            let dimension=self.dimension;
+            if let Some(owner)=self.owner.clone(){
+                let pos=target.position;
+                let adjacent=target.face_adjacent();
+                let top=target.normal==[0,1,0];
+                cx.defer(move|cx|{let _=owner.update(cx,|main,cx|{
+                    if main.dimension!=dimension || !main.world3d.import_controls_3d || main.ui_state.active_right_panel!=MapViewerRightPanel::MapImage || main.map_write_busy() {return;}
+                    main.set_import_workspace_mode(ImportWorkspaceMode::Placement,cx);
+                    use super::super::map_image_panel::MapImageInstallDestination as Destination;
+                    match main.map_image.install_destination {
+                        Destination::Player=>{}
+                        Destination::SelectedBlock=>main.select_map_image_block(ChunkPos{x:pos[0].div_euclid(16),z:pos[2].div_euclid(16),dimension},bedrock_world::BlockPos{x:pos[0],y:pos[1],z:pos[2]},cx),
+                        Destination::NewUpFrame if top=>{
+                            main.step_y(adjacent[1].saturating_sub(main.y_layer),cx);
+                            main.set_map_frame_anchor((adjacent[0],adjacent[2]),cx);
+                        }
+                        Destination::NewUpFrame=>{main.status="请在 3D 选择可放置朝上物品展示框的顶面".into();cx.notify();}
+                    }
+                });});
+            }
+            self.target=Some(target);
+            self.update_target_scene();
+            self.status="目标已选择（写入前请完成原有目标检查）".into();cx.notify();return;
+        }
+        let range_tool=self.tool==World3dTool::Select || tool_area(self.tool);
+        if range_tool && remove_selection {
+            let index=self.extra_selections.iter().rposition(|selection|selection.contains(target.position));
+            if self.selection.is_some_and(|selection|selection.contains(target.position)){
+                self.remove_active_selection(cx);
+            } else if let Some(index)=index {
+                self.extra_selections.remove(index);
+                self.update_target_scene();cx.notify();
+            }
+            return;
+        }
+        if range_tool && add_selection && self.extra_selections.len()>=31 {
+            self.status="最多保留 32 个框选区域；请先移除一个框".into();self.status_kind=StatusKind::Warning;cx.notify();return;
+        }
         match self.tool {
             World3dTool::Navigate => {
                 self.status = SharedString::from(format!(
@@ -2386,22 +2655,9 @@ impl World3dEditorView {
                 ));
                 self.status_kind = StatusKind::Info;
             }
-            World3dTool::Select => {
-                let previous = self.selection;
-                self.selection = Some(World3dSelection::from_corners(
-                    self.dimension,
-                    target.position,
-                    target.position,
-                ));
-                self.selection_drag = Some(SelectionDrag {
-                    anchor: target.position,
-                    last: target.position,
-                    previous,
-                });
-                self.status = SharedString::from("拖动设置 3D 选区范围");
-                self.status_kind = StatusKind::Info;
-            }
+            World3dTool::Select => self.start_range(&target,position,window,cx,self.select_single&&!extend_selection,extend_selection,add_selection),
             World3dTool::Import => {
+                if self.import_tools_open{self.import_page=ImportInspectorPage::Placement;}
                 let position = target.face_adjacent();
                 self.request_import_action(
                     World3dImportAction::MoveTo(
@@ -2418,36 +2674,46 @@ impl World3dEditorView {
                 self.status_kind = StatusKind::Info;
             }
             World3dTool::Place => {
-                let block = WORLD3D_BRUSHES[self.brush_index].block_name;
+                let Some(block)=self.material_name(cx) else{return;};
                 let position = target.face_adjacent();
                 self.request_edit(
                     World3dBlockEditKind::Fill {
-                        block_name: block.to_string(),
+                        block_name: block,
                     },
                     position,
                     position,
                     cx,
                 );
             }
-            World3dTool::Fill => {
-                if self.selection.is_some() {
-                    self.fill_selection(cx);
-                } else {
-                    let block = WORLD3D_BRUSHES[self.brush_index].block_name.to_string();
-                    self.request_edit(
-                        World3dBlockEditKind::Fill { block_name: block },
-                        target.position,
-                        target.position,
-                        cx,
-                    );
-                }
-            }
-            World3dTool::Clear => {
-                if self.selection.is_some() {
-                    self.clear_selection(cx);
-                } else {
-                    self.status = "请先使用选择工具建立选区，再清除".into();
+            World3dTool::Brush => {
+                if self.edit_busy {
+                    self.status = "上一笔画尚未写入完成".into();
                     self.status_kind = StatusKind::Warning;
+                    cx.notify();
+                    return;
+                }
+                self.navigation.clear_keys();
+                self.camera = self.navigation.presented_camera();
+                self.navigation.set_camera(self.camera);
+                let Some(block_name)=self.material_name(cx) else{return;};
+                self.brush_stroke = Some(BrushStroke {
+                    points: BTreeSet::from([target.position]),
+                    chunks: BTreeSet::from([(target.chunk.x, target.chunk.z)]),
+                    last: position,
+                    stage: self.stage_rect(window),
+                    block_name,
+                });
+                self.status = "笔画预览 · 1 格 · 松开写入 / Esc 取消".into();
+                self.status_kind = StatusKind::Info;
+            }
+            World3dTool::Fill | World3dTool::Ellipsoid | World3dTool::Clear =>
+                self.start_range(&target,position,window,cx,false,extend_selection,add_selection),
+            World3dTool::Replace => {
+                if extend_selection || add_selection {self.start_range(&target,position,window,cx,false,extend_selection,add_selection);}
+                else {
+                    self.replace_source=Some(target.block_name.clone());
+                    self.status=format!("源方块 {} · Shift+拖动设置范围 · Enter 替换",target.block_name).into();
+                    self.status_kind=StatusKind::Info;
                 }
             }
         }
@@ -2456,27 +2722,221 @@ impl World3dEditorView {
         cx.notify();
     }
 
-    fn drag_selection_to(&mut self, position: Point<Pixels>, window: &Window) {
-        let Some(drag) = self.selection_drag else {
-            return;
-        };
-        let Some(target) = self.raycast_at(position, window) else {
-            return;
-        };
-        if target.position == drag.last {
+    fn start_range(&mut self,target:&World3dTargetBlock,pointer:Point<Pixels>,window:&Window,cx:&mut Context<Self>,single:bool,extend:bool,add:bool){
+        let previous=self.selection;
+        let previous_anchor=self.selection_anchor;
+        let previous_regions=self.extra_selections.clone();
+        if add {
+            if let Some(selection)=previous { self.extra_selections.push(selection); }
+        } else if !extend {
+            self.extra_selections.clear();
+        }
+        // Two clicks with zoom/pan between them are equivalent to a continuous
+        // drag. Shift-click keeps the original world anchor, not a screen point.
+        let anchor=if extend && !add{previous_anchor.or_else(||previous.map(|s|s.min)).unwrap_or(target.position)}else{target.position};
+        self.selection_anchor=Some(anchor);
+        self.selection=Some(World3dSelection::from_corners(self.dimension,anchor,target.position));
+        if single {self.publish_selection_to_2d(cx);self.status="已选择一个方块".into();}
+        else {
+            self.navigation.clear_keys();self.camera=self.navigation.presented_camera();self.navigation.set_camera(self.camera);
+            self.selection_drag=Some(SelectionDrag{
+                anchor,last:target.position,previous,previous_anchor,previous_regions,start_pointer:pointer,last_pointer:pointer,moved:false,stage:self.stage_rect(window)
+            });
+            self.status="拖动 / 滚轮缩放 · Shift 延伸 · Ctrl 加框 · Alt 移除 · Esc 取消".into();
+        }
+        self.status_kind=StatusKind::Info;
+    }
+
+    fn drag_selection_to(&mut self, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        let Some(mut drag)=self.selection_drag.take() else{return};
+        if drag.stage!=self.stage_rect(window){self.selection_drag=Some(drag);self.cancel_gestures(cx);return;}
+        if drag.last_pointer==position{self.selection_drag=Some(drag);return;}
+        drag.last_pointer=position;
+        if !drag.moved && !pointer_motion_reached(drag.start_pointer,position,window.scale_factor()) {
+            self.selection_drag=Some(drag);return;
+        }
+        drag.moved=true;
+        let (left,top,width,height)=drag.stage;
+        // Small overshoots at a viewport edge remain valid captured drags.
+        let position=point(px((position.x/px(1.)).clamp(left+0.5,left+width-0.5)),px((position.y/px(1.)).clamp(top+0.5,top+height-0.5)));
+        let target=self.raycast_at(position,window);
+        if let Some(target)=target && target.position!=drag.last {
+            drag.last=target.position;
+            self.selection=Some(World3dSelection::from_corners(self.dimension,drag.anchor,drag.last));
+            self.update_target_scene();
+            self.status=format!("范围 {} 格 · 滚轮缩放 / 松开确认",self.selection.unwrap().volume()).into();
+        }
+        self.selection_drag=Some(drag);
+    }
+
+    fn drag_brush_to(&mut self, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        let Some(mut stroke) = self.brush_stroke.take() else { return };
+        if stroke.stage != self.stage_rect(window) {
+            self.update_target_scene();
+            self.status = "视口已变化，取消未写入笔画".into();
+            cx.notify();
             return;
         }
-        self.selection = Some(World3dSelection::from_corners(
-            self.dimension,
-            drag.anchor,
-            target.position,
-        ));
-        self.selection_drag = Some(SelectionDrag {
-            anchor: drag.anchor,
-            last: target.position,
-            previous: drag.previous,
-        });
+        let dx = (position.x - stroke.last.x) / px(1.);
+        let dy = (position.y - stroke.last.y) / px(1.);
+        // Interpolate POINTER samples, not world-space points. Every affected
+        // block must be an actual ray hit, never a line through hidden terrain.
+        let samples = ((dx.hypot(dy) / 5.).ceil() as usize).clamp(1, 64);
+        let before = stroke.points.len();
+        for step in 1..=samples {
+            if stroke.points.len() >= MAX_STROKE_BLOCKS { break; }
+            let t = step as f32 / samples as f32;
+            let at = point(stroke.last.x + px(dx*t), stroke.last.y + px(dy*t));
+            if let Some(target) = self.raycast_at(at, window) {
+                let chunk = (target.chunk.x, target.chunk.z);
+                if !stroke.chunks.contains(&chunk) && stroke.chunks.len() >= MAX_STROKE_CHUNKS {
+                    continue;
+                }
+                stroke.chunks.insert(chunk);
+                stroke.points.insert(target.position);
+                self.target = Some(target);
+            }
+        }
+        stroke.last = position;
+        let count = stroke.points.len();
+        self.brush_stroke = Some(stroke);
+        if count != before {
+            self.update_target_scene();
+            self.status = format!("笔画预览 · {count}/{MAX_STROKE_BLOCKS} 格 · 松开写入 / Esc 取消").into();
+            cx.notify();
+        }
+    }
+
+    fn finish_brush(&mut self, cx: &mut Context<Self>) {
+        let Some(stroke) = self.brush_stroke.take() else { return };
+        let Some(&first) = stroke.points.first() else { return };
+        let min = stroke.points.iter().fold(first, |a, p| std::array::from_fn(|i| a[i].min(p[i])));
+        let max = stroke.points.iter().fold(first, |a, p| std::array::from_fn(|i| a[i].max(p[i])));
         self.update_target_scene();
+        self.request_edit(World3dBlockEditKind::Stroke {
+            positions: stroke.points.into_iter().collect(),
+            block_name: stroke.block_name,
+        }, min, max, cx);
+        cx.notify();
+    }
+
+    fn set_tool(&mut self, tool: World3dTool, single: bool, transform: gizmo::SelectionTransform, cx: &mut Context<Self>) {
+        self.cancel_gestures(cx);
+        self.import_pick_target=false;
+        self.navigation.clear_keys();
+        if tool == World3dTool::Replace && self.tool != World3dTool::Replace {
+            self.replace_source = None;
+        }
+        if self.import_tools_open && !matches!(tool,World3dTool::Navigate|World3dTool::Import) {
+            self.toggle_import_tools(cx);
+        }
+        self.tool = tool;
+        if tool==World3dTool::Select {self.inspector_page=InspectorPage::Selection;}
+        else if tool_area(tool)||matches!(tool,World3dTool::Place|World3dTool::Brush) {self.inspector_page=InspectorPage::Tool;}
+        self.select_single = single;
+        self.selection_transform = transform;
+        self.status = status_hint(tool);
+        self.status_kind = StatusKind::Info;
+        self.update_target_scene();
+        cx.notify();
+    }
+
+    fn change_selection_transform(&mut self,transform:gizmo::SelectionTransform,cx:&mut Context<Self>){
+        if tool_area(self.tool) {
+            self.cancel_gestures(cx);self.selection_transform=transform;self.update_target_scene();cx.notify();
+        } else {self.set_tool(World3dTool::Select,false,transform,cx);}
+    }
+
+    fn remove_active_selection(&mut self,cx:&mut Context<Self>){
+        self.cancel_gestures(cx);
+        self.selection=self.extra_selections.pop();
+        self.selection_anchor=self.selection.map(|selection|selection.min);
+        self.publish_selection_to_2d(cx);
+        self.update_target_scene();cx.notify();
+    }
+    fn activate_selection(&mut self,index:usize,cx:&mut Context<Self>){
+        self.cancel_gestures(cx);
+        if index>=self.extra_selections.len(){return;}
+        if let Some(active)=self.selection {
+            self.selection=Some(std::mem::replace(&mut self.extra_selections[index],active));
+            self.selection_anchor=self.selection.map(|selection|selection.min);
+            self.publish_selection_to_2d(cx);self.update_target_scene();cx.notify();
+        }
+    }
+
+    fn deselect(&mut self, cx: &mut Context<Self>) {
+        self.cancel_gestures(cx);
+        self.selection = None;
+        self.selection_anchor=None;
+        self.extra_selections.clear();
+        self.update_target_scene();
+        self.publish_selection_to_2d(cx);
+        self.status = "已取消选择（世界未修改）".into();
+        self.status_kind = StatusKind::Info;
+        cx.notify();
+    }
+
+    fn frame_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(selection) = self.selection else { return };
+        self.cancel_gestures(cx);
+        self.navigation.clear_keys();
+        self.camera = self.navigation.update_camera(|camera| camera.frame_selection(&selection));
+        self.request_view_update(true, cx);
+        self.publish_camera_snapshot(cx);
+        cx.notify();
+    }
+
+    fn change_history(&mut self, redo: bool, cx: &mut Context<Self>) {
+        if self.edit_busy {
+            return;
+        }
+        let Some(owner) = self.owner.as_ref() else { return };
+        let _ = owner.update(cx, |main, cx| {
+            if redo { main.redo_map_edit(cx) } else { main.undo_map_edit(cx) }
+        });
+        self.status = if redo { "已请求重做" } else { "已请求撤销" }.into();
+        self.status_kind = StatusKind::Info;
+        cx.notify();
+    }
+
+    fn replace_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(selection) = self.selection else {
+            self.status = "请先建立替换选区".into();
+            self.status_kind = StatusKind::Warning;
+            cx.notify();
+            return;
+        };
+        let Some(source) = self.replace_source.clone() else {
+            self.status = "先点选需要替换的原方块，再按 Enter".into();
+            self.status_kind = StatusKind::Warning;
+            cx.notify();
+            return;
+        };
+        let Some(block_name)=self.material_name(cx) else{return;};
+        self.request_edit(World3dBlockEditKind::Replace { source, block_name }, selection.min, selection.max, cx);
+    }
+
+    fn commit_tool(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.look_drag.is_some() || self.axis_drag.is_some() || self.selection_drag.is_some() || self.brush_stroke.is_some() {
+            return false;
+        }
+        match self.tool {
+            World3dTool::Import if self.import_preview.is_some() => {
+                if self.import_tools_open && self.import_page!=ImportInspectorPage::Placement{
+                    self.import_page=ImportInspectorPage::Placement;
+                    self.status="请在放置页确认位置后再写入".into();
+                    cx.notify();
+                    return true;
+                }
+                self.request_import_action(World3dImportAction::Confirm, cx);
+            }
+            World3dTool::Fill => self.fill_selection(cx),
+            World3dTool::Ellipsoid => self.ellipsoid_fill_selection(cx),
+            World3dTool::Replace => self.replace_selection(cx),
+            World3dTool::Clear => self.clear_selection(cx),
+            _ => return false,
+        }
+        true
     }
 
     fn fill_selection(&mut self, cx: &mut Context<Self>) {
@@ -2486,7 +2946,7 @@ impl World3dEditorView {
             cx.notify();
             return;
         };
-        let block = WORLD3D_BRUSHES[self.brush_index].block_name.to_string();
+        let Some(block)=self.material_name(cx) else{return;};
         self.request_edit(
             World3dBlockEditKind::Fill { block_name: block },
             selection.min,
@@ -2502,7 +2962,7 @@ impl World3dEditorView {
             cx.notify();
             return;
         };
-        let block = WORLD3D_BRUSHES[self.brush_index].block_name.to_string();
+        let Some(block)=self.material_name(cx) else{return;};
         self.request_edit(
             World3dBlockEditKind::Ellipsoid { block_name: block },
             selection.min,
@@ -2539,12 +2999,29 @@ impl World3dEditorView {
             cx.notify();
             return;
         }
-        let volume = World3dSelection {
-            dimension: self.dimension,
-            min,
-            max,
+        let mut bounds = World3dSelection::from_corners(self.dimension, min, max);
+        let mut regions=Vec::new();
+        if tool_area(self.tool) && !self.extra_selections.is_empty() && !matches!(&kind,World3dBlockEditKind::Stroke{..}) {
+            regions.extend(self.extra_selections.iter().copied());
+            regions.push(bounds);
+            for region in &regions {
+                bounds.min=std::array::from_fn(|i|bounds.min[i].min(region.min[i]));
+                bounds.max=std::array::from_fn(|i|bounds.max[i].max(region.max[i]));
+            }
         }
-        .volume();
+        let (min_y, max_y) = ChunkPos { x: 0, z: 0, dimension: self.dimension }
+            .y_range(::bedrock_world::ChunkVersion::New);
+        if bounds.min[1] < min_y || bounds.max[1] > max_y {
+            self.status = format!("编辑超出当前维度高度 {min_y}…{max_y}").into();
+            self.status_kind = StatusKind::Warning;
+            cx.notify();
+            return;
+        }
+        let volume = match &kind {
+            World3dBlockEditKind::Stroke { positions, .. } => positions.len() as u64,
+            _ if !regions.is_empty() => regions.iter().fold(0u64,|sum,region|sum.saturating_add(region.volume())),
+            _ => bounds.volume(),
+        };
         if volume > WORLD3D_MAX_EDIT_BLOCKS as u64 {
             self.status = SharedString::from(format!(
                 "编辑体积 {volume} 超过上限 {WORLD3D_MAX_EDIT_BLOCKS}"
@@ -2553,6 +3030,16 @@ impl World3dEditorView {
             cx.notify();
             return;
         }
+        let material = match &kind {
+            World3dBlockEditKind::Clear => None,
+            World3dBlockEditKind::Fill { block_name } | World3dBlockEditKind::Ellipsoid { block_name }
+            | World3dBlockEditKind::Replace { block_name, .. } | World3dBlockEditKind::Stroke { block_name, .. } => {
+                let Some(state) = self.brush_material.as_ref().filter(|state| state.name==*block_name) else {
+                    self.status="画笔材质尚未确认，未写入".into();self.status_kind=StatusKind::Warning;cx.notify();return;
+                };
+                Some(state.clone())
+            }
+        };
         let Some(owner) = self.owner.clone() else {
             self.status = SharedString::from("没有关联的 2D 地图文档，无法写入世界");
             self.status_kind = StatusKind::Error;
@@ -2563,9 +3050,11 @@ impl World3dEditorView {
         let request = World3dBlockEditRequest {
             request_id: self.edit_request_seq,
             dimension: self.dimension,
-            min: [min[0].min(max[0]), min[1].min(max[1]), min[2].min(max[2])],
-            max: [min[0].max(max[0]), min[1].max(max[1]), min[2].max(max[2])],
+            min: bounds.min,
+            max: bounds.max,
+            regions,
             kind,
+            material,
         };
         self.edit_busy = true;
         self.visibility_revision = self.visibility_revision.wrapping_add(1);
@@ -2599,30 +3088,33 @@ impl World3dEditorView {
         } else {
             StatusKind::Error
         };
-        if outcome.ok && !outcome.affected_chunks.is_empty() {
-            self.invalidate_chunks_from_document(outcome.affected_chunks, cx);
-        }
+        // The document exclusively publishes world mutations. Completion only
+        // releases this editor's edit barrier, including for rejected writes.
+        self.update_section_visibility();
         cx.notify();
     }
 
     /// Invalidates streamed chunk data after a shared document write.
     pub(super) fn invalidate_chunks_from_document(
         &mut self,
-        chunks: Vec<ChunkPos>,
+        chunks: Vec<ChunkPos>, extent: Option<([i32; 3], [i32; 3])>,
         cx: &mut Context<Self>,
     ) {
         if chunks.is_empty() {
             return;
         }
-        self.invalidated_visibility.extend(
-            chunks.iter().copied().filter(|pos| pos.dimension == self.dimension),
-        );
-        self.visibility_revision = self.visibility_revision.wrapping_add(1);
-        self.update_section_visibility();
+        if chunks.iter().any(|pos| pos.dimension == self.dimension) {
+            self.invalidated_visibility.extend(
+                chunks.iter().copied().filter(|pos| pos.dimension == self.dimension),
+            );
+            self.visibility_revision = self.visibility_revision.wrapping_add(1);
+            self.update_section_visibility();
+        }
         if let Some(service) = self.service.as_ref() {
             service.send(super::types::ChunkServiceCommand::Invalidate {
                 generation: self.stream_generation,
-                chunks: chunks.clone(),
+                chunks,
+                extent,
             });
         }
         cx.notify();
@@ -2643,6 +3135,682 @@ impl World3dEditorView {
                 });
             });
         }
+    }
+
+    fn toggle_import_tools(&mut self,cx:&mut Context<Self>){
+        self.cancel_gestures(cx);
+        self.import_tools_open=!self.import_tools_open;
+        self.import_pick_target=false;
+        self.right_panel_open=true;
+        if let Some(owner)=self.owner.clone(){
+            let open=self.import_tools_open;let dimension=self.dimension;
+            let use_structure=self.import_structure_selected||self.import_preview.is_some();
+            cx.defer(move|cx|{let _=owner.update(cx,|main,cx|{
+                main.world3d.import_controls_3d=open;
+                if !open && main.map_image.picking_frame_center {main.cancel_map_frame_center_pick(cx);}
+                if open {
+                    if !main.map_write_busy() && main.dimension!=dimension {main.set_dimension(dimension,cx);}
+                    if !main.import_active()&&!use_structure{main.toggle_right_panel_kind(MapViewerRightPanel::Generator,cx);}
+                }
+                cx.notify();
+            });});
+        }
+        cx.notify();
+    }
+    fn choose_import_panel(&mut self,panel:MapViewerRightPanel,cx:&mut Context<Self>){
+        if self.owner.as_ref().and_then(|o|o.upgrade()).is_some_and(|o|{
+            let main=o.read(cx);
+            main.map_write_busy() || (main.dimension==self.dimension && main.import_active()&&main.ui_state.active_right_panel==panel)
+        }) {return;}
+        self.import_structure_selected=false;
+        self.import_page=ImportInspectorPage::Source;
+        self.import_pick_target=false;
+        if let Some(owner)=self.owner.clone(){
+            let dimension=self.dimension;
+            cx.defer(move|cx|{let _=owner.update(cx,|main,cx|{
+                if main.map_write_busy(){return;}
+                if main.dimension!=dimension {main.set_dimension(dimension,cx);}
+                if !main.import_active() || main.ui_state.active_right_panel!=panel{
+                    if !main.import_active() && main.professional.paste_preview.is_some(){main.cancel_paste_preview(cx);}
+                    main.toggle_right_panel_kind(panel,cx);
+                }
+                main.world3d.import_controls_3d=true;cx.notify();
+            });});
+        }
+        cx.notify();
+    }
+    fn choose_structure_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .owner
+            .as_ref()
+            .and_then(|o| o.upgrade())
+            .is_some_and(|o| o.read(cx).map_write_busy())
+        {
+            return;
+        }
+        self.import_structure_selected=true;
+        self.change_import_page(ImportInspectorPage::Placement, window, cx);
+        if let Some(owner) = self.owner.clone() {
+            let dimension = self.dimension;
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |main, cx| {
+                    if main.map_write_busy() {
+                        return;
+                    }
+                    if main.dimension != dimension {
+                        main.set_dimension(dimension, cx);
+                    }
+                    main.navigate_workspace(Workspace::Map, cx);
+                    main.world3d.import_controls_3d = true;
+                    cx.notify();
+                });
+            });
+        }
+    }
+
+    fn prepare_conversion_preview(&mut self,cx:&mut Context<Self>){
+        let Some(owner)=self.owner.clone() else{return;};
+        let dimension=self.dimension;
+        cx.defer(move|cx|{let _=owner.update(cx,|main,cx|{
+            if main.dimension==dimension && !main.map_write_busy(){
+                let ready=match main.ui_state.active_right_panel{
+                    MapViewerRightPanel::Generator=>main.generator.preview_result_active && main.generator.preview_displayed_options==Some(main.generator.options),
+                    MapViewerRightPanel::ImageGenerator=>main.image_generator.preview_result_active,
+                    _=>false,
+                };
+                if ready {main.set_import_workspace_mode(ImportWorkspaceMode::Placement,cx);}
+                else {main.status="等待当前参数的转换结果，再放置预览".into();cx.notify();}
+            }
+        });});
+    }
+    fn import_file_here(&mut self,cx:&mut Context<Self>){
+        let Some(owner)=self.owner.clone() else{return;};
+        let dimension=self.dimension;
+        let target=ChunkPos{x:(self.camera.position[0]/16.).floor() as i32,z:(self.camera.position[2]/16.).floor() as i32,dimension};
+        cx.defer(move|cx|{let _=owner.update(cx,|main,cx|{
+            if main.map_write_busy(){return;}
+            if main.dimension!=dimension{main.set_dimension(dimension,cx);}
+            // Switch away from obsolete conversion controls only after an
+            // actual, supported external file has been chosen.
+            main.open_import_structure_dialog_at(target,cx);
+        });});
+        self.import_pick_target=false;
+        cx.notify();
+    }
+    fn change_import_page(
+        &mut self,
+        page: ImportInspectorPage,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_gestures(cx);
+        self.navigation.clear_keys();
+        self.import_page = page;
+        self.import_pick_target = false;
+        if let Some(owner) = self.owner.clone() {
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |main, cx| {
+                    if main.import_active()
+                        && main.ui_state.active_right_panel == MapViewerRightPanel::MapImage
+                        && !main.map_write_busy()
+                    {
+                        if matches!(
+                            page,
+                            ImportInspectorPage::Placement | ImportInspectorPage::Material
+                        ) {
+                            main.set_import_workspace_mode(ImportWorkspaceMode::Placement, cx);
+                        } else if main.map_image.picking_frame_center {
+                            main.cancel_map_frame_center_pick(cx);
+                        }
+                    }
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    fn render_import_placement(&self, colors: &ThemeColors, result_ready:bool, cx: &mut Context<Self>) -> Div {
+        let mut body = div().flex_none().flex().flex_col().gap(px(8.));
+        if let Some(preview) = self
+            .import_preview
+            .as_ref()
+            .filter(|preview| preview.target_anchor.dimension == self.dimension)
+        {
+            body = body.child(
+                div()
+                    .rounded(px(7.))
+                    .p(px(10.))
+                    .bg(colors.surface)
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.text_primary)
+                            .child(if preview.is_structure {
+                                "结构预览"
+                            } else {
+                                "区块预览"
+                            }),
+                    )
+                    .child(info_row(
+                        colors,
+                        "范围",
+                        format!(
+                            "{} × {} × {} · {} 区块",
+                            preview.size[0], preview.height, preview.size[1], preview.chunk_count
+                        )
+                        .into(),
+                    ))
+                    .child(info_row(
+                        colors,
+                        "位置",
+                        format!(
+                            "X {} · Z {} · Y {}",
+                            i64::from(preview.target_anchor.x) * 16,
+                            i64::from(preview.target_anchor.z) * 16,
+                            preview.origin_y
+                        )
+                        .into(),
+                    ))
+                    .child(info_row(colors, "变换", preview.transform.label().into())),
+            );
+            body = body.child(section_title(colors, "变换"));
+            let mut actions = div().flex().flex_wrap().gap(px(5.));
+            for (label, action) in [
+                ("X −16", World3dImportAction::Nudge(-1, 0)),
+                ("X +16", World3dImportAction::Nudge(1, 0)),
+                ("Z −16", World3dImportAction::Nudge(0, -1)),
+                ("Z +16", World3dImportAction::Nudge(0, 1)),
+                ("Y −1", World3dImportAction::Raise(-1)),
+                ("Y +1", World3dImportAction::Raise(1)),
+                ("↺ 90°", World3dImportAction::Rotate(false)),
+                ("↻ 90°", World3dImportAction::Rotate(true)),
+                ("镜像 X", World3dImportAction::MirrorX),
+                ("镜像 Z", World3dImportAction::MirrorZ),
+            ] {
+                if !preview.is_structure && matches!(action, World3dImportAction::Raise(_)) {
+                    continue;
+                }
+                actions = actions.child(
+                    toolbar_button(colors, label, false)
+                        .when(!preview.is_writing, |el| {
+                            el.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.request_import_action(action, cx)
+                                }),
+                            )
+                        })
+                        .when(preview.is_writing, |el| el.opacity(0.45)),
+                );
+            }
+            body = body.child(actions).child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(colors.text_secondary)
+                    .child("点击地形定位；拖动世界轴调整。确认前不写入存档。"),
+            );
+        } else {
+            body = body.child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(7.))
+                    .bg(colors.surface)
+                    .text_color(colors.text_secondary)
+                    .child(if result_ready{"转换结果已就绪。使用下方定位按钮，确认位置后写入。"}else{"选择素材并生成转换结果后，在 3D 场景确认放置位置。"}),
+            );
+        }
+        body
+    }
+
+    fn render_import_tools(
+        &self,
+        colors: &ThemeColors,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use ImportInspectorPage as Page;
+        let owner = self.owner.as_ref().and_then(|o| o.upgrade());
+        let (kind, source, ready, busy, dimension_ok, can_confirm) =
+            owner
+                .as_ref()
+                .map_or((None, false, false, false, false, false), |owner| {
+                    let main = owner.read(cx);
+                    let kind = main
+                        .import_active()
+                        .then_some(main.ui_state.active_right_panel);
+                    let ready = match kind {
+                        Some(MapViewerRightPanel::Generator) => {
+                            main.generator.preview_result_active
+                                && main.generator.preview_displayed_options
+                                    == Some(main.generator.options)
+                        }
+                        Some(MapViewerRightPanel::ImageGenerator) => {
+                            main.image_generator.preview_result_active
+                        }
+                        Some(MapViewerRightPanel::MapImage) => main.import_has_source(),
+                        _ => self.import_preview.is_some(),
+                    };
+                    (
+                        kind,
+                        main.import_has_source(),
+                        ready,
+                        main.map_write_busy(),
+                        main.dimension == self.dimension,
+                        !main.map_write_busy()
+                            && main.converter_target_selected() != Some(false)
+                            && self.import_preview.as_ref().is_some_and(|p| {
+                                !p.is_writing && p.target_anchor.dimension == self.dimension
+                            }),
+                    )
+                });
+        let frame = kind == Some(MapViewerRightPanel::MapImage)
+            && owner.as_ref().is_some_and(|o| {
+                o.read(cx).map_image.install_destination
+                    == super::super::map_image_panel::MapImageInstallDestination::NewUpFrame
+            });
+        let pages: &[(Page, &str)] = match kind {
+            Some(MapViewerRightPanel::Generator) => &[
+                (Page::Source, "素材"),
+                (Page::Shape, "几何"),
+                (Page::Material, "材质"),
+                (Page::Result, "结果"),
+                (Page::Placement, "放置"),
+            ],
+            Some(MapViewerRightPanel::ImageGenerator) => &[
+                (Page::Source, "素材"),
+                (Page::Shape, "尺寸"),
+                (Page::Depth, "色彩"),
+                (Page::Sampling, "采样"),
+                (Page::Material, "透明"),
+                (Page::Result, "结果"),
+                (Page::Placement, "放置"),
+            ],
+            Some(MapViewerRightPanel::MapImage) if frame => &[
+                (Page::Source, "素材"),
+                (Page::Shape, "网格"),
+                (Page::Sampling, "图像"),
+                (Page::Result, "结果"),
+                (Page::Placement, "目标"),
+                (Page::Material, "支撑"),
+            ],
+            Some(MapViewerRightPanel::MapImage) => &[
+                (Page::Source, "素材"),
+                (Page::Shape, "网格"),
+                (Page::Sampling, "图像"),
+                (Page::Result, "结果"),
+                (Page::Placement, "目标"),
+            ],
+            _ => &[(Page::Placement, "放置")],
+        };
+        let page = if pages.iter().any(|(p, _)| *p == self.import_page) {
+            self.import_page
+        } else {
+            pages[0].0
+        };
+        let title = match kind {
+            Some(MapViewerRightPanel::Generator) => "模型转换",
+            Some(MapViewerRightPanel::ImageGenerator) => "像素方块",
+            Some(MapViewerRightPanel::MapImage) => "地图画",
+            _ => "结构与区域",
+        };
+        let mut modules = div()
+            .flex()
+            .gap(px(3.))
+            .p(px(3.))
+            .rounded(px(8.))
+            .bg(colors.surface);
+        for (panel, label) in [
+            (MapViewerRightPanel::Generator, "模型"),
+            (MapViewerRightPanel::ImageGenerator, "图片"),
+            (MapViewerRightPanel::MapImage, "地图画"),
+        ] {
+            modules = modules.child(inspector_tab(colors, label, kind == Some(panel)).on_click(
+                cx.listener(move |this, _, _window, cx| {
+                    this.cancel_gestures(cx);
+                    this.navigation.clear_keys();
+                    this.choose_import_panel(panel, cx);
+                }),
+            ));
+        }
+        modules = modules.child(inspector_tab(colors, "结构", kind.is_none()).on_click(
+            cx.listener(|this, _, window, cx| {
+                this.choose_structure_panel(window, cx);
+            }),
+        ));
+        let mut tabs = div().flex().flex_col().gap(px(3.));
+        // Result and placement are independent pages, never nested below parameters.
+        if pages.len() > 1 {
+            for row in pages.chunks(if pages.len() > 6 { 4 } else { 3 }) {
+                let mut line = div().flex().gap(px(3.));
+                for &(p, label) in row {
+                    line = line.child(inspector_tab(colors, label, p == page).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.change_import_page(p, window, cx)
+                        }),
+                    ));
+                }
+                tabs = tabs.child(line);
+            }
+        }
+        let source_name = owner.as_ref().filter(|_|page!=Page::Source).and_then(|o| {
+            let main = o.read(cx);
+            let path = match kind {
+                Some(MapViewerRightPanel::Generator) => main.generator.source.as_deref(),
+                Some(MapViewerRightPanel::ImageGenerator) => main.image_generator.source.as_deref(),
+                Some(MapViewerRightPanel::MapImage) => main
+                    .map_image
+                    .source
+                    .as_deref()
+                    .or(main.map_image.pending_bundle.as_deref()),
+                _ => None,
+            };
+            path.and_then(|path| path.file_name())
+                .map(|file| SharedString::from(file.to_string_lossy().into_owned()))
+        });
+        let header = div()
+            .flex_none()
+            .px(px(10.))
+            .py(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .border_b_1()
+            .border_color(colors.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(15.))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(colors.text_secondary)
+                                    .child(source_name.unwrap_or_else(|| "导入与转换".into())),
+                            ),
+                    )
+                    .child(
+                        Tooltip::new("返回编辑属性").attach(
+                            toolbar_button(colors, "关闭", false)
+                                .id("world3d-import-close")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.toggle_import_tools(cx)),
+                                ),
+                        ),
+                    ),
+            )
+            .child(modules)
+            .child(tabs);
+        let mut content = div()
+            .id("world3d-import-dock")
+            .w(px(width))
+            .flex_none()
+            .min_h(px(0.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(colors.paper)
+            .text_size(px(12.))
+            .text_color(colors.text_primary)
+            .child(header);
+        let placement_controls =
+            if page == Page::Placement && kind != Some(MapViewerRightPanel::MapImage) {
+                Some(self.render_import_placement(colors, ready, cx))
+            } else {
+                None
+            };
+        if let Some(owner) = owner {
+            let shared=owner.update(cx,|main,cx|{
+                if !dimension_ok{
+                    return (div().flex_1().p(px(12.)).text_color(colors.text_secondary)
+                        .child("转换目标属于其他维度，请重新选择工具以使用当前维度。").into_any_element(),None);
+                }
+                let mut body=div().flex_1().min_h(px(0.)).flex().flex_col().overflow_hidden();
+                let is_import=main.world3d.import_controls_3d && main.import_active();
+                if is_import && page==Page::Result {
+                    if source{
+                        body=body.child(div().flex_1().min_h(px(0.)).overflow_hidden().child(main.render_import_result(colors,cx)));
+                    }else{
+                        body=body.child(div().flex_1().p(px(12.)).text_color(colors.text_secondary).child("先选择素材，生成结果后即可比较。"));
+                    }
+                    let files=match kind{
+                        Some(MapViewerRightPanel::Generator)=>main.obj_import_actions(colors,cx),
+                        Some(MapViewerRightPanel::ImageGenerator)=>main.image_import_actions(colors,cx),
+                        Some(MapViewerRightPanel::MapImage)=>main.render_map_import_actions_part(colors,cx,false,true),
+                        _=>div(),
+                    };
+                    body=body.child(div().flex_none().p(px(10.)).border_t_1().border_color(colors.border).child(files));
+                }else if is_import{
+                    let panel=match kind{
+                        Some(MapViewerRightPanel::Generator)=>main.generator_panel_page(colors,page,width,cx),
+                        Some(MapViewerRightPanel::ImageGenerator)=>main.image_generator_panel_page(colors,page,width,cx),
+                        Some(MapViewerRightPanel::MapImage)=>main.map_image_panel_page(colors,page,width,cx),
+                        _=>div().into_any_element(),
+                    };
+                    if let Some(controls)=placement_controls{
+                        // The independent placement page only contains height/position and transform.
+                        body=body.child(div().h(px(100.)).min_h(px(0.)).flex_none().child(panel))
+                            .child(div().id("world3d-import-transform-scroll").flex_1().min_h(px(0.)).overflow_y_scrollbar()
+                                .px(px(10.)).py(px(8.)).child(controls));
+                    }else{body=body.child(panel);}
+                }else{
+                    if let Some(controls)=placement_controls{
+                        body=body.child(div().id("world3d-structure-page").flex_1().min_h(px(0.)).overflow_y_scrollbar()
+                            .p(px(10.)).flex().flex_col().gap(px(8.))
+                            .when(self.import_preview.is_none(),|panel|panel.child(div().p(px(10.)).rounded(px(7.)).bg(colors.surface)
+                                .flex().flex_col().gap(px(4.)).child(div().font_weight(FontWeight::SEMIBOLD).child("MCSTRUCTURE / BMCBL REGION"))
+                                .child(div().text_color(colors.text_secondary).child("导入结构模型或完整区域，在场景中定位和调整；仅确认后写入存档。"))))
+                            .when(self.import_preview.is_some(),|panel|panel.child(controls)));
+                    }else{body=body.child(div().p(px(12.)).text_color(colors.text_secondary).child(main.status.clone()));}
+                }
+                // File-only actions remain accessible on the source page, not under unrelated controls.
+                if kind==Some(MapViewerRightPanel::MapImage)&&page==Page::Source{
+                    body=body.child(div().flex_none().px(px(10.)).py(px(6.)).child(main.map_bundle_source_actions(colors,cx)));
+                }
+                let task=main.import_task_snapshot().filter(|task|!task.is_terminal()||task.status.as_ref()=="error");
+                if let Some(task)=task{
+                    body=body.child(div().id("world3d-import-task").flex_none().max_h(px(84.)).overflow_y_scrollbar()
+                        .px(px(10.)).py(px(5.)).border_t_1().border_color(colors.border)
+                        .child(main.render_import_task_status(colors,task,cx)));
+                }
+                let map_footer=if kind==Some(MapViewerRightPanel::MapImage)&&matches!(page,Page::Placement|Page::Material){
+                    Some(main.render_map_import_actions_part(colors,cx,true,false).into_any_element())
+                }else{None};
+                (body.into_any_element(),map_footer)
+            });
+            content = content.child(shared.0);
+            let viewport_pick =
+                move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    this.change_import_page(Page::Placement, window, cx);
+                    this.focus.focus(window, cx);
+                    if kind == Some(MapViewerRightPanel::MapImage) {
+                        this.import_pick_target = true;
+                        this.status = "左键选择容器或顶面 · Esc 取消".into();
+                        cx.notify();
+                    } else if kind.is_none() {
+                        this.focus.focus(window, cx);
+                    } else {
+                        this.prepare_conversion_preview(cx);
+                    }
+                };
+            let preview = self
+                .import_preview
+                .as_ref()
+                .filter(|p| p.target_anchor.dimension == self.dimension);
+            let mut foot = div()
+                .flex_none()
+                .px(px(10.))
+                .py(px(8.))
+                .gap(px(5.))
+                .flex()
+                .flex_col()
+                .border_t_1()
+                .border_color(colors.border)
+                .bg(colors.paper);
+            if let Some(map_footer) = shared.1 {
+                foot = foot.child(map_footer);
+                // Direct 3D targeting is retained for containers as well as world frames.
+                let container=self.owner.as_ref().and_then(|o|o.upgrade()).is_some_and(|o|o.read(cx).map_image.install_destination==super::super::map_image_panel::MapImageInstallDestination::SelectedBlock);
+                if container && source && !busy {
+                    foot = foot.child(
+                        inspector_action(colors, "在 3D 选定目标", false, true).on_click(
+                            cx.listener(move |this, _, window, cx| viewport_pick(this, window, cx)),
+                        ),
+                    );
+                }
+            } else if let Some(preview) =
+                preview.filter(|_| page == Page::Placement || kind.is_none())
+            {
+                foot = foot.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(colors.text_secondary)
+                                .child(format!(
+                                    "{} × {} × {} · Y {}",
+                                    preview.size[0],
+                                    preview.height,
+                                    preview.size[1],
+                                    preview.origin_y
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(10.))
+                                .text_color(colors.text_muted)
+                                .child(if can_confirm {
+                                    "已定位"
+                                } else {
+                                    "未确认位置"
+                                }),
+                        ),
+                );
+                let enabled = !preview.is_writing && dimension_ok;
+                foot = foot.child(
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(
+                            inspector_action(
+                                colors,
+                                if can_confirm {
+                                    "确认写入 · Enter"
+                                } else if preview.is_writing {
+                                    "正在写入…"
+                                } else {
+                                    "定位预览"
+                                },
+                                true,
+                                enabled,
+                            )
+                            .when(enabled, |el| {
+                                el.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.focus.focus(window, cx);
+                                    if can_confirm {
+                                        this.request_import_action(
+                                            World3dImportAction::Confirm,
+                                            cx,
+                                        );
+                                    } else {
+                                        viewport_pick(this, window, cx);
+                                    }
+                                }))
+                            }),
+                        )
+                        .child(inspector_action(colors, "取消预览", false, enabled).when(
+                            enabled,
+                            |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.request_import_action(World3dImportAction::Cancel, cx)
+                                }))
+                            },
+                        )),
+                );
+            } else if kind.is_none() {
+                foot = foot.child(
+                    inspector_action(colors, "选择结构 / 区域文件", true, !busy)
+                        .when(!busy, |el| {
+                            el.on_click(cx.listener(|this, _, _, cx| this.import_file_here(cx)))
+                        }),
+                );
+            } else {
+                let no_source = !source;
+                let next = if no_source {
+                    Page::Source
+                } else if page == Page::Source {
+                    Page::Shape
+                } else if page == Page::Result || page == Page::Placement {
+                    Page::Placement
+                } else {
+                    Page::Result
+                };
+                let text = if no_source && page == Page::Source {
+                    "下一步：参数"
+                } else if no_source {
+                    "返回选择素材"
+                } else if page == Page::Source {
+                    "下一步：参数"
+                } else if next == Page::Result {
+                    "查看转换结果"
+                } else if kind == Some(MapViewerRightPanel::MapImage) {
+                    "下一步：放置"
+                } else if ready {
+                    "在 3D 定位预览"
+                } else {
+                    "等待转换结果"
+                };
+                let enabled = !busy
+                    && dimension_ok
+                    && ((no_source && page != Page::Source)
+                        || (!no_source
+                            && (page == Page::Source
+                                || next == Page::Result
+                                || kind == Some(MapViewerRightPanel::MapImage)
+                                || ready)));
+                foot = foot.child(inspector_action(colors, text, true, enabled).when(
+                    enabled,
+                    |el| {
+                        el.on_click(cx.listener(move |this, _, window, cx| {
+                            if no_source {
+                                this.change_import_page(Page::Source, window, cx);
+                            } else if next == Page::Placement
+                                && kind != Some(MapViewerRightPanel::MapImage)
+                            {
+                                viewport_pick(this, window, cx);
+                            } else {
+                                this.change_import_page(next, window, cx);
+                            }
+                        }))
+                    },
+                ));
+            }
+            content = content.child(foot);
+        }
+        content.into_any_element()
     }
 
     // ---- rendering --------------------------------------------------------------------
@@ -2705,41 +3873,10 @@ impl World3dEditorView {
                     ),
             )
             .child(color_buttons)
+            .when(self.owner.as_ref().is_some_and(|o|o.upgrade().is_some()),|bar|bar.child(toolbar_button(colors,"导入与转换",self.import_tools_open).on_mouse_down(MouseButton::Left,cx.listener(|this,_,_,cx|this.toggle_import_tools(cx)))))
             .child(toolbar_button(colors, "在 2D 定位", false).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| this.locate_in_2d(cx)),
-            ))
-            .child(toolbar_button(colors, "复制选区", false).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| this.copy_selection_to_map(cx)),
-            ))
-            .child(toolbar_button(colors, "粘贴预览", false).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| this.start_chunk_paste(cx)),
-            ))
-            .child(toolbar_button(colors, "撤销", false).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| {
-                    let Some(owner) = this.owner.as_ref() else {
-                        return;
-                    };
-                    let _ = owner.update(cx, |main, cx| main.undo_map_edit(cx));
-                    this.status = SharedString::from("已请求撤销（使用 2D 文档历史）");
-                    this.status_kind = StatusKind::Info;
-                    cx.notify();
-                }),
-            ))
-            .child(toolbar_button(colors, "重做", false).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| {
-                    let Some(owner) = this.owner.as_ref() else {
-                        return;
-                    };
-                    let _ = owner.update(cx, |main, cx| main.redo_map_edit(cx));
-                    this.status = SharedString::from("已请求重做（使用 2D 文档历史）");
-                    this.status_kind = StatusKind::Info;
-                    cx.notify();
-                }),
             ))
             .child(
                 toolbar_button(
@@ -2754,6 +3891,8 @@ impl World3dEditorView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _event, _window, cx| {
+                        this.cancel_gestures(cx);
+                        this.navigation.clear_keys();
                         this.camera = this
                             .navigation
                             .update_camera(|camera| camera.toggle_projection());
@@ -2782,535 +3921,733 @@ impl World3dEditorView {
             )
     }
 
-    fn render_left_rail(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> Div {
+    fn render_left_rail(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::ui::components::{icon::themed_icon, tooltip::Tooltip};
+        use gizmo::SelectionTransform::{Resize, Translate};
         let tools = [
-            (World3dTool::Navigate, "移动", lucide_gpui::icon!(mouse_pointer_2)),
-            (World3dTool::Select, "选择", lucide_gpui::icon!(square_dashed)),
-            (World3dTool::Import, "导入", lucide_gpui::icon!(upload)),
-            (World3dTool::Place, "放置", lucide_gpui::icon!(box)),
-            (World3dTool::Fill, "填充", lucide_gpui::icon!(paint_bucket)),
-            (World3dTool::Clear, "清除", lucide_gpui::icon!(eraser)),
+            ("nav", World3dTool::Navigate, "视角", "1 · WASD / 右键观察", lucide_gpui::icon!(mouse_pointer_2), false, Resize),
+            ("range", World3dTool::Select, "框选", "2 · 拖动 / Shift+点击另一角 / 滚轮缩放", lucide_gpui::icon!(square_dashed), false, Resize),
+            ("single", World3dTool::Select, "单选", "3 · 单击选择一个方块", lucide_gpui::icon!(square), true, Resize),
+            ("translate", World3dTool::Select, "移选区", "G · 平移选区（不移动方块）", lucide_gpui::icon!(move), false, Translate),
+            ("place", World3dTool::Place, "放置", "4 · 左键在目标面放置画笔方块", lucide_gpui::icon!(box), false, Resize),
+            ("brush", World3dTool::Brush, "画笔", "B · 拖刷命中方块；松开一次写入", lucide_gpui::icon!(paintbrush), false, Resize),
+            ("fill", World3dTool::Fill, "填充", "5 · 拖动范围 / Shift+点击延伸 / Enter 填充", lucide_gpui::icon!(paint_bucket), false, Resize),
+            ("ellipsoid", World3dTool::Ellipsoid, "椭球", "6 · 拖动范围 / Shift+点击延伸 / Enter 填充椭球", lucide_gpui::icon!(circle), false, Resize),
+            ("replace", World3dTool::Replace, "替换", "7 · 点击源方块 / Shift+拖动范围 / Enter 替换", lucide_gpui::icon!(replace), false, Resize),
+            ("clear", World3dTool::Clear, "清除", "8 · 拖动范围 / Enter 清除", lucide_gpui::icon!(eraser), false, Resize),
+            ("paste", World3dTool::Import, "预览", "9 · 调整粘贴预览；Enter 写入，Esc 取消", lucide_gpui::icon!(move_3d), false, Resize),
         ];
-        let mut rail = div()
-            .w(px(LEFT_RAIL_WIDTH))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(5.0))
-            .py(px(8.0))
-            .px(px(6.0))
-            .border_r_1()
-            .border_color(colors.border)
-            .bg(colors.paper);
-        for (tool, label, icon) in tools {
+        let divider = || div().mx(px(8.)).h(px(1.)).flex_none().bg(colors.border);
+        let mut rail = div().id("world3d-tools")
+            .w(px(LEFT_RAIL_WIDTH)).flex_none().flex().flex_col().gap(px(2.))
+            .py(px(7.)).px(px(5.))
+            .border_r_1().border_color(colors.border).bg(colors.paper)
+            .overflow_y_scroll();
+        for (id, tool, label, hint, icon, single, transform) in tools {
             if tool == World3dTool::Import && self.import_preview.is_none() {
                 continue;
             }
-            let active = self.tool == tool;
+            if id == "place" || id == "paste" {
+                rail = rail.child(divider());
+            }
+            let active = self.tool == tool && (tool != World3dTool::Select ||
+                (self.select_single == single && (self.selection_transform == transform ||
+                    (id == "range" && self.selection_transform == gizmo::SelectionTransform::ResizeMin))));
             let foreground = if active { colors.accent_text } else { colors.text_secondary };
-            rail = rail.child(
-                div()
-                    .h(px(48.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(3.))
-                    .rounded(px(10.))
-                    .cursor_pointer()
-                    .bg(if active { colors.accent_wash } else { colors.paper })
-                    .text_size(px(11.))
-                    .text_color(foreground)
-                    .hover(|style| if active { style } else { style.bg(colors.surface_hover) })
-                    .child(crate::ui::components::icon::themed_icon(icon, 17., foreground))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _event, _window, cx| {
-                            this.finish_axis_drag(cx);
-                            this.tool = tool;
-                            this.selection_drag = None;
-                            cx.notify();
-                        }),
-                    )
-                    .child(label),
-            );
+            rail = rail.child(Tooltip::new(hint).attach(
+                div().id(id).h(px(39.)).flex_none().relative().flex().flex_col()
+                    .items_center().justify_center().gap(px(1.)).rounded(px(7.))
+                    .cursor_pointer().text_size(px(11.)).text_color(foreground)
+                    .when(active, |el| el.bg(colors.accent_wash)
+                        .child(div().absolute().left_0().top(px(5.)).bottom(px(5.)).w(px(2.)).rounded_full().bg(colors.accent)))
+                    .when(!active, |el| el.hover(|h| h.bg(colors.surface_hover)))
+                    .child(themed_icon(icon, 17., foreground)).child(label)
+                    .on_mouse_down(MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.focus.focus(window, cx);
+                            this.set_tool(tool, single, transform, cx);
+                            cx.stop_propagation();
+                        })),
+            ));
         }
-        rail.child(div().flex_1()).child(
-            div()
-                .text_size(px(9.5))
-                .text_color(colors.text_muted)
-                .child("F3 信息"),
-        )
+        rail = rail.child(divider());
+        let actions = [
+            ("copy-selection", lucide_gpui::icon!(copy), "Ctrl+C · 复制含高度选区", self.selection.is_some() && self.extra_selections.is_empty() && self.owner.is_some(), 0),
+            ("paste-preview", lucide_gpui::icon!(clipboard_paste), "Ctrl+V · 粘贴预览", self.chunk_clipboard_count > 0 && self.owner.is_some(), 1),
+            ("undo", lucide_gpui::icon!(undo_2), "Ctrl+Z · 撤销", self.owner.is_some() && !self.edit_busy, 2),
+            ("redo", lucide_gpui::icon!(redo_2), "Ctrl+Y · 重做", self.owner.is_some() && !self.edit_busy, 3),
+            ("focus-selection", lucide_gpui::icon!(focus), "F · 聚焦选区", self.selection.is_some(), 4),
+            ("clear-selection", lucide_gpui::icon!(x), "Esc · 取消选择", self.selection.is_some(), 5),
+        ];
+        let mut commands = div().flex().flex_wrap().gap(px(2.)).justify_center();
+        for (id, icon, hint, enabled, action) in actions {
+            let foreground = if enabled { colors.text_primary } else { colors.text_muted };
+            commands = commands.child(Tooltip::new(hint).attach(
+                div().id(id).size(px(29.)).flex_none().rounded(px(6.)).flex()
+                    .items_center().justify_center().child(themed_icon(icon, 16., foreground))
+                    .when(enabled, |el| el.cursor_pointer().hover(|h| h.bg(colors.surface_hover))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                            this.focus.focus(window, cx);
+                            match action {
+                                0 => this.copy_selection_to_map(cx),
+                                1 => this.start_chunk_paste(cx),
+                                2 => this.change_history(false, cx),
+                                3 => this.change_history(true, cx),
+                                4 => this.frame_selection(cx),
+                                _ => this.deselect(cx),
+                            }
+                            cx.stop_propagation();
+                        }))),
+            ));
+        }
+        rail.child(commands)
     }
 
-    fn render_right_panel(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut panel = div()
-            .id("world3d-right-panel")
-            .w(px(RIGHT_PANEL_WIDTH))
+    fn render_inspector_splitter(
+        &self,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("world3d-inspector-splitter")
+            .w(px(INSPECTOR_SPLITTER))
+            .h_full()
             .flex_none()
+            .bg(if self.inspector_resizing {
+                colors.accent
+            } else {
+                colors.border
+            })
+            .cursor(CursorStyle::ResizeLeftRight)
+            .hover(|style| style.bg(colors.accent))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.focus.focus(window, cx);
+                    this.cancel_gestures(cx);
+                    this.navigation.clear_keys();
+                    this.inspector_resizing = true;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+    }
+
+    fn render_right_panel(
+        &self,
+        colors: &ThemeColors,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut tabs = div()
+            .flex()
+            .gap(px(3.))
+            .p(px(3.))
+            .rounded(px(8.))
+            .bg(colors.surface);
+        for (page, label) in [
+            (InspectorPage::Tool, "工具"),
+            (InspectorPage::Selection, "选区"),
+            (InspectorPage::View, "视图"),
+            (InspectorPage::Render, "渲染"),
+        ] {
+            tabs = tabs.child(
+                inspector_tab(colors, label, self.inspector_page == page).on_click(cx.listener(
+                    move |this, _, _window, cx| {
+                        this.cancel_gestures(cx);
+                        this.navigation.clear_keys();
+                        this.inspector_page = page;
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+        let header = div()
+            .flex_none()
+            .px(px(10.))
+            .py(px(8.))
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .p(px(14.))
-            .border_l_1()
+            .gap(px(7.))
+            .border_b_1()
             .border_color(colors.border)
-            .bg(colors.paper)
-            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("编辑属性"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(colors.text_secondary)
+                            .child(self.tool.label()),
+                    ),
+            )
+            .child(tabs);
+        let mut panel = div()
+            .id(("world3d-inspector-page", self.inspector_page as usize))
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(10.))
+            .py(px(9.))
+            .overflow_y_scrollbar()
             .text_size(px(12.))
             .text_color(colors.text_secondary);
-        panel = panel.child(section_title(colors, "相机"));
-        panel = panel.child(info_row(
-            colors,
-            "位置",
-            SharedString::from(format!(
-                "{:.2}, {:.2}, {:.2}",
-                self.camera.position[0], self.camera.position[1], self.camera.position[2]
-            )),
-        ));
-        panel = panel.child(info_row(
-            colors,
-            "朝向",
-            SharedString::from(format!(
-                "yaw {:.1}° · pitch {:.1}°",
-                self.camera.yaw.to_degrees(),
-                self.camera.pitch.to_degrees()
-            )),
-        ));
-        panel = panel.child(info_row(
-            colors,
-            "垂直视场",
-            SharedString::from(format!("{:.0}°", self.camera.fov_y_radians.to_degrees())),
-        ));
-        panel = panel.child(info_row(
-            colors,
-            "速度",
-            SharedString::from(format!("{:.1} 格/秒", self.camera.speed)),
-        ));
-        panel = panel.child(info_row(
-            colors,
-            "出生点",
-            SharedString::from(if let Some(spawn) = self.spawn {
-                format!(
-                    "{:.1}, {:.1}, {:.1} · {}",
-                    spawn[0], spawn[1], spawn[2], self.spawn_source
-                )
-            } else {
-                format!("缺失（{}）", self.spawn_source)
-            }),
-        ));
-
-        if let Some(preview) = self.import_preview.as_ref() {
-            panel = panel.child(section_title(colors, "粘贴预览"));
-            if preview.target_anchor.dimension == self.dimension {
-                panel = panel.child(info_row(
-                    colors,
-                    "位置",
-                    SharedString::from(format!(
-                        "区块 {}, {}{}",
-                        preview.target_anchor.x,
-                        preview.target_anchor.z,
-                        if preview.is_structure {
-                            format!(" · Y {}", preview.origin_y)
-                        } else {
-                            String::new()
+        match self.inspector_page {
+            InspectorPage::Tool => {
+                panel = panel.child(
+                    div()
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .bg(colors.accent_wash)
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(colors.accent_text)
+                                .child(self.tool.label()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(colors.text_secondary)
+                                .child(status_hint(self.tool)),
+                        ),
+                );
+                panel = panel.child(self.material_picker.clone());
+                if self.tool == World3dTool::Replace {
+                    panel = panel.child(info_row(
+                        colors,
+                        "源方块",
+                        self.replace_source
+                            .clone()
+                            .unwrap_or_else(|| "单击取样".into())
+                            .into(),
+                    ));
+                }
+                panel = panel.child(section_title(colors, "目标方块"));
+                if let Some(target) = self.target.as_ref() {
+                    panel = panel.child(info_row(
+                        colors,
+                        "方块",
+                        SharedString::from(target.block_name.clone()),
+                    ));
+                    panel = panel.child(info_row(
+                        colors,
+                        "坐标",
+                        SharedString::from(format!(
+                            "{}, {}, {}",
+                            target.position[0], target.position[1], target.position[2]
+                        )),
+                    ));
+                    panel = panel.child(info_row(
+                        colors,
+                        "命中面",
+                        SharedString::from(format!("{:?}", target.normal)),
+                    ));
+                    panel = panel.child(info_row(
+                        colors,
+                        "区块",
+                        SharedString::from(format!("{}, {}", target.chunk.x, target.chunk.z)),
+                    ));
+                    panel = panel.child(
+                        toolbar_button(colors, "在 2D 打开区块数据", false).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.open_chunk_details_in_2d(cx)
+                            }),
+                        ),
+                    );
+                } else {
+                    panel = panel.child(info_row(
+                        colors,
+                        "方块",
+                        SharedString::from("将鼠标移到已加载区块上"),
+                    ));
+                }
+                if self.import_preview.is_some() {
+                    panel = panel.child(self.render_import_placement(colors, true, cx));
+                }
+            }
+            InspectorPage::Selection => {
+                panel = panel.child(section_title(colors, "3D 选区"));
+                if let Some(selection) = self.selection {
+                    let size = selection.size();
+                    panel = panel.child(info_row(
+                        colors,
+                        "范围",
+                        SharedString::from(format!(
+                            "{}x{}x{} · {} 方块",
+                            size[0],
+                            size[1],
+                            size[2],
+                            selection.volume()
+                        )),
+                    ));
+                    panel = panel.child(info_row(
+                        colors,
+                        "最小",
+                        SharedString::from(format!(
+                            "{}, {}, {}",
+                            selection.min[0], selection.min[1], selection.min[2]
+                        )),
+                    ));
+                    panel = panel.child(info_row(
+                        colors,
+                        "最大",
+                        SharedString::from(format!(
+                            "{}, {}, {}",
+                            selection.max[0], selection.max[1], selection.max[2]
+                        )),
+                    ));
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .child(toolbar_button(colors, "聚焦 F", false).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.frame_selection(cx)),
+                            ))
+                            .child(toolbar_button(colors, "取消选择 Esc", false).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.deselect(cx)),
+                            )),
+                    );
+                    panel = panel.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(colors.text_secondary)
+                            .child("蓝色活动框 · 琥珀色其他框 · Ctrl 拖动新增 · Alt 点击移除"),
+                    );
+                    if !self.extra_selections.is_empty() {
+                        panel = panel
+                            .child(info_row(
+                                colors,
+                                "框选区域",
+                                format!(
+                                    "{} 框 · 同一次填充/替换/清除",
+                                    self.extra_selections.len() + 1
+                                )
+                                .into(),
+                            ))
+                            .child(toolbar_button(colors, "移除活动框", false).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.remove_active_selection(cx)),
+                            ));
+                        for (index, region) in self.extra_selections.iter().enumerate() {
+                            let label = SharedString::from(format!(
+                                "框 {} · {:?} · {} 格",
+                                index + 1,
+                                region.min,
+                                region.volume()
+                            ));
+                            panel =
+                                panel.child(toolbar_button(colors, &label, false).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.activate_selection(index, cx)
+                                    }),
+                                ));
                         }
-                    )),
-                ));
+                    }
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.))
+                            .child(
+                                toolbar_button(
+                                    colors,
+                                    "上界 R",
+                                    (self.tool == World3dTool::Select || tool_area(self.tool))
+                                        && self.selection_transform
+                                            == gizmo::SelectionTransform::Resize,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.change_selection_transform(
+                                            gizmo::SelectionTransform::Resize,
+                                            cx,
+                                        )
+                                    }),
+                                ),
+                            )
+                            .child(
+                                toolbar_button(
+                                    colors,
+                                    "下界 Shift+R",
+                                    (self.tool == World3dTool::Select || tool_area(self.tool))
+                                        && self.selection_transform
+                                            == gizmo::SelectionTransform::ResizeMin,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.change_selection_transform(
+                                            gizmo::SelectionTransform::ResizeMin,
+                                            cx,
+                                        )
+                                    }),
+                                ),
+                            )
+                            .child(
+                                toolbar_button(
+                                    colors,
+                                    "平移 G",
+                                    (self.tool == World3dTool::Select || tool_area(self.tool))
+                                        && self.selection_transform
+                                            == gizmo::SelectionTransform::Translate,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.change_selection_transform(
+                                            gizmo::SelectionTransform::Translate,
+                                            cx,
+                                        )
+                                    }),
+                                ),
+                            ),
+                    );
+                } else {
+                    panel = panel.child(info_row(
+                        colors,
+                        "提示",
+                        SharedString::from("选择工具下左键拖动建立选区"),
+                    ));
+                }
+
+                panel = panel.child(section_title(colors, "地图剪贴板"));
                 panel = panel.child(info_row(
                     colors,
-                    if preview.is_structure {
-                        "结构"
-                    } else {
-                        "区块"
-                    },
-                    SharedString::from(if preview.is_structure {
-                        format!(
-                            "{} × {} × {} 方块 · {}",
-                            preview.size[0],
-                            preview.height,
-                            preview.size[1],
-                            preview.transform.label()
-                        )
-                    } else {
-                        format!(
-                            "{} 个完整区块 · {}",
-                            preview.chunk_count,
-                            preview.transform.label()
-                        )
-                    }),
+                    "区块",
+                    SharedString::from(format!("{} 个已复制", self.chunk_clipboard_count)),
                 ));
                 panel = panel.child(
                     div()
                         .text_size(px(10.0))
                         .text_color(colors.text_muted)
-                        .child("拖动红 X / 绿 Y / 蓝 Z 箭头；X/Z 吸附 16 格，Y 吸附 1 格。Esc 撤回拖拽；Enter 确认写入"),
+                        .child("3D 选区按 X/Y/Z 复制；完整区块仍按 2D 整列复制"),
                 );
-                let mut actions = div().flex().flex_wrap().gap(px(4.0));
-                for (label, action) in [
-                    ("X −16", World3dImportAction::Nudge(-1, 0)),
-                    ("X +16", World3dImportAction::Nudge(1, 0)),
-                    ("Z −16", World3dImportAction::Nudge(0, -1)),
-                    ("Z +16", World3dImportAction::Nudge(0, 1)),
-                    ("↺", World3dImportAction::Rotate(false)),
-                    ("↻", World3dImportAction::Rotate(true)),
-                    ("镜像 X", World3dImportAction::MirrorX),
-                    ("镜像 Z", World3dImportAction::MirrorZ),
-                ] {
-                    actions = actions.child(toolbar_button(colors, label, false).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _event, _window, cx| {
-                            this.request_import_action(action, cx);
-                        }),
-                    ));
-                }
-                if preview.is_structure {
-                    for (label, action) in [
-                        ("Y −1", World3dImportAction::Raise(-1)),
-                        ("Y +1", World3dImportAction::Raise(1)),
-                    ] {
-                        actions =
-                            actions.child(toolbar_button(colors, label, false).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _event, _window, cx| {
-                                    this.request_import_action(action, cx)
-                                }),
-                            ));
-                    }
-                }
-                for (label, action) in [
-                    ("确认写入", World3dImportAction::Confirm),
-                    ("取消", World3dImportAction::Cancel),
-                ] {
-                    actions = actions.child(toolbar_button(colors, label, false).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _event, _window, cx| {
-                            this.request_import_action(action, cx)
-                        }),
-                    ));
-                }
-                panel = panel.child(actions);
-            } else {
+                panel = panel.child(toolbar_button(colors, "复制完整区块", false).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.copy_chunks_to_map(cx)),
+                ));
+            }
+            InspectorPage::View => {
+                panel = panel.child(section_title(colors, "相机"));
                 panel = panel.child(info_row(
                     colors,
-                    "提示",
-                    SharedString::from("切换到导入预览所在维度后可编辑"),
+                    "位置",
+                    SharedString::from(format!(
+                        "{:.2}, {:.2}, {:.2}",
+                        self.camera.position[0], self.camera.position[1], self.camera.position[2]
+                    )),
+                ));
+                panel = panel.child(info_row(
+                    colors,
+                    "朝向",
+                    SharedString::from(format!(
+                        "yaw {:.1}° · pitch {:.1}°",
+                        self.camera.yaw.to_degrees(),
+                        self.camera.pitch.to_degrees()
+                    )),
+                ));
+                panel = panel.child(info_row(
+                    colors,
+                    "垂直视场",
+                    SharedString::from(format!("{:.0}°", self.camera.fov_y_radians.to_degrees())),
+                ));
+                panel = panel.child(info_row(
+                    colors,
+                    "速度",
+                    SharedString::from(format!("{:.1} 格/秒", self.camera.speed)),
+                ));
+                panel = panel.child(info_row(
+                    colors,
+                    "出生点",
+                    SharedString::from(if let Some(spawn) = self.spawn {
+                        format!(
+                            "{:.1}, {:.1}, {:.1} · {}",
+                            spawn[0], spawn[1], spawn[2], self.spawn_source
+                        )
+                    } else {
+                        format!("缺失（{}）", self.spawn_source)
+                    }),
+                ));
+
+                panel = panel.child(section_title(colors, "流式加载"));
+                panel = panel.child(info_row(
+                    colors,
+                    "区块",
+                    SharedString::from(format!(
+                        "{} 已加载 · {} 缺失 · 半径 {}",
+                        self.worker_status.loaded_chunks,
+                        self.worker_status.missing_chunks,
+                        self.worker_status.radius
+                    )),
+                ));
+                let displayed_radius = self.pending_view_radius.unwrap_or(self.view_radius);
+                let span = displayed_radius * 2 + 1;
+                panel = panel.child(info_row(
+                    colors,
+                    "目标范围",
+                    SharedString::from(format!(
+                        "圆形 {} 列 · {} 方块宽",
+                        super::chunk_range::column_count(displayed_radius),
+                        span * 16
+                    )),
+                ));
+                panel = panel.child(info_row(
+                    colors,
+                    "渲染距离",
+                    SharedString::from(format!("{} Chunks", displayed_radius)),
+                ));
+                let changed_view = cx.entity().downgrade();
+                let committed_view = changed_view.clone();
+                panel = panel.child(
+                    Slider::new(
+                        "world3d-view-radius",
+                        colors,
+                        1.0,
+                        WORLD3D_MAX_VIEW_RADIUS as f32,
+                        displayed_radius as f32,
+                        move |value, app| {
+                            let next =
+                                value.round().clamp(1.0, WORLD3D_MAX_VIEW_RADIUS as f32) as i32;
+                            let _ = changed_view.update(app, |this, cx| {
+                                this.pending_view_radius = Some(next);
+                                cx.notify();
+                            });
+                        },
+                    )
+                    .width(px((width - 26.).min(370.)))
+                    .on_commit(move |value, app| {
+                        let next = value.round().clamp(1.0, WORLD3D_MAX_VIEW_RADIUS as f32) as i32;
+                        let _ = committed_view.update(app, |this, cx| {
+                            this.set_view_radius(next, cx);
+                        });
+                    }),
+                );
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .gap(px(4.0))
+                        .child(toolbar_button(colors, "视距 -", false).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.set_view_radius(this.view_radius - 1, cx);
+                            }),
+                        ))
+                        .child(toolbar_button(colors, "视距 +", false).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.set_view_radius(this.view_radius + 1, cx);
+                            }),
+                        )),
+                );
+            }
+            InspectorPage::Render => {
+                panel = panel.child(self.render_rendering_controls(colors, width, cx));
+                panel = panel.child(info_row(
+                    colors,
+                    "面数上限",
+                    SharedString::from(format!(
+                        "{} 面 · {} 三角形",
+                        self.worker_status.face_count,
+                        self.worker_status.face_count.saturating_mul(2)
+                    )),
+                ));
+                panel = panel.child(info_row(
+                    colors,
+                    "贴图",
+                    SharedString::from(format!(
+                        "{} 张 · {:.1} MiB",
+                        self.textures.len(),
+                        self.texture_bytes as f64 / 1048576.0
+                    )),
                 ));
             }
         }
-
-        panel = panel.child(section_title(colors, "目标方块"));
-        if let Some(target) = self.target.as_ref() {
-            panel = panel.child(info_row(
-                colors,
-                "方块",
-                SharedString::from(target.block_name.clone()),
-            ));
-            panel = panel.child(info_row(
-                colors,
-                "坐标",
-                SharedString::from(format!(
-                    "{}, {}, {}",
-                    target.position[0], target.position[1], target.position[2]
-                )),
-            ));
-            panel = panel.child(info_row(
-                colors,
-                "命中面",
-                SharedString::from(format!("{:?}", target.normal)),
-            ));
-            panel = panel.child(info_row(
-                colors,
-                "区块",
-                SharedString::from(format!("{}, {}", target.chunk.x, target.chunk.z)),
-            ));
-            panel = panel.child(
-                toolbar_button(colors, "在 2D 打开区块数据", false).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| this.open_chunk_details_in_2d(cx)),
-                ),
-            );
-        } else {
-            panel = panel.child(info_row(
-                colors,
-                "方块",
-                SharedString::from("将鼠标移到已加载区块上"),
-            ));
-        }
-        panel = panel.child(section_title(colors, "3D 选区"));
-        if let Some(selection) = self.selection {
-            let size = selection.size();
-            panel = panel.child(info_row(
-                colors,
-                "范围",
-                SharedString::from(format!(
-                    "{}x{}x{} · {} 方块",
-                    size[0],
-                    size[1],
-                    size[2],
-                    selection.volume()
-                )),
-            ));
-            panel = panel.child(info_row(
-                colors,
-                "最小",
-                SharedString::from(format!(
-                    "{}, {}, {}",
-                    selection.min[0], selection.min[1], selection.min[2]
-                )),
-            ));
-            panel = panel.child(info_row(
-                colors,
-                "最大",
-                SharedString::from(format!(
-                    "{}, {}, {}",
-                    selection.max[0], selection.max[1], selection.max[2]
-                )),
-            ));
-            let mut selection_actions = div().flex().flex_wrap().gap(px(4.0));
-            selection_actions = selection_actions
-                .child(toolbar_button(colors, "填充", false).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| this.fill_selection(cx)),
-                ))
-                .child(toolbar_button(colors, "椭球填充", false).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| this.ellipsoid_fill_selection(cx)),
-                ))
-                .child(toolbar_button(colors, "清除", false).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| this.clear_selection(cx)),
-                ))
-                .child(toolbar_button(colors, "复制含高度", false).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| this.copy_selection_to_map(cx)),
-                ))
-                .child(toolbar_button(colors, "清空选区", false).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| {
-                        this.selection = None;
-                        this.update_target_scene();
-                        this.publish_selection_to_2d(cx);
-                        cx.notify();
+        let mut footer = div().flex_none().flex().flex_col().gap(px(6.));
+        if tool_area(self.tool) {
+            let enabled = self.selection.is_some()
+                && !self.edit_busy
+                && (self.tool == World3dTool::Clear || self.brush_material.is_some())
+                && (self.tool != World3dTool::Replace || self.replace_source.is_some());
+            let action = match self.tool {
+                World3dTool::Fill => "填充选区",
+                World3dTool::Ellipsoid => "填充椭球",
+                World3dTool::Replace => "替换选区",
+                _ => "清除选区",
+            };
+            let label = self
+                .selection
+                .map_or(format!("{action} · 先建立选区"), |s| {
+                    if self.extra_selections.is_empty() {
+                        format!("{action} · {} 格 · Enter", s.volume())
+                    } else {
+                        format!(
+                            "{action} · {} 框（重叠去重）",
+                            self.extra_selections.len() + 1
+                        )
+                    }
+                });
+            footer = footer.child(
+                div()
+                    .id("world3d-apply")
+                    .h(px(34.))
+                    .rounded(px(7.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(if enabled {
+                        colors.accent
+                    } else {
+                        colors.surface
+                    })
+                    .text_color(if enabled {
+                        colors.btn_primary_text
+                    } else {
+                        colors.text_muted
+                    })
+                    .child(label)
+                    .when(enabled, |e| {
+                        e.cursor_pointer().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                // A draft search never implicitly commits an edit.
+                                if this.material_picker.read(cx).is_focused(window, cx) {
+                                    this.material_picker
+                                        .update(cx, |picker, cx| picker.cancel(window, cx));
+                                    return;
+                                }
+                                this.focus.focus(window, cx);
+                                this.commit_tool(cx);
+                            }),
+                        )
                     }),
-                ));
-            panel = panel.child(selection_actions);
-        } else {
-            panel = panel.child(info_row(
-                colors,
-                "提示",
-                SharedString::from("选择工具下左键拖动建立选区"),
-            ));
+            );
         }
 
-        panel = panel.child(section_title(colors, "地图剪贴板"));
-        panel = panel.child(info_row(
-            colors,
-            "区块",
-            SharedString::from(format!("{} 个已复制", self.chunk_clipboard_count)),
-        ));
-        panel = panel.child(
-            div()
-                .text_size(px(10.0))
-                .text_color(colors.text_muted)
-                .child("3D 选区按 X/Y/Z 复制；完整区块仍按 2D 整列复制"),
-        );
-        panel = panel.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(4.0))
-                .child(toolbar_button(colors, "复制 3D 选区", false).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| this.copy_selection_to_map(cx)),
-                ))
-                .child(toolbar_button(colors, "复制完整区块", false).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| this.copy_chunks_to_map(cx)),
-                ))
-                .child(toolbar_button(colors, "粘贴预览", false).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| this.start_chunk_paste(cx)),
-                )),
-        );
-
-        panel = panel.child(section_title(colors, "画笔方块"));
-        let mut brushes = div().flex().flex_wrap().gap(px(4.0));
-        for (index, brush) in WORLD3D_BRUSHES.iter().enumerate() {
-            let active = self.brush_index == index;
-            brushes = brushes.child(
-                crate::ui::components::choice::chip(colors, brush.label, active)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _event, _window, cx| {
-                            this.brush_index = index;
-                            cx.notify();
-                        }),
+        let has_preview = self
+            .import_preview
+            .as_ref()
+            .is_some_and(|preview| preview.target_anchor.dimension == self.dimension);
+        if has_preview {
+            let can_confirm = self
+                .import_preview
+                .as_ref()
+                .is_some_and(|preview| !preview.is_writing)
+                && self
+                    .owner
+                    .as_ref()
+                    .and_then(|o| o.upgrade())
+                    .is_some_and(|o| {
+                        !o.read(cx).map_write_busy()
+                            && o.read(cx).converter_target_selected() != Some(false)
+                    });
+            let can_cancel = self
+                .import_preview
+                .as_ref()
+                .is_some_and(|preview| !preview.is_writing);
+            footer = footer.child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(
+                        inspector_action(colors, "确认写入 · Enter", true, can_confirm).when(
+                            can_confirm,
+                            |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.request_import_action(World3dImportAction::Confirm, cx)
+                                }))
+                            },
+                        ),
+                    )
+                    .child(
+                        inspector_action(colors, "取消预览", false, can_cancel).when(
+                            can_cancel,
+                            |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.request_import_action(World3dImportAction::Cancel, cx)
+                                }))
+                            },
+                        ),
                     ),
             );
         }
-        panel = panel.child(brushes);
-        panel = panel.child(
-            div()
-                .text_size(px(10.0))
-                .text_color(colors.text_muted)
-                .child(format!(
-                    "写入经 2D 文档事务与历史：{}",
-                    if self.edit_busy {
-                        "进行中"
-                    } else {
-                        "空闲"
-                    }
-                )),
-        );
-
-        panel = panel.child(self.render_rendering_controls(colors, cx));
-        panel = panel.child(section_title(colors, "流式加载"));
-        panel = panel.child(info_row(
-            colors,
-            "区块",
-            SharedString::from(format!(
-                "{} 已加载 · {} 缺失 · 半径 {}",
-                self.worker_status.loaded_chunks,
-                self.worker_status.missing_chunks,
-                self.worker_status.radius
-            )),
-        ));
-        let displayed_radius = self.pending_view_radius.unwrap_or(self.view_radius);
-        let width = displayed_radius * 2 + 1;
-        panel = panel.child(info_row(
-            colors,
-            "目标范围",
-            SharedString::from(format!(
-                "圆形 {} 列 · {} 方块宽",
-                super::chunk_range::column_count(displayed_radius),
-                width * 16
-            )),
-        ));
-        panel = panel.child(info_row(
-            colors,
-            "渲染距离",
-            SharedString::from(format!("{} Chunks", displayed_radius)),
-        ));
-        panel = panel.child(info_row(
-            colors,
-            "面数上限",
-            SharedString::from(format!(
-                "{} 面 · {} 三角形",
-                self.worker_status.face_count,
-                self.worker_status.face_count.saturating_mul(2)
-            )),
-        ));
-        panel = panel.child(info_row(
-            colors,
-            "贴图",
-            SharedString::from(format!(
-                "{} 张 · {:.1} MiB",
-                self.textures.len(),
-                self.texture_bytes as f64 / 1048576.0
-            )),
-        ));
-        let changed_view = cx.entity().downgrade();
-        let committed_view = changed_view.clone();
-        panel = panel.child(
-            Slider::new(
-                "world3d-view-radius",
-                colors,
-                1.0,
-                WORLD3D_MAX_VIEW_RADIUS as f32,
-                displayed_radius as f32,
-                move |value, app| {
-                    let next = value.round().clamp(1.0, WORLD3D_MAX_VIEW_RADIUS as f32) as i32;
-                    let _ = changed_view.update(app, |this, cx| {
-                        this.pending_view_radius = Some(next);
-                        cx.notify();
-                    });
-                },
-            )
-            .width(px(270.0))
-            .on_commit(move |value, app| {
-                let next = value.round().clamp(1.0, WORLD3D_MAX_VIEW_RADIUS as f32) as i32;
-                let _ = committed_view.update(app, |this, cx| {
-                    this.set_view_radius(next, cx);
-                });
-            }),
-        );
-        panel = panel.child(
-            div()
-                .flex()
-                .gap(px(4.0))
-                .child(toolbar_button(colors, "视距 -", false).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| {
-                        this.set_view_radius(this.view_radius - 1, cx);
-                    }),
-                ))
-                .child(toolbar_button(colors, "视距 +", false).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, _window, cx| {
-                        this.set_view_radius(this.view_radius + 1, cx);
-                    }),
-                )),
-        );
-        panel
+        div()
+            .id("world3d-right-panel")
+            .w(px(width))
+            .h_full()
+            .flex_none()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .bg(colors.paper)
+            .text_size(px(12.))
+            .text_color(colors.text_primary)
+            .child(header)
+            .child(panel)
+            .when(tool_area(self.tool) || has_preview, |el| {
+                el.child(
+                    footer
+                        .px(px(10.))
+                        .py(px(8.))
+                        .border_t_1()
+                        .border_color(colors.border),
+                )
+            })
+            .into_any_element()
     }
 
     fn render_hud(&self, colors: &ThemeColors) -> Div {
-        if !self.hud_visible {
-            return div();
-        }
-        let mut hud = div()
-            .absolute()
-            .top(px(10.0))
-            .left(px(10.0))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .px(px(12.))
-            .py(px(10.))
-            .rounded(px(12.))
-            .bg(Hsla { a: 0.92, ..colors.paper })
-            .shadow_sm()
-            .text_size(px(11.))
-            .text_color(colors.text_primary)
-            .child(format!(
-                "{} · {}",
-                self.world_name,
-                dimension_label(self.dimension)
-            ))
-            .child(format!(
-                "XYZ {:.1} / {:.1} / {:.1}",
-                self.camera.position[0], self.camera.position[1], self.camera.position[2]
-            ))
-            .child(format!(
-                "Chunk {} {} · yaw {:.0}° pitch {:.0}°",
-                (self.camera.position[0] / 16.0).floor() as i32,
-                (self.camera.position[2] / 16.0).floor() as i32,
-                self.camera.yaw.to_degrees(),
-                self.camera.pitch.to_degrees()
-            ));
-        if let Some(target) = self.target.as_ref() {
-            hud = hud.child(format!(
-                "目标 {} · {},{},{}",
-                target.block_name, target.position[0], target.position[1], target.position[2]
-            ));
-        }
+        if !self.hud_visible { return div(); }
+        let title = if self.tool == World3dTool::Select {
+            if self.selection_transform == gizmo::SelectionTransform::Translate { "平移选区".into() }
+            else if self.select_single { "选择单块".into() }
+            else if self.selection_transform == gizmo::SelectionTransform::ResizeMin { "调整下界".into() }
+            else { "框选范围".into() }
+        } else { self.tool.label() };
+        let mut hud = div().absolute().top(px(10.)).left(px(10.))
+            .max_w(px(280.)).flex().flex_col().gap(px(3.)).px(px(10.)).py(px(7.))
+            .rounded(px(8.)).bg(Hsla { a: 0.92, ..colors.paper })
+            .text_size(px(11.)).text_color(colors.text_primary)
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title));
         if let Some(selection) = self.selection {
             let size = selection.size();
-            hud = hud.child(format!(
-                "选区 {}x{}x{} · {} 方块",
-                size[0],
-                size[1],
-                size[2],
-                selection.volume()
-            ));
+            hud = hud.child(format!("{} × {} × {} · {} 方块", size[0], size[1], size[2], selection.volume()));
         }
-        hud.child(format!(
-            "UI 刷新 {:.0} 次/秒 · {:.1} ms · {} 区块 · 缓存 {:.1} MiB",
-            self.frame.fps.round(),
-            self.frame.last_frame_ms,
-            self.worker_status.loaded_chunks,
-            self.worker_status.cache_bytes as f64 / 1048576.0
-        ))
+        if let Some(target) = self.target.as_ref() {
+            hud = hud.child(div().truncate().text_color(colors.text_secondary)
+                .child(format!("{} · {}, {}, {}", target.block_name, target.position[0], target.position[1], target.position[2])));
+        }
+        if self.gizmo().is_some() {
+            hud = hud.child(div().flex().items_center().gap(px(8.))
+                .child(div().text_color(rgb(0xe94f48)).child("X"))
+                .child(div().text_color(rgb(0x249d50)).child("Y"))
+                .child(div().text_color(rgb(0x478aff)).child("Z"))
+                .child(div().text_color(colors.text_muted).child("世界轴 · 穿透轮廓")));
+        }
+        hud
     }
 
     fn sample_gpu_diagnostics(&mut self, now: Instant, window: &Window) {
@@ -3649,34 +4986,18 @@ impl World3dEditorView {
                     .child("正在准备世界网格..."),
             );
         }
-        if (self.target.is_some() || self.selection.is_some())
-            && let Some(scene_view) = self.target_scene_view.as_ref()
-        {
-            let camera = self.camera.gpu_camera(self.render_origin);
-            let navigation = self.navigation.clone();
-            let render_origin = self.render_origin;
+        // The interaction geometry is an explicit x-ray overlay: all twelve
+        // edges and world-axis handles are intentionally visible through terrain.
+        if let Some(scene_view) = self.target_scene_view.as_ref() {
             viewport = viewport.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(gpui_3d::scene_view::element(Arc::new(
-                        scene_view
-                            .with_camera(camera)
-                            .with_camera_sampler(move |now| navigation.sample_camera(now, render_origin)),
-                    ))),
+                div().absolute().inset_0()
+                    .child(gpui_3d::scene_view::element(scene_view.clone())),
             );
         }
         viewport
-            .child(self.render_axis_gizmo())
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(crosshair()),
-            )
+            .when(self.tool == World3dTool::Navigate && self.look_drag.is_some(), |view| {
+                view.child(div().absolute().inset_0().flex().items_center().justify_center().child(crosshair()))
+            })
             .child(self.render_hud(colors))
             .child(self.render_debug_hud())
             .child(
@@ -3684,6 +5005,8 @@ impl World3dEditorView {
                     .absolute()
                     .bottom(px(8.0))
                     .right(px(10.0))
+                    .left(px(10.0))
+                    .flex().justify_center()
                     .px(px(10.))
                     .py(px(6.))
                     .rounded(px(9.))
@@ -3742,47 +5065,115 @@ impl World3dEditorView {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.to_ascii_lowercase();
-        if key == "f3" {
-            self.hud_debug = !self.hud_debug;
+        let modifiers = event.keystroke.modifiers;
+        let mut tab_modifiers=modifiers;
+        tab_modifiers.shift=false;
+        // This editor is an independent window, not a child of AppChromeView.
+        // Native tab stops must be advanced here. The material search owns
+        // its own Tab completion and receives the event before this bubble.
+        if key=="tab" && !tab_modifiers.modified() && !self.material_picker.read(cx).is_focused(window,cx){
+            self.navigation.clear_keys();
+            self.cancel_gestures(cx);
+            if modifiers.shift{window.focus_prev(cx);}else{window.focus_next(cx);}
+            cx.stop_propagation();
+            return;
+        }
+        if !self.focus.is_focused(window) { return; }
+        use gizmo::SelectionTransform::{Resize, Translate};
+        // Do not repeat writes, mode toggles or history operations while a
+        // key is held down. Movement keys intentionally remain repeat-safe.
+        if modifiers.secondary() {
+            if !event.is_held && self.axis_drag.is_none() && self.selection_drag.is_none() && self.look_drag.is_none() && self.brush_stroke.is_none() {
+                match key.as_str() {
+                    "c" => self.copy_selection_to_map(cx),
+                    "v" => self.start_chunk_paste(cx),
+                    "z" => self.change_history(modifiers.shift, cx),
+                    "y" => self.change_history(true, cx),
+                    _ => return,
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if key == "escape" && !event.is_held {
+            if self.map_import_pick_armed(cx) {
+                self.import_pick_target=false;
+                if let Some(owner)=self.owner.clone(){
+                    cx.defer(move|cx|{let _=owner.update(cx,|main,cx|main.cancel_map_frame_center_pick(cx));});
+                }
+                self.status="已取消导入定位".into();cx.notify();cx.stop_propagation();return;
+            }
+            let cancelled_gesture = self.cancel_gestures(cx);
+            self.navigation.clear_keys();
+            if !cancelled_gesture {
+                if self.tool == World3dTool::Import && self.import_preview.is_some() {
+                    self.request_import_action(World3dImportAction::Cancel, cx);
+                } else if self.selection.is_some() {
+                    self.deselect(cx);
+                } else {
+                    self.set_tool(World3dTool::Navigate, false, Resize, cx);
+                }
+            }
             cx.notify();
             cx.stop_propagation();
             return;
         }
-        if key == "f1" {
-            self.hud_visible = !self.hud_visible;
-            cx.notify();
-            cx.stop_propagation();
-            return;
-        }
-        if key == "enter" && self.tool == World3dTool::Import && self.import_preview.is_some() {
-            self.finish_axis_drag(cx);
-            self.request_import_action(World3dImportAction::Confirm, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if key == "escape" {
-            if self.cancel_axis_drag(cx) {
+        if !event.is_held && !modifiers.alt && self.axis_drag.is_none() && self.selection_drag.is_none() && self.look_drag.is_none() && self.brush_stroke.is_none() {
+            if matches!(key.as_str(),"m"|"q") && self.material_shortcut(&key,window,cx) {
+                cx.stop_propagation();return;
+            }
+            if tool_area(self.tool) && matches!(key.as_str(),"r"|"g") {
+                self.selection_transform=if key=="g"{Translate}else if modifiers.shift{gizmo::SelectionTransform::ResizeMin}else{Resize};
+                self.update_target_scene();cx.notify();cx.stop_propagation();return;
+            }
+            let tool = match key.as_str() {
+                "1" => Some((World3dTool::Navigate, false, Resize)),
+                "r" if modifiers.shift => Some((World3dTool::Select, false, gizmo::SelectionTransform::ResizeMin)),
+                "2" | "r" => Some((World3dTool::Select, false, Resize)),
+                "3" => Some((World3dTool::Select, true, Resize)),
+                "g" => Some((World3dTool::Select, false, Translate)),
+                "4" => Some((World3dTool::Place, false, Resize)),
+                "b" => Some((World3dTool::Brush, false, Resize)),
+                "5" => Some((World3dTool::Fill, false, Resize)),
+                "6" => Some((World3dTool::Ellipsoid, false, Resize)),
+                "7" => Some((World3dTool::Replace, false, Resize)),
+                "8" => Some((World3dTool::Clear, false, Resize)),
+                "9" if self.import_preview.is_some() => Some((World3dTool::Import, false, Resize)),
+                _ => None,
+            };
+            if let Some((tool, single, transform)) = tool {
+                self.set_tool(tool, single, transform, cx);
                 cx.stop_propagation();
                 return;
             }
-            self.look_drag = None;
-            if let Some(drag) = self.selection_drag.take() {
-                self.selection = drag.previous;
-                self.update_target_scene();
+            let handled = match key.as_str() {
+                "f3" => { self.hud_debug = !self.hud_debug; true }
+                "f1" => { self.hud_visible = !self.hud_visible; true }
+                "f" => { self.frame_selection(cx); true }
+                "enter" => self.commit_tool(cx),
+                "p" => {
+                    self.camera = self.navigation.update_camera(|camera| camera.toggle_projection());
+                    self.publish_camera_snapshot(cx);
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                cx.notify();
+                cx.stop_propagation();
+                return;
             }
-            self.navigation.clear_keys();
-            if self.tool == World3dTool::Import && self.import_preview.is_some() {
-                self.request_import_action(World3dImportAction::Cancel, cx);
-            }
-            cx.notify();
-            cx.stop_propagation();
-            return;
         }
         if self.focus.is_focused(window)
             && self.axis_drag.is_none()
+            && self.selection_drag.is_none()
+            && self.brush_stroke.is_none()
+            && !event.keystroke.modifiers.secondary()
+            && !event.keystroke.modifiers.alt
             && matches!(key.as_str(), "w" | "a" | "s" | "d" | "space")
             && self.navigation.set_key(&key, true)
         {
+            cx.notify();
             cx.stop_propagation();
         }
     }
@@ -3790,6 +5181,8 @@ impl World3dEditorView {
     fn handle_key_up(&mut self, event: &KeyUpEvent, cx: &mut Context<Self>) {
         let key = event.keystroke.key.to_ascii_lowercase();
         if self.navigation.set_key(&key, false) {
+            self.target_pick_dirty = true;
+            cx.notify();
             cx.stop_propagation();
         }
     }
@@ -3800,28 +5193,192 @@ impl World3dEditorView {
         window: &Window,
         _cx: &mut Context<Self>,
     ) {
-        if self.axis_drag.is_some() {
+        if self.axis_drag.is_some() || self.selection_drag.is_some() || self.brush_stroke.is_some() {
             return;
         }
         if !self.focus.is_focused(window) {
             return;
         }
-        if event.modifiers.shift {
+        if event.modifiers.shift && !event.modifiers.secondary() && !event.modifiers.alt
+            && (!tool_area(self.tool) || self.look_drag.is_some()) && (self.tool != World3dTool::Select || self.look_drag.is_some()) {
             self.navigation.set_key("shift", true);
         } else {
             self.navigation.set_key("shift", false);
         }
     }
 
-    fn stop_navigation(&mut self, cx: &mut Context<Self>) {
-        self.cancel_axis_drag(cx);
-        self.navigation.clear_keys();
-        self.look_drag = None;
-        if self.selection_drag.take().is_some() {
-            self.publish_selection_to_2d(cx);
+    fn cancel_gestures(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut cancelled = std::mem::take(&mut self.inspector_resizing);
+        cancelled |= self.cancel_axis_drag(cx);
+        if self.look_drag.take().is_some() {
+            cancelled = true;
         }
+        if let Some(drag) = self.selection_drag.take() {
+            self.selection = drag.previous;
+            self.selection_anchor=drag.previous_anchor;
+            self.extra_selections=drag.previous_regions;
+            self.update_target_scene();
+            self.status = "已撤回未完成的选择".into();
+            self.status_kind = StatusKind::Info;
+            cancelled = true;
+        }
+        if self.brush_stroke.take().is_some() {
+            self.update_target_scene();
+            self.status = "已取消笔画，世界未修改".into();
+            self.status_kind = StatusKind::Info;
+            cancelled = true;
+        }
+        if cancelled { cx.notify(); }
+        cancelled
+    }
+
+    fn stop_navigation(&mut self, cx: &mut Context<Self>) {
+        self.cancel_gestures(cx);
+        self.navigation.clear_keys();
+        self.pointer_position = None;
+        self.target = None;
+        self.update_target_scene();
         cx.notify();
     }
+
+    fn pointer_moved(&mut self, event: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) -> bool {
+        if self.inspector_resizing {
+            if event.pressed_button==Some(MouseButton::Left) {
+                let total=window.viewport_size().width/px(1.);
+                let next=inspector_width(total,if self.left_rail_open{LEFT_RAIL_WIDTH}else{0.},Some(total-event.position.x/px(1.)));
+                if (next-self.inspector_width(window)).abs()>=1. {
+                    self.inspector_preferred_width=Some(next);
+                    cx.notify();
+                }
+            }else{self.inspector_resizing=false;cx.notify();}
+            return true;
+        }
+        if self.brush_stroke.is_some() {
+            if event.pressed_button == Some(MouseButton::Left) {
+                self.drag_brush_to(event.position, window, cx);
+            } else {
+                self.cancel_gestures(cx);
+            }
+            return true;
+        }
+        if self.axis_drag.is_some() {
+            if event.pressed_button == Some(MouseButton::Left) {
+                self.drag_axis_to(event.position, window, cx);
+            } else {
+                self.cancel_axis_drag(cx);
+            }
+            return true;
+        }
+        if self.selection_drag.is_some() {
+            if event.pressed_button == Some(MouseButton::Left) {
+                self.drag_selection_to(event.position, window, cx);
+                cx.notify();
+            } else {
+                self.cancel_gestures(cx);
+            }
+            return true;
+        }
+        if let Some(drag) = self.look_drag {
+            if event.pressed_button != Some(MouseButton::Right) {
+                self.look_drag = None;
+                cx.notify();
+                return true;
+            }
+            let dx = (event.position.x - drag.last.x) / px(1.);
+            let dy = (event.position.y - drag.last.y) / px(1.);
+            if dx.abs() + dy.abs() > 0. {
+                self.camera = self.navigation.update_camera(|camera| camera.rotate_look(dx * 0.0035, dy * 0.0035));
+                self.navigation_ui_dirty = true;
+                self.look_drag = Some(LookDrag { last: event.position });
+            }
+            return true;
+        }
+        let (left, top, width, height) = self.stage_rect(window);
+        let x = event.position.x / px(1.);
+        let y = event.position.y / px(1.);
+        if x < left || y < top || x >= left + width || y >= top + height {
+            self.pointer_position = None;
+            self.pointer_pick_dirty = false;
+            if self.target.take().is_some() {
+                self.update_target_scene();
+                cx.notify();
+            }
+        }
+        false
+    }
+
+    fn viewport_scroll(&mut self,event:&ScrollWheelEvent,window:&Window,cx:&mut Context<Self>){
+        // A paint stroke still cannot drag over a moving world. Range and
+        // constrained axis gestures can zoom while preserving their ownership.
+        if self.brush_stroke.is_some(){return;}
+        let steps=(event.delta.pixel_delta(px(48.)).y/px(48.)).clamp(-6.,6.);
+        if steps.abs()<0.001{return;}
+        let mut camera=self.navigation.presented_camera();
+        let (left,top,width,height)=self.stage_rect(window);
+        let nx=((event.position.x/px(1.)-left)/width*2.-1.).clamp(-1.,1.);
+        let ny=(1.-(event.position.y/px(1.)-top)/height*2.).clamp(-1.,1.);
+        let aspect=width/height;
+        if event.modifiers.shift && self.selection_drag.is_none() && self.axis_drag.is_none() {
+            // Shift+wheel is movement speed; the ordinary wheel is scene zoom.
+            camera.add_speed(1.15_f32.powf(steps));
+        } else if event.modifiers.alt && self.selection_drag.is_none() && self.axis_drag.is_none() {
+            camera.add_fov(-steps*2_f32.to_radians());
+        } else {
+            let (origin,ray)=camera.ray(nx,ny,aspect);
+            let target=self.raycast_world(origin,ray).map(|target|target.position.map(|v|f64::from(v)+0.5))
+                .or_else(||self.selection.map(|s|std::array::from_fn(|i|(f64::from(s.min[i])+f64::from(s.max[i])+1.)*0.5)));
+            let distance=target.map(|p|p.into_iter().zip(origin).zip(ray).map(|((p,o),r)|(p-o)*r).sum::<f64>())
+                .filter(|depth|*depth>0.)
+                .unwrap_or_else(||f64::from(camera.speed).max(16.)).clamp(1.,4096.);
+            camera.zoom_at_pointer(nx,ny,aspect,steps,distance);
+        }
+        // Rebase the captured axis against the new camera before committing it.
+        // If the geometry is degenerate from the new angle, reject this zoom.
+        if !self.rebase_axis_camera(camera,event.position,window){return;}
+        self.camera=camera;
+        self.navigation.set_camera(camera);
+        if let Some(drag)=self.selection_drag.as_mut(){
+            // Zoom alone keeps the exact preview. The next real pointer move
+            // extends toward the newly visible world, even after zooming out.
+            drag.last_pointer=event.position;
+            if !drag.moved{drag.start_pointer=event.position;}
+        }
+        self.request_view_update(false,cx);
+        self.publish_camera_snapshot(cx);
+        if self.target.take().is_some(){self.update_target_scene();}
+        self.target_pick_dirty=true;
+        cx.notify();cx.stop_propagation();
+    }
+
+    fn pointer_released(&mut self, event: &MouseUpEvent, window: &Window, cx: &mut Context<Self>) -> bool {
+        if event.button==MouseButton::Left && self.inspector_resizing {
+            self.inspector_resizing=false;cx.notify();return true;
+        }
+        if event.button == MouseButton::Left && self.brush_stroke.is_some() {
+            self.drag_brush_to(event.position, window, cx);
+            self.finish_brush(cx);
+            return true;
+        }
+        if event.button == MouseButton::Left && self.axis_drag.is_some() {
+            self.drag_axis_to(event.position, window, cx);
+            self.finish_axis_drag(cx);
+            return true;
+        }
+        if event.button == MouseButton::Left && self.selection_drag.is_some() {
+            self.drag_selection_to(event.position, window, cx);
+            if self.selection_drag.take().is_some() {
+                self.publish_selection_to_2d(cx);
+            }
+            cx.notify();
+            return true;
+        }
+        if event.button == MouseButton::Right && self.look_drag.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
 }
 
 impl Render for World3dEditorView {
@@ -3831,9 +5388,22 @@ impl Render for World3dEditorView {
         self.frame.record(now);
         self.sample_gpu_diagnostics(now, window);
         self.update_stage_size(window);
+        if let Some(selection)=self.selection {
+            let camera=self.navigation.presented_camera();
+            let width=selection_edge_width(&camera,selection,self.stage_size.1);
+            if (width-self.selection_outline_width).abs() > self.selection_outline_width.max(0.02)*0.22
+                || self.extra_selections.iter().zip(&self.other_outline_widths).any(|(region,last)| (selection_edge_width(&camera,*region,self.stage_size.1)-*last).abs()>last.max(0.02)*0.22) {
+                self.update_target_scene();
+            }
+        }
+        let moving = self.navigation.is_moving() || self.look_drag.is_some();
+        if moving && self.target.take().is_some() {
+            self.update_target_scene();
+            self.target_pick_dirty = true;
+        }
         let pick_camera = self.camera_snapshot();
         let pick_pending = self.target_pick_dirty || self.last_pick_camera != Some(pick_camera);
-        if pick_pending {
+        if pick_pending && !moving && self.axis_drag.is_none() && self.selection_drag.is_none() && self.brush_stroke.is_none() {
             if is_pick_due(self.last_pick_at, now) {
                 self.last_pick_at = Some(now);
                 self.target_pick_dirty = false;
@@ -3856,6 +5426,25 @@ impl Render for World3dEditorView {
         self.publish_camera_snapshot(cx);
         let colors = theme_colors(now, cx);
         let viewport = self.render_viewport(&colors);
+        let input = cx.entity().downgrade();
+        let viewport = viewport.child(canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let moves = input.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && moves.update(cx, |this, cx| this.pointer_moved(event, window, cx)).unwrap_or(false) {
+                        cx.stop_propagation();
+                    }
+                });
+                let releases = input.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && releases.update(cx, |this, cx| this.pointer_released(event, window, cx)).unwrap_or(false) {
+                        cx.stop_propagation();
+                    }
+                });
+            },
+        ).absolute().inset_0());
+
         div()
             .size_full()
             .flex()
@@ -3880,11 +5469,7 @@ impl Render for World3dEditorView {
                     .flex_1()
                     .min_h(px(0.0))
                     .flex()
-                    .child(if self.left_rail_open {
-                        self.render_left_rail(&colors, cx)
-                    } else {
-                        div()
-                    })
+                    .when(self.left_rail_open, |el| el.child(self.render_left_rail(&colors, cx)))
                     .child(
                         div()
                             .flex_1()
@@ -3894,126 +5479,44 @@ impl Render for World3dEditorView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                    this.primary_click(event.position, window, cx);
+                                    this.primary_click(event.position, event.modifiers, window, cx);
                                     cx.stop_propagation();
                                 }),
                             )
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                    if this.axis_drag.is_some() || this.selection_drag.is_some() {
+                                    if this.axis_drag.is_some() || this.selection_drag.is_some() || this.brush_stroke.is_some() {
                                         return;
                                     }
                                     this.focus.focus(window, cx);
                                     this.look_drag = Some(LookDrag {
                                         last: event.position,
                                     });
+                                    this.pointer_position = None;
+                                    this.target = None;
+                                    this.update_target_scene();
+                                    cx.notify();
                                     cx.stop_propagation();
                                 }),
                             )
                             .on_mouse_move(cx.listener(
-                                |this, event: &MouseMoveEvent, window, cx| {
-                                    this.pointer_position = Some(event.position);
-                                    if this.axis_drag.is_some() {
-                                        if event.pressed_button == Some(MouseButton::Left) {
-                                            this.drag_axis_to(event.position, cx);
-                                        } else {
-                                            this.finish_axis_drag(cx);
-                                        }
-                                        return;
-                                    }
+                                |this, event: &MouseMoveEvent, _window, _cx| {
                                     if event.pressed_button.is_none() {
-                                        this.look_drag = None;
-                                        if this.selection_drag.take().is_some() {
-                                            this.publish_selection_to_2d(cx);
-                                        }
-                                    }
-                                    if let Some(drag) = this.look_drag {
-                                        let dx = (event.position.x - drag.last.x) / px(1.0);
-                                        let dy = (event.position.y - drag.last.y) / px(1.0);
-                                        if dx.abs() + dy.abs() > 0.0 {
-                                            this.camera = this.navigation.update_camera(|camera| {
-                                                camera.rotate_look(dx * 0.0035, dy * 0.0035);
-                                            });
-                                            this.navigation_ui_dirty = true;
-                                            this.look_drag = Some(LookDrag {
-                                                last: event.position,
-                                            });
-                                        }
-                                    }
-                                    if this.selection_drag.is_some() {
-                                        this.drag_selection_to(event.position, window);
-                                        cx.notify();
-                                    } else if event.pressed_button.is_none() {
                                         this.pointer_position = Some(event.position);
                                         this.target_pick_dirty = true;
                                         this.pointer_pick_dirty = true;
                                     }
                                 },
                             ))
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|this, _event, _window, cx| {
-                                    this.finish_axis_drag(cx);
-                                    let had_selection_drag = this.selection_drag.is_some();
-                                    this.selection_drag = None;
-                                    if had_selection_drag {
-                                        this.publish_selection_to_2d(cx);
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .on_mouse_up(
-                                MouseButton::Right,
-                                cx.listener(|this, _event, _window, _cx| {
-                                    this.look_drag = None;
-                                }),
-                            )
-                            .on_mouse_up_out(
-                                MouseButton::Left,
-                                cx.listener(|this, _event, _window, cx| {
-                                    this.finish_axis_drag(cx);
-                                    if this.selection_drag.take().is_some() {
-                                        this.publish_selection_to_2d(cx);
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .on_mouse_up_out(
-                                MouseButton::Right,
-                                cx.listener(|this, _event, _window, cx| {
-                                    this.look_drag = None;
-                                    cx.notify();
-                                }),
-                            )
-                            .on_scroll_wheel(cx.listener(
-                                |this, event: &ScrollWheelEvent, _window, cx| {
-                                    if this.axis_drag.is_some() {
-                                        return;
-                                    }
-                                    let delta = event.delta.pixel_delta(px(48.0));
-                                    this.camera = this.navigation.update_camera(|camera| {
-                                        if event.modifiers.alt {
-                                            let direction =
-                                                if delta.y > px(0.0) { 1.0 } else { -1.0 };
-                                            camera.add_fov(direction * 2.0_f32.to_radians());
-                                        } else if event.modifiers.shift {
-                                            let factor = if delta.y > px(0.0) { 1.1 } else { 0.9 };
-                                            camera.add_ortho_height(factor);
-                                        } else {
-                                            let factor =
-                                                if delta.y > px(0.0) { 1.15 } else { 0.87 };
-                                            camera.add_speed(factor);
-                                        }
-                                    });
-                                    this.publish_camera_snapshot(cx);
-                                    cx.notify();
-                                },
-                            ))
+                            .on_scroll_wheel(cx.listener(|this,event:&ScrollWheelEvent,window,cx|this.viewport_scroll(event,window,cx)))
                             .child(viewport),
                     )
                     .when(self.right_panel_open, |this| {
-                        this.child(self.render_right_panel(&colors, cx))
+                        let width=self.inspector_width(window);
+                        this.child(self.render_inspector_splitter(&colors,cx))
+                            .child(if self.import_tools_open {self.render_import_tools(&colors,width,cx)}
+                                else {self.render_right_panel(&colors,width,cx)})
                     }),
             )
             .child(self.render_status_bar(&colors))
@@ -4103,6 +5606,8 @@ mod texture_retention_tests {
             job_id: 0,
             kind,
             outcome,
+            completed_main_pass_ns: None,
+            dirty_to_submit_us: None,
             started_at_us: completed_at_us,
             completed_at_us,
             queue_wait_us: Some(0),
@@ -4314,6 +5819,86 @@ mod texture_retention_tests {
     }
 }
 
+fn inspector_tab(colors: &ThemeColors, label: &'static str, active: bool) -> Stateful<Div> {
+    div()
+        .id(label)
+        .tab_index(0)
+        .focus_visible(|s| s.underline())
+        .h(px(30.))
+        .flex_1()
+        .min_w(px(0.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .px(px(3.))
+        .cursor_pointer()
+        .text_size(px(12.))
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            colors.accent_text
+        } else {
+            colors.text_secondary
+        })
+        .bg(if active {
+            colors.accent_wash
+        } else {
+            colors.paper
+        })
+        .when(!active, |el| el.hover(|h| h.bg(colors.surface_hover)))
+        .child(div().truncate().child(SharedString::from(label)))
+}
+fn inspector_action(
+    colors: &ThemeColors,
+    label: &'static str,
+    primary: bool,
+    enabled: bool,
+) -> Stateful<Div> {
+    div()
+        .id(label)
+        .h(px(34.))
+        .min_h(px(34.))
+        .flex_1()
+        .min_w(px(0.))
+        .rounded(px(7.))
+        .px(px(7.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(12.))
+        .bg(if primary && enabled {
+            colors.accent
+        } else {
+            colors.surface
+        })
+        .text_color(if primary && enabled {
+            colors.btn_primary_text
+        } else if enabled {
+            colors.text_primary
+        } else {
+            colors.text_muted
+        })
+        .when(enabled, |el| {
+            el.tab_index(0)
+                .focus_visible(|s| s.underline())
+                .cursor_pointer()
+                .hover(|style| {
+                    style.bg(if primary {
+                        colors.accent_hover
+                    } else {
+                        colors.surface_hover
+                    })
+                })
+        })
+        .when(!enabled, |el| el.opacity(0.65))
+        .child(div().truncate().child(SharedString::from(label)))
+}
+
 fn toolbar_button(colors: &ThemeColors, label: &str, active: bool) -> Div {
     div()
         .h(px(30.))
@@ -4391,20 +5976,42 @@ fn crosshair() -> Div {
         )
 }
 
+/// Logical-screen hysteresis with a minimum device-pixel distance.
+fn pointer_motion_reached(start:Point<Pixels>,current:Point<Pixels>,scale:f32)->bool{
+    let dx=(current.x-start.x)/px(1.);
+    let dy=(current.y-start.y)/px(1.);
+    dx.hypot(dy)>=(4./scale.max(0.5)).max(3.)
+}
+
+#[cfg(test)]
+#[::std::prelude::v1::test]
+fn selection_drag_ignores_click_jitter_at_fractional_dpi(){
+    let start=point(px(100.),px(50.));
+    for scale in [1.,1.25,2.]{
+        assert!(!pointer_motion_reached(start,point(px(101.),px(51.)),scale));
+        assert!(pointer_motion_reached(start,point(px(105.),px(50.)),scale));
+    }
+}
+
+fn tool_area(tool:World3dTool)->bool {matches!(tool,World3dTool::Fill|World3dTool::Ellipsoid|World3dTool::Replace|World3dTool::Clear)}
+
 fn status_hint(tool: World3dTool) -> SharedString {
     match tool {
         World3dTool::Navigate => {
             SharedString::from("WASD 移动 · Space/Shift 上下 · 右键旋转视角 · 滚轮调速")
         }
         World3dTool::Select => {
-            SharedString::from("左键拖动建立选区 · 拖动 X/Y/Z 箭头拉伸边界 · Esc 撤回拖拽")
+            SharedString::from("滚轮缩放 · Shift+点击延伸 · R/G 调整 · Esc 取消")
         }
         World3dTool::Import => {
             SharedString::from("点击地形定位 · 拖动 X/Y/Z 箭头调整 · Enter 确认 · Esc 取消")
         }
         World3dTool::Place => SharedString::from("左键在目标面放置画笔方块"),
-        World3dTool::Fill => SharedString::from("左键填充选区 · 无选区时填充目标方块"),
-        World3dTool::Clear => SharedString::from("左键清空选区为空气"),
+        World3dTool::Brush => SharedString::from("左键拖拽涂刷目标方块 · 松开一次写入 · Esc 取消"),
+        World3dTool::Fill => SharedString::from("拖动 / Shift+点击延伸 · Enter 填充"),
+        World3dTool::Ellipsoid => SharedString::from("拖动 / Shift+点击延伸 · Enter 填充椭球"),
+        World3dTool::Replace => SharedString::from("点击源方块 · Shift+拖动范围 · Enter 替换"),
+        World3dTool::Clear => SharedString::from("拖动 / Shift+点击延伸 · Enter 清除"),
     }
 }
 
@@ -4427,26 +6034,40 @@ fn selection_material(alpha_mode: AlphaMode) -> Arc<Material> {
     material.shading_model = ShadingModel::Unlit;
     material.alpha_mode = alpha_mode;
     material.double_sided = true;
-    material.base_color = [0.22, 0.62, 1.0, 0.24];
+    material.base_color = [0.08, 0.42, 0.95, 0.78];
     Arc::new(material)
 }
 
-fn selection_outline_mesh(selection: World3dSelection) -> Option<Mesh> {
-    let size = [
-        (selection.max[0] - selection.min[0] + 1) as f32,
-        (selection.max[1] - selection.min[1] + 1) as f32,
-        (selection.max[2] - selection.min[2] + 1) as f32,
-    ];
-    unit_cube_outline(size)
+fn other_selection_material()->Arc<Material>{
+    let mut material=Material::new();material.shading_model=ShadingModel::Unlit;
+    material.alpha_mode=AlphaMode::Blend;material.double_sided=true;
+    material.base_color=[1.0,0.57,0.04,0.85];Arc::new(material)
+}
+
+fn selection_edge_width(camera: &World3dCamera, selection: World3dSelection, height: f32) -> f32 {
+    let center:[f64;3]=std::array::from_fn(|i|(f64::from(selection.min[i])+f64::from(selection.max[i])+1.)*0.5);
+    let depth=center.into_iter().zip(camera.position).zip(camera.forward()).map(|((p,o),r)|(p-o)*r).sum::<f64>().max(0.5) as f32;
+    let vertical=match camera.projection {
+        World3dProjectionKind::Perspective => 2.*depth*(camera.fov_y_radians*0.5).tan(),
+        World3dProjectionKind::Orthographic => camera.ortho_height,
+    };
+    // Keep the outline in the selected AABB. Unlike terrain, this tiny layer
+    // is allowed to grow to a legible screen width when the user zooms out.
+    (vertical/height.max(1.)*2.1).clamp(0.025, (selection.size().into_iter().min().unwrap_or(1) as f32*0.4).clamp(0.025,8.0))
+}
+
+fn selection_outline_mesh(selection: World3dSelection, width:f32) -> Option<Mesh> {
+    let size = selection.size().map(|v| v as f32);
+    unit_cube_outline(size,width)
 }
 
 fn block_outline_mesh() -> Option<Mesh> {
-    unit_cube_outline([1.0, 1.0, 1.0])
+    unit_cube_outline([1.0, 1.0, 1.0],0.03)
 }
 
-fn unit_cube_outline(size: [f32; 3]) -> Option<Mesh> {
+fn unit_cube_outline(size: [f32; 3], width:f32) -> Option<Mesh> {
     let [sx, sy, sz] = size;
-    let t = (sx.min(sy).min(sz) * 0.03).clamp(0.02, 0.14);
+    let t = width.clamp(0.001,sx.min(sy).min(sz)*0.5);
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     let mut push_box = |min: [f32; 3], max: [f32; 3]| -> Option<()> {
@@ -4480,24 +6101,51 @@ fn unit_cube_outline(size: [f32; 3]) -> Option<Mesh> {
         }
         Some(())
     };
-    let edges: [([f32; 3], [f32; 3]); 12] = [
-        ([0.0, 0.0, 0.0], [sx, t, t]),
-        ([sx - t, 0.0, 0.0], [sx, sy, t]),
-        ([sx - t, sy - t, 0.0], [sx, sy, t]),
-        ([0.0, sy - t, 0.0], [t, sy, t]),
-        ([0.0, 0.0, sz - t], [sx, t, sz]),
-        ([sx - t, 0.0, sz - t], [sx, sy, sz]),
-        ([sx - t, sy - t, sz - t], [sx, sy, sz]),
-        ([0.0, sy - t, sz - t], [t, sy, sz]),
-        ([0.0, 0.0, 0.0], [t, t, sz]),
-        ([sx - t, 0.0, 0.0], [sx, t, sz]),
-        ([sx - t, sy - t, 0.0], [sx, sy, sz]),
-        ([0.0, sy - t, 0.0], [t, sy, sz]),
-    ];
-    for (min, max) in edges {
+    for (min, max) in outline_edges([sx, sy, sz], t) {
         push_box(min, max)?;
     }
     Mesh::new(vertices, indices).ok()
+}
+
+/// Four parallel edges for each of the three directions. All eight corners
+/// are shared by exactly three incident edges, with no duplicate beam.
+fn outline_edges(size: [f32; 3], t: f32) -> [([f32; 3], [f32; 3]); 12] {
+    std::array::from_fn(|index| {
+        let axis = index / 4;
+        let mut min = [0.; 3];
+        let mut max = size;
+        for (bit, other) in [(1, (axis + 1) % 3), (2, (axis + 2) % 3)] {
+            if index % 4 & bit == 0 {
+                max[other] = t;
+            } else {
+                min[other] = size[other] - t;
+            }
+        }
+        (min, max)
+    })
+}
+
+#[cfg(test)]
+#[::std::prelude::v1::test]
+fn selection_has_exactly_twelve_edges_and_eight_closed_corners() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let size = [4., 7., 13.];
+    let edges = outline_edges(size, 0.1);
+    let mut unique = BTreeSet::new();
+    let mut corners = BTreeMap::<[u8; 3], usize>::new();
+    for (min, max) in edges {
+        let axis = (0..3).find(|&i| max[i] - min[i] == size[i]).unwrap();
+        let begin: [u8; 3] = std::array::from_fn(|i| u8::from(min[i] > 0.));
+        let mut end = begin;
+        end[axis] = 1;
+        assert!(unique.insert((begin, end)));
+        *corners.entry(begin).or_default() += 1;
+        *corners.entry(end).or_default() += 1;
+    }
+    assert_eq!(unique.len(), 12);
+    assert_eq!(corners.len(), 8);
+    assert!(corners.values().all(|&v| v == 3));
+    assert_eq!(unit_cube_outline(size,0.03).unwrap().indices().len(), 12 * 36);
 }
 
 fn next_session_id() -> u64 {

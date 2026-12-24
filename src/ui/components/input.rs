@@ -221,6 +221,10 @@ impl InputState {
     pub fn value(&self) -> SharedString {
         self.value.clone()
     }
+    /// Completion widgets must leave IME composition keys to the input method.
+    pub(crate) fn is_composing(&self) -> bool {
+        self.marked_range.is_some()
+    }
 
     pub fn set_value(
         &mut self,

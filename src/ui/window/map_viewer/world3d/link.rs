@@ -41,6 +41,7 @@ pub(crate) struct World3dMapLink {
     pub(crate) follow_3d: bool,
     pub(crate) last_follow_center: Option<(i32, i32)>,
     pub(crate) import_mesh_origin_y: Option<i32>,
+    pub(crate) import_controls_3d: bool,
     import_generation: u64,
     copy_in_progress: bool,
 }
@@ -67,6 +68,7 @@ impl World3dMapLink {
 
     fn clear(&mut self) {
         self.world_key = None;
+        self.import_controls_3d=false;
         self.editor = None;
         self.window = None;
         self.camera = None;
@@ -906,6 +908,7 @@ impl View {
         }
         self.apply_world3d_edit_request(
             World3dBlockEditRequest {
+                regions:Vec::new(), material: None,
                 request_id: 0,
                 dimension: volume.dimension,
                 min: volume.min,
@@ -941,29 +944,20 @@ impl View {
             cx.notify();
             return;
         }
-        let block_name = self.input_fields.height_fill_block.read(cx).value();
-        let block_name = block_name.as_ref().trim();
-        if !block_name
-            .split_once(':')
-            .is_some_and(|(namespace, name)| !namespace.is_empty() && !name.is_empty())
-            || block_name.chars().any(|ch| {
-                !(ch.is_ascii_lowercase()
-                    || ch.is_ascii_digit()
-                    || matches!(ch, ':' | '_' | '/' | '.' | '-'))
-            })
-        {
-            self.status = t!("MapViewer.world3d.link.invalid_block_id");
+        let Some(material)=self.input_fields.height_fill_block.read(cx).current().cloned() else{
+            self.status=t!("MapViewer.world3d.link.invalid_block_id");
             cx.notify();
             return;
-        }
+        };
         self.apply_world3d_edit_request(
             World3dBlockEditRequest {
+                regions:Vec::new(), material: Some(material.clone()),
                 request_id: 0,
                 dimension: volume.dimension,
                 min: volume.min,
                 max: volume.max,
                 kind: World3dBlockEditKind::Fill {
-                    block_name: block_name.to_string(),
+                    block_name: material.name,
                 },
             },
             cx,
@@ -1028,23 +1022,20 @@ impl View {
     /// Invalidates 3D chunk meshes after any 2D document write.
     pub(crate) fn notify_world3d_mutation(
         &mut self,
-        chunks: &BTreeSet<ChunkPos>,
+        invalidation: &EditInvalidation,
         cx: &mut Context<Self>,
     ) {
         let Some(editor) = self.world3d.editor.clone() else {
             return;
         };
-        let dimension = self.dimension;
-        let chunks = chunks
-            .iter()
-            .copied()
-            .filter(|chunk| chunk.dimension == dimension)
-            .collect::<Vec<_>>();
+        // The 2D owner and the 3D editor can be watching different dimensions.
+        // The worker must also refresh its disk snapshot for later dimension changes.
+        let chunks = invalidation.affected_chunks().iter().copied().collect::<Vec<_>>();
         if chunks.is_empty() {
             return;
         }
         let _ = editor.update(cx, |editor, cx| {
-            editor.invalidate_chunks_from_document(chunks, cx);
+            editor.invalidate_chunks_from_document(chunks, invalidation.block_extent(), cx);
         });
     }
 
@@ -1177,7 +1168,18 @@ impl View {
 fn apply_edit(
     world_path: &Path,
     request: &World3dBlockEditRequest,
-) -> Result<(EditInvalidation, String, Vec<BwChunkPos>), String> {
+) -> Result<(EditInvalidation, String), String> {
+    if !request.regions.is_empty() {
+        if matches!(&request.kind,World3dBlockEditKind::Stroke{..}) || request.regions.len()>32 {
+            return Err("多框请求超出允许范围".into());
+        }
+        let (min_y,max_y)=BwChunkPos{x:0,z:0,dimension:request.dimension}.y_range(ChunkVersion::New);
+        let valid=request.regions.iter().all(|region|region.dimension==request.dimension
+            && region.min[1]>=min_y && region.max[1]<=max_y
+            && (0..3).all(|i|request.min[i]<=region.min[i] && region.min[i]<=region.max[i] && region.max[i]<=request.max[i]));
+        let volume=request.regions.iter().fold(0u64,|sum,region|sum.saturating_add(region.volume()));
+        if !valid || volume>super::types::WORLD3D_MAX_EDIT_BLOCKS as u64 { return Err("多框请求超出坐标或体积限制".into()); }
+    }
     let mut options = OpenOptions::default();
     options.read_only = false;
     let world = BwWorld::open(world_path, options).map_err(|error| {
@@ -1200,6 +1202,7 @@ fn apply_edit(
                 request,
                 block_name,
                 VolumeShape::Cuboid,
+                None,
                 &mut version_cache,
                 &mut edits,
                 &mut affected,
@@ -1211,10 +1214,37 @@ fn apply_edit(
                 request,
                 block_name,
                 VolumeShape::Ellipsoid,
+                None,
                 &mut version_cache,
                 &mut edits,
                 &mut affected,
             )?;
+        }
+        World3dBlockEditKind::Replace { source, block_name } => {
+            push_volume_edits(
+                &world, request, block_name, VolumeShape::Cuboid, Some(source.as_str()),
+                &mut version_cache, &mut edits, &mut affected,
+            )?;
+        }
+        World3dBlockEditKind::Stroke { positions, block_name } => {
+            let unique = positions.iter().copied().collect::<std::collections::BTreeSet<_>>();
+            let chunks = unique.iter().map(|p| (p[0].div_euclid(16),p[2].div_euclid(16)))
+                .collect::<std::collections::BTreeSet<_>>();
+            if unique.len() > super::editor::MAX_STROKE_BLOCKS || chunks.len() > super::editor::MAX_STROKE_CHUNKS {
+                return Err("画笔操作超出一笔原子写入的方块/区块数量限制".into());
+            }
+            for [x, y, z] in unique {
+                let position = [x, y, z];
+                if !(0..3).all(|i| position[i] >= request.min[i] && position[i] <= request.max[i]) {
+                    return Err("画笔位置超出请求边界".into());
+                }
+                let pos = BlockPos { x, y, z };
+                let chunk = pos.to_chunk_pos(request.dimension);
+                let version = request.material.as_ref().and_then(|state|state.version).unwrap_or_else(||
+                    *version_cache.entry(chunk).or_insert_with(||chunk_block_state_version(&world,chunk).unwrap_or(1)));
+                affected.insert(chunk);
+                edits.push(BlockEdit::new(request.dimension, pos, material_state(request, block_name, version)?));
+            }
         }
         World3dBlockEditKind::Clear => {
             push_volume_edits(
@@ -1222,14 +1252,43 @@ fn apply_edit(
                 request,
                 "minecraft:air",
                 VolumeShape::Cuboid,
+                None,
                 &mut version_cache,
                 &mut edits,
                 &mut affected,
             )?;
         }
     }
+    if !request.regions.is_empty(){
+        // A union may contain overlapping boxes. Each unique coordinate is
+        // written once; the affected chunks and history remain one transaction.
+        edits.sort_unstable_by_key(|edit|(edit.position.x,edit.position.y,edit.position.z));
+        edits.dedup_by_key(|edit|(edit.position.x,edit.position.y,edit.position.z));
+    }
     if edits.is_empty() {
         return Err(t!("MapViewer.world3d.link.no_target_blocks").to_string());
+    }
+    if request.request_id != 0 || request.material.is_some() {
+        let simple = edits.first().is_some_and(|edit| super::types::ENTITY_FREE_REPLACEMENTS.contains(&edit.state.name.as_str()));
+        // These brush targets never have block entities. Delete only the
+        // exact replaced positions that currently contain a block entity;
+        // untouched containers and metadata remain intact, and undo captures
+        // the original entity NBT with the original chunk.
+        let mut occupied = std::collections::HashSet::new();
+        for chunk in &affected {
+            for record in world.block_entities(*chunk).map_err(|error| error.to_string())? {
+                if let Some(p) = record.entity.position { occupied.insert(p); }
+            }
+        }
+        for edit in &mut edits {
+            let p = edit.position;
+            if occupied.contains(&[p.x,p.y,p.z]) {
+                if !simple {
+                    return Err(format!("目标位置 ({}, {}, {}) 含方块实体，不能直接替换；先清除或使用专用编辑器",p.x,p.y,p.z));
+                }
+                edit.block_entity = ::bedrock_world::editor::BlockEntityEdit::Remove;
+            }
+        }
     }
     let history_label = match &request.kind {
         World3dBlockEditKind::Fill { block_name } => t!(
@@ -1244,6 +1303,17 @@ fn apply_edit(
             count = edits.len()
         )
         .to_string(),
+        World3dBlockEditKind::Replace { source, block_name } => t!(
+            "MapViewer.world3d.link.history_label_replace",
+            source = source,
+            block = block_name,
+            count = edits.len()
+        )
+        .to_string(),
+        World3dBlockEditKind::Stroke { block_name, .. } => t!(
+            "MapViewer.world3d.link.history_label_stroke",
+            block = block_name, count = edits.len()
+        ).to_string(),
         World3dBlockEditKind::Clear => t!(
             "MapViewer.world3d.link.history_label_clear",
             count = edits.len()
@@ -1262,6 +1332,11 @@ fn apply_edit(
         &world,
         |_| {},
     );
+    if request.request_id != 0 {
+        if let Err(error) = &history_capture {
+            return Err(format!("无法建立撤销记录，未写入世界：{error}"));
+        }
+    }
     let result = apply_block_edits(
         &world,
         &edits,
@@ -1281,12 +1356,7 @@ fn apply_edit(
             complete_after_in_world(capture, &world, message.clone(), |_| {}).map_err(|error| {
                 t!("MapViewer.world3d.link.history_write_failed", error = error).to_string()
             })?;
-            let chunks = result.affected_chunks.iter().copied().collect::<Vec<_>>();
-            Ok((
-                EditInvalidation::chunks(chunks.iter().copied()).with_metadata(),
-                message,
-                chunks,
-            ))
+            Ok((EditInvalidation::chunks(result.affected_chunks).with_block_extent(request.min, request.max).with_metadata(), message))
         }
         (Ok(capture), Err(error)) => {
             let _ = complete_failed(capture, error.to_string());
@@ -1294,16 +1364,14 @@ fn apply_edit(
         }
         (Err(history_error), Ok(result)) => {
             tracing::warn!(%history_error, "3D edit history capture failed");
-            let chunks = result.affected_chunks.iter().copied().collect::<Vec<_>>();
             Ok((
-                EditInvalidation::chunks(chunks.iter().copied()).with_metadata(),
+                EditInvalidation::chunks(result.affected_chunks).with_block_extent(request.min, request.max).with_metadata(),
                 t!(
                     "MapViewer.world3d.link.message_with_history_capture_failure",
                     message = message,
                     history_error = history_error
                 )
                 .to_string(),
-                chunks,
             ))
         }
         (Err(history_error), Err(error)) => Err(t!(
@@ -1315,19 +1383,40 @@ fn apply_edit(
     }
 }
 
+/// Preserve the exact selected state and its NBT types. Never attach unrelated
+/// states to another ID or pretend a custom block without storage evidence is writable.
+fn material_state(request: &World3dBlockEditRequest, name: &str, chunk_version: i32) -> Result<BlockState, String> {
+    if let Some(state) = &request.material {
+        if state.name != name || !super::super::block_catalog::valid_id(name) {
+            return Err("画笔方块与选定状态不一致，未写入".into());
+        }
+        let mut state = state.clone();
+        if state.version.is_none() {
+            if chunk_version <= 1 { return Err("自定义方块需要有效的区块状态版本，未写入".into()); }
+            state.version = Some(chunk_version);
+        }
+        return Ok(state);
+    }
+    Ok(BlockState { name: name.to_owned(), states: Default::default(), version: Some(chunk_version) })
+}
+
 fn push_volume_edits(
     world: &BwWorld,
     request: &World3dBlockEditRequest,
     block_name: &str,
     shape: VolumeShape,
+    source: Option<&str>,
     version_cache: &mut std::collections::HashMap<BwChunkPos, i32>,
     edits: &mut Vec<BlockEdit>,
     affected: &mut std::collections::BTreeSet<BwChunkPos>,
 ) -> Result<(), String> {
-    let min_chunk_x = request.min[0].div_euclid(16);
-    let max_chunk_x = request.max[0].div_euclid(16);
-    let min_chunk_z = request.min[2].div_euclid(16);
-    let max_chunk_z = request.max[2].div_euclid(16);
+    let single=[World3dSelection::from_corners(request.dimension,request.min,request.max)];
+    let regions=if request.regions.is_empty(){&single[..]}else{request.regions.as_slice()};
+    for region in regions {
+    let min_chunk_x = region.min[0].div_euclid(16);
+    let max_chunk_x = region.max[0].div_euclid(16);
+    let min_chunk_z = region.min[2].div_euclid(16);
+    let max_chunk_z = region.max[2].div_euclid(16);
     for chunk_x in min_chunk_x..=max_chunk_x {
         for chunk_z in min_chunk_z..=max_chunk_z {
             let chunk = BwChunkPos {
@@ -1335,30 +1424,39 @@ fn push_volume_edits(
                 z: chunk_z,
                 dimension: request.dimension,
             };
-            let version = *version_cache
-                .entry(chunk)
-                .or_insert_with(|| chunk_block_state_version(world, chunk).unwrap_or(1));
-            let x_start = request.min[0].max(chunk_x * 16);
-            let x_end = request.max[0].min(chunk_x * 16 + 15);
-            let z_start = request.min[2].max(chunk_z * 16);
-            let z_end = request.max[2].min(chunk_z * 16 + 15);
+            let version = request.material.as_ref().and_then(|state|state.version).unwrap_or_else(||
+                *version_cache.entry(chunk).or_insert_with(||chunk_block_state_version(world,chunk).unwrap_or(1)));
+            let x_start = region.min[0].max(chunk_x * 16);
+            let x_end = region.max[0].min(chunk_x * 16 + 15);
+            let z_start = region.min[2].max(chunk_z * 16);
+            let z_end = region.max[2].min(chunk_z * 16 + 15);
+            let material = material_state(request, block_name, version)?;
             let mut chunk_has_edits = false;
-            for y in request.min[1]..=request.max[1] {
-                for z in z_start..=z_end {
-                    for x in x_start..=x_end {
-                        if !shape.contains([x, y, z], request.min, request.max) {
-                            continue;
-                        }
-                        edits.push(BlockEdit::new(
-                            request.dimension,
-                            BlockPos { x, y, z },
-                            BlockState {
-                                name: block_name.to_string(),
-                                states: std::collections::BTreeMap::new(),
-                                version: Some(version),
-                            },
-                        ));
-                        chunk_has_edits = true;
+            let mut push = |position: BlockPos| {
+                edits.push(BlockEdit::new(
+                    request.dimension,
+                    position,
+                    material.clone(),
+                ));
+                chunk_has_edits = true;
+            };
+            let positions = (region.min[1]..=region.max[1]).flat_map(|y| {
+                (z_start..=z_end).flat_map(move |z| (x_start..=x_end).map(move |x| BlockPos { x, y, z }))
+            });
+            if let Some(source) = source {
+                // Use the authoritative batched reader, not the approximate
+                // 3D probe. Its visitor borrows the palette and only matching
+                // primary blocks become edits.
+                world.for_each_block_state_at(request.dimension, positions, |entry| {
+                    if entry.state.is_some_and(|state| state.name == source && !state.semantic_eq(&material)) {
+                        push(entry.pos);
+                    }
+                    Ok(::bedrock_world::BlockStateQueryControl::Continue)
+                }).map_err(|error| error.to_string())?;
+            } else {
+                for p in positions {
+                    if shape.contains([p.x, p.y, p.z], region.min, region.max) {
+                        push(p);
                     }
                 }
             }
@@ -1366,6 +1464,7 @@ fn push_volume_edits(
                 affected.insert(chunk);
             }
         }
+    }
     }
     Ok(())
 }
@@ -1408,6 +1507,35 @@ mod copy_request_tests {
     }
 }
 
+#[cfg(test)]
+#[::std::prelude::v1::test]
+fn replacement_plan_only_edits_the_requested_primary_material() {
+    use ::bedrock_world::world::{CreateOptions, FlatWorldPlan};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("replace-fixture");
+    FlatWorldPlan::parse(1, 1, "stone*1, dirt*1").unwrap()
+        .create_new(&path, CreateOptions::new("replace test", 1)).unwrap();
+    let world = BwWorld::open(&path, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    let request = World3dBlockEditRequest {
+        regions:Vec::new(), material: None,
+        request_id: 1,
+        dimension: BwDimension::Overworld,
+        min: [0,-64,0],
+        max: [3,-62,3],
+        kind: World3dBlockEditKind::Replace { source: "minecraft:stone".into(), block_name: "minecraft:glass".into() }
+    };
+    let mut edits = Vec::new();
+    let mut affected = std::collections::BTreeSet::new();
+    push_volume_edits(&world,&request,"minecraft:glass",VolumeShape::Cuboid,
+        Some("minecraft:stone"),&mut Default::default(),&mut edits,&mut affected).unwrap();
+    assert_eq!(edits.len(), 16);
+    assert_eq!(affected.len(), 1);
+    // The plan did not write a single block; unrelated dirt and air remain
+    // outside the exact match and the document's transaction owns any write.
+    assert_eq!(world.block_states(BwDimension::Overworld,[BlockPos { x: 0,y:-64,z:0 },BlockPos { x:0,y:-63,z:0 }]).unwrap()
+        .into_iter().map(|r| r.state.unwrap().name).collect::<Vec<_>>(), ["minecraft:stone", "minecraft:dirt"]);
+}
+
 fn chunk_block_state_version(world: &BwWorld, chunk: BwChunkPos) -> Result<i32, String> {
     let version = if chunk.dimension == BwDimension::Overworld {
         ::bedrock_world::ChunkVersion::New
@@ -1416,7 +1544,7 @@ fn chunk_block_state_version(world: &BwWorld, chunk: BwChunkPos) -> Result<i32, 
     };
     let (min_subchunk, max_subchunk) = chunk.subchunk_index_range(version);
     for subchunk_y in min_subchunk..=max_subchunk {
-        let Ok(Some(subchunk)) = world.subchunk(chunk, subchunk_y, SubChunkDecodeMode::FullIndices)
+        let Ok(Some(subchunk)) = world.subchunk(chunk, subchunk_y, SubChunkDecodeMode::PackedIndices)
         else {
             continue;
         };
@@ -1431,4 +1559,212 @@ fn chunk_block_state_version(world: &BwWorld, chunk: BwChunkPos) -> Result<i32, 
         }
     }
     Ok(1)
+}
+
+#[cfg(all(test, windows))]
+#[::std::prelude::v1::test]
+#[ignore = "requires an isolated BMCBL test APPDATA directory"]
+fn committed_3d_edit_undo_and_redo_restore_authoritative_block() {
+    use ::bedrock_world::surface::CancelFlag;
+    use ::bedrock_world::world::{CreateOptions, FlatWorldPlan};
+    use super::super::map_history::{apply_redo, apply_undo};
+
+    let sandbox = std::path::PathBuf::from(std::env::var_os("BMCBL_EDIT_TEST_PROFILE").expect("isolated test profile"));
+    assert!(sandbox.join("edit-probe-only.marker").is_file());
+    assert_eq!(std::env::var_os("APPDATA").as_deref(), Some(sandbox.as_os_str()));
+    assert!(crate::utils::file_ops::bmcbl_dir().starts_with(&sandbox), "refuse user history");
+    let temp = tempfile::tempdir_in(&sandbox).unwrap();
+    let path = temp.path().join("history-world");
+    FlatWorldPlan::parse(1, 1, "stone*1").unwrap().create_new(&path, CreateOptions::new("history oracle", 1)).unwrap();
+    let dim = BwDimension::Overworld;
+    let xyz = [8, -64, 8];
+    let pos = BlockPos { x: xyz[0], y: xyz[1], z: xyz[2] };
+    let chunk = BwChunkPos { x: 0, z: 0, dimension: dim };
+    let read_state = || {
+        let w = BwWorld::open(&path, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+        w.block_states(dim, [pos]).unwrap().pop().unwrap().state.unwrap().name
+    };
+    let raw_chunk = || {
+        let w = BwWorld::open(&path, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+        w.chunk(chunk).unwrap().records.into_iter()
+            .map(|record| (record.key.encode(), record.value.to_vec()))
+            .collect::<std::collections::BTreeMap<_,_>>()
+    };
+    let original_raw = raw_chunk();
+    assert_eq!(read_state(), "minecraft:stone");
+    let (invalidation, _) = apply_edit(&path, &World3dBlockEditRequest {
+        regions:Vec::new(), material: None,
+        request_id: 1, dimension: dim, min: xyz, max: xyz,
+        kind: World3dBlockEditKind::Fill { block_name: "minecraft:dirt".into() },
+    }).unwrap();
+    assert_eq!(invalidation.block_extent(), Some((xyz, xyz)));
+    assert_eq!(invalidation.affected_chunks().iter().copied().collect::<Vec<_>>(), vec![chunk]);
+    assert_eq!(read_state(), "minecraft:dirt");
+    let undo = apply_undo(&path, &CancelFlag::new(), |_| {}).unwrap();
+    assert!(undo.affected_chunks.contains(&chunk));
+    assert_eq!(read_state(), "minecraft:stone");
+    let redo = apply_redo(&path, &CancelFlag::new(), |_| {}).unwrap();
+    assert!(redo.affected_chunks.contains(&chunk));
+    assert_eq!(read_state(), "minecraft:dirt");
+
+    let read_three = || {
+        let w = BwWorld::open(&path, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+        w.block_states(dim, [BlockPos { x: 6, y: -64, z: 8 }, pos, BlockPos { x: 10, y: -64, z: 8 }])
+            .unwrap().into_iter().map(|r| r.state.unwrap().name).collect::<Vec<_>>()
+    };
+    let (stroke, _) = apply_edit(&path, &World3dBlockEditRequest {
+        regions:Vec::new(), material: None,
+        request_id: 2, dimension: dim, min: [6,-64,8], max: [10,-64,8],
+        kind: World3dBlockEditKind::Stroke {
+            positions: vec![[6,-64,8],[10,-64,8],[6,-64,8]],
+            block_name: "minecraft:glass".into(),
+        },
+    }).unwrap();
+    assert_eq!(stroke.block_extent(), Some(([6,-64,8],[10,-64,8])));
+    assert_eq!(read_three(), ["minecraft:glass","minecraft:dirt","minecraft:glass"]);
+    let entries = super::super::map_history::list_history(&path).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries[0].label.contains("minecraft:glass"), "latest stroke was not selected first");
+    // Observe the actual persisted entry order, without changing timestamps
+    // or injecting delays to hide the same-second regression.
+    let history_dir = super::super::map_history::history_dir(&path);
+    let orders = entries.iter().map(|entry| {
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            history_dir.join(&entry.id).join("entry.json")
+        ).unwrap()).unwrap();
+        (entry.timestamp_secs, json["orderMicros"].as_u64().unwrap())
+    }).collect::<Vec<_>>();
+    assert!(orders[0].1 > orders[1].1);
+    eprintln!("history order: same_second={} ordered={:?}", orders[0].0 == orders[1].0, orders);
+    apply_undo(&path, &CancelFlag::new(), |_| {}).unwrap();
+    assert_eq!(read_three(), ["minecraft:stone","minecraft:dirt","minecraft:stone"]);
+    apply_redo(&path, &CancelFlag::new(), |_| {}).unwrap();
+    let (_, _) = apply_edit(&path, &World3dBlockEditRequest {
+        regions:Vec::new(), material: None,
+        request_id: 3, dimension: dim, min: [6,-64,8], max: [10,-64,8],
+        kind: World3dBlockEditKind::Replace {
+            source: "minecraft:glass".into(), block_name: "minecraft:oak_planks".into(),
+        },
+    }).unwrap();
+    assert_eq!(read_three(), ["minecraft:oak_planks","minecraft:dirt","minecraft:oak_planks"]);
+    apply_undo(&path, &CancelFlag::new(), |_| {}).unwrap();
+    assert_eq!(read_three(), ["minecraft:glass","minecraft:dirt","minecraft:glass"]);
+    apply_redo(&path, &CancelFlag::new(), |_| {}).unwrap();
+    assert_eq!(read_three(), ["minecraft:oak_planks","minecraft:dirt","minecraft:oak_planks"]);
+
+    let edited_raw = raw_chunk();
+    // Undo multiple edits (all fast enough to share a wall-clock second),
+    // then redo in strict reverse UNDO order.
+    apply_undo(&path, &CancelFlag::new(), |_| {}).unwrap();
+    assert_eq!(read_three(), ["minecraft:glass","minecraft:dirt","minecraft:glass"]);
+    apply_undo(&path, &CancelFlag::new(), |_| {}).unwrap();
+    assert_eq!(read_three(), ["minecraft:stone","minecraft:dirt","minecraft:stone"]);
+    apply_undo(&path, &CancelFlag::new(), |_| {}).unwrap();
+    assert_eq!(read_three(), ["minecraft:stone","minecraft:stone","minecraft:stone"]);
+    assert_eq!(raw_chunk(), original_raw, "all original raw chunk records must match after 3 undos");
+    apply_redo(&path, &CancelFlag::new(), |_| {}).unwrap();
+    assert_eq!(read_three(), ["minecraft:stone","minecraft:dirt","minecraft:stone"]);
+    apply_redo(&path, &CancelFlag::new(), |_| {}).unwrap();
+    assert_eq!(read_three(), ["minecraft:glass","minecraft:dirt","minecraft:glass"]);
+    apply_redo(&path, &CancelFlag::new(), |_| {}).unwrap();
+    assert_eq!(read_three(), ["minecraft:oak_planks","minecraft:dirt","minecraft:oak_planks"]);
+
+    assert_eq!(raw_chunk(), edited_raw, "all final raw chunk records must match after 3 redos");
+    // A new stroke after Undo supersedes the old redo stack, not its records.
+    apply_undo(&path, &CancelFlag::new(), |_| {}).unwrap();
+    let fresh = [6,-64,8];
+    apply_edit(&path, &World3dBlockEditRequest {
+        regions:Vec::new(), material: None,
+        request_id: 4, dimension: dim, min: fresh, max: fresh,
+        kind: World3dBlockEditKind::Stroke {
+            positions: vec![fresh], block_name: "minecraft:glowstone".into(),
+        },
+    }).unwrap();
+    assert_eq!(read_three(), ["minecraft:glowstone","minecraft:dirt","minecraft:glass"]);
+    assert!(apply_redo(&path, &CancelFlag::new(), |_| {}).is_err());
+    apply_undo(&path, &CancelFlag::new(), |_| {}).unwrap();
+    assert_eq!(read_three(), ["minecraft:glass","minecraft:dirt","minecraft:glass"]);
+    apply_redo(&path, &CancelFlag::new(), |_| {}).unwrap();
+    assert_eq!(read_three(), ["minecraft:glowstone","minecraft:dirt","minecraft:glass"]);
+    assert!(apply_redo(&path, &CancelFlag::new(), |_| {}).is_err());
+
+    // The authoritative guard must still reject a genuinely external write.
+    {
+        let w = BwWorld::open(&path, OpenOptions { read_only: false, ..Default::default() }).unwrap();
+        let guard = WriteGuard::confirmed(path.clone(), "isolated history external-write oracle");
+        let version = chunk_block_state_version(&w, chunk).unwrap();
+        apply_block_edits(&w, &[BlockEdit::new(dim, BlockPos { x:6,y:-64,z:8 }, BlockState {
+            name: "minecraft:sand".into(), states: Default::default(), version: Some(version),
+        })], &guard, BlockEditOptions::default()).unwrap();
+    }
+    let external_raw = raw_chunk();
+    let conflict = apply_undo(&path, &CancelFlag::new(), |_| {}).unwrap_err();
+    assert!(conflict.contains("storage source changed"), "{conflict}");
+    assert_eq!(read_three(), ["minecraft:sand","minecraft:dirt","minecraft:glass"]);
+    assert_eq!(raw_chunk(), external_raw, "failed precondition must not alter any raw record");
+}
+
+#[cfg(all(test, windows))]
+#[::std::prelude::v1::test]
+#[ignore = "requires an isolated BMCBL test APPDATA directory"]
+fn selected_catalog_material_survives_fill_stroke_and_replace() {
+    use ::bedrock_world::world::{CreateOptions,FlatWorldPlan};
+    use super::super::block_catalog::BlockCatalog;
+    let sandbox=std::path::PathBuf::from(std::env::var_os("BMCBL_EDIT_TEST_PROFILE").expect("isolated test profile"));
+    assert!(sandbox.join("edit-probe-only.marker").is_file());
+    assert_eq!(std::env::var_os("APPDATA").as_deref(),Some(sandbox.as_os_str()));
+    assert!(crate::utils::file_ops::bmcbl_dir().starts_with(&sandbox));
+    let temp=tempfile::tempdir_in(&sandbox).unwrap();
+    let path=temp.path().join("typed-world");
+    let mut options=CreateOptions::new("typed material oracle",1);
+    options.last_opened_with_version=Some([1,26,40,5,0]);
+    FlatWorldPlan::parse(1,1,"stone*1").unwrap().create_new(&path,options).unwrap();
+    let pack=path.join("behavior_packs/test");
+    std::fs::create_dir_all(pack.join("blocks")).unwrap();
+    let uuid="12345678-1234-1234-1234-123456789abc";
+    std::fs::write(pack.join("manifest.json"),serde_json::json!({"header":{"uuid":uuid,"version":[1,0,0]},"modules":[{"type":"data"}]}).to_string()).unwrap();
+    std::fs::write(pack.join("blocks/lamp.json"),serde_json::json!({"minecraft:block":{"description":{"identifier":"oracle:lamp","states":{"oracle:lit":[true,false]}}}}).to_string()).unwrap();
+    std::fs::write(path.join("world_behavior_packs.json"),serde_json::json!([{"pack_id":uuid,"version":[1,0,0]}]).to_string()).unwrap();
+    let catalog=BlockCatalog::shared(&path,&[]);
+    let stair=catalog.entries[catalog.exact("oak_stairs").unwrap()].variants().pop().unwrap();
+    let lamp=catalog.entries[catalog.exact("oracle:lamp").unwrap()].variants().pop().unwrap();
+    assert!(!stair.states.is_empty() && lamp.states["oracle:lit"]==::bedrock_world::NbtTag::Byte(1));
+    let dim=BwDimension::Overworld;
+    let a=[4,-64,4]; let b=[5,-64,4];let c=[6,-64,4];
+    let read=||{
+        let world=BwWorld::open(&path,OpenOptions {read_only:true,..Default::default()}).unwrap();
+        world.block_states(dim,[a,b,c].map(|p|BlockPos{x:p[0],y:p[1],z:p[2]})).unwrap().into_iter().map(|r|r.state.unwrap()).collect::<Vec<_>>()
+    };
+    apply_edit(&path,&World3dBlockEditRequest{
+        regions:Vec::new(), request_id:0,dimension:dim,min:a,max:b,kind:World3dBlockEditKind::Fill{block_name:stair.name.clone()},material:Some(stair.clone())
+    }).unwrap();
+    let states=read();
+    assert_eq!(&states[0],&stair);assert_eq!(&states[1],&stair);assert_eq!(states[2].name,"minecraft:stone");
+    apply_edit(&path,&World3dBlockEditRequest{
+        regions:Vec::new(), request_id:2,dimension:dim,min:b,max:c,kind:World3dBlockEditKind::Stroke{positions:vec![b,c],block_name:lamp.name.clone()},material:Some(lamp.clone())
+    }).unwrap();
+    let states=read();
+    assert_eq!(&states[0],&stair);assert!(states[1].semantic_eq(&lamp)&&states[2].semantic_eq(&lamp));
+    assert!(states[1].version.is_some_and(|version|version>1));
+    apply_edit(&path,&World3dBlockEditRequest{
+        regions:Vec::new(), request_id:3,dimension:dim,min:a,max:c,kind:World3dBlockEditKind::Replace{source:lamp.name.clone(),block_name:stair.name.clone()},material:Some(stair.clone())
+    }).unwrap();
+    assert_eq!(read(),vec![stair.clone(),stair.clone(),stair.clone()]);
+    let invalid=World3dBlockEditRequest{regions:Vec::new(), request_id:4,dimension:dim,min:a,max:c,kind:World3dBlockEditKind::Fill{block_name:"oracle:unknown".into()},material:Some(stair.clone())};
+    assert!(apply_edit(&path,&invalid).is_err());
+    assert_eq!(read(),vec![stair.clone(),stair.clone(),stair.clone()]);
+    // Noncontiguous union with an overlapping box: preserve the unselected
+    // middle block and make a single undo entry from one world transaction.
+    let (invalidation,_)=apply_edit(&path,&World3dBlockEditRequest{
+        request_id:5,dimension:dim,min:a,max:c,kind:World3dBlockEditKind::Fill{block_name:lamp.name.clone()},material:Some(lamp.clone()),
+        regions:vec![World3dSelection::from_corners(dim,a,a),World3dSelection::from_corners(dim,c,c),World3dSelection::from_corners(dim,a,a)]
+    }).unwrap();
+    let states=read();
+    assert!(states[0].semantic_eq(&lamp) && states[2].semantic_eq(&lamp));
+    assert_eq!(states[1],stair);
+    let _=invalidation;
+    use super::super::map_history::apply_undo;
+    use ::bedrock_world::surface::CancelFlag;
+    apply_undo(&path,&CancelFlag::new(),|_|{}).unwrap();
+    assert_eq!(read(),vec![stair.clone(),stair.clone(),stair]);
 }

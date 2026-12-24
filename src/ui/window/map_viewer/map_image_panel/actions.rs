@@ -7,6 +7,7 @@ impl View {
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let enabled=!self.map_image_operation_busy()&&!self.map_write_busy();
         secondary_button(
             colors,
             "map-import-select-nbt",
@@ -16,10 +17,20 @@ impl View {
                 t!("MapViewer.imagegen.actions.import_bundle")
             },
         )
-        .on_mouse_down(
+        .opacity(if enabled{1.}else{0.45})
+        .when(enabled,|button|button.on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| this.import_map_bundle_file_selected(cx)),
-        )
+        ))
+    }
+
+    pub(in super::super) fn map_bundle_source_actions(&self,colors:&ThemeColors,cx:&mut Context<Self>)->Div{
+        let enabled=!self.map_image_operation_busy()&&!self.map_write_busy();
+        div().flex().flex_wrap().items_center().gap(px(6.))
+            .child(self.map_bundle_button(colors,cx))
+            .when(self.map_image.pending_bundle.is_some()&&enabled,|row|row.child(
+                ghost_button(colors,"map-source-cancel-staged-nbt",t!("MapViewer.imagegen.actions.cancel_staged_nbt"))
+                    .on_mouse_down(MouseButton::Left,cx.listener(|this,_,_,cx|this.cancel_pending_map_bundle(cx)))))
     }
 
     /// Primary actions and target feedback stay beside the world canvas.
@@ -28,7 +39,18 @@ impl View {
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.render_map_import_actions_part(colors, cx, true, true)
+    }
+    /// Display the target/primary action independently from the file tools.
+    pub(in super::super) fn render_map_import_actions_part(
+        &self,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+        placement: bool,
+        output: bool,
+    ) -> Div {
         let busy = self.map_image_operation_busy() || self.map_write_busy();
+        let compact=self.world3d.import_controls_3d;
         let converting = self.map_image_busy();
         let ready = self.map_image.preview.is_some()
             && self.map_image.task_id.as_deref().is_some_and(|id| {
@@ -143,28 +165,27 @@ impl View {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(6.0))
+            .when(placement,|bar|bar
             .when_some(
                 check
                     .filter(|task| task.status.as_ref() == "error")
                     .and_then(|task| task.message.as_deref()),
                 |bar, error| {
                     let reason = error.strip_prefix("validation failed: ").unwrap_or(error);
+                    let message=t!("MapViewer.imagegen.actions.cannot_place",reason=reason);
+                    let error_label=div().text_size(px(12.)).text_color(colors.danger).child(message.clone());
+                    let error_label=if compact{
+                        crate::ui::components::tooltip::Tooltip::new(message)
+                            .attach(error_label.id("map-frame-check-error").truncate()).into_any_element()
+                    }else{error_label.into_any_element()};
                     bar.child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(5.0))
                             .w_full()
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(colors.danger)
-                                    .child(t!(
-                                        "MapViewer.imagegen.actions.cannot_place",
-                                        reason = reason
-                                    )),
-                            )
+                            .child(error_label)
                             .child(
                                 secondary_button(
                                     colors,
@@ -191,16 +212,18 @@ impl View {
                         div()
                             .text_size(px(12.0))
                             .text_color(colors.text_primary)
+                            .when(compact,|row|row.truncate())
                             .child(target),
                     )
                     .child(
                         div()
                             .text_size(px(11.0))
                             .text_color(colors.text_secondary)
+                            .when(compact,|row|row.truncate())
                             .child(status),
                     ),
             )
-            .when_some(pending, |bar, path| {
+            .when_some(pending.filter(|_|!compact), |bar, path| {
                 bar.child(
                     div()
                         .text_size(px(11.0))
@@ -311,7 +334,9 @@ impl View {
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
-                                                this.center_viewport_on_block(x, z, cx);
+                                                if this.world3d.import_controls_3d{
+                                                    this.teleport_world3d_editor(x,z,super::super::world3d::types::TeleportHeightMode::Exact,Some(f64::from(this.y_layer)+5.),cx);
+                                                }else{this.center_viewport_on_block(x, z, cx);}
                                                 cx.notify();
                                             }),
                                         ),
@@ -320,6 +345,9 @@ impl View {
                             )
                         },
                     )
+                    )
+            )
+            .when(output,|bar|bar.child(div().flex().flex_wrap().items_center().gap(px(6.))
                     .when(ready && pending.is_none() && !busy, |bar| {
                         bar.child(
                             secondary_button(
@@ -333,8 +361,8 @@ impl View {
                             ),
                         )
                     })
-                    .when(!busy, |bar| bar.child(self.map_bundle_button(colors, cx)))
-                    .when(pending.is_some() && !busy, |bar| {
+                    .when(!busy&&!compact, |bar| bar.child(self.map_bundle_button(colors, cx)))
+                    .when(pending.is_some() && !busy && !compact, |bar| {
                         bar.child(
                             ghost_button(
                                 colors,
@@ -369,6 +397,6 @@ impl View {
                             )
                         },
                     ),
-            )
+            ))
     }
 }

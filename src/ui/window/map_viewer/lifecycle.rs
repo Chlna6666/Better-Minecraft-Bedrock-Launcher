@@ -275,7 +275,8 @@ impl View {
         let world_path = init.world_path;
         let window_size = window.viewport_size();
         let viewport = MapViewport::new(window_size);
-        let input_fields = InputFields::new(window, cx);
+        let map_focus_handle = cx.focus_handle().tab_stop(true);
+        let input_fields = InputFields::new(window,map_focus_handle.clone(),cx);
         let initial_layout = web_relief_render_layout();
         let (initial_center_x, initial_center_z) = viewport.center_block(initial_layout);
         initialize_values(
@@ -298,9 +299,7 @@ impl View {
             window,
             cx,
         );
-        input_fields.height_fill_block.update(cx, |input, cx| {
-            input.set_value(SharedString::from("minecraft:stone"), window, cx);
-        });
+        input_fields.height_fill_block.update(cx,|picker,_cx|picker.configure_source(world_path.clone()));
         let editor_state = cx.new(|cx| {
             let mut editor = CodeEditorState::new(cx);
             editor.set_language(CodeEditorLanguage::JsonNbt, cx);
@@ -357,6 +356,7 @@ impl View {
             cx.notify();
         }));
         subscriptions.extend(input::subscriptions(&input_fields, cx));
+        subscriptions.push(cx.subscribe(&input_fields.height_fill_block,|_this,_,_event:&super::block_picker::MaterialChanged,cx|cx.notify()));
         subscriptions.extend(player_subscriptions(&player_workspace, cx));
         subscriptions.push(cx.subscribe(
             &map_image.player_search,
@@ -393,7 +393,6 @@ impl View {
         let top_bar_view = cx.new(|_cx| MapTopBarView::default());
         let tool_stripe_view = cx.new(|_cx| MapToolStripeView::default());
         let menu_overlay_view = cx.new(|_cx| MapMenuOverlayView::default());
-        let map_focus_handle = cx.focus_handle().tab_stop(true);
         map_focus_handle.focus(window, cx);
         let canvas_view = cx.new({
             let map_focus_handle = map_focus_handle.clone();

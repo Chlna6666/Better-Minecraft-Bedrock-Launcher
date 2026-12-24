@@ -1076,6 +1076,26 @@ fn main() {
     generate_dependency_metadata_rs();
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let catalog_root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
+        .join("crates/bedrock-world/data/block-catalog");
+    let mut catalog = format!("pub const INDEX: &str = include_str!({:?});\n",
+        catalog_root.join("index.json"));
+    for (folder, name) in [("manifests", "MANIFESTS"), ("objects", "OBJECTS")] {
+        let path = catalog_root.join(folder);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let mut files = fs::read_dir(&path).expect("block catalog directory")
+            .map(|entry| entry.expect("catalog file").path()).filter(|file| file.extension().is_some_and(|ext| ext == "bin"))
+            .collect::<Vec<_>>();
+        files.sort();
+        catalog.push_str(&format!("pub const {name}: &[(&str, &[u8])] = &[\n"));
+        for file in files {
+            catalog.push_str(&format!("({:?}, include_bytes!({:?})),\n",
+                file.file_stem().unwrap().to_str().unwrap(), file));
+        }
+        catalog.push_str("];\n");
+    }
+    println!("cargo:rerun-if-changed={}", catalog_root.join("index.json").display());
+    fs::write(out_dir.join("editor_block_catalog.rs"), catalog).expect("embed persisted block catalog");
     let dest_path = out_dir.join("secrets.rs");
 
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());

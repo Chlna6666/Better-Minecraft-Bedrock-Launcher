@@ -125,14 +125,19 @@ impl View {
         let tray = section_entrance(window, "world-utility",
             if self.ui_state.bottom_panel_open { 1 + self.ui_state.active_bottom_tab as usize } else { 0 },
             SectionMotion { duration: Duration::from_millis(145), travel: 0., from_opacity: 0.65 });
-        let scene_body = if self.import_active() {
+        let hosted=self.import_active() && self.world3d.import_controls_3d;
+        let scene_body = if hosted {
+            div().size_full().flex().flex_col().items_center().justify_center().gap(px(8.))
+                .child("导入参数正在 3D 编辑器中操作")
+                .child(div().text_size(px(12.)).text_color(colors.text_secondary).child("返回 3D 窗口，或关闭其导入面板后在这里继续。"))
+        } else if self.import_active() {
             self.render_import_workspace(colors, cx)
         } else if self.player_active() {
             self.render_player_center_workspace(colors, cx)
         } else {
             self.render_world_stage(colors, cx)
         };
-        let inspector = self.ui_state.right_panel_open
+        let inspector = !hosted && self.ui_state.right_panel_open
             && (!self.import_active() || (self.import_has_source() && !self.ui_state.parameters_hidden));
         let compact = self.window_width <= super::layout::TOOLS_INSPECTOR_COMPACT_WIDTH;
         let layers = self.ui_state.tools_inspector_visible();
@@ -369,14 +374,13 @@ impl View {
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(CHROME_SECTION_GAP))
-            .child(self.render_display_options(colors, cx))
-            .child(self.render_data_overlays(colors, cx))
-            .child(self.render_slime_analysis(colors, cx))
-            .child(self.render_selection_tools(colors, cx))
+        let selecting=self.professional.volume_selection.is_some();
+        let mut panel=div().flex().flex_col().gap(px(CHROME_SECTION_GAP));
+        if selecting {panel=panel.child(self.render_selection_tools(colors,cx));}
+        panel=panel.child(self.render_display_options(colors,cx))
+            .child(self.render_data_overlays(colors,cx)).child(self.render_slime_analysis(colors,cx));
+        if !selecting {panel=panel.child(self.render_selection_tools(colors,cx));}
+        panel
     }
 
     fn render_display_options(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> Div {
@@ -754,6 +758,15 @@ impl View {
             let track_top = ((world_max - volume.max[1]) as f32 / span * 112.0).clamp(0.0, 112.0);
             let track_height = ((volume.max[1] - volume.min[1] + 1) as f32 / span * 112.0).max(2.0);
             let layer_top = ((world_max - self.y_layer) as f32 / span * 112.0).clamp(0.0, 112.0);
+            panel=panel.child(self.input_fields.height_fill_block.clone())
+                .child(toolbar_button(colors,t!("MapViewer.fill_height_selection")).on_mouse_down(
+                    MouseButton::Left,cx.listener(|this,_,window,cx|{
+                        if this.input_fields.height_fill_block.read(cx).is_focused(window,cx){
+                            this.input_fields.height_fill_block.update(cx,|picker,cx|picker.cancel(window,cx));
+                            return;
+                        }
+                        this.fill_2d_height_selection(cx);
+                    })));
             panel = panel
                 .child(status_badge(
                     colors,
@@ -980,34 +993,6 @@ impl View {
                                     cx.listener(|this, _, _, cx| {
                                         this.clear_2d_height_selection(cx)
                                     }),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .w(px(170.0))
-                                .h(px(30.0))
-                                .border_1()
-                                .border_color(colors.border)
-                                .child(
-                                    Input::new(&self.input_fields.height_fill_block)
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .focus_bordered(false)
-                                        .w_full()
-                                        .h_full(),
-                                ),
-                        )
-                        .child(
-                            toolbar_button(colors, t!("MapViewer.fill_height_selection"))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.fill_2d_height_selection(cx)),
                                 ),
                         ),
                 );

@@ -45,6 +45,8 @@ struct NavigationState {
     camera: World3dCamera,
     keys_down: HashSet<String>,
     last_motion_at: Option<Instant>,
+    // Both the terrain and its interaction overlay sample the same GPU frame.
+    sampled: Option<(Instant, World3dCamera)>,
     #[cfg(test)]
     scripted_input: bool,
 }
@@ -55,6 +57,7 @@ impl World3dNavigation {
             camera,
             keys_down: HashSet::new(),
             last_motion_at: None,
+            sampled: None,
             #[cfg(test)]
             scripted_input: false,
         })))
@@ -105,6 +108,10 @@ impl World3dNavigation {
         changed
     }
 
+    pub(super) fn is_moving(&self) -> bool {
+        !self.state().keys_down.is_empty()
+    }
+
     pub(super) fn clear_keys(&self) {
         let mut state = self.state();
         #[cfg(test)]
@@ -131,8 +138,22 @@ impl World3dNavigation {
     // while the GPU owner is still presenting a previously queued SceneView.
     pub(super) fn sample_camera(&self, now: Instant, render_origin: [i32; 3]) -> Camera {
         let mut state = self.state();
+        if let Some((sampled_at, camera)) = state.sampled
+            && now <= sampled_at
+        {
+            return camera.gpu_camera(render_origin);
+        }
         state.tick_motion(now);
-        state.camera.gpu_camera(render_origin)
+        let camera = state.camera;
+        state.sampled = Some((now, camera));
+        camera.gpu_camera(render_origin)
+    }
+
+    /// Input must use the same projection as the most recently sampled scene,
+    /// rather than the periodically refreshed inspector camera.
+    pub(super) fn presented_camera(&self) -> World3dCamera {
+        let state = self.state();
+        state.sampled.map_or(state.camera, |(_, camera)| camera)
     }
 }
 
@@ -140,6 +161,9 @@ impl NavigationState {
     fn tick_motion(&mut self, now: Instant) {
         if self.keys_down.is_empty() {
             self.last_motion_at = None;
+            return;
+        }
+        if self.last_motion_at.is_some_and(|previous| now <= previous) {
             return;
         }
         let delta_seconds = self
@@ -223,6 +247,23 @@ impl World3dCamera {
 
     pub fn add_ortho_height(&mut self, factor: f32) {
         self.ortho_height = (self.ortho_height * factor).clamp(MIN_ORTHO_HEIGHT, MAX_ORTHO_HEIGHT);
+    }
+
+    /// Zoom the presented view rather than changing the movement speed.
+    /// Perspective moves along the pointer ray; orthographic keeps its ray
+    /// origin in place. The selected world coordinates are never changed.
+    pub(super) fn zoom_at_pointer(&mut self,x:f32,y:f32,aspect:f32,steps:f32,depth:f64){
+        let (origin,ray)=self.ray(x,y,aspect);
+        if self.projection==World3dProjectionKind::Orthographic{
+            self.add_ortho_height(1.18_f32.powf(-steps));
+            let(after,_)=self.ray(x,y,aspect);
+            for i in 0..3{self.position[i]+=origin[i]-after[i];}
+        }else{
+            let depth=depth.clamp(1.,4096.);
+            let amount=(depth*(1.-1.18_f64.powf(-f64::from(steps)))).clamp(-256.,(depth-0.8).max(0.));
+            for i in 0..3{self.position[i]+=ray[i]*amount;}
+        }
+        self.position[1]=self.position[1].clamp(-512.,1024.);
     }
 
     pub fn toggle_projection(&mut self) {
@@ -352,11 +393,9 @@ impl World3dCamera {
 
     /// Frames a selection from outside its center.
     pub fn frame_selection(&mut self, selection: &World3dSelection) {
-        let center = [
-            (f64::from(selection.min[0]) + f64::from(selection.max[0] + 1)) * 0.5,
-            (f64::from(selection.min[1]) + f64::from(selection.max[1] + 1)) * 0.5,
-            (f64::from(selection.min[2]) + f64::from(selection.max[2] + 1)) * 0.5,
-        ];
+        let center: [f64; 3] = std::array::from_fn(|i| {
+            (f64::from(selection.min[i]) + f64::from(selection.max[i]) + 1.) * 0.5
+        });
         let size = selection.size();
         let span = f64::from(size[0].max(size[2]).max(size[1])).max(8.0);
         self.position = [
@@ -364,8 +403,9 @@ impl World3dCamera {
             center[1] + span * 0.8,
             center[2] + span * 0.9,
         ];
-        self.yaw = -2.356_194_5;
-        self.pitch = 0.7;
+        self.yaw = std::f32::consts::FRAC_PI_4;
+        self.pitch = (0.8_f32 / (2.0_f32.sqrt() * 0.9)).atan();
+        self.ortho_height = ((span * 1.8) as f32).clamp(MIN_ORTHO_HEIGHT, MAX_ORTHO_HEIGHT);
     }
 }
 
@@ -388,6 +428,23 @@ fn wrap_angle(value: f32) -> f32 {
 }
 #[cfg(test)]
 mod tests {
+    #[::std::prelude::v1::test]
+    fn pointer_zoom_preserves_the_world_ray(){
+        let mut camera=World3dCamera{position:[50.,100.,50.],yaw:0.4,pitch:0.3,..World3dCamera::default()};
+        for projection in [World3dProjectionKind::Perspective,World3dProjectionKind::Orthographic]{
+            camera.projection=projection;
+            let (origin,ray)=camera.ray(0.4,-0.3,1.7);
+            let point:[f64;3]=std::array::from_fn(|i|origin[i]+ray[i]*30.);
+            let before=camera.position;
+            camera.zoom_at_pointer(0.4,-0.3,1.7,-2.,30.);
+            assert_ne!(camera.position,before);
+            let (after,direction)=camera.ray(0.4,-0.3,1.7);
+            let delta:[f64;3]=std::array::from_fn(|i|point[i]-after[i]);
+            let distance=delta.into_iter().zip(direction).map(|(a,b)|a*b).sum::<f64>();
+            for i in 0..3{assert!((delta[i]-direction[i]*distance).abs()<0.001);}
+        }
+    }
+
     use super::*;
     use crate::ui::window::map_viewer::world3d::types::{World3dProjectionKind, World3dSelection};
     use bedrock_world::Dimension;
@@ -470,6 +527,24 @@ mod tests {
     }
 
     #[test]
+    fn terrain_and_overlay_share_one_camera_per_frame_even_with_input_between_samples() {
+        let navigation = World3dNavigation::new(World3dCamera::default());
+        navigation.set_key("d", true);
+        let frame = Instant::now() + std::time::Duration::from_millis(20);
+        let terrain = navigation.sample_camera(frame, [0; 3]);
+        navigation.update_camera(|camera| camera.rotate_look(0.7, 0.2));
+        let overlay = navigation.sample_camera(frame, [0; 3]);
+        assert_eq!(terrain.eye, overlay.eye);
+        assert_eq!(terrain.target, overlay.target);
+        let next = navigation.sample_camera(frame + std::time::Duration::from_millis(8), [0; 3]);
+        assert_ne!(next.target, terrain.target);
+        assert_eq!(
+            navigation.presented_camera().gpu_camera([0; 3]).eye,
+            next.eye
+        );
+    }
+
+    #[test]
     fn rays_are_finite_and_normalized_at_extreme_pitch() {
         let mut camera = World3dCamera::default();
         camera.pitch = 1.5;
@@ -506,5 +581,10 @@ mod tests {
         assert!(camera.position[0] > 0.0);
         assert!(camera.position[1] > 79.0);
         assert!(camera.position[2] > 0.0);
+        let center = [8., 72., 8.];
+        let direction = normalize3(std::array::from_fn(|i| center[i] - camera.position[i]));
+        for (actual, expected) in camera.forward().into_iter().zip(direction) {
+            assert_close(actual as f32, expected as f32);
+        }
     }
 }

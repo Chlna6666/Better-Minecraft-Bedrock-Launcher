@@ -111,6 +111,22 @@ pub(super) struct Studio {
     error: Option<String>,
 }
 
+#[cfg(all(windows,debug_assertions))]
+pub(super) fn native_material_fixture(path:PathBuf,window:&mut Window,cx:&mut App)->Entity<Studio>{
+    let studio=cx.new(|cx|Studio::new(Some(Init{
+        version:None,world_name:"2D material smoke".into(),world_path:path,initial_mode:RenderMode::SurfaceBlocks,
+    }),window,cx));
+    studio.update(cx,|studio,cx|{
+        if let Some(document)=studio.worlds.first(){
+            document.view.update(cx,|view,cx|{
+                let selection=super::world3d::World3dSelection::from_corners(Dimension::Overworld,[2,-60,2],[5,-60,5]);
+                view.set_selection_from_editor(Dimension::Overworld,Some(selection),cx);
+            });
+        }
+    });
+    studio
+}
+
 impl Studio {
     fn new(init: Option<Init>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let fields: [Entity<InputState>; 5] =

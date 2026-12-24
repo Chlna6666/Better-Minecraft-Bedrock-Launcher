@@ -314,7 +314,7 @@ impl View {
             )
     }
 
-    fn render_import_result(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_import_result(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> Div {
         let body = match self.ui_state.active_right_panel {
             MapViewerRightPanel::MapImage => self.render_map_image_comparison(colors),
             MapViewerRightPanel::ImageGenerator => self.render_block_comparison(colors, cx),
@@ -333,6 +333,7 @@ impl View {
     }
 
     pub(super) fn stack_source_and_result(&self) -> bool {
+        if self.world3d.import_controls_3d {return true;}
         let width = self.window_width - super::layout::IDE_ACTIVITY_WIDTH
             - if self.ui_state.parameters_hidden { 0. } else { self.ui_state.right_panel_width + super::layout::IDE_SPLITTER_WIDTH };
         // Prefer side-by-side when stacking would leave two tiny letterboxes.

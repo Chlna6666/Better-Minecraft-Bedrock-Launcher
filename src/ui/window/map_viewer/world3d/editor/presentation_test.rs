@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), allow(unused_imports))]
 use super::{ThemeState, World3dEditorInit, World3dEditorView, World3dWorldKey, window_options};
 use bedrock_world::{ChunkPos, Dimension};
 use gpui::{
@@ -139,7 +140,7 @@ fn streaming_editor_presents_while_moving() {
         .map(PathBuf::from)
         .into_iter()
         .collect();
-    let view_radius = std::env::var("BMCBL_WORLD3D_TEST_RADIUS").map_or(32, |value| {
+    let view_radius = std::env::var("BMCBL_WORLD3D_TEST_RADIUS").map_or(64, |value| {
         value.parse::<i32>().expect("valid benchmark view radius")
     });
     assert!((1..=super::WORLD3D_MAX_VIEW_RADIUS).contains(&view_radius));
@@ -320,4 +321,146 @@ fn streaming_editor_presents_while_moving() {
         measured.load(Ordering::Acquire),
         "editor streaming acceptance failed"
     );
+}
+
+
+/// Native interactive regression fixture for the actual editor Render/input path.
+/// The normal Rust test runner uses a synthetic GPUI dispatcher, which cannot
+/// create the real Windows HWND reliably. Invoke the Debug application directly:
+///
+///   target/debug/BMCBL.exe --world3d-ui-smoke
+///
+/// This only opens a temporary, synthetic world; it bypasses launcher startup,
+/// user accounts, file associations and persisted preferences. No Release entry.
+#[cfg(debug_assertions)]
+pub(crate) fn native_interaction_fixture() -> anyhow::Result<()> {
+    use super::{World3dSelection, World3dTool};
+    use crate::ui::state::i18n::I18n;
+    use bedrock_world::world::{CreateOptions, FlatWorldPlan};
+    let two_d=std::env::args_os().nth(2).as_deref()==Some(std::ffi::OsStr::new("--2d"));
+    if two_d {
+        let sandbox=PathBuf::from(std::env::var_os("BMCBL_EDIT_TEST_PROFILE").ok_or_else(||anyhow::anyhow!("isolated test profile required"))?);
+        anyhow::ensure!(sandbox.join("edit-probe-only.marker").is_file() && std::env::var_os("APPDATA").as_deref()==Some(sandbox.as_os_str()),"refuse non-isolated profile");
+        crate::tasks::runtime::initialize_app_runtime()?;
+    }
+    let temporary = tempfile::tempdir()?;
+    let world_path = temporary.path().join("world");
+    let mut create_options = CreateOptions::new("3D smoke fixture", 1);
+    create_options.last_opened_with_version = Some([1,26,40,5,0]);
+    FlatWorldPlan::parse(7, 7, "stone*2, dirt*2, grass_block*1")?
+        .create_new(&world_path, create_options)?;
+    let pack=world_path.join("behavior_packs/test");
+    std::fs::create_dir_all(pack.join("blocks"))?;
+    let uuid="12345678-1234-1234-1234-123456789abc";
+    std::fs::write(pack.join("manifest.json"),serde_json::json!({"header":{"uuid":uuid,"version":[1,0,0]},"modules":[{"type":"data"}]}).to_string())?;
+    std::fs::write(pack.join("blocks/lamp.json"),serde_json::json!({"minecraft:block":{"description":{"identifier":"smoke:lantern","states":{"smoke:lit":[false,true]}}}}).to_string())?;
+    std::fs::write(world_path.join("world_behavior_packs.json"),serde_json::json!([{"pack_id":uuid,"version":[1,0,0]}]).to_string())?;
+    let resource=world_path.join("resource_packs/test");
+    std::fs::create_dir_all(resource.join("texts"))?;
+    let resource_uuid="12345678-1234-1234-1234-123456789abd";
+    std::fs::write(resource.join("manifest.json"),serde_json::json!({"header":{"uuid":resource_uuid,"version":[1,0,0]},"modules":[{"type":"resources"}]}).to_string())?;
+    std::fs::write(resource.join("texts/zh_CN.lang"),"tile.smoke:lantern.name=测试灯笼\n")?;
+    std::fs::write(resource.join("texts/en_US.lang"),"tile.smoke:lantern.name=Smoke Lantern\n")?;
+    std::fs::write(world_path.join("world_resource_packs.json"),serde_json::json!([{"pack_id":resource_uuid,"version":[1,0,0]}]).to_string())?;
+    let selection = World3dSelection::from_corners(
+        Dimension::Overworld, [2,-60,2], [11,-53,11]
+    );
+    let init = World3dEditorInit {
+        world_key: World3dWorldKey::from_path(&world_path),
+        world_path,
+        world_name: "3D interaction smoke".into(),
+        dimension: Dimension::Overworld,
+        spawn: Some([8.5,-49.,18.5]),
+        spawn_source: "isolated fixture".to_string(),
+        package_roots: std::env::var_os("BMCBL_WORLD3D_TEST_PACKAGE").map(PathBuf::from).into_iter().collect(),
+        owner: None,
+        initial_target: None,
+        initial_selection: Some(selection),
+        view_radius: 5,
+    };
+    let opened = Arc::new(AtomicBool::new(false));
+    let result = Arc::clone(&opened);
+    gpui_platform::application_with_renderer_options(RendererOptions {
+        backend: RendererBackend::NovaDx11,
+        fallback: RendererFallback::Disabled,
+        power_preference: GpuPowerPreference::HighPerformance,
+        ..RendererOptions::default()
+    })
+    .with_assets(crate::assets::asset_source::AppAssets)
+    .with_platform_default_font(gpui::DefaultFontConfig::system_family("Microsoft YaHei UI"))
+    .run(move |cx| {
+        crate::utils::ui_thread::mark_event_loop_thread();
+        let mut i18n = I18n::new();
+        i18n.set_locale(crate::i18n::Locale::ZhCn);
+        assert!(i18n.clone().register_global().is_ok());
+        cx.set_global(i18n);
+        cx.set_global(ThemeState::default());
+        crate::ui::components::input::init(cx);
+        if std::env::var_os("BMCBL_WORLD3D_TEST_TRACE_KEYS").is_some(){
+            cx.intercept_keystrokes(|event,_,_|eprintln!("fixture key: {}",event.keystroke.key)).detach();
+        }
+        if two_d {
+            // The linked 3D window is a production RootView. Supply only its
+            // ordinary empty application state; don't run launcher startup or
+            // touch real user configuration just to exercise a test editor.
+            cx.set_global(crate::ui::window::debug::DebugState::default());
+            cx.default_global::<crate::ui::state::diagnostics::DiagnosticsState>();
+            cx.default_global::<crate::ui::components::toast::ToastState>();
+            cx.set_global(crate::ui::components::dropdown::DropdownOverlayState::default());
+            cx.set_global(crate::ui::state::agreement::AgreementState::default());
+            cx.set_global(crate::ui::state::launch_prereq::LaunchPrereqState::default());
+            cx.set_global(crate::ui::overlays::storage_migration::StorageMigrationState::new(None));
+            cx.set_global(crate::ui::views::download::state::DownloadPageState::default());
+            cx.set_global(crate::ui::state::local_versions::LocalVersionsState::default());
+            let mut launcher=crate::ui::state::launcher::LauncherState::default();
+            if let Some(path)=init.package_roots.first(){launcher.package_path=path.to_string_lossy().as_ref().into();}
+            cx.set_global(launcher);
+            super::super::super::init(cx);
+            let title=gpui::SharedString::from("2D material smoke");
+            let options=window_options(cx,title.clone());
+            let path=init.world_path.clone();
+            let window=cx.open_window(options,move|window,cx|{
+                let view=super::super::super::studio::native_material_fixture(path.clone(),window,cx);
+                window.set_title(&title);
+                window.on_window_should_close(cx,move|_,cx|{
+                    if let Ok(world)=bedrock_world::World::open(&path,bedrock_world::world::OpenOptions{read_only:true,..Default::default()}){
+                        let records=world.block_states(Dimension::Overworld,[bedrock_world::BlockPos{x:2,y:-60,z:2},bedrock_world::BlockPos{x:5,y:-60,z:5},bedrock_world::BlockPos{x:6,y:-60,z:6}]);
+                        eprintln!("2D fixture final states: {records:?}");
+                    }
+                    cx.quit();true
+                });
+                window.activate_window();view
+            });
+            match window{Ok(_)=>result.store(true,Ordering::Release),Err(error)=>{eprintln!("2D smoke window: {error:#}");cx.quit();}}
+            cx.activate(true);
+            return;
+        }
+        let title = gpui::SharedString::from("BMCBL - 3D interaction smoke");
+        let options = window_options(cx, title.clone());
+        let window = cx.open_window(options, move |window, cx| {
+            window.set_title(&title);
+            window.on_window_should_close(cx, |_, cx| {
+                cx.quit();
+                true
+            });
+            let view = cx.new(|cx| {
+                let mut editor = World3dEditorView::new(init, window, cx);
+                editor.tool = World3dTool::Select;
+                editor.camera.frame_selection(&selection);
+                editor.navigation.set_camera(editor.camera);
+                editor.update_target_scene();
+                editor.request_view_update(true, cx);
+                editor
+            });
+            window.activate_window();
+            view
+        });
+        match window {
+            Ok(_) => result.store(true, Ordering::Release),
+            Err(error) => { eprintln!("3D smoke window: {error:#}"); cx.quit(); }
+        }
+        cx.activate(true);
+    });
+    anyhow::ensure!(opened.load(Ordering::Acquire), "3D fixture window did not open");
+    Ok(())
 }

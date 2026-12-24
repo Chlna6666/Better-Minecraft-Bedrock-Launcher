@@ -325,7 +325,7 @@ impl View {
         }
         self.set_professional_detail(None, cx);
         self.refresh_chunk_tree_if_selected();
-        self.notify_world3d_mutation(invalidation.affected_chunks(), cx);
+        self.notify_world3d_mutation(invalidation, cx);
     }
 
     pub(super) fn invalidate_tiles_for_chunks(

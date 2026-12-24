@@ -261,6 +261,11 @@ impl View {
 
     /// Explicit placement operation; moving or zooming the world viewport has no write side effect.
     fn center_map_frame_anchor(&mut self, cx: &mut Context<Self>) {
+        if self.world3d.import_controls_3d {
+            // Do not use the hidden 2D viewport center as a world coordinate.
+            self.begin_map_frame_center_pick(cx);
+            return;
+        }
         let position = self.viewport.center_block(self.active_layout);
         self.set_map_frame_anchor(position, cx);
     }

@@ -56,31 +56,51 @@ pub(super) struct Preview3dMesh {
 }
 
 impl Preview3dMesh {
+    fn placement_leaf_transform(world_origin: [i32; 3], transform: Transform) -> Transform {
+        // Flatten the former preview-only hierarchy. This is precisely the
+        // composition of root TRS and the child's pure translation, so each
+        // preview mesh can stay a stable independent root leaf.
+        let local = Vec3::new(
+            world_origin[0] as f32,
+            world_origin[1] as f32,
+            world_origin[2] as f32,
+        );
+        Transform {
+            translation: transform.matrix().transform_point(local),
+            ..transform
+        }
+    }
+
     pub(super) fn append_world_preview(
         &self,
         scene: &mut Scene,
         transform: Transform,
+    ) -> Result<Vec<gpui_3d::NodeId>, String> {
+        self.chunk_meshes.iter().map(|chunk| {
+            scene.insert(
+                None,
+                Node::new()
+                    .with_mesh(chunk.mesh.clone())
+                    .with_materials([import_preview_material()])
+                    .with_transform(Self::placement_leaf_transform(chunk.world_origin, transform)),
+            ).map_err(|error| error.to_string())
+        }).collect()
+    }
+
+    pub(super) fn update_world_preview(
+        &self,
+        scene: &mut Scene,
+        nodes: &[gpui_3d::NodeId],
+        transform: Transform,
     ) -> Result<(), String> {
-        let root = scene
-            .insert(None, Node::new().with_transform(transform))
-            .map_err(|error| error.to_string())?;
-        for chunk in &self.chunk_meshes {
-            scene
-                .insert(
-                    Some(root),
-                    Node::new()
-                        .with_mesh(chunk.mesh.clone())
-                        .with_materials([import_preview_material()])
-                        .with_transform(Transform {
-                            translation: Vec3::new(
-                                chunk.world_origin[0] as f32,
-                                chunk.world_origin[1] as f32,
-                                chunk.world_origin[2] as f32,
-                            ),
-                            ..Transform::IDENTITY
-                        }),
-                )
-                .map_err(|error| error.to_string())?;
+        if nodes.len() != self.chunk_meshes.len() || nodes.iter().any(|id| scene.node(*id).is_none()) {
+            return Err("preview node set changed".into());
+        }
+        for (chunk, id) in self.chunk_meshes.iter().zip(nodes.iter().copied()) {
+            let next = Self::placement_leaf_transform(chunk.world_origin, transform);
+            if scene.node(id).is_some_and(|node| node.transform != next) {
+                scene.node_mut(id).expect("checked preview node").transform = next;
+            }
         }
         Ok(())
     }
@@ -1325,6 +1345,32 @@ fn vec3_length(value: [f32; 3]) -> f32 {
 
 fn canonical_f32_bits(value: f32) -> u32 {
     if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_flattened_leaf_preserves_original_hierarchical_transform() {
+    for angle in [0., std::f32::consts::FRAC_PI_2, std::f32::consts::PI] {
+        for mirror in [1., -1.] {
+            let root = Transform {
+                translation: Vec3::new(13., 64., -8.),
+                rotation: gpui_3d::Quat::from_axis_angle(Vec3::Y, angle).unwrap(),
+                scale: Vec3::new(mirror, 1., -mirror),
+            };
+            let local = [32, -16, 48];
+            let child = Transform {
+                translation: Vec3::new(local[0] as f32, local[1] as f32, local[2] as f32),
+                ..Transform::IDENTITY
+            };
+            let leaf = Preview3dMesh::placement_leaf_transform(local, root);
+            let old = root.matrix() * child.matrix();
+            for p in [Vec3::ZERO, Vec3::new(1.5, 2.5, 3.5), Vec3::new(16.,16.,16.)] {
+                let a = old.transform_point(p);
+                let b = leaf.matrix().transform_point(p);
+                assert!((a.x-b.x).abs() < 0.0001 && (a.y-b.y).abs() < 0.0001 && (a.z-b.z).abs() < 0.0001);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

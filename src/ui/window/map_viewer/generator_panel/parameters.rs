@@ -5,9 +5,17 @@ impl View {
         &self,
         colors: &ThemeColors,
         cx: &mut Context<Self>,
+        page: super::super::state::ImportInspectorPage,
     ) -> Div {
+        use super::super::state::ImportInspectorPage as Page;
+        let compact = page != Page::All;
         let busy = self.generator_busy();
-        div().flex().flex_col().gap(px(14.0))
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(if compact { 8.0 } else { 14.0 }))
+            .when(page.includes(Page::Shape), |panel| {
+                panel
                     .child(inspector::section_title(
                         colors,
                         t!("MapViewer.generator.parameters.section_target_size"),
@@ -24,9 +32,7 @@ impl View {
                             div()
                                 .text_size(px(11.0))
                                 .text_color(colors.text_secondary)
-                                .child(t!(
-                                    "MapViewer.generator.parameters.size_updated_preparing"
-                                )),
+                                .child(t!("MapViewer.generator.parameters.size_updated_preparing")),
                         )
                     })
                     .child({
@@ -70,8 +76,11 @@ impl View {
                             colors,
                             t!("MapViewer.generator.parameters.unit_blocks"),
                             crate::ui::components::numeric_field::numeric_step_button(
-                                colors, "−", !busy && size > 1,
-                            ).when(!busy && size > 1, |button| {
+                                colors,
+                                "−",
+                                !busy && size > 1,
+                            )
+                            .when(!busy && size > 1, |button| {
                                 button.on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
@@ -80,8 +89,11 @@ impl View {
                                 )
                             }),
                             crate::ui::components::numeric_field::numeric_step_button(
-                                colors, "+", !busy && size < 384,
-                            ).when(!busy && size < 384, |button| {
+                                colors,
+                                "+",
+                                !busy && size < 384,
+                            )
+                            .when(!busy && size < 384, |button| {
                                 button.on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
@@ -105,23 +117,21 @@ impl View {
                                     .child(t!("MapViewer.generator.parameters.common_sizes")),
                             )
                             .child(div().flex_1())
-                            .children(
-                                [16_u16, 64, 128, 256].into_iter().map(|size| {
-                                    choice::chip(
-                                        colors,
-                                        format!("{size}"),
-                                        self.generator.options.longest_side_blocks == size,
+                            .children([16_u16, 64, 128, 256].into_iter().map(|size| {
+                                choice::chip(
+                                    colors,
+                                    format!("{size}"),
+                                    self.generator.options.longest_side_blocks == size,
+                                )
+                                .when(!busy, |button| {
+                                    button.on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.set_obj_precision_size(size, cx)
+                                        }),
                                     )
-                                    .when(!busy, |button| {
-                                        button.on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.set_obj_precision_size(size, cx)
-                                            }),
-                                        )
-                                    })
-                                }),
-                            ),
+                                })
+                            })),
                     )
                     .child(inspector::section_title(
                         colors,
@@ -173,6 +183,9 @@ impl View {
                             .text_color(colors.text_secondary)
                             .child(t!("MapViewer.generator.parameters.fill_mode_hint")),
                     )
+            })
+            .when(page.includes(Page::Material), |panel| {
+                panel
                     .child(inspector::section_title(
                         colors,
                         t!("MapViewer.generator.parameters.section_texture_alpha"),
@@ -180,20 +193,12 @@ impl View {
                     .child(
                         div().flex().flex_wrap().gap(px(6.0)).children(
                             [
-                                (
-                                    1_u8,
-                                    t!("MapViewer.generator.parameters.alpha_keep_edges"),
-                                ),
+                                (1_u8, t!("MapViewer.generator.parameters.alpha_keep_edges")),
                                 (
                                     128,
-                                    t!(
-                                        "MapViewer.generator.parameters.alpha_ignore_below_half"
-                                    ),
+                                    t!("MapViewer.generator.parameters.alpha_ignore_below_half"),
                                 ),
-                                (
-                                    255,
-                                    t!("MapViewer.generator.parameters.alpha_opaque_only"),
-                                ),
+                                (255, t!("MapViewer.generator.parameters.alpha_opaque_only")),
                             ]
                             .into_iter()
                             .map(|(alpha, label)| {
@@ -222,7 +227,10 @@ impl View {
                     .child(
                         div().flex().flex_wrap().gap(px(6.0)).children(
                             [
-                                ([255_u8; 3], t!("MapViewer.generator.parameters.color_white")),
+                                (
+                                    [255_u8; 3],
+                                    t!("MapViewer.generator.parameters.color_white"),
+                                ),
                                 ([128_u8; 3], t!("MapViewer.generator.parameters.color_gray")),
                                 ([0_u8; 3], t!("MapViewer.generator.parameters.color_black")),
                             ]
@@ -246,5 +254,6 @@ impl View {
                             }),
                         ),
                     )
+            })
     }
 }

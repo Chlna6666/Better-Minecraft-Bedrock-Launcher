@@ -6,6 +6,23 @@ impl View {
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.map_image_panel_page(
+            colors,
+            super::super::state::ImportInspectorPage::All,
+            self.ui_state.right_panel_width,
+            cx,
+        )
+    }
+
+    pub(in super::super) fn map_image_panel_page(
+        &self,
+        colors: &ThemeColors,
+        page: super::super::state::ImportInspectorPage,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use super::super::state::ImportInspectorPage as Page;
+        let compact = page != Page::All;
         let operation_busy = self.map_image_operation_busy();
         let can_export = self.map_image.preview.is_some()
             && self.map_image.task_id.as_ref().is_some_and(|id| {
@@ -19,29 +36,33 @@ impl View {
             || self.map_image.preview_done > 0
             || can_export;
         div()
-            .size_full()
+            .w_full()
+            .when(compact,|panel|panel.flex_1())
+            .when(!compact,|panel|panel.h_full())
             .min_w(px(0.0))
             .min_h(px(0.0))
             .flex()
             .flex_col()
-            .child(self.render_import_panel_header(
+            .when(!compact,|panel|panel.child(self.render_import_panel_header(
                 colors,
                 t!("MapViewer.imagegen.render.title"),
                 cx,
-            ))
+            )))
             .child(
                 div()
+                    .id(("map_image_panel-page",page as usize))
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scrollbar()
-                    .p(px(14.0))
+                    .p(px(if compact{10.0}else{14.0}))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
-                    .child(inspector::section_title(
+                    .gap(px(if compact{8.0}else{12.0}))
+                    .when(page.includes(Page::Source), |panel|panel
+                    .when(!compact,|panel|panel.child(inspector::section_title(
                         colors,
                         t!("MapViewer.imagegen.render.section_source"),
-                    ))
+                    )))
                     .child(crate::ui::components::inspector::source_card(
                         colors,
                         if self.map_image.pending_bundle.is_some() {
@@ -91,6 +112,8 @@ impl View {
                             },
                         ))
                     })
+                    )
+                    .when(page.includes(Page::Placement),|panel|panel
                     .child(inspector::section_title(
                         colors,
                         t!("MapViewer.imagegen.render.section_target"),
@@ -242,7 +265,7 @@ impl View {
                                         },
                                     )),
                             )
-                            .child(
+                            .when(!compact,|panel|panel.child(
                                 crate::ui::components::button::secondary_button(
                                     colors,
                                     "map-frame-use-viewport-center",
@@ -254,15 +277,18 @@ impl View {
                                         this.center_map_frame_anchor(cx);
                                     }),
                                 ),
-                            )
+                            ))
                             .child(
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(colors.text_secondary)
-                                    .child(t!("MapViewer.imagegen.render.frame_drag_hint")),
+                                    .child(if self.world3d.import_controls_3d{"在当前 3D 场景点击顶部表面定位，写入前仍需检查放置区域。".into()}else{t!("MapViewer.imagegen.render.frame_drag_hint")}),
                             ),
                     )
-                    .child(inspector::field_group(colors).child(self.render_import_height(colors, cx)))
+                    ))
+                    .when(page.includes(Page::Material)&&self.map_image.install_destination==MapImageInstallDestination::NewUpFrame,|panel|panel
+                    .when(compact,|panel|panel.child(inspector::section_title(colors,t!("MapViewer.imagegen.render.section_frame_placement"))))
+                    .child(inspector::field_group(colors).child(self.render_import_height_with_width(colors,cx,width)))
                     .child(div().flex().flex_wrap().gap(px(6.0)).children(
                         [
                             ("minecraft:stone", t!("MapViewer.imagegen.render.support_stone")),
@@ -300,7 +326,7 @@ impl View {
                             .text_size(px(11.0))
                             .text_color(colors.text_secondary)
                             .child(t!("MapViewer.imagegen.render.support_hint")),
-                    ))
+                    )
                     .child(
                         div()
                             .w_full()
@@ -328,6 +354,8 @@ impl View {
                             .text_color(colors.text_secondary)
                             .child(t!("MapViewer.imagegen.render.grid_numbering_hint")),
                     )
+                    )
+                    .when(page.includes(Page::Shape),|panel|panel
                     .child(inspector::section_title(
                         colors,
                         t!("MapViewer.imagegen.render.section_map_grid"),
@@ -358,6 +386,8 @@ impl View {
                             .child(self.render_grid_axis(GridAxis::Columns, colors, cx))
                             .child(self.render_grid_axis(GridAxis::Rows, colors, cx)),
                     )
+                    )
+                    .when(page.includes(Page::Sampling),|panel|panel
                     .child(inspector::section_title(
                         colors,
                         t!("MapViewer.imagegen.render.section_fit_sampling"),
@@ -477,9 +507,8 @@ impl View {
                                     )
                             }),
                     ))
-                    ,
+                    ),
             )
             .into_any_element()
     }
 }
-

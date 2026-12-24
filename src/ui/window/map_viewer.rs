@@ -1,5 +1,7 @@
 mod actions;
 mod bottom_panel;
+mod block_catalog;
+mod block_picker;
 mod canvas;
 mod editor;
 #[cfg(debug_assertions)]

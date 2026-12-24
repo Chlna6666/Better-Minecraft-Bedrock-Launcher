@@ -2500,7 +2500,11 @@ impl View {
     }
 
     pub(super) fn open_import_structure_dialog(&mut self, cx: &mut Context<Self>) {
-        let target = self.viewport_center_chunk_pos();
+        let target=self.viewport_center_chunk_pos();
+        self.open_import_structure_dialog_at(target,cx);
+    }
+
+    pub(super) fn open_import_structure_dialog_at(&mut self,target:ChunkPos,cx:&mut Context<Self>){
         let Some(path) = pick_file_path(
             None,
             "Bedrock Region / Structure",
@@ -2515,6 +2519,12 @@ impl View {
             return;
         };
         let path = PathBuf::from(path);
+        if self.world3d.import_controls_3d && (region_package::is_path(&path)||mcstructure::is_mcstructure_path(&path)) {
+            // The chosen external file supersedes the conversion result.
+            // Closing just the parameter dock would leave the old conversion
+            // source and late preview task active.
+            self.navigate_workspace(Workspace::Map,cx);
+        }
         if region_package::is_path(&path) {
             self.import_region_package_at(path, target, cx);
         } else if mcstructure::is_mcstructure_path(&path) {

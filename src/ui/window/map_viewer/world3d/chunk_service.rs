@@ -553,6 +553,132 @@ fn partition_section_faces(
     sections
 }
 
+/// Ordinary cube face/AO samples reach one cell across horizontal boundaries.
+fn edit_cube_targets(pos: ChunkPos, min: [i32; 3], max: [i32; 3]) -> Option<Vec<ChunkPos>> {
+    if (0..3).any(|i| min[i] > max[i]) || [min, max].iter().any(|p|
+        p[0].div_euclid(16) != pos.x || p[2].div_euclid(16) != pos.z) { return None; }
+    let mut targets = Vec::with_capacity(4);
+    for z in min[2].saturating_sub(1).div_euclid(16)..=max[2].saturating_add(1).div_euclid(16) {
+        for x in min[0].saturating_sub(1).div_euclid(16)..=max[0].saturating_add(1).div_euclid(16) {
+            targets.push(ChunkPos { x, z, ..pos });
+        }
+    }
+    Some(targets)
+}
+
+fn edit_height_bands(min: i32, max: i32) -> (i32, i32) {
+    // One-cell face/AO halo plus the upper face's integer boundary.
+    (min.saturating_sub(2).div_euclid(MESH_BAND_BLOCKS),
+     max.saturating_add(2).div_euclid(MESH_BAND_BLOCKS))
+}
+
+#[cfg(test)]
+#[test]
+fn local_edit_material_matches_full_scene_across_an_edge_and_height_boundary() {
+    use bedrock_world::world::{FlatWorldPlan, CreateOptions};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("band-oracle");
+    FlatWorldPlan::parse(5, 5, "stone*1").unwrap()
+        .create_new(&path, CreateOptions::new("band oracle", 1)).unwrap();
+    let dim = Dimension::Overworld;
+    let write = |xyz: [i32; 3], name: &str| {
+        let world = World::open(&path, OpenOptions { read_only: false, ..Default::default() }).unwrap();
+        bedrock_world::editor::set_block_state(&world, dim, bedrock_world::BlockPos {
+            x: xyz[0], y: xyz[1], z: xyz[2] }, BlockState { name: name.into(),
+            states: Default::default(), version: Some(18_168_865) },
+            &bedrock_world::WriteGuard::confirmed(path.clone(), "band oracle")).unwrap();
+    };
+    let pos = ChunkPos { dimension: dim, x: 0, z: 0 };
+    let edge = [15, 63, 8];
+    for xyz in [edge, [16,64,8], [8,145,8]] { write(xyz, "minecraft:stone"); }
+    let mut worker = Worker::new(&ChunkServiceConfig { world_path: path.clone(),
+        world_name: "band oracle".into(), dimension: dim, package_roots: Vec::new(), view_radius: 64 },
+        World::open(&path, OpenOptions { read_only: true, ..Default::default() }).unwrap());
+    worker.view = ViewState { generation: 1, dimension: dim, camera: [8.,96.,8.],
+        forward_xz: [0., -1.], forward_y: -0.5, radius:64, view_distance:1024. };
+    let coords: Vec<_> = (-2..=2).flat_map(|z| (-2..=2).map(move |x| ChunkPos {x,z,..pos})).collect();
+    for (p, chunk) in worker.load_batch(&coords).chunks { worker.cache.insert(p, chunk.unwrap().unwrap()); }
+    let (tx, rx) = sync_channel(512);
+    let hold = || rx.try_iter().filter_map(|e| match e {
+        ChunkServiceEvent::Chunk(payload) => Some(payload.mesh), _ => None }).collect::<Vec<_>>();
+    worker.mesh_targets(&tx,&coords,MeshTargetScope::ChangedOnly);
+    let mut held = hold();
+    let east = ChunkPos {x:1,..pos};
+    let meshes = |w: &Worker| w.published_sections.iter().filter_map(|(&(p,y),m)|
+        (p == pos || p == east).then(|| ((p,y),m.upgrade().unwrap()))).collect::<BTreeMap<_,_>>();
+    let before = meshes(&worker);
+    assert!(before.contains_key(&(pos,2)));
+    assert!(worker.boundary_pairs.contains(&(pos.min(east), pos.max(east))),
+        "co-meshed neighbors are resident even while temporarily owned by the builder");
+    write(edge,"minecraft:dirt");
+    worker.refresh_edit_reader().unwrap();
+    assert!(worker.try_local_edit(&tx,pos,edge,edge), "certified ordinary cube change");
+    held.extend(hold());
+    let partial = meshes(&worker);
+    assert!(Arc::ptr_eq(&before[&(pos,2)], &partial[&(pos,2)]));
+    assert!(worker.last_reused_sections > 0);
+    assert_eq!(worker.last_mesh_targets,2);
+    assert_eq!(worker.cache[&pos].probe.block_at(edge[0],edge[1],edge[2]).unwrap().state.name, "minecraft:dirt");
+    eprintln!("edit oracle: {} columns, {} retained sections", worker.last_mesh_targets,worker.last_reused_sections);
+    worker.mesh_targets(&tx, &[pos, east], MeshTargetScope::ChangedOnly);
+    held.extend(hold());
+    let full = meshes(&worker);
+    assert!(partial.keys().eq(full.keys()));
+    for (key, actual) in &partial { assert!(same_chunk_render_geometry(actual,&full[key]), "mesh {key:?}"); }
+    worker.lighting = super::rendering::LightingMode::Vanilla;
+    assert!(!worker.try_local_edit(&tx,pos,edge,edge));
+    worker.lighting = super::rendering::LightingMode::NightVision;
+    write(edge,"minecraft:air");
+    worker.refresh_edit_reader().unwrap();
+    assert!(!worker.try_local_edit(&tx,pos,edge,edge), "changed portal occupancy needs normal publication");
+    drop(held);
+}
+
+#[cfg(test)]
+#[test]
+fn local_edit_reader_sees_committed_wal_and_undo_without_reopening_window() {
+    use bedrock_world::world::{FlatWorldPlan, CreateOptions};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("edit-world");
+    FlatWorldPlan::parse(1, 1, "stone*1").unwrap()
+        .create_new(&path, CreateOptions::new("edit test", 1)).unwrap();
+    let reader = World::open(&path, OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    let config = ChunkServiceConfig { world_path: path.clone(), world_name: "edit".into(),
+        dimension: Dimension::Overworld, package_roots: Vec::new(), view_radius: 1 };
+    let mut worker = Worker::new(&config, reader);
+    let pos = ChunkPos { dimension: Dimension::Overworld, x: 0, z: 0 };
+    let at = |worker: &mut Worker| worker.load_chunk(pos).unwrap().unwrap().probe
+        .block_at(8,-64,8).unwrap().state.name.clone();
+    assert_eq!(at(&mut worker),"minecraft:stone");
+    for (before, after) in [("minecraft:stone","minecraft:dirt"),("minecraft:dirt","minecraft:stone")] {
+        let writable = World::open(&path, OpenOptions { read_only: false, ..Default::default() }).unwrap();
+        bedrock_world::editor::set_block_state(&writable, pos.dimension,
+            bedrock_world::BlockPos { x:8,y:-64,z:8 }, BlockState { name: after.to_owned(),
+            states: Default::default(), version: Some(18_168_865) },
+            &bedrock_world::WriteGuard::confirmed(path.clone(), "test edit")).unwrap();
+        drop(writable);
+        assert_eq!(at(&mut worker), before, "the old reader is a pinned snapshot");
+        worker.refresh_edit_reader().unwrap();
+        assert_eq!(at(&mut worker), after);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn local_edit_halo_preserves_negative_borders_and_band_edges() {
+    let p = ChunkPos { x: -1, z: 0, dimension: Dimension::Overworld };
+    let columns = |x, y, z| edit_cube_targets(p, [x,y,z], [x,y,z]).unwrap();
+    assert_eq!(columns(-8,-32,7), vec![p]);
+    assert_eq!(columns(-16,-64,7).len(), 2);
+    let corner = columns(-1,63,15);
+    assert_eq!(corner.len(), 4);
+    assert!(corner.iter().any(|p| p.x == 0 && p.z == 1));
+    assert_eq!(edit_height_bands(-32,-32), (-1,-1));
+    assert_eq!(edit_height_bands(-64,-64), (-2,-1));
+    assert_eq!(edit_height_bands(63,64), (0,1));
+    assert!(edit_cube_targets(p, [-1,0,0], [0,0,0]).is_none());
+}
+
 fn neighbor_affected_bands(min_y: i32, max_y: i32) -> (i32, i32) {
     (
         (min_y - 15).div_euclid(MESH_BAND_BLOCKS),
@@ -1905,6 +2031,7 @@ mod view_tests {
                 assert!(handle.send(super::ChunkServiceCommand::Invalidate {
                     generation: 1,
                     chunks: Vec::new(),
+                    extent: None,
                 }));
             }
             assert!(handle.send(super::ChunkServiceCommand::SetView {
@@ -2746,6 +2873,13 @@ struct CachedChunk {
 }
 
 impl CachedChunk {
+    fn complete_plain_cubes(&self) -> bool {
+        self.frame_displays.is_empty() && self.unexpanded_bands.is_empty() &&
+            self.blocks.as_ref().map_or_else(
+                || self.boundary.as_ref().is_some_and(|halo| halo.plain_opaque),
+                |blocks| blocks.is_plain_opaque())
+    }
+
     fn estimated_cpu_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             .saturating_add(self.bytes)
@@ -3257,6 +3391,9 @@ impl Worker {
         info.block_model_count = models.blocks.len();
         info.resource_pack_count = roots.len();
         info.texture_resolver_errors = resolver.model_errors().len();
+        info.catalog = super::super::block_catalog::BlockCatalog::shared(
+            &config.world_path, &config.package_roots,
+        );
         Self {
             world: Arc::new(world),
             lighting: super::rendering::LightingMode::default(),
@@ -4180,6 +4317,13 @@ impl Worker {
         loaded: &[ChunkPos],
         scope: MeshTargetScope,
     ) {
+        self.mesh_target_bands(tx, loaded, scope, None);
+    }
+
+    fn mesh_target_bands(
+        &mut self, tx: &SyncSender<ChunkServiceEvent>, loaded: &[ChunkPos],
+        scope: MeshTargetScope, edited_bands: Option<(i32, i32)>,
+    ) {
         // Keep hot material metadata across every Section in this mesh wave,
         // not beyond it. Texture eviction and lighting mode changes therefore
         // continue to follow the existing Worker-owned resource lifecycle.
@@ -4531,23 +4675,20 @@ impl Worker {
                     safe = false;
                 }
                 if safe && !bands.is_empty() {
-                    let keep = self
-                        .published_sections
-                        .range((pos, i32::MIN)..=(pos, i32::MAX))
-                        .filter_map(|((_, band), mesh)| {
-                            if bands.iter().any(|&(min, max)| (min..=max).contains(band)) {
-                                return None;
-                            }
-                            mesh.upgrade()
-                        })
-                        .collect::<Vec<_>>();
-                    reused_sections += keep.len();
-                    completed_sections
-                        .insert(pos, keep.iter().map(|mesh| mesh.section_y).collect());
-                    retained_sections.insert(pos, keep);
                     partial_bands.insert(pos, bands);
                 }
             }
+        }
+        if let Some(bands) = edited_bands {
+            for &pos in &targets { partial_bands.insert(pos, vec![bands]); }
+        }
+        for (&pos, bands) in &partial_bands {
+            let keep = self.published_sections.range((pos, i32::MIN)..=(pos, i32::MAX))
+                .filter(|((_, band), _)| !bands.iter().any(|&(min, max)| (min..=max).contains(band)))
+                .filter_map(|(_, mesh)| mesh.upgrade()).collect::<Vec<_>>();
+            reused_sections += keep.len();
+            completed_sections.insert(pos, keep.iter().map(|mesh| mesh.section_y).collect());
+            retained_sections.insert(pos, keep);
         }
         let selections = partial_bands
             .iter()
@@ -4943,10 +5084,12 @@ impl Worker {
                 };
                 // A retained mesh of an UNLOADED column must not count: the
                 // strong revisit cache intentionally outlives active scenes.
-                if !self.cache.contains_key(&neighbour) {
+                let completed_together = completed_now.contains(&neighbour);
+                // Co-meshed columns still belong to the builder until the
+                // completed batch is returned below. They are not unloaded.
+                if !completed_together && !self.cache.contains_key(&neighbour) {
                     continue;
                 }
-                let completed_together = completed_now.contains(&neighbour);
                 let neighbour_meshed = completed_together
                     || self
                         .published_sections
@@ -5895,6 +6038,53 @@ impl Worker {
         heights
     }
 
+    /// A committed document write is a snapshot barrier. Independent native
+    /// LevelDB handles pin their manifest and WAL view when opened.
+    fn refresh_edit_reader(&mut self) -> Result<(), String> {
+        let fresh = World::open(self.world.path(), OpenOptions { read_only: true, ..Default::default() })
+            .map_err(|e| format!("重新读取已编辑地图失败：{e}"))?;
+        self.world = Arc::new(fresh);
+        self.idle_reads.clear();
+        Ok(())
+    }
+
+    /// Restrict known block edits only over fully published, fine, plain-cube
+    /// terrain. All decisions and the remesh run in one ordered worker turn;
+    /// no pending dirty hints can outlive a lighting, camera or topology change.
+    fn try_local_edit(
+        &mut self, tx: &SyncSender<ChunkServiceEvent>, pos: ChunkPos, min: [i32; 3], max: [i32; 3],
+    ) -> bool {
+        if self.lighting.is_lit() || self.view.dimension != pos.dimension { return false; }
+        let Some(targets) = edit_cube_targets(pos, min, max) else { return false; };
+        if targets.iter().any(|p| {
+            self.dirty_meshes.contains(p) || self.retained_invalidated.contains(p)
+                || self.deferred_columns.contains(p) || self.lod_modes.get(p) != Some(&false)
+                || coarse_lod_for_view(*p, self.view)
+                || self.deferred_bands.range((*p, i32::MIN)..=(*p, i32::MAX)).next().is_some()
+                || !self.cache.get(p).is_some_and(CachedChunk::complete_plain_cubes)
+                || !self.published_sections.range((*p, i32::MIN)..=(*p, i32::MAX))
+                    .any(|(_, mesh)| mesh.strong_count() != 0)
+        }) { return false; }
+        // If an adjacent column is arriving/leaving, prior meshes need not
+        // represent today's boundary. Let normal full reconciliation finish.
+        if targets.iter().any(|p| CHUNK_NEIGHBOR_OFFSETS.iter().any(|&(dx, dz)| {
+            let q = ChunkPos { x: p.x + dx, z: p.z + dz, ..*p };
+            ((dx == 0 || dz == 0) && !self.boundary_pairs.contains(&((*p).min(q), (*p).max(q))))
+                || !self.cache.contains_key(&q) || self.dirty_meshes.contains(&q)
+                || self.retained_invalidated.contains(&q) || self.deferred_columns.contains(&q)
+        })) { return false; }
+        let mut loaded = self.load_batch(&[pos]);
+        let Some((_, Ok(Some(fresh)))) = loaded.chunks.pop() else { return false; };
+        let old = &self.cache[&pos];
+        if !fresh.complete_plain_cubes() || fresh.probe.visibility != old.probe.visibility
+            || fresh.version != old.version || fresh.state_version != old.state_version
+        { return false; }
+        self.cache.insert(pos, fresh);
+        let bands = edit_height_bands(min[1], max[1]);
+        self.mesh_target_bands(tx, &targets, MeshTargetScope::ChangedOnly, Some(bands));
+        true
+    }
+
     fn invalidate(&mut self, chunks: &[ChunkPos]) {
         for pos in chunks {
             self.idle_reads.take(*pos);
@@ -6449,8 +6639,15 @@ fn discover_capture_library(package_roots: &[PathBuf]) -> Option<PathBuf> {
         .then(|| matches.into_iter().next())
         .flatten()
 }
-fn build_pack_roots(_world_path: &Path, package_roots: &[PathBuf]) -> Vec<PathBuf> {
-    vanilla_roots_for_packages(package_roots.iter())
+fn build_pack_roots(world_path: &Path, package_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = vanilla_roots_for_packages(package_roots.iter());
+    for root in super::super::block_catalog::enabled_resource_packs(world_path) {
+        bedrock_block_model::resource_pack::append_unique_path(&mut roots, root);
+    }
+    for root in super::super::block_catalog::enabled_behavior_packs(world_path) {
+        bedrock_block_model::resource_pack::append_unique_path(&mut roots,root);
+    }
+    roots
 }
 
 /// Metadata-first decode for far rear columns: no block model expansion,
@@ -6966,9 +7163,21 @@ fn run_worker(
                 });
                 !stream_idle && worker.view.generation != 0
             }
-            ChunkServiceCommand::Invalidate { chunks, .. } => {
-                worker.invalidate(&chunks);
-                true
+            ChunkServiceCommand::Invalidate { mut chunks, extent, .. } => {
+                if let Err(error) = worker.refresh_edit_reader() {
+                    // Never publish a newly "rebuilt" mesh from the stale reader.
+                    let _ = events.send(ChunkServiceEvent::Fatal { error });
+                    return;
+                }
+                chunks.retain(|pos| pos.dimension == worker.view.dimension);
+                if chunks.is_empty() {
+                    !stream_idle && worker.view.generation != 0
+                } else {
+                    let local = matches!((chunks.as_slice(), extent), ([pos], Some((min, max)))
+                        if worker.try_local_edit(&events, *pos, min, max));
+                    if !local { worker.invalidate(&chunks); }
+                    true
+                }
             }
         };
         if resume {

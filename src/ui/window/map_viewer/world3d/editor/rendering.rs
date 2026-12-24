@@ -38,6 +38,7 @@ impl World3dEditorView {
     pub(super) fn render_rendering_controls(
         &self,
         colors: &ThemeColors,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut panel = div().flex().flex_col().gap(px(6.));
@@ -201,7 +202,7 @@ impl World3dEditorView {
                         });
                     },
                 )
-                .width(px(270.)),
+                .width(px((width-26.).min(370.))),
             );
             panel = panel.child(
                 toolbar_button(

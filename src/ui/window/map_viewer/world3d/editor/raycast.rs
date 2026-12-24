@@ -2,7 +2,7 @@
 
 use super::{ChunkPos, Dimension, World3dChunkProbe, World3dTargetBlock};
 
-const MAX_STEPS: usize = 1024;
+const MAX_STEPS: usize = 12_288;
 
 pub(super) fn cast<'a>(
     probe_for: impl Fn(ChunkPos) -> Option<&'a World3dChunkProbe>,
@@ -14,7 +14,10 @@ pub(super) fn cast<'a>(
     let mut ray = GridRay::new(origin, direction)?;
     let mut previous_chunk = None;
     let mut probe = None;
-    for _ in 0..MAX_STEPS {
+    // A diagonal ray may cross sqrt(3) grid planes per world-unit.
+    // Honor large view radii while keeping traversal bounded.
+    let limit=((max_distance.max(0.)*3_f64.sqrt()).ceil() as usize).saturating_add(3).min(MAX_STEPS);
+    for _ in 0..limit {
         if ray.distance > max_distance {
             break;
         }
@@ -248,4 +251,12 @@ mod tests {
             .is_none()
         );
     }
+    #[test]
+    fn long_view_ray_reaches_loaded_far_chunk_without_extending_past_limit(){
+        let probes=probes_at([1500,1,0]);
+        let lookup=|pos|probes.get(&pos).map(Arc::as_ref);
+        assert!(cast(lookup,Dimension::Overworld,[0.5,1.5,0.5],[1.,0.,0.],1400.).is_none());
+        assert_eq!(cast(lookup,Dimension::Overworld,[0.5,1.5,0.5],[1.,0.,0.],1600.).unwrap().position,[1500,1,0]);
+    }
+
 }

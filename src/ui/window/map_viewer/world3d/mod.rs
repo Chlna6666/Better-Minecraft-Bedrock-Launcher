@@ -22,3 +22,6 @@ mod visibility;
 pub(crate) use chunk_service::attach_capture_catalog;
 pub(super) use link::World3dMapLink;
 pub(super) use types::World3dSelection;
+
+#[cfg(all(windows, debug_assertions))]
+pub(crate) use editor::native_interaction_fixture;

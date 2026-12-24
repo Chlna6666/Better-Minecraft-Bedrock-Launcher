@@ -10,6 +10,8 @@ pub mod geometry;
 mod geometry_shape;
 pub mod item_icons;
 mod json;
+/// Read Bedrock pack JSON (including comments and trailing commas).
+pub use json::read_json_file as read_pack_json;
 mod lighting;
 mod material;
 pub use lighting::BlockLightProperties;

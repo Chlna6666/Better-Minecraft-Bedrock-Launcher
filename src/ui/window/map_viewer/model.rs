@@ -1841,14 +1841,14 @@ pub(super) struct InputFields {
     pub(super) selection_min_y: Entity<InputState>,
     pub(super) selection_max_y: Entity<InputState>,
     pub(super) paste_origin_y: Entity<InputState>,
-    pub(super) height_fill_block: Entity<InputState>,
+    pub(super) height_fill_block: Entity<super::block_picker::MaterialPicker>,
     pub(super) focused_field: Option<InputField>,
     pub(super) dirty_fields: BTreeSet<InputField>,
     pub(super) validation: InputValidationState,
 }
 
 impl InputFields {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<View>) -> Self {
+    pub(super) fn new(window: &mut Window, focus:FocusHandle, cx: &mut Context<View>) -> Self {
         Self {
             center_x: new_field(window, cx, "X"),
             center_z: new_field(window, cx, "Z"),
@@ -1857,7 +1857,7 @@ impl InputFields {
             selection_min_y: new_field(window, cx, "Y min"),
             selection_max_y: new_field(window, cx, "Y max"),
             paste_origin_y: new_field(window, cx, "Paste Y"),
-            height_fill_block: new_field(window, cx, "minecraft:stone"),
+            height_fill_block: cx.new(|cx| super::block_picker::MaterialPicker::new(focus,false,window,cx)),
             focused_field: None,
             dirty_fields: BTreeSet::new(),
             validation: InputValidationState::default(),

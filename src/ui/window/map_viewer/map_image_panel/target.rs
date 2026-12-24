@@ -83,7 +83,9 @@ impl View {
     pub(in super::super) fn focus_selected_map_image_block(&mut self, cx: &mut Context<Self>) {
         if let Some((chunk, block)) = self.map_image.selected_block {
             if chunk.dimension == self.dimension {
-                self.center_viewport_on_block(block.x, block.z, cx);
+                if self.world3d.import_controls_3d{
+                    self.teleport_world3d_editor(block.x,block.z,super::super::world3d::types::TeleportHeightMode::Exact,Some(f64::from(block.y)+5.),cx);
+                }else{self.center_viewport_on_block(block.x, block.z, cx);}
                 cx.notify();
             } else {
                 self.status = t!("MapViewer.render.target.selected_container_other_dimension");

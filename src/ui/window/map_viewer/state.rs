@@ -50,6 +50,24 @@ impl MapViewerRightPanel {
     }
 }
 
+/// One independent converter-inspector page. All keeps the existing 2D window
+/// presentation unchanged; the 3D window selects just the relevant section.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum ImportInspectorPage {
+    All,
+    #[default]
+    Source,
+    Shape,
+    Depth,
+    Sampling,
+    Material,
+    Result,
+    Placement,
+}
+impl ImportInspectorPage {
+    pub const fn includes(self, page: Self) -> bool { matches!(self,Self::All) || self as u8 == page as u8 }
+}
+
 /// A user can be in exactly one document workspace. Inspectors and utilities
 /// are not workspaces and must not select extra navigation destinations.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

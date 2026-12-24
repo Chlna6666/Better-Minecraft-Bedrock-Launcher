@@ -5,9 +5,13 @@ impl View {
         &self,
         colors: &ThemeColors,
         cx: &mut Context<Self>,
+        page: super::super::state::ImportInspectorPage,
     ) -> Div {
+        use super::super::state::ImportInspectorPage as Page;
+        let compact = page != Page::All;
         let busy = self.image_generator_busy();
-        div().flex().flex_col().gap(px(14.0))
+        div().flex().flex_col().gap(px(if compact{8.0}else{14.0}))
+                    .when(page.includes(Page::Sampling),|panel|panel
                     .child(inspector::section_title(
                         colors,
                         t!("MapViewer.generator.image_generator.parameters.section_image_ratio"),
@@ -99,6 +103,8 @@ impl View {
                             }),
                         ),
                     )
+                    )
+                    .when(page.includes(Page::Material),|panel|panel
                     .child(inspector::section_title(
                         colors,
                         t!("MapViewer.generator.image_generator.parameters.section_alpha"),
@@ -315,6 +321,6 @@ impl View {
                                 ),
                             )
                         },
-                    )
+                    ))
     }
 }

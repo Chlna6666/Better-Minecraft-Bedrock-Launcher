@@ -36,7 +36,6 @@ impl View {
                     request_id: request.request_id,
                     ok: false,
                     message: t!("MapViewer.world3d.edit.outcome_document_busy").to_string(),
-                    affected_chunks: Vec::new(),
                 },
                 cx,
             );
@@ -51,6 +50,12 @@ impl View {
                 block = block_name
             )
             .to_string(),
+            World3dBlockEditKind::Replace { source, block_name } => t!(
+                "MapViewer.world3d.edit.label_replace", source = source, block = block_name
+            ).to_string(),
+            World3dBlockEditKind::Stroke { block_name, .. } => t!(
+                "MapViewer.world3d.edit.label_stroke", block = block_name
+            ).to_string(),
             World3dBlockEditKind::Clear => {
                 t!("MapViewer.world3d.edit.label_clear_selection").to_string()
             }
@@ -90,14 +95,14 @@ impl View {
                 .await;
             // Always finish the task, even if the UI was closed or metadata reloaded.
             let (status, message) = match &result {
-                Ok((_, message, _)) => (TaskFinishStatus::Completed, message.clone()),
+                Ok((_, message)) => (TaskFinishStatus::Completed, message.clone()),
                 Err(error) => (TaskFinishStatus::Error, error.clone()),
             };
             task_manager::finish_task(&task_id, status, Some(message));
             if let Some(view) = handle.upgrade() {
                 view.update(cx, move |this, cx| {
                     let outcome = match result {
-                        Ok((invalidation, message, affected_chunks)) => {
+                        Ok((invalidation, message)) => {
                             this.apply_map_edit_invalidation(
                                 &invalidation,
                                 super::super::super::tile_state::TilePriority::Visible,
@@ -108,14 +113,12 @@ impl View {
                                 request_id,
                                 ok: true,
                                 message,
-                                affected_chunks,
                             }
                         }
                         Err(message) => World3dEditOutcome {
                             request_id,
                             ok: false,
                             message,
-                            affected_chunks: Vec::new(),
                         },
                     };
                     this.status = outcome.message.clone().into();

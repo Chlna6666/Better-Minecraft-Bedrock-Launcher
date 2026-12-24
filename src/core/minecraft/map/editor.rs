@@ -28,6 +28,7 @@ use bedrock_world::{
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EditInvalidation {
     affected_chunks: BTreeSet<ChunkPos>,
+    block_extent: Option<([i32; 3], [i32; 3])>,
     refresh_metadata: bool,
     refresh_overlays: bool,
     clear_tile_cache: bool,
@@ -39,6 +40,7 @@ impl EditInvalidation {
     pub const fn metadata() -> Self {
         Self {
             affected_chunks: BTreeSet::new(),
+            block_extent: None,
             refresh_metadata: true,
             refresh_overlays: false,
             clear_tile_cache: false,
@@ -50,6 +52,7 @@ impl EditInvalidation {
     pub const fn overlays() -> Self {
         Self {
             affected_chunks: BTreeSet::new(),
+            block_extent: None,
             refresh_metadata: false,
             refresh_overlays: true,
             clear_tile_cache: false,
@@ -80,11 +83,21 @@ impl EditInvalidation {
 
     /// Merges another invalidation into this one.
     pub fn merge(&mut self, other: Self) {
+        // A merged or externally supplied mutation has no single certified edit box.
+        self.block_extent = None;
         self.affected_chunks.extend(other.affected_chunks);
         self.refresh_metadata |= other.refresh_metadata;
         self.refresh_overlays |= other.refresh_overlays;
         self.clear_tile_cache |= other.clear_tile_cache;
     }
+
+    /// Local coordinates are not inferred for undo, imports or external writes.
+    pub(crate) fn with_block_extent(mut self, min: [i32; 3], max: [i32; 3]) -> Self {
+        self.block_extent = (0..3).all(|i| min[i] <= max[i]).then_some((min, max));
+        self
+    }
+
+    pub(crate) fn block_extent(&self) -> Option<([i32; 3], [i32; 3])> { self.block_extent }
 
     /// Returns chunk positions that must be rerendered.
     #[must_use]
@@ -450,6 +463,18 @@ mod tests {
             z,
             dimension: Dimension::Overworld,
         }
+    }
+
+    #[test]
+    fn local_block_extent_is_not_invented_for_undo_import_or_merged_writes() {
+        let p = chunk(-1, 0);
+        let mut known = EditInvalidation::chunk(p).with_block_extent([-16, 63, 0], [-16, 64, 0]);
+        assert_eq!(known.block_extent(), Some(([-16, 63, 0], [-16, 64, 0])));
+        assert_eq!(EditInvalidation::chunks([p]).block_extent(), None);
+        assert_eq!(EditInvalidation::chunk(p).with_block_extent([0, 2, 0], [0, 1, 0]).block_extent(), None);
+        known.merge(EditInvalidation::chunk(chunk(0, 0)));
+        assert_eq!(known.block_extent(), None);
+        assert_eq!(known.affected_chunks().len(), 2);
     }
 
     #[test]

@@ -89,7 +89,7 @@ impl View {
         Ok(())
     }
 
-    pub(super) fn render_import_height(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_import_height_with_width(&self, colors:&ThemeColors,cx:&mut Context<Self>,width:f32)->Div{
         let range = self.import_height_range();
         let current = self.import_height();
         let (min, max) = range.unwrap_or((current, current));
@@ -163,7 +163,7 @@ impl View {
                             }
                         },
                     )
-                    .width(px((self.ui_state.right_panel_width - 80.0).max(120.0))),
+                    .width(px((width-if self.world3d.import_controls_3d{42.}else{80.}).max(120.))),
                 ),
             )
             .child(

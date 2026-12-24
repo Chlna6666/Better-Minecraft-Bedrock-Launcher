@@ -7,32 +7,28 @@ impl View {
         cx: &mut Context<Self>,
     ) -> Div {
         let busy = self.image_generator_busy();
-        div()
-            .flex()
-            .flex_wrap()
-            .gap(px(8.0))
-            .child(
-                crate::ui::components::button::secondary_button(
-                    colors,
-                    "image-workspace-export",
-                    if busy {
-                        t!("MapViewer.generator.image_generator.render.processing")
-                    } else {
-                        t!("MapViewer.generator.image_generator.render.export_mcstructure")
-                    },
-                )
-                .opacity(if self.image_generator.source.is_some() && !busy {
-                    1.0
+        div().flex().flex_wrap().gap(px(8.0)).child(
+            crate::ui::components::button::secondary_button(
+                colors,
+                "image-workspace-export",
+                if busy {
+                    t!("MapViewer.generator.image_generator.render.processing")
                 } else {
-                    0.45
-                })
-                .when(self.image_generator.source.is_some() && !busy, |button| {
-                    button.on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.start_image_export(cx)),
-                    )
-                }),
+                    t!("MapViewer.generator.image_generator.render.export_mcstructure")
+                },
             )
+            .opacity(if self.image_generator.source.is_some() && !busy {
+                1.0
+            } else {
+                0.45
+            })
+            .when(self.image_generator.source.is_some() && !busy, |button| {
+                button.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.start_image_export(cx)),
+                )
+            }),
+        )
     }
 
     pub(in super::super) fn image_generator_panel(
@@ -40,32 +36,53 @@ impl View {
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.image_generator_panel_page(
+            colors,
+            super::super::state::ImportInspectorPage::All,
+            self.ui_state.right_panel_width,
+            cx,
+        )
+    }
+
+    pub(in super::super) fn image_generator_panel_page(
+        &self,
+        colors: &ThemeColors,
+        page: super::super::state::ImportInspectorPage,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use super::super::state::ImportInspectorPage as Page;
+        let compact = page != Page::All;
         let busy = self.image_generator_busy();
 
         div()
-            .size_full()
+            .w_full()
+            .when(compact,|panel|panel.flex_1())
+            .when(!compact,|panel|panel.h_full())
             .min_w(px(0.0))
             .min_h(px(0.0))
             .flex()
             .flex_col()
-            .child(self.render_import_panel_header(
+            .when(!compact,|panel|panel.child(self.render_import_panel_header(
                 colors,
                 t!("MapViewer.generator.image_generator.render.panel_title"),
                 cx,
-            ))
+            )))
             .child(
                 div()
+                    .id(("image_generator_panel-page",page as usize))
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scrollbar()
-                    .p(px(14.0))
+                    .p(px(if compact{10.0}else{14.0}))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
-                    .child(inspector::section_title(
+                    .gap(px(if compact{8.0}else{12.0}))
+                    .when(page.includes(Page::Source), |panel|panel
+                    .when(!compact,|panel|panel.child(inspector::section_title(
                         colors,
                         t!("MapViewer.generator.image_generator.render.section_source"),
-                    ))
+                    )))
                     .child(crate::ui::components::inspector::source_card(
                         colors,
                         "IMAGE",
@@ -106,12 +123,10 @@ impl View {
                             ),
                         ))
                     })
-                    .child(inspector::section_title(
-                        colors,
-                        t!("MapViewer.generator.image_generator.render.section_output_size"),
-                    ))
-                    .child(crate::ui::components::inspector::field_group(colors)
-                        .child(self.render_import_height(colors, cx)))
+                    )
+                    .when(page.includes(Page::Placement),|panel|panel.child(self.render_import_height_with_width(colors,cx,width)))
+                    .when(page.includes(Page::Shape),|panel|panel
+                    .when(!compact,|p|p.child(inspector::section_title(colors,t!("MapViewer.generator.image_generator.render.section_output_size"))))
                     .child(
                         crate::ui::components::inspector::field_group(colors)
                             .child(self.render_image_dimension(ImageAxis::Width, colors, cx))
@@ -126,18 +141,12 @@ impl View {
                             height = self.image_generator.options.height,
                         ),
                     ))
-                    .child(inspector::section_title(
-                        colors,
-                        t!(
-                            "MapViewer.generator.image_generator.render.section_appearance_and_material"
-                        ),
-                    ))
-                    .child(
-                        crate::ui::components::inspector::field_group(colors)
-                            .child(self.render_image_dithering(colors, cx))
-                            .child(self.render_image_depth_controls(colors, cx))
-                            .child(self.render_image_appearance(colors, cx)),
-                    ),
+                    )
+                    .when(page.includes(Page::Depth),|panel|panel
+                        .child(self.render_image_dithering(colors,cx))
+                        .child(self.render_image_depth_controls(colors,cx)))
+                    .when(page.includes(Page::Material)||page.includes(Page::Sampling),|panel|panel
+                        .child(self.render_image_appearance(colors,cx,page))),
             )
             .into_any_element()
     }
