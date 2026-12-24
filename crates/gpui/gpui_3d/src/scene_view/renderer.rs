@@ -86,12 +86,33 @@ struct OffscreenCommandTraits {
     indirect_only: bool,
 }
 
+/// Non-owning hints indexed by the stable GPU slot. A hint never authorizes a
+/// draw: current pipeline & full bind-group IDs must match a current representative.
+/// Recycled slots, sampled-table replacement and previous-frame IDs may all miss.
+#[derive(Default)]
+struct GroupHints {
+    by_slot: Vec<u32>,
+    previous_groups: usize,
+}
+impl GroupHints {
+    fn prepare(&mut self, high_water: usize) {
+        if self.by_slot.capacity() > high_water.saturating_mul(2).max(8192) {
+            *self = Self::default();
+        }
+        self.by_slot.resize(high_water, u32::MAX);
+    }
+}
+
 #[derive(Default)]
 struct CachedCommands {
     revision: Option<u64>,
     sampled_snapshot: Option<BindGroupId>,
     pass_sampled: Option<bool>,
     commands: Vec<RenderCommand>,
+    visible_order_only: bool,
+    visible_order: Option<Vec<usize>>,
+    group_hints: GroupHints,
+    visible_traits: Option<OffscreenCommandTraits>,
     generated_runs: super::command_runs::GeneratedRunCache,
     /// Only this canonical layout may be remapped through logical Section deltas.
     generated_draw_count: Option<usize>,
@@ -125,6 +146,50 @@ pub(super) fn rebind_sampled_commands(commands: &mut [RenderCommand], old: BindG
 }
 
 impl CachedCommands {
+    fn publish_order(&mut self, commands: &[RenderCommand], blend: Option<usize>, scene: Option<&SceneResources>) {
+        if self.visible_order_only {
+            let slots = scene.and_then(SceneResources::generated_order_slots)
+                .filter(|(high, _)| commands.len() >= 4096 && *high <= commands.len().saturating_mul(2)
+                    && commands.len() < u32::MAX as usize);
+            if slots.is_none() { self.group_hints = GroupHints::default(); }
+            let hints = slots.map(|(high, slots)| {
+                self.group_hints.prepare(high);
+                (&mut self.group_hints, slots)
+            });
+            self.visible_order = group_indirect_projection(commands, blend, scene, hints, |i| i);
+            self.visible_traits = Some(OffscreenCommandTraits {
+                authored_scissors: commands.iter().any(|c| c.scissor().is_some()),
+                indirect_only: !commands.is_empty() && commands.iter().all(|c| matches!(c, RenderCommand::DrawIndirect(_) | RenderCommand::DrawIndexedIndirect(_))),
+            });
+            self.grouped = None;
+        } else {
+            self.group_hints = GroupHints::default();
+            self.grouped = group_indirect_commands(commands, blend, scene).map(Arc::from);
+        }
+    }
+
+    /// Retain one canonical descriptor per draw. The physical submission only
+    /// materializes visible representatives, in the same global group order.
+    fn visible_in_order(&mut self, revision: u64, visibility: (u64, &[bool])) -> (Arc<[RenderCommand]>, OffscreenCommandTraits) {
+        let key = (revision, visibility.0);
+        let mut traits = self.visible_traits.expect("canonical visibility snapshot");
+        if let Some((prev, commands)) = &self.visible_offscreen && *prev == key {
+            traits.indirect_only &= !commands.is_empty();
+            return (commands.clone(), traits);
+        }
+        let keep = |command: &RenderCommand| match command {
+            RenderCommand::DrawIndirect(draw) => visibility.1.get((draw.offset / super::culling::ARGUMENT_STRIDE) as usize).copied().unwrap_or(true),
+            _ => true,
+        };
+        let filtered: Arc<[RenderCommand]> = match &self.visible_order {
+            Some(order) => order.iter().map(|&i| &self.commands[i]).filter(|c| keep(c)).cloned().collect(),
+            None => self.commands.iter().filter(|c| keep(c)).cloned().collect(),
+        };
+        traits.indirect_only &= !filtered.is_empty();
+        self.visible_offscreen = Some((key, filtered.clone()));
+        (filtered, traits)
+    }
+
     /// Descriptor publication alone does not invalidate the native command
     /// topology. Rebind the cached canonical/grouped/filtered streams once;
     /// Arc copy-on-write keeps older submitted command snapshots immutable.
@@ -327,9 +392,8 @@ impl CachedCommands {
         // Failed pipeline resolution must leave the prior cache intact.
         let mut next = Vec::new();
         build(&mut next)?;
-        let grouped = group_indirect_commands(&next, blended_batch_start, order).map(Arc::from);
+        self.publish_order(&next, blended_batch_start, order);
         self.commands = next;
-        self.grouped = grouped;
         self.generated_draw_count = None;
         self.blended_batch_start = blended_batch_start;
         self.revision = Some(revision);
@@ -366,9 +430,8 @@ impl CachedCommands {
                     next.len(),
                 );
             }
-            let grouped = group_indirect_commands(&next, blended_batch_start, order).map(Arc::from);
+            self.publish_order(&next, blended_batch_start, order);
             self.commands = next;
-            self.grouped = grouped;
             self.revision = Some(revision);
             self.generated_draw_count = Some(count);
             self.blended_batch_start = blended_batch_start;
@@ -556,6 +619,16 @@ pub(super) fn group_indirect_commands(
     blended_batch_start: Option<usize>,
     order: Option<&SceneResources>,
 ) -> Option<Vec<RenderCommand>> {
+    group_indirect_projection(commands, blended_batch_start, order, None, |i| commands[i].clone())
+}
+
+fn group_indirect_projection<T>(
+    commands: &[RenderCommand],
+    blended_batch_start: Option<usize>,
+    order: Option<&SceneResources>,
+    mut hints: Option<(&mut GroupHints, &[u32])>,
+    mut project: impl FnMut(usize) -> T,
+) -> Option<Vec<T>> {
     #[cfg(debug_assertions)]
     {
         static DISABLED: OnceLock<bool> = OnceLock::new();
@@ -600,11 +673,31 @@ pub(super) fn group_indirect_commands(
     // commands and the grouping probe ultimately returns None.
     let mut links = vec![usize::MAX; opaque_len];
     let mut groups = Vec::<(usize, usize)>::new(); // (first, last)
+    // Rebuild the exact order for this view. A previous group's new ID is learned
+    // on its first member. The other matching members need no key hashing.
+    let mut hints_to_current = hints.as_ref().map_or_else(Vec::new, |(cache, _)| {
+        vec![u32::MAX; cache.previous_groups]
+    });
     for (index, command) in opaque_commands.iter().enumerate() {
         let RenderCommand::DrawIndirect(draw) = command else {
             continue;
         };
-        let pipeline = command.pipeline();
+        let pipeline = draw.pipeline;
+        let slot_hint = hints.as_mut().and_then(|(cache, slots)| {
+            let address = slots.get(usize::try_from(draw.offset / super::culling::ARGUMENT_STRIDE).ok()?)?;
+            cache.by_slot.get_mut(*address as usize)
+        });
+        let prior = slot_hint.as_deref().copied().unwrap_or(u32::MAX) as usize;
+        if let Some(&group) = hints_to_current.get(prior)
+            && let Some((first, last)) = groups.get_mut(group as usize)
+            && let RenderCommand::DrawIndirect(rep) = &opaque_commands[*first]
+            && rep.pipeline == pipeline && rep.bind_groups == draw.bind_groups
+        {
+            links[*last] = index;
+            *last = index;
+            if let Some(hint) = slot_hint { *hint = group; }
+            continue;
+        }
         let pipeline_index = match pipeline_slots.entry(pipeline) {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -614,20 +707,29 @@ pub(super) fn group_indirect_commands(
                 index
             }
         };
-        match group_slots.entry((pipeline, &draw.bind_groups)) {
+        let current = match group_slots.entry((pipeline, &draw.bind_groups)) {
             std::collections::hash_map::Entry::Occupied(entry) => {
                 let (_, last) = &mut groups[*entry.get()];
                 links[*last] = index;
                 *last = index;
+                *entry.get()
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let group = groups.len();
                 groups.push((index, index));
                 pipeline_groups[pipeline_index].push(group);
                 entry.insert(group);
+                group
+            }
+        };
+        if let Some(hint) = slot_hint {
+            *hint = current as u32;
+            if let Some(mapped) = hints_to_current.get_mut(prior) {
+                *mapped = *hint;
             }
         }
     }
+    if let Some((cache, _)) = hints { cache.previous_groups = groups.len(); }
     if let Some(scene) = order {
         let rank = |group: usize| {
             let RenderCommand::DrawIndirect(draw) = &commands[groups[group].0] else {
@@ -646,12 +748,16 @@ pub(super) fn group_indirect_commands(
         // Each command already has its own state group in submission order.
         return None;
     }
+    #[cfg(debug_assertions)]
+    let mut seen = vec![false; opaque_len];
     let mut grouped = Vec::with_capacity(commands.len());
     for pipeline in &pipeline_groups {
         for &group in pipeline {
             let (mut index, last) = groups[group];
             loop {
-                grouped.push(commands[index].clone());
+                #[cfg(debug_assertions)]
+                { debug_assert!(!std::mem::replace(&mut seen[index], true)); }
+                grouped.push(project(index));
                 if index == last {
                     break;
                 }
@@ -663,34 +769,10 @@ pub(super) fn group_indirect_commands(
         }
     }
     // The transparent suffix MUST remain exactly camera-sorted.
-    grouped.extend_from_slice(&commands[opaque_len..]);
+    #[cfg(debug_assertions)]
+    debug_assert!(seen.iter().all(|&v| v));
+    grouped.extend((opaque_len..commands.len()).map(project));
     debug_assert_eq!(grouped.len(), commands.len());
-    // Regrouping must be a permutation of the original draws: every GPU
-    // indirect argument record is still executed exactly once. Pipeline and
-    // bind-group identity are preserved by construction; offsets are the
-    // stable per-draw address into the shared argument buffer.
-    debug_assert!(
-        {
-            let mut before = commands
-                .iter()
-                .map(|command| match command {
-                    RenderCommand::DrawIndirect(draw) => draw.offset,
-                    _ => u64::MAX,
-                })
-                .collect::<Vec<_>>();
-            let mut after = grouped
-                .iter()
-                .map(|command| match command {
-                    RenderCommand::DrawIndirect(draw) => draw.offset,
-                    _ => u64::MAX,
-                })
-                .collect::<Vec<_>>();
-            before.sort_unstable();
-            after.sort_unstable();
-            before == after
-        },
-        "regrouped indirect commands must be a permutation of the input"
-    );
     Some(grouped)
 }
 
@@ -1418,6 +1500,36 @@ mod tests {
     }
 
     #[test]
+    fn stable_slot_group_hints_match_canonical_after_reuse_and_reorder() {
+        use gfx_core::{BindGroupId, BufferId, DrawIndirectCommand, RenderCommand, RenderPipelineId};
+        let mut hints = super::GroupHints::default();
+        let mut n = 127usize;
+        for frame in 0..36usize {
+            n = if frame % 4 < 2 { n + 7 } else { n - 5 };
+            let slots: Vec<u32> = (0..n).map(|i| ((i * 43 + frame * 3) % 233) as u32).collect();
+            let mut ids: Vec<_> = (0..n).collect();
+            let blend = n - 21;
+            ids[blend..].rotate_left(frame % 21);
+            let commands: Vec<_> = ids.into_iter().map(|logical| {
+                let source = slots[logical] as usize;
+                RenderCommand::DrawIndirect(DrawIndirectCommand {
+                    pipeline: RenderPipelineId::from_parts((source % 3) as _, (1 + frame / 11) as _),
+                    bind_groups: gfx_core::bind_group_list([BindGroupId::from_parts(
+                        ((source + if logical % 19 == 0 { frame } else { 0 }) % 11) as _,
+                        (1 + frame / 12) as _)]),
+                    arguments: BufferId::from_parts(2, 1),
+                    offset: logical as u64 * 16,
+                    scissor: None,
+                })
+            }).collect();
+            hints.prepare(233);
+            let fast = super::group_indirect_projection(&commands, Some(blend), None, Some((&mut hints, &slots)), |i| i);
+            let slow = super::group_indirect_projection(&commands, Some(blend), None, None, |i| i);
+            assert_eq!(fast, slow);
+        }
+    }
+
+    #[test]
     fn indirect_grouping_never_reorders_blended_suffix() {
         use gfx_core::{BufferId, DrawIndirectCommand};
         let pipeline = |id| RenderPipelineId::from_parts(id, 1);
@@ -1471,6 +1583,18 @@ mod tests {
             .unwrap();
         assert_eq!(offsets(cache.commands.as_slice()), [0, 16, 32, 80, 48, 64]);
         assert_eq!(offsets(cache.grouped.as_deref().unwrap()), [0, 32, 16, 80, 48, 64]);
+        // The masked path keeps the same pipeline/binding and transparent order, but
+        // does not retain a second full-size descriptor array for hidden batches.
+        let mut masked = CachedCommands { visible_order_only: true, ..Default::default() };
+        masked.publish_order(&input, Some(3), None);
+        masked.commands = input.clone();
+        let mask = [false, true, true, true, true, false];
+        let (visible, _) = masked.visible_in_order(1,(1,&mask));
+        let full: std::sync::Arc<[_]> = super::group_indirect_commands(&input, Some(3), None).unwrap().into();
+        assert_eq!(visible, super::filter_generated_commands(full, &mask));
+        let (cached, _) = masked.visible_in_order(1,(1,&mask));
+        assert!(std::sync::Arc::ptr_eq(&cached,&visible));
+        assert!(masked.grouped.is_none());
         // When every command is transparent, no global reorder is legal.
         assert!(super::group_indirect_commands(&input[3..], Some(0), None).is_none());
 
@@ -2084,8 +2208,10 @@ impl RendererExtensionRenderer for SidecarGpuBackend {
                 gpu_owner::extension_phase(gpu_owner::GpuOwnerExtensionPhase::CommandEncode);
             let cache = self.command_cache.entry(scene_view.id).or_default();
             let pass_sampled = self.offscreen.is_some();
-            if cache.pass_sampled != Some(pass_sampled) {
-                *cache = CachedCommands { pass_sampled: Some(pass_sampled), ..CachedCommands::default() };
+            let indexed = pass_sampled && scene.generated_command_visibility().is_some()
+                && scene.generated_singleton_command_count().is_some();
+            if cache.pass_sampled != Some(pass_sampled) || cache.visible_order_only != indexed {
+                *cache = CachedCommands { pass_sampled: Some(pass_sampled), visible_order_only: indexed, ..CachedCommands::default() };
             }
             if !pass_sampled {
                 cache.refresh_sampled_snapshot(scene.sampled_snapshot(&self.resources));
@@ -2129,6 +2255,10 @@ impl RendererExtensionRenderer for SidecarGpuBackend {
                 {
                     cache.refresh_blended_suffix(scene.command_revision, count, first, &build_range)?;
                 }
+                let shared = if indexed {
+                    cache.refresh_spliced(scene.command_revision, generated_count, first_blended, scene.native_command_delta(), Some(&*scene), build, build_range)?;
+                    cache.visible_in_order(scene.command_revision, scene.generated_command_visibility().expect("indexed mask"))
+                } else {
                 let shared = cache.shared_offscreen(
                     scene.command_revision,
                     generated_count,
@@ -2138,11 +2268,8 @@ impl RendererExtensionRenderer for SidecarGpuBackend {
                     build,
                     build_range,
                 )?;
-                let shared = cache.filter_offscreen(
-                    scene.command_revision,
-                    shared,
-                    scene.generated_command_visibility(),
-                );
+                cache.filter_offscreen(scene.command_revision, shared, scene.generated_command_visibility())
+                };
                 let count = shared.0.len();
                 capture_commands = Some(shared);
                 count

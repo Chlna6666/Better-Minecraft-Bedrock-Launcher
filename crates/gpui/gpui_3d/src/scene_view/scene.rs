@@ -139,7 +139,7 @@ pub(super) struct SceneResources {
     generated_arena: Rc<RefCell<MeshArena>>,
     template_arena: Rc<RefCell<MeshArena>>,
     argument_arena: Rc<RefCell<MeshArena>>,
-    retired_meshes: Vec<MeshResources>,
+    retired_meshes: Vec<(MeshId, MeshResources)>,
     voxel_shader: bool,
     textures: HashMap<TextureAssetId, TextureResources>,
     sampled_textures: Option<sampled_textures::SceneSampledTextures>,
@@ -931,6 +931,7 @@ impl SceneResources {
         let mut assets_ms = 0.0;
         let mut batch_ms = 0.0;
         let mut retirement_scan = false;
+        let clean_retirements = self.retired_meshes.is_empty();
         let projection = FrameProjection::new(scene_view, context)?;
         let sampler =
             renderer.sampler(device, scene_view.sampling, scene_view.anisotropy_enabled)?;
@@ -1403,6 +1404,7 @@ impl SceneResources {
                         .as_ref()
                         .is_some_and(CullResources::structural_slots_committed)
                         && self.sync_structural_draw_delta(
+                            (nodes_updated && clean_retirements).then_some(scene_view.scene().as_ref()),
                             device,
                             renderer,
                             bind_group_layout,
@@ -1507,7 +1509,7 @@ impl SceneResources {
                 }
             }
         }
-        for mesh in self.retired_meshes.drain(..) {
+        for (_, mesh) in self.retired_meshes.drain(..) {
             destroy_mesh(
                 device,
                 mesh,
@@ -1606,23 +1608,52 @@ impl SceneResources {
                 let hidden = scene_view.hidden_nodes.as_ref();
                 let mut last_node = None;
                 let mut node_visible = false;
-                if update_command_visibility(
-                    &mut self.generated_command_visibility,
-                    self.prepared.draws.iter().map(|draw| {
-                        if last_node != Some(draw.node) {
-                            last_node = Some(draw.node);
-                            node_visible = (hidden.is_empty() || !hidden.contains(&draw.node))
-                                && self.prepared.is_draw_in_culling_bounds(draw);
-                        }
-                        node_visible && (draw.pixel_offset != crate::Vec2::ZERO
-                            || draw.depth_bias != 0.0
-                            || frustum.includes(draw.bounds))
-                    }),
-                ) {
+                // All retained mask bits must keep the same frustum anchor: advancing
+                // it after only a partial patch would accumulate camera drift.
+                let anchor = self.generated_command_frustum.as_ref().filter(|old| old.covers(&frustum));
+                let prepared = &self.prepared;
+                let sparse = if nodes_updated && !node_mask_changed && !culling_bounds_changed
+                    && !voxel_shader_changed && let Some(anchor) = anchor
+                {
+                    let visible = |index: usize| {
+                        let draw = &prepared.draws[index];
+                        (hidden.is_empty() || !hidden.contains(&draw.node))
+                            && prepared.is_draw_in_culling_bounds(draw)
+                            && (draw.pixel_offset != crate::Vec2::ZERO || draw.depth_bias != 0.0
+                                || anchor.includes(draw.bounds))
+                    };
+                    let mask = &mut self.generated_command_visibility;
+                    if reused_resident_slots && mask.len() == prepared.draws.len()
+                        && let Some(dirty) = prepared.resident_delta_draws()
+                    {
+                        update_dirty_command_visibility(mask, dirty, |i| Some(visible(i)))
+                    } else if native_structural_updated && self.structural_bindings_spliced
+                        && let Some(delta) = prepared.structural_draw_delta()
+                    {
+                        splice_visibility(mask, prepared.draws.len(), delta, visible)
+                    } else { None }
+                } else { None };
+                let changed = sparse.unwrap_or_else(|| {
+                    let changed = update_command_visibility(
+                        &mut self.generated_command_visibility,
+                        self.prepared.draws.iter().map(|draw| {
+                            if last_node != Some(draw.node) {
+                                last_node = Some(draw.node);
+                                node_visible = (hidden.is_empty() || !hidden.contains(&draw.node))
+                                    && self.prepared.is_draw_in_culling_bounds(draw);
+                            }
+                            node_visible && (draw.pixel_offset != crate::Vec2::ZERO
+                                || draw.depth_bias != 0.0
+                                || frustum.includes(draw.bounds))
+                        }),
+                    );
+                    self.generated_command_frustum = Some(frustum);
+                    changed
+                });
+                if changed {
                     self.generated_visibility_revision =
                         self.generated_visibility_revision.wrapping_add(1);
                 }
-                self.generated_command_frustum = Some(frustum);
             }
         } else {
             self.generated_command_visibility.clear();
@@ -2073,6 +2104,7 @@ impl SceneResources {
     /// u32 indirection suffix; do not materialize any full physical table.
     fn sync_structural_draw_delta(
         &mut self,
+        local_scene: Option<&Scene>,
         device: &mut dyn ExtensionDevice,
         renderer: &RendererResources,
         bind_group_layout: BindGroupLayoutId,
@@ -2264,6 +2296,7 @@ impl SceneResources {
         // intervals, resolving Mesh/Material bindings for new Sections only.
         // Generated Page mapping remains a separate GPU compute publication.
         let spliced_bindings = self.sync_structural_draw_resources(
+            local_scene,
             device,
             renderer,
             bind_group_layout,
@@ -3237,7 +3270,7 @@ impl SceneResources {
         for id in stale {
             if let Some(mesh) = self.meshes.remove(&id) {
                 self.page_refs.remove(&mesh, id.1);
-                self.retired_meshes.push(mesh);
+                self.retired_meshes.push((id.0, mesh));
             }
         }
     }
@@ -3247,7 +3280,7 @@ impl SceneResources {
             for compact in [false, true] {
                 if let Some(mesh) = self.meshes.remove(&(id, compact)) {
                     self.page_refs.remove(&mesh, compact);
-                    self.retired_meshes.push(mesh);
+                    self.retired_meshes.push((id, mesh));
                 }
             }
         }
@@ -3434,6 +3467,7 @@ impl SceneResources {
     /// separate GPU publication from already-resolved per-slot sources.
     fn sync_structural_draw_resources(
         &mut self,
+        local_scene: Option<&Scene>,
         device: &mut dyn ExtensionDevice,
         renderer: &RendererResources,
         bind_group_layout: BindGroupLayoutId,
@@ -3461,7 +3495,12 @@ impl SceneResources {
             // cannot be assumed to describe these structural slots. Keep the
             // full binding revalidation in that exceptional retry case.
             || self.generated_pending_groups.is_some()
-            || !self.retired_meshes.is_empty()
+            || (!self.retired_meshes.is_empty()
+                && !self.scene.as_deref().zip(local_scene).is_some_and(|(old, new)| {
+                    self.active_assets.replacements_confined_to_changed_nodes(
+                        old, new, self.retired_meshes.iter().map(|(id, _)| *id),
+                    )
+                }))
             || self.batches.len() != count
             || self.draw_resources.len() != old_count
             || self.draw_resource_keys.len() != old_count
@@ -3993,6 +4032,11 @@ impl SceneResources {
             .then_some(count)
     }
 
+    pub(super) fn generated_order_slots(&self) -> Option<(usize, &[u32])> {
+        self.generated_singleton_command_count()?;
+        Some(self.culling.as_ref()?.committed_slot_layout())
+    }
+
     pub(super) fn generated_command_visibility(&self) -> Option<(u64, &[bool])> {
         (!self.generated_command_visibility.is_empty()).then_some((
             self.generated_visibility_revision,
@@ -4438,7 +4482,7 @@ impl SceneResources {
                 &mut *self.argument_arena.borrow_mut(),
             )?;
         }
-        for mesh in self.retired_meshes.drain(..) {
+        for (_, mesh) in self.retired_meshes.drain(..) {
             destroy_mesh(
                 device,
                 mesh,
@@ -4473,7 +4517,7 @@ fn flush_pending_generated_meshes(
     meshes: &mut HashMap<(MeshId, bool), MeshResources>,
     generated_mappings: &mut HashMap<BufferId, generated::Mapping>,
     page_refs: &mut page_refs::PageRefs,
-    retired_meshes: &mut Vec<MeshResources>,
+    retired_meshes: &mut Vec<(MeshId, MeshResources)>,
     arena: &mut MeshArena,
     generated_arena: &mut MeshArena,
     template_arena: &mut MeshArena,
@@ -4552,7 +4596,7 @@ fn upload_pending_meshes(
     backend: BackendKind,
     meshes: &mut HashMap<(MeshId, bool), MeshResources>,
     page_refs: &mut page_refs::PageRefs,
-    retired_meshes: &mut Vec<MeshResources>,
+    retired_meshes: &mut Vec<(MeshId, MeshResources)>,
     arena: &mut MeshArena,
     generated_arena: &mut MeshArena,
     template_arena: &mut MeshArena,
@@ -4629,7 +4673,7 @@ fn upload_pending_meshes(
         page_refs.insert(&mesh, id.1);
         if let Some(old) = meshes.insert(id, mesh) {
             page_refs.remove(&old, id.1);
-            retired_meshes.push(old);
+            retired_meshes.push((id.0, old));
         }
     }
     Ok(())
@@ -5301,6 +5345,44 @@ fn update_dirty_command_visibility(
     Some(changed)
 }
 
+/// Preserve surviving visibility values in logical draw order. Retest only
+/// inserted/replaced draws, never a stable suffix. Reject malformed splices
+/// before touching the live mask.
+fn splice_visibility(
+    mask: &mut Vec<bool>, count: usize, delta: &crate::prepare::StructuralDrawDelta,
+    visible: impl Fn(usize) -> bool,
+) -> Option<bool> {
+    if mask.len() != delta.previous_count { return None; }
+    let (mut old, mut new) = (0, 0);
+    for edit in &delta.edits {
+        if edit.old.start < old || edit.new.start < new || edit.old.end < edit.old.start
+            || edit.new.end < edit.new.start || edit.old.end > mask.len() || edit.new.end > count
+            || edit.old.start - old != edit.new.start - new
+        { return None; }
+        (old, new) = (edit.old.end, edit.new.end);
+    }
+    if mask.len() - old != count - new { return None; }
+    if delta.edits.iter().all(|edit| edit.old == edit.new) {
+        let mut changed = false;
+        for i in delta.edits.iter().flat_map(|edit| edit.new.clone()) {
+            let next = visible(i);
+            changed |= mask[i] != next;
+            mask[i] = next;
+        }
+        return Some(changed);
+    }
+    let mut next = Vec::with_capacity(count);
+    let mut start = 0;
+    for edit in &delta.edits {
+        next.extend_from_slice(&mask[start..edit.old.start]);
+        next.extend(edit.new.clone().map(&visible));
+        start = edit.old.end;
+    }
+    next.extend_from_slice(&mask[start..]);
+    *mask = next;
+    Some(true)
+}
+
 fn native_command_pruning_enabled() -> bool {
     #[cfg(debug_assertions)]
     {
@@ -5547,6 +5629,28 @@ fn structural_draw_slot_patches(
 mod structural_draw_slot_patch_tests {
     use super::structural_draw_slot_patches;
     use crate::prepare::{StructuralDrawDelta, StructuralDrawEdit};
+
+    #[test]
+    fn local_visibility_splices_match_full_oracle_without_visiting_survivors() {
+        let old: Vec<_> = (0..100_000).map(|i| i % 3 == 0).collect();
+        let mut mask = old.clone();
+        let delta = StructuralDrawDelta { previous_count: old.len(), edits: vec![
+            edit(7..9, 7..8), edit(50_000..50_000, 49_999..50_002), edit(99_999..100_000, 100_001..100_001),
+        ] };
+        let calls = std::cell::Cell::new(0);
+        assert_eq!(super::splice_visibility(&mut mask, 100_001, &delta, |i| {
+            calls.set(calls.get()+1); i % 2 == 0
+        }), Some(true));
+        let mut oracle = old;
+        for e in delta.edits.iter().rev() {
+            oracle.splice(e.old.clone(), e.new.clone().map(|i| i % 2 == 0));
+        }
+        assert_eq!(mask, oracle);
+        assert_eq!(calls.get(), 4);
+        let invalid = StructuralDrawDelta { previous_count: mask.len(), edits: vec![edit(1..3, 4..6)] };
+        assert_eq!(super::splice_visibility(&mut mask, oracle.len(), &invalid, |_| unreachable!()), None);
+        assert_eq!(mask, oracle);
+    }
 
     fn edit(old: std::ops::Range<usize>, new: std::ops::Range<usize>) -> StructuralDrawEdit {
         StructuralDrawEdit { old, new }

@@ -63,6 +63,38 @@ impl AssetCounts {
         self.full_rescan || !self.removed_meshes.is_empty() || !self.removed_textures.is_empty()
     }
 
+    /// Structural draw splices replace all old rows of each changed root leaf. A retired
+    /// mesh is safe for the splice only if none of its previous owners can be a survivor.
+    /// Reuse the committed per-scene reference counts, including hidden and LOD references.
+    /// Unknown lineage, a shared unchanged owner or an incomplete snapshot use the full path.
+    pub(super) fn replacements_confined_to_changed_nodes(
+        &self,
+        old: &Scene,
+        new: &Scene,
+        replaced: impl Iterator<Item = MeshId>,
+    ) -> bool {
+        if self.stamp != Some((old.instance_id(), old.version())) {
+            return false;
+        }
+        let Some(nodes) = new.changed_nodes(old) else { return false };
+        let mut remaining = HashMap::new();
+        for id in replaced {
+            let Some(&refs) = self.meshes.get(&id) else { return false };
+            remaining.insert(id, refs);
+        }
+        for id in nodes.iter().copied().collect::<HashSet<_>>() {
+            if let Some(node) = old.node(id) {
+                for mesh in node.mesh.iter().chain(node.lod.iter().map(|lod| &lod.mesh)) {
+                    if let Some(count) = remaining.get_mut(&mesh.id()) {
+                        let Some(next) = count.checked_sub(1) else { return false };
+                        *count = next;
+                    }
+                }
+            }
+        }
+        remaining.values().all(|&refs| refs == 0)
+    }
+
     pub(super) fn removed_ids(&self) -> (&[MeshId], &[TextureAssetId]) {
         (&self.removed_meshes, &self.removed_textures)
     }
@@ -114,6 +146,23 @@ impl AssetCounts {
 mod tests {
     use super::*;
     use crate::{Mesh, Node};
+    #[test]
+    fn retired_mesh_requires_all_previous_owners_in_the_actual_delta() {
+        let mesh = Arc::new(Mesh::cube());
+        let mut old = Scene::new();
+        let first = old.insert(None, Node::new().with_mesh(mesh.clone())).unwrap();
+        let second = old.insert(None, Node::new().with_mesh(mesh.clone())).unwrap();
+        let mut counts = AssetCounts::default();
+        counts.sync(None, &old);
+        let mut next = old.fork();
+        next.remove(first).unwrap();
+        assert!(!counts.replacements_confined_to_changed_nodes(&old, &next, [mesh.id()].into_iter()));
+        next.remove(second).unwrap();
+        assert!(counts.replacements_confined_to_changed_nodes(&old, &next, [mesh.id(), mesh.id()].into_iter()));
+        assert!(!counts.replacements_confined_to_changed_nodes(&old, &Scene::new(), [mesh.id()].into_iter()));
+        assert!(!counts.replacements_confined_to_changed_nodes(&old, &next, [Mesh::cube().id()].into_iter()));
+    }
+
     #[test]
     fn additions_do_not_require_residency_retirement() {
         let first = Scene::new();

@@ -371,7 +371,120 @@ fn splice_generated_page_entries(
     Ok(next)
 }
 
+/// The compute shader writes to the physical slot in word 1; the position of
+/// an input record is not its draw order. Anchor in-range slots at their own
+/// position. Pack the sparse overflow into the remaining holes without growing
+/// the GPU table to the high-water mark or retaining a second slot directory.
+fn pack_physical_mapping(
+    staging: &mut Vec<u32>,
+    count: usize,
+    records: impl Iterator<Item = Option<(u32, u32)>>,
+) -> bool {
+    if count == 0 || count >= u32::MAX as usize {
+        return false;
+    }
+    let Some(words) = count.checked_mul(4) else {
+        return false;
+    };
+    staging.resize(words, 0);
+    let (rows, _) = staging.as_chunks_mut::<4>();
+    for row in rows.iter_mut() {
+        row[1] = u32::MAX;
+    }
+    let mut overflow = Vec::new();
+    let mut seen = 0usize;
+    for record in records {
+        let Some((slot, part)) = record else {
+            return false;
+        };
+        if slot == u32::MAX {
+            return false;
+        }
+        let entry = [part, slot, 0, 0];
+        if let Some(row) = rows.get_mut(slot as usize) {
+            if row[1] != u32::MAX {
+                return false;
+            }
+            *row = entry;
+        } else {
+            overflow.push(entry);
+        }
+        seen += 1;
+    }
+    if seen != count {
+        return false;
+    }
+    if !overflow.is_empty() {
+        overflow.sort_unstable_by_key(|row| row[1]);
+        if overflow.windows(2).any(|w| w[0][1] == w[1][1]) {
+            return false;
+        }
+        for (hole, row) in rows
+            .iter_mut()
+            .filter(|row| row[1] == u32::MAX)
+            .zip(overflow)
+        {
+            *hole = row;
+        }
+    }
+    true
+}
+
 impl SceneResources {
+    fn pack_resident_mapping(
+        &mut self,
+        groups: &mut HashMap<BufferId, (usize, Vec<u32>)>,
+        voxel_shader: bool,
+    ) -> bool {
+        // DrawAddress is published AFTER the generated-argument Page. Only use
+        // inputs committed for this phase; a changing row count is the usual case.
+        let count = self.batches.len();
+        let Some(culling) = self.culling.as_ref() else {
+            return false;
+        };
+        if !voxel_shader
+            || count < 4096
+            || !self.batch_workspace.singleton_layout()
+            || self.generated_mappings.len() != 1
+            || self.generated_batch_sources.len() != count
+        {
+            return false;
+        }
+        let Some(first) = self.generated_batch_sources[0] else {
+            return false;
+        };
+        let Some(page) = self.generated_mappings.get_mut(&first.buffer) else {
+            return false;
+        };
+        let (high_water, slots) = culling.committed_slot_layout();
+        // A heavily fragmented world/foreign page is better served by the generic packer.
+        if high_water > count + count / 4 {
+            return false;
+        }
+        let mut staging = std::mem::take(&mut page.scratch_entries);
+        let records = self
+            .batches
+            .iter()
+            .zip(&self.generated_batch_sources)
+            .map(|(batch, src)| {
+                let src = src.as_ref()?;
+                if batch.instance_count != 1
+                    || src.buffer != first.buffer
+                    || src.source_size != first.source_size
+                {
+                    return None;
+                }
+                Some((*slots.get(batch.first_instance)?, src.argument_part))
+            });
+        if !pack_physical_mapping(&mut staging, count, records) {
+            staging.clear();
+            page.scratch_entries = staging;
+            return false;
+        }
+        groups.insert(first.buffer, (first.source_size, staging));
+        true
+    }
+
     /// Avoid regenerating mappings for every unaffected Page on structural
     /// Section insert/unload. The previous logical metadata is retained by
     /// the binding snapshot splice in spare_generated_batch_sources, and the
@@ -479,31 +592,33 @@ impl SceneResources {
             // still support the original, validated per-Batch fallback.
             let mut fallback = std::mem::take(&mut self.generated_group_scratch);
             fallback.clear();
-            let resident_sources = self.generated_batch_sources.len() == self.batches.len();
-            let physical_slots = self
-                .culling
-                .as_ref()
-                .map(|culling| culling.committed_slot_layout().1);
-            for (index, batch) in self.batches.iter().enumerate() {
-                let source = if resident_sources {
-                    self.generated_batch_sources[index]
-                } else {
-                    let draw = &self.prepared.draws[batch.first_instance];
-                    let mesh = self
-                        .meshes
-                        .get(&mesh_key(draw, voxel_shader))
-                        .ok_or_else(|| anyhow!("GPUI 3D mesh was not uploaded"))?;
-                    BatchMappingSource::for_draw(draw, mesh)?
-                };
-                let (slot, first_instance) =
-                    mapping_target(physical_slots, index, batch.first_instance)?;
-                push_page_record(
-                    &mut fallback,
-                    &mut self.generated_mappings,
-                    source,
-                    slot,
-                    first_instance,
-                )?;
+            if !self.pack_resident_mapping(&mut fallback, voxel_shader) {
+                let resident_sources = self.generated_batch_sources.len() == self.batches.len();
+                let physical_slots = self
+                    .culling
+                    .as_ref()
+                    .map(|culling| culling.committed_slot_layout().1);
+                for (index, batch) in self.batches.iter().enumerate() {
+                    let source = if resident_sources {
+                        self.generated_batch_sources[index]
+                    } else {
+                        let draw = &self.prepared.draws[batch.first_instance];
+                        let mesh = self
+                            .meshes
+                            .get(&mesh_key(draw, voxel_shader))
+                            .ok_or_else(|| anyhow!("GPUI 3D mesh was not uploaded"))?;
+                        BatchMappingSource::for_draw(draw, mesh)?
+                    };
+                    let (slot, first_instance) =
+                        mapping_target(physical_slots, index, batch.first_instance)?;
+                    push_page_record(
+                        &mut fallback,
+                        &mut self.generated_mappings,
+                        source,
+                        slot,
+                        first_instance,
+                    )?;
+                }
             }
             fallback
         };
@@ -617,13 +732,6 @@ impl SceneResources {
             // count is keyed by physical Draw Slot. A Section insertion can
             // shuffle many input records while leaving all survivor output
             // values unchanged. Keep these two dirty domains independent.
-            let output_dirty = self.culling.as_ref().map(|_| {
-                output_dirty_patches(
-                    &self.generated_mappings[&source].entries,
-                    &entries,
-                    true,
-                )
-            });
             // Removing a suffix leaves every surviving GPU argument intact.
             // Commit the shorter mapping without uploading or dispatching it.
             if patches.is_empty() && !output_changed {
@@ -635,6 +743,15 @@ impl SceneResources {
                 mapping.scratch_entries = old_entries;
                 continue;
             }
+            // A fresh output dispatches the whole page regardless of individual slots.
+            // Do not index every resident record to construct a dirty set nobody consumes.
+            let output_dirty = (!output_changed && self.culling.is_some()).then(|| {
+                output_dirty_patches(
+                    &self.generated_mappings[&source].entries,
+                    &entries,
+                    true,
+                )
+            });
             let compute_dirty = output_dirty.as_deref().unwrap_or(&patches);
             let dispatch_ranges = mapping_dispatch_ranges(
                 compute_dirty,
@@ -1046,6 +1163,54 @@ mod mapping_patch_tests {
                 size: 131_072
             }]
         );
+    }
+
+    #[test]
+    fn physical_input_mapping_preserves_slots_and_sparse_writes() {
+        let n = 10_000u32;
+        let mut old = Vec::new();
+        assert!(super::pack_physical_mapping(
+            &mut old,
+            n as usize,
+            (0..n).rev().map(|k| Some((k, k + 42)))
+        ));
+        // One deleted/replaced slot overflows the dense span; one live slot changes value.
+        let entry = |k| {
+            Some(match k {
+                123 => (n + 9, 700),
+                600 => (k, 1234),
+                _ => (k, k + 42),
+            })
+        };
+        let mut next = Vec::new();
+        assert!(super::pack_physical_mapping(
+            &mut next,
+            n as usize,
+            (0..n).rev().map(entry)
+        ));
+        let patches = super::mapping_patches(&old, &next);
+        assert_eq!(patches.iter().map(|p| p.bytes.len()).sum::<usize>(), 32);
+        assert_eq!(&next[123 * 4..124 * 4], &[700, n + 9, 0, 0]);
+        assert_eq!(&next[600 * 4..601 * 4], &[1234, 600, 0, 0]);
+        let mut forward = Vec::new();
+        assert!(super::pack_physical_mapping(
+            &mut forward,
+            n as usize,
+            (0..n).map(entry)
+        ));
+        assert_eq!(next, forward);
+        for invalid in [
+            [Some((0, 1)), Some((0, 2))],
+            [Some((6, 1)), Some((6, 2))],
+            [Some((0, 1)), None],
+            [Some((0, 1)), Some((u32::MAX, 1))],
+        ] {
+            assert!(!super::pack_physical_mapping(
+                &mut forward,
+                2,
+                invalid.into_iter()
+            ));
+        }
     }
 
     #[test]
