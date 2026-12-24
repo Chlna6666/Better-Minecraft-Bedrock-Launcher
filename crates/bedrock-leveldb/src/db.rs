@@ -15,19 +15,85 @@ use crate::options::{
 };
 use bytes::Bytes;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+const MAX_ACTIVE_EXACT_WINDOW_BYTES: usize = 24 * 1024 * 1024;
+
+/// Short-lived decoded-block reuse for related exact queries on one read-only DB.
+/// Results never borrow this storage and survive resetting or dropping the window.
+pub struct ExactReadWindow<'db> {
+    db: &'db Db,
+    decoded: crate::table::ExactBlockWindow,
+}
+
+impl ExactReadWindow<'_> {
+    /// Discards all retained blocks before starting another locality group.
+    pub fn reset(&mut self) {
+        self.decoded.reset();
+    }
+
+    /// Number of blocks reused by later reads since construction or the last reset.
+    pub fn reused_blocks(&self) -> usize {
+        self.decoded.reused()
+    }
+
+    /// Reads ordered exact keys without pinning entire cached blocks in the results.
+    pub fn get_many_owned(
+        &mut self,
+        keys: impl IntoIterator<Item = Bytes>,
+        options: ReadOptions,
+    ) -> Result<Vec<Option<Bytes>>> {
+        let decoded = (options.cache_policy == crate::CachePolicy::Use)
+            .then_some(&mut self.decoded);
+        self.db.0.get_many_owned_with_window(keys, options, decoded)
+    }
+}
+
+impl Drop for ExactReadWindow<'_> {
+    fn drop(&mut self) {
+        self.decoded.reset();
+        self.db.1.fetch_sub(self.decoded.budget(), Ordering::Relaxed);
+    }
+}
 
 /// Public database handle.
 ///
 /// Point reads, WAL writes, snapshots and maintenance delegate to the stable core.
 /// Visibility scans use borrowed block buffers, ordered newest-wins merging and
 /// bounded SST block-range workers.
-pub struct Db(core::Db);
+pub struct Db(core::Db, AtomicUsize);
 
 impl Db {
     /// Opens a Bedrock/native LevelDB directory.
     pub fn open(path: impl AsRef<Path>, options: LevelDbOpenOptions) -> Result<Self> {
-        core::Db::open(path, options).map(Self)
+        core::Db::open(path, options).map(|db| Self(db, AtomicUsize::new(0)))
+    }
+
+    /// Reserves a bounded temporary decoded-block budget. The total budget stays
+    /// bounded even if several consumers open overlapping windows on this handle.
+    /// Writable databases never admit a window.
+    pub fn exact_read_window(&self, bytes: usize) -> Option<ExactReadWindow<'_>> {
+        if bytes == 0 || !self.0.is_read_only() {
+            return None;
+        }
+        let mut active = self.1.load(Ordering::Relaxed);
+        loop {
+            let next = active.checked_add(bytes)?;
+            if next > MAX_ACTIVE_EXACT_WINDOW_BYTES {
+                return None;
+            }
+            match self.1.compare_exchange_weak(active, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => active = actual,
+            }
+        }
+        Some(ExactReadWindow {
+            db: self,
+            decoded: crate::table::ExactBlockWindow::new(bytes),
+        })
     }
 
     /// Rebuilds a native manifest/table from readable tables and logs.

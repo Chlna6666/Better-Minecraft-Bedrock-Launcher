@@ -7,7 +7,7 @@ impl Db {
     where
         F: FnMut(&[u8]) -> Result<VisitorControl> + Send,
     {
-        self.scan_visible_borrowed(None, &options, &mut |key, _value| visitor(key))
+        self.scan_visible_borrowed::<false, _>(None, &options, &mut |key, _value| visitor(key))
     }
 
     pub(super) fn for_each_entry_borrowed<F>(
@@ -18,7 +18,7 @@ impl Db {
     where
         F: FnMut(&[u8], &[u8]) -> Result<VisitorControl> + Send,
     {
-        self.scan_visible_borrowed(None, &options, &mut visitor)
+        self.scan_visible_borrowed::<true, _>(None, &options, &mut visitor)
     }
 
     pub(super) fn for_each_prefix_borrowed<F>(
@@ -30,7 +30,7 @@ impl Db {
     where
         F: FnMut(&[u8], &[u8]) -> Result<VisitorControl> + Send,
     {
-        self.scan_visible_borrowed(Some(prefix), &options, &mut visitor)
+        self.scan_visible_borrowed::<true, _>(Some(prefix), &options, &mut visitor)
     }
 
     pub(super) fn for_each_prefix_key<F>(
@@ -42,7 +42,9 @@ impl Db {
     where
         F: FnMut(&[u8]) -> Result<VisitorControl> + Send,
     {
-        self.scan_visible_borrowed(Some(prefix), &options, &mut |key, _value| visitor(key))
+        self.scan_visible_borrowed::<false, _>(Some(prefix), &options, &mut |key, _value| {
+            visitor(key)
+        })
     }
 
     pub(super) fn scan_keys_partitioned<T, I, F>(
@@ -124,7 +126,7 @@ impl Db {
         Ok((outcome, partitions))
     }
 
-    fn scan_visible_borrowed<F>(
+    fn scan_visible_borrowed<const RETAIN_VALUES: bool, F>(
         &self,
         prefix: Option<&[u8]>,
         options: &ReadOptions,
@@ -151,7 +153,7 @@ impl Db {
                     .is_some_and(|table| table.entries().contains_key(key))
         };
         let verify_checksums = read_checksums(&self.shared.options, options);
-        let mut outcome = crate::table_scan::scan_tables_visible(
+        let mut outcome = crate::table_scan::scan_tables_visible::<RETAIN_VALUES, _, _>(
             &self.shared.root,
             &tables,
             prefix,
@@ -208,10 +210,7 @@ impl Db {
     }
 }
 
-fn check_visibility_scan_cancelled(
-    options: &ReadOptions,
-    outcome: &mut ScanOutcome,
-) -> Result<()> {
+fn check_visibility_scan_cancelled(options: &ReadOptions, outcome: &mut ScanOutcome) -> Result<()> {
     outcome.cancel_checks = outcome.cancel_checks.saturating_add(1);
     if options
         .cancel

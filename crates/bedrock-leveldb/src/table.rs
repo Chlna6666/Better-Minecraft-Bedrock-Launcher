@@ -201,6 +201,47 @@ struct NativeBlockCacheKey {
     paranoid_checks: bool,
 }
 
+/// Decoded payloads for one consumer window, with no long-lived admission/eviction churn.
+pub(crate) struct ExactBlockWindow {
+    blocks: std::collections::HashMap<NativeBlockCacheKey, Bytes>,
+    budget: usize,
+    used: usize,
+    reused: usize,
+}
+
+impl ExactBlockWindow {
+    pub(crate) fn new(budget: usize) -> Self {
+        Self {
+            blocks: std::collections::HashMap::new(),
+            budget,
+            used: 0,
+            reused: 0,
+        }
+    }
+
+    pub(crate) fn budget(&self) -> usize {
+        self.budget
+    }
+
+    pub(crate) fn reused(&self) -> usize {
+        self.reused
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.blocks.clear();
+        self.used = 0;
+        self.reused = 0;
+    }
+
+    fn retain(&mut self, key: NativeBlockCacheKey, decoded: &[u8]) {
+        let weight = decoded.len().saturating_add(128);
+        if weight <= self.budget.saturating_sub(self.used) && !self.blocks.contains_key(&key) {
+            self.used += weight;
+            self.blocks.insert(key, Bytes::copy_from_slice(decoded));
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct NativeIndexCacheKey {
     id: TableId,
@@ -442,6 +483,7 @@ pub(crate) fn get_lookups(
     keys: &[Bytes],
     paranoid_checks: bool,
     cache: Option<&NativeBlockCache>,
+    window: Option<&mut ExactBlockWindow>,
 ) -> Result<Vec<TableLookup>> {
     if keys.is_empty() {
         return Ok(Vec::new());
@@ -449,7 +491,7 @@ pub(crate) fn get_lookups(
     if detect_custom_table(path, cache)? {
         return get_custom_table_lookups(path, keys, paranoid_checks);
     }
-    get_native_table_lookups(path, keys, paranoid_checks, cache)
+    get_native_table_lookups(path, keys, paranoid_checks, cache, window)
 }
 
 fn get_custom_table_lookups(
@@ -488,6 +530,7 @@ struct PlannedBlock {
     request_start: usize,
     request_end: usize,
     cached: Option<Bytes>,
+    window_only: bool,
 }
 
 fn get_native_table_lookups(
@@ -495,6 +538,7 @@ fn get_native_table_lookups(
     keys: &[Bytes],
     paranoid_checks: bool,
     cache: Option<&NativeBlockCache>,
+    mut window: Option<&mut ExactBlockWindow>,
 ) -> Result<Vec<TableLookup>> {
     let file = open_table_file(path, cache)?;
     let index = read_native_index_entries(&file, path, paranoid_checks, cache)?;
@@ -539,12 +583,14 @@ fn get_native_table_lookups(
             size: entry.handle.size,
             paranoid_checks,
         };
-        let cached = cache.and_then(|cache| cache.get(&cache_key));
+        let scoped = window.as_deref().and_then(|window| window.blocks.get(&cache_key));
+        let cached = scoped.cloned().or_else(|| cache.and_then(|cache| cache.get(&cache_key)));
         blocks.push(PlannedBlock {
             block_index,
             request_start: start,
             request_end: end,
             cached,
+            window_only: scoped.is_some(),
         });
         start = end;
     }
@@ -553,12 +599,15 @@ fn get_native_table_lookups(
     while block_offset < blocks.len() {
         if let Some(block) = &blocks[block_offset].cached {
             let plan = &blocks[block_offset];
-            match_exact_shared_block(
-                block,
-                keys,
-                &planned[plan.request_start..plan.request_end],
-                &mut results,
-            )?;
+            let requests = &planned[plan.request_start..plan.request_end];
+            if plan.window_only {
+                match_exact_borrowed_block(block, keys, requests, &mut results)?;
+                if let Some(window) = window.as_deref_mut() {
+                    window.reused += 1;
+                }
+            } else {
+                match_exact_shared_block(block, keys, requests, &mut results)?;
+            }
             block_offset = block_offset.saturating_add(1);
             continue;
         }
@@ -593,7 +642,17 @@ fn get_native_table_lookups(
                     keys,
                     &planned[plan.request_start..plan.request_end],
                     &mut results,
-                )
+                )?;
+                if let Some(window) = window.as_deref_mut() {
+                    let handle = index[plan.block_index].handle;
+                    window.retain(NativeBlockCacheKey {
+                        id,
+                        offset: handle.offset,
+                        size: handle.size,
+                        paranoid_checks,
+                    }, block);
+                }
+                Ok(())
             },
         )?;
         block_offset = run_end;

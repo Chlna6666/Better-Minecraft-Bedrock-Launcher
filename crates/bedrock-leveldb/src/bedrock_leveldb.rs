@@ -45,7 +45,7 @@ mod wal;
 
 pub use batch::{WriteBatch, WriteOp};
 pub use db::{
-    Db, DbCacheStats, DbStats, EntryRef, KeyRef, PrefixIterator, RawIterator, RepairReport,
+    Db, DbCacheStats, DbStats, EntryRef, ExactReadWindow, KeyRef, PrefixIterator, RawIterator, RepairReport,
     Snapshot, ValueRef,
 };
 pub use error::{ErrorKind, LevelDbError, Result};

@@ -92,6 +92,101 @@ fn native_table_point_prefix_and_deletion_records_are_read() {
     assert!(!keys.iter().any(|key| key.as_ref() == b"gone"));
 }
 
+
+#[test]
+fn exact_read_window_preserves_latest_values_and_bounded_payload_ownership() {
+    use bedrock_leveldb::{CachePolicy, CompressionPolicy};
+
+    let policies = [
+        CompressionPolicy::None,
+        #[cfg(feature = "snappy")]
+        CompressionPolicy::Snappy,
+        #[cfg(feature = "zlib")]
+        CompressionPolicy::Zlib,
+        #[cfg(feature = "zlib")]
+        CompressionPolicy::RawDeflate,
+    ];
+    for compression_policy in policies {
+        let path = tempfile::tempdir().unwrap();
+        let writer = Db::open(path.path(), LevelDbOpenOptions {
+            compression_policy,
+            write_buffer_size: 0,
+            ..LevelDbOpenOptions::default()
+        }).unwrap();
+        assert!(writer.exact_read_window(8192).is_none());
+        let old = Bytes::from(vec![b'o'; 4096]);
+        let new = Bytes::from(vec![b'n'; 4096]);
+        writer.put(b"gone".as_slice(), old.clone(), WriteOptions::default()).unwrap();
+        writer.put(b"alpha".as_slice(), old, WriteOptions::default()).unwrap();
+        writer.flush().unwrap();
+
+        writer.delete(b"gone".as_slice(), WriteOptions::default()).unwrap();
+        writer.put(b"alpha".as_slice(), new.clone(), WriteOptions::default()).unwrap();
+        writer.put(b"beta".as_slice(), b"note".as_slice(), WriteOptions::default()).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let db = open_native_read_only(path.path());
+        let keys = [b"beta".as_slice(), b"gone", b"alpha", b"beta", b"missing"]
+            .map(Bytes::from_static);
+        let expected = vec![
+            Some(Bytes::from_static(b"note")), None, Some(new),
+            Some(Bytes::from_static(b"note")), None,
+        ];
+        let reserve = 8 * 1024 * 1024;
+        let mut a = db.exact_read_window(reserve).unwrap();
+        let b = db.exact_read_window(reserve).unwrap();
+        let c = db.exact_read_window(reserve).unwrap();
+        assert!(db.exact_read_window(1).is_none());
+        assert_eq!(a.get_many_owned(keys.clone(), ReadOptions::default()).unwrap(), expected);
+        let returned = a.get_many_owned(keys.clone(), ReadOptions::default()).unwrap();
+        assert!(a.reused_blocks() > 0, "{compression_policy:?}");
+        let hit_count = a.reused_blocks();
+        assert_eq!(a.get_many_owned(keys.clone(), ReadOptions {
+            cache_policy: CachePolicy::Bypass,
+            ..ReadOptions::default()
+        }).unwrap(), expected);
+        assert_eq!(a.reused_blocks(), hit_count);
+        a.reset();
+        assert_eq!(a.reused_blocks(), 0);
+        drop(a);
+        drop(b);
+        drop(c);
+        assert!(db.exact_read_window(reserve).is_some());
+        assert_eq!(returned, expected, "reset does not invalidate returned payload");
+    }
+}
+
+#[test]
+fn exact_read_window_does_not_substitute_unchecked_blocks_for_verified_reads() {
+    use bedrock_leveldb::{ChecksumMode, ErrorKind};
+
+    let path = tempfile::tempdir().unwrap();
+    let entry = NativeEntry::value(b"alpha", 3, b"one");
+    let payload = block(&[(entry.internal_key(), b"one".to_vec())]);
+    let meta = write_native_table(path.path(), 3, &[entry]).unwrap();
+    write_native_manifest(path.path(), &[meta], 2).unwrap();
+    let file = path.path().join("000003.ldb");
+    let mut damaged = std::fs::read(&file).unwrap();
+    // A deliberately bad checksum on this test's own table, not corrupt data.
+    damaged[payload.len() + 1] ^= 1;
+    std::fs::write(file, damaged).unwrap();
+
+    let db = open_native_read_only(path.path());
+    let mut window = db.exact_read_window(8192).unwrap();
+    let keys = [Bytes::from_static(b"alpha")];
+    let unchecked = ReadOptions { checksum: ChecksumMode::Skip, ..ReadOptions::default() };
+    let checked = ReadOptions { checksum: ChecksumMode::Verify, ..ReadOptions::default() };
+    for _ in 0..2 {
+        assert_eq!(
+            window.get_many_owned(keys.clone(), unchecked.clone()).unwrap(),
+            [Some(Bytes::from_static(b"one"))],
+        );
+    }
+    assert_eq!(window.reused_blocks(), 1);
+    assert_eq!(window.get_many_owned(keys, checked).unwrap_err().kind(), ErrorKind::Corruption);
+}
+
 #[test]
 fn newer_table_tombstone_hides_value_from_older_table() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -310,6 +405,99 @@ fn native_compressed_tables_get_many_preserves_requested_order() {
     assert_eq!(values[2], Some(Bytes::from(medium_value)));
     assert_eq!(values[3], Some(Bytes::from(small_value)));
     assert_eq!(values[4], Some(Bytes::from(large_value)));
+}
+
+#[cfg(feature = "zlib")]
+#[test]
+fn parallel_key_scans_preserve_latest_visibility_and_value_lengths() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let huge = vec![4_u8; 150_001];
+    let old = write_native_table_compressed_data(
+        temp.path(),
+        3,
+        &[
+            NativeEntry::value(b"prefix-a", 1, &huge),
+            NativeEntry::value(b"prefix-b", 2, &huge),
+            NativeEntry::value(b"prefix-c", 3, b""),
+        ],
+        COMPRESSION_DEFLATE,
+    )
+    .expect("old raw-deflate table");
+    let new = write_native_table_compressed_data(
+        temp.path(),
+        4,
+        &[
+            NativeEntry::value(b"prefix-a", 4, b"new"),
+            NativeEntry::delete(b"prefix-b", 5),
+            NativeEntry::value(b"prefix-d", 6, &huge),
+        ],
+        COMPRESSION_ZLIB,
+    )
+    .expect("new zlib table");
+    let plain = write_native_table(
+        temp.path(),
+        5,
+        &[
+            NativeEntry::value(b"prefix-e", 7, b"plain"),
+            NativeEntry::value(b"z", 8, b"other"),
+        ],
+    )
+    .expect("uncompressed table");
+    write_native_manifest(temp.path(), &[old, new, plain], 2).expect("write manifest");
+    let db = open_native_read_only(temp.path());
+    let native = ReadOptions {
+        scan_mode: ScanMode::ParallelTables,
+        ..ReadOptions::default()
+    };
+    let mut keys = Vec::new();
+    let scanned = db
+        .for_each_key(native.clone(), |key| {
+            keys.push(key.to_vec());
+            Ok(VisitorControl::Continue)
+        })
+        .expect("keys");
+    let mut entries = Vec::new();
+    let expected = db
+        .for_each_entry_borrowed(native.clone(), |key, value| {
+            entries.push((key.to_vec(), value.len()));
+            Ok(VisitorControl::Continue)
+        })
+        .expect("entries");
+    assert_eq!(
+        keys,
+        entries
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        keys,
+        [
+            b"prefix-a".as_slice(),
+            b"prefix-c",
+            b"prefix-d",
+            b"prefix-e",
+            b"z"
+        ]
+    );
+    assert_eq!(scanned.visited, expected.visited);
+    assert_eq!(scanned.bytes_read, huge.len() + 3 + 5 + 5);
+    assert_eq!(scanned.bytes_read, expected.bytes_read);
+    let (partitions, found) = db
+        .scan_keys_partitioned(native.clone(), Vec::new, |keys, key| {
+            keys.push(key.to_vec());
+            Ok(VisitorControl::Continue)
+        })
+        .expect("partitioned");
+    let mut found = found.into_iter().flatten().collect::<Vec<_>>();
+    found.sort();
+    assert_eq!(found, keys);
+    assert_eq!(partitions.bytes_read, scanned.bytes_read);
+    let stop = db
+        .for_each_prefix_key(b"prefix-", native, |_| Ok(VisitorControl::Stop))
+        .expect("stopping prefix scan");
+    assert!(stop.stopped);
+    assert_eq!((stop.visited, stop.bytes_read), (1, 3));
 }
 
 impl NativeEntry {

@@ -465,11 +465,24 @@ impl Db {
         Ok(None)
     }
 
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.shared.options.read_only
+    }
+
     /// Reads many exact keys while preserving input order.
     pub fn get_many_owned(
         &self,
         keys: impl IntoIterator<Item = Bytes>,
         options: ReadOptions,
+    ) -> Result<Vec<Option<Bytes>>> {
+        self.get_many_owned_with_window(keys, options, None)
+    }
+
+    pub(crate) fn get_many_owned_with_window(
+        &self,
+        keys: impl IntoIterator<Item = Bytes>,
+        options: ReadOptions,
+        mut window: Option<&mut table::ExactBlockWindow>,
     ) -> Result<Vec<Option<Bytes>>> {
         let started = Instant::now();
         let keys = keys.into_iter().collect::<Vec<_>>();
@@ -536,6 +549,7 @@ impl Db {
                 &table_keys,
                 read_checksums(&self.shared.options, &options),
                 read_cache(&options, &self.shared.block_cache),
+                window.as_deref_mut(),
             )?;
             let end = first + count;
             let mut next_unresolved = first;

@@ -43,6 +43,8 @@ const MIN_RUN_BUFFER_POOL: usize = 2;
 const SCAN_RESIDENT_RUN_BUDGET: usize = 32 * 1024 * 1024;
 /// Smallest run worth scheduling (one LevelDB block plus a few neighbours).
 const MIN_RUN_TARGET_BYTES: u64 = 32 * 1024;
+/// Do not leave an unusually large decompressed block pinned in the shared scan threads.
+const MAX_RETAINED_BLOCK_SCRATCH: usize = 1024 * 1024;
 
 /// Per-run encoded size that keeps `table_count` resident runs inside the budget.
 fn run_target_for(table_count: usize) -> u64 {
@@ -55,9 +57,7 @@ fn run_target_for(table_count: usize) -> u64 {
 const WINDOWS_WORKER_FILE_CACHE_CAPACITY: usize = 8;
 
 thread_local! {
-    static RUN_READ_SCRATCH: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(
-        RUN_TARGET_ENCODED_BYTES as usize + LEVELDB_BLOCK_TRAILER_LEN,
-    ));
+    static RUN_READ_SCRATCH: RefCell<RunScratch> = RefCell::new(RunScratch::default());
 }
 
 #[cfg(windows)]
@@ -199,6 +199,12 @@ struct BlockEntry {
 struct BlockMeta {
     entry_start: u32,
     entry_len: u32,
+}
+
+#[derive(Default)]
+struct RunScratch {
+    encoded: Vec<u8>,
+    block: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -393,6 +399,14 @@ impl TableLane {
         Some(run.key(self.block_index, self.current_entry_index()?))
     }
 
+    fn current_value_len(&self) -> Option<usize> {
+        let run = self.current.as_ref()?;
+        let entry = run
+            .buffers
+            .entry(self.block_index, self.current_entry_index()?);
+        Some(entry.value_len as usize)
+    }
+
     fn current_value(&self) -> Option<&[u8]> {
         if !self.current_is_value {
             return None;
@@ -441,7 +455,7 @@ impl WindowsWorkerFileCache {
     }
 }
 
-pub(crate) fn scan_tables_visible<F, S>(
+pub(crate) fn scan_tables_visible<const RETAIN_VALUES: bool, F, S>(
     root: &Path,
     tables_newest_first: &[TableFileMeta],
     prefix: Option<&[u8]>,
@@ -467,9 +481,14 @@ where
     }
 
     match prepare_native_scan(root, tables_newest_first, prefix, paranoid_checks, options)? {
-        PreparedScan::Native { plans, workers } => {
-            scan_parallel_runs(plans, paranoid_checks, options, workers, &shadowed, visitor)
-        }
+        PreparedScan::Native { plans, workers } => scan_parallel_runs::<RETAIN_VALUES, _, _>(
+            plans,
+            paranoid_checks,
+            options,
+            workers,
+            &shadowed,
+            visitor,
+        ),
         PreparedScan::Sequential => scan_sequential(
             root,
             tables_newest_first,
@@ -525,7 +544,7 @@ where
                 let partition = partition_for_key(key, partitions.len());
                 visitor_ref(&mut partitions[partition], key)
             };
-            let outcome = scan_parallel_runs(
+            let outcome = scan_parallel_runs::<false, _, _>(
                 plans,
                 paranoid_checks,
                 options,
@@ -784,7 +803,7 @@ fn target_inflight_runs(
         .max(1)
 }
 
-fn scan_parallel_runs<F, S>(
+fn scan_parallel_runs<const RETAIN_VALUES: bool, F, S>(
     plans: Vec<Arc<NativeTablePlan>>,
     paranoid_checks: bool,
     options: &ReadOptions,
@@ -836,7 +855,7 @@ where
             .cloned()
             .map(TableLane::new)
             .collect::<Vec<_>>();
-        seed_all_lanes(
+        seed_all_lanes::<RETAIN_VALUES>(
             scope,
             prefetch,
             &mut lanes,
@@ -850,7 +869,7 @@ where
         let mut router = ResultRouter::new(receiver, window_count);
         let mut heap = Vec::<usize>::with_capacity(lanes.len());
         for index in 0..lanes.len() {
-            if advance_lane(
+            if advance_lane::<RETAIN_VALUES>(
                 scope,
                 index,
                 &mut lanes,
@@ -888,10 +907,23 @@ where
                 }
 
                 if !shadowed(winner_key) && lanes[first].current_is_value {
-                    let value = lanes[first].current_value().ok_or_else(|| {
-                        LevelDbError::corruption("parallel table lane lost current value")
-                    })?;
-                    outcome.record(value.len());
+                    let lane = &lanes[first];
+                    let value = if RETAIN_VALUES {
+                        let value = lane.current_value().ok_or_else(|| {
+                            LevelDbError::corruption("parallel table lane lost current value")
+                        })?;
+                        outcome.record(value.len());
+                        value
+                    } else {
+                        outcome.record(lane.current_value_len().ok_or_else(|| {
+                            LevelDbError::corruption(
+                                "parallel table lane lost current value length",
+                            )
+                        })?);
+                        // Only keys-only adapters instantiate this branch; those callbacks do
+                        // not receive this placeholder, and progress retains the original length.
+                        &[]
+                    };
                     if visitor(winner_key, value)? == VisitorControl::Stop {
                         outcome.stopped = true;
                         stop.store(true, Ordering::Relaxed);
@@ -902,7 +934,7 @@ where
             }
 
             for lane_index in same_lanes.iter().copied() {
-                if advance_lane(
+                if advance_lane::<RETAIN_VALUES>(
                     scope,
                     lane_index,
                     &mut lanes,
@@ -923,7 +955,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn seed_all_lanes<'scope>(
+fn seed_all_lanes<'scope, const RETAIN_VALUES: bool>(
     scope: &ScopeFifo<'scope>,
     prefetch: usize,
     lanes: &mut [TableLane],
@@ -935,7 +967,7 @@ fn seed_all_lanes<'scope>(
 ) {
     for _ in 0..prefetch {
         for table_index in 0..lanes.len() {
-            let _ = schedule_next_run(
+            let _ = schedule_next_run::<RETAIN_VALUES>(
                 scope,
                 table_index,
                 lanes,
@@ -950,7 +982,7 @@ fn seed_all_lanes<'scope>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn schedule_next_run<'scope>(
+fn schedule_next_run<'scope, const RETAIN_VALUES: bool>(
     scope: &ScopeFifo<'scope>,
     table_index: usize,
     lanes: &mut [TableLane],
@@ -985,7 +1017,7 @@ fn schedule_next_run<'scope>(
         let mut reusable = buffers.take();
         let result = RUN_READ_SCRATCH.with(|scratch| {
             let mut scratch = scratch.borrow_mut();
-            decode_planned_run(
+            let result = decode_planned_run::<RETAIN_VALUES>(
                 &plan,
                 run_index,
                 paranoid_checks,
@@ -993,7 +1025,11 @@ fn schedule_next_run<'scope>(
                 cancel.as_ref(),
                 &mut scratch,
                 &mut reusable,
-            )
+            );
+            if !RETAIN_VALUES && scratch.block.capacity() > MAX_RETAINED_BLOCK_SCRATCH {
+                scratch.block = Vec::new();
+            }
+            result
         });
         match result {
             Ok(()) => {
@@ -1014,7 +1050,7 @@ fn schedule_next_run<'scope>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn advance_lane<'scope>(
+fn advance_lane<'scope, const RETAIN_VALUES: bool>(
     scope: &ScopeFifo<'scope>,
     table_index: usize,
     lanes: &mut [TableLane],
@@ -1063,7 +1099,7 @@ fn advance_lane<'scope>(
 
         if let Some(run) = lanes[table_index].current.take() {
             buffers.recycle(run.buffers);
-            let _ = schedule_next_run(
+            let _ = schedule_next_run::<RETAIN_VALUES>(
                 scope,
                 table_index,
                 lanes,
@@ -1088,15 +1124,19 @@ fn advance_lane<'scope>(
     }
 }
 
-fn decode_planned_run(
+fn decode_planned_run<const RETAIN_VALUES: bool>(
     plan: &NativeTablePlan,
     run_index: usize,
     paranoid_checks: bool,
     stop: &AtomicBool,
     cancel: Option<&crate::options::ScanCancelFlag>,
-    encoded_run: &mut Vec<u8>,
+    scratch: &mut RunScratch,
     output: &mut RunBuffers,
 ) -> Result<()> {
+    let RunScratch {
+        encoded: encoded_run,
+        block: scratch_block,
+    } = scratch;
     let run = plan.runs[run_index];
     let encoded_len = usize::try_from(run.encoded_len)
         .map_err(|_| LevelDbError::corruption_at(&plan.path, "block run exceeds usize"))?;
@@ -1160,10 +1200,18 @@ fn decode_planned_run(
             }
         }
 
-        let decoded_start = decoded.len();
-        decompress_append(compression_tag, payload, decoded)?;
-        let decoded_end = decoded.len();
-        let block = &decoded[decoded_start..decoded_end];
+        let (block, decoded_start) = if RETAIN_VALUES {
+            let start = decoded.len();
+            decompress_append(compression_tag, payload, decoded)?;
+            (&decoded[start..], start)
+        } else if compression_tag == COMPRESSION_NONE {
+            (payload, 0)
+        } else {
+            // Key merge needs ordering, tombstones and a count, not value bytes. Decode
+            // once into one worker-local block and publish only the parsed key metadata.
+            decompress_into(compression_tag, payload, scratch_block)?;
+            (scratch_block.as_slice(), 0)
+        };
 
         decoder_key.clear();
         previous_user_key.clear();
