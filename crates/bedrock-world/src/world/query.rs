@@ -12,6 +12,42 @@ const CHUNK_ANCHOR_TAGS: [ChunkRecordTag; 7] = [
     ChunkRecordTag::FinalizedState,
 ];
 const MAX_ENCODED_CHUNK_KEY_BYTES: usize = 14;
+const SURFACE_READ_WINDOW_CHUNKS: usize = 96;
+const SURFACE_READ_WINDOW_BYTES: usize = 8 * 1024 * 1024;
+
+struct ExactRenderReads<'s> {
+    storage: &'s dyn WorldStorage,
+    window: Option<Box<dyn crate::storage::WorldExactReadWindow + 's>>,
+}
+
+impl ExactRenderReads<'_> {
+    fn get(
+        &mut self,
+        keys: &[Bytes],
+        options: StorageReadOptions,
+    ) -> Result<Vec<Option<Bytes>>> {
+        if let Some(window) = &mut self.window {
+            window.get_many_ordered(keys, options)
+        } else {
+            self.storage.get_many_ordered(keys, options)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RequestedSurfaceBands([u64; 4]);
+
+impl RequestedSurfaceBands {
+    fn record(&mut self, y: i8) {
+        let offset = usize::from(y.cast_unsigned());
+        self.0[offset / 64] |= 1 << (offset % 64);
+    }
+
+    fn contains(self, y: i8) -> bool {
+        let offset = usize::from(y.cast_unsigned());
+        self.0[offset / 64] & (1 << (offset % 64)) != 0
+    }
+}
 
 impl<S> World<S>
 where
@@ -1049,7 +1085,101 @@ where
         {
             predecoded.clear();
         }
-        self.load_render_chunks_exact_batch_sorted(positions, options, worker_count, started, predecoded)
+        let storage = self.storage();
+        let can_window = positions.len() >= 16
+            && options.progress.is_none()
+            && options.storage_cache_policy == crate::storage::StorageCachePolicy::Use
+            && uses_hint_surface_subchunks(&options)
+            && predecoded.is_empty()
+            && storage.repeatable_exact_reads();
+        let mut reads = ExactRenderReads {
+            storage,
+            window: can_window.then(|| storage.exact_read_window(SURFACE_READ_WINDOW_BYTES)).flatten(),
+        };
+        if reads.window.is_some() && positions.len() > SURFACE_READ_WINDOW_CHUNKS {
+            self.load_surface_storage_windows(positions, &options, worker_count, started, &mut reads)
+        } else {
+            self.load_render_chunks_exact_batch_sorted(
+                positions, options, worker_count, started, predecoded, &mut reads,
+            )
+        }
+    }
+
+    fn load_surface_storage_windows(
+        &self,
+        positions: Vec<ChunkPos>,
+        options: &ChunkLoadOptions,
+        worker_count: usize,
+        started: Instant,
+        reads: &mut ExactRenderReads<'_>,
+    ) -> Result<(Vec<ChunkData>, ChunkLoadStats)> {
+        // Inside each group use storage-key locality rather than display priority.
+        // The public result is restored to the original sorted request order.
+        let mut order = positions.into_iter().enumerate().collect::<Vec<_>>();
+        order.sort_unstable_by(|&(_, a), &(_, b)| {
+            let key = |pos: ChunkPos| ChunkKey::new(pos, ChunkRecordTag::Data3D).encode_inline();
+            key(a).as_bytes().cmp(key(b).as_bytes())
+        });
+        let mut loaded = Vec::with_capacity(order.len());
+        let mut timings = ChunkLoadStats::default();
+        let mut offset = 0;
+        while offset < order.len() {
+            check_render_load_cancelled(options)?;
+            let end = if reads.window.is_some() {
+                (offset + SURFACE_READ_WINDOW_CHUNKS).min(order.len())
+            } else {
+                order.len()
+            };
+            let group = &order[offset..end];
+            let (values, stats) = self.load_render_chunks_exact_batch_sorted(
+                group.iter().map(|&(_, pos)| pos).collect(),
+                options.clone(),
+                worker_count.min(group.len()),
+                started,
+                BTreeMap::new(),
+                reads,
+            )?;
+            if reads.window.as_ref().is_some_and(|window| window.reused_blocks() == 0) {
+                // A legacy/custom table or scattered request that reused nothing
+                // should not keep paying for artificial grouping.
+                reads.window = None;
+            }
+            if let Some(window) = &mut reads.window {
+                window.reset();
+            }
+            offset = end;
+            loaded.extend(group.iter().map(|&(i, _)| i).zip(values));
+            timings.keys_requested += stats.keys_requested;
+            timings.keys_found += stats.keys_found;
+            timings.exact_get_batches += stats.exact_get_batches;
+            timings.db_read_ms += stats.db_read_ms;
+            timings.decode_ms += stats.decode_ms;
+            timings.biome_parse_us += stats.biome_parse_us;
+            timings.subchunk_parse_us += stats.subchunk_parse_us;
+            timings.surface_scan_us += stats.surface_scan_us;
+            timings.block_entity_parse_us += stats.block_entity_parse_us;
+            timings.full_reload_ms += stats.full_reload_ms;
+        }
+        loaded.sort_unstable_by_key(|&(index, _)| index);
+        let chunks = loaded.into_iter().map(|(_, chunk)| chunk).collect::<Vec<_>>();
+        let mut stats = render_load_stats(&chunks, worker_count, 0, started.elapsed().as_millis());
+        stats.detected_format = self.format;
+        stats.keys_requested = timings.keys_requested;
+        stats.keys_found = timings.keys_found;
+        stats.exact_get_batches = timings.exact_get_batches;
+        stats.db_read_ms = timings.db_read_ms;
+        stats.decode_ms = timings.decode_ms;
+        stats.biome_parse_us = timings.biome_parse_us;
+        stats.subchunk_parse_us = timings.subchunk_parse_us;
+        stats.surface_scan_us = timings.surface_scan_us;
+        stats.block_entity_parse_us = timings.block_entity_parse_us;
+        stats.biome_parse_ms = stats.biome_parse_us / 1_000;
+        stats.subchunk_parse_ms = stats.subchunk_parse_us / 1_000;
+        stats.surface_scan_ms = stats.surface_scan_us / 1_000;
+        stats.block_entity_parse_ms = stats.block_entity_parse_us / 1_000;
+        stats.full_reload_ms = timings.full_reload_ms;
+        log_render_load_complete(&stats);
+        Ok((chunks, stats))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1060,6 +1190,7 @@ where
         worker_count: usize,
         started: Instant,
         mut predecoded: BTreeMap<ChunkPos, crate::surface::ReadSubchunks>,
+        reads: &mut ExactRenderReads<'_>,
     ) -> Result<(Vec<ChunkData>, ChunkLoadStats)> {
         check_render_load_cancelled(&options)?;
         let mut raw_chunks = positions
@@ -1140,9 +1271,7 @@ where
         let mut db_read_ms = 0u128;
         let storage_read_options = to_render_storage_read_options(&options);
         let db_started = Instant::now();
-        let values = self
-            .storage()
-            .get_many_ordered(&keys, storage_read_options.clone())?;
+        let values = reads.get(&keys, storage_read_options.clone())?;
         db_read_ms = db_read_ms.saturating_add(db_started.elapsed().as_millis());
         exact_get_batches = exact_get_batches.saturating_add(usize::from(!keys.is_empty()));
         let mut keys_found = apply_render_record_values(&mut raw_chunks, &requests, values)?;
@@ -1166,9 +1295,7 @@ where
             }
             if !fallback_keys.is_empty() {
                 let db_started = Instant::now();
-                let values = self
-                    .storage()
-                    .get_many_ordered(&fallback_keys, storage_read_options.clone())?;
+                let values = reads.get(&fallback_keys, storage_read_options.clone())?;
                 db_read_ms = db_read_ms.saturating_add(db_started.elapsed().as_millis());
                 exact_get_batches = exact_get_batches.saturating_add(1);
                 keys_requested = keys_requested.saturating_add(fallback_keys.len());
@@ -1180,17 +1307,23 @@ where
             }
         }
 
+        let mut requested_surface_bands = None;
         if uses_hint_surface_subchunks(&options) {
+            if self.storage().repeatable_exact_reads() {
+                requested_surface_bands =
+                    Some(vec![RequestedSurfaceBands::default(); raw_chunks.len()]);
+            }
             let mut needed_keys = Vec::new();
             let mut needed_requests = Vec::new();
             for (chunk_index, raw) in raw_chunks.iter().enumerate() {
-                let biome_data = parse_render_biome_record(raw.pos, raw.biome_record.as_ref())?;
-                let height_map = if let Some(biome_data) = biome_data.as_ref() {
-                    Some(render_height_map_from_biome_data(raw.pos, biome_data))
-                } else {
-                    legacy_height_map_from_raw(raw.legacy_terrain.as_ref())?
+                let height_map = match height_map_for_surface_plan(raw.pos, raw.biome_record.as_ref())? {
+                    Some(heights) => Some(heights),
+                    None => legacy_height_map_from_raw(raw.legacy_terrain.as_ref())?,
                 };
                 for y in planned_render_subchunk_ys(raw.pos, &options, height_map.as_ref())? {
+                    if let Some(bands) = &mut requested_surface_bands {
+                        bands[chunk_index].record(y);
+                    }
                     if raw.subchunks.contains_key(&y) {
                         continue;
                     }
@@ -1205,9 +1338,7 @@ where
             }
             if !needed_keys.is_empty() {
                 let db_started = Instant::now();
-                let values = self
-                    .storage()
-                    .get_many_ordered(&needed_keys, storage_read_options.clone())?;
+                let values = reads.get(&needed_keys, storage_read_options.clone())?;
                 db_read_ms = db_read_ms.saturating_add(db_started.elapsed().as_millis());
                 exact_get_batches = exact_get_batches.saturating_add(1);
                 keys_requested = keys_requested.saturating_add(needed_keys.len());
@@ -1252,7 +1383,12 @@ where
             }
             (chunks, timing)
         };
-        let full_reload_ms = self.reload_incomplete_surface_chunks(&mut chunks, &options)?;
+        let full_reload_ms = self.reload_incomplete_surface_chunks(
+            &mut chunks,
+            &options,
+            requested_surface_bands.as_deref(),
+            reads,
+        )?;
         let decode_ms = decode_started.elapsed().as_millis();
         let mut stats = render_load_stats(&chunks, worker_count, 0, started.elapsed().as_millis());
         stats.subchunks_decoded = stats.subchunks_decoded.saturating_sub(reused_subchunks);
@@ -1285,6 +1421,8 @@ where
         &self,
         chunks: &mut [ChunkData],
         options: &ChunkLoadOptions,
+        requested_bands: Option<&[RequestedSurfaceBands]>,
+        reads: &mut ExactRenderReads<'_>,
     ) -> Result<u128> {
         if !uses_hint_surface_subchunks(options) {
             return Ok(0);
@@ -1293,19 +1431,28 @@ where
         let mut full_options = options.clone();
         exact_surface_full_request(&mut full_options);
         let mut reload_indexes = Vec::new();
-        let mut reload_positions = Vec::new();
         for (index, chunk) in chunks.iter().enumerate() {
             if exact_surface_reload_required(chunk)? {
                 reload_indexes.push(index);
-                reload_positions.push(chunk.pos);
             }
         }
-        if reload_positions.is_empty() {
+        if reload_indexes.is_empty() {
             return Ok(0);
         }
         check_render_load_cancelled(options)?;
+        if let Some(requested_bands) = requested_bands {
+            return self.complete_exact_surface_chunks(
+                chunks,
+                &reload_indexes,
+                requested_bands,
+                &full_options,
+                reads,
+            );
+        }
+
+        let reload_positions = reload_indexes.iter().map(|&index| chunks[index].pos);
         let started = Instant::now();
-        let worker_count = options.threading.resolve_checked(reload_positions.len())?;
+        let worker_count = options.threading.resolve_checked(reload_indexes.len())?;
         full_options.threading = if worker_count <= 1 {
             WorldThreadingOptions::Single
         } else {
@@ -1326,6 +1473,84 @@ where
             stats.load_ms,
             stats.db_read_ms,
             stats.decode_ms
+        );
+        Ok(elapsed)
+    }
+
+    fn complete_exact_surface_chunks(
+        &self,
+        chunks: &mut [ChunkData],
+        reload_indexes: &[usize],
+        requested: &[RequestedSurfaceBands],
+        options: &ChunkLoadOptions,
+        reads: &mut ExactRenderReads<'_>,
+    ) -> Result<u128> {
+        use crate::surface::complete_render_surface;
+
+        let started = Instant::now();
+        let worker_count = options.threading.resolve_checked(reload_indexes.len())?;
+        let mut keys = crate::storage::StorageKeyBatchBuilder::new();
+        let mut bands = Vec::new();
+        for &index in reload_indexes {
+            check_render_load_cancelled(options)?;
+            for y in planned_render_subchunk_ys(chunks[index].pos, options, None)? {
+                if !requested[index].contains(y) {
+                    let key = ChunkKey::subchunk(chunks[index].pos, y).encode_inline();
+                    keys.push(key.as_bytes());
+                    bands.push((index, y));
+                }
+            }
+        }
+
+        // Keep the original exact multi-get's coalescing; only the unresolved keys are read.
+        // A read-only storage version makes previously absent keys reusable as well.
+        let values = if bands.is_empty() {
+            Vec::new()
+        } else {
+            let keys = keys.finish();
+            reads.get(keys.keys(), to_render_storage_read_options(options))?
+        };
+        if bands.len() != values.len() {
+            return Err(BedrockWorldError::Validation(
+                "surface completion returned the wrong number of raw records".into(),
+            ));
+        }
+        let mut by_chunk = (0..chunks.len()).map(|_| Vec::new()).collect::<Vec<_>>();
+        for ((index, y), value) in bands.into_iter().zip(values) {
+            if let Some(value) = value {
+                by_chunk[index].push((y, value));
+                // Release the now-stale columns before any completion workers run.
+                chunks[index].column_samples = None;
+            }
+        }
+
+        if worker_count <= 1 {
+            for (completed, &index) in reload_indexes.iter().enumerate() {
+                check_render_load_cancelled(options)?;
+                let values = std::mem::take(&mut by_chunk[index]);
+                if !values.is_empty() {
+                    complete_render_surface(&mut chunks[index], values, options)?;
+                }
+                emit_render_load_progress(options, completed + 1);
+            }
+        } else {
+            world_executor(worker_count)?.pool.install(|| {
+                chunks.par_iter_mut().zip(by_chunk.into_par_iter()).try_for_each(
+                    |(chunk, values)| {
+                        check_render_load_cancelled(options)?;
+                        if values.is_empty() {
+                            return Ok(());
+                        }
+                        complete_render_surface(chunk, values, options)
+                    },
+                )
+            })?;
+        }
+        let elapsed = started.elapsed().as_millis();
+        log::debug!(
+            "hint surface missing-band completion complete (chunks={}, workers={}, load_ms={elapsed})",
+            reload_indexes.len(),
+            worker_count,
         );
         Ok(elapsed)
     }

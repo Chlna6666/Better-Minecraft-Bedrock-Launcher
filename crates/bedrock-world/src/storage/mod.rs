@@ -14,7 +14,7 @@ pub use raw::{
     MemoryStorage, PartitionedWorldStorage, StorageBatch, StorageCachePolicy, StorageCancelFlag,
     StorageEntry, StorageEntryView, StorageOp, StoragePipelineOptions, StorageProgressSink,
     StorageReadOptions, StorageScanMode, StorageScanOutcome, StorageScanProgress,
-    StorageThreadingOptions, StorageVisitorControl, WorldStorage,
+    StorageThreadingOptions, StorageVisitorControl, WorldExactReadWindow, WorldStorage,
 };
 
 pub(crate) use crate::surface::CancelFlag;

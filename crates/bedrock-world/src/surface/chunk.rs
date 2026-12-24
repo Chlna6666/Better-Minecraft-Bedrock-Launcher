@@ -272,6 +272,35 @@ pub(crate) fn parse_render_biome_record(
     Ok(Some(data))
 }
 
+pub(crate) fn height_map_for_surface_plan(
+    pos: ChunkPos,
+    record: Option<&(ChunkRecordTag, Bytes)>,
+) -> Result<Option<[[Option<i16>; 16]; 16]>> {
+    if let Some((ChunkRecordTag::Data3D, value)) = record {
+        // These heights only choose candidate subchunk reads. The final decode below
+        // still validates the complete persisted biome record before returning output.
+        let bytes = value.get(..512).ok_or_else(|| {
+            BedrockWorldError::CorruptWorld(format!(
+                "biome data: Data3D is too short: {}",
+                value.len()
+            ))
+        })?;
+        return Ok(Some(std::array::from_fn(|z| {
+            std::array::from_fn(|x| {
+                let i = height_map_index(x as u8, z as u8) * 2;
+                normalize_biome_height(
+                    pos,
+                    crate::ChunkVersion::New,
+                    i16::from_le_bytes([bytes[i], bytes[i + 1]]),
+                )
+            })
+        })));
+    }
+    Ok(parse_render_biome_record(pos, record)?
+        .as_ref()
+        .map(|data| render_height_map_from_biome_data(pos, data)))
+}
+
 pub(crate) fn render_height_map_from_biome_data(
     pos: ChunkPos,
     biome_data: &BiomeData,
@@ -465,6 +494,43 @@ impl<'a> SurfaceProjection<'a> {
     }
 }
 
+/// Temporary lookup by palette address is valid only while the subchunks are
+/// immutably borrowed by the scan. The returned grid owns its small material
+/// table, not a pointer, borrow, or reference count on any subchunk.
+#[derive(Default)]
+struct ColumnStateTable {
+    values: Vec<BlockState>,
+    palette_ids: HashMap<*const BlockState, u16>,
+}
+
+impl ColumnStateTable {
+    fn add(&mut self, state: BlockState) -> u16 {
+        // No scan can publish more than five state IDs per each of 256 columns.
+        let index = u16::try_from(self.values.len()).expect("column state IDs fit in u16");
+        self.values.push(state);
+        index
+    }
+
+    fn intern_palette(&mut self, state: &BlockState) -> u16 {
+        let address = std::ptr::from_ref(state);
+        if let Some(&index) = self.palette_ids.get(&address) {
+            return index;
+        }
+        let index = self.add(state.clone());
+        self.palette_ids.insert(address, index);
+        index
+    }
+
+    fn intern_owned(&mut self, state: BlockState) -> u16 {
+        // Old numeric records produce a temporary owned value rather than a
+        // borrow of a stable palette entry; never use its stack address as a key.
+        if let Some(index) = self.values.iter().position(|value| *value == state) {
+            return index as u16;
+        }
+        self.add(state)
+    }
+}
+
 pub(crate) fn build_terrain_column_samples(
     pos: ChunkPos,
     version: crate::ChunkVersion,
@@ -474,11 +540,12 @@ pub(crate) fn build_terrain_column_samples(
     legacy_biomes: Option<&[[Option<LegacyBiomeSample>; 16]; 16]>,
     render_biomes: &BTreeMap<i32, BiomeStorage>,
 ) -> Result<TerrainColumnSamples> {
-    let mut columns = TerrainColumnSamples::new();
+    let mut columns: Box<IndexedTerrainGrid> = Box::new(std::array::from_fn(|_| None));
+    let mut states = ColumnStateTable::default();
     let projection = SurfaceProjection::new(subchunks);
     let (min_y, max_y) = if legacy_terrain.is_none() {
         let Some((&top, _)) = subchunks.last_key_value() else {
-            return Ok(columns);
+            return Ok(TerrainColumnSamples::from_indexed(columns, states.values));
         };
         let (min_y, max_y) = pos.y_range(version);
         (min_y, max_y.min(i32::from(top) * 16 + 15))
@@ -501,12 +568,13 @@ pub(crate) fn build_terrain_column_samples(
                 height_map,
                 legacy_biomes,
                 render_biomes,
+                &mut states,
             )? {
-                columns.set(local_x, local_z, sample);
+                columns[height_map_index(local_x, local_z)] = Some(sample);
             }
         }
     }
-    Ok(columns)
+    Ok(TerrainColumnSamples::from_indexed(columns, states.values))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -522,9 +590,10 @@ fn sample_column_top_down(
     height_map: Option<&[[Option<i16>; 16]; 16]>,
     legacy_biomes: Option<&[[Option<LegacyBiomeSample>; 16]; 16]>,
     render_biomes: &BTreeMap<i32, BiomeStorage>,
-) -> Result<Option<TerrainColumnSample>> {
-    let mut overlay: Option<TerrainColumnOverlay> = None;
-    let mut top_water: Option<(i16, BlockState, TerrainSampleSource)> = None;
+    states: &mut ColumnStateTable,
+) -> Result<Option<TerrainColumnSample<u16>>> {
+    let mut overlay: Option<TerrainColumnOverlay<u16>> = None;
+    let mut top_water: Option<(i16, u16, TerrainSampleSource)> = None;
     let mut water_depth = 0_u8;
     for y in (min_y..=max_y).rev() {
         let height = i16::try_from(y).unwrap_or(if y < 0 { i16::MIN } else { i16::MAX });
@@ -545,7 +614,7 @@ fn sample_column_top_down(
                         local_z,
                         y,
                         height,
-                        projected.entry.state,
+                        || states.intern_palette(projected.entry.state),
                         projected.role,
                         TerrainSampleSource::Subchunk,
                         &mut overlay,
@@ -566,7 +635,7 @@ fn sample_column_top_down(
                         local_z,
                         y,
                         height,
-                        entry.state,
+                        || states.intern_palette(entry.state),
                         role,
                         TerrainSampleSource::Subchunk,
                         &mut overlay,
@@ -593,7 +662,7 @@ fn sample_column_top_down(
                     local_z,
                     y,
                     height,
-                    &state,
+                    || states.intern_owned(state),
                     role,
                     TerrainSampleSource::Subchunk,
                     &mut overlay,
@@ -617,7 +686,7 @@ fn sample_column_top_down(
                 local_z,
                 y,
                 height,
-                &state,
+                || states.intern_owned(state),
                 role,
                 source,
                 &mut overlay,
@@ -642,9 +711,9 @@ fn sample_column_top_down(
         let relief_y = raw_height_at(height_map, local_x, local_z).unwrap_or(water_height);
         return Ok(Some(TerrainColumnSample {
             surface_y: water_height,
-            surface_block_state: water_state.clone(),
+            surface_block_state: water_state,
             relief_y,
-            relief_block_state: water_state.clone(),
+            relief_block_state: water_state,
             overlay,
             water: Some(TerrainColumnWater {
                 surface_y: water_height,
@@ -663,20 +732,20 @@ fn sample_column_top_down(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn scan_terrain_surface_state(
+fn scan_terrain_surface_state(
     local_x: u8,
     local_z: u8,
     y: i32,
     height: i16,
-    state: &BlockState,
+    state_id: impl FnOnce() -> u16,
     role: TerrainSurfaceRole,
     source: TerrainSampleSource,
-    overlay: &mut Option<TerrainColumnOverlay>,
-    top_water: &mut Option<(i16, BlockState, TerrainSampleSource)>,
+    overlay: &mut Option<TerrainColumnOverlay<u16>>,
+    top_water: &mut Option<(i16, u16, TerrainSampleSource)>,
     water_depth: &mut u8,
     legacy_biomes: Option<&[[Option<LegacyBiomeSample>; 16]; 16]>,
     render_biomes: &BTreeMap<i32, BiomeStorage>,
-) -> Option<TerrainColumnSample> {
+) -> Option<TerrainColumnSample<u16>> {
     match role {
         TerrainSurfaceRole::Air => {
             if top_water.is_some() {
@@ -687,18 +756,19 @@ pub(crate) fn scan_terrain_surface_state(
         TerrainSurfaceRole::Overlay => {
             if let Some((water_height, water_state, water_source)) = top_water.take() {
                 let biome = terrain_biome_at(local_x, local_z, y, legacy_biomes, render_biomes);
+                let state = state_id();
                 return Some(TerrainColumnSample {
                     surface_y: water_height,
-                    surface_block_state: water_state.clone(),
+                    surface_block_state: water_state,
                     relief_y: height,
-                    relief_block_state: state.clone(),
+                    relief_block_state: state,
                     overlay: overlay.take(),
                     water: Some(TerrainColumnWater {
                         surface_y: water_height,
                         block_state: water_state,
                         depth: (*water_depth).saturating_add(1),
                         underwater_y: Some(height),
-                        underwater_block_state: Some(state.clone()),
+                        underwater_block_state: Some(state),
                         source: water_source,
                     }),
                     biome,
@@ -708,7 +778,7 @@ pub(crate) fn scan_terrain_surface_state(
             if overlay.is_none() {
                 *overlay = Some(TerrainColumnOverlay {
                     y: height,
-                    block_state: state.clone(),
+                    block_state: state_id(),
                     source,
                 });
             }
@@ -716,27 +786,28 @@ pub(crate) fn scan_terrain_surface_state(
         }
         TerrainSurfaceRole::Water => {
             if top_water.is_none() {
-                *top_water = Some((height, state.clone(), source));
+                *top_water = Some((height, state_id(), source));
             } else {
                 *water_depth = (*water_depth).saturating_add(1);
             }
             None
         }
         TerrainSurfaceRole::Primary => {
+            let state = state_id();
             let biome = terrain_biome_at(local_x, local_z, y, legacy_biomes, render_biomes);
             if let Some((water_height, water_state, water_source)) = top_water.take() {
                 return Some(TerrainColumnSample {
                     surface_y: water_height,
-                    surface_block_state: water_state.clone(),
+                    surface_block_state: water_state,
                     relief_y: height,
-                    relief_block_state: state.clone(),
+                    relief_block_state: state,
                     overlay: overlay.take(),
                     water: Some(TerrainColumnWater {
                         surface_y: water_height,
                         block_state: water_state,
                         depth: (*water_depth).saturating_add(1),
                         underwater_y: Some(height),
-                        underwater_block_state: Some(state.clone()),
+                        underwater_block_state: Some(state),
                         source: water_source,
                     }),
                     biome,
@@ -745,9 +816,9 @@ pub(crate) fn scan_terrain_surface_state(
             }
             Some(TerrainColumnSample {
                 surface_y: height,
-                surface_block_state: state.clone(),
+                surface_block_state: state,
                 relief_y: height,
-                relief_block_state: state.clone(),
+                relief_block_state: state,
                 overlay: overlay.take(),
                 water: None,
                 biome,
@@ -812,6 +883,9 @@ pub(crate) fn render_biome_id_at(
         return direct;
     }
     for storage in render_biomes.values().rev() {
+        if storage.indices.is_none() {
+            continue;
+        }
         if storage.y.is_none() {
             if let Some(id) = storage
                 .biome_id_at(local_x, 0, local_z)
@@ -831,6 +905,42 @@ pub(crate) fn render_biome_id_at(
         }
     }
     None
+}
+
+pub(crate) fn render_subchunk_decode_mode(options: &ChunkLoadOptions) -> SubChunkDecodeMode {
+    let preferred = options.data_request.preferred_decode_mode();
+    match (preferred, options.subchunk_decode) {
+        (SubChunkDecodeMode::FullIndices, SubChunkDecodeMode::PackedIndices) => {
+            SubChunkDecodeMode::PackedIndices
+        }
+        _ => preferred,
+    }
+}
+
+pub(crate) fn complete_render_surface(
+    chunk: &mut ChunkData,
+    missing_bands: Vec<(i8, Bytes)>,
+    options: &ChunkLoadOptions,
+) -> Result<()> {
+    // The old sample references no newly decoded data and need not survive this scan.
+    chunk.column_samples = None;
+    let decode = render_subchunk_decode_mode(options);
+    for (y, value) in missing_bands {
+        check_render_load_cancelled(options)?;
+        let previous = chunk.subchunks.insert(y, SubChunk::read(y, value, decode)?);
+        debug_assert!(previous.is_none(), "surface completion repeated an exact read");
+    }
+    chunk.is_loaded |= !chunk.subchunks.is_empty();
+    chunk.column_samples = Some(build_terrain_column_samples(
+        chunk.pos,
+        chunk.version,
+        &chunk.subchunks,
+        chunk.legacy_terrain.as_ref(),
+        chunk.height_map.as_ref(),
+        chunk.legacy_biomes.as_ref(),
+        &chunk.biome_data,
+    )?);
+    Ok(())
 }
 
 pub(crate) fn render_chunk_from_raw(
@@ -876,19 +986,7 @@ pub(crate) fn render_chunk_from_raw(
 
     let mut subchunks = raw.predecoded.present;
     let subchunk_started = Instant::now();
-    let preferred_decode = options.data_request.preferred_decode_mode();
-    let subchunk_decode = match (preferred_decode, options.subchunk_decode) {
-        (SubChunkDecodeMode::FullIndices, SubChunkDecodeMode::PackedIndices) => {
-            SubChunkDecodeMode::PackedIndices
-        }
-        (SubChunkDecodeMode::CountsOnly, SubChunkDecodeMode::CountsOnly) => {
-            SubChunkDecodeMode::CountsOnly
-        }
-        (SubChunkDecodeMode::SurfaceColumns, SubChunkDecodeMode::SurfaceColumns) => {
-            SubChunkDecodeMode::SurfaceColumns
-        }
-        _ => preferred_decode,
-    };
+    let subchunk_decode = render_subchunk_decode_mode(options);
     for (y, value) in raw.subchunks {
         check_render_load_cancelled(options)?;
         subchunks.insert(y, SubChunk::read(y, value, subchunk_decode)?);
@@ -1022,20 +1120,20 @@ pub(crate) fn render_load_stats(
         legacy_fallback_columns: chunks
             .iter()
             .filter_map(|chunk| chunk.column_samples.as_ref())
-            .flat_map(TerrainColumnSamples::iter)
+            .flat_map(TerrainColumnSamples::iter_refs)
             .filter(|sample| sample.source == TerrainSampleSource::LegacyFallback)
             .count(),
         legacy_biome_preferred_columns: chunks
             .iter()
             .filter_map(|chunk| chunk.column_samples.as_ref())
-            .flat_map(TerrainColumnSamples::iter)
+            .flat_map(TerrainColumnSamples::iter_refs)
             .filter(|sample| matches!(sample.biome, Some(TerrainColumnBiome::Legacy(_))))
             .count(),
         modern_biome_fallback_columns: chunks
             .iter()
             .filter(|chunk| chunk.legacy_biomes.is_some())
             .filter_map(|chunk| chunk.column_samples.as_ref())
-            .flat_map(TerrainColumnSamples::iter)
+            .flat_map(TerrainColumnSamples::iter_refs)
             .filter(|sample| matches!(sample.biome, Some(TerrainColumnBiome::Id(_))))
             .count(),
     }

@@ -318,8 +318,37 @@ impl StorageBatch {
     }
 }
 
+/// Request-local exact reads from one stable storage version.
+pub trait WorldExactReadWindow {
+    /// Releases retained blocks before processing another storage-local group.
+    fn reset(&mut self);
+
+    /// Number of already-decoded blocks reused in this window.
+    fn reused_blocks(&self) -> usize;
+
+    /// Reads ordered exact keys, preserving the regular storage options and semantics.
+    fn get_many_ordered(
+        &mut self,
+        keys: &[Bytes],
+        options: StorageReadOptions,
+    ) -> Result<Vec<Option<Bytes>>>;
+}
+
 /// Raw key/value storage abstraction used by [`crate::world::World`].
 pub trait WorldStorage: Send + Sync {
+    /// Whether successive exact lookups use the same opened read version.
+    ///
+    /// Includes not-found results. A live/mutable backend must leave this off
+    /// unless it can ensure that previously resolved keys remain unchanged.
+    fn repeatable_exact_reads(&self) -> bool {
+        false
+    }
+
+    /// Opens a limited lifetime block-reuse window, if supported by this backend.
+    fn exact_read_window(&self, _limit: usize) -> Option<Box<dyn WorldExactReadWindow + '_>> {
+        None
+    }
+
     /// Reads one exact raw value.
     fn get(&self, key: &[u8]) -> Result<Option<Bytes>>;
 
@@ -603,6 +632,7 @@ pub mod backend {
     #[derive(Clone)]
     pub struct BedrockLevelDbStorage {
         db: Arc<bedrock_leveldb::Db>,
+        read_only: bool,
     }
 
     #[cfg(feature = "bedrock-leveldb")]
@@ -656,12 +686,46 @@ pub mod backend {
                 write_buffer_size: 0,
             };
             let db = bedrock_leveldb::Db::open(path, options).map_err(map_leveldb_error)?;
-            Ok(Self { db: Arc::new(db) })
+            Ok(Self {
+                db: Arc::new(db),
+                read_only,
+            })
+        }
+    }
+
+    #[cfg(feature = "bedrock-leveldb")]
+    impl WorldExactReadWindow for bedrock_leveldb::ExactReadWindow<'_> {
+        fn reset(&mut self) {
+            bedrock_leveldb::ExactReadWindow::reset(self);
+        }
+
+        fn reused_blocks(&self) -> usize {
+            bedrock_leveldb::ExactReadWindow::reused_blocks(self)
+        }
+
+        fn get_many_ordered(
+            &mut self,
+            keys: &[Bytes],
+            options: StorageReadOptions,
+        ) -> Result<Vec<Option<Bytes>>> {
+            check_cancelled(&options)?;
+            self.get_many_owned(keys.iter().cloned(), to_leveldb_read_options(options))
+                .map_err(map_leveldb_error)
         }
     }
 
     #[cfg(feature = "bedrock-leveldb")]
     impl WorldStorage for BedrockLevelDbStorage {
+        fn repeatable_exact_reads(&self) -> bool {
+            // This handle never reloads CURRENT/WAL and cannot perform writes.
+            // External changes are picked up by reopening the render source.
+            self.read_only
+        }
+
+        fn exact_read_window(&self, limit: usize) -> Option<Box<dyn WorldExactReadWindow + '_>> {
+            self.db.exact_read_window(limit).map(|window| Box::new(window) as _)
+        }
+
         fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
             self.db.get(key).map_err(map_leveldb_error)
         }

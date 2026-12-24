@@ -2025,6 +2025,137 @@ fn render_chunk_needed_exact_surface_reloads_full_when_window_top_is_touched() {
     assert_eq!(sample.surface_block_state.name, "minecraft:oak_leaves");
 }
 
+
+struct RecordedSurfaceStorage {
+    source: Arc<MemoryStorage>,
+    repeatable: bool,
+    exact: Mutex<Vec<Vec<Bytes>>>,
+}
+
+impl WorldStorage for RecordedSurfaceStorage {
+    fn repeatable_exact_reads(&self) -> bool {
+        self.repeatable
+    }
+
+    fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.source.get(key)
+    }
+
+    fn get_many_ordered(
+        &self,
+        keys: &[Bytes],
+        options: StorageReadOptions,
+    ) -> Result<Vec<Option<Bytes>>> {
+        self.exact.lock().unwrap().push(keys.to_vec());
+        self.source.get_many_ordered(keys, options)
+    }
+
+    fn put(&self, _key: &[u8], _value: &[u8]) -> Result<()> {
+        Err(BedrockWorldError::ReadOnly)
+    }
+
+    fn delete(&self, _key: &[u8]) -> Result<()> {
+        Err(BedrockWorldError::ReadOnly)
+    }
+
+    fn for_each_key(
+        &self,
+        options: StorageReadOptions,
+        visitor: &mut (dyn FnMut(&[u8]) -> Result<StorageVisitorControl> + Send),
+    ) -> Result<StorageScanOutcome> {
+        self.source.for_each_key(options, visitor)
+    }
+
+    fn for_each_prefix(
+        &self,
+        prefix: &[u8],
+        options: StorageReadOptions,
+        visitor: &mut (dyn FnMut(&[u8], &Bytes) -> Result<StorageVisitorControl> + Send),
+    ) -> Result<StorageScanOutcome> {
+        self.source.for_each_prefix(prefix, options, visitor)
+    }
+
+    fn write_batch(&self, _batch: &StorageBatch) -> Result<()> {
+        Err(BedrockWorldError::ReadOnly)
+    }
+
+    fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn repeatable_surface_reload_only_reads_unresolved_bands() {
+    let source = Arc::new(MemoryStorage::new());
+    let positions = [
+        ChunkPos { x: -2, z: 4, dimension: Dimension::Overworld },
+        ChunkPos { x: 1, z: -1, dimension: Dimension::Nether },
+        ChunkPos { x: -1, z: 5, dimension: Dimension::End },
+    ];
+    for pos in positions {
+        source.put(
+            &ChunkKey::new(pos, ChunkRecordTag::Data2D).encode(),
+            &test_data2d_bytes(0, 7),
+        ).unwrap();
+        for (y, name) in [
+            (0, "minecraft:stone"),
+            (4, "minecraft:air"),
+            (7, "minecraft:water"),
+            (9, "minecraft:oak_leaves"),
+        ] {
+            source.put(
+                &ChunkKey::subchunk(pos, y).encode(),
+                &test_uniform_named_subchunk_bytes(name),
+            ).unwrap();
+        }
+        let block_entity = NbtTag::Compound(IndexMap::from([
+            ("id".to_string(), NbtTag::String("Banner".to_string())),
+            ("x".to_string(), NbtTag::Int(pos.x * 16 + 8)),
+            ("y".to_string(), NbtTag::Int(8)),
+            ("z".to_string(), NbtTag::Int(pos.z * 16 + 8)),
+        ]));
+        source.put(
+            &ChunkKey::new(pos, ChunkRecordTag::BlockEntity).encode(),
+            &serialize_root(&block_entity).unwrap(),
+        ).unwrap();
+    }
+
+    let make_backend = |repeatable| Arc::new(RecordedSurfaceStorage {
+        source: Arc::clone(&source),
+        repeatable,
+        exact: Mutex::new(Vec::new()),
+    });
+    let stable = make_backend(true);
+    let live = make_backend(false);
+    let open = |storage| World::from_storage("memory", storage, OpenOptions::default());
+    let options = ChunkLoadOptions {
+        data_request: exact_surface_request(
+            ExactSurfaceSubchunkPolicy::HintThenVerify,
+            ExactSurfaceBiomeLoad::TopColumns,
+            true,
+        ),
+        threading: WorldThreadingOptions::Fixed(2),
+        priority: ChunkLoadPriority::DistanceFrom { chunk_x: -2, chunk_z: 4 },
+        ..ChunkLoadOptions::default()
+    };
+    let (actual, _) = open(stable.clone())
+        .load_render_chunks_with_stats(positions, options.clone()).unwrap();
+    let (reference, _) = open(live.clone())
+        .load_render_chunks_with_stats(positions, options).unwrap();
+    assert_eq!(actual, reference);
+    assert!(actual.iter().all(|chunk| !chunk.block_entities.is_empty()));
+    assert!(actual[0].subchunks.contains_key(&9));
+    let exact_stable = stable.exact.lock().unwrap();
+    let exact_live = live.exact.lock().unwrap();
+    assert_eq!(exact_stable.len(), 3);
+    assert_eq!(exact_live.len(), 3);
+    let unique_stable = exact_stable.iter().flatten().cloned().collect::<BTreeSet<_>>();
+    let unique_live = exact_live.iter().flatten().cloned().collect::<BTreeSet<_>>();
+    assert_eq!(unique_stable, unique_live);
+    assert_eq!(exact_stable.iter().map(Vec::len).sum::<usize>(), unique_stable.len());
+    assert!(exact_live.iter().map(Vec::len).sum::<usize>() > unique_live.len());
+}
+
 #[test]
 fn render_chunk_needed_exact_surface_reloads_full_when_raw_height_is_stale() {
     let pos = ChunkPos {

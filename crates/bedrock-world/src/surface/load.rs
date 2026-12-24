@@ -242,105 +242,296 @@ pub enum TerrainColumnBiome {
     Legacy(LegacyBiomeSample),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 /// Thin overlay block above a sampled surface.
-pub struct TerrainColumnOverlay {
+pub struct TerrainColumnOverlay<B = BlockState> {
     /// World Y coordinate of the overlay block.
     pub y: i16,
     /// Block state selected as the overlay.
-    pub block_state: BlockState,
+    pub block_state: B,
     /// Storage or terrain source that produced this value.
     pub source: TerrainSampleSource,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 /// Water context for a sampled surface column.
-pub struct TerrainColumnWater {
+pub struct TerrainColumnWater<B = BlockState> {
     /// Y coordinate of the visible surface block.
     pub surface_y: i16,
     /// Water block state at the visible surface.
-    pub block_state: BlockState,
+    pub block_state: B,
     /// Depth in blocks.
     pub depth: u8,
     /// Y coordinate of the first underwater support block, when found.
     pub underwater_y: Option<i16>,
     /// Block state below water, when found.
-    pub underwater_block_state: Option<BlockState>,
+    pub underwater_block_state: Option<B>,
     /// Storage or terrain source that produced this value.
     pub source: TerrainSampleSource,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 /// Canonical terrain surface sample for one local X/Z column.
-pub struct TerrainColumnSample {
+pub struct TerrainColumnSample<B = BlockState> {
     /// Y coordinate of the visible surface block.
     pub surface_y: i16,
     /// Block state selected as the visible surface.
-    pub surface_block_state: BlockState,
+    pub surface_block_state: B,
     /// Y coordinate of the supporting relief block.
     pub relief_y: i16,
     /// Block state selected as relief/support.
-    pub relief_block_state: BlockState,
+    pub relief_block_state: B,
     /// Optional thin overlay block above the primary surface.
-    pub overlay: Option<TerrainColumnOverlay>,
+    pub overlay: Option<TerrainColumnOverlay<B>>,
     /// Optional water context for this sampled column.
-    pub water: Option<TerrainColumnWater>,
+    pub water: Option<TerrainColumnWater<B>>,
     /// Biome loading policy for the render request.
     pub biome: Option<TerrainColumnBiome>,
     /// Storage or terrain source that produced this value.
     pub source: TerrainSampleSource,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+impl<B> TerrainColumnSample<B> {
+    fn map_states<'a, T>(&'a self, mut map: impl FnMut(&'a B) -> T) -> TerrainColumnSample<T> {
+        TerrainColumnSample {
+            surface_y: self.surface_y,
+            surface_block_state: map(&self.surface_block_state),
+            relief_y: self.relief_y,
+            relief_block_state: map(&self.relief_block_state),
+            overlay: self.overlay.as_ref().map(|value| TerrainColumnOverlay {
+                y: value.y,
+                block_state: map(&value.block_state),
+                source: value.source,
+            }),
+            water: self.water.as_ref().map(|value| TerrainColumnWater {
+                surface_y: value.surface_y,
+                block_state: map(&value.block_state),
+                depth: value.depth,
+                underwater_y: value.underwater_y,
+                underwater_block_state: value.underwater_block_state.as_ref().map(&mut map),
+                source: value.source,
+            }),
+            biome: self.biome,
+            source: self.source,
+        }
+    }
+}
+
+const COLUMN_COUNT: usize = 16 * 16;
+type OwnedTerrainGrid = [Option<TerrainColumnSample>; COLUMN_COUNT];
+pub(crate) type IndexedTerrainGrid = [Option<TerrainColumnSample<u16>>; COLUMN_COUNT];
+type MaterializedTerrainGrid = [OnceLock<Box<TerrainColumnSample>>; COLUMN_COUNT];
+
+#[derive(Clone)]
+enum TerrainColumnStorage {
+    Owned(Box<OwnedTerrainGrid>),
+    Indexed {
+        columns: Box<IndexedTerrainGrid>,
+        states: Arc<[BlockState]>,
+    },
+}
+
 /// Fixed 16x16 terrain column sample grid.
 pub struct TerrainColumnSamples {
-    columns: Box<[Option<TerrainColumnSample>; 16 * 16]>,
+    storage: TerrainColumnStorage,
+    // Preserve the owned public get/iter API without expanding every column for rendering.
+    materialized: OnceLock<Box<MaterializedTerrainGrid>>,
+}
+
+impl Clone for TerrainColumnSamples {
+    fn clone(&self) -> Self {
+        Self {
+            storage: self.storage.clone(),
+            materialized: OnceLock::new(),
+        }
+    }
+}
+
+impl PartialEq for TerrainColumnSamples {
+    fn eq(&self, other: &Self) -> bool {
+        (0..COLUMN_COUNT).all(|i| self.ref_at(i) == other.ref_at(i))
+    }
+}
+
+impl std::fmt::Debug for TerrainColumnSamples {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries((0..COLUMN_COUNT).map(|i| self.ref_at(i)))
+            .finish()
+    }
 }
 
 impl TerrainColumnSamples {
     #[must_use]
-    /// Creates a new value.
+    /// Creates an empty editable grid.
     pub fn new() -> Self {
         Self {
-            columns: Box::new(std::array::from_fn(|_| None)),
+            storage: TerrainColumnStorage::Owned(Box::new(std::array::from_fn(|_| None))),
+            materialized: OnceLock::new(),
         }
     }
 
+    pub(crate) fn from_indexed(columns: Box<IndexedTerrainGrid>, states: Vec<BlockState>) -> Self {
+        Self {
+            storage: TerrainColumnStorage::Indexed {
+                columns,
+                states: states.into(),
+            },
+            materialized: OnceLock::new(),
+        }
+    }
+
+    fn ref_at(&self, i: usize) -> Option<TerrainColumnSample<&BlockState>> {
+        match &self.storage {
+            TerrainColumnStorage::Owned(columns) => {
+                columns[i].as_ref().map(|col| col.map_states(|state| state))
+            }
+            TerrainColumnStorage::Indexed { columns, states } => columns[i]
+                .as_ref()
+                .map(|col| col.map_states(|id| &states[usize::from(*id)])),
+        }
+    }
+
+    fn owned_at(&self, i: usize) -> Option<&TerrainColumnSample> {
+        if let TerrainColumnStorage::Owned(columns) = &self.storage {
+            return columns[i].as_ref();
+        }
+        let view = self.ref_at(i)?;
+        let cache = self
+            .materialized
+            .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+        Some(cache[i].get_or_init(|| Box::new(view.map_states(|state| (*state).clone()))))
+    }
+
     #[must_use]
-    /// Returns the value at the requested coordinates.
+    /// Returns the owned-column view at the requested coordinates, materializing on demand.
     pub fn get(&self, local_x: u8, local_z: u8) -> Option<&TerrainColumnSample> {
-        self.columns
-            .get(column_index(local_x, local_z)?)
-            .and_then(Option::as_ref)
+        self.owned_at(column_index(local_x, local_z)?)
+    }
+
+    #[must_use]
+    /// Borrows sampled block states without copying names or NBT for a column.
+    pub fn get_ref(&self, local_x: u8, local_z: u8) -> Option<TerrainColumnSample<&BlockState>> {
+        self.ref_at(column_index(local_x, local_z)?)
     }
 
     /// Stores a value at the requested coordinates.
     pub fn set(&mut self, local_x: u8, local_z: u8, sample: TerrainColumnSample) {
-        if let Some(index) = column_index(local_x, local_z) {
-            if let Some(slot) = self.columns.get_mut(index) {
-                *slot = Some(sample);
-            }
+        let Some(index) = column_index(local_x, local_z) else {
+            return;
+        };
+        if matches!(self.storage, TerrainColumnStorage::Indexed { .. }) {
+            // Explicit mutation promotes this independent grid; an indexed source never
+            // aliases mutable palette or a previous world revision.
+            let columns = Box::new(std::array::from_fn(|i| {
+                self.ref_at(i)
+                    .map(|view| view.map_states(|state| (*state).clone()))
+            }));
+            self.storage = TerrainColumnStorage::Owned(columns);
+            self.materialized = OnceLock::new();
+        }
+        if let TerrainColumnStorage::Owned(columns) = &mut self.storage {
+            columns[index] = Some(sample);
         }
     }
 
     #[must_use]
     /// Returns the number of populated sampled columns.
     pub fn sampled_columns(&self) -> usize {
-        self.columns
-            .iter()
-            .filter(|sample| sample.is_some())
-            .count()
+        match &self.storage {
+            TerrainColumnStorage::Owned(columns) => {
+                columns.iter().filter(|sample| sample.is_some()).count()
+            }
+            TerrainColumnStorage::Indexed { columns, .. } => {
+                columns.iter().filter(|sample| sample.is_some()).count()
+            }
+        }
     }
 
-    /// Iterates over populated values.
+    /// Iterates over owned-column views, materializing entries on demand.
     pub fn iter(&self) -> impl Iterator<Item = &TerrainColumnSample> {
-        self.columns.iter().filter_map(Option::as_ref)
+        (0..COLUMN_COUNT).filter_map(|i| self.owned_at(i))
+    }
+
+    /// Iterates over column views borrowing the grid's state table.
+    pub fn iter_refs(&self) -> impl Iterator<Item = TerrainColumnSample<&BlockState>> {
+        (0..COLUMN_COUNT).filter_map(|i| self.ref_at(i))
     }
 }
 
 impl Default for TerrainColumnSamples {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod indexed_terrain_tests {
+    use super::*;
+
+    fn state(name: &str, id: i8) -> BlockState {
+        BlockState {
+            name: name.into(),
+            states: BTreeMap::from([(
+                "property".into(),
+                NbtTag::Compound([("detail".into(), NbtTag::Byte(id))].into_iter().collect()),
+            )]),
+            version: Some(7),
+        }
+    }
+
+    #[test]
+    fn indexed_columns_share_owned_states_and_preserve_owned_api_on_mutation() {
+        let states = vec![state("water", 1), state("stone", 2), state("vine", 3)];
+        let mut data: Box<IndexedTerrainGrid> = Box::new(std::array::from_fn(|_| None));
+        let sample = TerrainColumnSample {
+            surface_y: -12,
+            surface_block_state: 0,
+            relief_y: -24,
+            relief_block_state: 1,
+            overlay: Some(TerrainColumnOverlay {
+                y: -11,
+                block_state: 2,
+                source: TerrainSampleSource::Subchunk,
+            }),
+            water: Some(TerrainColumnWater {
+                surface_y: -12,
+                block_state: 0,
+                depth: 12,
+                underwater_y: Some(-24),
+                underwater_block_state: Some(1),
+                source: TerrainSampleSource::Subchunk,
+            }),
+            biome: Some(TerrainColumnBiome::Id(9)),
+            source: TerrainSampleSource::Subchunk,
+        };
+        data[0] = Some(sample);
+        data[1] = Some(sample);
+        let indexed = TerrainColumnSamples::from_indexed(data, states);
+        let mut copy = indexed.clone();
+        let a = indexed.get_ref(0, 0).unwrap();
+        let b = copy.get_ref(1, 0).unwrap();
+        assert!(std::ptr::eq(a.surface_block_state, b.surface_block_state));
+        assert!(std::ptr::eq(
+            a.relief_block_state,
+            b.water.unwrap().underwater_block_state.unwrap()
+        ));
+        assert_eq!(indexed.iter_refs().count(), 2);
+        assert!(indexed.materialized.get().is_none());
+        assert!(!std::ptr::eq(
+            indexed.get(0, 0).unwrap(),
+            indexed.get(1, 0).unwrap()
+        ));
+        assert_eq!(indexed, copy);
+        let owned = indexed.get(0, 0).unwrap().clone();
+        copy.set(2, 0, owned.clone());
+        assert_eq!(copy.get(2, 0), Some(&owned));
+        assert!(indexed.get(2, 0).is_none());
+        assert!(indexed.get_ref(16, 0).is_none());
+        assert_eq!(indexed.sampled_columns(), 2);
+        assert_eq!(copy.sampled_columns(), 3);
+        drop(indexed);
+        assert_eq!(copy.get(1, 0), Some(&owned));
     }
 }
 

@@ -22,7 +22,7 @@ use crate::chunk::{
 use crate::error::{BedrockWorldError, Result};
 use crate::nbt::NbtTag;
 use crate::scan::{
-    BiomeData, BiomeStorage, parse_data2d_legacy, parse_data3d_with_min_y, parse_legacy_data2d,
+    BiomeStorage, Data3dBiomeLayer, Data3dView, parse_data2d_legacy, parse_legacy_data2d,
 };
 use crate::storage::{
     StorageCachePolicy, StorageKeyBatchBuilder, StoragePipelineOptions, StorageReadOptions,
@@ -611,24 +611,8 @@ fn decode_direct_surface_chunk(raw: RawSurfaceChunk) -> Result<SurfaceDecodeOutp
     }
 
     let biome_started = Instant::now();
-    let biome_data = parse_surface_biome_record(raw.pos, raw.biome_record.as_ref())?;
-    let version = raw
-        .biome_record
-        .as_ref()
-        .map_or(ChunkVersion::New, |(tag, _)| match tag {
-            ChunkRecordTag::Data3D => ChunkVersion::New,
-            ChunkRecordTag::Data2D | ChunkRecordTag::Data2DLegacy => ChunkVersion::Old,
-            _ => ChunkVersion::New,
-        });
-    let height_map = biome_data
-        .as_ref()
-        .map(|biome_data| surface_height_map(raw.pos, biome_data));
-    let mut render_biomes = BTreeMap::new();
-    if let Some(biome_data) = biome_data {
-        for storage in biome_data.storages {
-            render_biomes.insert(storage.y.unwrap_or(i32::MIN), storage);
-        }
-    }
+    let (version, height_map, render_biomes) =
+        parse_surface_biome_record(raw.pos, raw.biome_record.as_ref())?;
     let biome_us = biome_started.elapsed().as_micros();
 
     let subchunk_started = Instant::now();
@@ -686,36 +670,56 @@ fn decode_direct_surface_chunk(raw: RawSurfaceChunk) -> Result<SurfaceDecodeOutp
     }))
 }
 
+enum DirectBiomes<'a> {
+    Missing,
+    Packed {
+        min_y: i32,
+        layers: Vec<Data3dBiomeLayer<'a>>,
+    },
+    Legacy(BiomeStorage),
+}
+
+type DirectHeightMap = [[Option<i16>; 16]; 16];
+
 fn parse_surface_biome_record(
     pos: ChunkPos,
     record: Option<&(ChunkRecordTag, Bytes)>,
-) -> Result<Option<BiomeData>> {
+) -> Result<(ChunkVersion, Option<DirectHeightMap>, DirectBiomes<'_>)> {
     let Some((tag, value)) = record else {
-        return Ok(None);
+        return Ok((ChunkVersion::New, None, DirectBiomes::Missing));
     };
-    let parsed = match tag {
-        ChunkRecordTag::Data3D => parse_data3d_with_min_y(value, pos.y_range(ChunkVersion::New).0),
-        ChunkRecordTag::Data2D => parse_legacy_data2d(value),
-        ChunkRecordTag::Data2DLegacy => parse_data2d_legacy(value),
-        _ => unreachable!("surface biome record contains only biome tags"),
-    }
-    .map_err(|error| BedrockWorldError::CorruptWorld(format!("biome data: {error}")))?;
-    Ok(Some(parsed))
-}
-
-fn surface_height_map(pos: ChunkPos, biome_data: &BiomeData) -> [[Option<i16>; 16]; 16] {
-    let mut heights = [[None; 16]; 16];
-    let (min_y, _) = pos.y_range(biome_data.version);
-    for local_z in 0..16usize {
-        for local_x in 0..16usize {
-            let index = local_z * 16 + local_x;
-            heights[local_z][local_x] = biome_data
-                .height_map
-                .get(index)
-                .and_then(|height| i16::try_from(i32::from(*height).saturating_add(min_y)).ok());
+    let error = |error| BedrockWorldError::CorruptWorld(format!("biome data: {error}"));
+    let (version, heights, storage) = match tag {
+        ChunkRecordTag::Data3D => {
+            let Data3dView { height_map, layers } = Data3dView::parse(value).map_err(error)?;
+            let min_y = pos.y_range(ChunkVersion::New).0;
+            (
+                ChunkVersion::New,
+                height_map,
+                DirectBiomes::Packed { min_y, layers },
+            )
         }
-    }
-    heights
+        ChunkRecordTag::Data2D | ChunkRecordTag::Data2DLegacy => {
+            let data = if *tag == ChunkRecordTag::Data2D {
+                parse_legacy_data2d(value)
+            } else {
+                parse_data2d_legacy(value)
+            }
+            .map_err(error)?;
+            let storage = data
+                .storages
+                .into_iter()
+                .next()
+                .map_or(DirectBiomes::Missing, DirectBiomes::Legacy);
+            (data.version, data.height_map, storage)
+        }
+        _ => unreachable!("surface biome record contains only biome tags"),
+    };
+    let (min_y, _) = pos.y_range(version);
+    let heights = std::array::from_fn(|z| {
+        std::array::from_fn(|x| i16::try_from(i32::from(heights[z * 16 + x]) + min_y).ok())
+    });
+    Ok((version, Some(heights), storage))
 }
 
 fn build_direct_surface_map(
@@ -723,7 +727,7 @@ fn build_direct_surface_map(
     version: ChunkVersion,
     subchunks: &BTreeMap<i8, SubChunk>,
     height_map: Option<&[[Option<i16>; 16]; 16]>,
-    render_biomes: &BTreeMap<i32, BiomeStorage>,
+    render_biomes: &DirectBiomes<'_>,
 ) -> Result<SurfaceMapChunk> {
     let mut materials = Vec::<SurfaceMapMaterial>::with_capacity(32);
     let mut columns = Box::new(std::array::from_fn(|_| None));
@@ -758,7 +762,7 @@ fn sample_direct_surface_column(
     max_y: i32,
     subchunks: &BTreeMap<i8, SubChunk>,
     height_map: Option<&[[Option<i16>; 16]; 16]>,
-    render_biomes: &BTreeMap<i32, BiomeStorage>,
+    render_biomes: &DirectBiomes<'_>,
     materials: &mut Vec<SurfaceMapMaterial>,
 ) -> Result<Option<SurfaceMapColumn>> {
     let mut overlay = None::<PendingOverlay>;
@@ -836,7 +840,7 @@ fn direct_surface_state(
     state: &BlockState,
     role: TerrainSurfaceRole,
     source: TerrainSampleSource,
-    render_biomes: &BTreeMap<i32, BiomeStorage>,
+    render_biomes: &DirectBiomes<'_>,
     materials: &mut Vec<SurfaceMapMaterial>,
     overlay: &mut Option<PendingOverlay>,
     top_water: &mut Option<PendingWater>,
@@ -928,7 +932,7 @@ fn direct_biome_at(
     local_x: u8,
     local_z: u8,
     y: i32,
-    render_biomes: &BTreeMap<i32, BiomeStorage>,
+    render_biomes: &DirectBiomes<'_>,
 ) -> Option<TerrainColumnBiome> {
     direct_biome_id_at(local_x, local_z, y, render_biomes).map(TerrainColumnBiome::Id)
 }
@@ -937,46 +941,30 @@ fn direct_biome_id_at(
     local_x: u8,
     local_z: u8,
     y: i32,
-    render_biomes: &BTreeMap<i32, BiomeStorage>,
+    render_biomes: &DirectBiomes<'_>,
 ) -> Option<u32> {
-    let bucket = y.div_euclid(16) * 16;
-    let direct = render_biomes
-        .get(&bucket)
-        .or_else(|| render_biomes.values().next())
-        .and_then(|storage| biome_id_from_storage(storage, local_x, local_z, y))
-        .filter(|id| *id != 0);
-    if direct.is_some() {
-        return direct;
-    }
-    for storage in render_biomes.values().rev() {
-        if storage.y.is_none() {
-            if let Some(id) = storage
-                .biome_id_at(local_x, 0, local_z)
-                .filter(|id| *id != 0)
-            {
-                return Some(id);
-            }
-            continue;
-        }
-        for local_y in (0..16u8).rev() {
-            if let Some(id) = storage
-                .biome_id_at(local_x, local_y, local_z)
-                .filter(|id| *id != 0)
-            {
-                return Some(id);
-            }
+    let nonzero = |id: &u32| *id != 0;
+    match render_biomes {
+        DirectBiomes::Missing => None,
+        DirectBiomes::Legacy(storage) => storage.biome_id_at(local_x, 0, local_z).filter(nonzero),
+        DirectBiomes::Packed { min_y, layers } => {
+            let relative = y - min_y;
+            let exact = usize::try_from(relative.div_euclid(16))
+                .ok()
+                .and_then(|index| layers.get(index))
+                .and_then(|layer| layer.id_at(local_x, relative.rem_euclid(16) as u8, local_z))
+                .filter(nonzero);
+            exact.or_else(|| {
+                layers.iter().rev().find_map(|layer| match layer {
+                    Data3dBiomeLayer::Missing => None,
+                    Data3dBiomeLayer::Uniform(id) => Some(*id).filter(nonzero),
+                    Data3dBiomeLayer::Packed { .. } => (0..16)
+                        .rev()
+                        .find_map(|local_y| layer.id_at(local_x, local_y, local_z).filter(nonzero)),
+                })
+            })
         }
     }
-    None
-}
-
-fn biome_id_from_storage(storage: &BiomeStorage, local_x: u8, local_z: u8, y: i32) -> Option<u32> {
-    let local_y = if let Some(start_y) = storage.y {
-        u8::try_from(y - start_y).ok()?
-    } else {
-        0
-    };
-    storage.biome_id_at(local_x, local_y, local_z)
 }
 
 fn compact_surface_chunk(chunk: &super::ChunkData) -> Result<SurfaceMapChunk> {
@@ -992,17 +980,17 @@ fn compact_surface_chunk(chunk: &super::ChunkData) -> Result<SurfaceMapChunk> {
 
     for local_z in 0..16u8 {
         for local_x in 0..16u8 {
-            let Some(sample) = samples.get(local_x, local_z) else {
+            let Some(sample) = samples.get_ref(local_x, local_z) else {
                 continue;
             };
-            let surface_material = intern_material(&mut materials, &sample.surface_block_state)?;
-            let relief_material = intern_material(&mut materials, &sample.relief_block_state)?;
+            let surface_material = intern_material(&mut materials, sample.surface_block_state)?;
+            let relief_material = intern_material(&mut materials, sample.relief_block_state)?;
             let (overlay_y, overlay_material) = sample.overlay.as_ref().map_or(
                 Ok::<(i16, u16), BedrockWorldError>((NO_HEIGHT, NO_MATERIAL)),
                 |overlay| {
                     Ok((
                         overlay.y,
-                        intern_material(&mut materials, &overlay.block_state)?,
+                        intern_material(&mut materials, overlay.block_state)?,
                     ))
                 },
             )?;
@@ -1017,7 +1005,7 @@ fn compact_surface_chunk(chunk: &super::ChunkData) -> Result<SurfaceMapChunk> {
                     |water| {
                         Ok((
                             water.depth,
-                            intern_material(&mut materials, &water.block_state)?,
+                            intern_material(&mut materials, water.block_state)?,
                             water.underwater_y.unwrap_or(NO_HEIGHT),
                             water
                                 .underwater_block_state
@@ -1186,6 +1174,71 @@ fn merge_fallback_load_stats(target: &mut ChunkLoadStats, fallback: ChunkLoadSta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_surface_biomes_match_full_decoder_at_negative_y_and_fallback() {
+        let pos = ChunkPos {
+            x: -7,
+            z: -19,
+            dimension: crate::Dimension::Overworld,
+        };
+        for bits in [1_u8, 2, 3, 4, 5, 6, 8, 16] {
+            let mut bytes = vec![0_u8; 512];
+            bytes[..2].copy_from_slice(&2_i16.to_le_bytes());
+            bytes.extend_from_slice(&[0xff, 0, 8, 0, 0, 0, (bits << 1) | 1]);
+            let per_word = (32 / bits) as usize;
+            for i in 0..4096_usize.div_ceil(per_word) {
+                let mut word = 0_u32;
+                for j in 0..per_word {
+                    let index = (i * per_word + j) as u32;
+                    let palette_index = if bits == 1 { index % 2 } else { index % 4 };
+                    word |= palette_index << (j * usize::from(bits));
+                }
+                bytes.extend(word.to_le_bytes());
+            }
+            bytes.extend(3_i32.to_le_bytes());
+            for id in [0_i32, 5, -1] {
+                bytes.extend(id.to_le_bytes());
+            }
+            assert!(crate::scan::parse_data3d_with_min_y(&bytes[..bytes.len() - 1], -64).is_err());
+            let full = crate::scan::parse_data3d_with_min_y(&bytes, -64).unwrap();
+            assert_eq!(full.storages[1].counts, vec![4096]);
+            assert_eq!(
+                full.storages[2].counts,
+                if bits == 1 {
+                    vec![2048, 2048, 0]
+                } else {
+                    vec![1024; 3]
+                }
+            );
+            let full = full
+                .storages
+                .into_iter()
+                .map(|s| (s.y.unwrap(), s))
+                .collect();
+            let record = (ChunkRecordTag::Data3D, Bytes::from(bytes));
+            let (version, heights, packed) =
+                parse_surface_biome_record(pos, Some(&record)).unwrap();
+            assert_eq!(version, ChunkVersion::New);
+            assert_eq!(heights.unwrap()[0][0], Some(-62));
+            let hinted = super::super::height_map_for_surface_plan(pos, Some(&record)).unwrap();
+            assert_eq!(hinted, heights);
+            for x in [0, 1, 15] {
+                for z in 0..16 {
+                    for y in -80..16 {
+                        assert_eq!(
+                            direct_biome_id_at(x, z, y, &packed),
+                            super::super::render_biome_id_at(x, z, y, &full),
+                            "bits={bits}, x={x}, y={y}, z={z}"
+                        );
+                    }
+                }
+            }
+        }
+        let mut unsupported = vec![0_u8; 512];
+        unsupported.push(0xfc);
+        assert!(Data3dView::parse(&unsupported).is_err());
+    }
 
     #[test]
     fn compact_optional_fields_use_internal_sentinels() {

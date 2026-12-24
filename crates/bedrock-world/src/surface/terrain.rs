@@ -100,7 +100,7 @@ pub(crate) fn raw_height_mismatch_columns(chunk: &ChunkData) -> usize {
     let mut mismatches = 0usize;
     for local_z in 0..16_u8 {
         for local_x in 0..16_u8 {
-            if let Some(sample) = samples.get(local_x, local_z) {
+            if let Some(sample) = samples.get_ref(local_x, local_z) {
                 if height_map[usize::from(local_z)][usize::from(local_x)]
                     .is_some_and(|raw_height| raw_height != sample.surface_y)
                 {
@@ -135,7 +135,7 @@ pub(crate) fn exact_surface_reload_required(chunk: &ChunkData) -> Result<bool> {
     if loaded_max_subchunk_y >= world_max_subchunk_y {
         return Ok(false);
     }
-    for sample in samples.iter() {
+    for sample in samples.iter_refs() {
         if block_y_to_subchunk_y(i32::from(sample.surface_y))? == loaded_max_subchunk_y {
             return Ok(true);
         }

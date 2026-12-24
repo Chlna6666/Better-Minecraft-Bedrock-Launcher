@@ -7411,7 +7411,7 @@ impl ChunkBakeContext<'_> {
                 }
             }
         }
-        self.data.column_samples = column_samples;
+        drop(column_samples);
         Ok(ChunkBakePayload::Surface(SurfacePlane {
             colors,
             heights,
@@ -7446,7 +7446,7 @@ impl ChunkBakeContext<'_> {
                 overlay_alpha.set_depth(x, z, sample.overlay_alpha);
             }
         }
-        self.data.column_samples = column_samples;
+        drop(column_samples);
         Ok(ChunkBakePayload::SurfaceAtlas(SurfacePlaneAtlas {
             colors,
             heights,
@@ -7503,8 +7503,10 @@ impl ChunkBakeContext<'_> {
     }
 
     fn surface_sample_at(&mut self, local_x: u8, local_z: u8) -> SurfaceSample {
-        let column = self.data.column_sample_at(local_x, local_z).cloned();
-        self.surface_sample_from_optional_column(local_x, local_z, column.as_ref())
+        let columns = self.data.column_samples.take();
+        let sample = self.surface_sample_at_from_columns(columns.as_ref(), local_x, local_z);
+        self.data.column_samples = columns;
+        sample
     }
 
     fn surface_sample_at_from_columns(
@@ -7513,15 +7515,15 @@ impl ChunkBakeContext<'_> {
         local_x: u8,
         local_z: u8,
     ) -> SurfaceSample {
-        let column = column_samples.and_then(|columns| columns.get(local_x, local_z));
-        self.surface_sample_from_optional_column(local_x, local_z, column)
+        let column = column_samples.and_then(|columns| columns.get_ref(local_x, local_z));
+        self.surface_sample_from_optional_column(local_x, local_z, column.as_ref())
     }
 
     fn surface_sample_from_optional_column(
         &mut self,
         local_x: u8,
         local_z: u8,
-        column: Option<&TerrainColumnSample>,
+        column: Option<&TerrainColumnSample<&BlockState>>,
     ) -> SurfaceSample {
         if !self.data.is_loaded {
             self.diagnostics.missing_chunks = self.diagnostics.missing_chunks.saturating_add(1);
@@ -7558,9 +7560,9 @@ impl ChunkBakeContext<'_> {
         &mut self,
         local_x: u8,
         local_z: u8,
-        sample: &TerrainColumnSample,
+        sample: &TerrainColumnSample<&BlockState>,
     ) -> SurfaceSample {
-        let state = normalize_legacy_block_state(&sample.surface_block_state);
+        let state = normalize_legacy_block_state(sample.surface_block_state);
         let name = state.name.as_str();
         let block_entity = self
             .block_entity_at(local_x, i32::from(sample.surface_y), local_z)
@@ -7586,7 +7588,7 @@ impl ChunkBakeContext<'_> {
         let water = sample.water.as_ref();
         let is_water = water.is_some() || block_class.is_water;
         let underwater_state = water
-            .and_then(|water| water.underwater_block_state.as_ref())
+            .and_then(|water| water.underwater_block_state)
             .map(normalize_legacy_block_state);
         let water_depth = if is_water && self.options.surface.transparent_water {
             water.map_or(0, |water| water.depth)
@@ -7648,10 +7650,10 @@ impl ChunkBakeContext<'_> {
         &mut self,
         local_x: u8,
         local_z: u8,
-        overlay: &TerrainColumnOverlay,
+        overlay: &TerrainColumnOverlay<&BlockState>,
         fallback_biome: Option<BiomeSample>,
     ) -> Option<SurfaceOverlay> {
-        let state = normalize_legacy_block_state(&overlay.block_state);
+        let state = normalize_legacy_block_state(overlay.block_state);
         let name = state.name.as_str();
         let alpha = surface_overlay_alpha(name)?;
         if !self.surface_block_class(name).has_color {
@@ -7700,7 +7702,7 @@ impl ChunkBakeContext<'_> {
             self.diagnostics.record_transparent_pixel();
             return None;
         }
-        let height = self.data.column_sample_at(local_x, local_z)?.surface_y;
+        let height = self.data.column_samples.as_ref()?.get_ref(local_x, local_z)?.surface_y;
         Some(height)
     }
 
@@ -7841,6 +7843,9 @@ impl ChunkBakeContext<'_> {
 
     fn top_biome_id_at(&self, local_x: u8, local_z: u8) -> Option<u32> {
         for storage in self.data.biome_data.values().rev() {
+            if storage.indices.is_none() {
+                continue;
+            }
             if storage.y.is_none() {
                 if let Some(id) = non_empty_biome_id(storage.biome_id_at(local_x, 0, local_z)) {
                     return Some(id);
@@ -17125,6 +17130,197 @@ mod tests {
             .expect("render surface");
 
         assert_eq!(&tile.rgba[0..4], &expected);
+    }
+
+    fn indexed_columns_match_owned_tile<S: StorageBackend>(
+        renderer: &MapRenderer<S>,
+        data: ChunkData,
+    ) {
+        let pos = data.pos;
+        let indexed = data.column_samples.as_ref().expect("surface columns");
+        let mut owned = TerrainColumnSamples::new();
+        for z in 0..16 {
+            for x in 0..16 {
+                if let Some(sample) = indexed.get(x, z) {
+                    owned.set(x, z, sample.clone());
+                }
+            }
+        }
+        let mut reference = data.clone();
+        reference.column_samples = Some(owned);
+        let mode = RenderMode::SurfaceBlocks;
+        let job = RenderJob::chunk_tile(
+            TileCoord { x: pos.x, z: pos.z, dimension: pos.dimension },
+            mode,
+            RenderLayout { chunks_per_tile: 1, blocks_per_pixel: 1, pixels_per_block: 1 },
+        ).expect("tile");
+        for transparent_water in [false, true] {
+            let options = RenderOptions {
+                format: ImageFormat::Rgba,
+                threading: RenderThreadingOptions::Single,
+                surface: SurfaceRenderOptions {
+                    transparent_water,
+                    biome_tint: true,
+                    height_shading: true,
+                    ..SurfaceRenderOptions::default()
+                },
+                ..RenderOptions::default()
+            };
+            let make = |chunk| {
+                renderer.bake_chunk_data(chunk, BakeOptions { mode, surface: options.surface })
+                    .expect("bake surface")
+            };
+            let a = make(reference.clone());
+            let b = make(data.clone());
+            assert_eq!(format!("{:?}", a.payload), format!("{:?}", b.payload), "{pos:?}");
+            let tile = |bake| renderer.render_tile_from_chunk_bakes(
+                job.clone(),
+                &options,
+                &BTreeMap::from([(pos, bake)]),
+                RenderDiagnostics::default(),
+            ).expect("compose")
+              .rgba;
+            assert_eq!(tile(a), tile(b), "{pos:?} transparent={transparent_water}");
+        }
+    }
+
+    #[test]
+    fn indexed_surface_preserves_overlay_water_height_and_dimension_pixels() {
+        let storage = Arc::new(MemoryStorage::new());
+        let fixtures = [
+            (ChunkPos { x: -5, z: -3, dimension: Dimension::Overworld }, -2),
+            (ChunkPos { x: 2, z: -4, dimension: Dimension::Nether }, 3),
+            (ChunkPos { x: -7, z: 1, dimension: Dimension::End }, 2),
+        ];
+        let palette = [
+            ("minecraft:air", 0_u16), ("minecraft:grass_block", 1), ("minecraft:water", 2),
+            ("minecraft:short_grass", 3), ("minecraft:glass", 4),
+        ];
+        for (pos, y) in fixtures {
+            storage.put(&ChunkKey::subchunk(pos, y).encode(), &test_surface_subchunk_bytes_with_top_values(
+                palette, |x, z| 1 + u16::from((x + z) % 4),
+            )).expect("subchunk");
+            if pos.dimension == Dimension::Overworld {
+                let mut biomes = vec![0_u8; 512];
+                for _ in 0..24 {
+                    biomes.push(0);
+                    biomes.extend_from_slice(&7_i32.to_le_bytes());
+                }
+                storage.put(&ChunkKey::new(pos, ChunkRecordTag::Data3D).encode(), &biomes)
+                    .expect("extended-height biome record");
+            } else {
+                storage.put(&ChunkKey::new(pos, ChunkRecordTag::Data2D).encode(), &test_data2d_bytes(32, 7))
+                    .expect("legacy biome record");
+            }
+        }
+        let world = Arc::new(World::from_storage("memory", storage, OpenOptions::default()));
+        let renderer = MapRenderer::new(world.clone(), RenderPalette::default());
+        for (pos, _) in fixtures {
+            let data = world.load_render_chunk(pos, render_chunk_load_options(RenderMode::SurfaceBlocks)).unwrap();
+            let samples = data.column_samples.as_ref().unwrap();
+            assert_eq!(samples.sampled_columns(), 256, "{pos:?}");
+            assert!(samples.iter_refs().any(|sample| sample.overlay.is_some()), "{pos:?}");
+            assert!(samples.iter_refs().any(|sample| sample.water.as_ref().is_some_and(|water| water.underwater_y.is_some())));
+            indexed_columns_match_owned_tile(&renderer, data);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires read-only Minecraft fixture specified by BMCBL_R42_WORLD_PATH"]
+    fn indexed_surface_matches_owned_pixels_on_real_world() {
+        let path = std::env::var_os("BMCBL_R42_WORLD_PATH").expect("test fixture world");
+        let path = std::path::PathBuf::from(path);
+        let world = Arc::new(World::from_typed_storage(
+            path.clone(),
+            BedrockLevelDbStorage::open_read_only(path.join("db")).expect("fixture"),
+            OpenOptions::default(),
+        ));
+        let renderer = MapRenderer::new(world.clone(), RenderPalette::default());
+        let mut checked = 0;
+        for dimension in [Dimension::Overworld, Dimension::Nether, Dimension::End] {
+            for (x, z) in [(-11, -9), (-4, 6), (2, -5), (12, 3), (0, 0)] {
+                let pos = ChunkPos { x, z, dimension };
+                let data = world.load_render_chunk(pos, render_chunk_load_options(RenderMode::SurfaceBlocks)).unwrap();
+                if data.column_samples.as_ref().is_none_or(|columns| columns.sampled_columns() == 0) {
+                    continue;
+                }
+                indexed_columns_match_owned_tile(&renderer, data);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 5, "expected the populated Overworld fixture; checked {checked}");
+        eprintln!("indexed/reference matched in {checked} populated chunks and two water modes");
+    }
+
+
+    #[test]
+    #[ignore = "requires read-only Minecraft fixture specified by BMCBL_R42_WORLD_PATH"]
+    fn repeatable_surface_completion_matches_full_neighbor_pixels() {
+        let path = std::path::PathBuf::from(
+            std::env::var_os("BMCBL_R42_WORLD_PATH").expect("test fixture world"),
+        );
+        let world = Arc::new(World::from_typed_storage(
+            path.clone(),
+            BedrockLevelDbStorage::open_read_only(path.join("db")).expect("fixture"),
+            OpenOptions::default(),
+        ));
+        assert!(world.storage().repeatable_exact_reads());
+        let renderer = MapRenderer::new(world.clone(), RenderPalette::default());
+        let mode = RenderMode::SurfaceBlocks;
+        for dimension in [Dimension::Overworld, Dimension::Nether, Dimension::End] {
+            let layout = RenderLayout {
+                chunks_per_tile: 2,
+                blocks_per_pixel: 1,
+                pixels_per_block: 1,
+            };
+            let coord = TileCoord { x: -2, z: 1, dimension };
+            let job = RenderJob::chunk_tile(coord, mode, layout).unwrap();
+            // 2x2 displayed chunks and the fixed one-chunk halo on every side.
+            let positions = (1..=4).flat_map(|z| {
+                (-5..=-2).map(move |x| ChunkPos { x, z, dimension })
+            });
+            let load = |policy| {
+                world.load_render_chunks_with_stats(
+                    positions.clone(),
+                    ChunkLoadOptions {
+                        data_request: ChunkDataRequest::new()
+                            .surface_columns(policy)
+                            .biome(BiomeDataRequirement::SurfaceColumns)
+                            .block_entities(),
+                        subchunk_decode: SubChunkDecodeMode::SurfaceColumns,
+                        threading: WorldThreadingOptions::Fixed(2),
+                        ..ChunkLoadOptions::default()
+                    },
+                ).unwrap()
+            };
+            let (reference, _) = load(ExactSurfaceSubchunkPolicy::Full);
+            let (completed, _) = load(ExactSurfaceSubchunkPolicy::HintThenVerify);
+            assert!(reference.iter().any(|chunk| chunk.is_loaded));
+            for transparent_water in [false, true] {
+                let options = RenderOptions {
+                    format: ImageFormat::Rgba,
+                    surface: SurfaceRenderOptions {
+                        transparent_water,
+                        biome_tint: true,
+                        height_shading: true,
+                        ..SurfaceRenderOptions::default()
+                    },
+                    ..RenderOptions::default()
+                };
+                let render = |chunks: &[ChunkData]| {
+                    let bakes = chunks.iter().cloned().map(|chunk| {
+                        (chunk.pos, renderer.bake_chunk_data(
+                            chunk,
+                            BakeOptions { mode, surface: options.surface },
+                        ).unwrap())
+                    }).collect::<BTreeMap<_, _>>();
+                    renderer.render_tile_from_chunk_bakes(
+                        job.clone(), &options, &bakes, RenderDiagnostics::default(),
+                    ).unwrap().rgba
+                };
+                assert_eq!(render(&reference), render(&completed), "{dimension:?}, transparent={transparent_water}");
+            }
+        }
     }
 
     #[test]

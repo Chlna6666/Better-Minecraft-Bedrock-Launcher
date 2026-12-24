@@ -1,10 +1,10 @@
 use bedrock_world::integrity::assess_compatibility;
+use bedrock_world::level::read;
 use bedrock_world::nbt::NbtView;
 use bedrock_world::surface::{
     BiomeDataRequirement, ChunkDataRequest, ChunkLoadOptions, ChunkLoadStats,
-    ExactSurfaceSubchunkPolicy, WorldScanOptions, WorldThreadingOptions,
+    ExactSurfaceSubchunkPolicy, SurfaceMapQueryOptions, WorldScanOptions, WorldThreadingOptions,
 };
-use bedrock_world::level::read;
 use bedrock_world::{
     BedrockLevelDbStorage, ChunkPos, Dimension, OpenOptions, ScanOptions, StorageCachePolicy,
     StorageReadOptions, StorageScanMode, StorageThreadingOptions, StorageVisitorControl, World,
@@ -17,6 +17,113 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 use xxhash_rust::xxh3::Xxh3;
+
+// Optional single path for clean per-process timing and high-water measurements.
+fn measure_profile_path(world_path: &Path, mode: &str) {
+    let storage = BedrockLevelDbStorage::open_read_only(world_path.join("db")).expect("open db");
+    let world =
+        World::from_typed_storage(world_path.to_path_buf(), storage, OpenOptions::default());
+    let started = Instant::now();
+    match mode {
+        "occupancy" => {
+            let positions = world
+                .render_chunk_positions(WorldScanOptions {
+                    threading: WorldThreadingOptions::Auto,
+                    ..WorldScanOptions::default()
+                })
+                .expect("render chunk positions");
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let mut digest = Xxh3::new();
+            for pos in &positions {
+                digest.update(&pos.x.to_le_bytes());
+                digest.update(&pos.z.to_le_bytes());
+                digest.update(&pos.dimension.id().to_le_bytes());
+            }
+            println!(
+                "large_fixture.profile.{mode} elapsed_ms={elapsed_ms:.3} chunks={} hash={:032x}",
+                positions.len(),
+                digest.digest128()
+            );
+        }
+        "render-columns" => {
+            // Actual renderer data contract, including the exact height-hint fallback.
+            let positions = (-24..24).flat_map(|z| {
+                (-24..24).map(move |x| ChunkPos {
+                    x,
+                    z,
+                    dimension: Dimension::Overworld,
+                })
+            });
+            let (chunks, stats) = world
+                .load_render_chunks_with_stats(
+                    positions,
+                    ChunkLoadOptions {
+                        data_request: ChunkDataRequest::new()
+                            .surface_columns(ExactSurfaceSubchunkPolicy::HintThenVerify)
+                            .biome(BiomeDataRequirement::SurfaceColumns)
+                            .block_entities(),
+                        subchunk_decode: bedrock_world::SubChunkDecodeMode::SurfaceColumns,
+                        ..ChunkLoadOptions::default()
+                    },
+                )
+                .expect("renderer terrain columns");
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let mut digest = Xxh3::new();
+            for chunk in &chunks {
+                for z in 0..16 {
+                    for x in 0..16 {
+                        if let Some(column) = chunk
+                            .column_samples
+                            .as_ref()
+                            .and_then(|cols| cols.get_ref(x, z))
+                        {
+                            digest.update(format!("{column:?}").as_bytes());
+                        } else {
+                            digest.update(&[0xff]);
+                        }
+                    }
+                }
+            }
+            println!(
+                "large_fixture.profile.{mode} elapsed_ms={elapsed_ms:.3} chunks={} columns={} surface_scan_us={} db_read_ms={} full_reload_ms={} hash={:032x}",
+                chunks.len(),
+                stats.computed_surface_columns,
+                stats.surface_scan_us,
+                stats.db_read_ms,
+                stats.full_reload_ms,
+                digest.digest128()
+            );
+        }
+        "surface" => {
+            // Fixed whole batches from the central region: fresh decoded blocks per process.
+            let positions = (-12..12).flat_map(|z| {
+                (-12..12).map(move |x| ChunkPos {
+                    x,
+                    z,
+                    dimension: Dimension::Overworld,
+                })
+            });
+            let (chunks, stats) = world
+                .query_surface_map_many(positions, SurfaceMapQueryOptions::default())
+                .expect("exact surface map");
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let mut digest = Xxh3::new();
+            for chunk in &chunks {
+                digest.update(format!("{chunk:?}").as_bytes());
+            }
+            println!(
+                "large_fixture.profile.{mode} elapsed_ms={elapsed_ms:.3} chunks={} columns={} biome_parse_us={} decode_ms={} db_read_ms={} hash={:032x}",
+                stats.chunks,
+                stats.columns,
+                stats.load.biome_parse_us,
+                stats.load.decode_ms,
+                stats.load.db_read_ms,
+                digest.digest128()
+            );
+        }
+        _ => panic!("unknown fixture profile: {mode}"),
+    }
+}
 
 fn fixture_world_path() -> PathBuf {
     if let Some(path) = std::env::args_os().nth(1) {
@@ -36,6 +143,11 @@ fn main() {
             "large fixture is missing at {}; benchmark skipped",
             world_path.display()
         );
+        return;
+    }
+
+    if let Some(mode) = std::env::args().nth(2) {
+        measure_profile_path(&world_path, &mode);
         return;
     }
 

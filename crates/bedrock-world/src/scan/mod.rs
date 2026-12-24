@@ -11,8 +11,8 @@ use crate::chunk::{
     LegacyTerrain, SubChunk, SubChunkDecodeMode, SubChunkFormat,
 };
 use crate::error::{BedrockWorldError, Result as WorldResult};
-use crate::level::LevelDatDocument;
 use crate::global::{self, Record};
+use crate::level::LevelDatDocument;
 use crate::map_item::{KnownFields, MapItemId, Pixels, SavedData};
 use crate::nbt::{NbtTag, parse_consecutive_roots, parse_root};
 use crate::storage::{StorageReadOptions, StorageVisitorControl, WorldStorage};
@@ -1000,18 +1000,16 @@ fn parse_chunk_record_value(
         ChunkRecordTag::Entity => parse_entities_chunk_record(value, report),
         ChunkRecordTag::PendingTicks => parse_tick_records(value, "pending ticks", report),
         ChunkRecordTag::RandomTicks => parse_tick_records(value, "random ticks", report),
-        ChunkRecordTag::Version | ChunkRecordTag::VersionOld => {
-            value.first().copied().map_or_else(
-                || {
-                    report
-                        .parse_errors
-                        .push(format!("{:?} version record is empty", chunk_key.tag));
-                    report.raw_entry_count += 1;
-                    ChunkValue::Raw(value.clone())
-                },
-                ChunkValue::Version,
-            )
-        }
+        ChunkRecordTag::Version | ChunkRecordTag::VersionOld => value.first().copied().map_or_else(
+            || {
+                report
+                    .parse_errors
+                    .push(format!("{:?} version record is empty", chunk_key.tag));
+                report.raw_entry_count += 1;
+                ChunkValue::Raw(value.clone())
+            },
+            ChunkValue::Version,
+        ),
         ChunkRecordTag::FinalizedState => read_i32(value).map_or_else(
             || {
                 report.parse_errors.push(format!(
@@ -1476,25 +1474,19 @@ pub(crate) fn parse_data3d(value: &[u8]) -> Result<BiomeData, String> {
 
 /// Parses a `Data3D` biome payload whose minimum section Y is `min_y`.
 pub fn parse_data3d_with_min_y(value: &[u8], min_y: i32) -> Result<BiomeData, String> {
-    if value.len() < 512 {
-        return Err(format!("Data3D is too short: {}", value.len()));
-    }
-    let height_map = read_height_map(&value[..512])?;
-    let mut offset = 512;
-    let mut storages = Vec::new();
-    while offset < value.len() {
-        let (storage, consumed) = parse_subchunk_biomes(&value[offset..], 0)?;
-        if consumed == 0 {
-            return Err("Data3D biome parser did not advance".to_string());
-        }
-        offset += consumed;
-        storages.push(storage);
-    }
-    for (index, storage) in storages.iter_mut().enumerate() {
-        let index = i32::try_from(index)
-            .map_err(|_| "Data3D biome storage count exceeds i32".to_string())?;
-        storage.y = Some(min_y + index * 16);
-    }
+    let Data3dView { height_map, layers } = Data3dView::parse(value)?;
+    let storages = layers
+        .into_iter()
+        .enumerate()
+        .map(|(i, layer)| {
+            let y = i32::try_from(i)
+                .ok()
+                .and_then(|index| index.checked_mul(16))
+                .and_then(|offset| min_y.checked_add(offset))
+                .ok_or_else(|| "Data3D biome storage Y exceeds i32".to_string())?;
+            Ok(layer.decode(y))
+        })
+        .collect::<Result<_, String>>()?;
     Ok(BiomeData {
         version: ChunkVersion::New,
         height_map,
@@ -1502,69 +1494,140 @@ pub fn parse_data3d_with_min_y(value: &[u8], min_y: i32) -> Result<BiomeData, St
     })
 }
 
-fn parse_subchunk_biomes(value: &[u8], start_y: i32) -> Result<(BiomeStorage, usize), String> {
-    let Some(header) = value.first().copied() else {
-        return Err("missing biome storage header".to_string());
-    };
-    if header == 0xff {
-        return Ok((
-            BiomeStorage {
-                y: Some(start_y),
-                palette: vec![u32::MAX],
-                indices: None,
-                counts: vec![4096],
-            },
-            1,
-        ));
+/// Validated views of the persisted palette and index words. Surface rendering usually
+/// needs only one or two y samples per column; it must not expand 4096 cells per layer.
+pub(crate) struct Data3dView<'a> {
+    pub(crate) height_map: Vec<i16>,
+    pub(crate) layers: Vec<Data3dBiomeLayer<'a>>,
+}
+
+impl<'a> Data3dView<'a> {
+    pub(crate) fn parse(value: &'a [u8]) -> Result<Self, String> {
+        let (heights, mut source) = value
+            .split_at_checked(512)
+            .ok_or_else(|| format!("Data3D is too short: {}", value.len()))?;
+        let height_map = read_height_map(heights)?;
+        let mut layers = Vec::new();
+        while let Some((&header, rest)) = source.split_first() {
+            source = rest;
+            let bits = header >> 1;
+            layers.push(match header {
+                0xff => Data3dBiomeLayer::Missing,
+                _ if bits == 0 => {
+                    let id = read_i32_le(source, 0)?;
+                    source = &source[4..];
+                    Data3dBiomeLayer::Uniform(biome_id(id))
+                }
+                _ => {
+                    if !matches!(bits, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 16) {
+                        return Err(format!("unsupported biome bits-per-value: {bits}"));
+                    }
+                    let (words, rest) = source.split_at_checked(packed_word_count(bits) * 4)
+                        .ok_or_else(|| "biome palette words are truncated".to_string())?;
+                    let len = read_i32_le(rest, 0)?;
+                    let palette_len = usize::try_from(len)
+                        .map_err(|_| format!("invalid biome palette length: {len}"))?;
+                    if palette_len > MAX_BIOME_PALETTE_LEN {
+                        return Err(format!("biome palette length {palette_len} exceeds maximum {MAX_BIOME_PALETTE_LEN}"));
+                    }
+                    let (palette, rest) = rest[4..].split_at_checked(palette_len * 4)
+                        .ok_or_else(|| "i32 field is truncated".to_string())?;
+                    source = rest;
+                    Data3dBiomeLayer::Packed { bits, words, palette }
+                }
+            });
+        }
+        Ok(Self { height_map, layers })
     }
-    let bits_per_biome = header >> 1;
-    let mut offset = 1;
-    let indices = if bits_per_biome == 0 {
-        vec![0_u16; 4096]
-    } else {
-        let word_count = packed_word_count(bits_per_biome);
-        let words_byte_len = word_count
-            .checked_mul(4)
-            .ok_or_else(|| "biome palette word count overflowed".to_string())?;
-        let words = value
-            .get(offset..offset + words_byte_len)
-            .ok_or_else(|| "biome palette words are truncated".to_string())?;
-        offset += words_byte_len;
-        unpack_indices(words, bits_per_biome)?
-    };
-    let palette_len = if bits_per_biome == 0 {
-        1
-    } else {
-        let len = read_i32_le(value, offset)?;
-        offset += 4;
-        usize::try_from(len).map_err(|_| format!("invalid biome palette length: {len}"))?
-    };
-    if palette_len > MAX_BIOME_PALETTE_LEN {
-        return Err(format!(
-            "biome palette length {palette_len} exceeds maximum {MAX_BIOME_PALETTE_LEN}"
-        ));
-    }
-    let mut palette = Vec::with_capacity(palette_len);
-    for _ in 0..palette_len {
-        let id = read_i32_le(value, offset)?;
-        offset += 4;
-        palette.push(u32::try_from(id).unwrap_or(u32::MAX));
-    }
-    let mut counts = vec![0_u16; palette.len()];
-    for index in &indices {
-        if let Some(count) = counts.get_mut(usize::from(*index)) {
-            *count = count.saturating_add(1);
+}
+
+pub(crate) enum Data3dBiomeLayer<'a> {
+    // Keep the existing distinction between the on-disk 0xff marker and a uniform palette.
+    Missing,
+    Uniform(u32),
+    Packed {
+        bits: u8,
+        words: &'a [u8],
+        palette: &'a [u8],
+    },
+}
+
+impl Data3dBiomeLayer<'_> {
+    pub(crate) fn id_at(&self, x: u8, y: u8, z: u8) -> Option<u32> {
+        if x >= 16 || y >= 16 || z >= 16 {
+            return None;
+        }
+        match *self {
+            Self::Missing => None,
+            Self::Uniform(id) => Some(id),
+            Self::Packed {
+                bits,
+                words,
+                palette,
+            } => {
+                let per_word = usize::from(32 / bits);
+                let index = crate::block_storage_index(x, y, z);
+                let word = read_biome_word(words, index / per_word * 4)?;
+                let palette_index = ((word >> ((index % per_word) * usize::from(bits)))
+                    & biome_mask(bits)) as usize;
+                read_biome_word(palette, palette_index * 4).map(|word| biome_id(word as i32))
+            }
         }
     }
-    Ok((
+
+    fn decode(self, y: i32) -> BiomeStorage {
+        let (palette, indices, counts) = match self {
+            Self::Missing => (vec![u32::MAX], None, vec![4096]),
+            Self::Uniform(id) => (vec![id], Some(vec![0; 4096]), vec![4096]),
+            Self::Packed {
+                bits,
+                words,
+                palette,
+            } => {
+                let palette = palette
+                    .chunks_exact(4)
+                    .map(|bytes| {
+                        biome_id(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                    })
+                    .collect::<Vec<_>>();
+                let mut counts = vec![0_u16; palette.len()];
+                let mut indices = Vec::with_capacity(4096);
+                let per_word = usize::from(32 / bits);
+                let mask = biome_mask(bits);
+                for bytes in words.chunks_exact(4) {
+                    let mut word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    for _ in 0..per_word.min(4096 - indices.len()) {
+                        let index = (word & mask) as u16;
+                        if let Some(count) = counts.get_mut(usize::from(index)) {
+                            *count += 1;
+                        }
+                        indices.push(index);
+                        word >>= bits;
+                    }
+                }
+                (palette, Some(indices), counts)
+            }
+        };
         BiomeStorage {
-            y: Some(start_y),
+            y: Some(y),
             palette,
-            indices: Some(indices),
+            indices,
             counts,
-        },
-        offset,
-    ))
+        }
+    }
+}
+
+fn read_biome_word(bytes: &[u8], offset: usize) -> Option<u32> {
+    let bytes = bytes.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn biome_mask(bits: u8) -> u32 {
+    (1_u32 << bits) - 1
+}
+
+fn biome_id(raw: i32) -> u32 {
+    u32::try_from(raw).unwrap_or(u32::MAX)
 }
 
 fn read_height_map(value: &[u8]) -> Result<Vec<i16>, String> {
@@ -1667,33 +1730,6 @@ fn pack_indices(indices: &[u16], bits_per_value: u8) -> WorldResult<Vec<u8>> {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
     Ok(bytes)
-}
-
-fn unpack_indices(words_bytes: &[u8], bits_per_value: u8) -> Result<Vec<u16>, String> {
-    if bits_per_value == 0 {
-        return Ok(vec![0; 4096]);
-    }
-    if !matches!(bits_per_value, 1 | 2 | 3 | 4 | 5 | 6 | 8 | 16) {
-        return Err(format!(
-            "unsupported biome bits-per-value: {bits_per_value}"
-        ));
-    }
-    let values_per_word = usize::from(32 / bits_per_value);
-    let mask = (1_u32 << bits_per_value) - 1;
-    let mut indices = Vec::with_capacity(4096);
-    for word_bytes in words_bytes.chunks_exact(4) {
-        let word = u32::from_le_bytes([word_bytes[0], word_bytes[1], word_bytes[2], word_bytes[3]]);
-        for item_index in 0..values_per_word {
-            if indices.len() == 4096 {
-                break;
-            }
-            indices.push(((word >> (item_index * usize::from(bits_per_value))) & mask) as u16);
-        }
-    }
-    if indices.len() != 4096 {
-        return Err(format!("decoded {} biome indices", indices.len()));
-    }
-    Ok(indices)
 }
 
 fn read_i32_le(value: &[u8], offset: usize) -> Result<i32, String> {
