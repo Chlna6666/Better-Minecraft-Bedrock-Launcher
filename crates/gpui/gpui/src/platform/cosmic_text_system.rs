@@ -1062,7 +1062,11 @@ impl CosmicTextSystemState {
         source_selection: FontSourceSelection,
     ) -> Result<SmallVec<[FontId; 4]>> {
         let requested_name = name;
-        let automatic_system_fallback = automatic_fallbacks
+        // Linux's native fallback resolves scripts and locale per shaped span. A single
+        // coverage-scored family (biased toward a fixed multilingual sample) hides that
+        // resolution, e.g. routing Japanese kana through a Hong Kong CJK face.
+        let automatic_system_fallback = !cfg!(target_os = "linux")
+            && automatic_fallbacks
             && fallbacks.is_none_or(|fallbacks| fallbacks.fallback_list().is_empty());
         let user_fallback_chain: Arc<[(FontId, SharedString)]> = match fallbacks {
             Some(fallbacks) if !fallbacks.fallback_list().is_empty() => {
@@ -1102,7 +1106,9 @@ impl CosmicTextSystemState {
                 }
                 Arc::from(chain)
             }
-            _ if automatic_fallbacks => self.automatic_system_fallback_chain(features, name, None),
+            _ if automatic_system_fallback => {
+                self.automatic_system_fallback_chain(features, name, None)
+            }
             _ => Arc::from(Vec::new()),
         };
         let automatic_system_fallback_pending = automatic_system_fallback
@@ -1159,7 +1165,10 @@ impl CosmicTextSystemState {
                 "Segoe Fluent Icons",
             ];
 
-            if font.as_swash().charmap().map('m') == 0
+            // A Linux font can legitimately cover only a script absent from this sample.
+            // Do not remove such a face from the native fallback catalog.
+            if !cfg!(target_os = "linux")
+                && font.as_swash().charmap().map('m') == 0
                 && !allowed_bad_font_names.contains(&postscript_name.as_str())
                 && !charmap_covers_system_text_sample(font.as_swash().charmap())
             {
@@ -1214,7 +1223,13 @@ impl CosmicTextSystemState {
         font: &Font,
     ) -> Result<cosmic_text::fontdb::ID> {
         let selection_weight = font.weight.into();
-        let names = [Family::Name(font.family.as_ref())];
+        let family = font.family.as_ref();
+        // load_family expands GPUI aliases. Query the same installed family, or fontdb
+        // misses the alias and the weight-only fallback can pick an italic desktop face.
+        #[cfg(target_os = "linux")]
+        let family =
+            crate::text_system::fallback_font_name(family, self.platform_font_family.as_ref());
+        let names = [Family::Name(family)];
         let query = Query {
             families: &names,
             weight: selection_weight,
@@ -2539,7 +2554,7 @@ fn minimal_startup_font_system() -> (FontSystem, bool) {
         // Register one ubiquitous sans face so .SystemUIFont can shape the first frame without a
         // recursive system-font scan. The complete catalog is prepared on a separate background
         // database and published after launch.
-        let locale = std::env::var("LANG").unwrap_or_else(|_| "en-US".to_owned());
+        let locale = linux_font_locale();
         let mut database = cosmic_text::fontdb::Database::new();
         for path in linux_startup_latin_font_paths() {
             if database.load_font_file(path).is_ok() {
@@ -2552,10 +2567,23 @@ fn minimal_startup_font_system() -> (FontSystem, bool) {
         if let Some(family) = startup_family {
             database.set_sans_serif_family(family);
         }
-        for path in linux_startup_cjk_font_paths() {
-            if database.load_font_file(path).is_ok() {
-                break;
+        // Keep Latin-only startup fast; for a non-English locale register the fontconfig
+        // match as well, so the initial frame need not wait for the full font scan.
+        if !locale.starts_with("en") {
+            let language = linux_fontconfig_language(&locale);
+            let pattern = format!("sans-serif:lang={language}:slant=roman");
+            if let Some(path) = linux_fontconfig_face(&pattern) {
+                load_linux_startup_font(&mut database, &path);
             }
+        }
+        // A TTC may contain every regional CJK face, and package paths vary by distro.
+        // If the known fast paths miss, let the system resolve a covering font instead.
+        if !linux_startup_cjk_font_paths()
+            .iter()
+            .any(|path| load_linux_startup_font(&mut database, PathBuf::from(path).as_path()))
+            && let Some(path) = linux_fontconfig_face("sans-serif:lang=zh-cn:charset=4e2d:slant=roman")
+        {
+            load_linux_startup_font(&mut database, &path);
         }
         return (FontSystem::new_with_locale_and_db(locale, database), false);
     }
@@ -2576,6 +2604,70 @@ fn minimal_startup_font_system() -> (FontSystem, bool) {
         let database = cosmic_text::fontdb::Database::new();
         (FontSystem::new_with_locale_and_db(locale, database), false)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_font_locale() -> String {
+    ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .flat_map(|value| value.split(':').map(str::to_owned).collect::<Vec<_>>())
+        .find(|value| !value.trim().is_empty())
+        .map_or_else(|| "en-US".to_owned(), |value| normalize_linux_font_locale(&value))
+}
+
+#[cfg(target_os = "linux")]
+fn normalize_linux_font_locale(value: &str) -> String {
+    let locale = value.split(['.', '@']).next().unwrap_or_default().replace('_', "-");
+    let lowercase = locale.to_ascii_lowercase();
+    let mut parts = lowercase.split('-');
+    match parts.next() {
+        Some("ja") => "ja".to_owned(),
+        Some("ko") => "ko".to_owned(),
+        Some("zh") => {
+            let subtags = parts.collect::<Vec<_>>();
+            if subtags.iter().any(|tag| matches!(*tag, "hk" | "mo")) {
+                "zh-HK".to_owned()
+            } else if subtags.iter().any(|tag| matches!(*tag, "tw" | "hant")) {
+                "zh-TW".to_owned()
+            } else {
+                "zh-CN".to_owned()
+            }
+        }
+        Some("c" | "posix" | "") | None => "en-US".to_owned(),
+        _ => locale,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_fontconfig_language(locale: &str) -> &str {
+    // Fontconfig's orthographies are generally keyed by language, not country (e.g. ar,
+    // not ar-SA). Keep the Chinese regional tags, which have distinct orthographies.
+    if locale.starts_with("zh-") {
+        locale
+    } else {
+        locale.split('-').next().unwrap_or(locale)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_fontconfig_face(pattern: &str) -> Option<PathBuf> {
+    query_command_font("fc-match", &["--format", "%{file}", pattern])
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+}
+
+#[cfg(target_os = "linux")]
+fn load_linux_startup_font(database: &mut cosmic_text::fontdb::Database, path: &std::path::Path) -> bool {
+    if database.faces().any(|face| match &face.source {
+        Source::File(existing) | Source::SharedFile(existing, _) => existing == path,
+        Source::Binary(_) => false,
+    }) {
+        return true;
+    }
+
+    let before = database.len();
+    database.load_font_file(path).is_ok() && database.len() > before
 }
 
 #[cfg(target_os = "linux")]
@@ -2664,6 +2756,137 @@ fn platform_font_fallbacks() -> &'static [&'static str] {
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
     use super::*;
+
+    #[test]
+    fn desktop_font_alias_respects_style_with_italic_face_first() {
+        // Duplicate only metadata: this test checks which face is selected, not its outlines.
+        let mut fixture = cosmic_text::fontdb::Database::new();
+        fixture.load_font_data(
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../vendor/sctk-adwaita/src/title/Cantarell-Regular.ttf"
+            ))
+            .to_vec(),
+        );
+        let source = fixture.faces().next().unwrap().clone();
+        let family = "GPUI desktop style fixture";
+        let text_system = CosmicTextSystem::new();
+        {
+            let mut state = text_system.state.write();
+            state.platform_font_family = family.into();
+            state.system_fonts_loaded = true;
+            for style in [FontDbStyle::Italic, FontDbStyle::Normal] {
+                let mut face = source.clone();
+                face.id = cosmic_text::fontdb::ID::dummy();
+                face.families[0].0 = family.into();
+                face.style = style;
+                face.weight = Weight::MEDIUM;
+                state.font_system.db_mut().push_face_info(face);
+            }
+        }
+        for style in [FontStyle::Normal, FontStyle::Italic, FontStyle::Normal] {
+            let mut descriptor = crate::font(".SystemUIFont");
+            descriptor.style = style;
+            descriptor.weight = FontWeight::MEDIUM;
+            let id = text_system.font_id(&descriptor).unwrap();
+            let state = text_system.state.read();
+            let face = state
+                .font_system
+                .db()
+                .face(state.loaded_font(id).font.id())
+                .unwrap();
+            assert_eq!(face.style, FontDbStyle::from(style));
+            assert_eq!(face.weight, Weight::MEDIUM);
+        }
+    }
+
+    #[test]
+    fn font_locale_matches_native_script_fallback_keys() {
+        for (input, expected) in [
+            ("ja_JP.UTF-8", "ja"),
+            ("ko_KR.UTF-8", "ko"),
+            ("zh_CN.UTF-8", "zh-CN"),
+            ("zh_TW.UTF-8", "zh-TW"),
+            ("zh_HK.UTF-8", "zh-HK"),
+            ("zh-Hant", "zh-TW"),
+            ("zh-Hant-HK", "zh-HK"),
+            ("ar_SA.UTF-8", "ar-SA"),
+            ("C.UTF-8", "en-US"),
+        ] {
+            assert_eq!(normalize_linux_font_locale(input), expected);
+        }
+        assert_eq!(linux_fontconfig_language("ar-SA"), "ar");
+        assert_eq!(linux_fontconfig_language("hi-IN"), "hi");
+        assert_eq!(linux_fontconfig_language("zh-HK"), "zh-HK");
+    }
+
+    #[test]
+    fn native_script_fallback_uses_regional_cjk_when_available() {
+        let (startup, _) = minimal_startup_font_system();
+        let (_, mut database) = startup.into_locale_and_db();
+        let Some(path) = linux_fontconfig_face("sans-serif:lang=ja:charset=304b:slant=roman") else {
+            return;
+        };
+        load_linux_startup_font(&mut database, &path);
+
+        // Test the actual installed regional font if available; no mandatory font dependency
+        // on other distributions or CI. Native fallback must not substitute a fixed HK face.
+        if !database.faces().any(|face| {
+            face.families.iter().any(|family| family.0 == "Noto Sans CJK JP")
+        }) {
+            return;
+        }
+        let family = database.family_name(&Family::SansSerif).to_owned();
+        let text_system = CosmicTextSystem::new();
+        {
+            let mut state = text_system.state.write();
+            state.font_system = FontSystem::new_with_locale_and_db("ja".into(), database);
+            state.platform_font_family = family.into();
+            state.system_fonts_loaded = true;
+        }
+        let font_id = text_system.font_id(&crate::font(".SystemUIFont")).unwrap();
+        let text = "日本語かなカナ";
+        let layout = text_system.layout_line(
+            text,
+            crate::px(24.0),
+            &[FontRun { len: text.len(), font_id }],
+        );
+        let state = text_system.state.read();
+        assert!(!layout.runs.is_empty());
+        for run in layout.runs {
+            let face = state.font_system.db().face(state.loaded_font(run.font_id).font.id()).unwrap();
+            assert!(face.families.iter().any(|family| family.0 == "Noto Sans CJK JP"),
+                "Japanese text shaped with {}", face.post_script_name);
+            assert!(run.glyphs.iter().all(|glyph| glyph.id.native_id() != 0));
+        }
+    }
+
+    #[test]
+    fn installed_cjk_font_is_available_before_full_catalog_publication() {
+        let Some(path) = linux_fontconfig_face("sans-serif:lang=zh-cn:charset=4e2d:slant=roman") else {
+            return;
+        };
+        let mut fixture = cosmic_text::fontdb::Database::new();
+        if !load_linux_startup_font(&mut fixture, &path) {
+            return;
+        }
+        let covers = |database: &cosmic_text::fontdb::Database| {
+            database.faces().any(|face| {
+                database
+                    .with_face_data(face.id, |data, index| {
+                        swash::FontRef::from_index(data, index as usize)
+                            .is_some_and(|font| font.charmap().map('中') != 0)
+                    })
+                    .unwrap_or(false)
+            })
+        };
+        if !covers(&fixture) {
+            return; // The host has no installed CJK font.
+        }
+        let (font_system, loaded) = minimal_startup_font_system();
+        assert!(!loaded);
+        assert!(covers(font_system.db()));
+    }
 
     #[test]
     fn startup_platform_font_uses_loaded_generic_without_desktop_probe() {
