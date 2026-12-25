@@ -1,7 +1,7 @@
 use super::prelude::*;
 use sha2::Digest as _;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,6 +11,8 @@ static HISTORY_ORDER: AtomicU64 = AtomicU64::new(0);
 const HISTORY_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
 const HISTORY_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const HISTORY_ENTRY_FILE: &str = "entry.json";
+const HISTORY_STATUS_PENDING: &str = "pending-status.json";
+const HISTORY_STATUS_LOCK: &str = ".history-status.lock";
 const HISTORY_DELTA_FILE: &str = "delta.zst";
 const HISTORY_OBJECT_STORE_DIR: &str = "objects";
 const HISTORY_OBJECT_MIN_BYTES: usize = 128;
@@ -490,6 +492,7 @@ pub(super) struct MapHistoryApplyOutcome {
     pub(super) affected_chunks: BTreeSet<ChunkPos>,
     pub(super) refresh_all_tiles: bool,
     pub(super) level_dat_changed: bool,
+    pub(super) history_status_pending: bool,
     pub(super) message: String,
 }
 
@@ -571,6 +574,10 @@ pub(super) fn capture_before_in_world(
     world: &World,
     mut progress: impl FnMut(MapHistoryApplyProgress),
 ) -> Result<MapHistoryCapture, String> {
+    let history_dir = history_dir(&spec.world_path);
+    if history_dir.join(HISTORY_STATUS_PENDING).try_exists().map_err(|e| e.to_string())? {
+        return Err(t!("MapViewer.history.map_history.pending_status_blocked").to_string());
+    }
     let mut raw_keys = spec.raw_keys.clone();
     let chunk_total = spec.chunks.len().max(1);
     let phase = TransferPhase::CAPTURE_SNAPSHOT;
@@ -589,7 +596,6 @@ pub(super) fn capture_before_in_world(
         });
     }
 
-    let history_dir = history_dir(&spec.world_path);
     let mut before_raw_records = BTreeMap::new();
     for key in &raw_keys {
         let value = world
@@ -774,12 +780,21 @@ pub(crate) fn complete_failed(
 }
 
 pub(super) fn list_history(world_path: &Path) -> Result<Vec<MapHistoryEntry>, String> {
-    let history_dir = history_dir(world_path);
+    list_history_at(world_path, &history_dir(world_path))
+}
+
+fn list_history_at(world_path: &Path, history_dir: &Path) -> Result<Vec<MapHistoryEntry>, String> {
     if !history_dir.exists() {
         return Ok(Vec::new());
     }
+    let _lock = lock_history_status(history_dir)?;
+    recover_pending_history(world_path, history_dir)?;
+    read_history_entries(history_dir)
+}
+
+fn read_history_entries(history_dir: &Path) -> Result<Vec<MapHistoryEntry>, String> {
     let mut entries = Vec::new();
-    for entry in fs::read_dir(&history_dir).map_err(|error| {
+    for entry in fs::read_dir(history_dir).map_err(|error| {
         t!(
             "MapViewer.history.map_history.read_history_dir_failed",
             error = error
@@ -1409,24 +1424,52 @@ pub(super) fn apply_undo(
     cancel: &CancelFlag,
     progress: impl FnMut(MapHistoryApplyProgress),
 ) -> Result<MapHistoryApplyOutcome, String> {
-    let Some(entry) = list_history(world_path)?
-        .into_iter()
-        .find(|entry| entry.status == MapHistoryEntryStatus::Success)
-    else {
-        return Err(t!("MapViewer.history.map_history.undo_unavailable").to_string());
+    apply_history_step(world_path, &history_dir(world_path), HistoryDirection::Undo, cancel, progress)
+}
+
+/// Undo and redo share one native lock and one recoverable status publication.
+/// Never select another entry in the same request that repairs a previous one.
+fn apply_history_step(
+    world_path: &Path,
+    history_dir: &Path,
+    direction: HistoryDirection,
+    cancel: &CancelFlag,
+    progress: impl FnMut(MapHistoryApplyProgress),
+) -> Result<MapHistoryApplyOutcome, String> {
+    if !history_dir.exists() {
+        return Err(match direction {
+            HistoryDirection::Undo => t!("MapViewer.history.map_history.undo_unavailable"),
+            HistoryDirection::Redo => t!("MapViewer.history.map_history.redo_unavailable"),
+        }.to_string());
+    }
+    let _lock = lock_history_status(history_dir)?;
+    if recover_pending_history(world_path, history_dir)? {
+        return Err(t!("MapViewer.history.map_history.pending_status_recovered").to_string());
+    }
+    let entries = read_history_entries(history_dir)?;
+    let entry = match direction {
+        HistoryDirection::Undo => entries.iter().find(|entry| entry.status == MapHistoryEntryStatus::Success)
+            .ok_or_else(|| t!("MapViewer.history.map_history.undo_unavailable").to_string())?,
+        HistoryDirection::Redo => redo_entry(&entries)
+            .ok_or_else(|| t!("MapViewer.history.map_history.redo_unavailable").to_string())?,
     };
-    let applied_change =
-        apply_history_entry(world_path, &entry, HistoryDirection::Undo, cancel, progress)?;
-    mark_entry_status(world_path, &entry.id, MapHistoryEntryStatus::Undone, None)?;
+    let (change, pending_error) =
+        apply_history_entry(world_path, history_dir, entry, direction, true, cancel, progress)?;
+    let history_status_pending = pending_error.is_some();
+    let message = if let Some(error) = pending_error {
+        t!("MapViewer.history.map_history.pending_status_saved_world", error = error).to_string()
+    } else {
+        match direction {
+            HistoryDirection::Undo => t!("MapViewer.history.map_history.undone_message", label = entry.label),
+            HistoryDirection::Redo => t!("MapViewer.history.map_history.redone_message", label = entry.label),
+        }.to_string()
+    };
     Ok(MapHistoryApplyOutcome {
-        affected_chunks: applied_change.affected_chunks,
-        refresh_all_tiles: applied_change.refresh_all_tiles,
-        level_dat_changed: applied_change.level_dat_changed,
-        message: t!(
-            "MapViewer.history.map_history.undone_message",
-            label = entry.label
-        )
-        .to_string(),
+        affected_chunks: change.affected_chunks,
+        refresh_all_tiles: change.refresh_all_tiles,
+        level_dat_changed: change.level_dat_changed,
+        history_status_pending,
+        message,
     })
 }
 
@@ -1461,23 +1504,7 @@ pub(super) fn apply_redo(
     cancel: &CancelFlag,
     progress: impl FnMut(MapHistoryApplyProgress),
 ) -> Result<MapHistoryApplyOutcome, String> {
-    let entries = list_history(world_path)?;
-    let Some(entry) = redo_entry(&entries) else {
-        return Err(t!("MapViewer.history.map_history.redo_unavailable").to_string());
-    };
-    let applied_change =
-        apply_history_entry(world_path, entry, HistoryDirection::Redo, cancel, progress)?;
-    mark_entry_status(world_path, &entry.id, MapHistoryEntryStatus::Success, None)?;
-    Ok(MapHistoryApplyOutcome {
-        affected_chunks: applied_change.affected_chunks,
-        refresh_all_tiles: applied_change.refresh_all_tiles,
-        level_dat_changed: applied_change.level_dat_changed,
-        message: t!(
-            "MapViewer.history.map_history.redone_message",
-            label = entry.label
-        )
-        .to_string(),
-    })
+    apply_history_step(world_path, &history_dir(world_path), HistoryDirection::Redo, cancel, progress)
 }
 
 pub(super) fn restore_history_entry(
@@ -1486,16 +1513,25 @@ pub(super) fn restore_history_entry(
     cancel: &CancelFlag,
     progress: impl FnMut(MapHistoryApplyProgress),
 ) -> Result<MapHistoryApplyOutcome, String> {
-    let entries = list_history(world_path)?;
+    let history_dir = history_dir(world_path);
+    if !history_dir.exists() {
+        return Err(t!("MapViewer.history.map_history.restore_entry_not_found").to_string());
+    }
+    let _lock = lock_history_status(&history_dir)?;
+    if recover_pending_history(world_path, &history_dir)? {
+        return Err(t!("MapViewer.history.map_history.pending_status_recovered").to_string());
+    }
+    let entries = read_history_entries(&history_dir)?;
     let Some(entry) = entries.into_iter().find(|entry| entry.id == entry_id) else {
         return Err(t!("MapViewer.history.map_history.restore_entry_not_found").to_string());
     };
     if entry.status == MapHistoryEntryStatus::Failed {
         return Err(t!("MapViewer.history.map_history.restore_failed_entry").to_string());
     }
-    let applied_change =
-        apply_history_entry(world_path, &entry, HistoryDirection::Undo, cancel, progress)?;
+    let (applied_change, _) =
+        apply_history_entry(world_path, &history_dir, &entry, HistoryDirection::Undo, false, cancel, progress)?;
     Ok(MapHistoryApplyOutcome {
+        history_status_pending: false,
         affected_chunks: applied_change.affected_chunks,
         refresh_all_tiles: applied_change.refresh_all_tiles,
         level_dat_changed: applied_change.level_dat_changed,
@@ -1536,6 +1572,14 @@ pub(super) fn prune_history(
     max_bytes: u64,
 ) -> Result<(), String> {
     if !history_dir.exists() {
+        return Ok(());
+    }
+    // Pending status publication owns the referenced delta and its objects until
+    // recovery. Pruning is best-effort; never contend with an active undo/redo.
+    let Ok(_lock) = lock_history_status(history_dir) else {
+        return Ok(());
+    };
+    if history_dir.join(HISTORY_STATUS_PENDING).try_exists().map_err(|error| error.to_string())? {
         return Ok(());
     }
     let now = now_secs();
@@ -1598,15 +1642,17 @@ enum HistoryDirection {
 
 fn apply_history_entry(
     world_path: &Path,
+    history_dir: &Path,
     entry: &MapHistoryEntry,
     direction: HistoryDirection,
+    commit_status: bool,
     cancel: &CancelFlag,
     mut progress: impl FnMut(MapHistoryApplyProgress),
-) -> Result<MapHistoryAppliedChange, String> {
+) -> Result<(MapHistoryAppliedChange, Option<String>), String> {
     if cancel.is_cancelled() {
         return Err(t!("MapViewer.history.map_history.operation_cancelled").to_string());
     }
-    let change = read_history_change(&history_dir(world_path), &entry.id)?;
+    let change = read_history_change(history_dir, &entry.id)?;
     if cancel.is_cancelled() {
         return Err(t!("MapViewer.history.map_history.operation_cancelled").to_string());
     }
@@ -1668,74 +1714,140 @@ fn apply_history_entry(
         )
         .to_string()
     })?;
-    if raw_total != 0 {
-        let mut transaction = world.transaction();
-        for (index, delta) in change.raw_records.iter().enumerate() {
+    let pending = if commit_status {
+        // Check the exact source while the writable world is held. The raw
+        // transaction repeats this validation atomically at commit.
+        let (source_matches, _) = history_transition_matches(world_path, &world, &change, direction)?;
+        if !source_matches {
+            return Err(t!("MapViewer.history.map_history.apply_atomic_batch_failed", error = "storage source changed").to_string());
+        }
+        if cancel.is_cancelled() {
+            return Err(t!("MapViewer.history.map_history.operation_cancelled").to_string());
+        }
+        let pending = PendingHistoryStatus::new(entry, direction);
+        save_pending_history(history_dir, &pending)?;
+        Some(pending)
+    } else {
+        None
+    };
+    let result = (|| -> Result<(), String> {
+        if raw_total != 0 {
+            let mut transaction = world.transaction();
+            for (index, delta) in change.raw_records.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(t!("MapViewer.history.map_history.operation_cancelled").to_string());
+                }
+                if delta.key.is_empty() {
+                    return Err(t!("MapViewer.history.map_history.apply_empty_leveldb_key").to_string());
+                }
+                let (source, target) = match direction {
+                    HistoryDirection::Undo => (&delta.after, &delta.before),
+                    HistoryDirection::Redo => (&delta.before, &delta.after),
+                };
+                let key = Bytes::copy_from_slice(&delta.key);
+                transaction.require_raw_key(
+                    key.clone(),
+                    source.as_ref().map(|value| Bytes::copy_from_slice(value)),
+                );
+                match target {
+                    Some(value) => transaction.put_raw_key(key, Bytes::copy_from_slice(value)),
+                    None => transaction.delete_raw_key(key),
+                }
+                if (index + 1) % 1024 == 0 || index + 1 == raw_total {
+                    progress(MapHistoryApplyProgress {
+                        phase: TransferPhase::STAGE_HISTORY_RECORD,
+                        completed: index + 1,
+                        total,
+                    });
+                }
+            }
             if cancel.is_cancelled() {
                 return Err(t!("MapViewer.history.map_history.operation_cancelled").to_string());
             }
-            if delta.key.is_empty() {
-                return Err(t!("MapViewer.history.map_history.apply_empty_leveldb_key").to_string());
+            transaction.commit().map_err(|error| {
+                t!(
+                    "MapViewer.history.map_history.apply_atomic_batch_failed",
+                    error = error
+                )
+                .to_string()
+            })?;
+            progress(MapHistoryApplyProgress {
+                phase,
+                completed: raw_total + 1,
+                total,
+            });
+        }
+        if let Some(delta) = &change.level_dat {
+            if cancel.is_cancelled() {
+                return Err(t!("MapViewer.history.map_history.operation_cancelled").to_string());
             }
-            let (source, target) = match direction {
+            let (source, value) = match direction {
                 HistoryDirection::Undo => (&delta.after, &delta.before),
                 HistoryDirection::Redo => (&delta.before, &delta.after),
             };
-            let key = Bytes::copy_from_slice(&delta.key);
-            transaction.require_raw_key(
-                key.clone(),
-                source.as_ref().map(|value| Bytes::copy_from_slice(value)),
-            );
-            match target {
-                Some(value) => transaction.put_raw_key(key, Bytes::copy_from_slice(value)),
-                None => transaction.delete_raw_key(key),
+            // A non-cooperating external editor may not honor our history
+            // lock. Recheck the metadata after staging the pending intent.
+            if commit_status && read_optional_file(world_path.join("level.dat"))?.as_deref() != source.as_deref() {
+                return Err(t!("MapViewer.history.map_history.apply_atomic_batch_failed", error = "storage source changed").to_string());
             }
-            if (index + 1) % 1024 == 0 || index + 1 == raw_total {
-                progress(MapHistoryApplyProgress {
-                    phase: TransferPhase::STAGE_HISTORY_RECORD,
-                    completed: index + 1,
-                    total,
-                });
+            write_optional_file(world_path.join("level.dat"), value.as_deref())?;
+            progress(MapHistoryApplyProgress {
+                phase,
+                completed: total,
+                total,
+            });
+        } else if raw_total == 0 {
+            progress(MapHistoryApplyProgress {
+                phase,
+                completed: 1,
+                total,
+            });
+        }
+        Ok(())
+    })();
+    let Some(mut pending) = pending else {
+        result?;
+        return Ok((applied_change, None));
+    };
+
+    match result {
+        Ok(()) => {
+            // The world is already committed, so cancellation no longer
+            // applies. On status failure preserve the committed outcome and
+            // the intent; UI must invalidate the world, not repeat the edit.
+            let pending_error = publish_pending_status(history_dir, &pending).err();
+            if pending_error.is_some() {
+                pending.applied = true;
+                // If publication failed due to storage outage, the original
+                // durable intent still permits exact before/after recovery.
+                if let Err(error) = save_pending_history(history_dir, &pending) {
+                    tracing::warn!(%error, "could not record committed history phase");
+                }
+            }
+            Ok((applied_change, pending_error))
+        }
+        Err(error) => {
+            // Do not assume an error always means nothing reached storage.
+            // Confirm the actual bytes, retaining the pending record on doubt.
+            match history_transition_matches(world_path, &world, &change, direction) {
+                Ok((true, _)) => {
+                    if let Err(cleanup_error) = clear_pending_history(history_dir) {
+                        tracing::warn!(%cleanup_error, "could not clear uncommitted history intent");
+                    }
+                    Err(error)
+                }
+                Ok((false, true)) => {
+                    pending.applied = true;
+                    let pending_error = publish_pending_status(history_dir, &pending).err();
+                    if pending_error.is_some() {
+                        let _ = save_pending_history(history_dir, &pending);
+                    }
+                    Ok((applied_change, pending_error))
+                }
+                _ => Err(format!("{error}; {}", t!("MapViewer.history.map_history.pending_status_blocked"))),
             }
         }
-        if cancel.is_cancelled() {
-            return Err(t!("MapViewer.history.map_history.operation_cancelled").to_string());
-        }
-        transaction.commit().map_err(|error| {
-            t!(
-                "MapViewer.history.map_history.apply_atomic_batch_failed",
-                error = error
-            )
-            .to_string()
-        })?;
-        progress(MapHistoryApplyProgress {
-            phase,
-            completed: raw_total + 1,
-            total,
-        });
     }
-    if let Some(delta) = change.level_dat {
-        if cancel.is_cancelled() {
-            return Err(t!("MapViewer.history.map_history.operation_cancelled").to_string());
-        }
-        let value = match direction {
-            HistoryDirection::Undo => delta.before,
-            HistoryDirection::Redo => delta.after,
-        };
-        write_optional_file(world_path.join("level.dat"), value)?;
-        progress(MapHistoryApplyProgress {
-            phase,
-            completed: total,
-            total,
-        });
-    } else if raw_total == 0 {
-        progress(MapHistoryApplyProgress {
-            phase,
-            completed: 1,
-            total,
-        });
-    }
-    Ok(applied_change)
 }
 
 fn history_applied_change(
@@ -2301,39 +2413,169 @@ fn remove_unreferenced_history_objects(
     Ok(())
 }
 
-fn mark_entry_status(
-    world_path: &Path,
-    id: &str,
-    status: MapHistoryEntryStatus,
-    error: Option<String>,
-) -> Result<(), String> {
-    let history_dir = history_dir(world_path);
+/// Only one transition may be pending per world. The original history delta
+/// remains authoritative; this small record never contains a second copy of it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingHistoryStatus {
+    entry_id: String,
+    from_status: MapHistoryEntryStatus,
+    from_order: u64,
+    to_status: MapHistoryEntryStatus,
+    to_order: u64,
+    #[serde(default)]
+    applied: bool,
+}
+
+impl PendingHistoryStatus {
+    fn new(entry: &MapHistoryEntry, direction: HistoryDirection) -> Self {
+        Self {
+            entry_id: entry.id.clone(),
+            from_status: entry.status.clone(),
+            from_order: entry.status_micros,
+            to_status: match direction {
+                HistoryDirection::Undo => MapHistoryEntryStatus::Undone,
+                HistoryDirection::Redo => MapHistoryEntryStatus::Success,
+            },
+            to_order: next_history_order(),
+            applied: false,
+        }
+    }
+
+    fn direction(&self) -> Result<HistoryDirection, String> {
+        match (&self.from_status, &self.to_status) {
+            (MapHistoryEntryStatus::Success, MapHistoryEntryStatus::Undone) => Ok(HistoryDirection::Undo),
+            (MapHistoryEntryStatus::Undone, MapHistoryEntryStatus::Success) => Ok(HistoryDirection::Redo),
+            _ => Err(t!("MapViewer.history.map_history.pending_status_blocked").to_string()),
+        }
+    }
+}
+
+fn lock_history_status(history_dir: &Path) -> Result<fs::File, String> {
+    let path = history_dir.join(HISTORY_STATUS_LOCK);
+    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(path).map_err(|error| error.to_string())?;
+    file.try_lock().map_err(|error| {
+        t!("MapViewer.history.map_history.pending_status_busy", error = error).to_string()
+    })?;
+    Ok(file)
+}
+
+fn save_pending_history(history_dir: &Path, pending: &PendingHistoryStatus) -> Result<(), String> {
+    let bytes = serde_json::to_vec(pending).map_err(|error| error.to_string())?;
+    write_atomic(history_dir.join(HISTORY_STATUS_PENDING), &bytes)?;
+    sync_history_directory(history_dir)
+}
+
+// Unix needs the containing directory synced separately from the temp file
+// for the journal's rename to become durable. Windows uses the native
+// tempfile replacement and flushes file contents before publication.
+fn sync_history_directory(history_dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    fs::File::open(history_dir).and_then(|dir| dir.sync_all()).map_err(|error| error.to_string())?;
+    #[cfg(not(unix))]
+    let _ = history_dir;
+    Ok(())
+}
+
+fn clear_pending_history(history_dir: &Path) -> Result<(), String> {
+    fs::remove_file(history_dir.join(HISTORY_STATUS_PENDING)).map_err(|error| error.to_string())?;
+    sync_history_directory(history_dir)
+}
+
+fn read_pending_entry(history_dir: &Path, pending: &PendingHistoryStatus) -> Result<(PathBuf, MapHistoryEntry), String> {
+    let id = Path::new(&pending.entry_id);
+    if !matches!(id.components().next(), Some(std::path::Component::Normal(_))) || id.components().count() != 1 {
+        return Err(t!("MapViewer.history.map_history.pending_status_blocked").to_string());
+    }
     let path = history_dir.join(id).join(HISTORY_ENTRY_FILE);
-    let raw = fs::read_to_string(&path).map_err(|error| {
-        t!(
-            "MapViewer.history.map_history.read_history_index_failed_no_path",
-            error = error
-        )
-        .to_string()
-    })?;
-    let mut entry = serde_json::from_str::<MapHistoryEntry>(&raw).map_err(|error| {
-        t!(
-            "MapViewer.history.map_history.parse_history_index_failed_no_path",
-            error = error
-        )
-        .to_string()
-    })?;
-    entry.status = status;
-    entry.status_micros = next_history_order();
-    entry.error = error;
-    let encoded = serde_json::to_vec_pretty(&entry).map_err(|error| {
-        t!(
-            "MapViewer.history.map_history.serialize_history_index_failed",
-            error = error
-        )
-        .to_string()
-    })?;
-    write_atomic(path, &encoded)
+    let raw = fs::read(&path).map_err(|error| error.to_string())?;
+    let entry = serde_json::from_slice::<MapHistoryEntry>(&raw).map_err(|error| error.to_string())?;
+    if entry.id != pending.entry_id {
+        return Err(t!("MapViewer.history.map_history.pending_status_blocked").to_string());
+    }
+    Ok((path, entry))
+}
+
+fn publish_pending_status(history_dir: &Path, pending: &PendingHistoryStatus) -> Result<(), String> {
+    let (path, mut entry) = read_pending_entry(history_dir, pending)?;
+    if entry.status != pending.to_status || entry.status_micros != pending.to_order {
+        if entry.status != pending.from_status || entry.status_micros != pending.from_order {
+            return Err(t!("MapViewer.history.map_history.pending_status_blocked").to_string());
+        }
+        entry.status = pending.to_status.clone();
+        entry.status_micros = pending.to_order;
+        entry.error = None;
+        let bytes = serde_json::to_vec_pretty(&entry).map_err(|error| error.to_string())?;
+        write_atomic(path, &bytes)?;
+    }
+    // Keep the durable intent until the new entry metadata is durable, too.
+    sync_history_directory(&history_dir.join(&pending.entry_id))?;
+    clear_pending_history(history_dir)
+}
+
+/// Recover only metadata; never replay world mutation. If the original write
+/// was interrupted in the commit window, exact affected bytes distinguish
+/// source, target and conflict. A conflicting edit leaves the intent intact.
+fn recover_pending_history(world_path: &Path, history_dir: &Path) -> Result<bool, String> {
+    let Some(raw) = read_optional_file(history_dir.join(HISTORY_STATUS_PENDING))? else {
+        return Ok(false);
+    };
+    let pending = serde_json::from_slice::<PendingHistoryStatus>(&raw).map_err(|error| error.to_string())?;
+    let direction = pending.direction()?;
+    let (_, entry) = read_pending_entry(history_dir, &pending)?;
+    HISTORY_ORDER.fetch_max(pending.to_order, Ordering::Relaxed);
+    if entry.status == pending.to_status && entry.status_micros == pending.to_order {
+        publish_pending_status(history_dir, &pending)?;
+        return Ok(true);
+    }
+    if entry.status != pending.from_status || entry.status_micros != pending.from_order {
+        return Err(t!("MapViewer.history.map_history.pending_status_blocked").to_string());
+    }
+    if pending.applied {
+        publish_pending_status(history_dir, &pending)?;
+        return Ok(true);
+    }
+    // A later history entry can make byte equality ambiguous. Do not guess.
+    if read_history_entries(history_dir)?.iter().any(|other| other.creation_order() > pending.to_order) {
+        return Err(t!("MapViewer.history.map_history.pending_status_blocked").to_string());
+    }
+    let change = read_history_change(history_dir, &pending.entry_id)?;
+    if change.level_dat.is_some() && !change.raw_records.is_empty() {
+        return Err(t!("MapViewer.history.map_history.mixed_level_dat_and_leveldb_unsupported").to_string());
+    }
+    let world = World::open(world_path, bedrock_world::OpenOptions { read_only: false, ..Default::default() })
+        .map_err(|error| error.to_string())?;
+    match history_transition_matches(world_path, &world, &change, direction)? {
+        (_, true) => publish_pending_status(history_dir, &pending)?,
+        (true, false) => clear_pending_history(history_dir)?,
+        (false, false) => return Err(t!("MapViewer.history.map_history.pending_status_blocked").to_string()),
+    }
+    Ok(true)
+}
+
+fn history_transition_matches(
+    world_path: &Path,
+    world: &World,
+    change: &MapHistoryChange,
+    direction: HistoryDirection,
+) -> Result<(bool, bool), String> {
+    let mut before = true;
+    let mut after = true;
+    for delta in &change.raw_records {
+        let current = world.storage().get(&delta.key).map_err(|error| error.to_string())?;
+        before &= current.as_deref() == delta.before.as_deref();
+        after &= current.as_deref() == delta.after.as_deref();
+    }
+    if let Some(delta) = &change.level_dat {
+        let current = read_optional_file(world_path.join("level.dat"))?;
+        before &= current == delta.before;
+        after &= current == delta.after;
+    }
+    Ok(match direction {
+        HistoryDirection::Undo => (after, before),
+        HistoryDirection::Redo => (before, after),
+    })
 }
 
 fn read_optional_file(path: impl AsRef<Path>) -> Result<Option<Vec<u8>>, String> {
@@ -2350,10 +2592,10 @@ fn read_optional_file(path: impl AsRef<Path>) -> Result<Option<Vec<u8>>, String>
     }
 }
 
-fn write_optional_file(path: impl AsRef<Path>, value: Option<Vec<u8>>) -> Result<(), String> {
+fn write_optional_file(path: impl AsRef<Path>, value: Option<&[u8]>) -> Result<(), String> {
     let path = path.as_ref();
     match value {
-        Some(bytes) => write_atomic(path, &bytes),
+        Some(bytes) => write_atomic(path, bytes),
         None => match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -2379,35 +2621,32 @@ fn write_atomic(path: impl AsRef<Path>, bytes: &[u8]) -> Result<(), String> {
             .to_string()
         })?;
     }
-    let temp = path.with_extension("tmp");
-    fs::write(&temp, bytes).map_err(|error| {
-        t!(
-            "MapViewer.history.map_history.write_temp_file_failed",
-            path = temp.display().to_string(),
-            error = error
-        )
-        .to_string()
+    let parent = path.parent().ok_or_else(|| "history file has no parent".to_string())?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+        t!("MapViewer.history.map_history.write_temp_file_failed", path = path.display().to_string(), error = error).to_string()
     })?;
-    match fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(t!(
-                "MapViewer.history.map_history.replace_file_failed",
-                path = path.display().to_string(),
-                error = error
-            )
-            .to_string());
-        }
+    temp.write_all(bytes).map_err(|error| {
+        t!("MapViewer.history.map_history.write_temp_file_failed", path = temp.path().display().to_string(), error = error).to_string()
+    })?;
+    #[cfg(unix)]
+    match fs::metadata(path) {
+        Ok(metadata) => temp.as_file().set_permissions(metadata.permissions()).map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+        Err(error) => return Err(error.to_string()),
     }
-    fs::rename(&temp, path).map_err(|error| {
-        t!(
-            "MapViewer.history.map_history.commit_file_failed",
-            path = path.display().to_string(),
-            error = error
-        )
-        .to_string()
-    })
+    temp.as_file().sync_all().map_err(|error| {
+        t!("MapViewer.history.map_history.write_temp_file_failed", path = temp.path().display().to_string(), error = error).to_string()
+    })?;
+    // persist replaces the destination atomically on supported Windows/Unix
+    // filesystems. On failure the old name is untouched and the temp is removed.
+    #[cfg(test)]
+    if HISTORY_REPLACE_FAILURE.with(|failure| failure.borrow().as_deref() == Some(path)) {
+        return Err("injected history replacement failure".to_string());
+    }
+    temp.persist(path).map_err(|error| {
+        t!("MapViewer.history.map_history.commit_file_failed", path = path.display().to_string(), error = error.error).to_string()
+    })?;
+    Ok(())
 }
 
 fn dir_size(path: &Path) -> Result<u64, String> {
@@ -2488,6 +2727,11 @@ fn now_secs() -> u64 {
 }
 
 #[cfg(test)]
+thread_local! {
+    static HISTORY_REPLACE_FAILURE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         HISTORY_OBJECT_STORE_DIR, MapHistoryCapture, MapHistoryChange, MapHistoryEntryKind,
@@ -2506,6 +2750,224 @@ mod tests {
             .map(|duration| duration.as_nanos())
             .unwrap_or_default();
         std::env::temp_dir().join(format!("{prefix}-{nonce}"))
+    }
+
+
+    // These tests carry explicit history roots, not the user's BMCBL directory.
+    const PROBE_KEY: &[u8] = b"bmcbl-history-fixture";
+    fn isolated_world() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let sandbox = tempfile::tempdir().unwrap();
+        let world_path = sandbox.path().join("world");
+        let history = sandbox.path().join("history");
+        bedrock_world::world::FlatWorldPlan::parse(1, 1, "stone*1").unwrap()
+            .create_new(&world_path, bedrock_world::world::CreateOptions::new("isolated history", 1)).unwrap();
+        fs::create_dir(&history).unwrap();
+        (sandbox, world_path, history)
+    }
+
+    fn set_probe(world_path: &std::path::Path, value: &[u8]) {
+        let world = super::World::open(world_path, bedrock_world::OpenOptions { read_only: false, ..Default::default() }).unwrap();
+        let mut txn = world.transaction();
+        txn.put_raw_key(super::Bytes::copy_from_slice(PROBE_KEY), super::Bytes::copy_from_slice(value));
+        txn.commit().unwrap();
+    }
+
+    fn get_probe(world_path: &std::path::Path) -> Vec<u8> {
+        let world = super::open_world_readonly(world_path).unwrap();
+        world.storage().get(PROBE_KEY).unwrap().unwrap().to_vec()
+    }
+
+    fn history_fixture(history: &std::path::Path, world: &std::path::Path, change: &MapHistoryChange) -> super::MapHistoryEntry {
+        let order = super::next_history_order();
+        let mut entry = super::MapHistoryEntry {
+            id: super::new_history_id(), timestamp_secs: now_secs(), order_micros: order,
+            status_micros: order, kind: MapHistoryEntryKind::RecordSave, label: "isolated".into(),
+            message: "fixture".into(), world_path: world.display().to_string(),
+            chunks: Vec::new(), raw_delta_count: change.raw_records.len(), raw_delta_bytes: 0,
+            stored_bytes: 0, stored_object_count: 0, reused_object_count: 0,
+            storage_format: super::HISTORY_STORAGE_OBJECT_STORE_V1.into(),
+            level_dat_changed: change.level_dat.is_some(), status: super::MapHistoryEntryStatus::Success,
+            error: None,
+        };
+        super::write_history_entry(history, &mut entry, change).unwrap();
+        entry
+    }
+
+    fn raw_fixture(history: &std::path::Path, world: &std::path::Path) -> super::MapHistoryEntry {
+        set_probe(world, b"new");
+        history_fixture(history, world, &MapHistoryChange {
+            raw_records: vec![RawRecordDelta {
+                key: PROBE_KEY.to_vec(), before: Some(b"old".to_vec()), after: Some(b"new".to_vec())
+            }],
+            level_dat: None,
+        })
+    }
+
+    struct ReplacementFailure;
+    impl ReplacementFailure {
+        fn for_path(path: PathBuf) -> Self {
+            super::HISTORY_REPLACE_FAILURE.with(|slot| { *slot.borrow_mut() = Some(path); });
+            Self
+        }
+    }
+    impl Drop for ReplacementFailure {
+        fn drop(&mut self) {
+            super::HISTORY_REPLACE_FAILURE.with(|slot| { slot.borrow_mut().take(); });
+        }
+    }
+
+    #[test]
+    fn history_atomic_replacement_never_removes_old_file_on_failure() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let path = sandbox.path().join("level.dat");
+        let other = sandbox.path().join("level.tmp");
+        fs::write(&path, b"original bytes").unwrap();
+        fs::write(&other, b"unrelated preexisting temporary file").unwrap();
+        let inject = ReplacementFailure::for_path(path.clone());
+        assert!(super::write_atomic(&path, b"replacement").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original bytes");
+        assert_eq!(fs::read(&other).unwrap(), b"unrelated preexisting temporary file");
+        assert_eq!(fs::read_dir(sandbox.path()).unwrap().count(), 2, "failed temp must be cleaned");
+        drop(inject);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // A real Windows handle refuses deleting/replacing this file.
+            let handle = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+            assert!(super::write_atomic(&path, b"replacement").is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"original bytes");
+            drop(handle);
+        }
+        super::write_atomic(&path, b"replacement").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn history_status_failure_reopen_recovers_without_reapplying_undo_or_redo() {
+        use super::{HistoryDirection as Direction, MapHistoryEntryStatus as Status};
+        let (_sandbox, world, history) = isolated_world();
+        let entry = raw_fixture(&history, &world);
+        let entry_path = history.join(&entry.id).join(super::HISTORY_ENTRY_FILE);
+        let original = fs::read(&entry_path).unwrap();
+        let inject = ReplacementFailure::for_path(entry_path.clone());
+        let undo = super::apply_history_step(&world, &history, Direction::Undo, &super::CancelFlag::new(), |_| {}).unwrap();
+        assert!(undo.history_status_pending);
+        assert_eq!(get_probe(&world), b"old");
+        assert_eq!(fs::read(&entry_path).unwrap(), original);
+        assert!(super::list_history_at(&world, &history).is_err());
+        assert!(super::apply_history_step(&world, &history, Direction::Undo, &super::CancelFlag::new(), |_| {}).is_err());
+        assert_eq!(get_probe(&world), b"old");
+        prune_history(&history, 0, 0).unwrap();
+        assert!(entry_path.exists(), "recoverable history must be pinned");
+        drop(inject);
+        // A retry restores the prior status but never starts another edit.
+        assert!(super::apply_history_step(&world, &history, Direction::Undo, &super::CancelFlag::new(), |_| {}).is_err());
+        let entries = super::list_history_at(&world, &history).unwrap();
+        assert_eq!(entries[0].status, Status::Undone);
+        assert!(!history.join(super::HISTORY_STATUS_PENDING).exists());
+        assert_eq!(get_probe(&world), b"old");
+
+        let inject = ReplacementFailure::for_path(entry_path.clone());
+        let redo = super::apply_history_step(&world, &history, Direction::Redo, &super::CancelFlag::new(), |_| {}).unwrap();
+        assert!(redo.history_status_pending);
+        assert_eq!(get_probe(&world), b"new");
+        drop(inject);
+        let entries = super::list_history_at(&world, &history).unwrap();
+        assert_eq!(entries[0].status, Status::Success);
+        assert_eq!(get_probe(&world), b"new");
+        assert!(!history.join(super::HISTORY_STATUS_PENDING).exists());
+        // Normal undo/redo remains usable after recovery.
+        assert!(!super::apply_history_step(&world, &history, Direction::Undo, &super::CancelFlag::new(), |_| {}).unwrap().history_status_pending);
+        assert_eq!(get_probe(&world), b"old");
+        assert!(!super::apply_history_step(&world, &history, Direction::Redo, &super::CancelFlag::new(), |_| {}).unwrap().history_status_pending);
+        assert_eq!(get_probe(&world), b"new");
+    }
+
+    #[test]
+    fn history_prepared_intent_recovers_source_target_and_conflict_without_world_writes() {
+        use super::{HistoryDirection as Direction, MapHistoryEntryStatus as Status, PendingHistoryStatus};
+        let (_sandbox, world, history) = isolated_world();
+        let entry = raw_fixture(&history, &world);
+        let pending = PendingHistoryStatus::new(&entry, Direction::Undo);
+        // Crash just before any world write: source remains authoritative.
+        super::save_pending_history(&history, &pending).unwrap();
+        let entries = super::list_history_at(&world, &history).unwrap();
+        assert_eq!(entries[0].status, Status::Success);
+        assert_eq!(get_probe(&world), b"new");
+        assert!(!history.join(super::HISTORY_STATUS_PENDING).exists());
+        // Unknown changed value: no history status guessed, no mutation on retry.
+        super::save_pending_history(&history, &pending).unwrap();
+        set_probe(&world, b"external");
+        assert!(super::list_history_at(&world, &history).is_err());
+        assert!(super::apply_history_step(&world, &history, Direction::Undo, &super::CancelFlag::new(), |_| {}).is_err());
+        assert!(history.join(super::HISTORY_STATUS_PENDING).exists());
+        assert_eq!(get_probe(&world), b"external");
+        // Crash just after actual DB commit: exact target, repair only entry.json.
+        set_probe(&world, b"old");
+        let entries = super::list_history_at(&world, &history).unwrap();
+        assert_eq!(entries[0].status, Status::Undone);
+        assert_eq!(entries[0].status_micros, pending.to_order);
+        assert_eq!(get_probe(&world), b"old");
+        assert!(!history.join(super::HISTORY_STATUS_PENDING).exists());
+    }
+
+    #[test]
+    fn history_level_dat_replacement_failure_leaves_old_metadata_and_status() {
+        use super::{HistoryDirection as Direction, MapHistoryEntryStatus as Status, LevelDatDelta};
+        let (_sandbox, world, history) = isolated_world();
+        // Both before and after are real Bedrock metadata, not a fake world file.
+        let other = tempfile::tempdir().unwrap();
+        let other_world = other.path().join("world");
+        bedrock_world::world::FlatWorldPlan::parse(1, 1, "stone*1").unwrap()
+            .create_new(&other_world, bedrock_world::world::CreateOptions::new("previous history", 2)).unwrap();
+        let level = world.join("level.dat");
+        let current = fs::read(&level).unwrap();
+        let prior = fs::read(other_world.join("level.dat")).unwrap();
+        assert_ne!(prior, current);
+        let entry = history_fixture(&history, &world, &MapHistoryChange {
+            raw_records: Vec::new(), level_dat: Some(LevelDatDelta {before: Some(prior.clone()), after: Some(current.clone())}),
+        });
+        let inject = ReplacementFailure::for_path(level.clone());
+        assert!(super::apply_history_step(&world, &history, Direction::Undo, &super::CancelFlag::new(), |_| {}).is_err());
+        assert_eq!(fs::read(&level).unwrap(), current);
+        assert!(!history.join(super::HISTORY_STATUS_PENDING).exists());
+        assert_eq!(super::list_history_at(&world, &history).unwrap()[0].status, Status::Success);
+        drop(inject);
+        assert!(!super::apply_history_step(&world, &history, Direction::Undo, &super::CancelFlag::new(), |_| {}).unwrap().history_status_pending);
+        assert_eq!(fs::read(&level).unwrap(), prior);
+        assert_eq!(super::list_history_at(&world, &history).unwrap()[0].id, entry.id);
+        assert!(!super::apply_history_step(&world, &history, Direction::Redo, &super::CancelFlag::new(), |_| {}).unwrap().history_status_pending);
+        assert_eq!(fs::read(&level).unwrap(), current);
+    }
+
+    #[test]
+    fn history_mixed_change_is_rejected_without_preparing_or_writing_world() {
+        use super::{HistoryDirection as Direction, MapHistoryEntryStatus as Status, LevelDatDelta};
+        let (_sandbox, world, history) = isolated_world();
+        set_probe(&world, b"new");
+        let level = world.join("level.dat");
+        let current = fs::read(&level).unwrap();
+        let entry = history_fixture(&history, &world, &MapHistoryChange {
+            raw_records: vec![RawRecordDelta {key: PROBE_KEY.to_vec(), before: Some(b"old".to_vec()), after: Some(b"new".to_vec())}],
+            level_dat: Some(LevelDatDelta { before: None, after: Some(current.clone()) }),
+        });
+        let original = fs::read(history.join(&entry.id).join(super::HISTORY_ENTRY_FILE)).unwrap();
+        assert!(super::apply_history_step(&world, &history, Direction::Undo, &super::CancelFlag::new(), |_| {}).is_err());
+        assert_eq!(get_probe(&world), b"new");
+        assert_eq!(fs::read(level).unwrap(), current);
+        assert_eq!(fs::read(history.join(&entry.id).join(super::HISTORY_ENTRY_FILE)).unwrap(), original);
+        assert_eq!(super::list_history_at(&world, &history).unwrap()[0].status, Status::Success);
+        assert!(!history.join(super::HISTORY_STATUS_PENDING).exists());
+    }
+
+    #[test]
+    fn per_world_history_status_lock_rejects_same_resource_and_allows_other_world() {
+        let (_sandbox, world, history) = isolated_world();
+        let (_other, _other_world, other_history) = isolated_world();
+        let _first = super::lock_history_status(&history).unwrap();
+        assert!(super::lock_history_status(&history).is_err());
+        assert!(super::list_history_at(&world, &history).is_err());
+        let _second = super::lock_history_status(&other_history).unwrap();
     }
 
     #[test]

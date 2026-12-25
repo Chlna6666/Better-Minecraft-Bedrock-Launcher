@@ -627,13 +627,19 @@ impl View {
                 });
                 let result = operation(world_path_for_task, cancel.clone(), progress);
                 let status = match &result {
+                    Ok(outcome) if outcome.history_status_pending => TaskFinishStatus::Error,
                     Ok(_) => TaskFinishStatus::Completed,
                     Err(error) if is_map_operation_cancelled_error(error) => {
                         TaskFinishStatus::Cancelled
                     }
                     Err(_) => TaskFinishStatus::Error,
                 };
-                task_manager::finish_task(&task_id, status, result.as_ref().err().cloned());
+                let status_detail = match &result {
+                    Ok(outcome) if outcome.history_status_pending => Some(outcome.message.clone()),
+                    Err(error) => Some(error.clone()),
+                    _ => None,
+                };
+                task_manager::finish_task(&task_id, status, status_detail);
                 if completion_sender
                     .unbounded_send(HistoryApplyEvent::Complete(result))
                     .is_err()
@@ -686,7 +692,7 @@ impl View {
                                     }
                                     this.status = SharedString::from(outcome.message.clone());
                                     this.resolve_edit_toast(
-                                        toast::ToastKind::Success,
+                                        if outcome.history_status_pending { toast::ToastKind::Error } else { toast::ToastKind::Success },
                                         SharedString::from(outcome.message),
                                         cx,
                                     );
