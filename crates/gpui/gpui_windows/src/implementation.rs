@@ -1460,7 +1460,12 @@ impl ApplicationHandler<WindowsUserEvent> for WindowsApplication {
                 // callback, so invoking the resize/frame callbacks here would borrow Window twice.
             }
             ::winit::event::WindowEvent::Moved(_) => {
-                self.refresh_display_cache(event_loop);
+                // Moving this HWND can change its monitor, not the system's
+                // monitor topology. The per-window callback reads the HWND's
+                // live monitor ID. Keep polling only as a listener fallback.
+                if self.display_listener.is_none() || self.inner.state.borrow().displays.is_empty() {
+                    self.refresh_display_cache(event_loop);
+                }
                 if window.has_pending_native_frame() {
                     window.request_native_frame_tick();
                 }

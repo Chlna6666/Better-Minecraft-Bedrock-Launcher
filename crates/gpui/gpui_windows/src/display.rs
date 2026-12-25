@@ -115,6 +115,13 @@ impl WindowsDisplay {
         ))
     }
 
+    pub(crate) fn id_from_window(
+        window: &::winit::window::Window,
+        ids: &mut WindowsDisplayIds,
+    ) -> Option<DisplayId> {
+        window.current_monitor().map(|monitor| ids.id(&monitor))
+    }
+
     pub(crate) fn matches_monitor(&self, monitor: &MonitorHandle) -> bool {
         self.key == DisplaySnapshotKey::from_monitor_handle(monitor)
     }

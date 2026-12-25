@@ -2992,6 +2992,10 @@ impl PlatformWindow for WindowsWindow {
             .map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
     }
 
+    fn display_id(&self) -> Option<gpui::DisplayId> {
+        WindowsDisplay::id_from_window(self.window(), &mut self.0.display_ids.borrow_mut())
+    }
+
     fn mouse_position(&self) -> Point<Pixels> {
         self.0.state.borrow().mouse_position.get()
     }

@@ -8,7 +8,7 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-        WindowsAndMessaging::WM_DISPLAYCHANGE,
+        WindowsAndMessaging::{WM_DISPLAYCHANGE, WM_SETTINGCHANGE},
     },
 };
 use ::winit::{
@@ -81,7 +81,9 @@ unsafe extern "system" fn display_event_proc(
     _: usize,
     data: usize,
 ) -> LRESULT {
-    if message == WM_DISPLAYCHANGE {
+    // Work-area changes (for example moving the taskbar) may arrive as
+    // WM_SETTINGCHANGE rather than WM_DISPLAYCHANGE.
+    if matches!(message, WM_DISPLAYCHANGE | WM_SETTINGCHANGE) {
         // SAFETY: Only DisplayEventListener installs this procedure, and it keeps
         // the boxed proxy alive until the subclass is removed on this thread.
         let proxy = unsafe { &*(data as *const EventLoopProxy<WindowsUserEvent>) };
@@ -102,15 +104,48 @@ mod tests {
         platform::windows::EventLoopBuilderExtWindows,
     };
 
+    fn check_moved_window_identity(event_loop: &ActiveEventLoop, window: &Window) {
+        let _ = window.request_inner_size(::winit::dpi::PhysicalSize::new(64, 64));
+        // Exercise the same cheap identity query as the Moved hot path on
+        // real HWNDs, including equal-DPI monitors when present.
+        let mut ids = crate::WindowsDisplayIds::default();
+        let mut samples = 0;
+        let mut snapshot_time = Duration::ZERO;
+        let mut identity_time = Duration::ZERO;
+        for monitor in event_loop.available_monitors() {
+            let expected = ids.id(&monitor);
+            let position = monitor.position();
+            let size = monitor.size();
+            for n in 0..32 {
+                window.set_outer_position(::winit::dpi::PhysicalPosition::new(
+                    position.x + (size.width / 4) as i32 + n,
+                    position.y + (size.height / 4) as i32,
+                ));
+                let start = Instant::now();
+                let snapshot = crate::WindowsDisplay::from_window_monitor(window, &mut ids);
+                snapshot_time += start.elapsed();
+                let start = Instant::now();
+                let identity = crate::WindowsDisplay::id_from_window(window, &mut ids);
+                identity_time += start.elapsed();
+                assert_eq!(snapshot.map(|display| display.display_id), Some(expected));
+                assert_eq!(identity, Some(expected));
+                samples += 1;
+            }
+        }
+        assert!(samples > 0);
+        eprintln!("native moves: {samples}; full monitor snapshots: {snapshot_time:?}; identity only: {identity_time:?}");
+    }
+
     struct Probe {
         listener: Option<DisplayEventListener>,
-        received: bool,
+        received: usize,
         deadline: Instant,
         proxy: EventLoopProxy<WindowsUserEvent>,
     }
     impl ApplicationHandler<WindowsUserEvent> for Probe {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
             let listener = DisplayEventListener::new(event_loop, self.proxy.clone()).unwrap();
+            check_moved_window_identity(event_loop, &listener._window);
             // SAFETY: The hidden window is owned by this event-loop thread;
             // this synthetic broadcast only queues a user event, without changing a mode.
             unsafe {
@@ -125,8 +160,21 @@ mod tests {
         }
         fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WindowsUserEvent) {
             if matches!(event, WindowsUserEvent::DisplaysChanged) {
-                self.received = true;
-                event_loop.exit();
+                self.received += 1;
+                if self.received == 1 {
+                    // A directed message exercises the work-area notification
+                    // path without changing desktop settings.
+                    unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                            self.listener.as_ref().unwrap().hwnd,
+                            WM_SETTINGCHANGE,
+                            Some(WPARAM(0)),
+                            Some(LPARAM(0)),
+                        );
+                    }
+                } else {
+                    event_loop.exit();
+                }
             }
         }
         fn new_events(&mut self, event_loop: &ActiveEventLoop, _: StartCause) {
@@ -147,18 +195,18 @@ mod tests {
     }
     #[test]
     #[ignore = "requires a Windows desktop event loop"]
-    fn receives_display_broadcast_without_a_gpui_window() {
+    fn native_move_identity_and_display_notifications() {
         let event_loop = EventLoop::<WindowsUserEvent>::with_user_event()
             .with_any_thread(true)
             .build()
             .unwrap();
         let mut probe = Probe {
             listener: None,
-            received: false,
+            received: 0,
             deadline: Instant::now() + Duration::from_secs(5),
             proxy: event_loop.create_proxy(),
         };
         event_loop.run_app(&mut probe).unwrap();
-        assert!(probe.received, "monitor broadcast was not delivered");
+        assert_eq!(probe.received, 2, "monitor or settings notification lost");
     }
 }

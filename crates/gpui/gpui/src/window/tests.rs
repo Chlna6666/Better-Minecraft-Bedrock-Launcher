@@ -1246,6 +1246,24 @@ fn pure_window_move_does_not_dirty_window(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn move_before_resize_reconciles_new_extent_once(cx: &mut TestAppContext) {
+    let window = cx.add_empty_window();
+    window.update(|window, cx| {
+        let test_window = window.platform_window.as_test().unwrap().clone();
+        let original = window.viewport_size;
+        test_window.0.lock().bounds.size.width += px(17.);
+        window.invalidator.set_dirty(false);
+        window.window_origin_changed(cx);
+        assert_eq!(window.viewport_size.width, original.width + px(17.));
+        assert!(window.invalidator.is_dirty());
+
+        window.invalidator.set_dirty(false);
+        window.content_bounds_changed(cx);
+        assert!(!window.invalidator.is_dirty(), "do not replay the same resize");
+    });
+}
+
+#[gpui::test]
 fn test_window_reports_missing_raw_handles_without_panicking(cx: &mut TestAppContext) {
     use raw_window_handle::{HandleError, HasDisplayHandle as _, HasWindowHandle as _};
 

@@ -125,7 +125,7 @@ impl Window {
             WindowTabRegistry::add_tab(cx, handle.window_id(), tabs);
         }
 
-        let display_id = platform_window.display().map(|display| display.id());
+        let display_id = platform_window.display_id();
         let sprite_atlas = platform_window.sprite_atlas();
         let image_pipeline_config = cx.image_pipeline_config();
         let mouse_position = platform_window.mouse_position();

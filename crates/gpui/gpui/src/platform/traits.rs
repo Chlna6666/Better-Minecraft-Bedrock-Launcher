@@ -289,6 +289,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn scale_factor(&self) -> f32;
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;
+    /// The window's current monitor, without materializing its properties when
+    /// the backend can read a stable identity directly.
+    fn display_id(&self) -> Option<crate::DisplayId> {
+        self.display().map(|display| display.id())
+    }
     fn mouse_position(&self) -> Point<Pixels>;
     fn modifiers(&self) -> Modifiers;
     fn capslock(&self) -> Capslock;
