@@ -7,6 +7,16 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 static GLOBAL_I18N: OnceLock<I18n> = OnceLock::new();
 
+/// Resolve configured and system languages identically for GUI and terminal startup.
+pub(crate) fn startup_locale(configured_language: &str, system_language: &str) -> Locale {
+    let configured = configured_language.trim();
+    if configured.eq_ignore_ascii_case("auto") || configured.is_empty() {
+        Locale::from_code(system_language).unwrap_or(Locale::EnUs)
+    } else {
+        Locale::from_code(&configured.replace('_', "-")).unwrap_or(Locale::EnUs)
+    }
+}
+
 #[derive(Clone)]
 pub struct I18n {
     locale: Arc<AtomicU8>,
@@ -294,6 +304,15 @@ impl Global for LanguageController {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_locale_honors_preferences_and_fallback() {
+        assert_eq!(startup_locale("auto", "zh-CN"), Locale::ZhCn);
+        assert_eq!(startup_locale("", "ja-JP"), Locale::JaJp);
+        assert_eq!(startup_locale("zh_CN", "en-US"), Locale::ZhCn);
+        assert_eq!(startup_locale(" ja-JP ", "en-US"), Locale::JaJp);
+        assert_eq!(startup_locale("unsupported", "zh-CN"), Locale::EnUs);
+    }
 
     fn request(code: &'static str, locale: Locale) -> LanguageRequest {
         LanguageRequest {

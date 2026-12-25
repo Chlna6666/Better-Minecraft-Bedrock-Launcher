@@ -69,12 +69,10 @@ impl AppBootstrap {
     ) -> Self {
         let system_language = crate::utils::system_info::system_language();
         let onboarding_system_locale = crate::i18n::Locale::from_code(&system_language).unwrap_or(crate::i18n::Locale::EnUs);
-        let lang = config.launcher.language.trim();
-        let locale_code = if lang.eq_ignore_ascii_case("auto") || lang.is_empty() {
-            system_language
-        } else {
-            lang.replace('_', "-")
-        };
+        let initial_locale = crate::ui::state::i18n::startup_locale(
+            &config.launcher.language,
+            &system_language,
+        );
 
         let renderer_backend = renderer_backend_from_config(&config.launcher.renderer_backend);
         let gpu_adapter_name =
@@ -112,7 +110,7 @@ impl AppBootstrap {
             gpui_trace_enabled: config.launcher.gpui_trace,
             theme_color_hex: config.custom_style.theme_color.clone(),
             theme_mode: config.custom_style.theme_mode.clone(),
-            initial_locale: Locale::from_code(&locale_code).unwrap_or(Locale::EnUs),
+            initial_locale,
             renderer_backend,
             gpu_adapter_name,
             startup_check_updates: config.launcher.auto_check_updates,

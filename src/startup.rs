@@ -276,6 +276,15 @@ pub(crate) fn run(invocation: Invocation) -> Result<()> {
     if let Some(context) = launch_mode.direct_launch()
         && context.silent
     {
+        // Silent launch uses localized task titles without constructing GPUI.
+        let mut i18n = crate::ui::state::i18n::I18n::new();
+        let locale = crate::ui::state::i18n::startup_locale(
+            &config.launcher.language,
+            &crate::utils::system_info::system_language(),
+        );
+        i18n.set_locale(locale);
+        i18n.register_global()
+            .map_err(|_| anyhow::anyhow!("application I18n must be registered once"))?;
         return run_headless_launch(runtime, context);
     }
 
