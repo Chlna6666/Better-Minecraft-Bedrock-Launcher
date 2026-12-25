@@ -7909,6 +7909,24 @@ fn independent_graphics_queue_enabled(available: u32) -> bool {
     available >= 2
 }
 
+/// Feature queries link their output structures through pNext. Build independent
+/// enable structures instead of reusing that query chain in VkDeviceCreateInfo:
+/// ash::push_next would append the query's old tail and can form a cycle.
+fn enabled_present_wait_features(
+    available_id: &vk::PhysicalDevicePresentIdFeaturesKHR<'_>,
+    available_wait: &vk::PhysicalDevicePresentWaitFeaturesKHR<'_>,
+) -> Option<(
+    vk::PhysicalDevicePresentIdFeaturesKHR<'static>,
+    vk::PhysicalDevicePresentWaitFeaturesKHR<'static>,
+)> {
+    (available_id.present_id == vk::TRUE && available_wait.present_wait == vk::TRUE).then(|| {
+        (
+            vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true),
+            vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true),
+        )
+    })
+}
+
 fn create_device(
     instance: &Instance,
     physical_device: vk::PhysicalDevice,
@@ -8086,8 +8104,9 @@ fn create_device(
         // SAFETY: both feature structures correspond to advertised extensions.
         unsafe { instance.get_physical_device_features2(physical_device, &mut features) };
     }
-    let present_wait_supported = present_id_features.present_id == vk::TRUE
-        && present_wait_features.present_wait == vk::TRUE;
+    let mut enabled_present_wait =
+        enabled_present_wait_features(&present_id_features, &present_wait_features);
+    let present_wait_supported = enabled_present_wait.is_some();
     if present_wait_supported {
         device_extensions.push(khr::present_id::NAME.as_ptr());
         device_extensions.push(khr::present_wait::NAME.as_ptr());
@@ -8099,9 +8118,8 @@ fn create_device(
     if swapchain_maintenance {
         create_info = create_info.push_next(&mut maintenance_features);
     }
-    if present_wait_supported {
-        create_info = create_info.push_next(&mut present_id_features)
-            .push_next(&mut present_wait_features);
+    if let Some((present_id, present_wait)) = enabled_present_wait.as_mut() {
+        create_info = create_info.push_next(present_id).push_next(present_wait);
     }
     create_info = create_info.push_next(&mut features12).push_next(&mut features13);
     if host_image_copy_enabled {
@@ -10012,6 +10030,58 @@ enum PendingDescriptorWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn present_wait_device_chain_does_not_reuse_query_links() {
+        let mut queried_id = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+        let mut queried_wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
+        let _query = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut queried_id)
+            .push_next(&mut queried_wait);
+        // Constructing a query chain leaves the second structure linked to the first.
+        assert!(!queried_wait.p_next.is_null());
+        let (mut enabled_id, mut enabled_wait) =
+            enabled_present_wait_features(&queried_id, &queried_wait).unwrap();
+        assert!(enabled_id.p_next.is_null());
+        assert!(enabled_wait.p_next.is_null());
+
+        let mut maintenance = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
+        let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut features13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut host_copy = vk::PhysicalDeviceHostImageCopyFeaturesEXT::default();
+        let info = vk::DeviceCreateInfo::default()
+            .push_next(&mut maintenance)
+            .push_next(&mut enabled_id)
+            .push_next(&mut enabled_wait)
+            .push_next(&mut features12)
+            .push_next(&mut features13)
+            .push_next(&mut host_copy);
+        let expected = [
+            vk::StructureType::PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT,
+            vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+            vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+            vk::StructureType::PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR,
+            vk::StructureType::PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
+            vk::StructureType::PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT,
+        ];
+        let mut next = info.p_next.cast::<vk::BaseInStructure<'_>>();
+        for expected_type in expected {
+            assert!(!next.is_null());
+            // SAFETY: every link in this test refers to a live local Vulkan structure.
+            let node = unsafe { &*next };
+            assert_eq!(node.s_type, expected_type);
+            next = node.p_next;
+        }
+        assert!(next.is_null(), "device feature chain must terminate");
+    }
+
+    #[test]
+    fn present_wait_requires_both_queried_features() {
+        let id = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
+        let wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
+        assert!(enabled_present_wait_features(&id, &wait).is_none());
+    }
+
 
     #[test]
     fn portable_indirect_runs_respect_native_limits_and_exact_state() {
