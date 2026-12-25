@@ -19,7 +19,7 @@ const MAX_POINTER: u64 = 128;
 const MAX_CONTENT: u64 = 16 * 1024 * 1024 * 1024;
 pub(super) const MAX_ARCHIVE: u64 = MAX_CONTENT + 256 * 1024 * 1024;
 
-fn link(meta: &Metadata) -> bool {
+pub(in crate::core::minecraft) fn link(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -30,7 +30,7 @@ fn link(meta: &Metadata) -> bool {
     meta.is_symlink()
 }
 
-pub(super) fn directories(path: &Path) -> Result<()> {
+pub(in crate::core::minecraft) fn directories(path: &Path) -> Result<()> {
     if !path.is_absolute() {
         return Err(Failure::UnsafePath);
     }
@@ -54,7 +54,7 @@ pub(super) fn check_folder(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_file(path: &Path) -> Result<()> {
+pub(in crate::core::minecraft) fn check_file(path: &Path) -> Result<()> {
     let m = fs::symlink_metadata(path)?;
     if !m.is_file() || link(&m) {
         return Err(Failure::UnsafePath);
@@ -67,7 +67,7 @@ pub(super) fn check_file(path: &Path) -> Result<()> {
     unsafe_code,
     reason = "Check the opened file's link count using a borrowed, live Windows handle"
 )]
-fn one_link(file: &File) -> Result<bool> {
+pub(in crate::core::minecraft) fn one_link(file: &File) -> Result<bool> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::{
         Foundation::HANDLE,
@@ -81,12 +81,12 @@ fn one_link(file: &File) -> Result<bool> {
 }
 
 #[cfg(unix)]
-fn one_link(file: &File) -> Result<bool> {
+pub(in crate::core::minecraft) fn one_link(file: &File) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
     Ok(file.metadata()?.nlink() == 1)
 }
 
-pub(super) fn regular_file(path: &Path) -> Result<File> {
+pub(in crate::core::minecraft) fn regular_file(path: &Path) -> Result<File> {
     check_file(path)?;
     let mut options = OpenOptions::new();
     options.read(true);
@@ -104,7 +104,7 @@ pub(super) fn regular_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-pub(super) fn safe_path(name: &str) -> Result<()> {
+pub(in crate::core::minecraft) fn safe_path(name: &str) -> Result<()> {
     if name.len() > 1024 || name.split('/').count() > 48 {
         return Err(Failure::Limit);
     }
@@ -188,7 +188,7 @@ pub(super) fn inventory(world: &Path) -> Result<Inventory> {
 
 /// A valid SHA verifies transit, not world structure. Reject corrupt metadata
 /// both before publication and before offering an import to the user.
-pub(super) fn validate_level(file: impl Read) -> Result<()> {
+pub(in crate::core::minecraft) fn validate_level(file: impl Read) -> Result<()> {
     let mut data = Vec::new();
     file.take(MAX_LEVEL + 1).read_to_end(&mut data)?;
     if !(9..=MAX_LEVEL).contains(&(data.len() as u64)) {
@@ -202,7 +202,7 @@ pub(super) fn validate_level(file: impl Read) -> Result<()> {
         .map_err(|_| Failure::InvalidWorld)
 }
 
-pub(super) fn manifest_path(file: impl Read) -> Result<String> {
+pub(in crate::core::minecraft) fn manifest_path(file: impl Read) -> Result<String> {
     let mut pointer = Vec::new();
     file.take(MAX_POINTER + 1).read_to_end(&mut pointer)?;
     if pointer.len() as u64 > MAX_POINTER {
@@ -220,7 +220,7 @@ pub(super) fn manifest_path(file: impl Read) -> Result<String> {
     Ok(format!("db/{name}"))
 }
 
-pub(super) fn game_closed() -> Result<()> {
+pub(in crate::core::minecraft) fn game_closed() -> Result<()> {
     #[cfg(windows)]
     for process in [
         "Minecraft.Windows.exe",

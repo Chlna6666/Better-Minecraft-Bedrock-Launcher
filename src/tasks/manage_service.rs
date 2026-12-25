@@ -72,8 +72,8 @@ pub async fn load_mods(instance: std::sync::Arc<Path>) -> Result<Vec<ManagedModI
     scans::run("读取 Mod", move || scan_mods(&instance)).await
 }
 
-pub async fn load_capes(root: GameDataRoot, lang: String) -> Result<Vec<CapePackInfo>, String> {
-    scans::run("读取披风包", move || Ok(list_packs(&root, &lang))).await
+pub async fn load_capes(root: GameDataRoot, lang: String, user: Option<SharedString>) -> Result<Vec<CapePackInfo>, String> {
+    scans::run("读取披风包", move || Ok(list_packs(&root, &lang, user.as_deref()))).await
 }
 
 pub async fn import_cape(options: GamePathOptions, path: PathBuf) -> Result<PathBuf, String> {
@@ -89,13 +89,14 @@ pub async fn load_packs(
     kind: PackKind,
     locale_code: String,
     root: GameDataRoot,
+    user: Option<SharedString>,
 ) -> Result<Vec<McPackInfo>, String> {
     scans::run("读取资源包", move || {
         let kind = match kind {
             PackKind::Resource => "resource_packs",
             PackKind::Behavior => "behavior_packs",
         };
-        crate::core::minecraft::resource_packs::read_packs_standard(kind, &locale_code, &root)
+        crate::core::minecraft::resource_packs::read_packs_standard(kind, &locale_code, &root, user.as_deref())
             .map_err(|error| format!("读取资源包失败: {error:?}"))
     })
     .await
@@ -104,9 +105,10 @@ pub async fn load_packs(
 pub async fn load_skin_packs(
     locale_code: String,
     root: GameDataRoot,
+    user: Option<SharedString>,
 ) -> Result<Vec<McSkinPackInfo>, String> {
     scans::run("读取皮肤包", move || {
-        crate::core::minecraft::skin_packs::read_skin_packs_standard(&locale_code, &root)
+        crate::core::minecraft::skin_packs::read_skin_packs_standard(&locale_code, &root, user.as_deref())
             .map_err(|error| format!("读取皮肤包失败: {error:?}"))
     })
     .await

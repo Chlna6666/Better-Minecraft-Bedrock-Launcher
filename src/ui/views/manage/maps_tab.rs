@@ -211,17 +211,20 @@ fn render_map_card(
     let edit_view = cx.entity().downgrade();
     let edit_key = map_id.clone();
     let workbench_label = t!("Dock.workspace");
+    let mut choices = vec![
+        DropdownOption::from(t!("LauncherSettings.logs.open")),
+        DropdownOption::from(t!("MapViewer.menu.create_full_backup")),
+        DropdownOption::from(t!("MapViewer.export")),
+    ];
+    let can_transfer = transfer::can_transfer_asset(cx.global::<ManagePageState>(), asset, cx);
+    if can_transfer { choices.push(DropdownOption::from(t!("AccountTransfer.menu"))); }
     let more = Dropdown::with_trigger(
         (ElementId::from("manage-map-more"), map_id.clone()),
         c,
         px(32.),
         px(32.),
         t!("Library.more"),
-        vec![
-            DropdownOption::from(t!("LauncherSettings.logs.open")),
-            DropdownOption::from(t!("MapViewer.menu.create_full_backup")),
-            DropdownOption::from(t!("MapViewer.export")),
-        ],
+        choices,
         usize::MAX,
         true,
         |colors, _, _, _, _, _| {
@@ -244,6 +247,7 @@ fn render_map_card(
                 0 => this.open_asset_folder(asset.open_path, cx),
                 1 => this.backup_map_asset(asset, cx),
                 2 => this.export_map_asset(asset, window, cx),
+                3 if can_transfer => this.request_transfer(Some(menu_key.clone()), cx),
                 _ => {}
             });
         },

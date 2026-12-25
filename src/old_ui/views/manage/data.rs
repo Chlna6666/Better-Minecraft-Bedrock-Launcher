@@ -160,18 +160,18 @@ pub(super) async fn scan_assets(
                 ManagePackSubtype::Resource => PackKind::Resource,
                 ManagePackSubtype::Behavior => PackKind::Behavior,
             };
-            Ok(manage_service::load_packs(kind, locale.to_owned(), root)
+            Ok(manage_service::load_packs(kind, locale.to_owned(), root, None)
                 .await?
                 .into_iter()
                 .map(|pack| asset_from_pack(pack, subtype))
                 .collect())
         }
-        ManageTab::SkinPack => Ok(manage_service::load_skin_packs(locale.to_owned(), root)
+        ManageTab::SkinPack => Ok(manage_service::load_skin_packs(locale.to_owned(), root, None)
             .await?
             .into_iter()
             .map(asset_from_skin_pack)
             .collect()),
-        ManageTab::Cape => Ok(manage_service::load_capes(root, locale.to_owned())
+        ManageTab::Cape => Ok(manage_service::load_capes(root, locale.to_owned(), None)
             .await?
             .into_iter()
             .map(asset_from_cape)
@@ -219,6 +219,7 @@ pub(super) fn start_delete_assets_task(
                     user_id: selected_gdk_user.map(ToString::to_string),
                     delete_type: delete_type.to_string(),
                     name: folder_name,
+                    exact_path: None,
                 })
                 .collect::<Vec<_>>();
             delete(payloads).map(|(id, paths)| (id, Some(paths)))

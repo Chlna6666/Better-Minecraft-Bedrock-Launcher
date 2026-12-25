@@ -1,9 +1,9 @@
 //! Explicit Bedrock world snapshots; independent of GDK/Education account sync.
 //! Storage selection is explicit; no launch or shutdown callbacks.
-mod archive;
+pub(super) mod archive;
 mod http;
 pub(crate) mod profiles;
-mod repository;
+pub(super) mod repository;
 mod s3;
 pub(crate) mod simulated;
 mod webdav;

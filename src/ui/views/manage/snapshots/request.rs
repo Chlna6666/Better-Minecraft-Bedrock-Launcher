@@ -63,7 +63,7 @@ impl Kind {
     pub(in crate::ui::views::manage) fn uses_gdk_user(self) -> bool {
         matches!(
             self,
-            Self::World | Self::WorldSizes | Self::Screenshot | Self::Server
+            Self::World | Self::WorldSizes | Self::Screenshot | Self::Server | Self::ResourcePack | Self::BehaviorPack | Self::SkinPack | Self::Cape
         )
     }
 }
@@ -139,7 +139,9 @@ impl Key {
             BuildType::Gdk => {
                 if let Some(user) = user {
                     return path
-                        .starts_with(user_com_mojang_dir(&root.path, user).join(target.name()));
+                        .starts_with(user_com_mojang_dir(&root.path, user).join(target.name()))
+                        || (target.should_include_shared() && path.starts_with(
+                            user_com_mojang_dir(&root.path, "Shared").join(target.name())));
                 }
                 let users = root.path.join("Users");
                 let Ok(relative) = path.strip_prefix(users) else {
@@ -161,11 +163,7 @@ impl Key {
 
     pub(in crate::ui::views::manage) fn matches_change(&self, path: &Path) -> bool {
         match self {
-            Self::Game {
-                kind: Kind::Users,
-                root,
-                ..
-            } => Self::game(root, Kind::World, None, &SharedString::default()).contains_path(path),
+            Self::Game { kind: Kind::Users, .. } => self.contains_path(path),
             Self::Game { kind, .. } => {
                 matches!(
                     kind,
@@ -232,7 +230,7 @@ impl Key {
             Kind::Config | Kind::Mod => unreachable!("instance scoped snapshot"),
         };
         Ok(Snapshot::Assets(
-            data::scan_assets(root.clone(), tab, subtype, locale)
+            data::scan_assets(root.clone(), tab, subtype, locale, user.clone())
                 .await?
                 .into(),
         ))

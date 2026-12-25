@@ -725,7 +725,7 @@ pub(super) fn is_asset_tab(tab: ManageTab) -> bool {
 pub(super) fn is_gdk_user_scoped_tab(tab: ManageTab) -> bool {
     matches!(
         tab,
-        ManageTab::Map | ManageTab::Screenshot | ManageTab::Server
+        ManageTab::Map | ManageTab::Screenshot | ManageTab::Server | ManageTab::ResourcePack | ManageTab::SkinPack | ManageTab::Cape
     )
 }
 

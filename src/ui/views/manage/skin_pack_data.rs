@@ -75,6 +75,10 @@ pub(super) fn render_appearance_toolbar(
                 }),
             )
         })
+        .when(selecting && transfer::can_transfer_selection(state, cx), |row| {
+            row.child(button("appearance-transfer", t!("AccountTransfer.menu"))
+                .on_click(cx.listener(|this, _, _, cx| this.request_transfer(None, cx))))
+        })
         .when(selecting && !state.selected_asset_keys.is_empty(), |row| {
             row.child(
                 button("appearance-delete", t!("common.delete"))
@@ -272,7 +276,11 @@ fn appearance_card(
     if supports_skin_redirect && !is_default {
         choices.push(DropdownOption::from(t!("GameDirectories.set_default")));
     }
+    let delete_index = choices.len();
     choices.push(DropdownOption::from(t!("common.delete")));
+    let transfer_index = choices.len();
+    let can_transfer = transfer::can_transfer_asset(cx.global::<ManagePageState>(), asset, cx);
+    if can_transfer { choices.push(DropdownOption::from(t!("AccountTransfer.menu"))); }
     let more = Dropdown::with_trigger(
         (ElementId::from("manage-appearance-more"), id.clone()),
         c,
@@ -307,10 +315,12 @@ fn appearance_card(
                 1 if supports_skin_redirect && !is_default => {
                     this.set_skin_pack_as_default(menu_key.clone(), cx)
                 }
-                _ => {
+                index if index == transfer_index && can_transfer => this.request_transfer(Some(menu_key.clone()), cx),
+                index if index == delete_index => {
                     this.select_asset_only(menu_key.clone(), cx);
                     this.request_delete_selected_assets(cx);
                 }
+                _ => {}
             });
         },
     )

@@ -419,7 +419,7 @@ fn scan_target_dirs(
                     "resource_packs" | "behavior_packs" | "skin_packs" | "capes"
                 ) {
                     let shared = user_com_mojang_dir(root, "Shared").join(target_dir_name);
-                    if shared.exists() {
+                    if shared.exists() && !paths.contains(&shared) {
                         paths.push(shared);
                     }
                 }

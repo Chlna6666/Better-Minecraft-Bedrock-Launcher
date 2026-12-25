@@ -143,6 +143,31 @@ pub(super) fn render_page(
         .into_any_element(),
     );
 
+    if is_gdk {
+        let state = cx.global::<ManagePageState>().clone();
+        instance.push(
+            row(
+                colors,
+                t!("GameOptions.account"),
+                None,
+                super::layout::render_gdk_dropdown(colors, &state, cx),
+            )
+            .into_any_element(),
+        );
+    }
+    let edit = view_handle.clone();
+    instance.push(
+        row(
+            colors,
+            t!("GameOptions.title"),
+            Some("options.txt".into()),
+            link_action(colors, "game-options-open", t!("GameOptions.edit"))
+                .on_click(move |_, window, cx| {
+                    let _ = edit.update(cx, |this, cx| this.open_options(window, cx));
+                }),
+        )
+        .into_any_element(),
+    );
     let mut launch = Vec::new();
     if cfg!(windows) && is_gdk {
         launch.extend(compatibility::data_rows(

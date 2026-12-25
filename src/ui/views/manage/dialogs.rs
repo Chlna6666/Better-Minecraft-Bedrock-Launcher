@@ -14,6 +14,7 @@ pub(super) enum ConfirmAction {
         pack_subtype: ManagePackSubtype,
         selected_gdk_user: Option<SharedString>,
         folder_names: Vec<String>,
+        exact_paths: Vec<PathBuf>,
     },
     DeleteScreenshot {
         entry: ManageScreenshotEntry,
@@ -137,6 +138,7 @@ impl ManagePageView {
                 pack_subtype,
                 selected_gdk_user,
                 folder_names,
+                exact_paths,
             } => {
                 let kind = snapshots::Kind::for_tab(tab, pack_subtype);
                 let snapshot_key = if tab == ManageTab::Mod {
@@ -155,6 +157,7 @@ impl ManagePageView {
                     pack_subtype,
                     selected_gdk_user.as_ref().map(SharedString::as_ref),
                     folder_names.clone(),
+                    exact_paths,
                 ) {
                     Ok((task_id, paths)) => {
                         self.confirm_dialog = None;
@@ -1469,6 +1472,10 @@ pub fn render_manage_overlay(
     cx: &App,
 ) -> Option<AnyElement> {
     let body_inset = px(if viewport.width <= px(760.) { 16. } else { 24. });
+    if let Some(editor) = &view.read(cx).options_editor {return Some(modal::layer(editor.clone(),colors.backdrop));}
+    if let Some(draft) = view.read(cx).transfer_dialog.as_ref() {
+        return Some(transfer::render(draft, colors, i18n, view.downgrade()));
+    }
     if let Some(confirm) = &view.read(cx).confirm_dialog
         && matches!(&confirm.action, ConfirmAction::RemoveLeviLamina { .. })
     {

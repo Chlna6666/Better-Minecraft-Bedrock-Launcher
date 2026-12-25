@@ -1,4 +1,5 @@
 // src-tauri/src/commands/assets.rs
+pub(crate) mod transfer;
 use crate::core::minecraft::import::{
     ImportCheckResult, PackagePreview, check_import_file, files_batch_cancellable, inspect_archive,
 };
@@ -26,6 +27,8 @@ pub struct DeleteAssetPayload {
     pub user_id: Option<String>,
     pub delete_type: String,
     pub name: String,
+    #[serde(default)]
+    pub exact_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,6 +117,23 @@ fn resolve_delete_asset_path(payload: &DeleteAssetPayload) -> Result<PathBuf, St
         allow_shared_fallback: false,
     };
 
+    if let Some(path) = &payload.exact_path {
+        if path.file_name().and_then(|name| name.to_str()) != Some(payload.name.as_str())
+            || !crate::core::minecraft::paths::scan_game_dirs(&options, dir_name)
+                .iter().any(|root| path.parent() == Some(root.as_path()))
+        {
+            return Err("Resource location changed".into());
+        }
+        if crate::core::minecraft::cloud_saves::archive::directories(path.parent().ok_or("Invalid resource location")?).is_err() {
+            return Err("Invalid resource location".into());
+        }
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && crate::core::minecraft::cloud_saves::archive::link(&meta)
+        {
+            return Err("Invalid resource location".into());
+        }
+        return Ok(path.clone());
+    }
     if payload.delete_type == "capes" {
         if let Some(path) = crate::core::minecraft::paths::game_target_dirs(
             &options,

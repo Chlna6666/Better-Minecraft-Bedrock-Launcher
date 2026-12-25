@@ -17,6 +17,11 @@ struct StudioWindow {
 }
 impl Global for StudioWindow {}
 
+pub(super) fn has_open_documents(cx: &App) -> bool {
+    cx.try_global::<StudioWindow>().and_then(|w| w.studio.upgrade())
+        .is_some_and(|studio| !studio.read(cx).worlds.is_empty())
+}
+
 #[cfg(windows)]
 fn hwnd(window: &Window) -> Option<::windows::Win32::Foundation::HWND> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};

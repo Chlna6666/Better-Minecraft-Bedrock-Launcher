@@ -94,8 +94,9 @@ impl McSkinPackInfo {
 pub(crate) fn read_skin_packs_standard(
     lang: &str,
     root: &GameDataRoot,
+    user: Option<&str>,
 ) -> Result<Vec<McSkinPackInfo>> {
-    let pack_roots = root.scan_dirs(GameTargetDir::SkinPacks, None);
+    let pack_roots = root.scan_dirs(GameTargetDir::SkinPacks, user);
     if pack_roots.is_empty() {
         return Ok(Vec::new());
     }

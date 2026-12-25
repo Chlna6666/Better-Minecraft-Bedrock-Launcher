@@ -439,6 +439,9 @@ impl ManagePageView {
         self.last_selected_instance_revision = identity;
         self.version_settings_modal = None;
         self.confirm_dialog = None;
+        if !self.transfer_dialog.as_ref().is_some_and(|draft| draft.pending) {
+            self.transfer_dialog = None;
+        }
         self.value_prompt = None;
         self.mod_type_dialog = None;
         self.hide_mod_updates();
@@ -527,11 +530,19 @@ impl ManagePageView {
             }
             kind => kind,
         };
+        let settings = state.tab == ManageTab::VersionSettings;
         self.snapshot_interests.retain(|pending, _| {
             *pending == Kind::Config
                 || Some(*pending) == kind
-                || (*pending == Kind::Users && kind.is_some_and(Kind::uses_gdk_user))
+                || (*pending == Kind::Users && (settings || kind.is_some_and(Kind::uses_gdk_user)))
         });
+        if settings {
+            if let Some(root) = self.game_root.clone().filter(|r| r.build_type == BuildType::Gdk) {
+                let locale = SharedString::from(cx.global::<I18n>().locale().code());
+                self.request_snapshot(Key::game(&root, Kind::Users, None, &locale), cx);
+            }
+            return;
+        }
         let Some(kind) = kind else { return };
         if kind == Kind::Cape
             && !state

@@ -55,10 +55,11 @@ fn game_keys_follow_the_root_and_only_use_relevant_fields() {
     let en = SharedString::from("en-US");
     let zh = SharedString::from("zh-CN");
     let resource = |root, user, locale| Key::game(root, Kind::ResourcePack, user, locale);
-    assert_eq!(
+    assert_ne!(
         resource(&root, Some(&a), &en),
         resource(&root, Some(&b), &en)
     );
+    assert_eq!(resource(&uwp, Some(&a), &en), resource(&uwp, Some(&b), &en));
     assert_ne!(
         resource(&root, Some(&a), &en),
         resource(&root, Some(&a), &zh)
@@ -79,6 +80,8 @@ fn game_keys_follow_the_root_and_only_use_relevant_fields() {
 
     let pack = Path::new("shared/Users/Shared/games/com.mojang/resource_packs/pack_a");
     assert!(resource(&root, None, &en).matches_change(pack));
+    assert!(resource(&root, Some(&a), &en).matches_change(pack));
+    assert!(!resource(&root, Some(&b), &en).matches_change(Path::new("shared/Users/A/games/com.mojang/resource_packs/private")));
     assert!(!resource(&isolated, None, &en).matches_change(pack));
     assert!(!Key::game(&root, Kind::BehaviorPack, None, &en).matches_change(pack));
     assert!(!maps(&root, Some(&a), &en).matches_change(pack));

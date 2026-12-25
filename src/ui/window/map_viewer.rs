@@ -72,3 +72,7 @@ pub(crate) mod world3d;
 pub use actions::init;
 pub use model::Init;
 pub use studio::open;
+
+pub(crate) fn has_open_editors(cx: &gpui::App) -> bool {
+    studio::has_open_documents(cx) || world3d::has_live_editor()
+}

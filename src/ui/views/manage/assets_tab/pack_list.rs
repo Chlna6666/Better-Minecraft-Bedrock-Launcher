@@ -188,16 +188,16 @@ fn pack_row(
 fn pack_menu(c: &ThemeColors, details: PackDetails, cx: &mut Context<ManagePageView>) -> Dropdown {
     let owner = cx.entity().downgrade();
     let id = SharedString::from(format!("manage-pack-actions-{}", details.asset.file_path));
+    let can_transfer = transfer::can_transfer_asset(cx.global::<ManagePageState>(), &details.asset, cx);
+    let mut choices = vec![DropdownOption::from(t!("PackDetails.details")), DropdownOption::from(t!("PackDetails.folder"))];
+    if can_transfer { choices.push(DropdownOption::from(t!("AccountTransfer.menu"))); }
     Dropdown::with_trigger(
         id,
         c,
         px(32.),
         px(32.),
         t!("Library.more"),
-        vec![
-            DropdownOption::from(t!("PackDetails.details")),
-            DropdownOption::from(t!("PackDetails.folder")),
-        ],
+        choices,
         usize::MAX,
         true,
         |c, _, _, _, _, _| {
@@ -221,6 +221,7 @@ fn pack_menu(c: &ThemeColors, details: PackDetails, cx: &mut Context<ManagePageV
                     cx.notify();
                 }
                 1 => view.open_asset_folder(details.asset.open_path.clone(), cx),
+                2 if can_transfer => view.request_transfer(Some(details.asset.key.clone()), cx),
                 _ => {}
             });
         },

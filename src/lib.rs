@@ -63,6 +63,15 @@ fn exit_parse_error(error: clap::Error) -> ! {
 
 
 pub fn run() -> anyhow::Result<()> {
+    #[cfg(all(windows, debug_assertions))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--account-transfer-ui-smoke"))
+        && std::env::args_os().len() == 2 {
+        return ui::views::manage::native_transfer_fixture(false);
+    }
+    #[cfg(all(windows, debug_assertions))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--options-ui-smoke")) && std::env::args_os().len() == 2 {
+        return ui::views::manage::native_transfer_fixture(true);
+    }
     #[cfg(all(windows,debug_assertions))]
     if std::env::args_os().nth(1).as_deref()==Some(std::ffi::OsStr::new("--statistics-ui-smoke")) && std::env::args_os().len()==2{
         return ui::views::manage::native_statistics_fixture();

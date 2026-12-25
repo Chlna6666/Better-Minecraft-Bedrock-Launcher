@@ -85,10 +85,11 @@ pub(crate) fn read_packs_standard(
     kind: &str, // "resource_packs" or "behavior_packs"
     lang: &str,
     root: &GameDataRoot,
+    user: Option<&str>,
 ) -> Result<Vec<McPackInfo>> {
     let start = Instant::now();
 
-    let pack_roots = root.scan_dirs(pack_target_dir(kind)?, None);
+    let pack_roots = root.scan_dirs(pack_target_dir(kind)?, user);
 
     if pack_roots.is_empty() {
         return Ok(Vec::new());
@@ -376,7 +377,7 @@ fn expand_roots_to_folders(
 // ==================================================================================
 
 /// 去除 JSONC (JSON with Comments) 中的注释
-fn strip_json_comments(input: &str) -> String {
+pub(super) fn strip_json_comments(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
 

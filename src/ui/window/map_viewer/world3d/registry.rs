@@ -53,3 +53,7 @@ pub(super) fn editor_for(key: &World3dWorldKey) -> Option<World3dRegistryEntry> 
 pub(super) fn is_editor_open(key: &World3dWorldKey) -> bool {
     editor_for(key).is_some_and(|entry| entry.editor.upgrade().is_some())
 }
+
+pub(super) fn has_live_editor() -> bool {
+    WORLD3D_EDITORS.with(|editors| editors.borrow().values().any(|entry| entry.editor.upgrade().is_some()))
+}

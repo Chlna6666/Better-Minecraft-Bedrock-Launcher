@@ -49,6 +49,10 @@ pub(crate) mod level_dat_editor;
 mod level_dat_schema;
 mod lifecycle;
 mod maps_tab;
+mod transfer;
+mod options_editor;
+#[cfg(all(windows, debug_assertions))]
+pub(crate) use transfer::native_transfer_fixture;
 mod mod_tab;
 mod mod_updates;
 mod screenshots_tab;

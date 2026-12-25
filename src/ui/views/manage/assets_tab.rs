@@ -168,6 +168,8 @@ impl ManagePageView {
             return;
         };
         let folder_names = selected_asset_folder_names(state);
+        let exact_paths: Vec<_> = state.assets.iter().filter(|asset| state.selected_asset_keys.contains(&asset.key))
+            .map(|asset| std::path::PathBuf::from(asset.file_path.as_ref())).collect();
         if folder_names.is_empty() {
             return;
         }
@@ -186,6 +188,7 @@ impl ManagePageView {
                 pack_subtype: state.pack_subtype,
                 selected_gdk_user: state.selected_gdk_user.clone(),
                 folder_names,
+                exact_paths,
             },
         });
         cx.notify();

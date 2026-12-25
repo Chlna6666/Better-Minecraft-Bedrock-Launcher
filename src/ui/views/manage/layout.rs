@@ -455,6 +455,10 @@ pub(super) fn render_active_toolbar_actions(
                 if state.tab == ManageTab::Map { "manage-select-maps" } else { "manage-select-packs" },
                 cx,
             ))
+            .when(state.asset_selection_mode && transfer::can_transfer_selection(state, cx), |row| {
+                row.child(button("manage-transfer-assets", t!("AccountTransfer.menu"))
+                    .on_click(cx.listener(|this, _, _, cx| this.request_transfer(None, cx))))
+            })
             .child(if state.asset_selection_mode {
                 flat_action(c, "manage-delete-selected-assets", false)
                     .h(px(36.)).px(px(12.))

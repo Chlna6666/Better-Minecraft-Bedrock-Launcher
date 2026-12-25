@@ -156,6 +156,7 @@ pub(super) async fn scan_assets(
     tab: ManageTab,
     subtype: ManagePackSubtype,
     locale: &str,
+    user: Option<SharedString>,
 ) -> Result<Vec<ManageAssetEntry>, String> {
     match tab {
         ManageTab::ResourcePack => {
@@ -163,18 +164,18 @@ pub(super) async fn scan_assets(
                 ManagePackSubtype::Resource => PackKind::Resource,
                 ManagePackSubtype::Behavior => PackKind::Behavior,
             };
-            Ok(manage_service::load_packs(kind, locale.to_owned(), root)
+            Ok(manage_service::load_packs(kind, locale.to_owned(), root, user)
                 .await?
                 .into_iter()
                 .map(|pack| asset_from_pack(pack, subtype))
                 .collect())
         }
-        ManageTab::SkinPack => Ok(manage_service::load_skin_packs(locale.to_owned(), root)
+        ManageTab::SkinPack => Ok(manage_service::load_skin_packs(locale.to_owned(), root, user)
             .await?
             .into_iter()
             .map(asset_from_skin_pack)
             .collect()),
-        ManageTab::Cape => Ok(manage_service::load_capes(root, locale.to_owned())
+        ManageTab::Cape => Ok(manage_service::load_capes(root, locale.to_owned(), user)
             .await?
             .into_iter()
             .map(asset_from_cape)
@@ -191,6 +192,7 @@ pub(super) fn start_delete_assets_task(
     pack_subtype: ManagePackSubtype,
     selected_gdk_user: Option<&str>,
     folder_names: Vec<String>,
+    exact_paths: Vec<PathBuf>,
 ) -> Result<(String, Option<tokio::sync::oneshot::Receiver<Vec<PathBuf>>>), String> {
     match tab {
         ManageTab::Mod => {
@@ -212,9 +214,11 @@ pub(super) fn start_delete_assets_task(
                 ManageTab::Overview | ManageTab::Statistics | ManageTab::Screenshot | ManageTab::Server | ManageTab::VersionSettings => unreachable!(),
             };
 
+            if folder_names.len() != exact_paths.len() { return Err("Resource selection changed".into()); }
             let payloads = folder_names
                 .into_iter()
-                .map(|folder_name| DeleteAssetPayload {
+                .zip(exact_paths)
+                .map(|(folder_name, exact_path)| DeleteAssetPayload {
                     build_type,
                     edition,
                     version_name: version.folder.to_string(),
@@ -222,6 +226,7 @@ pub(super) fn start_delete_assets_task(
                     user_id: selected_gdk_user.map(ToString::to_string),
                     delete_type: delete_type.to_string(),
                     name: folder_name,
+                    exact_path: Some(exact_path),
                 })
                 .collect::<Vec<_>>();
             delete(payloads).map(|(id, paths)| (id, Some(paths)))
@@ -726,7 +731,7 @@ fn asset_from_pack(pack: McPackInfo, pack_subtype: ManagePackSubtype) -> ManageA
         .map(SharedString::from);
 
     ManageAssetEntry {
-        key: SharedString::from(format!("pack:{}", pack.folder_name)),
+        key: SharedString::from(format!("pack:{}", pack.folder_path)),
         folder_name: SharedString::from(pack.folder_name.clone()),
         display_name: SharedString::from(display_name),
         detail,
@@ -783,7 +788,7 @@ fn asset_from_skin_pack(pack: McSkinPackInfo) -> ManageAssetEntry {
         .find(|skin| skin.full_texture_path().is_some())
         .map(|skin| SharedString::from(skin.model_label.clone()));
     ManageAssetEntry {
-        key: SharedString::from(format!("skin:{}", pack.folder_name)),
+        key: SharedString::from(format!("skin:{}", pack.folder_path)),
         folder_name: SharedString::from(pack.folder_name.clone()),
         display_name: SharedString::from(pack.display_name),
         detail,
@@ -844,7 +849,7 @@ pub(super) async fn scan_worlds(
         .collect())
 }
 
-fn asset_from_world(world: WorldSummary) -> ManageAssetEntry {
+pub(super) fn asset_from_world(world: WorldSummary) -> ManageAssetEntry {
     let display_name = world
         .level_name
         .clone()

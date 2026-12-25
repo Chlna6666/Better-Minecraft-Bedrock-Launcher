@@ -16,6 +16,7 @@ pub mod map;
 pub(crate) mod mod_loaders;
 #[cfg(target_os = "windows")]
 pub mod mouse_lock;
+pub(crate) mod options;
 pub mod paths;
 pub(crate) mod player_directory;
 pub mod remote_versions;

@@ -146,6 +146,12 @@ impl<Name> AccountIndex<Name> {
         }
     }
 
+    pub(crate) fn known_accounts(&self) -> impl Iterator<Item = (u64, &Name)> {
+        self.names.iter().filter_map(|(&xuid, name)| {
+            (self.by_folder.get(&folder_id(xuid)) == Some(&Some(xuid))).then_some((xuid, name))
+        })
+    }
+
     pub(crate) fn name(&self, xuid: u64) -> Option<&Name> {
         self.names.get(&xuid)
     }

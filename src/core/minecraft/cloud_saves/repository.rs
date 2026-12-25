@@ -406,7 +406,7 @@ fn restore_with(scope: &Scope, store: &Store<'_>, entry: &Snapshot, dir: &Path) 
     unsafe_code,
     reason = "Publish a verified directory with Windows no-replace rename"
 )]
-fn move_directory(source: &Path, dest: &Path) -> Result<()> {
+pub(in crate::core::minecraft) fn move_directory(source: &Path, dest: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{
         Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW},
@@ -424,14 +424,14 @@ fn move_directory(source: &Path, dest: &Path) -> Result<()> {
         .map_err(|_| Failure::Storage)
 }
 #[cfg(target_os = "linux")]
-fn move_directory(source: &Path, dest: &Path) -> Result<()> {
+pub(in crate::core::minecraft) fn move_directory(source: &Path, dest: &Path) -> Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     renameat_with(CWD, source, CWD, dest, RenameFlags::NOREPLACE)
         .map_err(|err| Failure::from(std::io::Error::from_raw_os_error(err.raw_os_error())))
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn move_directory(_source: &Path, _dest: &Path) -> Result<()> {
+pub(in crate::core::minecraft) fn move_directory(_source: &Path, _dest: &Path) -> Result<()> {
     Err(Failure::Storage)
 }
 

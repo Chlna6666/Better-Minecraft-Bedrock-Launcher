@@ -709,9 +709,9 @@ pub fn read_pack(path: &Path, lang: &str) -> Result<CapePackInfo, String> {
     read_pack_at(path, &mut archive, lang, &prefix)
 }
 
-pub(crate) fn list_packs(root: &GameDataRoot, lang: &str) -> Vec<CapePackInfo> {
+pub(crate) fn list_packs(root: &GameDataRoot, lang: &str, user: Option<&str>) -> Vec<CapePackInfo> {
     let mut packs = Vec::new();
-    for root in root.scan_dirs(GameTargetDir::Capes, None) {
+    for root in root.scan_dirs(GameTargetDir::Capes, user) {
         let Ok(entries) = fs::read_dir(root) else {
             continue;
         };
