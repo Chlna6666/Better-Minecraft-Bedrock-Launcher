@@ -3738,8 +3738,28 @@ mod tests {
             "latest readiness state wins"
         );
         assert!(report.failed, "a GPU error must not disappear");
-        assert_eq!(report.ready_enqueued_at, Some(ready_at));
+        assert_eq!(report.ready_enqueued_at, None, "a failure invalidates the previous credit");
         assert!(mailbox.take().is_none());
+    }
+
+    #[test]
+    fn gpu_report_mailbox_preserves_a_new_credit_after_a_stale_one() {
+        use gpui::platform::render_owner::RenderOwnerFrame;
+        let mut mailbox = super::GpuReportMailbox::default();
+        let ready_at = std::time::Instant::now();
+        let next_ready_at = ready_at + Duration::from_millis(1);
+        let credit = |at| RenderOwnerFrame {
+            submitted: false,
+            pending: false,
+            waiting_for_frame_ready: false,
+            failed: false,
+            ready_enqueued_at: Some(at),
+            completed_animations: smallvec::SmallVec::new(),
+        };
+        assert!(mailbox.push(credit(ready_at)));
+        assert!(!mailbox.push(credit(next_ready_at)));
+        let report = mailbox.take().expect("coalesced credit");
+        assert_eq!(report.ready_enqueued_at, Some(next_ready_at));
     }
 
     #[test]
