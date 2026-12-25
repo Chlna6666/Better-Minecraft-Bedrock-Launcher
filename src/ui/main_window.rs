@@ -932,17 +932,6 @@ impl MainWindowView {
             root = root.child(game_diagnostics);
         }
 
-        #[cfg(target_os = "linux")]
-        if let Decorations::Client { tiling } = window.window_decorations() {
-            if tiling.is_tiled() {
-                window.set_client_inset(px(0.));
-            } else {
-                window.set_client_inset(px(6.));
-                root = root
-                    .rounded(px(crate::ui::theme::tokens::radius::MD))
-                    .overflow_hidden();
-            }
-        }
         (root, auth_blocked)
     }
 

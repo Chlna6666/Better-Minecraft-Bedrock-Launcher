@@ -404,6 +404,13 @@ fn stage(
         .into_any_element()
 }
 
+#[cfg(target_os = "linux")]
+fn uses_rounded_client_frame(decorations: Decorations, maximized: bool, fullscreen: bool) -> bool {
+    matches!(decorations, Decorations::Client { tiling } if !tiling.is_tiled())
+        && !maximized
+        && !fullscreen
+}
+
 impl Render for Host {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let desired = cx.global::<Session>().choice.is_old();
@@ -418,6 +425,18 @@ impl Render for Host {
         self.invitation_visible = ask;
         let colors = cx.global::<ThemeState>().colors(window.animation_time());
         let base = div().relative().size_full().overflow_hidden().bg(colors.bg);
+        // Clip the surface that actually paints the window backdrop, including both
+        // switch stages and the invitation. Rounding a child leaves square pixels behind it.
+        #[cfg(target_os = "linux")]
+        let base = {
+            let rounded = uses_rounded_client_frame(
+                window.window_decorations(),
+                window.is_maximized(),
+                window.is_fullscreen(),
+            );
+            window.set_client_inset(if rounded { px(6.) } else { px(0.) });
+            base.when(rounded, |base| base.rounded(px(super::theme::tokens::radius::MD)))
+        };
         let page = if self.revealing
             && let Some(previous) = self.other.clone()
         {
@@ -593,6 +612,18 @@ impl RenderOnce for Selector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[::core::prelude::v1::test]
+    fn only_floating_client_decorated_windows_round_the_host() {
+        let floating = Decorations::Client { tiling: Tiling::default() };
+        assert!(uses_rounded_client_frame(floating, false, false));
+        assert!(!uses_rounded_client_frame(floating, true, false));
+        assert!(!uses_rounded_client_frame(floating, false, true));
+        assert!(!uses_rounded_client_frame(Decorations::Server, false, false));
+        let tiled = Decorations::Client { tiling: Tiling { left: true, ..Tiling::default() } };
+        assert!(!uses_rounded_client_frame(tiled, false, false));
+    }
 
     #[::core::prelude::v1::test]
     fn invitation_and_choices_are_not_implicit_consent() {
