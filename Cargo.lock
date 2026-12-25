@@ -4424,6 +4424,7 @@ dependencies = [
  "itertools 0.14.0",
  "jpeg-decoder",
  "libc",
+ "libloading",
  "libmimalloc-sys",
  "libwebp-sys2 0.2.0",
  "linked-hash-map",

@@ -80,6 +80,8 @@ cargo check -p gfx-webgl
 cargo check -p gpui --no-default-features --features nova-gfx-dx12
 ```
 
+Linux 的 COLRv1 彩色字体使用可选的系统 Cairo（1.18 或更高、启用 FreeType 彩色字形支持）和 FreeType 运行库。仅在遇到实际 COLRv1 字形时动态加载 `libcairo.so.2`、`libfreetype.so.6`，不增加强制链接依赖或开发头文件要求；运行库不可用时仍使用原有 Swash 字形渲染路径。传统 COLRv0、位图 Emoji 和普通字体继续使用 Swash。
+
 后端实现状态：`gfx-webgl` 为 stub；`gfx-metal` 的离屏渲染尚未实现；DX11/DX12/Vulkan/OpenGL
 为当前主要维护后端。
 

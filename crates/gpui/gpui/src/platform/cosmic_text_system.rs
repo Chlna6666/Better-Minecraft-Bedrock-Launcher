@@ -44,6 +44,9 @@ use windows::Win32::{
     },
 };
 
+#[cfg(target_os = "linux")]
+mod colrv1;
+
 #[doc(hidden)]
 pub struct CosmicTextSystem {
     state: RwLock<CosmicTextSystemState>,
@@ -252,9 +255,16 @@ impl Rasterizer {
 // (MIT OR Apache-2.0). Font lookup is already resolved by the registry.
 fn render_glyph(
     context: &mut ScaleContext,
-    font: &CosmicTextFont,
+    font: &Arc<CosmicTextFont>,
     key: CacheKey,
 ) -> Option<SwashImage> {
+    #[cfg(target_os = "linux")]
+    if colrv1::has_paint(font, key.glyph_id)
+        && let Some(image) = colrv1::render(font, key)
+    {
+        return Some(image);
+    }
+
     let face = font.as_swash();
     let weight_tag = swash::Tag::from_be_bytes(*b"wght");
     let mut builder = context
@@ -366,6 +376,8 @@ struct LoadedFont {
     weight: Weight,
     cache_key_flags: CacheKeyFlags,
     is_known_emoji_font: bool,
+    #[cfg(target_os = "linux")]
+    has_colrv1: bool,
     user_fallback_chain: Arc<[(FontId, SharedString)]>,
     automatic_system_fallback_pending: bool,
 }
@@ -1179,6 +1191,8 @@ impl CosmicTextSystemState {
             let font_id = FontId(self.loaded_fonts.len());
             loaded_font_ids.push(font_id);
             self.loaded_fonts.push(LoadedFont {
+                #[cfg(target_os = "linux")]
+                has_colrv1: colrv1::has_colrv1(&font),
                 font,
                 source_features: features.clone(),
                 features: features.try_into()?,
@@ -1294,6 +1308,8 @@ impl CosmicTextSystemState {
             .context("Could not load font")?;
         let font_id = FontId(self.loaded_fonts.len());
         self.loaded_fonts.push(LoadedFont {
+            #[cfg(target_os = "linux")]
+            has_colrv1: colrv1::has_colrv1(&font),
             font,
             source_features: features.clone(),
             features: features.try_into()?,
@@ -1377,6 +1393,8 @@ impl CosmicTextSystemState {
 
             let font_id = FontId(self.loaded_fonts.len());
             self.loaded_fonts.push(LoadedFont {
+                #[cfg(target_os = "linux")]
+                has_colrv1: colrv1::has_colrv1(&font),
                 font,
                 source_features: FontFeatures::default(),
                 features: CosmicFontFeatures::new(),
@@ -1566,11 +1584,16 @@ impl CosmicTextSystemState {
             }
             let is_emoji = loaded_font.is_known_emoji_font;
 
-            // HACK: Prevent crash caused by variation selectors.
+            // HACK: Prevent crash caused by variation selectors in known emoji faces.
             if glyph.glyph_id == 3 && is_emoji {
                 continue;
             }
             let cluster_text = text.get(glyph.start..glyph.end).unwrap_or_default();
+            #[cfg(target_os = "linux")]
+            let is_emoji = is_emoji
+                || (loaded_font.has_colrv1
+                    && text_cluster_properties(cluster_text).contains_emoji
+                    && colrv1::has_paint(&loaded_font.font, glyph.glyph_id));
             let uses_stable_vertical_raster_frame =
                 text_uses_stable_vertical_raster_frame(cluster_text);
             if trace_script_text

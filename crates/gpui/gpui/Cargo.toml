@@ -618,6 +618,9 @@ version = "0.2.2"
 features = ["test-support"]
 package = "gpui_util"
 
+[target.'cfg(target_os = "linux")'.dependencies.libloading]
+version = "0.8.9"
+
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.bytemuck]
 version = "1"
 optional = true
