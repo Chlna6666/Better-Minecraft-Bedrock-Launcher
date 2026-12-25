@@ -95,8 +95,8 @@ struct InputMetrics {
     gap: f32,
     padding_x: f32,
     clear_slot: f32,
-    clear_button: f32,
-    clear_text_size: f32,
+    clear_disc: f32,
+    clear_icon: f32,
     text_size: f32,
 }
 
@@ -122,9 +122,9 @@ impl InputSize {
                 radius: 9.0,
                 gap: 2.0,
                 padding_x: 11.0,
-                clear_slot: 14.0,
-                clear_button: 14.0,
-                clear_text_size: 11.5,
+                clear_slot: 24.0,
+                clear_disc: 15.0,
+                clear_icon: 10.0,
                 text_size: 13.0,
             },
             Self::Medium => InputMetrics {
@@ -132,9 +132,9 @@ impl InputSize {
                 radius: 10.0,
                 gap: 3.0,
                 padding_x: 11.0,
-                clear_slot: 16.0,
-                clear_button: 14.0,
-                clear_text_size: 12.5,
+                clear_slot: 28.0,
+                clear_disc: 17.0,
+                clear_icon: 11.0,
                 text_size: 14.0,
             },
         }
@@ -1354,24 +1354,18 @@ impl RenderOnce for Input {
         let metrics = self.size.metrics();
         let theme = cx.global::<ThemeState>();
         let theme_colors = theme.colors(window.animation_time());
-        let dark_mode = theme_colors.bg.l < 0.5;
         let shell_background = theme_colors.canvas_field;
         let shell_border = theme_colors.border;
         let focus_border = Hsla {
             a: 0.45,
             ..theme_colors.accent
         };
-        let clear_button_text = if dark_mode {
-            hsla(0.0, 0.0, 1.0, 0.64)
-        } else {
-            hsla(215.0, 0.18, 0.26, 0.68)
+        let clear_disc = Hsla {
+            a: 0.88,
+            ..theme_colors.text_muted
         };
-        let clear_button_background = gpui::transparent_black();
-        let clear_button_hover_background = if dark_mode {
-            hsla(0.0, 0.0, 1.0, 0.08)
-        } else {
-            hsla(214.0, 0.40, 0.90, 0.70)
-        };
+        let clear_ink = shell_background;
+        let clear_hover = theme_colors.surface_hover;
         let show_shell = self.appearance || self.bordered || (self.focus_bordered && is_focused);
         let state = self.state.clone();
         let neutral_focus = (self.neutral_shell
@@ -1390,14 +1384,11 @@ impl RenderOnce for Input {
             .text_size(px(metrics.text_size))
             .overflow_hidden();
 
-        if self.cleanable {
-            input = input.relative();
-        }
-
         if self.neutral_shell {
             input = input
                 .h(px(38.))
                 .px(px(11.))
+                .pr(px(if self.cleanable { 4. } else { 11. }))
                 .rounded(px(10.))
                 .text_size(px(13.))
                 .bg(theme_colors.canvas_field)
@@ -1410,9 +1401,7 @@ impl RenderOnce for Input {
                 .size
                 .height
                 .get_or_insert(px(metrics.height).into());
-            let right_padding = metrics.padding_x + if self.cleanable && has_value {
-                metrics.clear_slot
-            } else { 0.0 };
+            let right_padding = if self.cleanable { 4. } else { metrics.padding_x };
             input = input
                 .min_h(px(metrics.height))
                 .px(px(metrics.padding_x))
@@ -1449,43 +1438,50 @@ impl RenderOnce for Input {
 
         input = input.child(div().flex_1().min_w(px(0.0)).h_full().child(self.state));
 
+        // The clear affordance is an ordinary, fixed trailing layout slot, not
+        // an overlay over the text/IME hitbox. Keeping the slot also when empty
+        // prevents the cursor and available text width from jumping during input.
         if self.cleanable {
-            let clear_button = div()
-                .w(px(metrics.clear_button))
-                .h(px(metrics.clear_button))
+            let slot = div()
+                .flex_none()
+                .size(px(metrics.clear_slot))
                 .rounded_full()
                 .flex()
                 .items_center()
-                .justify_center()
-                .text_size(px(metrics.clear_text_size))
-                .text_color(clear_button_text)
-                .bg(clear_button_background)
-                .hover(|style| style.bg(clear_button_hover_background))
-                .opacity(0.88)
-                .child("×");
-
-            if has_value {
-                input = input.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .right(px(2.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(clear_button.cursor_pointer().on_mouse_down(
-                            MouseButton::Left,
-                            move |_ev, window, cx| {
-                                state.update(cx, |input, cx| {
-                                    input.set_value("", window, cx);
-                                    cx.emit(InputEvent::Change);
-                                });
-                            },
-                        )),
-                );
-            }
+                .justify_center();
+            input = if has_value {
+                input.child(
+                    slot.cursor_pointer()
+                        .hover(|style| style.bg(clear_hover))
+                        .child(
+                            div()
+                                .size(px(metrics.clear_disc))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(clear_disc)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(crate::ui::components::icon::themed_icon(
+                                    lucide_gpui::icon!(x),
+                                    metrics.clear_icon,
+                                    clear_ink,
+                                )),
+                        )
+                        .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+                            state.update(cx, |input, cx| {
+                                input.set_value("", window, cx);
+                                input.focus_handle.focus(window, cx);
+                                cx.emit(InputEvent::Change);
+                            });
+                            cx.stop_propagation();
+                        }),
+                )
+            } else {
+                input.child(slot)
+            };
         }
+
 
         input
     }

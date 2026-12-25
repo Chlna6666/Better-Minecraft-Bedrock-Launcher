@@ -19,6 +19,7 @@ pub(crate) struct Scrollbar {
     on_scroll: Option<ScrollCallback>,
     compact: bool,
     transient: bool,
+    thumb_only: bool,
 }
 
 enum ScrollTarget {
@@ -131,6 +132,7 @@ impl Scrollbar {
             on_scroll: None,
             compact: false,
             transient: false,
+            thumb_only: false,
         }
     }
 
@@ -142,7 +144,15 @@ impl Scrollbar {
             on_scroll: None,
             compact: false,
             transient: false,
+            thumb_only: false,
         }
+    }
+
+    /// Hide the decorative track while retaining the full proportional thumb
+    /// and click/drag/wheel hit area in the reserved gutter.
+    pub(crate) fn thumb_only(mut self) -> Self {
+        self.thumb_only = true;
+        self
     }
 
     pub(crate) fn compact(mut self) -> Self {
@@ -252,6 +262,8 @@ impl Scrollbar {
             thumb.origin.x += px(1.);
             thumb.size.width -= px(2.);
             color.a *= 0.65;
+        } else if self.thumb_only {
+            color.a *= 0.85;
         } else {
             let track = Bounds::new(
                 point(geometry.track.left() + px(5.), geometry.track.top()),
