@@ -92,3 +92,43 @@ fn recognizes_only_stock_bedrock_arm_identifiers() {
         "Alex"
     );
 }
+
+#[test]
+fn shared_skin_scan_skips_incomplete_packs_without_modifying_them() -> Result<()> {
+    use crate::core::minecraft::paths::{BuildType, Edition, user_com_mojang_dir};
+    let tmp = tempfile::tempdir()?;
+    let root = GameDataRoot {
+        path: tmp.path().into(),
+        build_type: BuildType::Gdk,
+        edition: Edition::Release,
+    };
+    let base = user_com_mojang_dir(tmp.path(), "Shared").join("skin_packs");
+    fs::create_dir_all(&base)?;
+    for (name, raw) in [
+        ("removed", None),
+        ("empty", Some("")),
+        ("blank", Some("\u{feff}  \r\n")),
+        ("placeholder", Some("{}")),
+        ("invalid", Some("{broken")),
+        ("not-object", Some("[]")),
+        ("valid", Some(r#"{"header":{"name":"Visible"}}"#)),
+    ] {
+        let folder = base.join(name);
+        fs::create_dir(&folder)?;
+        if let Some(raw) = raw {
+            fs::write(folder.join("manifest.json"), raw)?;
+        }
+    }
+    fs::write(base.join("valid/skins.json"), "")?;
+    for _ in 0..2 {
+        let packs = read_skin_packs_standard("en-US", &root, Some("FixturePlayer"))?;
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].display_name, "Visible");
+    }
+    assert!(fs::read_dir(base.join("removed"))?.next().is_none());
+    assert_eq!(fs::read(base.join("invalid/manifest.json"))?, b"{broken");
+    assert!(read_manifest(&base.join("absent"))?.is_none());
+    assert!(!base.join("absent").exists());
+    assert!(read_manifest(&base.join("invalid")).is_err());
+    Ok(())
+}

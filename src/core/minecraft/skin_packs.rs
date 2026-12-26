@@ -118,9 +118,9 @@ pub(crate) fn read_skin_packs_standard(
         .into_par_iter()
         .filter_map(|(folder_path, base_path)| {
             match read_skin_pack_folder(&folder_path, &base_path, lang, root) {
-                Ok(pack) => Some(pack),
+                Ok(pack) => pack,
                 Err(error) => {
-                    warn!("read skin pack failed {}: {error:?}", folder_path.display());
+                    warn!("Skipping invalid skin pack: {error:#}");
                     None
                 }
             }
@@ -136,44 +136,28 @@ pub(crate) fn read_skin_pack_folder(
     base_path: &Path,
     lang: &str,
     root: &GameDataRoot,
-) -> Result<McSkinPackInfo> {
+) -> Result<Option<McSkinPackInfo>> {
+    let Some(mut manifest_value) = read_manifest(folder_path)? else {
+        return Ok(None);
+    };
     let folder_name = folder_path
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("skin_pack")
         .to_string();
-    let manifest_path = folder_path.join("manifest.json");
     let skins_path = folder_path.join("skins.json");
-
-    let manifest_raw = read_lossy_text(&manifest_path, "皮肤包 manifest")?;
-    let skins_raw = match read_lossy_text(&skins_path, "skins.json") {
-        Ok(raw) => Some(raw),
+    let manifest_parsed = serde_json::from_value::<SkinPackManifest>(manifest_value.clone()).ok();
+    let skins_json = match read_optional_text(&skins_path).and_then(|raw| {
+        raw.filter(|text| !text.trim_start_matches('\u{feff}').trim().is_empty())
+            .map(|text| parse_skins_json(&text, &skins_path))
+            .transpose()
+    }) {
+        Ok(skins) => skins.unwrap_or_else(empty_skins_json),
         Err(error) => {
-            debug!(
-                "read skins.json failed {}, falling back to PNG scan: {error:?}",
-                skins_path.display()
-            );
-            None
+            debug!("Using PNG fallback: {error:#}");
+            empty_skins_json()
         }
     };
-
-    let clean_manifest = strip_json_comments(manifest_raw.trim_start_matches('\u{feff}'));
-    let mut manifest_value: Value = serde_json::from_str(&clean_manifest)
-        .with_context(|| format!("解析皮肤包 manifest 失败: {}", manifest_path.display()))?;
-    let manifest_parsed = serde_json::from_value::<SkinPackManifest>(manifest_value.clone()).ok();
-    let skins_json = skins_raw
-        .as_deref()
-        .and_then(|raw| match parse_skins_json(raw, &skins_path) {
-            Ok(skins_json) => Some(skins_json),
-            Err(error) => {
-                debug!(
-                    "parse skins.json failed {}, falling back to PNG scan: {error:?}",
-                    skins_path.display()
-                );
-                None
-            }
-        })
-        .unwrap_or_else(empty_skins_json);
 
     let lang_map = load_lang_map_for_pack(folder_path, lang).unwrap_or_default();
     localize_manifest_header(&mut manifest_value, &lang_map);
@@ -212,7 +196,7 @@ pub(crate) fn read_skin_pack_folder(
         .filter(|skin| skin.model_label.eq_ignore_ascii_case("Alex"))
         .count();
 
-    Ok(McSkinPackInfo {
+    Ok(Some(McSkinPackInfo {
         folder_name,
         folder_path: folder_path.to_string_lossy().to_string(),
         display_name,
@@ -228,7 +212,7 @@ pub(crate) fn read_skin_pack_folder(
         source_root: Some(base_path.to_string_lossy().to_string()),
         gdk_user: gdk_user_from_base_path(base_path),
         skins,
-    })
+    }))
 }
 
 fn skin_infos_from_json(
@@ -352,7 +336,7 @@ fn preview_info(texture: Option<&Path>, geometry: Option<&str>) -> (Option<Strin
                     model.label().into(),
                 );
             }
-            Err(error) => warn!("generate skin preview failed {}: {error:?}", path.display()),
+            Err(error) => warn!("generate skin preview failed {}: {error:#}", path.display()),
         }
     }
     (None, declared.unwrap_or_default().label().into())
@@ -405,9 +389,30 @@ fn first_existing_file(folder_path: &Path, file_names: &[&str]) -> Option<String
         .map(|path| path.to_string_lossy().to_string())
 }
 
-fn read_lossy_text(path: &Path, label: &str) -> Result<String> {
-    let bytes = fs::read(path).with_context(|| format!("读取 {label} 失败: {}", path.display()))?;
-    Ok(lossy_text(&bytes))
+/// Missing/blank manifests are normal when a pack is removed during discovery.
+pub(crate) fn read_manifest(folder: &Path) -> Result<Option<Value>> {
+    let path = folder.join("manifest.json");
+    let Some(raw) = read_optional_text(&path)? else {
+        return Ok(None);
+    };
+    let clean = strip_json_comments(raw.trim_start_matches('\u{feff}'));
+    if clean.trim().is_empty() {
+        return Ok(None);
+    }
+    let manifest: Value = serde_json::from_str(&clean)
+        .with_context(|| format!("解析皮肤包 manifest 失败: {}", path.display()))?;
+    let fields = manifest
+        .as_object()
+        .with_context(|| format!("皮肤包 manifest 根节点不是对象: {}", path.display()))?;
+    Ok((!fields.is_empty()).then_some(manifest))
+}
+
+fn read_optional_text(path: &Path) -> Result<Option<String>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(lossy_text(&bytes))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("读取失败: {}", path.display())),
+    }
 }
 
 fn lossy_text(bytes: &[u8]) -> String {

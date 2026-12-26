@@ -50,3 +50,63 @@ async fn launch_without_session_monitor_finishes_immediately() -> Result<(), Str
     assert_eq!(launch.wait().await?, None);
     launch.wait_for_session().await
 }
+
+#[test]
+fn deleted_default_skin_is_not_deployed_or_recreated_on_repeated_launch_preparation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::core::version::settings::{
+        FileRedirectionConfig, VANILLA_SKIN_PACK_REDIRECTION_SOURCE, VersionConfig,
+    };
+    use serde_json::{Value, json};
+    use std::fs;
+    let tmp = tempfile::tempdir()?;
+    let pack = tmp.path().join("skinpack (56)");
+    // A legacy config may carry only the runtime rule, not the explicit selection.
+    let mut settings: VersionConfig = serde_json::from_value(json!({"file_redirections":[
+        {"source": tmp.path().join(VANILLA_SKIN_PACK_REDIRECTION_SOURCE), "target": pack, "kind":"directory"}
+    ]}))?;
+    settings.normalize_managed_redirections();
+    settings.file_redirections.push(FileRedirectionConfig {
+        source: "unrelated".into(),
+        target: "not-yet-created".into(),
+        kind: Some("directory".into()),
+    });
+    for state in [
+        "deleted",
+        "empty-folder",
+        "blank",
+        "broken",
+        "restored",
+        "deleted-again",
+    ] {
+        let manifest = pack.join("manifest.json");
+        match state {
+            "deleted" => (),
+            "empty-folder" => fs::create_dir(&pack)?,
+            "blank" => fs::write(&manifest, " ")?,
+            "broken" => fs::write(&manifest, "{")?,
+            "restored" => fs::write(&manifest, r#"{"format_version":1}"#)?,
+            _ => {
+                fs::remove_file(manifest)?;
+                fs::remove_dir(&pack)?;
+            }
+        }
+        let rules = settings.effective_file_redirections(tmp.path());
+        let out =
+            super::write_bloader_config(tmp.path(), &settings, None, json!(rules), json!([]))?;
+        let runtime: Value = serde_json::from_slice(&fs::read(out)?)?;
+        let rules = runtime["file_redirections"].as_array().unwrap();
+        assert_eq!(rules.len(), if state == "restored" { 2 } else { 1 });
+        assert!(rules.iter().any(|rule| rule["target"] == "not-yet-created"));
+        if state.starts_with("deleted") {
+            assert!(!pack.exists());
+        }
+        settings = serde_json::from_value(runtime)?;
+        settings.normalize_managed_redirections();
+        assert_eq!(
+            settings.vanilla_skin_pack_redirect.as_deref(),
+            pack.to_str()
+        );
+    }
+    Ok(())
+}

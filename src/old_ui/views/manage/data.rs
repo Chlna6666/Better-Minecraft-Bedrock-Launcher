@@ -436,7 +436,7 @@ fn validate_skin_pack_redirect_target(asset: &ManageAssetEntry) -> Result<(), St
         )
         .to_string());
     }
-    if !target_path.join("skins.json").is_file() && !target_path.join("manifest.json").is_file() {
+    if !crate::core::minecraft::skin_packs::read_manifest(&target_path).is_ok_and(|manifest| manifest.is_some()) {
         return Err(t!("AssetManager.skin_pack_invalid").to_string());
     }
 
@@ -545,10 +545,12 @@ pub(super) fn read_asset(
     root: &GameDataRoot,
     locale: &str,
     path: &Path,
-) -> Option<ManageAssetEntry> {
+) -> anyhow::Result<Option<ManageAssetEntry>> {
     use super::snapshots::Kind;
-    let parent = path.parent()?;
-    match kind {
+    let Some(parent) = path.parent() else {
+        return Ok(None);
+    };
+    Ok(match kind {
         Kind::ResourcePack | Kind::BehaviorPack => {
             let subtype = if kind == Kind::ResourcePack {
                 ManagePackSubtype::Resource
@@ -559,9 +561,8 @@ pub(super) fn read_asset(
                 .map(|pack| asset_from_pack(pack, subtype))
         }
         Kind::SkinPack => {
-            crate::core::minecraft::skin_packs::read_skin_pack_folder(path, parent, locale, root)
+            crate::core::minecraft::skin_packs::read_skin_pack_folder(path, parent, locale, root)?
                 .map(asset_from_skin_pack)
-                .ok()
         }
         Kind::Cape => crate::core::minecraft::capes::read_pack(path, locale)
             .map(asset_from_cape)
@@ -571,7 +572,7 @@ pub(super) fn read_asset(
                 .map(asset_from_world)
         }
         _ => None,
-    }
+    })
 }
 
 fn asset_from_cape(pack: crate::core::minecraft::capes::CapePackInfo) -> ManageAssetEntry {

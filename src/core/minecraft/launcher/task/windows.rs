@@ -414,12 +414,22 @@ fn write_bloader_config(
                 .unwrap_or_default()
         ),
     );
+    // This file also stores the user's desired pack. A temporary missing
+    // target must not erase a migrated selection stored only in the old rule.
+    if let Some(selected) = &settings.vanilla_skin_pack_redirect {
+        config.insert("vanilla_skin_pack_redirect".into(), json!(selected));
+    } else {
+        config.remove("vanilla_skin_pack_redirect");
+    }
     config.insert("file_redirections".to_string(), file_redirections);
     config.insert("mods".to_string(), mods);
 
-    let config_content = serde_json::to_string_pretty(&Value::Object(config))
-        .map_err(|error| format!("写入 BLoader 配置失败: {error}"))?;
-    ensure_file_in_dir(dir, "config.json", config_content.as_bytes())
+    if config_path.exists() {
+        remove_readonly(&config_path);
+    }
+    crate::core::version::game_info::write_json_atomically(&config_path, &config)?;
+    let _ = grant_all_application_packages_access(&config_path);
+    Ok(config_path)
 }
 
 fn remove_legacy_preloader_config(dir: &Path) {

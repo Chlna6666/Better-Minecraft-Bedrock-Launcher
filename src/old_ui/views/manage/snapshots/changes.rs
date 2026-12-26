@@ -186,7 +186,17 @@ pub(super) fn parse_asset_changes<'a>(
         let parsed = match key {
             Key::Game {
                 root, kind, locale, ..
-            } => data::read_asset(*kind, root, locale, path),
+            } => match data::read_asset(*kind, root, locale, path) {
+                Ok(asset) => asset,
+                Err(error) => {
+                    tracing::warn!("Unable to refresh asset: {error:#}");
+                    // A sharing or permission error is not evidence of deletion.
+                    if error.downcast_ref::<std::io::Error>().is_some() {
+                        continue;
+                    }
+                    None
+                }
+            },
             Key::Mods(instance) => {
                 let bloader = Path::new(instance.as_ref()).join("BLoader").join("mods");
                 registrations.as_ref().and_then(|registrations| {
@@ -209,8 +219,8 @@ pub(super) fn parse_asset_changes<'a>(
             (Some(index), Some(asset)) if assets[index] != asset => assets.to_mut()[index] = asset,
             (None, Some(asset)) => assets.to_mut().push(asset),
             (Some(index), None)
-                if fs::symlink_metadata(path)
-                    .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+                if key.kind() == Kind::SkinPack
+                    || fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
                     || (key.kind() == Kind::Mod
                         && ["manifest.json", ".manifest.json", "bloader.json", ".bloader.json"]
                             .iter().all(|name| fs::symlink_metadata(path.join(name))
@@ -227,6 +237,30 @@ pub(super) fn parse_asset_changes<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_or_empty_manifest_evicts_skin_while_folder_still_exists() {
+        use crate::core::minecraft::paths::{BuildType, Edition, GameDataRoot, com_mojang_dir};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = GameDataRoot {
+            path: tmp.path().into(),
+            build_type: BuildType::Uwp,
+            edition: Edition::Release,
+        };
+        let key = Key::game(&root, Kind::SkinPack, None, &"en-US".into());
+        let pack = com_mojang_dir(tmp.path()).join("skin_packs").join("fixture");
+        let manifest = pack.join("manifest.json");
+        fs::create_dir_all(&pack).unwrap();
+        fs::write(&manifest, r#"{"header":{"name":"Fixture"}}"#).unwrap();
+        let paths = [pack.clone()];
+        let base = parse_asset_changes(&key, &paths, &[]).into_owned();
+        assert_eq!(base.len(), 1);
+        fs::remove_file(&manifest).unwrap();
+        assert!(parse_asset_changes(&key, &paths, &base).is_empty());
+        fs::write(&manifest, b"").unwrap();
+        assert!(parse_asset_changes(&key, &paths, &base).is_empty());
+        assert!(pack.is_dir());
+    }
 
     #[test]
     fn stale_delta_keeps_the_newest_entry_and_retries_from_it() {

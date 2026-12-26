@@ -158,12 +158,33 @@ impl VersionConfig {
             .iter()
             .filter(|redirection| !redirection.source.trim().is_empty())
             .filter(|redirection| !redirection.target.trim().is_empty())
+            .filter(|rule| skin_target_available(rule, package_folder))
             .map(|redirection| FileRedirectionConfig {
                 source: resolve_redirection_source(package_folder, &redirection.source),
                 target: redirection.target.clone(),
                 kind: redirection.kind.clone(),
             })
             .collect()
+    }
+}
+
+// The loader creates directories for active rules. A skin pack is an input,
+// not a destination to create after the pack was removed.
+fn skin_target_available(rule: &FileRedirectionConfig, package: &Path) -> bool {
+    if !is_vanilla_skin_pack_redirection_source(&rule.source) {
+        return true;
+    }
+    let target = package.join(rule.target.trim());
+    match crate::core::minecraft::skin_packs::read_manifest(&target) {
+        Ok(Some(_)) => true,
+        Ok(None) => {
+            info!("默认皮肤包缺失或为空，使用原版皮肤: {}", target.display());
+            false
+        }
+        Err(error) => {
+            tracing::warn!("默认皮肤包不可用，使用原版皮肤: {error:#}");
+            false
+        }
     }
 }
 
@@ -229,12 +250,18 @@ fn bmcbl_config_path(instance_directory: &Path) -> PathBuf {
 }
 
 pub(crate) fn read_json_object(path: &Path) -> Result<serde_json::Map<String, serde_json::Value>, String> {
-    if !path.exists() {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(serde_json::Map::new());
+        }
+        Err(error) => return Err(format!("无法读取配置文件 {}：{error}", path.display())),
+    };
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+    if contents.trim().is_empty() {
         return Ok(serde_json::Map::new());
     }
-    let contents = std::fs::read_to_string(path)
-        .map_err(|error| format!("无法读取配置文件 {}：{error}", path.display()))?;
-    serde_json::from_str::<serde_json::Value>(&contents)
+    serde_json::from_str::<serde_json::Value>(contents)
         .map_err(|error| format!("无法解析配置文件 {}：{error}", path.display()))?
         .as_object()
         .cloned()
@@ -328,6 +355,14 @@ fn save_version_config_to_directory(
             root.insert(key.clone(), value.clone());
         }
     }
+    // config.json is consumed by the loader even when launching the EXE directly.
+    // Keep the selection above, but do not reactivate a stale rule on settings save.
+    root.insert(
+        "file_redirections".into(),
+        serde_json::json!(config.file_redirections.iter()
+            .filter(|rule| skin_target_available(rule, instance_directory))
+            .collect::<Vec<_>>()),
+    );
     for key in BMCBL_CONFIG_KEYS {
         root.remove(key);
     }
@@ -466,19 +501,37 @@ mod tests {
 
     #[test]
     fn effective_file_redirections_resolve_relative_sources_from_package_folder() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("pack");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("manifest.json"), r#"{"format_version":1}"#).unwrap();
         let mut config = VersionConfig::default();
-        config.set_vanilla_skin_pack_redirect(Some(r"C:\packs\skin".to_string()));
+        config.set_vanilla_skin_pack_redirect(Some("pack".to_string()));
 
-        let redirections = config.effective_file_redirections(Path::new(r"C:\Games\Minecraft"));
+        let redirections = config.effective_file_redirections(directory.path());
 
         assert_eq!(redirections.len(), 1);
         assert_eq!(
             redirections[0].source,
-            Path::new(r"C:\Games\Minecraft")
-                .join(VANILLA_SKIN_PACK_REDIRECTION_SOURCE)
+            directory.path().join(VANILLA_SKIN_PACK_REDIRECTION_SOURCE)
                 .to_string_lossy()
                 .to_string()
         );
+    }
+
+    #[test]
+    fn empty_instance_config_is_unset_but_corruption_is_not_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("config.json");
+        let local = bmcbl_config_path(tmp.path());
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, "").unwrap();
+        std::fs::write(&root, "\u{feff} \r\n").unwrap();
+        let loaded = load_version_config_from_directory(tmp.path()).unwrap();
+        assert!(loaded.vanilla_skin_pack_redirect.is_none());
+        std::fs::write(&root, "{broken").unwrap();
+        assert!(load_version_config_from_directory(tmp.path()).is_err());
+        assert_eq!(std::fs::read(root).unwrap(), b"{broken");
     }
 
     #[test]
@@ -573,8 +626,10 @@ mod tests {
         )
         .map_err(|error| error.to_string())?;
         let mut config = load_version_config_from_directory(path)?;
-        config.set_vanilla_skin_pack_redirect(Some(r"C:\fixture\skin".to_string()));
+        config.set_vanilla_skin_pack_redirect(Some(path.join("missing-skin").to_string_lossy().into_owned()));
         save_version_config_to_directory(path, &config)?;
+        let raw = read_json_object(&path.join("config.json"))?;
+        assert_eq!(raw["file_redirections"], serde_json::json!([]));
         let mut reloaded = load_version_config_from_directory(path)?;
         assert_eq!(
             reloaded.vanilla_skin_pack_redirect,
