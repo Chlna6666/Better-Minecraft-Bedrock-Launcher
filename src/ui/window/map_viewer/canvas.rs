@@ -81,6 +81,7 @@ impl Default for TilePaintSnapshot {
 
 #[derive(Clone)]
 pub(super) struct MapCanvasSnapshot {
+    pub(super) selecting: bool,
     pub(super) stage_origin: Point<Pixels>,
     pub(super) viewport: MapViewport,
     pub(super) layout: RenderLayout,
@@ -216,6 +217,7 @@ pub(super) struct MapCanvasView {
     // Do not consume document tabs, title buttons or inspector interactions.
     captured_button: Option<MouseButton>,
     interaction_cursor: CursorStyle,
+    selecting: bool,
     map_dimension: Dimension,
     world3d_camera: Option<World3dCameraSnapshot>,
     world3d_mode: CameraOverlayMode,
@@ -264,6 +266,7 @@ impl MapCanvasView {
             last_pressed_button: None,
             captured_button: None,
             interaction_cursor: CursorStyle::Arrow,
+            selecting: false,
             map_dimension: Dimension::Overworld,
             world3d_camera: None,
             world3d_mode: CameraOverlayMode::Hidden,
@@ -273,6 +276,7 @@ impl MapCanvasView {
 
     pub(super) fn set_snapshot(&mut self, snapshot: MapCanvasSnapshot, cx: &mut Context<Self>) {
         self.map_dimension = snapshot.dimension;
+        self.selecting = snapshot.selecting;
         self.selection_hit_snapshot = snapshot.selection.map(|selection| SelectionHitSnapshot {
             stage_origin: snapshot.stage_origin,
             viewport: snapshot.viewport,
@@ -319,6 +323,10 @@ impl MapCanvasView {
     }
 
     fn refresh_interaction_cursor(&mut self, pressed_button: Option<MouseButton>) {
+        if self.selecting {
+            self.interaction_cursor = CursorStyle::Crosshair;
+            return;
+        }
         self.interaction_cursor = self
             .last_pointer_position
             .and_then(|position| {
@@ -403,7 +411,9 @@ impl Render for MapCanvasView {
                     div()
                         .absolute()
                         .top(px(8.0))
-                        .right(px(8.0))
+                        .left(px(8.0))
+                        .max_w(relative(0.53))
+                        .truncate()
                         .px(px(7.0))
                         .py(px(4.0))
                         .rounded(px(4.0))
@@ -691,6 +701,7 @@ impl Render for MapMarkerLayerView {
 
 #[derive(Clone)]
 struct HudSnapshot {
+    ruler: bool,
     viewport: MapViewport,
     layout: RenderLayout,
     colors: ThemeColors,
@@ -700,6 +711,7 @@ struct HudSnapshot {
 impl HudSnapshot {
     fn from_canvas(snapshot: &MapCanvasSnapshot) -> Self {
         Self {
+            ruler: snapshot.overlays.ruler,
             viewport: snapshot.viewport,
             layout: snapshot.layout,
             colors: snapshot.colors,
@@ -712,6 +724,7 @@ impl HudSnapshot {
             && self.layout == other.layout
             && self.colors == other.colors
             && self.hover_label == other.hover_label
+            && self.ruler == other.ruler
     }
 }
 
@@ -1338,7 +1351,6 @@ fn render_tile_layer(snapshot: &TileLayerSnapshot) -> Div {
     let mut overlays = snapshot.overlays;
     if snapshot.dragging {
         overlays.dense_grid = false;
-        overlays.ruler = false;
     }
     let render_range = tile_render_range(viewport, layout);
 
@@ -2022,7 +2034,19 @@ fn render_hud_stack(snapshot: &HudSnapshot) -> Div {
         .items_end()
         .gap(px(8.0))
         .max_w(px(240.0))
-        .child(hud_pill(&snapshot.colors, format!("{ruler} blocks")))
+        .when(snapshot.ruler, |stack| {
+            let width = super::viewport::block_to_map_pixel(ruler, snapshot.layout)
+                * snapshot.viewport.scale;
+            let mark = || div().w(px(1.)).h(px(7.)).bg(snapshot.colors.text_primary);
+            stack.child(
+                hud_pill(&snapshot.colors, format!("{ruler} {}", t!("MapViewer.generator.parameters.unit_blocks")))
+                    .flex().flex_col().items_center().gap(px(3.))
+                    .child(div().w(px(width)).flex().items_center()
+                        .child(mark())
+                        .child(div().flex_1().h(px(1.)).bg(snapshot.colors.text_primary))
+                        .child(mark())),
+            )
+        })
         .child(hud_pill(&snapshot.colors, snapshot.hover_label.clone()))
 }
 

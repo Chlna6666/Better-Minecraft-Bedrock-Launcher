@@ -1934,6 +1934,7 @@ pub(super) enum Preview3dLoadEvent {
 
 #[derive(Clone, PartialEq)]
 pub(super) struct MapCanvasSnapshotKey {
+    pub(super) selecting: bool,
     pub(super) viewport: MapViewport,
     pub(super) layout: RenderLayout,
     pub(super) colors: ThemeColors,
@@ -2051,6 +2052,7 @@ pub struct View {
     pub(super) markers_generation: u64,
     pub(super) context_menu: Option<ContextMenuState>,
     pub(super) drag: Option<DragState>,
+    pub(super) map_tool: super::selection::MapTool,
     pub(super) right_selection_drag: Option<RightSelectionDrag>,
     pub(super) hover_block_x: i32,
     pub(super) hover_block_z: i32,

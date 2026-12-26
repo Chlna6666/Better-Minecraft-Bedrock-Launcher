@@ -3,6 +3,7 @@ mod bottom_panel;
 mod block_catalog;
 mod block_picker;
 mod canvas;
+mod canvas_controls;
 mod editor;
 #[cfg(debug_assertions)]
 mod entity_debug_paint;

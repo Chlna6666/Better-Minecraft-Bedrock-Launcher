@@ -188,6 +188,9 @@ impl View {
             ))
             .child(div().relative().flex().flex_1().min_h(px(0.)).min_w(px(0.))
                 .overflow_hidden().child(self.canvas_view.clone())
+                .when(self.ui_state.workspace() == Workspace::Map && self.professional.paste_preview.is_none(), |canvas| {
+                    canvas.child(self.render_map_controls(colors, cx))
+                })
                 .when(self.overlay_options.load_risk, |canvas| {
                     canvas.child(self.render_load_risk_legend(colors, cx))
                 }))

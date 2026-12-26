@@ -134,44 +134,6 @@ pub(super) fn draw_axes(
     }
 }
 
-pub(super) fn draw_ruler(
-    bounds: Bounds<Pixels>,
-    viewport: MapViewport,
-    layout: RenderLayout,
-    colors: ThemeColors,
-    window: &mut Window,
-) {
-    let blocks = ruler_blocks(viewport.scale, layout);
-    let ruler_pixels = blocks as f32 * layout.pixels_per_block as f32
-        / layout.blocks_per_pixel as f32
-        * viewport.scale;
-    let x = bounds.right() / px(1.0) - ruler_pixels - 24.0;
-    let y = bounds.bottom() / px(1.0) - 36.0;
-    if ruler_pixels <= 0.0 || x <= bounds.left() / px(1.0) {
-        return;
-    }
-    window.paint_quad(fill(
-        Bounds {
-            origin: point(px(x - 8.0), px(y - 18.0)),
-            size: size(px(ruler_pixels + 16.0), px(30.0)),
-        },
-        Hsla {
-            a: 0.58,
-            ..colors.surface
-        },
-    ));
-    let mut builder = PathBuilder::stroke(px(2.0));
-    builder.move_to(point(px(x), px(y)));
-    builder.line_to(point(px(x + ruler_pixels), px(y)));
-    builder.move_to(point(px(x), px(y - 5.0)));
-    builder.line_to(point(px(x), px(y + 5.0)));
-    builder.move_to(point(px(x + ruler_pixels), px(y - 5.0)));
-    builder.line_to(point(px(x + ruler_pixels), px(y + 5.0)));
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, colors.text_primary);
-    }
-}
-
 pub(super) fn adjusted_grid_step(
     base_step: i32,
     min_value: i32,

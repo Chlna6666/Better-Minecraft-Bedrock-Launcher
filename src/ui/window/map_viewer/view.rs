@@ -26,6 +26,10 @@ pub(super) fn visible_tile_frontend_ready(
 
 impl Drop for View {
     fn drop(&mut self) {
+        if let Some(drag) = self.right_selection_drag.take() { drag.discard(); }
+        if let Some(selection) = self.professional.selection.take() {
+            super::selection::remove_advanced_selection_state(selection);
+        }
         self.release_map_image_preview();
         self.release_live_preview(MapViewerRightPanel::Generator);
         self.release_live_preview(MapViewerRightPanel::ImageGenerator);
@@ -253,6 +257,11 @@ impl Render for View {
             .overflow_hidden()
             .bg(colors.bg)
             .key_context("MapViewer")
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.map_shortcuts_allowed(window, cx) && this.handle_map_tool_key(event, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &MapViewerCopyChunks, window, cx| {
                 if !this.map_shortcuts_allowed(window, cx) {
                     return;
@@ -301,10 +310,20 @@ impl Render for View {
             )
             .on_action(
                 cx.listener(|this, _: &MapViewerCancelPastePreview, window, cx| {
-                    if !this.map_shortcuts_allowed(window, cx) {
+                    if !this.map_keys_focused(window, cx) {
                         return;
                     }
-                    if !this.cancel_paste_preview(cx) {
+                    if this.context_menu.is_some() || this.ui_state.top_more_open {
+                        this.close_all_menus(cx);
+                    } else if this.right_selection_drag.is_some() {
+                        this.cancel_pointer_captures("cancel map selection", cx);
+                        this.sync_canvas_snapshot(this.theme_colors(cx), cx);
+                        this.status = t!("MapViewer.controls.cancelled");
+                    } else if this.professional.paste_preview.is_some() {
+                        this.cancel_paste_preview(cx);
+                    } else if this.ui_state.workspace() == Workspace::Map && this.professional.selection.is_some() {
+                        this.clear_professional_selection(cx);
+                    } else {
                         this.close_all_menus(cx);
                     }
                 }),

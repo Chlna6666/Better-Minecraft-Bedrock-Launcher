@@ -8,7 +8,7 @@ use super::panels::*;
 use super::prelude::*;
 use super::region_package;
 use super::render_support::backend_label;
-use super::selection::SelectionBound;
+use super::selection::{RightSelectionIntent, SelectionBound, remove_advanced_selection_state};
 use super::tile_cache::render_image_pixels;
 use super::tile_render::{
     RenderTilePlan, TileBatchRequest, open_map_render_session, render_tile_batch_stream,
@@ -72,7 +72,12 @@ impl View {
     }
 
     pub(super) fn map_shortcuts_allowed(&self, window: &Window, cx: &App) -> bool {
+        self.map_keys_focused(window, cx) && self.right_selection_drag.is_none()
+    }
+
+    pub(super) fn map_keys_focused(&self, window: &Window, cx: &App) -> bool {
         self.map_canvas_visible() && !self.text_input_focused(window, cx) && self.map_focus_handle.is_focused(window)
+            && self.advanced_slime_scan_dialog.is_none()
     }
 
     pub(super) fn set_mode(&mut self, mode: ViewerMode, cx: &mut Context<Self>) {
@@ -91,6 +96,10 @@ impl View {
         }
         if self.dimension == dimension {
             return;
+        }
+        self.cancel_pointer_captures("map dimension changed", cx);
+        if let Some(selection) = self.professional.selection.take() {
+            remove_advanced_selection_state(selection);
         }
         self.dimension = dimension;
         self.context_menu = None;
@@ -317,7 +326,7 @@ impl View {
             return;
         };
         self.drag = None;
-        self.right_selection_drag = None;
+        if let Some(drag) = self.right_selection_drag.take() { drag.discard(); }
         self.players.context_target = Some(player_id);
         self.professional.entity_context_target = None;
         self.context_menu = Some(ContextMenuState {
@@ -801,7 +810,7 @@ impl View {
         self.map_image.frame_drag_position = None;
         self.map_image.frame_auto_pan = None;
         self.drag = None;
-        self.right_selection_drag = None;
+        if let Some(drag) = self.right_selection_drag.take() { drag.discard(); }
         self.preview_3d.drag = None;
         self.ui_state.dock_drag = None;
         self.context_menu = None;
@@ -813,10 +822,19 @@ impl View {
         if self.ui_state.dock_drag.is_some() {
             return;
         }
-        if let Some(drag) = self.existing_selection_drag(position, SelectionPointerButton::Left) {
-            self.mark_viewport_interaction();
+        let drag = if self.selecting_on_left() {
+            RightSelectionDrag::left_tool(
+                self.map_tool, position, self.chunk_at_stage_position(position), self.professional.selection,
+            )
+        } else if self.professional.paste_preview.is_none() {
+            self.existing_selection_drag(position, SelectionPointerButton::Left)
+        } else {
+            None
+        };
+        if let Some(drag) = drag.filter(|d| !matches!(d.intent, RightSelectionIntent::Cancel(_))) {
             self.begin_exclusive_pointer_interaction();
             self.right_selection_drag = Some(drag);
+            self.sync_canvas_snapshot(self.theme_colors(cx), cx);
             cx.notify();
             return;
         }
@@ -899,6 +917,12 @@ impl View {
         if let Some(drag) = self.drag.take() {
             self.mark_viewport_interaction();
             let Some((x, y)) = drag.offset_at(position) else {
+                if self.professional.selection.is_some() && self.professional.paste_preview.is_none()
+                    && self.ui_state.workspace() == Workspace::Map
+                {
+                    self.clear_professional_selection(cx);
+                    return;
+                }
                 self.select_chunk_tree_tile_at(position, cx);
                 return;
             };
@@ -970,20 +994,58 @@ impl View {
         ))
     }
 
-    pub(super) fn set_selection_from_drag(
+    pub(super) fn visible_selection(&self) -> Option<ChunkSelection> {
+        self.right_selection_drag.and_then(|drag| drag.preview).or(self.professional.selection)
+    }
+
+    pub(super) fn nudge_map_selection(&mut self, axis: usize, delta: i32, cx: &mut Context<Self>) {
+        let Some(selection) = self.professional.selection else { return };
+        let start = super::selection::exact_selection_chunks(selection)
+            .and_then(|chunks| chunks.first().copied()).unwrap_or(selection.start);
+        let mut drag = RightSelectionDrag::existing_for_button(
+            Point::default(), start, selection, ExistingSelectionTarget::Inside, SelectionPointerButton::Left,
+        );
+        if axis == 0 {
+            drag.current_chunk.x = start.x.saturating_add(delta);
+        } else {
+            drag.current_chunk.z = start.z.saturating_add(delta);
+        }
+        self.set_selection_from_drag(drag, cx);
+        cx.notify();
+    }
+
+    fn set_selection_from_drag(
         &mut self,
         drag: RightSelectionDrag,
         cx: &mut Context<Self>,
     ) {
-        self.professional.selection = Some(drag.selection());
-        self.sync_2d_volume_selection(cx);
+        let selection = drag.selection();
+        if let Some(previous) = self.professional.selection.replace(selection)
+            && previous != selection
+        {
+            remove_advanced_selection_state(previous);
+        }
+        if matches!(drag.intent, RightSelectionIntent::Move(_) | RightSelectionIntent::MoveExact(_))
+            && let Some(volume) = self.professional.volume_selection.as_mut()
+        {
+            // Preserve sub-chunk bounds received from the 3D editor.
+            let dx = drag.current_chunk.x.saturating_sub(drag.start_chunk.x).saturating_mul(16);
+            let dz = drag.current_chunk.z.saturating_sub(drag.start_chunk.z).saturating_mul(16);
+            for corner in [&mut volume.min, &mut volume.max] {
+                corner[0] = corner[0].saturating_add(dx);
+                corner[2] = corner[2].saturating_add(dz);
+            }
+            self.sync_volume_selection_to_3d(cx);
+        } else {
+            self.sync_2d_volume_selection(cx);
+        }
         self.professional.detail_generation = self.professional.detail_generation.saturating_add(1);
         self.cancel_slime_farm_candidate_query();
         self.professional.slime_farm_candidates = None;
         self.professional.selection_stats = None;
         self.clear_paste_preview_state(cx);
         self.invalidate_preview_3d_mesh();
-        let bounds = drag.selection().bounds();
+        let bounds = selection.bounds();
         self.status = t!(
             "MapViewer.msg.chunk_selected",
             x1 = bounds.min_chunk_x,
@@ -1010,6 +1072,9 @@ impl View {
             .unwrap_or_else(|| RightSelectionDrag::new(local_position, chunk));
         self.begin_exclusive_pointer_interaction();
         self.right_selection_drag = Some(drag);
+        if drag.preview.is_some() {
+            self.sync_canvas_snapshot(self.theme_colors(cx), cx);
+        }
         tracing::debug!(
             target: "bmcbl::ui::window::map_viewer::view",
             chunk_x = chunk.x,
@@ -1030,6 +1095,7 @@ impl View {
         };
         let local_position = self.stage_local_position(position);
         let chunk = self.chunk_at_stage_position(local_position);
+        let was_moved = drag.moved;
         if right_selection_moved(
             drag.start_position,
             local_position,
@@ -1037,18 +1103,15 @@ impl View {
         ) {
             drag.moved = true;
         }
-        if drag.current_chunk == chunk {
-            self.right_selection_drag = Some(drag);
+        if drag.current_chunk == chunk && was_moved == drag.moved {
             return;
         }
         drag.current_chunk = chunk;
-        self.right_selection_drag = Some(drag);
-        if drag.moved
-            && drag.changes_selection()
-            && self.professional.selection != Some(drag.selection())
-        {
-            self.set_selection_from_drag(drag, cx);
+        if drag.moved && drag.changes_selection() {
+            drag.preview = Some(drag.selection());
         }
+        self.right_selection_drag = Some(drag);
+        self.sync_canvas_snapshot(self.theme_colors(cx), cx);
         tracing::debug!(
             target: "bmcbl::ui::window::map_viewer::view",
             start_x = drag.start_chunk.x,
@@ -1105,6 +1168,7 @@ impl View {
                 cx.notify();
             }
             RightSelectionReleaseAction::KeepSelection => {
+                drag.discard();
                 cx.notify();
             }
         }
@@ -3700,13 +3764,11 @@ impl View {
         };
         let chunk = context_menu_chunk(menu, self.dimension);
         self.clear_paste_preview_state(cx);
-        self.professional.selection = Some(ChunkSelection {
-            start: chunk,
-            end: self
-                .professional
-                .selection
-                .map_or(chunk, |selection| selection.end),
+        let end = self.professional.selection.take().map_or(chunk, |selection| {
+            remove_advanced_selection_state(selection);
+            ChunkPos { dimension: chunk.dimension, ..selection.end }
         });
+        self.professional.selection = Some(ChunkSelection { start: chunk, end });
         self.sync_2d_volume_selection(cx);
         self.invalidate_preview_3d_mesh();
         self.refresh_professional_render_caches(cx);
@@ -3725,13 +3787,11 @@ impl View {
         };
         let chunk = context_menu_chunk(menu, self.dimension);
         self.clear_paste_preview_state(cx);
-        self.professional.selection = Some(ChunkSelection {
-            start: self
-                .professional
-                .selection
-                .map_or(chunk, |selection| selection.start),
-            end: chunk,
+        let start = self.professional.selection.take().map_or(chunk, |selection| {
+            remove_advanced_selection_state(selection);
+            selection.start
         });
+        self.professional.selection = Some(ChunkSelection { start, end: chunk });
         self.sync_2d_volume_selection(cx);
         self.invalidate_preview_3d_mesh();
         self.refresh_professional_render_caches(cx);
@@ -3741,7 +3801,9 @@ impl View {
     }
 
     pub(super) fn clear_professional_selection(&mut self, cx: &mut Context<Self>) {
-        self.professional.selection = None;
+        if let Some(selection) = self.professional.selection.take() {
+            remove_advanced_selection_state(selection);
+        }
         self.professional.volume_selection = None;
         self.sync_2d_volume_selection(cx);
         self.professional.detail_generation = self.professional.detail_generation.saturating_add(1);
@@ -4058,7 +4120,7 @@ pub(super) fn take_pointer_captures(
 ) -> PointerCaptureRelease {
     PointerCaptureRelease {
         map_drag: drag.take().is_some(),
-        right_selection: right_selection_drag.take().is_some(),
+        right_selection: right_selection_drag.take().map(RightSelectionDrag::discard).is_some(),
         preview_3d_drag: preview_3d_drag.take().is_some(),
         dock_drag: dock_drag.take().is_some(),
     }

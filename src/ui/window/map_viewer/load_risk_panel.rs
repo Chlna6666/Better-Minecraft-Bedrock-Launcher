@@ -6,12 +6,15 @@ use super::prelude::*;
 impl View {
     pub(super) fn render_load_risk_legend(&self, colors: &ThemeColors, cx: &Context<Self>) -> Div {
         let _i18n = cx.global::<I18n>().clone();
+        let controls = self.ui_state.workspace() == Workspace::Map && self.professional.paste_preview.is_none();
         div()
             .absolute()
-            .bottom(px(12.0))
+            .when(controls, |legend| {
+                legend.top(px(48.)).max_w(px((self.viewport.width - 260.).clamp(120., 480.)))
+            })
+            .when(!controls, |legend| legend.bottom(px(12.0)).max_w(px(480.)))
             .left(px(12.0))
             .right(px(12.0))
-            .max_w(px(480.0))
             .rounded(px(6.0))
             .px(px(10.0))
             .py(px(6.0))

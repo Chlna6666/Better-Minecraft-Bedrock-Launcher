@@ -127,7 +127,7 @@ fn take_right_selection_mode() -> RightSelectionModifierMode {
     }
 }
 
-fn remove_advanced_selection_state(selection: ChunkSelection) {
+pub(super) fn remove_advanced_selection_state(selection: ChunkSelection) {
     let Some(token) = advanced_selection_token(selection) else {
         return;
     };
@@ -232,14 +232,11 @@ fn begin_additive_selection(selection: Option<ChunkSelection>) -> u64 {
         .map(|chunks| chunks.as_ref().clone())
         .or_else(|| selection.map(rectangular_selection_chunks))
         .unwrap_or_default();
-    if let Some(selection) = selection {
-        remove_advanced_selection_state(selection);
-    }
+    // The committed shape stays live until release. Esc can discard the draft.
     create_advanced_selection_session(base_chunks)
 }
 
-fn begin_exact_move(selection: ChunkSelection, chunks: Arc<Vec<ChunkPos>>) -> u64 {
-    remove_advanced_selection_state(selection);
+fn begin_exact_move(chunks: Arc<Vec<ChunkPos>>) -> u64 {
     create_advanced_selection_session(chunks.as_ref().clone())
 }
 
@@ -389,6 +386,10 @@ impl ChunkSelection {
             .unwrap_or_else(|| rectangular_chunk_count(self))
     }
 
+    pub(super) fn is_rectangle(self) -> bool {
+        self.chunk_count() == rectangular_chunk_count(self)
+    }
+
     pub(super) fn chunks(self) -> Vec<ChunkPos> {
         exact_selection_chunks(self)
             .map(|chunks| chunks.as_ref().clone())
@@ -478,8 +479,17 @@ pub(super) fn contains_chunk(
         && chunk.z <= bounds.max_chunk_z
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum MapTool {
+    Browse,
+    Select,
+    Add,
+    Paint,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RightSelectionDrag {
+    pub(super) preview: Option<ChunkSelection>,
     pub(super) start_position: Point<Pixels>,
     pub(super) start_chunk: ChunkPos,
     pub(super) current_chunk: ChunkPos,
@@ -490,6 +500,37 @@ pub(super) struct RightSelectionDrag {
 }
 
 impl RightSelectionDrag {
+    pub(super) fn discard(self) {
+        if let Some(id) = self.advanced_session_id
+            && let Ok(mut registry) = advanced_selection_registry().lock()
+            && let Some(session) = registry.sessions.remove(&id)
+            && let Some(token) = session.token
+        {
+            registry.token_sessions.remove(&token);
+        }
+    }
+
+    pub(super) fn left_tool(
+        tool: MapTool,
+        position: Point<Pixels>,
+        chunk: ChunkPos,
+        base: Option<ChunkSelection>,
+    ) -> Option<Self> {
+        let mut drag = match tool {
+            MapTool::Browse => return None,
+            MapTool::Select => Self::with_intent(
+                position, chunk, SelectionPointerButton::Left, RightSelectionIntent::NewSelection, None,
+            ),
+            MapTool::Add => Self::add_rectangle(position, chunk, begin_additive_selection(base)),
+            MapTool::Paint => Self::paint(position, chunk, begin_additive_selection(base)),
+        };
+        drag.button = SelectionPointerButton::Left;
+        if drag.preview.is_none() {
+            drag.preview = Some(drag.selection());
+        }
+        Some(drag)
+    }
+
     pub(super) fn new(start_position: Point<Pixels>, start_chunk: ChunkPos) -> Self {
         match take_right_selection_mode() {
             RightSelectionModifierMode::AddRectangle => {
@@ -516,25 +557,29 @@ impl RightSelectionDrag {
         start_chunk: ChunkPos,
         session_id: u64,
     ) -> Self {
-        let _ = apply_rectangular_additive_drag(session_id, start_chunk, start_chunk);
-        Self::with_intent(
+        let preview = apply_rectangular_additive_drag(session_id, start_chunk, start_chunk);
+        let mut drag = Self::with_intent(
             start_position,
             start_chunk,
             SelectionPointerButton::Right,
             RightSelectionIntent::AddRectangleSelection,
             Some(session_id),
-        )
+        );
+        drag.preview = Some(preview);
+        drag
     }
 
     fn paint(start_position: Point<Pixels>, start_chunk: ChunkPos, session_id: u64) -> Self {
-        let _ = apply_paint_drag(session_id, start_chunk);
-        Self::with_intent(
+        let preview = apply_paint_drag(session_id, start_chunk);
+        let mut drag = Self::with_intent(
             start_position,
             start_chunk,
             SelectionPointerButton::Right,
             RightSelectionIntent::PaintSelection,
             Some(session_id),
-        )
+        );
+        drag.preview = Some(preview);
+        drag
     }
 
     pub(super) fn existing_for_button(
@@ -574,20 +619,14 @@ impl RightSelectionDrag {
         let (intent, advanced_session_id) = match target {
             ExistingSelectionTarget::Inside => match button {
                 SelectionPointerButton::Left if irregular => {
-                    let session_id = exact_chunks.map(|chunks| begin_exact_move(selection, chunks));
+                    let session_id = exact_chunks.map(begin_exact_move);
                     (RightSelectionIntent::MoveExact(selection), session_id)
                 }
                 SelectionPointerButton::Left => (RightSelectionIntent::Move(selection), None),
                 SelectionPointerButton::Right => (RightSelectionIntent::OpenMenu(selection), None),
             },
-            ExistingSelectionTarget::Outside => {
-                remove_advanced_selection_state(selection);
-                (RightSelectionIntent::Cancel(selection), None)
-            }
-            ExistingSelectionTarget::Resize(handle) => {
-                remove_advanced_selection_state(selection);
-                (RightSelectionIntent::Resize { selection, handle }, None)
-            }
+            ExistingSelectionTarget::Outside => (RightSelectionIntent::Cancel(selection), None),
+            ExistingSelectionTarget::Resize(handle) => (RightSelectionIntent::Resize { selection, handle }, None),
         };
         Self::with_intent(
             start_position,
@@ -606,6 +645,7 @@ impl RightSelectionDrag {
         advanced_session_id: Option<u64>,
     ) -> Self {
         Self {
+            preview: None,
             start_position,
             start_chunk,
             current_chunk: start_chunk,
@@ -737,9 +777,10 @@ pub(super) fn right_selection_release_action(
                 RightSelectionReleaseAction::KeepSelection
             }
         }
-        RightSelectionIntent::NewSelection => {
+        RightSelectionIntent::NewSelection if button == SelectionPointerButton::Right => {
             RightSelectionReleaseAction::ApplySelectionAndOpenMenu
         }
+        RightSelectionIntent::NewSelection => RightSelectionReleaseAction::ApplySelection,
         RightSelectionIntent::AddRectangleSelection | RightSelectionIntent::PaintSelection => {
             RightSelectionReleaseAction::ApplySelection
         }
@@ -1056,6 +1097,33 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_a_painted_draft_keeps_the_committed_shape_and_frees_the_draft() {
+        let position = Point::default();
+        let mut first = RightSelectionDrag::left_tool(MapTool::Paint, position, chunk(0, 0), None).unwrap();
+        first.current_chunk = chunk(2, 0);
+        let _ = first.selection();
+        first.current_chunk = chunk(2, 1);
+        let base = first.selection();
+        assert!(!base.is_rectangle());
+        let draft = RightSelectionDrag::left_tool(MapTool::Add, position, chunk(0, 1), Some(base)).unwrap();
+        let preview = draft.preview.unwrap();
+        assert_eq!(preview.chunk_count(), 5);
+        draft.discard();
+        assert!(exact_selection_chunks(preview).is_none());
+        assert_eq!(base.chunk_count(), 4);
+        assert!(!base.chunks().contains(&chunk(0, 1)));
+        remove_advanced_selection_state(base);
+    }
+
+    #[test]
+    fn left_selection_commits_without_opening_the_context_menu() {
+        let drag = RightSelectionDrag::left_tool(MapTool::Select, Point::default(), chunk(-1, 2), None).unwrap();
+        assert_eq!(drag.preview.unwrap().chunk_count(), 1);
+        assert_eq!(right_selection_release_action(drag.button, drag.intent, false), RightSelectionReleaseAction::ApplySelection);
+        assert_eq!(right_selection_release_action(SelectionPointerButton::Right, drag.intent, true), RightSelectionReleaseAction::ApplySelectionAndOpenMenu);
+    }
+
+    #[test]
     fn irregular_selection_move_keeps_shape() {
         let horizontal = selection(chunk(-1, 0), chunk(1, 0));
         let add_session_id = begin_additive_selection(Some(horizontal));
@@ -1064,7 +1132,7 @@ mod tests {
         add.current_chunk = chunk(0, 1);
         let selection = add.selection();
         let exact = exact_selection_chunks(selection).expect("exact selection chunks");
-        let move_session_id = begin_exact_move(selection, exact);
+        let move_session_id = begin_exact_move(exact);
         let mut drag = RightSelectionDrag::with_intent(
             Point::default(),
             chunk(0, 0),

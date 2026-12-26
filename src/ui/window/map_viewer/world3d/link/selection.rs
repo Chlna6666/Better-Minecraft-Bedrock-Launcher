@@ -74,6 +74,9 @@ impl View {
         if dimension != self.dimension {
             self.set_dimension(dimension, cx);
         }
+        if let Some(previous) = self.professional.selection.take() {
+            super::super::super::selection::remove_advanced_selection_state(previous);
+        }
         self.professional.volume_selection = selection;
         self.professional.selection = selection.map(chunks);
         self.professional.selection_stats = None;

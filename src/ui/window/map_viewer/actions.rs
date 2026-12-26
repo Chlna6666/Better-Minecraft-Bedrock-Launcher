@@ -38,6 +38,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", MapViewerCancelPastePreview, Some("MapViewer")),
         KeyBinding::new("ctrl-z", MapViewerUndoEdit, Some("MapViewer")),
         KeyBinding::new("ctrl-shift-z", MapViewerRedoEdit, Some("MapViewer")),
+        KeyBinding::new("ctrl-y", MapViewerRedoEdit, Some("MapViewer")),
     ]);
 }
 

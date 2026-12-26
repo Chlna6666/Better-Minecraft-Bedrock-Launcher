@@ -131,7 +131,7 @@ fn hit_axis_scaled(
         .map(|(axis, _)| axis)
 }
 
-fn transform_selection(
+pub(super) fn transform_selection(
     mut selection: World3dSelection,
     mode: SelectionTransform,
     axis: usize,
@@ -338,7 +338,9 @@ impl World3dEditorView {
     pub(super) fn finish_axis_drag(&mut self, cx: &mut Context<Self>) {
         if let Some(drag) = self.axis_drag.take() {
             if matches!(drag.target, DragTarget::Selection(..)) {
-                self.selection_anchor=self.selection.map(|selection|selection.min);
+                self.selection_anchor = self.selection.map(|s| {
+                    if self.selection_transform == SelectionTransform::ResizeMin { s.max } else { s.min }
+                });
                 self.publish_selection_to_2d(cx);
             }
             self.update_target_scene();

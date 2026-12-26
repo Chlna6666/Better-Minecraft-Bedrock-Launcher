@@ -188,9 +188,6 @@ pub(super) fn draw_map_canvas(
     if overlays.axis {
         draw_axes(bounds, viewport, layout, window);
     }
-    if overlays.ruler {
-        draw_ruler(bounds, viewport, layout, colors, window);
-    }
 }
 
 pub(super) fn grid_step_for_block_bounds(

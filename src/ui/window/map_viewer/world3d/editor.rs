@@ -505,6 +505,7 @@ mod render_origin_tests {
     }
 }
 
+mod controls;
 mod gizmo;
 mod overlay;
 mod raycast;
@@ -1030,6 +1031,7 @@ impl World3dEditorView {
             (view_size.height / px(1.0) - TOP_BAR_HEIGHT - STATUS_BAR_HEIGHT).max(1.0),
         );
         let focus = cx.focus_handle().tab_stop(true);
+        focus.focus(window, cx);
         let material_picker = cx.new(|cx| material_picker::MaterialPicker::new(focus.clone(), true, window, cx));
         let material_subscription = cx.subscribe(&material_picker, |this, _, event: &material_picker::MaterialChanged, cx| {
             this.brush_material = event.0.clone();
@@ -2886,6 +2888,15 @@ impl World3dEditorView {
         cx.notify();
     }
 
+    pub(super) fn frame_from_map(&mut self, selection: World3dSelection, cx: &mut Context<Self>) {
+        // A single box opened from the map must not retain unrelated 3D regions.
+        self.extra_selections.clear();
+        self.selection_anchor = Some(selection.min);
+        self.set_selection_from_document(selection.dimension, Some(selection), cx);
+        self.set_tool(World3dTool::Select, false, gizmo::SelectionTransform::Resize, cx);
+        self.frame_selection(cx);
+    }
+
     fn change_history(&mut self, redo: bool, cx: &mut Context<Self>) {
         if self.edit_busy {
             return;
@@ -4324,6 +4335,9 @@ impl World3dEditorView {
                                 ),
                             ),
                     );
+                    if self.tool == World3dTool::Select || tool_area(self.tool) {
+                        panel = panel.child(self.render_axis_steps(colors, cx));
+                    }
                 } else {
                     panel = panel.child(info_row(
                         colors,
@@ -4486,10 +4500,7 @@ impl World3dEditorView {
         }
         let mut footer = div().flex_none().flex().flex_col().gap(px(6.));
         if tool_area(self.tool) {
-            let enabled = self.selection.is_some()
-                && !self.edit_busy
-                && (self.tool == World3dTool::Clear || self.brush_material.is_some())
-                && (self.tool != World3dTool::Replace || self.replace_source.is_some());
+            let enabled = self.can_apply_area();
             let action = match self.tool {
                 World3dTool::Fill => "填充选区",
                 World3dTool::Ellipsoid => "填充椭球",
@@ -4897,7 +4908,7 @@ impl World3dEditorView {
         panel
     }
 
-    fn render_viewport(&self, colors: &ThemeColors) -> Div {
+    fn render_viewport(&self, colors: &ThemeColors, cx: &mut Context<Self>) -> Div {
         let mut viewport = div()
             .relative()
             .flex_1()
@@ -5000,24 +5011,7 @@ impl World3dEditorView {
             })
             .child(self.render_hud(colors))
             .child(self.render_debug_hud())
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(8.0))
-                    .right(px(10.0))
-                    .left(px(10.0))
-                    .flex().justify_center()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(9.))
-                    .bg(Hsla {
-                        a: 0.66,
-                        ..Hsla::black()
-                    })
-                    .text_size(px(11.))
-                    .text_color(Hsla::white())
-                    .child(status_hint(self.tool)),
-            )
+            .when(self.hud_visible, |view| view.child(self.render_controls(colors, cx)))
     }
 
     fn render_status_bar(&self, colors: &ThemeColors) -> Div {
@@ -5115,6 +5109,12 @@ impl World3dEditorView {
                 }
             }
             cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if !modifiers.alt && let Some((axis, delta)) = super::super::canvas_controls::step(&key, modifiers.shift)
+            && self.nudge_selection(axis, delta, cx)
+        {
             cx.stop_propagation();
             return;
         }
@@ -5368,6 +5368,8 @@ impl World3dEditorView {
             self.drag_selection_to(event.position, window, cx);
             if self.selection_drag.take().is_some() {
                 self.publish_selection_to_2d(cx);
+                self.status = "已选中 · Shift 点击延伸 · Ctrl 拖动加框 · Alt 点击移除".into();
+                self.status_kind = StatusKind::Info;
             }
             cx.notify();
             return true;
@@ -5425,7 +5427,7 @@ impl Render for World3dEditorView {
         }
         self.publish_camera_snapshot(cx);
         let colors = theme_colors(now, cx);
-        let viewport = self.render_viewport(&colors);
+        let viewport = self.render_viewport(&colors, cx);
         let input = cx.entity().downgrade();
         let viewport = viewport.child(canvas(
             |_, _, _| (),
@@ -5998,7 +6000,7 @@ fn tool_area(tool:World3dTool)->bool {matches!(tool,World3dTool::Fill|World3dToo
 fn status_hint(tool: World3dTool) -> SharedString {
     match tool {
         World3dTool::Navigate => {
-            SharedString::from("WASD 移动 · Space/Shift 上下 · 右键旋转视角 · 滚轮调速")
+            SharedString::from("WASD 移动 · Space/Shift 升降 · 右键转向 · 滚轮缩放 · Shift+滚轮调速")
         }
         World3dTool::Select => {
             SharedString::from("滚轮缩放 · Shift+点击延伸 · R/G 调整 · Esc 取消")

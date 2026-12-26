@@ -394,6 +394,12 @@ impl View {
         let tool_stripe_view = cx.new(|_cx| MapToolStripeView::default());
         let menu_overlay_view = cx.new(|_cx| MapMenuOverlayView::default());
         map_focus_handle.focus(window, cx);
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.right_selection_drag.is_some() {
+                this.cancel_pointer_captures("map window deactivated", cx);
+                this.sync_canvas_snapshot(this.theme_colors(cx), cx);
+            }
+        }));
         let canvas_view = cx.new({
             let map_focus_handle = map_focus_handle.clone();
             |cx| MapCanvasView::new(map_focus_handle, cx)
@@ -507,6 +513,7 @@ impl View {
             context_menu: None,
             drag: None,
             right_selection_drag: None,
+            map_tool: super::selection::MapTool::Browse,
             hover_block_x: 0,
             hover_block_z: 0,
             hover_label: SharedString::from(coordinate_text(0, 0)),
@@ -1136,8 +1143,14 @@ impl View {
         }
     }
 
+    pub(super) fn selecting_on_left(&self) -> bool {
+        self.ui_state.workspace() == Workspace::Map && self.professional.paste_preview.is_none()
+            && self.map_tool != super::selection::MapTool::Browse
+    }
+
     pub(super) fn canvas_snapshot(&self, colors: ThemeColors) -> MapCanvasSnapshot {
         MapCanvasSnapshot {
+            selecting: self.selecting_on_left(),
             stage_origin: self.center_stage_origin(),
             viewport: self.viewport,
             layout: self.active_layout,
@@ -1149,7 +1162,7 @@ impl View {
             overlay_paint: self.professional.overlay_paint.clone(),
             entity_avatar_pool: self.professional.entity_avatar_pool.clone(),
             slime_runs: self.professional.slime_overlay_runs.clone(),
-            selection: self.professional.selection,
+            selection: self.visible_selection(),
             paste_preview: self.professional.paste_preview.clone(),
             paste_controls_inset_top: if self.import_active() { 68.0 } else { 12.0 },
             map_frame_preview: self.map_frame_grid_preview(),
@@ -1171,6 +1184,7 @@ impl View {
 
     pub(super) fn canvas_snapshot_key(&self, colors: ThemeColors) -> MapCanvasSnapshotKey {
         MapCanvasSnapshotKey {
+            selecting: self.selecting_on_left(),
             viewport: self.viewport,
             layout: self.active_layout,
             colors,
@@ -1189,7 +1203,7 @@ impl View {
                 .slime_overlay_runs
                 .as_ref()
                 .map(|cache| Arc::as_ptr(cache) as usize),
-            selection: self.professional.selection,
+            selection: self.visible_selection(),
             paste_preview: self.professional.paste_preview.clone(),
             paste_controls_inset_top: if self.import_active() { 68.0 } else { 12.0 },
             map_frame_preview: self.map_frame_grid_preview(),

@@ -615,6 +615,22 @@ impl View {
         exact_y: Option<f64>,
         cx: &mut Context<Self>,
     ) {
+        self.navigate_editor(block_x, block_z, height_mode, exact_y, None, cx);
+    }
+
+    pub(in crate::ui::window::map_viewer) fn frame_selection_in_3d(&mut self, cx: &mut Context<Self>) {
+        let Some(selection) = self.initial_selection() else { return };
+        self.navigate_editor(
+            selection.min[0].midpoint(selection.max[0]),
+            selection.min[2].midpoint(selection.max[2]),
+            TeleportHeightMode::Exact, Some(f64::from(selection.max[1]) + 1.6), Some(selection), cx,
+        );
+    }
+
+    fn navigate_editor(
+        &mut self, block_x: i32, block_z: i32, height_mode: TeleportHeightMode,
+        exact_y: Option<f64>, frame: Option<World3dSelection>, cx: &mut Context<Self>,
+    ) {
         let key = self.current_key();
         let generation = self.world3d.next_navigation_generation();
         let requested_y = match height_mode {
@@ -640,6 +656,7 @@ impl View {
         {
             let _ = editor.update(cx, |editor, cx| {
                 editor.navigate_for_map(target, cx);
+                if let Some(selection) = frame { editor.frame_from_map(selection, cx); }
             });
             self.focus_editor_window(cx);
             self.status = t!(
@@ -656,6 +673,7 @@ impl View {
         {
             let _ = entry.editor.update(cx, |editor, cx| {
                 editor.navigate_for_map(target, cx);
+                if let Some(selection) = frame { editor.frame_from_map(selection, cx); }
             });
             self.attach_editor_handle(key, entry.editor, entry.window, cx);
             self.focus_editor_window(cx);
@@ -668,10 +686,10 @@ impl View {
             cx.notify();
             return;
         }
-        self.open_editor(target, cx);
+        self.open_editor(target, frame, cx);
     }
 
-    fn open_editor(&mut self, target: WorldNavigationTarget, cx: &mut Context<Self>) {
+    fn open_editor(&mut self, target: WorldNavigationTarget, frame: Option<World3dSelection>, cx: &mut Context<Self>) {
         if self.world3d.opening {
             return;
         }
@@ -681,7 +699,6 @@ impl View {
         let world_path = self.world_path.clone();
         let package_roots =
             super::super::interactions::preview_3d_resource_package_paths(&world_path, cx);
-        let initial_selection = self.initial_selection();
         let target_for_open = target.clone();
         cx.spawn(async move |handle, cx| {
             let world_path_for_spawn = world_path.clone();
@@ -694,6 +711,7 @@ impl View {
             view.update(cx, move |this, cx| {
                 this.world3d.opening = false;
                 let target = target_for_open;
+                let initial_selection = this.initial_selection().filter(|s| s.dimension == target.dimension);
                 let init = World3dEditorInit {
                     world_key: target.world_key.clone(),
                     world_path: target.world_path.clone(),
@@ -709,6 +727,9 @@ impl View {
                 };
                 open(init, cx);
                 if let Some(entry) = editor_for(&target.world_key) {
+                    if let Some(selection) = frame.filter(|s| Some(*s) == initial_selection) {
+                        let _ = entry.editor.update(cx, |editor, cx| editor.frame_from_map(selection, cx));
+                    }
                     this.world3d.world_key = Some(target.world_key.clone());
                     this.world3d.editor = Some(entry.editor);
                     this.world3d.window = entry.window;
@@ -731,6 +752,7 @@ impl View {
 
     fn initial_selection(&self) -> Option<World3dSelection> {
         let selection = self.professional.selection?;
+        if !selection.is_rectangle() { return None; }
         if let Some(volume) = self.professional.volume_selection
             && volume.dimension == self.dimension
         {
@@ -776,11 +798,14 @@ impl View {
         self.sync_volume_selection_to_3d(cx);
     }
 
-    fn sync_volume_selection_to_3d(&self, cx: &mut Context<Self>) {
+    pub(in crate::ui::window::map_viewer) fn sync_volume_selection_to_3d(&self, cx: &mut Context<Self>) {
         let Some(editor) = self.world3d.editor.clone() else {
             return;
         };
-        let selection = self.professional.volume_selection;
+        // A single 3D box cannot represent holes in a painted chunk selection.
+        let selection = self.professional.volume_selection.filter(|_| {
+            self.professional.selection.is_some_and(ChunkSelection::is_rectangle)
+        });
         let dimension = self.dimension;
         cx.defer(move |cx| {
             let _ = editor.update(cx, |view, cx| {
