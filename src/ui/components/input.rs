@@ -95,7 +95,6 @@ struct InputMetrics {
     gap: f32,
     padding_x: f32,
     clear_slot: f32,
-    clear_disc: f32,
     clear_icon: f32,
     text_size: f32,
 }
@@ -123,8 +122,7 @@ impl InputSize {
                 gap: 2.0,
                 padding_x: 11.0,
                 clear_slot: 24.0,
-                clear_disc: 15.0,
-                clear_icon: 10.0,
+                clear_icon: 15.0,
                 text_size: 13.0,
             },
             Self::Medium => InputMetrics {
@@ -133,8 +131,7 @@ impl InputSize {
                 gap: 3.0,
                 padding_x: 11.0,
                 clear_slot: 28.0,
-                clear_disc: 17.0,
-                clear_icon: 11.0,
+                clear_icon: 17.0,
                 text_size: 14.0,
             },
         }
@@ -1360,11 +1357,10 @@ impl RenderOnce for Input {
             a: 0.45,
             ..theme_colors.accent
         };
-        let clear_disc = Hsla {
+        let clear_color = Hsla {
             a: 0.88,
             ..theme_colors.text_muted
         };
-        let clear_ink = shell_background;
         let clear_hover = theme_colors.surface_hover;
         let show_shell = self.appearance || self.bordered || (self.focus_bordered && is_focused);
         let state = self.state.clone();
@@ -1453,21 +1449,11 @@ impl RenderOnce for Input {
                 input.child(
                     slot.cursor_pointer()
                         .hover(|style| style.bg(clear_hover))
-                        .child(
-                            div()
-                                .size(px(metrics.clear_disc))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(clear_disc)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(crate::ui::components::icon::themed_icon(
-                                    lucide_gpui::icon!(x),
-                                    metrics.clear_icon,
-                                    clear_ink,
-                                )),
-                        )
+                        .child(crate::ui::components::icon::themed_icon(
+                            "icons/input-clear.svg",
+                            metrics.clear_icon,
+                            clear_color,
+                        ))
                         .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
                             state.update(cx, |input, cx| {
                                 input.set_value("", window, cx);

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 15 15">
+  <mask id="clear">
+    <rect width="15" height="15" fill="white"/>
+    <path d="M5 5L10 10M10 5L5 10" stroke="black" stroke-width=".85" stroke-linecap="round"/>
+  </mask>
+  <circle cx="7.5" cy="7.5" r="7.5" mask="url(#clear)"/>
+</svg>
