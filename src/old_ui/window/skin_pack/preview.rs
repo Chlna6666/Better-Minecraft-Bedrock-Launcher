@@ -82,6 +82,15 @@ pub struct SkinPreviewWindowView {
     _subscriptions: Vec<Subscription>,
 }
 
+fn default_view_angles(cape: bool) -> (f32, f32) {
+    if cape {
+        // Bedrock shows the mannequin from above its left shoulder.
+        (215_f32.to_radians(), 13_f32.to_radians())
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 impl SkinPreviewWindowView {
     fn new(init: SkinPreviewWindowInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![
@@ -103,6 +112,11 @@ impl SkinPreviewWindowView {
         ];
         let selected_index = init.selected_index.min(init.skins.len().saturating_sub(1));
         let selector_page = page_for_index(selected_index);
+        let cape = init
+            .skins
+            .get(selected_index)
+            .is_some_and(|skin| skin.cape_texture_path.is_some());
+        let (view_yaw, view_pitch) = default_view_angles(cape);
         let mut this = Self {
             title: init.title,
             skins: init.skins,
@@ -111,8 +125,8 @@ impl SkinPreviewWindowView {
             mesh_request_id: 0,
             walking: false,
             walk_started_at: Instant::now(),
-            view_yaw: 0.0,
-            view_pitch: 0.0,
+            view_yaw,
+            view_pitch,
             view_zoom: SKIN_PREVIEW_DEFAULT_ZOOM,
             drag_position: None,
             layer_mode: SkinLayerMode::Extruded,

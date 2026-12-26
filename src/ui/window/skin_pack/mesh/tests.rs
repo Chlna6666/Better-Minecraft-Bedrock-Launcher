@@ -184,6 +184,77 @@ fn cuboid_face_uvs_address_the_authored_atlas_region() {
 }
 
 #[test]
+fn cape_preview_tracks_mannequin_changes() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let dummy = dir
+        .path()
+        .join(crate::core::minecraft::capes::DUMMY_TEXTURE);
+    std::fs::create_dir_all(dummy.parent().unwrap())?;
+    let cape = dir.path().join("cape.png");
+    let panel = image::RgbaImage::from_pixel(64, 32, Rgba([1, 2, 3, 255]));
+    panel.save(&cape)?;
+    let preview = || {
+        skin_player_mesh(
+            &dummy,
+            false,
+            SkinLayerMode::Extruded,
+            None,
+            Some(&cape),
+            None,
+            CapePreviewMode::Cape,
+        )
+    };
+    let fallback = preview()?;
+    let gray = fallback._textures[0].pixels();
+    assert_eq!(&gray[..4], &[145, 153, 161, 255]);
+    let skin = patterned_skin();
+    skin.save(&dummy)?;
+    let loaded = preview()?;
+    assert_eq!(loaded._textures[0].pixels(), skin.as_bytes());
+    assert_eq!(loaded._textures[1].pixels(), panel.as_raw().as_slice());
+    assert!(Arc::ptr_eq(&loaded, &preview()?));
+    panel.save(&dummy)?;
+    assert_eq!(preview()?._textures[0].pixels(), gray);
+    std::fs::write(&dummy, b"broken")?;
+    assert_eq!(preview()?._textures[0].pixels(), gray);
+    std::fs::remove_file(&dummy)?;
+    assert!(Arc::ptr_eq(&fallback, &preview()?));
+    Ok(())
+}
+
+#[test]
+fn cape_preview_gaits_and_wing_poses() -> Result<(), Box<dyn std::error::Error>> {
+    let texture = skin_texture_asset(&patterned_skin())?;
+    let build = |mode| {
+        let mut scene = Scene::new();
+        let mut walk = Vec::new();
+        let mut run = Vec::new();
+        insert_cape_preview(&mut scene, &mut walk, &mut run, &texture, None, mode)?;
+        Ok::<_, String>((scene, walk, run))
+    };
+    let (cape, walk, run) = build(CapePreviewMode::Cape)?;
+    let rest = cape.bounds()?.unwrap();
+    for step in 0..=16 {
+        let time = WALK_PERIOD * step / 16;
+        let walking = cape.evaluate(&walk, time)?.bounds()?.unwrap();
+        let running = cape.evaluate(&run, time)?.bounds()?.unwrap();
+        assert!(running.min.z < walking.min.z && walking.min.z < rest.min.z);
+        assert!(running.min.y > walking.min.y && walking.min.y > rest.min.y);
+    }
+    let (folded, walk, run) = build(CapePreviewMode::ElytraFolded)?;
+    assert!(walk.is_empty() && run.is_empty());
+    let folded = folded.bounds()?.unwrap();
+    let spread = build(CapePreviewMode::ElytraSpread)?.0.bounds()?.unwrap();
+    // At 90 degrees the tip projects the pivot-to-tip length onto X, minus the inset.
+    let tip = (24.0 * 20_f32.to_radians().cos() - 2.0) * 1.067;
+    assert!((spread.max.x - tip).abs() < 0.001, "{spread:?}");
+    assert!(spread.max.x > folded.max.x);
+    assert!((spread.min.x + spread.max.x).abs() < 0.001);
+    assert!(spread.min.y > folded.min.y);
+    Ok(())
+}
+
+#[test]
 fn prepared_skin_preview_binds_the_skin_texture_to_every_part() {
     let image = patterned_skin();
     let texture = skin_texture_asset(&image).expect("skin texture asset should build");

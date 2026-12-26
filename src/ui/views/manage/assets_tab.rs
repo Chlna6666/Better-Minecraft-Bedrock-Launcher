@@ -82,11 +82,18 @@ impl ManagePageView {
             toast::error(cx, t!("AssetManager.cape_preview_unavailable"));
             return;
         };
+        let dummy_path = cx.global::<ManagePageState>().selected()
+            .map(|version| {
+                let path = std::path::Path::new(version.path.as_ref())
+                    .join(crate::core::minecraft::capes::DUMMY_TEXTURE);
+                SharedString::from(path.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
         let skins = capes
             .iter()
             .map(|cape| crate::ui::window::skin_pack::SkinPreviewWindowSkin {
                 display_name: cape.display_name.clone(),
-                texture_path: cape.texture_path.clone(),
+                texture_path: dummy_path.clone(),
                 model_label: None,
                 preview_path: Some(cape.preview_path.clone()),
                 geometry_path: None,

@@ -32,6 +32,8 @@ const MAX_LOCALIZATION_CHARS: usize = 64;
 /// Optional pack-level icon at the pack root, shared with the game-side loader.
 const PACK_ICON_NAME: &str = "pack_icon.png";
 
+pub(crate) const DUMMY_TEXTURE: &str = "data/skin_packs/vanilla/dummy.png";
+
 /// Preview canvas and mannequin placeholder colors, matched to the launcher surface palette.
 const PREVIEW_CANVAS_COLOR: image::Rgba<u8> = image::Rgba([40, 43, 48, 255]);
 const MANNEQUIN_HEAD_COLOR: image::Rgba<u8> = image::Rgba([145, 153, 161, 255]);
@@ -330,6 +332,37 @@ fn cache_png(
         fs::write(&target, bytes).map_err(|error| error.to_string())?;
     }
     Ok(target)
+}
+
+/// Recheck the selected version on open, but only decode on a mesh cache miss.
+pub(crate) fn read_mannequin(path: &Path) -> Option<(u64, Vec<u8>)> {
+    let file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_TEXTURE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_TEXTURE_BYTES).read_to_end(&mut bytes).ok()?;
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    Some((hasher.finish(), bytes))
+}
+
+/// Vanilla Dummy uses the classic humanoid atlas, separate from the cape and wings.
+pub(crate) fn mannequin_texture(bytes: Option<&[u8]>) -> image::DynamicImage {
+    let dummy = bytes.and_then(|bytes| {
+        let reader =
+            image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+        let (width, height) = reader.into_dimensions().ok()?;
+        if width != height || !(64..=2048).contains(&width) || width % 64 != 0 {
+            return None;
+        }
+        decode_png(bytes).ok()
+    });
+    dummy.unwrap_or_else(|| {
+        let fallback = image::RgbaImage::from_pixel(64, 64, MANNEQUIN_HEAD_COLOR);
+        image::DynamicImage::ImageRgba8(fallback)
+    })
 }
 
 /// Renders the cached cape-on-mannequin preview used by pack and cape rows.

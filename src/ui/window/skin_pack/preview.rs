@@ -97,6 +97,15 @@ pub struct SkinPreviewWindowView {
     _subscriptions: Vec<Subscription>,
 }
 
+fn default_view_angles(cape: bool) -> (f32, f32) {
+    if cape {
+        // Bedrock shows the mannequin from above its left shoulder.
+        (215_f32.to_radians(), 13_f32.to_radians())
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 impl SkinPreviewWindowView {
     fn new(init: SkinPreviewWindowInit, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut this = Self::build(init, false, cx);
@@ -127,16 +136,11 @@ impl SkinPreviewWindowView {
         ];
         let selected_index = init.selected_index.min(init.skins.len().saturating_sub(1));
         let selector_page = page_for_index(selected_index);
-        let view_yaw = if embedded
-            && init
-                .skins
-                .get(selected_index)
-                .is_some_and(|skin| skin.cape_texture_path.is_some())
-        {
-            std::f32::consts::PI
-        } else {
-            0.0
-        };
+        let cape = init
+            .skins
+            .get(selected_index)
+            .is_some_and(|skin| skin.cape_texture_path.is_some());
+        let (view_yaw, view_pitch) = default_view_angles(cape);
         let mut this = Self {
             title: init.title,
             skins: init.skins,
@@ -149,7 +153,7 @@ impl SkinPreviewWindowView {
             motion: PreviewMotion::Still,
             walk_started_at: Instant::now(),
             view_yaw,
-            view_pitch: 0.0,
+            view_pitch,
             view_zoom: SKIN_PREVIEW_DEFAULT_ZOOM,
             drag_position: None,
             layer_mode: SkinLayerMode::Extruded,
@@ -382,8 +386,7 @@ impl SkinPreviewWindowView {
     }
 
     fn reset_view(&mut self, cape: bool, cx: &mut Context<Self>) {
-        self.view_yaw = if cape { std::f32::consts::PI } else { 0. };
-        self.view_pitch = 0.;
+        (self.view_yaw, self.view_pitch) = default_view_angles(cape);
         self.view_zoom = SKIN_PREVIEW_DEFAULT_ZOOM;
         cx.notify();
     }

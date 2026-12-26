@@ -3,7 +3,7 @@ use gpui_3d::{
     ProjectionRegion, Quat, RotationTrack, Scene, SceneView, ShadingModel, TextureAsset,
     TextureSampling, Transform, TransformTrack, TriangleEdgeMask, Vec2, Vec3, Vertex,
 };
-use image::{DynamicImage, GenericImageView as _, Rgba, RgbaImage};
+use image::{DynamicImage, GenericImageView as _};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,6 +17,7 @@ use super::geometry::{
     skin_preview_faces,
 };
 use super::uv::{CuboidUv, TextureRegion, arm_uv, body_uv, head_uv, leg_uv};
+use crate::core::minecraft::capes::{mannequin_texture, read_mannequin};
 use crate::core::minecraft::skin_pack_preview::open_skin_texture;
 use std::time::Duration;
 
@@ -32,24 +33,9 @@ const CUSTOM_GEOMETRY_PREVIEW_FRONT_YAW: f32 = std::f32::consts::PI;
 /// Atlas size assumed by the vanilla skin UV layout.
 const SKIN_ATLAS_UNITS: f32 = 64.0;
 const SKIN_LAYER_ALPHA_CUTOFF: f32 = 0.04;
-/// Vanilla elytra wings follow the modern model (skinview3d `ElytraObject`): a 10x20x2 box
-/// sampled at texOffs(22, 0) and inflated by one unit per side into a flat 12x22 plane.
-const ELYTRA_WING_INFLATE: f32 = 1.0;
-/// Vanilla rest pose (`ElytraModel.createLayer`): xRot = zRot = PI/12 on both wings.
-const ELYTRA_WING_REST_TILT: f32 = std::f32::consts::PI / 12.0;
-/// Spread pose: wings rotated near-horizontal around their shoulder pivot.
-const ELYTRA_WING_SPREAD_ANGLE: f32 = 1.25;
-/// Mirrored yaw separating the two overlapping wing planes (skinview3d uses 0.01 rad).
-const ELYTRA_WING_YAW_JITTER: f32 = 0.01;
 /// The cape hangs from the body top (y = 8) one unit behind the torso back plane.
 const CAPE_PIVOT_Y: f32 = 8.0;
-const CAPE_PIVOT_Z: f32 = -2.6;
-/// Wing groups pivot five units from the spine at the body top; both wing planes are centered
-/// on the spine (mesh offset ∓5, −10, −1 inside the group) and rotated ±PI/12 around Z.
-const ELYTRA_PIVOT_X: f32 = 5.0;
-const ELYTRA_PIVOT_Z: f32 = -2.0;
-/// Wing box offset inside its pivot group, per the skinview3d reference model.
-const ELYTRA_WING_MESH_OFFSET: [f32; 3] = [-5.0, -10.0, -1.0];
+const CAPE_PIVOT_Z: f32 = -3.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SkinLayerMode {
@@ -80,6 +66,7 @@ pub(super) struct SkinPreviewGeometrySource {
 #[derive(Clone)]
 pub(super) struct SkinPreviewMeshes {
     scene_view: Arc<SceneView>,
+    walk_scene_view: Arc<SceneView>,
     run_scene_view: Arc<SceneView>,
     _textures: Vec<Arc<TextureAsset>>,
     walk_period: Duration,
@@ -151,8 +138,10 @@ pub(super) fn skin_player_mesh(
         || "geometry=none".to_string(),
         |geometry| format!("geometry={}|id={}", geometry.path, geometry.identifier),
     );
+    let mannequin = cape_texture_path.and_then(|_| read_mannequin(texture_path));
+    let dummy_key = mannequin.as_ref().map(|(key, _)| *key);
     let cache_key = format!(
-        "{}|slim={slim_arms}|layer={layer_mode:?}|{geometry_cache_key}|cape={cape_texture_path:?}|elytra={cape_elytra_texture_path:?}|cape_mode={cape_mode:?}",
+        "{}|slim={slim_arms}|layer={layer_mode:?}|{geometry_cache_key}|dummy={dummy_key:?}|cape={cape_texture_path:?}|elytra={cape_elytra_texture_path:?}|cape_mode={cape_mode:?}",
         texture_path.to_string_lossy(),
     );
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -163,7 +152,7 @@ pub(super) fn skin_player_mesh(
     }
 
     let image = if cape_texture_path.is_some() {
-        DynamicImage::ImageRgba8(RgbaImage::from_pixel(64, 64, Rgba([145, 153, 161, 255])))
+        mannequin_texture(mannequin.as_ref().map(|(_, bytes)| bytes.as_slice()))
     } else {
         open_skin_texture(texture_path).map_err(|error| format!("{error:#}"))?
     };
@@ -246,10 +235,12 @@ pub(super) fn skin_preview_motion_scene_view(
             100.0,
         ),
     };
-    let base_view = if running {
+    let base_view = if gait_time.is_zero() {
+        &meshes.scene_view
+    } else if running {
         &meshes.run_scene_view
     } else {
-        &meshes.scene_view
+        &meshes.walk_scene_view
     };
     let scene_view = base_view
         .with_camera(camera)
@@ -525,10 +516,7 @@ fn build_skin_player_meshes(
 ///
 /// Cape mode hangs one 10x16x1 panel from the body top with its outer face (1, 1)-(11, 17)
 /// toward a viewer behind the player (Bedrock's cape bone is rotated 180° versus Java).
-/// Elytra modes place two vanilla wings, mirroring the skinview3d `ElytraObject` reference:
-/// both 12x22 planes are centered on the spine, each group pivots ±5 from it at the body top,
-/// and the right wing is a mirrored copy of the left. The wing samples the pack's elytra
-/// texture when the pack ships one, otherwise the wing region embedded in the cape texture.
+/// Bedrock uses the default wing pose on foot and the level glide pose when spread.
 fn insert_cape_preview(
     scene: &mut Scene,
     tracks: &mut Vec<TransformTrack>,
@@ -554,8 +542,8 @@ fn insert_cape_preview(
             },
             uv,
             0.0,
-            cape_texture.width() as f32,
-            cape_texture.height() as f32,
+            64.0,
+            32.0,
             false,
         )?);
         let pivot = scene
@@ -563,6 +551,7 @@ fn insert_cape_preview(
                 None,
                 Node::new().with_transform(Transform {
                     translation: Vec3::new(0.0, CAPE_PIVOT_Y, CAPE_PIVOT_Z),
+                    rotation: cape_rotation(0.0)?,
                     ..Transform::IDENTITY
                 }),
             )
@@ -574,9 +563,8 @@ fn insert_cape_preview(
             mesh,
             &textured_skin_material(cape_texture, AlphaMode::Mask),
         )?;
-        let cape_track = cape_motion_track(pivot)?;
-        tracks.push(cape_track.clone());
-        run_tracks.push(cape_track);
+        tracks.push(cape_motion_track(pivot, 0.22, 0.035)?);
+        run_tracks.push(cape_motion_track(pivot, 0.46, 0.045)?);
         return Ok(());
     }
 
@@ -589,85 +577,75 @@ fn insert_cape_preview(
         }
         None => textured_skin_material(cape_texture, AlphaMode::Mask),
     };
+    // vanilla/animations/elytra.animation.json and geometry.elytra in models/mobs.json.
+    // The wing boxes start four units below the pivot. Reflect Bedrock Z into preview space.
+    let (inset, lift, tilt, flare) = match mode {
+        CapePreviewMode::ElytraSpread => (2.0, 2.0, 20_f32, 90_f32),
+        _ => (4.5, 4.0, 15_f32, 13_f32),
+    };
+    let scale = 1.067;
+    let tilt = Quat::from_axis_angle(Vec3::X, tilt.to_radians())
+        .ok_or_else(|| t!("SkinPreview.error.invalid_elytra_angle").to_string())?;
     for side in [-1.0, 1.0] {
-        // +1 is the player's left wing (pivot at +5). Both wings sample the vanilla
-        // texOffs(22, 0) unwrap — the back region (36, 2)-(46, 22) lands on the face a viewer
-        // behind the player sees, where the vanilla and community wing art is authored.
-        let atlas = match elytra_texture {
-            Some(texture) => (texture.width() as f32, texture.height() as f32),
-            None => (cape_texture.width() as f32, cape_texture.height() as f32),
-        };
-        let uv = super::uv::cuboid(22, 0, 10, 20, 2);
         let mesh = Arc::new(build_cuboid_mesh_atlas(
             CuboidSize {
                 width: 10.0,
                 height: 20.0,
                 depth: 2.0,
             },
-            uv,
-            ELYTRA_WING_INFLATE,
-            atlas.0,
-            atlas.1,
-            side < 0.0,
+            super::uv::cuboid(22, 0, 10, 20, 2),
+            0.0,
+            64.0,
+            32.0,
+            side > 0.0,
         )?);
-        let flare = side
-            * match mode {
-                CapePreviewMode::ElytraSpread => ELYTRA_WING_SPREAD_ANGLE,
-                _ => ELYTRA_WING_REST_TILT,
-            };
-        // three.js Euler XYZ applies Z first, then Y, then X, so the hierarchy nests
-        // X (parent) → Y → Z (child). The tiny mirrored yaw is skinview3d's z-fighting
-        // guard for the two overlapping wing planes.
         let pivot = scene
             .insert(
                 None,
                 Node::new().with_transform(Transform {
-                    translation: Vec3::new(side * ELYTRA_PIVOT_X, CAPE_PIVOT_Y, ELYTRA_PIVOT_Z),
-                    rotation: Quat::from_axis_angle(Vec3::X, ELYTRA_WING_REST_TILT)
+                    translation: Vec3::new(
+                        -side * inset * scale,
+                        CAPE_PIVOT_Y + lift * scale,
+                        -2.0 * scale,
+                    ),
+                    rotation: Quat::from_axis_angle(Vec3::Z, side * flare.to_radians())
                         .ok_or_else(|| t!("SkinPreview.error.invalid_elytra_angle").to_string())?,
-                    ..Transform::IDENTITY
+                    scale: Vec3::new(scale, scale, scale),
                 }),
             )
             .map_err(|error| error.to_string())?;
-        let yaw = scene
+        let wing = scene
             .insert(
                 Some(pivot),
                 Node::new().with_transform(Transform {
-                    rotation: Quat::from_axis_angle(Vec3::Y, side * ELYTRA_WING_YAW_JITTER)
-                        .ok_or_else(|| t!("SkinPreview.error.invalid_elytra_angle").to_string())?,
+                    rotation: tilt,
+                    scale: Vec3::new(1.0, 1.0, 2.0),
                     ..Transform::IDENTITY
                 }),
             )
             .map_err(|error| error.to_string())?;
-        let flare_node = scene
-            .insert(
-                Some(yaw),
-                Node::new().with_transform(Transform {
-                    rotation: Quat::from_axis_angle(Vec3::Z, flare)
-                        .ok_or_else(|| t!("SkinPreview.error.invalid_elytra_angle").to_string())?,
-                    ..Transform::IDENTITY
-                }),
-            )
-            .map_err(|error| error.to_string())?;
-        // Both wing planes hang centered on the spine; the mirrored right wing keeps the
-        // same offset with its geometry flipped, exactly like skinview3d's scale.x = -1.
-        let mut offset = ELYTRA_WING_MESH_OFFSET;
-        if side < 0.0 {
-            offset[0] = -offset[0];
-        }
-        insert_mesh_node(scene, flare_node, offset, mesh, &material)?;
+        insert_mesh_node(scene, wing, [side * 5.0, -14.0, -1.0], mesh, &material)?;
     }
     Ok(())
 }
 
-fn cape_motion_track(node: gpui_3d::NodeId) -> Result<TransformTrack, String> {
-    let mut keys = Vec::with_capacity(5);
-    for step in 0..=4u64 {
-        let time = Duration::from_nanos((WALK_PERIOD.as_nanos() * u128::from(step) / 4) as u64);
-        let angle = if step % 2 == 0 { 0.08 } else { 0.2 };
-        let rotation = Quat::from_axis_angle(Vec3::X, angle)
-            .ok_or_else(|| t!("SkinPreview.error.invalid_cape_animation").to_string())?;
-        keys.push(Keyframe::new(time, rotation));
+fn cape_rotation(flap: f32) -> Result<Quat, String> {
+    // animation.player.cape, with the back pointing toward negative Z here.
+    Quat::from_axis_angle(Vec3::X, (6.0 + 126.0 * flap).to_radians())
+        .ok_or_else(|| t!("SkinPreview.error.invalid_cape_animation").to_string())
+}
+
+fn cape_motion_track(
+    node: gpui_3d::NodeId,
+    lift: f32,
+    sway: f32,
+) -> Result<TransformTrack, String> {
+    // Approximate the engine's cape_flap_amount with two delayed pulses per stride.
+    let mut keys = Vec::with_capacity(33);
+    for step in 0..=32 {
+        let phase = std::f32::consts::TAU * step as f32 / 16.0;
+        let flap = lift - sway * (phase - 0.6).cos();
+        keys.push(Keyframe::new(WALK_PERIOD * step / 32, cape_rotation(flap)?));
     }
     Ok(TransformTrack::new(node)
         .with_rotation(RotationTrack::new(keys).map_err(|error| error.to_string())?))
@@ -753,14 +731,14 @@ fn finish_skin_preview(
         .with_sampling(TextureSampling::Nearest);
 
     let run_scene_view = scene_view
-        .clone()
         .with_animation(run_tracks, Duration::ZERO)
         .map_err(|error| error.to_string())?;
     let walk_scene_view = scene_view
         .with_animation(tracks, Duration::ZERO)
         .map_err(|error| error.to_string())?;
     Ok(SkinPreviewMeshes {
-        scene_view: Arc::new(walk_scene_view),
+        scene_view: Arc::new(scene_view),
+        walk_scene_view: Arc::new(walk_scene_view),
         run_scene_view: Arc::new(run_scene_view),
         _textures: textures,
         walk_period: WALK_PERIOD,
