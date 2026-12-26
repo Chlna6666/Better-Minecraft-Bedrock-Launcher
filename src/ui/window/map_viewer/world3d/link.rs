@@ -1332,11 +1332,10 @@ fn apply_edit(
         &world,
         |_| {},
     );
-    if request.request_id != 0 {
-        if let Err(error) = &history_capture {
-            return Err(format!("无法建立撤销记录，未写入世界：{error}"));
-        }
-    }
+    // A zero id only changes where completion is reported (the 2D document).
+    let capture = history_capture.map_err(|error| {
+        t!("MapViewer.world3d.link.history_required", error = error).to_string()
+    })?;
     let result = apply_block_edits(
         &world,
         &edits,
@@ -1351,35 +1350,17 @@ fn apply_edit(
         label = history_label
     )
     .to_string();
-    match (history_capture, result) {
-        (Ok(capture), Ok(result)) => {
+    match result {
+        Ok(result) => {
             complete_after_in_world(capture, &world, message.clone(), |_| {}).map_err(|error| {
                 t!("MapViewer.world3d.link.history_write_failed", error = error).to_string()
             })?;
             Ok((EditInvalidation::chunks(result.affected_chunks).with_block_extent(request.min, request.max).with_metadata(), message))
         }
-        (Ok(capture), Err(error)) => {
+        Err(error) => {
             let _ = complete_failed(capture, error.to_string());
             Err(t!("MapViewer.world3d.link.write_failed", error = error).to_string())
         }
-        (Err(history_error), Ok(result)) => {
-            tracing::warn!(%history_error, "3D edit history capture failed");
-            Ok((
-                EditInvalidation::chunks(result.affected_chunks).with_block_extent(request.min, request.max).with_metadata(),
-                t!(
-                    "MapViewer.world3d.link.message_with_history_capture_failure",
-                    message = message,
-                    history_error = history_error
-                )
-                .to_string(),
-            ))
-        }
-        (Err(history_error), Err(error)) => Err(t!(
-            "MapViewer.world3d.link.write_and_history_capture_failed",
-            error = error,
-            history_error = history_error
-        )
-        .to_string()),
     }
 }
 
@@ -1702,6 +1683,20 @@ fn committed_3d_edit_undo_and_redo_restore_authoritative_block() {
     assert!(conflict.contains("storage source changed"), "{conflict}");
     assert_eq!(read_three(), ["minecraft:sand","minecraft:dirt","minecraft:glass"]);
     assert_eq!(raw_chunk(), external_raw, "failed precondition must not alter any raw record");
+
+    // Pending undo/redo publication must also block the 2D height tools.
+    std::fs::write(history_dir.join("pending-status.json"), b"{}").unwrap();
+    for kind in [
+        World3dBlockEditKind::Clear,
+        World3dBlockEditKind::Fill { block_name: "minecraft:stone".into() },
+    ] {
+        let attempt = apply_edit(&path, &World3dBlockEditRequest {
+            regions: Vec::new(), material: None, request_id: 0, dimension: dim,
+            min: xyz, max: xyz, kind,
+        });
+        assert!(attempt.is_err());
+        assert_eq!(raw_chunk(), external_raw, "blocked height edit must not write any records");
+    }
 }
 
 #[cfg(all(test, windows))]
