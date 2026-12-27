@@ -57,12 +57,18 @@ impl LightVolume {
         if size.contains(&0) || count > 4_194_304 || count != cells.len() {
             return Err(LightError);
         }
-        let mut levels = cells.iter().map(|cell| cell.0 & 15).collect::<Vec<_>>();
-        if has_sky {
-            seed_sky(size, cells, &mut levels);
-            spread(size, cells, &mut levels, 4);
+        let mut levels = cells.iter().map(|cell| cell.emission()).collect::<Vec<_>>();
+        let mut buckets = Buckets::default();
+        for (i, &level) in levels.iter().enumerate() {
+            if level > 1 {
+                buckets[level as usize].push(i as u32);
+            }
         }
-        spread(size, cells, &mut levels, 0);
+        spread::<0>(size, cells, &mut levels, &mut buckets);
+        if has_sky {
+            seed_sky(size, cells, &mut levels, &mut buckets);
+            spread::<4>(size, cells, &mut levels, &mut buckets);
+        }
         Ok(Self {
             size,
             levels: levels.into_boxed_slice(),
@@ -89,61 +95,105 @@ fn index(size: [u32; 3], p: [u32; 3]) -> usize {
     ((p[2] * size[1] + p[1]) * size[0] + p[0]) as usize
 }
 
-fn seed_sky(size: [u32; 3], cells: &[LightCell], levels: &mut [u8]) {
-    for z in 0..size[2] {
-        for x in 0..size[0] {
-            let mut sky = 15u8;
-            for y in (0..size[1]).rev() {
-                let i = index(size, [x, y, z]);
-                let attenuation = cells[i].0 >> 4;
-                if sky != 15 || attenuation != 0 {
-                    sky = sky.saturating_sub(attenuation.max(1));
+type Buckets = [Vec<u32>; 16];
+
+/// Direct sky fills a vertical run at level 15. Only its bottom and the
+/// portions bordering a shorter run can improve another cell. Flooding the
+/// interior of every sunlit air column would enqueue most of a tall world.
+fn seed_sky(size: [u32; 3], cells: &[LightCell], levels: &mut [u8], buckets: &mut Buckets) {
+    let [width, height, depth] = size.map(|n| n as usize);
+    let stride = width * height;
+    let mut bottoms = vec![0usize; width * depth];
+    for z in 0..depth {
+        for x in 0..width {
+            let base = z * stride + x;
+            for y in (0..height).rev() {
+                let i = base + y * width;
+                let attenuation = cells[i].attenuation();
+                if attenuation != 0 {
+                    bottoms[z * width + x] = y + 1;
+                    let sky = 15 - attenuation;
+                    levels[i] |= sky << 4;
+                    if sky > 1 {
+                        buckets[sky as usize].push(i as u32);
+                    }
+                    break;
                 }
-                levels[i] |= sky << 4;
+                levels[i] |= 0xf0;
+            }
+        }
+    }
+    for z in 0..depth {
+        for x in 0..width {
+            let column = z * width + x;
+            let mut end = 0;
+            if x > 0 {
+                end = end.max(bottoms[column - 1]);
+            }
+            if x + 1 < width {
+                end = end.max(bottoms[column + 1]);
+            }
+            if z > 0 {
+                end = end.max(bottoms[column - width]);
+            }
+            if z + 1 < depth {
+                end = end.max(bottoms[column + width]);
+            }
+            for y in bottoms[column]..end {
+                buckets[15].push((z * stride + y * width + x) as u32);
             }
         }
     }
 }
 
-fn spread(size: [u32; 3], cells: &[LightCell], levels: &mut [u8], shift: u8) {
-    let mut buckets: [Vec<usize>; 16] = std::array::from_fn(|_| Vec::new());
-    for (i, value) in levels.iter().enumerate() {
-        let level = (value >> shift) & 15;
-        if level > 1 {
-            buckets[level as usize].push(i);
-        }
-    }
+fn spread<const SHIFT: u8>(
+    size: [u32; 3],
+    cells: &[LightCell],
+    levels: &mut [u8],
+    buckets: &mut Buckets,
+) {
+    let [width, height, _] = size;
+    let stride = width * height;
     for level in (2u8..=15).rev() {
         while let Some(i) = buckets[level as usize].pop() {
-            if (levels[i] >> shift) & 15 != level {
+            if (levels[i as usize] >> SHIFT) & 15 != level {
                 continue;
             }
-            let p = [
-                i as u32 % size[0],
-                i as u32 / size[0] % size[1],
-                i as u32 / size[0] / size[1],
-            ];
-            for (axis, delta) in [(0, -1), (0, 1), (1, -1), (1, 1), (2, -1), (2, 1)] {
-                let value = i64::from(p[axis]) + delta;
-                if value < 0 || value >= i64::from(size[axis]) {
-                    continue;
+            // All vertical full-sky runs were filled by seed_sky. Every
+            // remaining edge costs at least one, for both light channels.
+            let mut visit = |n: u32| {
+                let dst = &mut levels[n as usize];
+                let current = (*dst >> SHIFT) & 15;
+                if current >= level - 1 {
+                    return;
                 }
-                let mut next = p;
-                next[axis] = value as u32;
-                let n = index(size, next);
-                let attenuation = cells[n].0 >> 4;
-                let candidate =
-                    if shift == 4 && level == 15 && axis == 1 && delta == -1 && attenuation == 0 {
-                        15
-                    } else {
-                        level.saturating_sub(attenuation.max(1))
-                    };
-                if candidate > (levels[n] >> shift) & 15 {
-                    levels[n] = (levels[n] & !(15 << shift)) | (candidate << shift);
+                let candidate = level.saturating_sub(cells[n as usize].attenuation().max(1));
+                if candidate > current {
+                    *dst = (*dst & !(15 << SHIFT)) | (candidate << SHIFT);
                     if candidate > 1 {
                         buckets[candidate as usize].push(n);
                     }
                 }
+            };
+            let x = i % width;
+            let y = i / width % height;
+            if x > 0 {
+                visit(i - 1);
+            }
+            if x + 1 < width {
+                visit(i + 1);
+            }
+            if y > 0 {
+                visit(i - width);
+            }
+            if y + 1 < height {
+                visit(i + width);
+            }
+            if i >= stride {
+                visit(i - stride);
+            }
+            if i + stride < cells.len() as u32 {
+                visit(i + stride);
             }
         }
     }

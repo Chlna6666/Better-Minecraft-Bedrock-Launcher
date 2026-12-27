@@ -79,12 +79,8 @@ impl Worker {
         };
         let solved = LightVolume::solve(size, &cells, has_sky).map_err(|e| e.to_string())?;
         let mut levels = Vec::with_capacity((18 * height * 18) as usize);
-        for z in 15..33 {
-            for y in 0..height {
-                for x in 15..33 {
-                    levels.push(solved.packed_at([x, y, z]).unwrap_or(0));
-                }
-            }
+        for row in solved.levels().chunks_exact(48).skip(15 * height as usize).take(18 * height as usize) {
+            levels.extend_from_slice(&row[15..33]);
         }
         Ok(Arc::new(ChunkLighting {
             sources,
