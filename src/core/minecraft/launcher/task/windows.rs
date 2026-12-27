@@ -781,8 +781,7 @@ async fn launch_game(
             if injector_target_path.exists() {
                 remove_readonly(&injector_target_path);
                 if let Ok(disk_bytes) = fs::read(&injector_target_path) {
-                    need_update = bloader::version_string(&disk_bytes).as_deref()
-                        != Some(bloader::embedded_version_string());
+                    need_update = bloader::bytes().map_or(true, |embedded| disk_bytes != embedded);
                 }
             }
 
