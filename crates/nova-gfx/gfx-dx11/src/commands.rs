@@ -14,8 +14,9 @@ pub(crate) mod indirect;
 // Only cache state within one immediate-context render pass. Other D3D11
 // operations and target switches can mutate the context between passes.
 #[derive(Default)]
-struct Dx11PassState {
+struct Dx11PassState<'a> {
     pipeline: Option<u64>,
+    groups: Option<&'a [BindGroupId]>,
     scissor: Option<(i32, i32, i32, i32)>,
     bindings: bindings::Bindings,
 }
@@ -315,7 +316,9 @@ impl Dx11Device {
         let draw_commands = |device: &mut Dx11Device| -> Result<()> {
             let mut state = Dx11PassState::default();
             let mut indirect_count = 0;
-            for command in commands {
+            let mut remaining = commands;
+            while let Some((command, tail)) = remaining.split_first() {
+                remaining = tail;
                 let indirect_index = indirect_count;
                 if indirect::constant_source(command).is_some() {
                     indirect_count += 1;
@@ -336,6 +339,34 @@ impl Dx11Device {
                     &mut state,
                     indirect_index,
                 )?;
+                // The first draw validated the entire binding state. Staging
+                // already validated every argument range. Consume consecutive
+                // matches in place, without regrouping or reordering blends.
+                if let RenderCommand::DrawIndirect(first) = command
+                    && device.indirect_constants.is_active()
+                {
+                    let mut arguments = None;
+                    while let Some((next @ RenderCommand::DrawIndirect(draw), rest)) = remaining.split_first() {
+                        if draw.arguments != first.arguments || draw.pipeline != first.pipeline
+                            || draw.scissor != first.scissor || draw.bind_groups != first.bind_groups
+                        {
+                            break;
+                        }
+                        let buffer = match arguments {
+                            Some(buffer) => buffer,
+                            None => {
+                                let buffer = &device.buffers.get(first.arguments)?.native;
+                                arguments = Some(buffer);
+                                buffer
+                            }
+                        };
+                        device.indirect_constants.bind(&device.context, next, indirect_count)?;
+                        // SAFETY: stage checked this draw's range in the same live buffer.
+                        unsafe { device.context.DrawInstancedIndirect(buffer, draw.offset as u32) };
+                        indirect_count += 1;
+                        remaining = rest;
+                    }
+                }
             }
             Ok(())
         };
@@ -385,14 +416,14 @@ impl Dx11Device {
         }
         Ok(())
     }
-    fn draw_step(
+    fn draw_step<'a>(
         &self,
-        command: &RenderCommand,
+        command: &'a RenderCommand,
         step_scissor: Option<ScissorRect>,
         size: Extent2d,
         color_attachments: &[ColorAttachmentDescriptor],
         has_depth: bool,
-        state: &mut Dx11PassState,
+        state: &mut Dx11PassState<'a>,
         indirect_index: usize,
     ) -> Result<()> {
         let pipeline_id = command.pipeline();
@@ -410,17 +441,6 @@ impl Dx11Device {
         {
             return Err(Error::InvalidInput(
                 "D3D11 pipeline attachment mismatch".into(),
-            ));
-        }
-        let layouts = pipeline
-            .desc
-            .pipeline_layout
-            .map(|id| self.pipeline_layouts.get(id))
-            .transpose()?;
-        let expected = layouts.map_or(&[][..], |value| value.bind_group_layouts.as_slice());
-        if command.bind_groups().len() != expected.len() {
-            return Err(Error::InvalidInput(
-                "bind group count differs from pipeline layout".into(),
             ));
         }
         let scissor = step_scissor.unwrap_or(ScissorRect {
@@ -461,17 +481,34 @@ impl Dx11Device {
                 state.scissor = Some(scissor_key);
             }
         }
-        for (id, layout) in command.bind_groups().iter().zip(expected) {
-            let set = self.sets.get(*id)?;
-            if &set.layout != layout {
-                return Err(Error::InvalidInput("bind group layout mismatch".into()));
+        // Recorded groups are immutable during this pass. A repeated run
+        // needs only the per-draw base constants and indirect arguments.
+        let groups = command.bind_groups();
+        if pipeline_changed || state.groups != Some(groups) {
+            let layouts = pipeline
+                .desc
+                .pipeline_layout
+                .map(|id| self.pipeline_layouts.get(id))
+                .transpose()?;
+            let expected = layouts.map_or(&[][..], |value| value.bind_group_layouts.as_slice());
+            if groups.len() != expected.len() {
+                return Err(Error::InvalidInput(
+                    "bind group count differs from pipeline layout".into(),
+                ));
             }
-            for (slot, stages, binding) in &set.bindings {
-                let changed = state.bindings.changed_stages(*slot, *stages, binding);
-                if !changed.is_empty() {
-                    self.bind(*slot, changed, binding);
+            for (id, layout) in groups.iter().zip(expected) {
+                let set = self.sets.get(*id)?;
+                if &set.layout != layout {
+                    return Err(Error::InvalidInput("bind group layout mismatch".into()));
+                }
+                for (slot, stages, binding) in &set.bindings {
+                    let changed = state.bindings.changed_stages(*slot, *stages, binding);
+                    if !changed.is_empty() {
+                        self.bind(*slot, changed, binding);
+                    }
                 }
             }
+            state.groups = Some(groups);
         }
         let (vertex_offset, instance_offset) = match command {
             RenderCommand::Draw(draw) => (draw.first_vertex, draw.first_instance),
@@ -487,7 +524,7 @@ impl Dx11Device {
             ) && self.indirect_constants.is_active()
             {
                 self.indirect_constants
-                    .bind(&self.context, indirect_index)?;
+                    .bind(&self.context, command, indirect_index)?;
             } else {
                 if let Some((arguments, offset, bytes)) = indirect::constant_source(command) {
                     let buffer = self.buffers.get(arguments)?;
@@ -763,7 +800,8 @@ impl PresentationDevice for Dx11Device {
         }
         for (pass, tag) in passes.iter().zip(tags) {
             let tag = tag.filter(|tag| {
-                tag.stage == GpuTimestampStage::DrawIndirect
+                tag.stage == GpuTimestampStage::Raster
+                    || tag.stage == GpuTimestampStage::DrawIndirect
                     && !pass.commands.is_empty()
                     && pass.commands.iter().all(|command| {
                         matches!(

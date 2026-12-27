@@ -900,6 +900,7 @@ mod platform {
             }
             let resource = create_texture_resource(&self.device, desc)?;
             Ok(self.textures.insert(Dx12Texture {
+                creation_fence: self.next_fence_value,
                 desc: desc.clone(),
                 resource: Some(resource),
                 state: initial_texture_state(desc),
@@ -933,6 +934,10 @@ mod platform {
             for write in writes {
                 plans.push(self.prepare_texture_copy_plan(write)?);
             }
+            self.submit_texture_copies(plans)
+        }
+
+        fn submit_texture_copies(&mut self, plans: Vec<Dx12TextureCopyPlan<'_>>) -> Result<()> {
             if plans.is_empty() {
                 return Ok(());
             }
@@ -945,6 +950,19 @@ mod platform {
             for (plan, allocation) in plans.into_iter().zip(allocations) {
                 copies.push(self.stage_texture_copy(plan, allocation)?);
             }
+            // A resource created since the last graphics submission cannot
+            // be referenced by its in-flight work. COPY can populate these
+            // pages concurrently. Patches to resident pages stay ordered.
+            if self.async_transfer.is_some() && copies.iter().all(|copy| {
+                copy.old_state == D3D12_RESOURCE_STATE_COMMON
+                    && self.textures.get(copy.texture_id).is_ok_and(|texture| {
+                        texture.creation_fence == self.next_fence_value
+                            && matches!(texture.desc.dimension, TextureDimension::D2Array { .. })
+                            && texture.desc.usage == (TextureUsage::SAMPLED | TextureUsage::COPY_DST)
+                    })
+            }) {
+                return self.upload_fresh_arrays(&copies);
+            }
             let fence_value = self.upload_textures_2d(&copies)?;
             self.upload_ring.retire_used_pages(fence_value);
             for copy in &copies {
@@ -952,6 +970,60 @@ mod platform {
                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             }
             Ok(())
+        }
+
+        fn upload_fresh_arrays(&mut self, copies: &[Dx12TextureCopyOwned]) -> Result<()> {
+            let encoder = self.create_copy_command_encoder()?;
+            let result = (|| {
+                self.begin_texture_command_encoder(encoder, None)?;
+                let queries = if trace_queue_timeline() {
+                    let queries = copy_timestamp_queries(&self.device);
+                    if queries.is_none() {
+                        eprintln!("gfx-dx12 timeline copy timestamps unavailable");
+                    }
+                    queries
+                } else { None };
+                let recorded = self.command_encoders.get_mut(encoder)?;
+                let commands = recorded.command_list.as_ref()
+                    .ok_or_else(|| Error::Backend("missing texture COPY command list".into()))?;
+                if let Some(query) = &queries {
+                    // SAFETY: the COPY heap has two slots and the encoder owns it until the join.
+                    unsafe { commands.EndQuery(&query.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
+                }
+                // COMMON is promoted on COPY and decays on completion. Later
+                // sampling can promote it for read-only access on DIRECT.
+                for copy in copies {
+                    recorded.native_buffer_owners.extend([copy.upload.clone(), copy.texture.clone()]);
+                    record_texture_region(commands, copy);
+                }
+                if let Some(query) = queries {
+                    // SAFETY: the 16-byte readback is COPY_DEST and retained with the list.
+                    unsafe {
+                        commands.EndQuery(&query.heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                        commands.ResolveQueryData(&query.heap, D3D12_QUERY_TYPE_TIMESTAMP,
+                            0, 2, &query.readback, 0);
+                    }
+                    recorded.timestamps = Some(query);
+                }
+                self.finish_texture_command_encoder(encoder)?;
+                let (_, join) = self.submit_typed_lists(encoder, Dx12SubmissionQueue::Transfer, false)?;
+                self.upload_ring.retire_used_pages(join);
+                if std::env::var_os("GFX_DX12_TRACE_TIMINGS").is_some() {
+                    eprintln!("gfx-dx12 fresh_array_copy regions={} join={join}", copies.len());
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                if self.command_encoders.get(encoder).is_ok_and(|e| e.submitted) {
+                    // No established join. A primary fence alone cannot
+                    // authorize reuse of these staging bytes after Execute.
+                    self.upload_ring.retire_used_pages(u64::MAX);
+                } else {
+                    self.upload_ring.discard_unsubmitted();
+                }
+                let _ = self.release_temporary_encoder(encoder);
+            }
+            result
         }
 
         fn read_texture_pixels(&mut self, texture_id: TextureId) -> Result<TextureReadback> {
@@ -1214,6 +1286,7 @@ mod platform {
             let format = texture.desc.format;
             let upload_layout = texture_upload_layout(desc, format)?;
             Ok(Dx12TextureCopyPlan {
+                subresource_index: desc.mip_level,
                 write,
                 texture: texture_resource,
                 old_state: texture.state,
@@ -1237,7 +1310,7 @@ mod platform {
                 texture: plan.texture,
                 old_state: plan.old_state,
                 desc,
-                subresource_index: desc.mip_level,
+                subresource_index: plan.subresource_index,
                 format: plan.format,
                 upload_offset: upload.allocation.offset,
                 row_pitch: upload.row_pitch,
@@ -2497,6 +2570,20 @@ mod platform {
             encoder: CommandEncoderId,
             kind: Dx12SubmissionQueue,
         ) -> Result<SubmissionId> {
+            let (fence_value, _) = self.submit_typed_lists(encoder, kind, true)?;
+            Ok(self.submissions.insert(Dx12Submission {
+                fence_value,
+                queue: kind,
+                ready_wake: None,
+            }))
+        }
+
+        fn submit_typed_lists(
+            &mut self,
+            encoder: CommandEncoderId,
+            kind: Dx12SubmissionQueue,
+            wait_for_primary: bool,
+        ) -> Result<(u64, u64)> {
             let expected_type = match kind {
                 Dx12SubmissionQueue::Compute => D3D12_COMMAND_LIST_TYPE_COMPUTE,
                 Dx12SubmissionQueue::Transfer => D3D12_COMMAND_LIST_TYPE_COPY,
@@ -2543,13 +2630,15 @@ mod platform {
             }
             .expect("validated dedicated GPU queue")
             .next_fence_value = next;
-            // GPU-side Wait establishes PRIMARY release -> native COMPUTE/COPY.
-            let input = self.signal_frame()?;
-            // SAFETY: This native queue and the primary fence belong to one
-            // D3D12 device. Wait is GPU-only and ordered before execution.
-            unsafe { queue.Wait(&self.fence, input) }.map_err(|error| {
-                Error::Backend(format!("DX12 {:?} input GPU Wait: {error}", kind,))
-            })?;
+            if wait_for_primary {
+                // GPU-side Wait establishes PRIMARY release -> native COMPUTE/COPY.
+                let input = self.signal_frame()?;
+                // SAFETY: This native queue and the primary fence belong to one
+                // D3D12 device. Wait is GPU-only and ordered before execution.
+                unsafe { queue.Wait(&self.fence, input) }.map_err(|error| {
+                    Error::Backend(format!("DX12 {:?} input GPU Wait: {error}", kind,))
+                })?;
+            }
             self.command_encoders.get_mut(encoder)?.submitted = true;
             // SAFETY: The recorded allocator/list kind matches the executing
             // native COMPUTE/COPY queue and stays alive until the join fence.
@@ -2573,11 +2662,7 @@ mod platform {
                 });
             self.submitted_frames = self.submitted_frames.saturating_add(1);
             self.poll_cleanup();
-            Ok(self.submissions.insert(Dx12Submission {
-                fence_value,
-                queue: kind,
-                ready_wake: None,
-            }))
+            Ok((fence_value, join))
         }
 
         fn submit_deferred(&mut self, encoder: CommandEncoderId) -> Result<SubmissionId> {
@@ -2736,7 +2821,8 @@ mod platform {
                             pass.clear_region,
                             pass.viewport,
                             tags.and_then(|t| t[index]).filter(|tag| {
-                                tag.stage == gfx_core::GpuTimestampStage::DrawIndirect
+                                tag.stage == gfx_core::GpuTimestampStage::Raster
+                                    || tag.stage == gfx_core::GpuTimestampStage::DrawIndirect
                                     && plans.get(index).map_or_else(|| {
                                         !pass.commands.is_empty() && pass.commands.iter().all(|command| {
                                             matches!(command, RenderCommand::DrawIndirect(_) | RenderCommand::DrawIndexedIndirect(_))
@@ -3249,9 +3335,17 @@ mod platform {
             let completed_frame_probes = &mut self.completed_frame_probes;
             let gpu_work_samples = &mut self.gpu_work_samples;
             let gpu_draw_query_pool = &mut self.gpu_draw_query_pool;
+            let graphics = &self.graphics_queue;
+            let transfer = &self.async_transfer;
             self.deferred_command_encoders.retain_mut(|pending| {
                 if pending.fence_value > completed_fence {
                     return true;
+                }
+                if pending._encoder.command_type == D3D12_COMMAND_LIST_TYPE_COPY
+                    && let (Some(queue), Some(query)) = (transfer, pending._encoder.timestamps.as_ref())
+                    && let Ok((start, end)) = read_dx12_timestamp_ticks(&query.readback)
+                {
+                    trace_interval("copy", &queue.queue, start, end);
                 }
                 if pending._encoder.frame_probe
                     && let (Some(queries), Some(frequency)) =
@@ -3287,6 +3381,9 @@ mod platform {
                     if let Some(frequency) = timestamp_frequency
                         && let Ok((start, end)) = read_dx12_timestamp_ticks(&queries.readback)
                     {
+                        if trace_queue_timeline() {
+                            trace_interval("draw", graphics, start, end);
+                        }
                         gpu_work_samples.push(gfx_core::GpuTimestampSample {
                             tag,
                             duration_ticks: end.saturating_sub(start),
@@ -6114,45 +6211,39 @@ mod platform {
             desc: gfx_core::TextureArrayLayerWriteDescriptor,
             data: &[u8],
         ) -> Result<()> {
-            let (resource, old_state, format, mip_levels) = {
+            self.write_texture_array_batch(&[(desc, data)])
+        }
+
+        fn write_texture_array_batch(
+            &mut self,
+            writes: &[(gfx_core::TextureArrayLayerWriteDescriptor, &[u8])],
+        ) -> Result<()> {
+            let caps = self.texture_array_capabilities();
+            let mut plans = Vec::with_capacity(writes.len());
+            for &(desc, data) in writes {
                 let texture = self.textures.get(desc.texture)?;
-                desc.validate_against(
-                    &texture.desc,
-                    self.texture_array_capabilities(),
-                    data.len(),
-                )?;
-                (
-                    texture.resource.clone().ok_or_else(|| {
+                desc.validate_against(&texture.desc, caps, data.len())?;
+                let slice = desc.upload;
+                let descriptor = TextureWriteDescriptor {
+                    texture: desc.texture,
+                    mip_level: slice.mip_level,
+                    origin: slice.origin,
+                    size: slice.extent,
+                    layout: slice.layout,
+                };
+                let format = texture.desc.format;
+                plans.push(Dx12TextureCopyPlan {
+                    subresource_index: desc.subresource_index(texture.desc.mip_level_count)?,
+                    write: TextureWrite { descriptor, data },
+                    texture: texture.resource.clone().ok_or_else(|| {
                         Error::Backend("DX12 layered texture has no resource".into())
                     })?,
-                    texture.state,
-                    texture.desc.format,
-                    texture.desc.mip_level_count,
-                )
-            };
-            let slice = desc.upload;
-            let descriptor = TextureWriteDescriptor {
-                texture: desc.texture,
-                mip_level: slice.mip_level,
-                origin: slice.origin,
-                size: slice.extent,
-                layout: slice.layout,
-            };
-            let upload_layout = texture_upload_layout(descriptor, format)?;
-            let allocation = self.upload_ring.allocate(upload_layout.upload_size)?;
-            let plan = Dx12TextureCopyPlan {
-                write: TextureWrite { descriptor, data },
-                texture: resource,
-                old_state,
-                format,
-                upload_layout,
-            };
-            let mut copy = self.stage_texture_copy(plan, allocation)?;
-            copy.subresource_index = desc.subresource_index(mip_levels)?;
-            let fence = self.upload_textures_2d(std::slice::from_ref(&copy))?;
-            self.upload_ring.retire_used_pages(fence);
-            self.textures.get_mut(desc.texture)?.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            Ok(())
+                    old_state: texture.state,
+                    format,
+                    upload_layout: texture_upload_layout(descriptor, format)?,
+                });
+            }
+            self.submit_texture_copies(plans)
         }
 
         fn write_texture_batch<'a>(
@@ -7400,7 +7491,11 @@ mod platform {
     }
 
     fn initial_texture_state(desc: &TextureDescriptor) -> D3D12_RESOURCE_STATES {
-        if desc.usage.contains(TextureUsage::DEPTH_ATTACHMENT) {
+        if matches!(desc.dimension, TextureDimension::D2Array { .. })
+            && desc.usage == (TextureUsage::SAMPLED | TextureUsage::COPY_DST)
+        {
+            D3D12_RESOURCE_STATE_COMMON
+        } else if desc.usage.contains(TextureUsage::DEPTH_ATTACHMENT) {
             D3D12_RESOURCE_STATE_DEPTH_WRITE
         } else {
             D3D12_RESOURCE_STATE_COPY_DEST
@@ -7508,44 +7603,7 @@ mod platform {
                 }
                 transitioned_textures.push(copy.texture_id);
             }
-            let footprint =
-                windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: copy.upload_offset,
-                    Footprint: windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: format_to_dxgi(copy.format),
-                        Width: copy.desc.size.width(),
-                        Height: copy.desc.size.height(),
-                        Depth: 1,
-                        RowPitch: copy.row_pitch,
-                    },
-                };
-            let mut source = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: core::mem::ManuallyDrop::new(Some(copy.upload.clone())),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: footprint,
-                },
-            };
-            let mut destination = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: core::mem::ManuallyDrop::new(Some(copy.texture.clone())),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: copy.subresource_index,
-                },
-            };
-            // SAFETY: Command list is open and copy locations reference live resources.
-            unsafe {
-                command_list.CopyTextureRegion(
-                    &raw const destination,
-                    copy.desc.origin.x,
-                    copy.desc.origin.y,
-                    0,
-                    &raw const source,
-                    None,
-                );
-            }
-            release_texture_copy_location_resource(&mut source);
-            release_texture_copy_location_resource(&mut destination);
+            record_texture_region(command_list, copy);
         }
         let mut restored_textures = Vec::new();
         for copy in copies {
@@ -7560,6 +7618,47 @@ mod platform {
             );
             restored_textures.push(copy.texture_id);
         }
+    }
+
+    fn record_texture_region(command_list: &ID3D12GraphicsCommandList, copy: &Dx12TextureCopyOwned) {
+        let footprint =
+            windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: copy.upload_offset,
+                Footprint: windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: format_to_dxgi(copy.format),
+                    Width: copy.desc.size.width(),
+                    Height: copy.desc.size.height(),
+                    Depth: 1,
+                    RowPitch: copy.row_pitch,
+                },
+            };
+        let mut source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: core::mem::ManuallyDrop::new(Some(copy.upload.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: footprint,
+            },
+        };
+        let mut destination = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: core::mem::ManuallyDrop::new(Some(copy.texture.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: copy.subresource_index,
+            },
+        };
+        // SAFETY: Command list is open and copy locations reference live resources.
+        unsafe {
+            command_list.CopyTextureRegion(
+                &raw const destination,
+                copy.desc.origin.x,
+                copy.desc.origin.y,
+                0,
+                &raw const source,
+                None,
+            );
+        }
+        release_texture_copy_location_resource(&mut source);
+        release_texture_copy_location_resource(&mut destination);
     }
 
     fn create_dx12_upload_commands(
@@ -7583,12 +7682,55 @@ mod platform {
         })
     }
 
+    fn trace_queue_timeline() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("GFX_DX12_QUEUE_TIMELINE").as_deref() == Ok("1"))
+    }
+
+    // Emit raw calibration pairs. Comparison uses QPC ticks, never a subtraction
+    // between different queues' GPU clocks or a CPU fence-wait duration.
+    fn trace_interval(kind: &str, queue: &ID3D12CommandQueue, start: u64, end: u64) {
+        let (mut gpu, mut qpc) = (0u64, 0u64);
+        // SAFETY: both outputs are writable for the duration of the call.
+        unsafe {
+            if let Ok(hz) = queue.GetTimestampFrequency()
+                && queue.GetClockCalibration(&raw mut gpu, &raw mut qpc).is_ok()
+            {
+                eprintln!("gfx-dx12 timeline kind={kind} start={start} end={end} gpu={gpu} qpc={qpc} hz={hz}");
+            }
+        }
+    }
+
+    fn copy_timestamp_queries(device: &ID3D12Device) -> Option<Dx12TimestampQueries> {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_FEATURE_D3D12_OPTIONS3, D3D12_FEATURE_DATA_D3D12_OPTIONS3,
+            D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP,
+        };
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        // SAFETY: the options struct and byte length match the queried feature.
+        unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3,
+                (&raw mut options).cast(), std::mem::size_of_val(&options) as u32)
+        }.ok()?;
+        if !options.CopyQueueTimestampQueriesSupported.as_bool() { return None; }
+        timestamp_queries_for_heap(device, "DX12 COPY timestamps",
+            D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP).ok()
+    }
+
     fn create_dx12_timestamp_queries(
         device: &ID3D12Device,
         label: &str,
     ) -> Result<Dx12TimestampQueries> {
+        timestamp_queries_for_heap(device, label, D3D12_QUERY_HEAP_TYPE_TIMESTAMP)
+    }
+
+    fn timestamp_queries_for_heap(
+        device: &ID3D12Device,
+        label: &str,
+        heap_type: windows::Win32::Graphics::Direct3D12::D3D12_QUERY_HEAP_TYPE,
+    ) -> Result<Dx12TimestampQueries> {
         let query_desc = D3D12_QUERY_HEAP_DESC {
-            Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+            Type: heap_type,
             Count: 2,
             NodeMask: 0,
         };
@@ -8189,6 +8331,7 @@ mod platform {
 
     #[derive(Clone)]
     struct Dx12Texture {
+        creation_fence: u64,
         desc: TextureDescriptor,
         resource: Option<ID3D12Resource>,
         state: D3D12_RESOURCE_STATES,
@@ -8261,6 +8404,7 @@ mod platform {
     }
 
     struct Dx12TextureCopyPlan<'a> {
+        subresource_index: u32,
         write: TextureWrite<'a>,
         texture: ID3D12Resource,
         old_state: D3D12_RESOURCE_STATES,

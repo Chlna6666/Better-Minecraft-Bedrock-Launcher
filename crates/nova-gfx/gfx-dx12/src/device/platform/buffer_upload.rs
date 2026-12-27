@@ -121,7 +121,8 @@ impl Dx12Device {
                 unsafe { commands.EndQuery(&queries.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
             }
             let mut touched = HashSet::new();
-            for (write, destination, initial_state, source_offset) in &copies {
+            let mut remaining = copies.as_slice();
+            while let Some((write, destination, initial_state, _)) = remaining.first() {
                 let state = if touched.insert(write.descriptor.buffer) {
                     *initial_state
                 } else {
@@ -135,16 +136,34 @@ impl Dx12Device {
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     );
                 }
-                // Upload heaps remain GENERIC_READ, which already includes COPY_SOURCE.
-                // SAFETY: Validated ranges remain live until the submission fence retires.
-                unsafe {
-                    commands.CopyBufferRegion(
-                        destination,
-                        write.descriptor.offset,
-                        &staging,
-                        allocation.offset + *source_offset,
-                        write.data.len() as u64,
-                    );
+                // Keep disjoint, ascending patches in COPY_DEST together.
+                // Break at any overlap or reversal so the transition below
+                // still orders dependent copies exactly as submitted.
+                let id = write.descriptor.buffer;
+                let mut end = 0;
+                while let Some((patch, _, _, source_offset)) = remaining.first() {
+                    if patch.descriptor.buffer != id || patch.descriptor.offset < end {
+                        break;
+                    }
+                    let offset = patch.descriptor.offset;
+                    let start = *source_offset;
+                    end = offset + patch.data.len() as u64;
+                    remaining = &remaining[1..];
+                    // The upload ring packs source bytes in the same order.
+                    while let Some((next, _, _, _)) = remaining.first() {
+                        if next.descriptor.buffer != id || next.descriptor.offset != end {
+                            break;
+                        }
+                        end += next.data.len() as u64;
+                        remaining = &remaining[1..];
+                    }
+                    // SAFETY: Every subrange was validated before staging and
+                    // both resources remain live until the upload fence retires.
+                    unsafe {
+                        commands.CopyBufferRegion(
+                            destination, offset, &staging, allocation.offset + start, end - offset,
+                        );
+                    }
                 }
                 // This transition also orders overlapping writes to the same destination.
                 record_transition_barrier(

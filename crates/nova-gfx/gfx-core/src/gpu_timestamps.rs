@@ -22,6 +22,12 @@ pub enum GpuTimestampStage {
     FroxelInjection,
     /// Native Froxel volumetric integration compute.
     FroxelIntegration,
+    /// Render-pass draws, including fullscreen and mixed command streams.
+    Raster,
+    /// Occlusion depth construction and reduction.
+    Occlusion,
+    /// Frustum and depth tests producing visibility and indirect arguments.
+    Visibility,
 }
 
 /// Correlation key for one Section publication, independent of backend API.

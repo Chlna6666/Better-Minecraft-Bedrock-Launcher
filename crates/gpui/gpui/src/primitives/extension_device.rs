@@ -349,6 +349,21 @@ pub trait ExtensionDevice {
         ))
     }
 
+    /// Upload array slices in order. Earlier writes may take effect on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first validation or upload error.
+    fn write_texture_array_batch(
+        &mut self,
+        writes: &[(gfx_core::TextureArrayLayerWriteDescriptor, &[u8])],
+    ) -> Result<()> {
+        for &(desc, data) in writes {
+            self.write_texture_array_layer(desc, data)?;
+        }
+        Ok(())
+    }
+
     /// Writes several texture subresources as one backend upload batch.
     ///
     /// # Errors
@@ -720,6 +735,13 @@ where
         data: &[u8],
     ) -> Result<()> {
         ResourceDevice::write_texture_array_layer(self, desc, data)
+    }
+
+    fn write_texture_array_batch(
+        &mut self,
+        writes: &[(gfx_core::TextureArrayLayerWriteDescriptor, &[u8])],
+    ) -> Result<()> {
+        ResourceDevice::write_texture_array_batch(self, writes)
     }
 
     fn write_texture_batch(&mut self, writes: &[TextureWrite<'_>]) -> Result<()> {

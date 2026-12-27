@@ -88,6 +88,7 @@ pub struct Shader {
     target_os: Option<String>,
     msl_version: MslVersion,
     vulkan_sampled_table: bool,
+    direct3d_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -108,6 +109,7 @@ impl Shader {
             target_os: None,
             msl_version: MslVersion::V1_0,
             vulkan_sampled_table: false,
+            direct3d_only: false,
         }
     }
 
@@ -124,6 +126,12 @@ impl Shader {
     /// descriptor-array validation. Other backends keep ordinary variants.
     pub fn vulkan_sampled_texture_table(mut self) -> Self {
         self.vulkan_sampled_table = true;
+        self
+    }
+
+    /// Restrict a native Direct3D shader variant to DX11 and DX12 builds.
+    pub fn direct3d_only(mut self) -> Self {
+        self.direct3d_only = true;
         self
     }
 
@@ -358,7 +366,9 @@ impl ShaderSet {
         let mut arms = String::new();
         for prepared in shaders {
             let shader = prepared.shader;
-            if shader.vulkan_sampled_table && backend != Backend::Vulkan {
+            if (shader.vulkan_sampled_table && backend != Backend::Vulkan)
+                || (shader.direct3d_only && !matches!(backend, Backend::Dx11 | Backend::Dx12))
+            {
                 continue;
             }
             for (entry_point, stage) in &shader.entry_points {

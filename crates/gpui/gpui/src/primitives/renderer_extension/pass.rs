@@ -68,7 +68,7 @@ impl RendererExtensionPass {
         let mut passes = owned.iter().map(Self::commands).collect::<Vec<_>>();
         if !owned.iter().any(|pass| pass.run_plan.is_some()) {
             passes.extend_from_slice(tail);
-            if owned.iter().any(|pass| pass.sampled_table.is_some()) {
+            if owned.iter().any(|pass| pass.sampled_table.is_some() || pass.gpu_work_tag.is_some()) {
                 let tables = owned.iter().map(|pass| pass.sampled_table)
                     .chain(std::iter::repeat_n(None, tail.len())).collect::<Vec<_>>();
                 let tags = owned.iter().map(|pass| pass.gpu_work_tag)

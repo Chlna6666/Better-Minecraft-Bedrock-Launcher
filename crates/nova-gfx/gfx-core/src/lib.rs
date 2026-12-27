@@ -784,6 +784,11 @@ bitflags! {
         const STORAGE_WRITE = 1 << 6;
         /// GPU-generated indirect draw arguments.
         const INDIRECT = 1 << 7;
+        /// With INDIRECT, each draw starts at a 16-byte aligned offset,
+        /// with first_vertex (indexed: base_vertex) = 0 and first_instance
+        /// = offset / 16. Indexed records occupy at least two slots.
+        /// Backends can precompute shader base offsets.
+        const INDIRECT_LINEAR_INSTANCES = 1 << 8;
     }
 
     /// Texture usage flags.

@@ -2,6 +2,45 @@ use super::*;
 use gfx_core::BufferWriteDescriptor;
 
 #[test]
+#[ignore = "requires D3D12 hardware with a COPY queue"]
+fn fresh_array_batch_joins_once_and_resident_patches_stay_ordered() {
+    let mut device = Dx12Device::new(&gfx_core::DeviceDescriptor::default()).unwrap();
+    let extent = gfx_core::Extent2d::new(2, 2).unwrap();
+    let texture = device.create_texture(&TextureDescriptor {
+        label: None,
+        size: extent,
+        mip_level_count: 1,
+        format: gfx_core::Format::Rgba8Unorm,
+        usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        memory_location: MemoryLocation::GpuOnly,
+        dimension: TextureDimension::D2Array { layers: 2 },
+        sample_count: 1,
+    }).unwrap();
+    let upload = |layer| gfx_core::TextureArrayLayerWriteDescriptor {
+        texture,
+        upload: gfx_core::TextureArrayLayerUpload {
+            layer,
+            mip_level: 0,
+            origin: gfx_core::Origin2d { x: 0, y: 0 },
+            extent,
+            layout: gfx_core::TextureDataLayout::new(0, 8, 2).unwrap(),
+        },
+    };
+    let transfer = device.async_transfer.as_ref().unwrap().next_fence_value;
+    let primary = device.next_fence_value;
+    device.write_texture_array_batch(&[(upload(0), &[1; 16]), (upload(1), &[2; 16])]).unwrap();
+    assert_eq!(device.next_fence_value, primary + 1);
+    assert_eq!(device.async_transfer.as_ref().unwrap().next_fence_value, transfer + 1);
+    // A subsequent patch to the same SRV cannot race the initial COPY.
+    device.write_texture_array_layer(upload(1), &[3; 16]).unwrap();
+    assert_eq!(device.async_transfer.as_ref().unwrap().next_fence_value, transfer + 1);
+    assert_eq!(device.next_fence_value, primary + 2);
+    gfx_core::SubmissionDevice::wait_queue_idle(&mut device).unwrap();
+    device.poll_cleanup();
+    assert_eq!(device.textures.get(texture).unwrap().state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+}
+
+#[test]
 #[ignore = "requires D3D12 hardware; verifies upload reuse and explicit memory trimming"]
 fn native_buffer_upload_reuses_completed_pages_and_commands() {
     let mut device = Dx12Device::new(&gfx_core::DeviceDescriptor::default()).unwrap();

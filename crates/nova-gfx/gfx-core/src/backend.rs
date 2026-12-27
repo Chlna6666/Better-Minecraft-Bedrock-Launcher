@@ -523,6 +523,21 @@ pub trait ResourceDevice {
         ))
     }
 
+    /// Upload array slices in order. Earlier writes may take effect on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first validation or upload error.
+    fn write_texture_array_batch(
+        &mut self,
+        writes: &[(crate::TextureArrayLayerWriteDescriptor, &[u8])],
+    ) -> Result<()> {
+        for &(desc, data) in writes {
+            self.write_texture_array_layer(desc, data)?;
+        }
+        Ok(())
+    }
+
     /// Writes a batch of texture uploads in order.
     ///
     /// # Errors
