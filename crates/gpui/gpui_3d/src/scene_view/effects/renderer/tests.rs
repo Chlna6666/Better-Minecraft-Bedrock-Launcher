@@ -31,6 +31,9 @@ fn capture_reuse_respects_visibility_and_fog() {
         ..ScreenEffects::default()
     })).unwrap();
     assert!(!same_capture(&effects, &layered));
+    assert_ne!(effects.renderer_type(), layered.renderer_type());
+    let fork = layered.with_scene(Arc::new(layered.scene.fork()));
+    assert!(same_animation(&fork, &layered));
     assert!(same_capture(&uncull, &uncull.clone()));
 }
 
@@ -298,7 +301,9 @@ fn verify_partial_light_tiles<D: Device + TextureTransferDevice>(device: &mut D)
             }),
         )
         .unwrap();
-    let camera = Camera::orthographic(Vec3::Y * 5., Vec3::ZERO, -Vec3::Z, 65., 0.1, 100.);
+    // The light center is 31.83 units from the eye, while its receiver
+    // is 32.04 units away. The sphere must reach both adjacent lists.
+    let camera = Camera::orthographic(Vec3::Y * 26.5, Vec3::ZERO, -Vec3::Z, 65., 0.1, 100.);
     let view = SceneView::new(Arc::new(scene), camera)
         .with_voxel_shading(VoxelShading {
             illumination: VoxelIllumination::Sunlight,
@@ -516,6 +521,13 @@ fn alpha_depth_dx11() {
 #[ignore = "requires native D3D11 layered HDR color/depth readback"]
 fn alpha_depth_effects_dx11() {
     alpha_depth::verify_layered_effects(gfx_dx11::Dx11Device::new(&DeviceDescriptor::default()).unwrap());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "requires native D3D12 layered HDR color/depth readback"]
+fn alpha_depth_effects_dx12() {
+    alpha_depth::verify_layered_effects(gfx_dx12::Dx12Device::new(&DeviceDescriptor::default()).unwrap());
 }
 
 #[cfg(target_os = "windows")]

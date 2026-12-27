@@ -49,36 +49,60 @@ fn sampled_table_variant(source: &str, textures: &[(&str, &str)], entries: &[&st
     shader.wgsl(code)
 }
 
+#[cfg(feature = "gpui-sidecar")]
+fn layered_voxels() -> Shader {
+    // Share the exact shading and UV derivatives with the ordinary 2D path.
+    let mut code = concat!(include_str!("src/pbr.wgsl"), "\n",
+        include_str!("src/scene_view/voxel.wgsl"), "\n",
+        include_str!("src/scene_view/voxel_lighting.wgsl")).to_string();
+    for (image, index) in [("albedo_texture", "albedo_index"), ("normal_texture", "normal_index"),
+        ("material_texture", "metallic_roughness_index")] {
+        let declaration = code.lines().find(|line| line.contains(&format!("var {image}:"))).unwrap().to_owned();
+        code = code.replace(&declaration, &declaration.replace("texture_2d<", "texture_2d_array<"));
+        let site = format!("textureSampleGrad({image},material_sampler,voxel_tiled_uv(input),");
+        assert!(code.contains(&site));
+        code = code.replace(&site, &format!("{site}i32(draw.{index}),"));
+    }
+    code = code.replace("textureSample(albedo_texture, material_sampler, vec2<f32>(0.5, 0.5))",
+        "textureSample(albedo_texture, material_sampler, vec2<f32>(0.5, 0.5), i32(draw.albedo_index))");
+    let mut shader = Shader::new("layered_voxels").target_os("windows").direct3d_only();
+    for entry in ["fs_voxel", "fs_voxel_unmasked", "fs_voxel_capture", "fs_voxel_deferred",
+        "fs_voxel_deferred_opaque", "fs_voxel_attributes_opaque", "fs_voxel_surface",
+        "fs_voxel_albedo", "fs_voxel_attributes_mrt", "fs_voxel_shadow"] {
+        let name = format!("{entry}_layers");
+        code = code.replace(&format!("fn {entry}("), &format!("fn {name}("));
+        shader = shader.entry(name, ShaderStage::Fragment);
+    }
+    shader.wgsl(code)
+}
+
 fn main() {
     // Standalone games need only the offscreen renderer artifacts. The
     // optional GPUI sidecar generates its extra CSM/Froxel/UI shader set
     // solely when the UI adapter feature is enabled.
-    // Froxel-enabled screen shaders share all PBR, SSR, MSAA and geometry
-    // code with the legacy shader. Only the fog source is replaced at BUILD
-    // time; there is no extra parser or shader compilation in the render loop.
     #[cfg(feature = "gpui-sidecar")]
-    const REPLACE_FOG: &str = "let fog=fog_volume(ray,distance_limit);";
-    #[cfg(feature = "gpui-sidecar")]
-    const FROXEL_FOG: &str = "let fog=froxel_fog(uv,distance_limit);";
-    #[cfg(feature = "gpui-sidecar")]
-    let screen_froxel = concat!(
-        include_str!("src/pbr.wgsl"), "\n",
-        include_str!("src/scene_view/effects/frame.wgsl"), "\n",
-        include_str!("src/scene_view/effects/screen_depth.wgsl"), "\n",
-        include_str!("src/scene_view/effects/screen.wgsl")
-    ).replace(REPLACE_FOG,FROXEL_FOG)
-        + "\n" + include_str!("src/scene_view/effects/froxel_composite.wgsl");
-    #[cfg(feature = "gpui-sidecar")]
-    let screen_froxel_ms = concat!(
-        include_str!("src/pbr.wgsl"), "\n",
-        include_str!("src/scene_view/effects/frame.wgsl"), "\n",
-        include_str!("src/scene_view/effects/screen_depth_ms.wgsl"), "\n",
-        include_str!("src/scene_view/effects/screen.wgsl"), "\n",
-        include_str!("src/scene_view/effects/screen_ms_entries.wgsl")
-    ).replace(REPLACE_FOG,FROXEL_FOG)
-        + "\n" + include_str!("src/scene_view/effects/froxel_composite.wgsl");
-    #[cfg(feature = "gpui-sidecar")]
-    assert!(screen_froxel.contains(FROXEL_FOG) && screen_froxel_ms.contains(FROXEL_FOG));
+    let screen = |name, multisampled, froxel| {
+        let mut shader = Shader::new(name)
+            .wgsl_file("src/pbr.wgsl")
+            .wgsl_file("src/scene_view/effects/frame.wgsl")
+            .wgsl_file(if multisampled {
+                "src/scene_view/effects/screen_depth_ms.wgsl"
+            } else {
+                "src/scene_view/effects/screen_depth.wgsl"
+            })
+            .wgsl_file("src/scene_view/effects/screen.wgsl")
+            .wgsl_file("src/scene_view/effects/default_medium.wgsl")
+            .wgsl_file("src/scene_view/effects/default_environment.wgsl")
+            .wgsl_file(if froxel {
+                "src/scene_view/effects/froxel_composite.wgsl"
+            } else {
+                "src/scene_view/effects/screen_fog.wgsl"
+            });
+        if multisampled {
+            shader = shader.wgsl_file("src/scene_view/effects/screen_ms_entries.wgsl");
+        }
+        shader
+    };
     let backends = if cfg!(feature = "gpui-shader-backends") {
         BackendSelection::FeaturesWithStubs
     } else {
@@ -101,7 +125,7 @@ fn main() {
             concat!(include_str!("src/pbr.wgsl"), "\n", include_str!("src/scene_view.wgsl")),
             &[("albedo_texture", "albedo_index"), ("normal_map_texture", "normal_index"),
                 ("occlusion_texture", "occlusion_index"), ("metallic_roughness_texture", "metallic_roughness_index")],
-            &["fs_main", "fs_main_unmasked", "fs_hdr", "fs_hdr_unmasked", "fs_scene_attributes_opaque", "fs_scene_surface", "fs_scene_albedo", "fs_scene_attributes_mrt", "fs_scene_shadow"],
+            &["fs_main", "fs_main_unmasked", "fs_hdr", "fs_hdr_unmasked", "fs_scene_deferred", "fs_scene_deferred_opaque", "fs_scene_attributes_opaque", "fs_scene_surface", "fs_scene_albedo", "fs_scene_attributes_mrt", "fs_scene_shadow"],
             capacity,
         ))
         .shader(sampled_table_variant(
@@ -109,27 +133,18 @@ fn main() {
                 include_str!("src/scene_view/voxel_lighting.wgsl")),
             &[("albedo_texture", "albedo_index"), ("normal_texture", "normal_index"),
                 ("material_texture", "metallic_roughness_index")],
-            &["fs_voxel", "fs_voxel_unmasked", "fs_voxel_capture", "fs_voxel_attributes_opaque", "fs_voxel_surface", "fs_voxel_albedo", "fs_voxel_attributes_mrt", "fs_voxel_shadow"],
+            &["fs_voxel", "fs_voxel_unmasked", "fs_voxel_capture", "fs_voxel_deferred", "fs_voxel_deferred_opaque", "fs_voxel_attributes_opaque", "fs_voxel_surface", "fs_voxel_albedo", "fs_voxel_attributes_mrt", "fs_voxel_shadow"],
             capacity,
         ));
         }
-        shaders = shaders.shader(
+        shaders = shaders.shader(layered_voxels()).shader(
             Shader::new("sidecar_composite")
                 .wgsl_file("src/scene_view/sidecar_composite.wgsl")
                 .entry("vs_sidecar_composite", ShaderStage::Vertex)
                 .entry("fs_sidecar_composite", ShaderStage::Fragment),
         )
         .shader(
-            Shader::new("screen_effects")
-                .wgsl(concat!(
-                    include_str!("src/pbr.wgsl"),
-                    "\n",
-                    include_str!("src/scene_view/effects/frame.wgsl"),
-                    "\n",
-                    include_str!("src/scene_view/effects/screen_depth.wgsl"),
-                    "\n",
-                    include_str!("src/scene_view/effects/screen.wgsl")
-                ))
+            screen("screen_effects", false, false)
                 .entry("vs_effects", ShaderStage::Vertex)
                 .entry("fs_effects", ShaderStage::Fragment)
                 .entry("fs_composite", ShaderStage::Fragment),
@@ -137,18 +152,7 @@ fn main() {
         // Same body, but the depth inputs are `texture_multisampled_2d`, so the screen
         // composite can read the multisampled geometry depth directly at sample zero.
         .shader(
-            Shader::new("screen_effects_ms")
-                .wgsl(concat!(
-                    include_str!("src/pbr.wgsl"),
-                    "\n",
-                    include_str!("src/scene_view/effects/frame.wgsl"),
-                    "\n",
-                    include_str!("src/scene_view/effects/screen_depth_ms.wgsl"),
-                    "\n",
-                    include_str!("src/scene_view/effects/screen.wgsl"),
-                    "\n",
-                    include_str!("src/scene_view/effects/screen_ms_entries.wgsl")
-                ))
+            screen("screen_effects_ms", true, false)
                 .entry("fs_effects_ms", ShaderStage::Fragment)
                 .entry("fs_composite_ms", ShaderStage::Fragment),
         )
@@ -177,22 +181,19 @@ fn main() {
                 .entry("cs_light_tiles", ShaderStage::Compute),
         )
         .shader(
-            Shader::new("screen_effects_froxel")
-                .wgsl(screen_froxel)
+            screen("screen_effects_froxel", false, true)
                 .entry("fs_effects_froxel", ShaderStage::Fragment),
         )
         .shader(
-            Shader::new("screen_effects_froxel_ms")
-                .wgsl(screen_froxel_ms)
+            screen("screen_effects_froxel_ms", true, true)
                 .entry("fs_effects_froxel_ms", ShaderStage::Fragment),
         )
         .shader(
             Shader::new("froxel_inject").msl_version(MslVersion::V2_0)
-                .wgsl(concat!(
-                    include_str!("src/scene_view/effects/frame.wgsl"),
-                    "\n",
-                    include_str!("src/scene_view/effects/froxel_inject.wgsl")
-                ))
+                .wgsl_file("src/scene_view/effects/frame.wgsl")
+                .wgsl_file("src/scene_view/effects/froxel_inject.wgsl")
+                .wgsl_file("src/scene_view/effects/default_medium.wgsl")
+                .wgsl("@compute @workgroup_size(8,8,4) fn cs_froxel_inject(@builtin(global_invocation_id) id:vec3<u32>){inject_medium(id);}")
                 .entry("cs_froxel_inject", ShaderStage::Compute),
         )
         .shader(
@@ -222,6 +223,8 @@ fn main() {
                 ))
                 .entry("fs_hdr", ShaderStage::Fragment)
                 .entry("fs_hdr_unmasked", ShaderStage::Fragment)
+                .entry("fs_scene_deferred", ShaderStage::Fragment)
+                .entry("fs_scene_deferred_opaque", ShaderStage::Fragment)
                 .entry("fs_scene_attributes_opaque", ShaderStage::Fragment)
                 .entry("fs_scene_surface", ShaderStage::Fragment)
                 .entry("fs_scene_albedo", ShaderStage::Fragment)
@@ -233,6 +236,12 @@ fn main() {
                 .wgsl_file("src/scene_view/cull.wgsl")
                 .entry("cs_cull", ShaderStage::Compute)
                 .entry("cs_cull_singletons", ShaderStage::Compute),
+        )
+        .shader(
+            Shader::new("generated_runs")
+                .wgsl_file("src/scene_view/generated_runs.wgsl")
+                .entry("cs_generated_runs", ShaderStage::Compute)
+                .entry("cs_order_draws", ShaderStage::Compute),
         )
         .shader(
             Shader::new("draw_compaction")
@@ -294,6 +303,7 @@ fn main() {
                 .entry("vs_voxel", ShaderStage::Vertex)
                 .entry("vs_voxel_gpu", ShaderStage::Vertex)
                 .entry("vs_generated_voxel", ShaderStage::Vertex)
+                .entry("vs_generated_runs", ShaderStage::Vertex)
                 .entry("fs_voxel", ShaderStage::Fragment)
                 .entry("fs_voxel_unmasked", ShaderStage::Fragment),
         )
@@ -307,6 +317,8 @@ fn main() {
                     include_str!("src/scene_view/voxel_lighting.wgsl")
                 ))
                 .entry("fs_voxel_capture", ShaderStage::Fragment)
+                .entry("fs_voxel_deferred", ShaderStage::Fragment)
+                .entry("fs_voxel_deferred_opaque", ShaderStage::Fragment)
                 .entry("fs_voxel_attributes_opaque", ShaderStage::Fragment)
                 .entry("fs_voxel_surface", ShaderStage::Fragment)
                 .entry("fs_voxel_albedo", ShaderStage::Fragment)

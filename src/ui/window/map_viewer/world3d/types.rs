@@ -428,6 +428,8 @@ pub struct World3dChunkCompletion {
 /// Streaming status shown in the HUD.
 #[derive(Clone, Debug)]
 pub struct ChunkServiceStatus {
+    #[cfg(test)]
+    pub stream_idle: bool,
     pub generation: u64,
     pub dimension: Dimension,
     pub radius: i32,
@@ -457,6 +459,8 @@ pub struct ChunkServiceStatus {
 impl Default for ChunkServiceStatus {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            stream_idle: false,
             generation: 0,
             dimension: Dimension::Overworld,
             radius: WORLD3D_DEFAULT_VIEW_RADIUS,

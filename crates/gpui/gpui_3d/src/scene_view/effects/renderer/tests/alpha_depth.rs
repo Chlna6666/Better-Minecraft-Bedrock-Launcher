@@ -107,6 +107,8 @@ pub(super) fn verify_layered_effects<D: Device + TextureTransferDevice>(mut devi
             .with_screen_effects(Some(settings))
             .unwrap();
         let colors = draw(&mut device, &mut renderer, &context, &view, &target, &depth);
+        assert!(renderer.hdr.deferred());
+        assert!(renderer.scenes[&view.id].targets.surface_depth.is_none());
         let blend = &colors[(27 * 64 + 23) * 4..][..4];
         let wall = &colors[(48 * 64 + 23) * 4..][..4];
         assert!(

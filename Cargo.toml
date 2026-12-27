@@ -37,6 +37,7 @@ all = "warn"
 pedantic = "warn"
 
 [build-dependencies]
+gfx-shader-build = { path = "crates/nova-gfx/gfx-shader-build" }
 chrono = "0.4.44"
 hex = "0.4.3"
 oxipng = { version = "9.1.5", default-features = false }
@@ -46,6 +47,7 @@ toml = "0.8.23"
 zstd = "0.14.0"
 
 [dependencies]
+gfx-core = { path = "crates/nova-gfx/gfx-core" }
 ring = "0.17.14"
 gpui_platform = { path = "crates/gpui/gpui_platform" }
 mimalloc = { version = "0.1.52", features = ["extended"] }
@@ -236,7 +238,6 @@ keyring = { version = "3.6.3", default-features = false, features = ["async-io",
 bedrock-scene = { path = "crates/bedrock-scene", features = ["test-support"] }
 bedrock-leveldb = { path = "crates/bedrock-leveldb" }
 gpui = { path = "crates/gpui/gpui", default-features = false, features = ["test-support"] }
-gfx-core = { path = "crates/nova-gfx/gfx-core" }
 gfx-vulkan = { path = "crates/nova-gfx/gfx-vulkan" }
 
 [target.'cfg(windows)'.dev-dependencies]

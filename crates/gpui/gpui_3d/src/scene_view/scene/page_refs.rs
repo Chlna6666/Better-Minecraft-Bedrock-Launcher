@@ -92,6 +92,20 @@ impl PageRefs {
         self.users.keys().copied().collect()
     }
 
+    /// Replaced generations have already been removed from the live map.
+    /// Keep bindings for pages still shared by any surviving section.
+    pub(super) fn collect_unreferenced(
+        &self,
+        replaced: &MeshResources,
+        pages: &mut HashSet<BufferId>,
+    ) {
+        Self::visit(replaced, |page| {
+            if !self.users.contains_key(&page) {
+                pages.insert(page);
+            }
+        });
+    }
+
     /// A physical page becomes orphaned only if every live compact-Mesh
     /// reference belongs to the removed IDs. Duplicate IDs are ignored.
     pub(super) fn orphaned(
@@ -187,10 +201,7 @@ mod tests {
         assert!(!refs.has_non_generated_quads());
     }
 
-    #[test]
-    fn conservative_generated_only_proof_falls_back_on_any_other_mesh() {
-        let mut refs = PageRefs::default();
-        assert!(!refs.only_generated_meshes());
+    fn generated_mesh() -> MeshResources {
         let mut generated = mesh(8);
         generated.generated = Some(crate::scene_view::generated::GeneratedMesh {
             templates: BufferId::from_parts(9, 1),
@@ -202,6 +213,14 @@ mod tests {
             argument_base: 0,
             argument_page_bytes: 0,
         });
+        generated
+    }
+
+    #[test]
+    fn conservative_generated_only_proof_falls_back_on_any_other_mesh() {
+        let mut refs = PageRefs::default();
+        assert!(!refs.only_generated_meshes());
+        let generated = generated_mesh();
         refs.insert(&generated, true);
         assert!(refs.only_generated_meshes());
         let plain = mesh(11);
@@ -211,6 +230,18 @@ mod tests {
         assert!(refs.only_generated_meshes());
         refs.remove(&generated, true);
         assert!(!refs.only_generated_meshes());
+    }
+
+    #[test]
+    fn replaced_generation_keeps_shared_faces_and_retires_only_unused_pages() {
+        let mut refs = PageRefs::default();
+        let old = generated_mesh();
+        refs.insert(&old, true);
+        refs.insert(&mesh(8), true);
+        refs.remove(&old, true);
+        let mut pages = HashSet::new();
+        refs.collect_unreferenced(&old, &mut pages);
+        assert_eq!(pages, HashSet::from([BufferId::from_parts(9, 1), BufferId::from_parts(10, 1)]));
     }
 
     #[test]

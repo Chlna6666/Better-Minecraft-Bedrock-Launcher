@@ -23,9 +23,55 @@ pub enum ScreenTransparency {
     AlphaBlend,
 }
 
+/// Application-owned shader stages using the screen pass bindings and frame layout.
+/// Each provider type must return immutable artifacts for its lifetime.
+pub trait ScreenShader: 'static {
+    /// Resolve fs_effects (including _ms, _froxel and _froxel_ms) and cs_froxel_inject.
+    fn lookup(backend: gfx_core::BackendKind, entry: &str) -> Option<gfx_core::EmbeddedShader>;
+}
+
+/// Identifies a precompiled screen program in the renderer cache.
+#[derive(Clone, Copy, Debug)]
+pub struct ScreenProgram {
+    pub(super) id: std::any::TypeId,
+    pub(super) layered_id: std::any::TypeId,
+    lookup: fn(gfx_core::BackendKind, &str) -> Option<gfx_core::EmbeddedShader>,
+}
+
+impl ScreenProgram {
+    /// Scope the renderer and its pipelines to a single shader provider.
+    pub fn new<S: ScreenShader>() -> Self {
+        Self {
+            id: std::any::TypeId::of::<(EffectsRenderer, S)>(),
+            layered_id: std::any::TypeId::of::<(EffectsRenderer, S, ScreenTransparency)>(),
+            lookup: S::lookup,
+        }
+    }
+
+    fn binary(
+        self,
+        context: &gpui::RendererExtensionContext,
+        stage: gfx_core::ShaderStage,
+        entry: &str,
+    ) -> gpui::Result<gfx_core::ShaderBinary> {
+        let backend = context.backend_kind();
+        let shader = (self.lookup)(backend, entry)
+            .ok_or_else(|| anyhow::anyhow!("missing screen shader {entry} for {backend:?}"))?;
+        Ok(shader.to_binary(stage, entry)?)
+    }
+}
+
+impl PartialEq for ScreenProgram {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
 /// Screen-space and atmospheric options. Disabled by default on ordinary SceneViews.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScreenEffects {
+    /// Optional application resolve. None uses the built-in environment and tone curve.
+    pub shader: Option<ScreenProgram>,
     /// Enables screen-space reflections and their sky/environment fallback.
     pub reflections: bool,
     /// Enables water refraction, absorption, Fresnel reflection and animated wave normals.
@@ -60,6 +106,7 @@ pub struct ScreenEffects {
 impl Default for ScreenEffects {
     fn default() -> Self {
         Self {
+            shader: None,
             reflections: true,
             water: true,
             transparency: ScreenTransparency::Transmission,

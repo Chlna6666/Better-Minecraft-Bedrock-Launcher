@@ -3,6 +3,15 @@
 @group(0) @binding(1) var opaque_depth:texture_multisampled_2d<f32>;
 @group(0) @binding(3) var surface_depth:texture_multisampled_2d<f32>;
 @group(0) @binding(4) var albedos:texture_multisampled_2d<f32>;
+// The combined pass clears HDR and material alpha to zero. Restore the
+// original material clear alpha (one) for uncovered samples at MSAA edges.
+fn uncovered_samples(at:vec2<i32>)->f32{
+    var uncovered=0.0;
+    for(var i=1;i<4;i++){
+        uncovered+=select(0.0,0.25,textureLoad(surface_depth,at,i).r>=1.0);
+    }
+    return uncovered;
+}
 // Resolve multi-sample albedo in screen space, retaining coverage without a
 // second geometry pass or an extra native color-resolve attachment.
 fn load_material_albedo(at:vec2<i32>)->vec4<f32>{

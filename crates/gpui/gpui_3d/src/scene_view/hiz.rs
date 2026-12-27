@@ -17,6 +17,7 @@ pub(super) struct HiZ {
     count: usize,
     clear_pending: bool,
     selection_eye: Option<Vec3>,
+    selection_cutoff: Option<SelectionCutoff>,
     // Last successfully uploaded Hi-Z box header. Tracking the exact encoded
     // bytes avoids a tiny driver upload on otherwise unchanged camera samples.
     uploaded_header: Option<[u8; 16]>,
@@ -75,7 +76,7 @@ impl HiZ {
                     16 + max_boxes * 32,
                     BufferUsage::STORAGE | BufferUsage::COPY_DST,
                 ),
-                (8 * 256, BufferUsage::UNIFORM | BufferUsage::COPY_DST),
+                (5 * 256, BufferUsage::UNIFORM | BufferUsage::COPY_DST),
             ] {
                 buffers.push(device.create_buffer(&BufferDescriptor {
                     label: Some("gpui_3d Hi-Z".into()),
@@ -109,8 +110,8 @@ impl HiZ {
                     .flat_map(u32::to_le_bytes)
                     .collect::<Vec<_>>(),
             )?;
-            let mut levels = vec![0u8; 8 * 256];
-            for level in 1..8 {
+            let mut levels = vec![0u8; 5 * 256];
+            for level in 1..5 {
                 levels[level * 256..level * 256 + 4].copy_from_slice(&(level as u32).to_le_bytes());
             }
             device.write_buffer(buffers[2], 0, &levels)?;
@@ -137,6 +138,7 @@ impl HiZ {
             compute_caps,
             clear_pending: false,
             selection_eye: None,
+            selection_cutoff: None,
             uploaded_header: None,
             words,
             max_boxes,
@@ -160,6 +162,16 @@ impl HiZ {
                 eye,
                 limit,
             )
+        })
+    }
+
+    /// Compare both sides of a streamed edit against the last uploaded quotas.
+    /// The anchor stays fixed until upload_selection refreshes the entire set.
+    pub(super) fn affected(&self, prepared: &crate::PreparedScene, nodes: &[crate::NodeId]) -> bool {
+        nodes.iter().any(|&id| {
+            prepared.occluder_envelope(id).is_some_and(|(bounds, area)| {
+                self.selection_cutoff.as_ref().is_none_or(|cutoff| cutoff.may_rank(bounds, area))
+            })
         })
     }
 
@@ -199,6 +211,7 @@ impl HiZ {
         }
         let selected = select(self.max_boxes);
         let count = selected.len();
+        let cutoff = SelectionCutoff::from_ranked(&selected, eye, self.max_boxes);
         // Estimate tile cost from occluder footprint, not just box count. Shadow
         // uses a 96-unit orthographic view; perspective Hi-Z uses distance to the
         // nearest point on the AABB as a conservative cost proxy. No GPU readback.
@@ -243,6 +256,7 @@ impl HiZ {
         self.clear_pending |= self.count > 0;
         self.count = count;
         self.selection_eye = Some(eye);
+        self.selection_cutoff = cutoff;
         Ok(())
     }
 
@@ -279,11 +293,11 @@ impl HiZ {
             ),
             depth,
         ];
-        // All seven mip reduction bindings are tiny fixed-size arrays. Keep
+        // All four mip reduction bindings are tiny fixed-size arrays. Keep
         // them on the stack and submit their ordered stages as one batch.
         // Vulkan and D3D12 record one native command buffer with inter-stage
         // barriers; D3D11/OpenGL retain the ordered single-dispatch fallback.
-        let reduction_bindings: [[ComputeBufferBinding; 2]; 7] =
+        let reduction_bindings: [[ComputeBufferBinding; 2]; 4] =
             std::array::from_fn(|index| {
                 let level = index + 1;
                 [
@@ -297,7 +311,7 @@ impl HiZ {
                     ),
                 ]
             });
-        let mut dispatches = Vec::with_capacity(if self.shadow { 2 } else { 9 });
+        let mut dispatches = Vec::with_capacity(if self.shadow { 2 } else { 6 });
         dispatches.push(ComputeDispatch {
             shader: self.shaders[0]
                 .ok_or_else(|| anyhow::anyhow!("Hi-Z clear shader is unavailable"))?,
@@ -326,10 +340,9 @@ impl HiZ {
                 }
             }
         }
-        // Dependence: clear -> raster -> mip1 -> ... -> mip7. Do not merge
-        // the shaders themselves: the native backends insert memory barriers
-        // between ordered dispatches in this single submission.
-        device.dispatch_compute_batch(&dispatches)?;
+        // The last workgroup owns mip 4 through 7. Earlier levels need
+        // device-wide ordering, supplied by the dispatch batch.
+        super::culling::dispatch_profiled(device, &dispatches, gfx_core::GpuTimestampStage::Occlusion)?;
         self.clear_pending = false;
         Ok(())
     }
@@ -350,6 +363,35 @@ struct ScoredOccluder<'a> {
     occluder: &'a Occluder,
     distance_sq: f32,
     coverage: f32,
+}
+
+struct SelectionCutoff {
+    eye: Vec3,
+    farthest_near: f32,
+    least_coverage: f32,
+}
+
+impl SelectionCutoff {
+    fn from_ranked(selected: &[ScoredOccluder<'_>], eye: Vec3, limit: usize) -> Option<Self> {
+        if selected.len() != limit || limit < 2 {
+            return None;
+        }
+        // A scene that fits exactly can take the unranked path. Its
+        // zero coverage yields no safe rejection until a full ranking.
+        let (near, covered) = selected.split_at((limit / 4).max(1));
+        let least_coverage = covered.iter().map(|s| s.coverage).fold(f32::INFINITY, f32::min);
+        (least_coverage > 0.0 && least_coverage.is_finite()).then(|| Self {
+            eye,
+            farthest_near: near.iter().map(|s| s.distance_sq).fold(0.0, f32::max),
+            least_coverage,
+        })
+    }
+
+    fn may_rank(&self, bounds: Aabb, max_face_area: f32) -> bool {
+        let distance = distance_squared(bounds, self.eye);
+        let coverage = max_face_area / (distance + 16.0);
+        !(distance > self.farthest_near && coverage.is_finite() && coverage < self.least_coverage)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -681,6 +723,15 @@ mod occluder_selection_tests {
         let selected = select_hiz_occluders(
             proxies.chunks(24).map(summarize_group), eye, limit,
         );
+        let cutoff = SelectionCutoff::from_ranked(&selected, eye, limit).unwrap();
+        for winner in &selected {
+            let b = winner.occluder;
+            assert!(cutoff.may_rank(b.bounds, b.face_area()));
+        }
+        let far = proxy([10000., 0., 0.], [10001., 1., 1.], 1);
+        assert!(!cutoff.may_rank(far.bounds, far.face_area()));
+        assert!(cutoff.may_rank(far.bounds, f32::INFINITY));
+        assert!(SelectionCutoff::from_ranked(&selected[..limit-1], eye, limit).is_none());
         let mut actual = selected
             .iter()
             .map(|entry| entry.occluder.bounds.min.x as usize - 1)

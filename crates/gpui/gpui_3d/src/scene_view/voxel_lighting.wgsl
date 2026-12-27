@@ -40,6 +40,11 @@ fn sky_radiance(direction:vec3<f32>)->vec3<f32> {
     return mix(vec3<f32>(0.28,0.36,0.48),vec3<f32>(0.08,0.22,0.5),height)*frame.voxel_settings.z;
 }
 
+// Decode the material first. AO and cell illumination are linear factors,
+// not part of the sRGB texture. Capture and shadow subtraction must agree.
+fn voxel_linear_base(input:VoxelOutput,color:vec3<f32>)->vec3<f32> {
+    return select(color,srgb_linear(color),frame.sun_color.w>0.5)*input.illumination;
+}
 fn shade_surface(input:VoxelOutput,draw:DrawParams,color:vec3<f32>)->vec3<f32> {
     let n=surface_normal(input,draw);
     let v=normalize(frame.camera_position-input.world_position);
@@ -51,7 +56,7 @@ fn shade_surface(input:VoxelOutput,draw:DrawParams,color:vec3<f32>)->vec3<f32> {
     }
     metallic=clamp(metallic,0.0,1.0);roughness=clamp(roughness,0.06,1.0);
     let base_color=clamp(color,vec3<f32>(0.0),vec3<f32>(1.0));
-    let base=select(base_color,srgb_linear(base_color),frame.sun_color.w>0.5);
+    let base=voxel_linear_base(input,base_color);
     let sun=frame.sun_direction.xyz;
     let direct=cook_torrance_lighting(base,metallic,roughness,n,v,sun,frame.sun_color.rgb*frame.sun_direction.w*3.0)*sun_visibility(input.world_position,n);
     let f0=mix(vec3<f32>(0.04),base,metallic);

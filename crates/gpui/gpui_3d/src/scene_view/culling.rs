@@ -1,6 +1,6 @@
 //! Resident batch bounds and compute-generated indirect arguments.
 
-use super::{FRAME_PARAMS_STRIDE, gpu::{buffer_memory_location, dx11_streaming_headroom}, scene::DrawBatchRange};
+use super::{FRAME_PARAMS_STRIDE, gpu::{buffer_memory_location, streaming_draw_headroom}, scene::DrawBatchRange};
 use crate::{Aabb, NodeId, PreparedDraw};
 use anyhow::{Context as _, anyhow};
 use gfx_core::{
@@ -37,6 +37,24 @@ enum InputWriteOutcome {
 // segment (potentially containing real instancing) uses the original kernel.
 // Avoid two dispatches if the tail cannot save at least one workgroup.
 const SINGLETON_CULL_WORKGROUP_WIDTH: u32 = 64;
+
+pub(super) fn dispatch_profiled(
+    device: &mut dyn ExtensionDevice,
+    dispatches: &[ComputeDispatch<'_>],
+    stage: gfx_core::GpuTimestampStage,
+) -> gpui::Result<()> {
+    if crate::gpu_submission_trace::profile_visibility() && device.gpu_work_timestamps_supported() {
+        device.dispatch_compute_batch_profiled(dispatches, gfx_core::GpuTimestampTag {
+            batch_id: crate::gpu_submission_trace::next_section_batch(),
+            stage,
+        })?;
+    } else if let [dispatch] = dispatches {
+        device.dispatch_compute(dispatch)?;
+    } else {
+        device.dispatch_compute_batch(dispatches)?;
+    }
+    Ok(())
+}
 
 fn dispatch_groups(count: u32, tail_start: u32, shader_available: bool) -> (u32, u32) {
     let tail_count = count.saturating_sub(tail_start);
@@ -412,7 +430,52 @@ fn sparse_resident_bounds_patches(
     Some(patches)
 }
 
+/// Each shadow cascade writes its own arguments and visible instance list.
+/// Bounds, batch records and physical slots belong to the prepared scene.
+pub(super) struct ShadowOutput {
+    linear_instances: bool,
+    pub(super) arguments: BufferId,
+    pub(super) visible_instances: BufferId,
+    pub(super) instance_capacity: usize,
+    batch_capacity: usize,
+    range: BufferId,
+}
+
+impl ShadowOutput {
+    pub(super) fn create(device: &mut dyn ExtensionDevice, scene: &CullResources) -> gpui::Result<Self> {
+        let write = BufferUsage::STORAGE | BufferUsage::STORAGE_WRITE;
+        let [arguments, visible_instances, range] = allocate_buffers(
+            device,
+            [
+                (argument_bytes(scene.batch_capacity, scene.run_base().is_some(), ordered_storage(scene.backend, scene.batch_capacity)), argument_usage(scene.linear_instances)),
+                (scene.visible_bytes(), write),
+                (48, BufferUsage::UNIFORM | BufferUsage::COPY_DST),
+            ],
+            buffer_memory_location(scene.backend),
+        )?;
+        Ok(Self {
+            arguments, visible_instances, range,
+            linear_instances: scene.linear_instances,
+            instance_capacity: scene.instance_capacity,
+            batch_capacity: scene.batch_capacity,
+        })
+    }
+
+    pub(super) fn fits(&self, scene: &CullResources) -> bool {
+        self.instance_capacity == scene.instance_capacity && self.batch_capacity == scene.batch_capacity
+            && self.linear_instances == scene.linear_instances
+    }
+
+    pub(super) fn destroy(self, device: &mut dyn ExtensionDevice) -> gpui::Result<()> {
+        device.destroy_buffer(self.arguments)?;
+        device.destroy_buffer(self.visible_instances)?;
+        device.destroy_buffer(self.range)?;
+        Ok(())
+    }
+}
+
 pub(super) struct CullResources {
+    linear_instances: bool,
     pub(super) hiz: super::hiz::HiZ,
     /// Skips the Hi-Z occlusion pass while preserving frustum culling and the
     /// resident physical-slot mapping. Rotating previews use this because a
@@ -512,6 +575,76 @@ impl CullResources {
         (self.slot_map, self.instance_capacity)
     }
 
+    pub(super) fn run_base(&self) -> Option<usize> {
+        if ordered_storage(self.backend, self.batch_capacity) {
+            return Some(self.batch_capacity);
+        }
+        run_storage(self.linear_instances, self.instance_capacity, self.batch_capacity)
+            .then_some(self.instance_capacity)
+    }
+
+    pub(super) fn visible_bytes(&self) -> u64 {
+        self.instance_capacity as u64 * if self.linear_instances && self.run_base().is_some() { 16 } else { 4 }
+    }
+
+    pub(super) fn upload_runs(
+        &self, device: &mut dyn ExtensionDevice, rows: &[u8], prefix: usize,
+    ) -> gpui::Result<()> {
+        let base = self.run_base().context("missing generated run storage")?;
+        let offset = base as u64 * ARGUMENT_STRIDE;
+        if prefix <= 16 {
+            device.write_buffer(self.batches, offset, rows)?;
+        } else {
+            let write = |start: usize, end: usize| gfx_core::BufferWrite {
+                descriptor: gfx_core::BufferWriteDescriptor {
+                    buffer: self.batches, offset: offset + start as u64,
+                },
+                data: &rows[start..end],
+            };
+            if prefix == rows.len() {
+                device.write_buffer(self.batches, offset, &rows[..16])?;
+            } else {
+                device.write_buffer_batch(&[write(0, 16), write(prefix, rows.len())])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn pack_runs(
+        &mut self, device: &mut dyn ExtensionDevice, shader: ShaderModuleId, rows: &[u8],
+        output: Option<&ShadowOutput>,
+    ) -> gpui::Result<()> {
+        let base = self.run_base().context("missing generated run storage")?;
+        let ordered = ordered_storage(self.backend, self.batch_capacity);
+        let count = if ordered { self.count } else { rows.len() / 16 - 1 };
+        debug_assert!(count > 0 && count <= base);
+        // The culler writes the lower argument half first. No indirect data
+        // returns to the CPU. Both passes execute on the same ordered queue.
+        let (args, visible) = output.map_or(
+            (self.arguments, self.visible_instances),
+            |shadow| (shadow.arguments, shadow.visible_instances),
+        );
+        let size = base as u64 * 2 * ARGUMENT_STRIDE;
+        let grid = device.compute_capabilities().plan_linear_dispatch_2d(count.div_ceil(64) as u32)?;
+        self.resident_slots.untracked_gpu_access_submitted();
+        let mut bindings = [
+            compute_binding(0, self.batches, size, ComputeBufferAccess::ReadOnly),
+            compute_binding(1, args, argument_bytes(base, true, ordered), ComputeBufferAccess::ReadWrite),
+            compute_binding(2, visible, self.visible_bytes(), ComputeBufferAccess::ReadWrite),
+            compute_binding(3, self.slot_map, self.instances as u64 * 4, ComputeBufferAccess::ReadOnly),
+        ];
+        if ordered {
+            bindings[0].buffer.offset = base as u64 * ARGUMENT_STRIDE;
+            bindings[0].buffer.size = rows.len() as u64;
+        }
+        dispatch_profiled(device, &[ComputeDispatch {
+            shader,
+            bindings: if ordered { &bindings[..2] } else { &bindings },
+            workgroups: grid,
+        }], gfx_core::GpuTimestampStage::DrawCompaction)?;
+        Ok(())
+    }
+
     pub(super) fn counts(&self) -> (usize, usize) {
         (self.count, self.instances)
     }
@@ -540,24 +673,28 @@ impl CullResources {
         minimum_instance_capacity: usize,
     ) -> gpui::Result<Self> {
         // Keep the indirect-argument and visible-instance buffers on the
-        // same DX11 growth policy as scene draw/instance buffers. Otherwise a
+        // same growth policy as scene draw/instance buffers. Otherwise a
         // culling-buffer relocation would still invalidate every draw bind
         // group at 32K/64K, defeating the scene-buffer headroom.
-        let instance_capacity = dx11_streaming_headroom(backend, draws.len().max(minimum_instance_capacity))
+        let instance_capacity = streaming_draw_headroom(backend, draws.len().max(minimum_instance_capacity))
             .max(64)
             .checked_next_power_of_two()
             .context("GPU instance capacity overflow")?;
-        let batch_capacity = dx11_streaming_headroom(backend, batches.len())
+        let batch_capacity = streaming_draw_headroom(backend, batches.len())
             .max(64)
             .checked_next_power_of_two()
             .context("GPU batch capacity overflow")?;
+        let linear_instances = backend == BackendKind::Dx11 && linear_instance_layout(batches);
         let buffers = create_buffers(
             device,
             instance_capacity,
             batch_capacity,
             buffer_memory_location(backend),
+            linear_instances,
+            ordered_storage(backend, batch_capacity),
         )?;
         let mut resources = Self {
+            linear_instances,
             occlusion_disabled: false,
             hiz: match super::hiz::HiZ::create(device, backend) {
                 Ok(hiz) => hiz,
@@ -645,6 +782,7 @@ impl CullResources {
         if draws.len() <= self.instance_capacity
             && self.resident_slots.high_water() <= self.instance_capacity
             && batches.len() <= self.batch_capacity
+            && (!self.linear_instances || generated_singletons || linear_instance_layout(batches))
         {
             match self.write_inputs(
                 device, draws, batches, meshes, generated_singletons, structural,
@@ -1108,7 +1246,7 @@ impl CullResources {
         generated: Option<(BufferId, usize)>,
     ) -> gpui::Result<()> {
         self.dispatch_region(
-            device, shader, singleton_shader, frame, range, generated, false,
+            device, shader, singleton_shader, frame, range, generated, false, None,
         )
     }
 
@@ -1123,10 +1261,11 @@ impl CullResources {
         frame: BufferId,
         receiver_casters: Aabb,
         generated: Option<(BufferId, usize)>,
+        output: Option<&ShadowOutput>,
     ) -> gpui::Result<()> {
         self.dispatch_region(
             device, shader, singleton_shader, frame,
-            Some(receiver_casters), generated, true,
+            Some(receiver_casters), generated, true, output,
         )
     }
 
@@ -1139,6 +1278,7 @@ impl CullResources {
         range: Option<Aabb>,
         generated: Option<(BufferId, usize)>,
         shadow_casters: bool,
+        output: Option<&ShadowOutput>,
     ) -> gpui::Result<()> {
         if self.count == 0 {
             return Ok(());
@@ -1175,7 +1315,14 @@ impl CullResources {
         {
             bytes.copy_from_slice(&value.to_le_bytes());
         }
-        if self.range_bounds != Some((range, occlusion_enabled, self.count, compact_start as usize, shadow_casters)) {
+        let (arguments, visible_instances, range_buffer) = if let Some(output) = output {
+            debug_assert!(shadow_casters && output.fits(self));
+            device.write_buffer(output.range, 0, &range_bytes)?;
+            (output.arguments, output.visible_instances, output.range)
+        } else {
+            (self.arguments, self.visible_instances, self.range)
+        };
+        if output.is_none() && self.range_bounds != Some((range, occlusion_enabled, self.count, compact_start as usize, shadow_casters)) {
             device.write_buffer(self.range, 0, &range_bytes)?;
             self.range_bounds = Some((range, occlusion_enabled, self.count, compact_start as usize, shadow_casters));
         }
@@ -1194,13 +1341,13 @@ impl CullResources {
             ),
             compute_binding(
                 2,
-                self.arguments,
+                arguments,
                 self.count as u64 * ARGUMENT_STRIDE,
                 ComputeBufferAccess::ReadWrite,
             ),
             compute_binding(
                 3,
-                self.visible_instances,
+                visible_instances,
                 self.instances as u64 * 4,
                 ComputeBufferAccess::ReadWrite,
             ),
@@ -1210,7 +1357,7 @@ impl CullResources {
                 self.count as u64 * ARGUMENT_STRIDE,
                 ComputeBufferAccess::ReadOnly,
             ),
-            compute_binding(5, self.range, 48, ComputeBufferAccess::Uniform),
+            compute_binding(5, range_buffer, 48, ComputeBufferAccess::Uniform),
             compute_binding(
                 6,
                 generated.map_or(self.batches, |(buffer, _)| buffer),
@@ -1263,19 +1410,19 @@ impl CullResources {
             (0, 0) => {}
             (normal, 0) => {
                 let grid = capabilities.plan_linear_dispatch_2d(normal)?;
-                device.dispatch_compute(&ComputeDispatch {
+                dispatch_profiled(device, &[ComputeDispatch {
                     shader,
                     bindings: &bindings,
                     workgroups: grid,
-                })?;
+                }], gfx_core::GpuTimestampStage::Visibility)?;
             }
             (0, singleton) => {
                 let grid = capabilities.plan_linear_dispatch_2d(singleton)?;
-                device.dispatch_compute(&ComputeDispatch {
+                dispatch_profiled(device, &[ComputeDispatch {
                     shader: singleton_shader.expect("singleton kernel exists for selected path"),
                     bindings: &bindings,
                     workgroups: grid,
-                })?;
+                }], gfx_core::GpuTimestampStage::Visibility)?;
             }
             (normal, singleton) => {
                 // Vulkan and DX12 co-record both kernels into a single native
@@ -1294,7 +1441,7 @@ impl CullResources {
                         workgroups: capabilities.plan_linear_dispatch_2d(singleton)?,
                     },
                 ];
-                device.dispatch_compute_batch(&dispatches)?;
+                dispatch_profiled(device, &dispatches, gfx_core::GpuTimestampStage::Visibility)?;
             }
         }
         Ok(())
@@ -1573,26 +1720,69 @@ fn encode_bounds_into(draws: &[PreparedDraw], bounds: &mut Vec<u8>) {
     }
 }
 
+// Both culling kernels write batch.zw verbatim, even for invisible draws.
+// The full encoder writes [0, first_instance] and the canonical tail [0, i].
+fn linear_instance_layout(batches: &[DrawBatchRange]) -> bool {
+    batches.iter().enumerate().all(|(i, b)| b.first_instance == i && b.instance_count == 1)
+}
+
+fn argument_usage(linear_instances: bool) -> BufferUsage {
+    let mut usage = BufferUsage::STORAGE | BufferUsage::STORAGE_WRITE | BufferUsage::INDIRECT;
+    usage.set(BufferUsage::INDIRECT_LINEAR_INSTANCES, linear_instances);
+    usage
+}
+
+// The DX11 linear base-constant pool covers 262144 rows. Keep the upper
+// half for packed draws, without growing buffers on small views or other APIs.
+fn run_storage(linear: bool, instances: usize, batches: usize) -> bool {
+    linear && instances == batches && (4096..=131_072).contains(&instances)
+}
+
+// The DX12 ordered suffix holds up to one 20-byte indexed record per
+// candidate. DX11 stores the fifth word in an unused continuation slot.
+fn argument_bytes(batches: usize, packed: bool, ordered: bool) -> u64 {
+    let stride = if ordered { 36 } else if packed { 32 } else { ARGUMENT_STRIDE };
+    batches as u64 * stride
+}
+
+// One extra argument per candidate. No additional visible-instance storage
+// or per-vertex indirection is required by native multi-draw.
+fn ordered_storage(backend: BackendKind, batches: usize) -> bool {
+    backend == BackendKind::Dx12 && (4096..=262_144).contains(&batches)
+}
+
 fn create_buffers(
     device: &mut dyn ExtensionDevice,
     instances: usize,
     batches: usize,
     memory_location: MemoryLocation,
+    linear_instances: bool,
+    ordered: bool,
 ) -> gpui::Result<[BufferId; 6]> {
     let read = BufferUsage::STORAGE | BufferUsage::COPY_DST;
     let write = BufferUsage::STORAGE | BufferUsage::STORAGE_WRITE;
+    let packed = run_storage(linear_instances, instances, batches);
+    let rows = if packed || ordered { batches * 2 } else { batches };
     let specs = [
         (instances as u64 * BOUNDS_STRIDE as u64, read),
-        (batches as u64 * ARGUMENT_STRIDE, read),
+        (rows as u64 * ARGUMENT_STRIDE, read),
         (
-            batches as u64 * ARGUMENT_STRIDE,
-            write | BufferUsage::INDIRECT,
+            argument_bytes(batches, packed, ordered),
+            argument_usage(linear_instances && !ordered),
         ),
-        (instances as u64 * 4, write),
+        (instances as u64 * if packed { 16 } else { 4 }, write),
         (48, BufferUsage::UNIFORM | BufferUsage::COPY_DST),
         (instances as u64 * 4, read),
     ];
-    let mut buffers = Vec::with_capacity(6);
+    allocate_buffers(device, specs, memory_location)
+}
+
+fn allocate_buffers<const N: usize>(
+    device: &mut dyn ExtensionDevice,
+    specs: [(u64, BufferUsage); N],
+    memory_location: MemoryLocation,
+) -> gpui::Result<[BufferId; N]> {
+    let mut buffers = Vec::with_capacity(N);
     for (size, usage) in specs {
         match device.create_buffer(&BufferDescriptor {
             label: Some("gpui_3d GPU culling".into()),

@@ -104,13 +104,15 @@ impl GroupHints {
 }
 
 #[derive(Default)]
-struct CachedCommands {
+pub(super) struct CachedCommands {
     revision: Option<u64>,
     sampled_snapshot: Option<BindGroupId>,
     pass_sampled: Option<bool>,
     commands: Vec<RenderCommand>,
     visible_order_only: bool,
     visible_order: Option<Vec<usize>>,
+    // Logical blend slot -> descriptor in the last topology publication.
+    blend_slots: Vec<usize>,
     group_hints: GroupHints,
     visible_traits: Option<OffscreenCommandTraits>,
     generated_runs: super::command_runs::GeneratedRunCache,
@@ -146,7 +148,42 @@ pub(super) fn rebind_sampled_commands(commands: &mut [RenderCommand], old: BindG
 }
 
 impl CachedCommands {
+    /// The HDR and attribute captures share the ordinary producer's sparse
+    /// Section edits. Only HDR needs a new blended tail for alpha compositing.
+    pub(super) fn visible_capture(
+        &mut self,
+        scene: &SceneResources,
+        renderer: &RendererResources,
+        transparency: crate::ScreenTransparency,
+        count: usize,
+        visibility: (u64, &[bool]),
+    ) -> gpui::Result<Arc<[RenderCommand]>> {
+        self.visible_order_only = true;
+        let revision = scene.command_revision;
+        let first = scene.first_blended_batch_index();
+        let range = |indices, out: &mut Vec<RenderCommand>| {
+            scene.append_offscreen_singleton_range(renderer, out, indices, transparency)
+        };
+        if scene.blend_only_command_change && let Some(start) = first {
+            if !renderer.draws_blends(transparency)
+                && self.revision == Some(revision.wrapping_sub(1))
+                && self.generated_draw_count == Some(count)
+                && self.blended_batch_start == first
+            {
+                self.revision = Some(revision);
+            } else {
+                self.refresh_blended_suffix(revision, count, start, scene.blended_order(), range)?;
+            }
+        }
+        self.refresh_spliced(
+            revision, Some(count), first, scene.native_command_delta(), Some(scene),
+            |out| scene.append_offscreen_steps(renderer, true, out, transparency), range,
+        )?;
+        Ok(self.visible_in_order(revision, visibility).0)
+    }
+
     fn publish_order(&mut self, commands: &[RenderCommand], blend: Option<usize>, scene: Option<&SceneResources>) {
+        self.blend_slots.clear();
         if self.visible_order_only {
             let slots = scene.and_then(SceneResources::generated_order_slots)
                 .filter(|(high, _)| commands.len() >= 4096 && *high <= commands.len().saturating_mul(2)
@@ -311,6 +348,7 @@ impl CachedCommands {
         revision: u64,
         count: usize,
         first_blended: usize,
+        blend_order: &[usize],
         build_range: impl FnOnce(std::ops::Range<usize>, &mut Vec<RenderCommand>) -> gpui::Result<()>,
     ) -> gpui::Result<()> {
         if self.revision != Some(revision.wrapping_sub(1))
@@ -320,6 +358,33 @@ impl CachedCommands {
             || first_blended >= count
         {
             return Ok(());
+        }
+        // Only the painter permutation changed. DX11 already submits a
+        // projected index list, so retain the immutable GPU bindings and
+        // rewrite just its suffix instead of emitting every material again.
+        if self.visible_order_only
+            && blend_order.len() == count - first_blended
+            && let Some(order) = self.visible_order.as_mut()
+            && order.len() == count
+        {
+            let slots = &mut self.blend_slots;
+            if slots.is_empty() {
+                slots.resize(blend_order.len(), usize::MAX);
+                for (i, command) in self.commands[first_blended..].iter().enumerate() {
+                    let RenderCommand::DrawIndirect(draw) = command else { break };
+                    let logical = (draw.offset / super::culling::ARGUMENT_STRIDE) as usize;
+                    let Some(slot) = slots.get_mut(logical.wrapping_sub(first_blended)) else { break };
+                    *slot = first_blended + i;
+                }
+                if slots.contains(&usize::MAX) { slots.clear(); }
+            }
+            if !slots.is_empty() && blend_order.iter().all(|&i| i < slots.len()) {
+                for (index, &logical) in order[first_blended..].iter_mut().zip(blend_order) {
+                    *index = slots[logical];
+                }
+                self.revision = Some(revision);
+                return Ok(());
+            }
         }
         let mut suffix = Vec::with_capacity(count - first_blended);
         build_range(first_blended..count, &mut suffix)?;
@@ -333,6 +398,12 @@ impl CachedCommands {
                 .cloned()
                 .collect()
         });
+        self.blend_slots.clear();
+        if let Some(order) = self.visible_order.as_mut() {
+            for (i, index) in order.iter_mut().enumerate().skip(first_blended) {
+                *index = i;
+            }
+        }
         self.commands.truncate(first_blended);
         self.commands.extend(suffix);
         self.revision = Some(revision);
@@ -622,6 +693,12 @@ pub(super) fn group_indirect_commands(
     group_indirect_projection(commands, blended_batch_start, order, None, |i| commands[i].clone())
 }
 
+#[cfg(debug_assertions)]
+pub(super) fn grouping_disabled() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var_os("GPUI_3D_NO_GROUP").is_some())
+}
+
 fn group_indirect_projection<T>(
     commands: &[RenderCommand],
     blended_batch_start: Option<usize>,
@@ -630,11 +707,8 @@ fn group_indirect_projection<T>(
     mut project: impl FnMut(usize) -> T,
 ) -> Option<Vec<T>> {
     #[cfg(debug_assertions)]
-    {
-        static DISABLED: OnceLock<bool> = OnceLock::new();
-        if *DISABLED.get_or_init(|| std::env::var_os("GPUI_3D_NO_GROUP").is_some()) {
-            return None;
-        }
+    if grouping_disabled() {
+        return None;
     }
     if commands.is_empty()
         || !commands
@@ -1575,7 +1649,7 @@ mod tests {
             ..Default::default()
         };
         cache
-            .refresh_blended_suffix(2, 6, 3, |range, suffix| {
+            .refresh_blended_suffix(2, 6, 3, &[], |range, suffix| {
                 assert_eq!(range, 3..6);
                 suffix.extend([draw(80, 3), draw(48, 3), draw(64, 4)]);
                 Ok(())
@@ -1595,6 +1669,19 @@ mod tests {
         let (cached, _) = masked.visible_in_order(1,(1,&mask));
         assert!(std::sync::Arc::ptr_eq(&cached,&visible));
         assert!(masked.grouped.is_none());
+        masked.revision = Some(1);
+        masked.generated_draw_count = Some(6);
+        masked.blended_batch_start = Some(3);
+        for (revision, order, expected) in [
+            (2, [2, 0, 1], [80, 48, 64]),
+            (3, [1, 2, 0], [64, 80, 48]),
+        ] {
+            masked.refresh_blended_suffix(revision, 6, 3, &order, |_, _| {
+                panic!("camera-only update must reuse descriptor slots")
+            }).unwrap();
+            let (projected, _) = masked.visible_in_order(revision, (2, &[true; 6]));
+            assert_eq!(offsets(&projected[3..]), expected);
+        }
         // When every command is transparent, no global reorder is legal.
         assert!(super::group_indirect_commands(&input[3..], Some(0), None).is_none());
 
@@ -2199,7 +2286,7 @@ impl RendererExtensionRenderer for SidecarGpuBackend {
         let compact_limit = if self.draw_compaction.is_none() && self.offscreen.is_some() {
             super::command_runs::compact_limit(device)
         } else { 0 };
-        let commands_count = {
+        let commands_count = 'encode: {
             // Both paths retain the same canonical native Draw command
             // cache. The offscreen path shares an immutable command snapshot
             // until the logical draw revision changes, avoiding an O(draws)
@@ -2215,6 +2302,16 @@ impl RendererExtensionRenderer for SidecarGpuBackend {
             }
             if !pass_sampled {
                 cache.refresh_sampled_snapshot(scene.sampled_snapshot(&self.resources));
+            }
+            if pass_sampled && let Some((commands, plan)) = scene.generated_submission(device, &self.resources, compact_limit)?
+            {
+                let count = plan.as_ref().map_or(commands.len(), |plan| plan.logical_draw_count());
+                capture_run_plan = plan;
+                capture_commands = Some((commands, OffscreenCommandTraits {
+                    authored_scissors: false,
+                    indirect_only: count != 0,
+                }));
+                break 'encode count;
             }
             let build = |output: &mut Vec<RenderCommand>| {
                 if pass_sampled {
@@ -2253,7 +2350,7 @@ impl RendererExtensionRenderer for SidecarGpuBackend {
                 if scene.blend_only_command_change
                     && let (Some(count), Some(first)) = (generated_count, first_blended)
                 {
-                    cache.refresh_blended_suffix(scene.command_revision, count, first, &build_range)?;
+                    cache.refresh_blended_suffix(scene.command_revision, count, first, scene.blended_order(), &build_range)?;
                 }
                 let shared = if indexed {
                     cache.refresh_spliced(scene.command_revision, generated_count, first_blended, scene.native_command_delta(), Some(&*scene), build, build_range)?;

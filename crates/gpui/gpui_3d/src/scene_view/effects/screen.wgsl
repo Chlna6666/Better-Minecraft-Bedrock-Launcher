@@ -93,8 +93,7 @@ fn refraction_uv(uv:vec2<f32>,p:vec3<f32>,ray:vec3<f32>,n:vec3<f32>,depth:f32,wa
     if(any(candidate.xy<=vec2<f32>(0.001)) || any(candidate.xy>=vec2<f32>(0.999)) || candidate.z<0.0 || candidate.z>=1.0){return uv;}
     return select(uv,candidate.xy,textureLoad(opaque_depth,pixel(candidate.xy),0).r>depth);
 }
-// The native cloud texture is a grid of occupied 16-block cells, not a
-// smoothly interpolated volume. Point-load cells so the underside, side and
+// Point-load the cloud density grid so the underside, side and
 // upper outlines remain cuboidal at oblique viewing angles.
 // Cloud texture dimensions and drift are invariant for the entire fragment.
 // Pass them into the inner ray traversal rather than querying GPU texture
@@ -212,18 +211,6 @@ fn shadow_visibility(p:vec3<f32>,n:vec3<f32>)->f32 {
     }
     return mix(1.0,value,frame.display_target.z);
 }
-fn atmosphere(direction:vec3<f32>)->vec3<f32>{
-    if(frame.sky.x<0.0){return frame.sky.yzw;}
-    let horizon_factor=clamp(1.0-max(direction.y,0.0),0.0,1.0);
-    let horizon_sq=horizon_factor*horizon_factor;
-    let horizon=horizon_sq*horizon_sq;
-    let rayleigh=mix(vec3<f32>(0.055,0.17,0.42),vec3<f32>(0.46,0.57,0.7),horizon)*frame.sun.w;
-    let mu=clamp(dot(direction,frame.sun.xyz),-1.0,1.0);
-    let anisotropy=max(1.0+0.76*0.76-2.0*0.76*mu,0.02);
-    let mie=0.018/(anisotropy*sqrt(anisotropy));
-    let disk=smoothstep(0.99994,0.99998,mu)*8.0;
-    return rayleigh+frame.sun_color.rgb*frame.sun_color.w*(mie+disk)+vec3<f32>(0.001,0.002,0.005);
-}
 // Exact slab/column traversal replaces fixed 16-step raymarching. Uniform
 // steps cut diagonal slices through the cloud texture into horizontal stripes
 // at grazing view angles; cell-boundary stepping produces native box sides
@@ -244,7 +231,7 @@ fn cloud_volume(origin:vec3<f32>,direction:vec3<f32>,distance_limit:f32)->vec4<f
     var t=start;
     var transmittance=1.0;
     var radiance=vec3<f32>(0.0);
-    // Most rays touch only 1-4 cells of the four-block-thick slab.
+    // Most rays touch only a few cells of the slab.
     // The bounded traversal prevents horizon rays from taking unbounded time.
     for(var i=0u;i<96u;i++){
         if(t>=end || transmittance<0.01){break;}
@@ -269,11 +256,7 @@ fn cloud_volume(origin:vec3<f32>,direction:vec3<f32>,distance_limit:f32)->vec4<f
         let occupancy=material.a*frame.cloud.w;
         if(occupancy>0.0){
             let extinction=exp(-occupancy*distance*0.22);
-            let sunlight=clamp(frame.sun.y*0.65+0.35,0.15,1.0);
-            let lighting=material.rgb*(
-                vec3<f32>(0.13)*frame.sun.w+
-                frame.sun_color.rgb*frame.sun_color.w*(0.28+0.72*sunlight)
-            );
+            let lighting=cloud_lighting(material.rgb);
             radiance+=transmittance*(1.0-extinction)*lighting;
             transmittance*=extinction;
         }
@@ -353,9 +336,19 @@ fn local_visibility(p:vec3<f32>,light:vec3<f32>,radius:f32)->f32{
 }
 fn local_lighting(uv:vec2<f32>,p:vec3<f32>,n:vec3<f32>,v:vec3<f32>,base:vec3<f32>,metallic:f32,roughness:f32)->vec3<f32>{
     if(frame.light_meta.x==0u){return vec3<f32>(0.0);}
-    let tile=light_tile(uv,frame.display_target.xy,frame.light_meta.yz);let at=(tile.y*frame.light_meta.y+tile.x)*65u;var radiance=vec3<f32>(0.0);
-    let overflow=tiles[at]>64u;let count=select(tiles[at],frame.light_meta.x,overflow);
-    for(var i=0u;i<count;i++){var light_id=i;if(!overflow){light_id=tiles[at+1u+i];}let light=lights[light_id];if(light.kind!=2u && light.kind!=3u && light.kind!=4u && light.kind!=5u){continue;}let delta=light.position-p;let distance=length(delta);if(distance>=light.range || distance<0.001 || dot(n,delta)<=0.0){continue;}
+    let tile=light_tile(uv,frame.display_target.xy,frame.light_meta.yz);
+    let at=light_list(tile,light_slice(length(p-frame.eye.xyz),frame.light_meta),frame.light_meta);
+    var radiance=vec3<f32>(0.0);
+    let overflow=(tiles[at]&LIGHT_FALLBACK)!=0u;
+    let count=select(tiles[at],frame.light_meta.x,overflow);
+    var node=tiles[at+1u];
+    for(var i=0u;i<count;i++){
+        var light_id=i;
+        if(!overflow){
+            if(i<LIGHT_PREFIX){light_id=tiles[at+2u+i];}
+            else{light_id=tiles[node];node=tiles[node+1u];}
+        }
+        let light=lights[light_id];if(light.kind!=2u && light.kind!=3u && light.kind!=4u && light.kind!=5u){continue;}let delta=light.position-p;let distance=length(delta);if(distance>=light.range || distance<0.001 || dot(n,delta)<=0.0){continue;}
         let fade=max(1.0-distance/light.range,0.0);
         var attenuation=fade*fade/max(distance*distance,0.04);
         if(light.kind==3u){attenuation*=smoothstep(light.outer_cone_cosine,light.inner_cone_cosine,dot(light.direction,-delta/distance));}
@@ -375,21 +368,13 @@ fn fog_volume(direction:vec3<f32>,distance_limit:f32)->vec4<f32>{
     let step=distance/frame.work.y;
     var transmittance=1.0;
     var radiance=vec3<f32>(0.0);
-    let g=0.55;
-    let mu=dot(direction,frame.sun.xyz);
-    let phase_denom=max(1.0+g*g-2.0*g*mu,0.0001);
-    let phase=(1.0-g*g)/(4.0*PI*phase_denom*sqrt(phase_denom));
     // These terms are uniform across all 8 integration samples. Hoist them
     // out of the GPU's hot fog loop instead of rebuilding them per sample.
-    let environment=select(
-        vec3<f32>(0.08,0.13,0.22)*frame.sun.w,
-        frame.sky.yzw*0.5,
-        frame.sky.x<0.0
-    );
-    let sunlight=frame.sun_color.rgb*frame.sun_color.w*phase;
+    let environment=medium_ambient();
+    let sunlight=medium_sun(direction);
     for(var i=0u;i<u32(frame.work.y);i++){
         let p=frame.eye.xyz+direction*((f32(i)+0.5)*step);
-        let density=frame.options.y*exp(-max(p.y+frame.origin.y-64.0,0.0)/80.0);
+        let density=medium_density(p);
         let extinction=exp(-density*step);
         var illumination=environment;
         if(frame.sun_color.w>0.0){
@@ -400,8 +385,12 @@ fn fog_volume(direction:vec3<f32>,distance_limit:f32)->vec4<f32>{
     }
     return vec4<f32>(radiance,transmittance);
 }
-fn display_color(color:vec3<f32>)->vec3<f32>{let c=max(color*frame.options.x,vec3<f32>(0.0));let mapped=clamp((c*(2.51*c+0.03))/(c*(2.43*c+0.59)+0.14),vec3<f32>(0.0),vec3<f32>(1.0));return select(mapped*12.92,1.055*pow(mapped,vec3<f32>(1.0/2.4))-0.055,mapped>vec3<f32>(0.0031308));}
-fn effects_shade(input:ScreenOutput)->vec4<f32>{
+struct SurfaceRadiance {
+    color:vec3<f32>,
+    ray:vec3<f32>,
+    distance_limit:f32,
+}
+fn surface_radiance(input:ScreenOutput)->SurfaceRadiance{
     let uv=input.uv;let at=pixel(uv);let depth=textureLoad(surface_depth,at,0).r;let p=world(select(uv,sampled_uv(at),depth<1.0),min(depth,0.99999));let plane=cross(dpdx(p),dpdy(p));let plane_length=length(plane);let covered=select(0.0,1.0,depth<1.0);let continuous_coverage=abs(dpdx(covered))+abs(dpdy(covered))==0.0;let receiver_normal=plane/max(plane_length,0.000001);let footprint=max(length(dpdx(p).xz),length(dpdy(p).xz));let ray=normalize(p-frame.eye.xyz);var color=vec3<f32>(0.0);var distance_limit=4096.0;
     let layers=textureSampleLevel(scene,linear_sampler,uv,0.0);
     if(depth>=1.0){
@@ -409,7 +398,8 @@ fn effects_shade(input:ScreenOutput)->vec4<f32>{
         // layers. Sample zero can be clear at a partly covered edge.
         color=layers.rgb+atmosphere(ray)*(1.0-clamp(layers.a,0.0,1.0));
     }
-    if(depth<1.0){distance_limit=length(p-frame.eye.xyz);let material=textureLoad(surfaces,at,0);var n=normal(material.xy);var albedo=load_material_albedo(at);let v=-ray;
+    if(depth<1.0){distance_limit=length(p-frame.eye.xyz);var material=textureLoad(surfaces,at,0);if(frame.origin.w>1.5){material.w+=uncovered_samples(at);}
+        var n=normal(material.xy);var albedo=load_material_albedo(at);let v=-ray;
         if(material.w<0.0){color=layers.rgb;}else{
         let water=material.w>=2.0 && material.w<4.0;let glass=material.w>=4.0 && material.w<6.0;let blended=material.w>=6.0;let metallic=select(select(clamp(material.w,0.0,1.0),clamp(material.w-6.0,0.0,1.0),blended),0.0,water||glass);let coverage=select(1.0,albedo.a,blended);var roughness=material.z;
         let geometric=n;
@@ -429,7 +419,10 @@ fn effects_shade(input:ScreenOutput)->vec4<f32>{
             // A derivative quad can straddle a silhouette. Its background
             // world position is not part of the receiver plane; use the
             // captured surface normal rather than an unrelated PCF gradient.
-            let receiver=select(geometric,receiver_normal,continuous_coverage && plane_length>0.000001);
+            // Two covered pixels can belong to different blocks as well.
+            // A derivative across a depth step is not a receiver-plane slope.
+            let same_plane=continuous_coverage && abs(dot(receiver_normal,geometric))>0.9;
+            let receiver=select(geometric,receiver_normal,same_plane);
             visibility=shadow_visibility(p,receiver)*cloud_visibility(p);
         }
         color=layers.rgb;
@@ -461,11 +454,7 @@ fn effects_shade(input:ScreenOutput)->vec4<f32>{
     if(depth<1.0 && frame.origin.w>0.5 && layers.a<1.0){
         color+=atmosphere(ray)*(1.0-layers.a);
     }
-    let clouds=cloud_volume(frame.eye.xyz,ray,distance_limit);color=color*clouds.a+clouds.rgb;
-    let fog=fog_volume(ray,distance_limit);color=color*fog.a+fog.rgb;
-    if(frame.options.w>0.5){let t=exp(-frame.water_absorption.xyz*min(distance_limit,64.0));color=color*t+vec3<f32>(0.015,0.08,0.12)*(1.0-t);}
-    return vec4<f32>(display_color(color),1.0);
+    return SurfaceRadiance(color,ray,distance_limit);
 }
 fn composite_resolve(input:ScreenOutput)->Resolved {var out:Resolved;out.color=textureSampleLevel(scene,linear_sampler,input.uv,0.0);let at=vec2<i32>(clamp(input.uv,vec2<f32>(0.0),vec2<f32>(0.99999))*vec2<f32>(textureDimensions(opaque_depth)));out.depth=textureLoad(opaque_depth,at,0).r;return out;}
-@fragment fn fs_effects(input:ScreenOutput)->@location(0) vec4<f32>{return effects_shade(input);}
 @fragment fn fs_composite(input:ScreenOutput)->Resolved{return composite_resolve(input);}

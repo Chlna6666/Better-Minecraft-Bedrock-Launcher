@@ -51,6 +51,7 @@ impl RendererResources {
             owns_layout: prototype.is_none(),
             cull_shader: None,
             singleton_cull_shader: None,
+            generated_runs_shader: None,
             bind_group_layout: None,
             pipeline_layout: None,
             vertex_shader: None,
@@ -67,10 +68,24 @@ impl RendererResources {
             samplers: [None; 6],
         };
         let result = (|| {
+            let generated_entry = if matches!(context.backend_kind(), BackendKind::Dx11 | BackendKind::Dx12)
+                && matches!(pass, PassKind::Color | PassKind::Deferred | PassKind::Shadow)
+                && compute.indirect_draw && !compute.max_workgroups.contains(&0)
+            {
+                let multi = context.backend_kind() == BackendKind::Dx12;
+                let entry = if multi { "cs_order_draws" } else { "cs_generated_runs" };
+                resources.generated_runs_shader = Some(device.create_shader_module(&ShaderModuleDescriptor {
+                    label: Some("gpui_3d generated runs".into()),
+                    binary: embedded_shader(context, ShaderStage::Compute, entry)?,
+                })?);
+                if multi { "vs_generated_voxel" } else { "vs_generated_runs" }
+            } else {
+                "vs_generated_voxel"
+            };
             resources.generated_vertex_shader =
                 Some(device.create_shader_module(&ShaderModuleDescriptor {
                     label: None,
-                    binary: embedded_shader(context, ShaderStage::Vertex, "vs_generated_voxel")?,
+                    binary: embedded_shader(context, ShaderStage::Vertex, generated_entry)?,
                 })?);
             let compute = device.compute_capabilities();
             if compute.indirect_draw && !compute.max_workgroups.contains(&0) {

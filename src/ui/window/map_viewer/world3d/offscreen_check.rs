@@ -148,6 +148,15 @@ fn collect_world(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn env_lighting() -> super::rendering::LightingMode {
+    use super::rendering::LightingMode;
+    match std::env::var("BMCBL_WORLD3D_TEST_LIGHTING").as_deref() {
+        Ok("vibrant") => LightingMode::VibrantPreview,
+        Ok("vanilla") => LightingMode::Vanilla,
+        _ => LightingMode::NightVision,
+    }
+}
+
 fn collect_world_with_timeout(
     world_path: &std::path::Path,
     package_roots: Vec<PathBuf>,
@@ -166,12 +175,7 @@ fn collect_world_with_timeout(
         view_radius: radius,
     })
     .expect("start 3D chunk worker");
-    let lighting = match std::env::var("BMCBL_WORLD3D_TEST_LIGHTING").as_deref() {
-        Ok("vibrant") => super::rendering::LightingMode::VibrantPreview,
-        Ok("vanilla") => super::rendering::LightingMode::Vanilla,
-        _ => super::rendering::LightingMode::NightVision,
-    };
-    service.send(ChunkServiceCommand::SetLighting(lighting));
+    service.send(ChunkServiceCommand::SetLighting(env_lighting()));
     let generation = 1;
     // A complete snapshot requests geometry in every direction. A zero
     // forward vector bypasses the streaming camera's rear and band deferral.

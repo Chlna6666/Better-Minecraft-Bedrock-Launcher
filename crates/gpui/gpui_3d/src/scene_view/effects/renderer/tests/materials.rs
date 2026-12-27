@@ -259,7 +259,7 @@ pub(super) fn verify_shadows<D: Device + TextureTransferDevice>(
         material.alpha_mode = AlphaMode::Mask;
         material.albedo_texture = Some(texture.id());
         material.double_sided = true;
-        scene
+        let caster = scene
             .insert(
                 None,
                 Node::new()
@@ -294,6 +294,13 @@ pub(super) fn verify_shadows<D: Device + TextureTransferDevice>(
         draw(device, renderer, context, &view, target, depth);
         let shadow = renderer.scenes[&view.id].shadow[0].texture;
         let values = TextureTransferDevice::read_texture(device, shadow).unwrap();
+        let revision = renderer.scenes[&view.id].shadow_revision;
+        let hidden = view.with_scene(Arc::new(view.scene.fork()))
+            .with_hidden_nodes(Arc::new([caster].into_iter().collect()));
+        draw(device, renderer, context, &hidden, target, depth);
+        assert_eq!(renderer.scenes[&view.id].shadow_revision, revision,
+            "a portal mask and an empty scene fork cannot invalidate sunlight");
+        assert_eq!(TextureTransferDevice::read_texture(device, shadow).unwrap().bytes, values.bytes);
         counts.push(
             values
                 .bytes

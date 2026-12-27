@@ -46,7 +46,7 @@ flowchart TB
 
 ```text
 BMCBL app (src/)
-  -> egpui, gpui_platform, gpui, gpui_3d, bedrock-*, bmcbl-plugin-runtime
+  -> egpui, gpui_platform, gpui, gpui_3d, gfx-core, bedrock-*, bmcbl-plugin-runtime
 egpui -> gpui_platform + gpui
 gpui_3d (纯 3D 模块) -> gfx-core (+无 UI 的通用库)
 gpui_3d (feature: gpui-sidecar) -> gpui + gfx-core  # 默认启用，可 --no-default-features 禁用
@@ -169,6 +169,11 @@ GPU 执行耗时。离屏提交与原生等待需分别结合 `offscreen_render`
 地图 3D 预览选择最新可用完整游戏安装的原版资源栈；候选安装用于回退，不混合不同版本的
 覆盖包。应用负责贴图解码与 mip 生成：颜色图按透明覆盖率过滤，法线与 MER/MERS 数据图
 按线性通道过滤。MERS 的 Alpha 表示次表面散射，不能当作透明度清除粗糙度数据。
+
+地图环境、雾与色调的业务着色器属于应用层。BMCBL 通过 `gpui_3d::ScreenShader` 提供
+预编译的后端着色器，并以 `ScreenProgram` 选择效果；同一 provider 类型的产物保持不变。
+`gpui_3d` 保留通用屏幕 Pass、帧参数布局、资源和缓存生命周期，未指定 provider 时使用
+内置环境与色调曲线。
 
 ### 界面动画路径
 

@@ -45,7 +45,6 @@ impl Worker {
             .and_then(|source| source.with_static_faces(extra))
             // Geometry, per-face AO and non-uniform per-corner light are
             // evaluated for equivalence before GPU rectangle compaction.
-            // Lit Sections merge only when all sky/block samples are uniform.
             .map(|source| source.with_greedy_visible_faces(true))
             .map(|source| source.with_ambient_occlusion(if lighting.is_some() { 16 } else { 0 }))
             .and_then(|source| match (levels, lighting) {

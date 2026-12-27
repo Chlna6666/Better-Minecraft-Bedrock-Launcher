@@ -2,13 +2,52 @@
 use super::*;
 use gfx_core::*;
 use gpui::{RendererExtension, RendererExtensionContext, RendererExtensionRenderer};
-use gpui_3d::{Aabb, SceneView, ScreenEffects, VoxelIllumination, VoxelShading};
+use gpui_3d::{Aabb, SceneView, ScreenEffects, VoxelDisplay};
 
 mod frames;
 mod presentation;
 use frames::{Attachment, frame, inspect_passes, opengl_device};
 
-const STREAM_LOOK: Vec3 = Vec3::new(24., -28., 0.);
+const STREAM_LOOK: Vec3 = Vec3::new(24., -7., 0.);
+
+fn render_settings() -> super::super::rendering::RenderSettings {
+    let lighting = env_lighting();
+    super::super::rendering::RenderSettings {
+        lighting,
+        display: match std::env::var("BMCBL_WORLD3D_TEST_DISPLAY").as_deref() {
+            Ok("wireframe") => VoxelDisplay::Wireframe,
+            Ok("vertex") => VoxelDisplay::VertexColor,
+            _ => VoxelDisplay::Textured,
+        },
+        shadows: true,
+        fog: lighting.is_lit(),
+        resolution_scale: 1.,
+        ..Default::default()
+    }
+}
+
+fn screen_effects(
+    render: super::super::rendering::RenderSettings,
+    cloud: Option<&gpui_3d::TextureAsset>,
+    water: &[Option<super::super::types::World3dWaterTexture>; 2],
+    origin: [i32; 3],
+    dimension: Dimension,
+) -> Option<ScreenEffects> {
+    let mut settings = render.effects(
+        cloud.map(|cloud| cloud.id()),
+        origin,
+        dimension == Dimension::Overworld,
+    )?;
+    let flipbook = |i: usize| {
+        water[i].as_ref().map(|v| gpui_3d::FlipbookTexture {
+            texture: v.asset.id(),
+            seconds_per_frame: v.seconds_per_frame,
+        })
+    };
+    settings.water_texture = flipbook(0);
+    settings.water_flow_texture = flipbook(1);
+    Some(settings)
+}
 
 fn capture<D: Device + TextureTransferDevice>(
     mut device: D,
@@ -61,36 +100,21 @@ fn capture<D: Device + TextureTransferDevice>(
     let fixed =
         RendererExtensionContext::for_target(D::BACKEND_KIND, pass, Format::Rgba8Unorm, size);
     let context = || fixed.clone();
-    let vibrant = std::env::var("BMCBL_WORLD3D_TEST_LIGHTING").as_deref() == Ok("vibrant");
-    let settings = ScreenEffects {
-        cloud_texture: world.cloud.as_ref().map(|cloud| cloud.id()),
-        water_texture: world.water[0].as_ref().map(|v| gpui_3d::FlipbookTexture {
-            texture: v.asset.id(),
-            seconds_per_frame: v.seconds_per_frame,
-        }),
-        water_flow_texture: world.water[1].as_ref().map(|v| gpui_3d::FlipbookTexture {
-            texture: v.asset.id(),
-            seconds_per_frame: v.seconds_per_frame,
-        }),
-        ..ScreenEffects::default()
-    };
+    let render = render_settings();
+    let effects = screen_effects(
+        render,
+        world.cloud.as_deref(),
+        &world.water,
+        [0; 3],
+        env_dimension(),
+    );
     let view = SceneView::new(Arc::new(scene), camera)
         .with_textures(textures.into_values())
         .unwrap()
         .with_voxel_shader()
-        .with_voxel_shading(VoxelShading {
-            illumination: if vibrant {
-                VoxelIllumination::Sunlight
-            } else {
-                VoxelIllumination::Unlit
-            },
-            sun_direction: Vec3::new(0.4, 0.8, 0.3).normalized().unwrap(),
-            sun_intensity: 1.,
-            shadow_strength: if vibrant { 0.9 } else { 0. },
-            ..VoxelShading::default()
-        })
+        .with_voxel_shading(render.shading_for_dimension(env_dimension()))
         .unwrap()
-        .with_screen_effects(vibrant.then_some(settings))
+        .with_screen_effects(effects)
         .unwrap();
     if std::env::var("BMCBL_WORLD3D_TEST_WINDOW").as_deref() == Ok("1") {
         assert_eq!(D::BACKEND_KIND, BackendKind::Dx11);
@@ -102,16 +126,7 @@ fn capture<D: Device + TextureTransferDevice>(
         return;
     }
     let mut renderer = view.create_renderer(&mut device, context()).unwrap();
-    frame(
-        &mut device,
-        renderer.as_mut(),
-        &view,
-        context(),
-        &color,
-        &depth,
-    );
-    let image = TextureTransferDevice::read_texture(&mut device, color.texture).unwrap();
-    let rgba = packed_rgba(&image, size);
+    let rgba = initial_capture(&mut device, renderer.as_mut(), &view, context(), &color, &depth);
     assert!(rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
     if let Ok(Some(memory)) = gpui::diagnostics::process_memory::snapshot() {
         eprintln!(
@@ -129,11 +144,7 @@ fn capture<D: Device + TextureTransferDevice>(
         device.adapter_name(),
         size.width(),
         size.height(),
-        if vibrant {
-            settings.resolution_scale
-        } else {
-            1.
-        },
+        render.resolution_scale,
         world.meshes.values().map(|mesh| mesh.faces).sum::<usize>(),
         light_count,
         world
@@ -142,7 +153,7 @@ fn capture<D: Device + TextureTransferDevice>(
             .map(|mesh| mesh.occluders.len())
             .sum::<usize>()
     );
-    let profiles = if vibrant {
+    let profiles = if let Some(settings) = effects {
         vec![
             ("full", Some(settings)),
             (
@@ -155,7 +166,8 @@ fn capture<D: Device + TextureTransferDevice>(
             ),
         ]
     } else {
-        vec![("night_vision", None)]
+        let profile = if render.lighting.is_lit() { "lit" } else { "night_vision" };
+        vec![(profile, None)]
     };
     for (profile, effects) in profiles {
         let view = view.with_screen_effects(effects).unwrap();
@@ -177,6 +189,7 @@ fn capture<D: Device + TextureTransferDevice>(
         }
         for moving in [false, true] {
             let mut cpu = Vec::new();
+            let mut total = Vec::new();
             let mut submit = Vec::new();
             let mut records = Vec::new();
             let mut waits = Vec::new();
@@ -194,7 +207,7 @@ fn capture<D: Device + TextureTransferDevice>(
                     eye: camera.eye + offset,
                     ..camera
                 });
-                let (encode, recorded, waited) = frame(
+                let (encode, recorded, waited, ..) = frame(
                     &mut device,
                     renderer.as_mut(),
                     &sample,
@@ -203,6 +216,7 @@ fn capture<D: Device + TextureTransferDevice>(
                     &depth,
                 );
                 cpu.push(encode);
+                total.push(encode + recorded + waited);
                 submit.push(recorded + waited);
                 records.push(recorded);
                 waits.push(waited);
@@ -212,6 +226,11 @@ fn capture<D: Device + TextureTransferDevice>(
                 }
             }
             cpu.sort_by(f64::total_cmp);
+            total.sort_by(f64::total_cmp);
+            eprintln!(
+                "world3d {:?} {:?} profile={profile} moving={moving} frame_p50_ms={:.3} frame_p95_ms={:.3}",
+                render.lighting, render.display, total[19], total[37]
+            );
             submit.sort_by(f64::total_cmp);
             records.sort_by(f64::total_cmp);
             waits.sort_by(f64::total_cmp);
@@ -309,27 +328,57 @@ fn profile_streaming_move() {
         view_radius: radius,
     })
     .expect("start 3D chunk worker");
-    service.send(ChunkServiceCommand::SetLighting(
-        super::super::rendering::LightingMode::NightVision,
-    ));
+    service.send(ChunkServiceCommand::SetLighting(env_lighting()));
     let mut state = StreamState::new(service, dimension, radius);
     let mut position = [spawn[0], spawn[1] + 48., spawn[2]];
     state.send_view(position);
 
     // Warmup: stream the local neighbourhood before opening the renderer so
     // the measured loop starts from a representative scene.
-    let warmup_deadline = Instant::now() + Duration::from_secs(180);
+    let start = Instant::now();
+    let settle = std::env::var_os("BMCBL_WORLD3D_TEST_SETTLE").is_some();
+    let warmup_deadline = start + Duration::from_secs(if settle { 1200 } else { 360 });
     let warmup_target = ((((2 * radius + 1) * (2 * radius + 1)) / 4).max(9)) as usize;
-    while Instant::now() < warmup_deadline && state.meshes.len() < warmup_target {
+    let mut report = start;
+    while if settle { !state.idle } else { state.meshes.len() < warmup_target } {
+        assert!(Instant::now() < warmup_deadline, "stream warmup incomplete");
         state.poll();
+        if report.elapsed() >= Duration::from_secs(20) {
+            eprintln!("world3d warming elapsed={:.1} sections={}", start.elapsed().as_secs_f64(), state.meshes.len());
+            report = Instant::now();
+        }
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(!state.meshes.is_empty(), "streaming warmup produced no Sections");
+    if settle {
+        let center_x = (position[0] / 16.).floor() as i64;
+        let center_z = (position[2] / 16.).floor() as i64;
+        let mut columns = BTreeSet::new();
+        let mut ahead = 0;
+        let mut distance_sq = 0;
+        for &(pos, _) in state.meshes.keys() {
+            let dx = i64::from(pos.x) - center_x;
+            let dz = i64::from(pos.z) - center_z;
+            if super::super::chunk_range::contains(dx, dz, radius) && columns.insert(pos) {
+                distance_sq = distance_sq.max(dx * dx + dz * dz);
+                // The streaming camera looks along +X.
+                ahead = ahead.max(dx);
+            }
+        }
+        eprintln!(
+            "world3d coverage radius_chunks={radius} radius_blocks={} circle_columns={} meshed_columns={} farthest_in_circle={:.2} forward_chunks={ahead}",
+            radius * 16, super::super::chunk_range::column_count(radius), columns.len(),
+            (distance_sq as f64).sqrt(),
+        );
+    }
     eprintln!(
-        "world3d stream warmup sections={} textures={} lights={}",
+        "world3d stream warmup radius={radius} mode={:?} position={position:?} distance={} seconds={:.2} sections={} textures={} lights={}",
+        env_lighting(),
+        state.view_distance(),
+        start.elapsed().as_secs_f64(),
         state.meshes.len(),
         state.textures.len(),
-        state.lights.len(),
+        state.lights.values().map(|v| v.len()).sum::<usize>(),
     );
 
     let descriptor = DeviceDescriptor {
@@ -364,6 +413,7 @@ struct StreamState {
     dimension: Dimension,
     radius: i32,
     generation: u64,
+    idle: bool,
     meshes: BTreeMap<(ChunkPos, i32), Arc<World3dChunkMesh>>,
     lights: BTreeMap<ChunkPos, Arc<[super::super::types::World3dLocalLight]>>,
     textures: HashMap<gpui_3d::TextureAssetId, Arc<gpui_3d::TextureAsset>>,
@@ -380,6 +430,7 @@ impl StreamState {
             dimension,
             radius,
             generation: 1,
+            idle: false,
             meshes: BTreeMap::new(),
             lights: BTreeMap::new(),
             textures: HashMap::new(),
@@ -390,7 +441,12 @@ impl StreamState {
         }
     }
 
+    fn view_distance(&self) -> f32 {
+        ((self.radius + 1) * 16).max(320) as f32
+    }
+
     fn send_view(&mut self, position: [f64; 3]) {
+        self.idle = false;
         self.generation += 1;
         let forward = STREAM_LOOK.normalized().unwrap();
         self.service.send(ChunkServiceCommand::SetView {
@@ -400,7 +456,7 @@ impl StreamState {
             forward_xz: [forward.x, forward.z],
             forward_y: forward.y,
             radius: self.radius,
-            view_distance: 256.0,
+            view_distance: self.view_distance(),
         });
     }
 
@@ -481,6 +537,14 @@ impl StreamState {
                         self.dirty_sections.insert(key);
                     }
                 }
+                ChunkServiceEvent::Status(status) if status.stream_idle && status.generation == self.generation => {
+                    assert_eq!(status.failed_chunks, 0, "{:?}", status.last_error);
+                    eprintln!(
+                        "world3d settled loaded={} meshed={} missing={} coarse={}",
+                        status.loaded_chunks, status.meshed_chunks, status.missing_chunks, status.coarse_chunks,
+                    );
+                    self.idle = true;
+                }
                 ChunkServiceEvent::Fatal { error } => panic!("chunk worker failed: {error}"),
                 _ => {}
             }
@@ -522,6 +586,7 @@ fn streaming_move<D: Device + TextureTransferDevice>(
     state.dirty_sections.clear();
     state.dirty_lights.clear();
     let mut scene = std::sync::Arc::new(scene);
+    let far = state.view_distance() * 2.;
     let camera_at = |position: [f64; 3], render_origin: [i32; 3]| {
         let relative: [f32; 3] = std::array::from_fn(|axis| {
             (position[axis] - f64::from(render_origin[axis])) as f32
@@ -533,7 +598,7 @@ fn streaming_move<D: Device + TextureTransferDevice>(
             Vec3::Y,
             70_f32.to_radians(),
             0.05,
-            512.0,
+            far,
         )
     };
     let cull_radius = f64::from(state.radius.max(1));
@@ -554,8 +619,19 @@ fn streaming_move<D: Device + TextureTransferDevice>(
             ),
         }
     };
+    let render = render_settings();
+    let fog_end = state.radius as f32 * 16.;
+    let sky: gpui::Rgba = super::super::editor::sky_color(state.dimension).into();
+    let fog = gpui_3d::DistanceFog::new([sky.r, sky.g, sky.b], fog_end * 0.65, fog_end);
     let configured = SceneView::new(scene.clone(), camera_at(*position, current_origin))
         .with_voxel_shader()
+        .with_fog(if render.fog { fog } else { None })
+        .with_voxel_shading(render.shading_for_dimension(state.dimension))
+        .unwrap()
+        .with_screen_effects(screen_effects(
+            render, state.cloud.as_deref(), &state.water, current_origin, state.dimension,
+        ))
+        .unwrap()
         .with_culling_bounds(Some(culling_bounds(*position, current_origin)))
         .map(|view| view.with_continuous_presentation())
         .expect("streaming scene view config");
@@ -588,6 +664,15 @@ fn streaming_move<D: Device + TextureTransferDevice>(
     );
     let mut renderer = view.create_renderer(&mut device, context.clone()).unwrap();
 
+    // The initial CPU preparation is asynchronous. A fast offscreen loop
+    // can otherwise finish an entire flight before the first draw.
+    let settled = state.idle;
+    if settled {
+        let start = Instant::now();
+        initial_capture(&mut device, renderer.as_mut(), &view, context.clone(), &color, &depth);
+        eprintln!("world3d initial capture ms={:.2}", start.elapsed().as_secs_f64() * 1000.);
+    }
+    let mut last_publish = Instant::now();
     let mut poll_ms = Vec::new();
     let mut registry_ms = Vec::new();
     let mut encode_ms = Vec::new();
@@ -595,6 +680,8 @@ fn streaming_move<D: Device + TextureTransferDevice>(
     let mut wait_ms = Vec::new();
     let mut private_mib_samples = Vec::<u64>::new();
     let mut publishes = 0usize;
+    let mut combined_passes = 0;
+    let mut shadow_passes = 0;
     let mut last_chunk = i32::MIN;
     let mut published_texture_count = state.textures.len();
     for frame_index in 0..total_frames {
@@ -612,9 +699,14 @@ fn streaming_move<D: Device + TextureTransferDevice>(
 
         let started = Instant::now();
         let next_origin = origin(*position);
-        let scene_dirty =
-            !state.dirty_sections.is_empty() || !state.dirty_lights.is_empty();
+        // Fully loaded runs follow the editor's streaming publication budget.
+        // The short warmup profile stresses every incoming batch as before.
+        let due = !settled || last_publish.elapsed() >= super::super::editor::STREAM_SCENE_INTERVAL;
+        let fused = settled && due && registry.harvest_finished_fusions();
+        let scene_dirty = due && (fused || !state.dirty_sections.is_empty()
+            || !state.dirty_lights.is_empty());
         if scene_dirty || next_origin != current_origin {
+            last_publish = Instant::now();
             let changed = std::mem::take(&mut state.dirty_sections);
             let changed_lights = std::mem::take(&mut state.dirty_lights);
             let mut next = registry
@@ -626,7 +718,12 @@ fn streaming_move<D: Device + TextureTransferDevice>(
                 .update_lights(&mut next, &state.lights, Some(&changed_lights), next_origin)
                 .expect("streaming light update");
             scene = std::sync::Arc::new(next);
-            current_origin = next_origin;
+            if current_origin != next_origin {
+                current_origin = next_origin;
+                view = view.with_screen_effects(screen_effects(
+                    render, state.cloud.as_deref(), &state.water, current_origin, state.dimension,
+                )).unwrap();
+            }
             view = view
                 .with_scene(scene.clone())
                 .with_camera(camera_at(*position, current_origin))
@@ -649,10 +746,12 @@ fn streaming_move<D: Device + TextureTransferDevice>(
         }
         registry_ms.push(started.elapsed().as_secs_f64() * 1000.);
 
-        let (encode, record, wait) = frame(
+        let (encode, record, wait, combined, shadows) = frame(
             &mut device, renderer.as_mut(), &view, context.clone(),
             &color, &depth,
         );
+        combined_passes += combined;
+        shadow_passes += shadows;
         encode_ms.push(encode);
         record_ms.push(record);
         wait_ms.push(wait);
@@ -680,6 +779,15 @@ fn streaming_move<D: Device + TextureTransferDevice>(
         }
     }
     let faces = state.meshes.values().map(|mesh| mesh.faces).sum::<usize>();
+    if combined_passes > 0 {
+        eprintln!("world3d stream geometry combined={combined_passes} shadow_indirect_passes={shadow_passes}");
+    }
+    let columns = state.meshes.keys().map(|(pos, _)| *pos).collect::<BTreeSet<_>>();
+    let max_distance = columns.iter().map(|p| {
+        (f64::from(p.x) + 0.5 - position[0] / 16.)
+            .hypot(f64::from(p.z) + 0.5 - position[2] / 16.)
+    }).fold(0., f64::max);
+    eprintln!("world3d stream end position={position:?} columns={} farthest_chunks={max_distance:.1} frames={total_frames}", columns.len());
     // Frame totals per index must be zipped before the percentile sorts below.
     let frame_total = poll_ms
         .iter()
@@ -783,6 +891,28 @@ fn save_rgba(path: &std::path::Path, rgba: &[u8], size: Extent2d) {
         path, rgba, size.width(), size.height(),
         image::ColorType::Rgba8, image::ImageFormat::Png,
     ).expect("world snapshot PNG");
+}
+
+// A cleared attachment can be submitted before asynchronous preparation
+// finishes. Never use that frame as the pixel reference or start of a flight.
+fn initial_capture<D: Device + TextureTransferDevice>(
+    device: &mut D,
+    renderer: &mut dyn RendererExtensionRenderer,
+    view: &SceneView,
+    context: RendererExtensionContext,
+    color: &Attachment,
+    depth: &Attachment,
+) -> Vec<u8> {
+    let start = Instant::now();
+    loop {
+        frame(device, renderer, view, context.clone(), color, depth);
+        let pixels = packed_rgba(&device.read_texture(color.texture).unwrap(), context.viewport());
+        if pixels.chunks_exact(4).any(|rgba| rgba != &pixels[..4]) {
+            return pixels;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "no initial scene capture");
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 fn compare_hiz<D: Device + TextureTransferDevice>(

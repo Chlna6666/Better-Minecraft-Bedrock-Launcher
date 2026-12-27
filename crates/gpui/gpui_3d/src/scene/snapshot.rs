@@ -74,7 +74,7 @@ impl Scene {
                 && slot
                     .node
                     .as_ref()
-                    .is_none_or(|n| n.light.is_none() && n.lod.is_empty())
+                    .is_none_or(|n| n.lod.is_empty())
         });
         self.version = self.version.wrapping_add(1);
         if !local {
@@ -133,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_light_or_editing_a_parent_requires_full_preparation() {
+    fn root_light_changes_keep_lineage_but_parent_changes_invalidate_it() {
         let mut scene = Scene::new();
         let light = scene
             .insert(
@@ -149,7 +149,7 @@ mod tests {
         scene.insert(Some(parent), Node::new()).unwrap();
         let mut next = scene.fork();
         next.node_mut(light).unwrap().light = None;
-        assert!(next.changed_nodes(&scene).is_none());
+        assert_eq!(next.changed_nodes(&scene).unwrap().as_ref(), &[light]);
         assert!(scene.node(light).unwrap().light.is_some());
         let mut next = scene.fork();
         next.node_mut(parent).unwrap().visible = false;

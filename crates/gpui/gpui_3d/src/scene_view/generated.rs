@@ -500,6 +500,7 @@ fn prepare_generated(
         .gpu_voxels()
         .ok_or_else(|| anyhow!("missing voxel source"))?;
     let (mut templates, static_counts, has_greedy_faces, row_safe) = encode(source);
+    let greedy = source.greedy_visible_faces && has_greedy_faces;
     let mut words = if source.model_faces == 0 {
         Vec::new()
     } else {
@@ -536,6 +537,16 @@ fn prepare_generated(
         .into_iter()
         .flat_map(u32::to_le_bytes)
         .collect::<Vec<_>>();
+    // The compute binding views templates as 112-byte Face records, while
+    // graphics reads packed light bytes from an absolute page offset. Keep
+    // the transient, section-local light lookup in the cell scratch upload.
+    let local_light = source.lighting.as_ref().filter(|l| greedy && !l.uniform);
+    if let Some(light) = local_light {
+        let offset = u32::try_from(cells.len() / 4)?;
+        templates[16..20].copy_from_slice(&offset.to_le_bytes());
+        cells.extend_from_slice(&light.levels);
+        cells.resize(cells.len().next_multiple_of(4), 0);
+    }
     // A static-only Section has no cube cells or instance jobs. D3D12 and
     // Vulkan cannot portably create/bind a zero-byte storage buffer, yet the
     // shared mesher layout always declares binding 0. Keep a single inert
@@ -548,9 +559,6 @@ fn prepare_generated(
         .flat_map(|count| [0u32, 1, 0, count])
         .flat_map(u32::to_le_bytes)
         .collect::<Vec<_>>();
-    let greedy = source.greedy_visible_faces
-        && source.lighting.as_ref().is_none_or(|light| light.uniform)
-        && has_greedy_faces;
     // A 16-cell row owner replaces per-cell overlapping rectangle searches.
     // Only exact canonical six-face models are normalized into the row ABI.
     // Small or irregular sources continue using the proven original path.
@@ -585,28 +593,25 @@ fn prepare_generated(
     } else {
         row_groups
     };
-    let cached_greedy = greedy
-        && source.exposed_cube_faces >= 128
-        && (source.ambient_occlusion != 0
-            || source.exposed_cube_faces.saturating_mul(4)
-                >= source.occupied_cube_cells.saturating_mul(7));
-    let row_mask =
-        row_groups.is_some() && source.ambient_occlusion != 0 && source.exposed_cube_faces >= 128;
+    // Evaluate AO and nonuniform light stencils once, never during each
+    // overlapping row search. Direct runs only need geometry checks.
+    let needs_mask = greedy
+        && (local_light.is_some()
+            || source.ambient_occlusion != 0
+            || (row_groups.is_none()
+                && source.exposed_cube_faces >= 128
+                && source.exposed_cube_faces.saturating_mul(4)
+                    >= source.occupied_cube_cells.saturating_mul(7)));
     // 0 = no merge; 1 = direct per-cell; 2 = cached per-cell;
     // 3 = direct row-run; 4 = cached row-run.
     let greedy_mode = if row_groups.is_some() {
-        if row_mask { 4.0 } else { 3.0 }
+        if needs_mask { 4.0 } else { 3.0 }
     } else if !greedy {
         0.0
-    } else if cached_greedy {
+    } else if needs_mask {
         2.0
     } else {
         1.0
-    };
-    let needs_mask = if row_groups.is_some() {
-        row_mask
-    } else {
-        cached_greedy
     };
     let params = source
         .size
@@ -618,9 +623,6 @@ fn prepare_generated(
                 source.origin.x,
                 source.origin.y,
                 source.origin.z,
-                // Uniform sky/block lighting is safe for rectangle merging;
-                // non-uniform per-corner light remains unmerged. AO is tested
-                // per exposed face on the GPU, not dropped globally.
                 greedy_mode,
             ]
             .into_iter()

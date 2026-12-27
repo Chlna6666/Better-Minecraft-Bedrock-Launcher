@@ -30,6 +30,7 @@ pub(in crate::scene_view) struct EffectsRenderer {
     shadow_resources: RendererResources,
     sampled_tiers: SampledTierCache,
     compositor: Compositor,
+    shader: Option<super::ScreenProgram>,
     froxel_program: Option<FroxelProgram>,
     scenes: HashMap<SceneViewId, EffectScene>,
     passes: Vec<RendererExtensionPass>,
@@ -70,7 +71,7 @@ impl EffectsRenderer {
             // 4x MSAA is that every attachment of the pass shares it.
             // The MSAA shader variants consume exactly four samples; any other
             // sample count requires a corresponding shader variant.
-            let compositor_resources = Compositor::new(device, &context)?;
+            let compositor_resources = Compositor::new(device, &context, settings.shader)?;
             // A multisampled depth load cannot be unprojected at the pixel
             // center. All native backends must provide an actual fixed sample
             // location; unknown patterns retain the correct single-sample path.
@@ -90,7 +91,7 @@ impl EffectsRenderer {
                     && device.compute_bind_group_capabilities().storage_textures
                     && device.compute_bind_group_capabilities().sampled_textures
                 {
-                    match FroxelProgram::new(device, &context) {
+                    match FroxelProgram::new(device, &context, settings.shader) {
                         Ok(program) => Some(cleanup.record(program, |d, program| {
                             let _ = program.destroy(d);
                         })),
@@ -101,12 +102,16 @@ impl EffectsRenderer {
                     }
                 } else { None };
             compositor = Some(compositor_resources);
+            // Independent blend masks preserve the opaque G-buffer while the
+            // ordered transparent suffix composites into HDR only.
+            let deferred = settings.transparency == crate::ScreenTransparency::AlphaBlend
+                && matches!(context.backend_kind(), BackendKind::Dx11 | BackendKind::Dx12);
             let pass = cleanup.record(
                 device.create_render_pass(&RenderPassDescriptor {
                     label: Some("gpui_3d scene attachments".into()),
                     color_attachments: vec![ColorAttachmentDescriptor {
                         format: Format::Rgba16Float,
-                    }],
+                    }; if deferred { 3 } else { 1 }],
                     depth_attachment: Some(DepthAttachmentDescriptor {
                         format: Format::Depth32Float,
 
@@ -157,7 +162,8 @@ impl EffectsRenderer {
                 },
             );
             let local = context.offscreen(pass, Format::Rgba16Float, target_extent);
-            for kind in [PassKind::Hdr, PassKind::AttributesMrt, PassKind::Shadow] {
+            let capture = if deferred { PassKind::Deferred } else { PassKind::Hdr };
+            for kind in [capture, PassKind::AttributesMrt, PassKind::Shadow] {
                 let context = match kind {
                     PassKind::Shadow => local.offscreen(
                         shadow_pass,
@@ -202,6 +208,7 @@ impl EffectsRenderer {
                     .unwrap_or_else(|_| unreachable!("three passes were constructed"));
             Ok(Self {
                 last_frame: None,
+                shader: settings.shader,
                 pass,
                 attributes_pass,
                 shadow_pass,
@@ -242,6 +249,9 @@ impl EffectsRenderer {
         let settings = view
             .screen_effects
             .ok_or_else(|| anyhow::anyhow!("screen settings missing"))?;
+        anyhow::ensure!(settings.shader == self.shader, "screen program changed under renderer");
+        anyhow::ensure!(!self.hdr.deferred() || settings.transparency == crate::ScreenTransparency::AlphaBlend,
+            "transmission requires separate surface depth");
         self.retire_inactive_scenes(
             device,
             view.id,
@@ -257,6 +267,7 @@ impl EffectsRenderer {
                     context.backend_kind(),
                     extent,
                     self.msaa_sample_count,
+                    self.hdr.deferred(),
                 )?,
             );
         }
@@ -593,14 +604,19 @@ fn scaled_extent(
         (height * scale).ceil().max(1.) as u32,
     )?)
 }
+pub(super) fn same_animation(a: &SceneView, b: &SceneView) -> bool {
+    // with_scene replaces an empty track list on every streamed publication.
+    (a.animation.is_empty() && b.animation.is_empty())
+        || (Arc::ptr_eq(&a.animation, &b.animation) && a.animation_time == b.animation_time)
+}
+
 pub(super) fn same_capture(a: &SceneView, b: &SceneView) -> bool {
     Arc::ptr_eq(&a.scene, &b.scene)
         && Arc::ptr_eq(&a.textures, &b.textures)
-        && Arc::ptr_eq(&a.animation, &b.animation)
+        && same_animation(a, b)
         && a.camera == b.camera
         && a.scene_transform == b.scene_transform
         && a.voxel_shading == b.voxel_shading
-        && a.animation_time == b.animation_time
         && a.sampling == b.sampling
         && a.anisotropy_enabled == b.anisotropy_enabled
         && a.blend_edge_feather == b.blend_edge_feather

@@ -80,7 +80,7 @@ impl VoxelMeshSource {
                     continue;
                 }
                 let light = self.face_ambient_light(face, cell, false);
-                let illumination = self.face_light(face, cell, 1.0);
+                let illumination = self.face_light(face, cell, 1.0, light);
                 emit(
                     face.material_slot,
                     std::array::from_fn(|corner| {

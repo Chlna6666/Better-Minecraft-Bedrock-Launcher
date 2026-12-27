@@ -29,7 +29,14 @@ impl Compositor {
     pub(super) fn new(
         device: &mut dyn ExtensionDevice,
         context: &RendererExtensionContext,
+        program: Option<super::ScreenProgram>,
     ) -> gpui::Result<Self> {
+        let binary = |stage, entry: &str| -> gpui::Result<ShaderBinary> {
+            if let Some(program) = program && entry.starts_with("fs_effects") {
+                return program.binary(context, stage, entry);
+            }
+            embedded_shader(context, stage, entry)
+        };
         let mut cleanup = super::construction::Construction::default();
         let result = (|| {
             let layout = cleanup.record(
@@ -78,7 +85,7 @@ impl Compositor {
                 shaders.push(cleanup.record(
                     device.create_shader_module(&ShaderModuleDescriptor {
                         label: Some(entry.into()),
-                        binary: embedded_shader(context, stage, entry)?,
+                        binary: binary(stage, entry)?,
                     })?,
                     |d, id| {
                         let _ = d.destroy_shader_module(id);
@@ -92,7 +99,7 @@ impl Compositor {
             // express multisampled sampled textures simply keeps the effect path single-sampled.
             let mut ms_modules = Vec::with_capacity(2);
             for entry in ["fs_effects_ms", "fs_composite_ms"] {
-                let Ok(binary) = embedded_shader(&context, ShaderStage::Fragment, entry) else {
+                let Ok(binary) = binary(ShaderStage::Fragment, entry) else {
                     break;
                 };
                 match device.create_shader_module(&ShaderModuleDescriptor {
@@ -147,7 +154,7 @@ impl Compositor {
                 for (index, entry) in [
                     "fs_effects_froxel", "fs_effects_froxel_ms"
                 ].into_iter().enumerate() {
-                    if let Ok(binary) = embedded_shader(&context, ShaderStage::Fragment, entry) {
+                    if let Ok(binary) = binary(ShaderStage::Fragment, entry) {
                         if let Ok(shader) = device.create_shader_module(&ShaderModuleDescriptor {
                             label: Some(entry.into()), binary,
                         }) {
@@ -334,7 +341,7 @@ impl Compositor {
             (0, inputs.color.unwrap_or(t.color.view)),
             (1, t.depth.view),
             (2, t.surface.view),
-            (3, t.surface_depth.view),
+            (3, t.surface_depth.as_ref().unwrap_or(&t.depth).view),
             (4, t.albedo.view),
             (7, inputs.shadows[0]),
             (14, inputs.shadows[1]),

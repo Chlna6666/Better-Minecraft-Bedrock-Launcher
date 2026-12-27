@@ -171,7 +171,9 @@ fn verify<D: Device + TextureTransferDevice>(mut device: D) {
             crate::VoxelIllumination::Sunlight,
             crate::VoxelDisplay::Textured,
             1.,
-            85,
+            // White sRGB and linear white decode to the same albedo. The
+            // 0.2 illumination factor must match the linear probe below.
+            165,
         ),
         (
             crate::VoxelIllumination::Unlit,
@@ -183,7 +185,7 @@ fn verify<D: Device + TextureTransferDevice>(mut device: D) {
             crate::VoxelIllumination::Sunlight,
             crate::VoxelDisplay::VertexColor,
             1.,
-            20,
+            58,
         ),
     ] {
         let style = crate::VoxelShading {

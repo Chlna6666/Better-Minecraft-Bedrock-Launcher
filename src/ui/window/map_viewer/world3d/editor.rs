@@ -124,7 +124,7 @@ fn stream_upload_budget_reached(bytes: usize, sections: usize) -> bool {
         .is_some_and(|micros| micros >= MESH_GPU_OWNER_SUBMIT_BUDGET_US);
     host_pressure || device_pressure
 }
-const STREAM_SCENE_INTERVAL: Duration = Duration::from_millis(50);
+pub(super) const STREAM_SCENE_INTERVAL: Duration = Duration::from_millis(50);
 const SECTION_EPOCH_MAX_TOMBSTONES: usize = 32_768;
 /// Recent connected cave/terrain regions; memory is additionally bounded by
 /// the sum of retained hidden Section keys, not just the entry count.
@@ -6017,7 +6017,7 @@ fn status_hint(tool: World3dTool) -> SharedString {
     }
 }
 
-fn sky_color(dimension: Dimension) -> Hsla {
+pub(super) fn sky_color(dimension: Dimension) -> Hsla {
     match dimension {
         Dimension::Overworld => rgb(0x87b9e8).into(),
         Dimension::Nether => rgb(0x3a1410).into(),

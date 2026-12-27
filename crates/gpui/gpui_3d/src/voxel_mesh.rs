@@ -60,6 +60,23 @@ pub(crate) mod tests {
             .count()
     }
     #[test]
+    fn generated_material_bounds_cover_exposed_cells_without_the_halo() {
+        let source = source();
+        let bounds = source.part_bounds(0);
+        assert_eq!(bounds.min, Vec3::new(-1., 0., 0.));
+        assert_eq!(bounds.max, Vec3::new(1., 1., 1.));
+        let mut templates = source.templates.to_vec();
+        let top = templates.iter_mut().find(|face| face.neighbour == [0, 1, 0]).unwrap();
+        top.material_slot = 9;
+        let mesh = VoxelMeshSource::new(
+            source.size, source.origin, source.cells.to_vec(), templates,
+        ).unwrap();
+        let roof = mesh.part_bounds(9);
+        assert_eq!(roof.min, Vec3::new(-1., 1., 0.));
+        assert_eq!(roof.max, bounds.max);
+    }
+
+    #[test]
     fn neighbour_faces_and_vertical_bands_match_cube_semantics() {
         assert_eq!(visible(&source()), 10);
         assert_eq!(visible(&source().with_y_range(0.0, 0.5).unwrap()), 2);
@@ -227,6 +244,7 @@ pub struct VoxelMeshSource {
     /// Used to choose the cheapest GPU meshing strategy without another CPU scan.
     pub(crate) occupied_cube_cells: usize,
     pub(crate) exposed_cube_faces: usize,
+    cube_bounds: BTreeMap<u32, Aabb>,
     pub(crate) static_start: usize,
     pub(crate) instances: Option<instances::InstanceData>,
     pub(crate) parts: Box<[MeshPart]>,
@@ -558,7 +576,9 @@ impl VoxelMeshSource {
         if !templates.is_empty() {
             validate_voxel_templates(&templates)?;
         }
-        let mut capacities = BTreeMap::<u32, usize>::new();
+        // Accumulate in template order while testing neighbours. One sparse
+        // material lookup per used template, not per exposed cell face.
+        let mut exposed = vec![(0usize, [u32::MAX; 3], [0u32; 3]); templates.len()];
         let mut occupied_cube_cells = 0usize;
         let sx = size[0] as usize;
         let sy = size[1] as usize;
@@ -582,7 +602,7 @@ impl VoxelMeshSource {
                 .ok_or(MeshError::TooLarge)?;
             let faces = templates.get(offset..offset + 6)
                 .ok_or(MeshError::InvalidParts)?;
-            for face in faces {
+            for (face, (count, low, high)) in faces.iter().zip(&mut exposed[offset..]) {
                 let [dx, dy, dz] = face.neighbour;
                 // Check canonical offsets explicitly: unsigned_abs sums may
                 // overflow for malformed i32::MIN neighbours in debug builds.
@@ -597,9 +617,32 @@ impl VoxelMeshSource {
                 let nz = (z as i32 + dz) as usize;
                 let neighbour = (nz * sy + ny) * sx + nx;
                 if cells[neighbour] == 0 {
-                    let capacity = capacities.entry(face.material_slot).or_default();
-                    *capacity = capacity.checked_add(1).ok_or(MeshError::TooLarge)?;
+                    *count += 1;
+                    for (axis, coordinate) in [x, y, z].into_iter().enumerate() {
+                        low[axis] = low[axis].min(coordinate as u32);
+                        high[axis] = high[axis].max(coordinate as u32);
+                    }
                 }
+            }
+        }
+        let mut capacities = BTreeMap::<u32, usize>::new();
+        let mut cube_bounds = BTreeMap::<u32, Aabb>::new();
+        let translate = |[x, y, z]: [u32; 3]| origin + Vec3::new(x as f32, y as f32, z as f32);
+        for (face, (count, low, high)) in templates.iter().zip(exposed) {
+            if count == 0 {
+                continue;
+            }
+            let capacity = capacities.entry(face.material_slot).or_default();
+            *capacity = capacity.checked_add(count).ok_or(MeshError::TooLarge)?;
+            // Include every template corner, including non-unit models and
+            // both endpoints of a rectangle expanded by the GPU mesher.
+            let bounds = cube_bounds.entry(face.material_slot).or_insert(Aabb {
+                min: Vec3::new(f32::MAX, f32::MAX, f32::MAX),
+                max: Vec3::new(f32::MIN, f32::MIN, f32::MIN),
+            });
+            for vertex in &face.vertices {
+                bounds.min = bounds.min.min(translate(low) + vertex.position);
+                bounds.max = bounds.max.max(translate(high) + vertex.position);
             }
         }
         let mut parts = Vec::new();
@@ -654,6 +697,7 @@ impl VoxelMeshSource {
             model_faces,
             occupied_cube_cells,
             exposed_cube_faces: first as usize / 6,
+            cube_bounds,
             static_start: model_faces,
             instances: None,
             parts: parts.into_boxed_slice(),
@@ -729,18 +773,16 @@ impl VoxelMeshSource {
     }
 
     pub(crate) fn part_bounds(&self, material: u32) -> Aabb {
-        if self.templates[..self.model_faces]
-            .iter()
-            .any(|face| face.material_slot == material)
-        {
-            return self.bounds;
-        }
         let bounds = self
             .instances
             .as_ref()
             .and_then(|instances| instances.bounds.get(&material));
         let mut min = bounds.map_or(Vec3::new(f32::MAX, f32::MAX, f32::MAX), |b| b.min);
         let mut max = bounds.map_or(-min, |b| b.max);
+        if let Some(cube) = self.cube_bounds.get(&material) {
+            min = min.min(cube.min);
+            max = max.max(cube.max);
+        }
         for vertex in self.templates[self.static_start..]
             .iter()
             .filter(|face| face.material_slot == material)
@@ -765,6 +807,7 @@ impl VoxelMeshSource {
     }
     pub(crate) fn storage_bytes(&self) -> usize {
         self.cells.storage_bytes()
+            + self.cube_bounds.len() * std::mem::size_of::<(u32, Aabb)>()
             + self.lighting.as_ref().map_or(0, |light| light.levels.len())
             + self.templates.len() * std::mem::size_of::<VoxelFaceTemplate>()
             + self.instances.as_ref().map_or(0, |instances| {

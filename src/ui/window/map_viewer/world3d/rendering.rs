@@ -2,6 +2,8 @@
 use gpui::SharedString;
 use gpui_3d::{Vec3, VoxelDisplay, VoxelIllumination, VoxelShading};
 
+mod vibrant;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::ui::window::map_viewer) enum LightingMode {
     #[default]
@@ -77,6 +79,8 @@ impl RenderSettings {
     ) -> Option<gpui_3d::ScreenEffects> {
         (self.lighting == LightingMode::VibrantPreview && self.display == VoxelDisplay::Textured)
             .then_some(gpui_3d::ScreenEffects {
+                shader: Some(gpui_3d::ScreenProgram::new::<vibrant::Vibrant>()),
+                fog_density: if overworld { 0.0014 } else { 0.004 },
                 cloud_texture,
                 clouds: overworld && self.clouds,
                 reflections: self.reflections,

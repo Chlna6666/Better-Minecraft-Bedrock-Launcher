@@ -90,6 +90,10 @@ fn froxel_overflow_dx11() {
             .bytes
     };
     let reference = sample(&fog_lights(settings, 0), 2);
+    // Exercise both the shared spill and exhaustion of the one-tile pool.
+    for dark in [16, 512] {
+        assert_eq!(sample(&fog_lights(settings, dark), 2), reference);
+    }
     let crowded = fog_lights(settings, 64);
     let overflow = sample(&crowded, 2);
     assert!(reference.chunks_exact(4).any(|pixel| pixel[0] > 40));

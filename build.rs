@@ -16,6 +16,7 @@ mod entity_avatar;
 
 mod build {
     pub mod locales;
+    pub mod vibrant;
 }
 
 const CIK_MIN_BYTES: usize = 0x30;
@@ -1059,6 +1060,7 @@ fn load_key_hex(
 }
 
 fn main() {
+    build::vibrant::compile();
     let build_version = resolve_build_version();
     let build_channel = resolve_build_channel(&build_version);
     println!("cargo:rerun-if-env-changed=BMCBL_BUILD_VERSION");

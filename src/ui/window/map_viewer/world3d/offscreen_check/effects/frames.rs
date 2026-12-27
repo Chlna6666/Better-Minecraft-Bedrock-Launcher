@@ -53,7 +53,7 @@ pub(super) fn frame<D: Device + TextureTransferDevice>(
     context: RendererExtensionContext,
     color: &Attachment,
     depth: &Attachment,
-) -> (f64, f64, f64) {
+) -> (f64, f64, f64, usize, usize) {
     // Each fixture iteration represents a new owner frame, not another view
     // inside the same frame. The world fixture always uses a full target.
     let context = RendererExtensionContext::for_target(
@@ -70,6 +70,20 @@ pub(super) fn frame<D: Device + TextureTransferDevice>(
     let mut owned = Vec::new();
     renderer.drain_render_passes(&mut owned);
     let encode = start.elapsed().as_secs_f64() * 1000.;
+    // Use an independent probe run. Draining here bypasses the next
+    // frame's adaptive timing feedback, so ordinary benchmarks leave it off.
+    let profile = std::env::var("GPUI_3D_GPU_TIMESTAMPS").as_deref() == Ok("1");
+    const PASS: u64 = 1 << 63;
+    if profile {
+        for (index, pass) in owned.iter_mut().enumerate() {
+            if !pass.commands.is_empty() {
+                pass.gpu_work_tag = Some(GpuTimestampTag {
+                    batch_id: PASS | index as u64,
+                    stage: GpuTimestampStage::Raster,
+                });
+            }
+        }
+    }
     let mut passes = owned
         .iter()
         .map(RendererExtensionPass::commands)
@@ -93,7 +107,7 @@ pub(super) fn frame<D: Device + TextureTransferDevice>(
         let indirect = passes
             .iter()
             .flat_map(|pass| pass.commands)
-            .filter(|c| matches!(c, RenderCommand::DrawIndirect(_)))
+            .filter(|c| matches!(c, RenderCommand::DrawIndirect(_) | RenderCommand::DrawIndexedIndirect(_)))
             .count();
         eprintln!(
             "world3d frame_commands passes={} commands={} indirect={} path={:?}",
@@ -103,13 +117,81 @@ pub(super) fn frame<D: Device + TextureTransferDevice>(
             device.compute_capabilities().voxel_execution_path(),
         );
     }
+    // Separate stress probe: a fresh, independent array can be uploaded
+    // behind the submitted world draw. Never inject it into the A/B runs.
+    let overlap = (profile && std::env::var("BMCBL_WORLD3D_TEST_COPY_OVERLAP").as_deref() == Ok("1"))
+        .then(|| {
+            let extent = Extent2d::new(512, 512).unwrap();
+            let texture = ResourceDevice::create_texture(device, &TextureDescriptor {
+                label: None,
+                size: extent,
+                mip_level_count: 1,
+                format: Format::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                memory_location: MemoryLocation::GpuOnly,
+                dimension: TextureDimension::D2Array { layers: 2 },
+                sample_count: 1,
+            }).unwrap();
+            let writes = [0, 1].map(|layer| TextureArrayLayerWriteDescriptor {
+                texture,
+                upload: TextureArrayLayerUpload {
+                    layer, mip_level: 0, origin: Origin2d { x: 0, y: 0 }, extent,
+                    layout: TextureDataLayout::new(0, 2048, 512).unwrap(),
+                },
+            });
+            (texture, writes, vec![0x7fu8; 512 * 512 * 4])
+        });
     let submitted = Instant::now();
     let native = submit_native(renderer, device);
     let submission = RendererExtensionPass::submit_batch(device, &owned, &passes[owned.len()..]).unwrap();
     let record = submitted.elapsed().as_secs_f64() * 1000.;
+    if let Some((_, writes, bytes)) = &overlap {
+        ResourceDevice::write_texture_array_batch(device, &[
+            (writes[0], bytes), (writes[1], bytes),
+        ]).unwrap();
+    }
     let waiting = Instant::now();
     complete_frame(renderer, device, submission, native);
-    (encode, record, waiting.elapsed().as_secs_f64() * 1000.)
+    if let Some((texture, _, _)) = overlap {
+        // The texture upload has its own join, later than the draw fence.
+        SubmissionDevice::wait_queue_idle(device).unwrap();
+        ResourceDevice::destroy_texture(device, texture).unwrap();
+    }
+    let wait = waiting.elapsed().as_secs_f64() * 1000.;
+    if profile {
+        let mut samples = Vec::new();
+        ResourceDevice::drain_gpu_work_timestamps(device, &mut samples).unwrap();
+        for sample in samples {
+            let Some(elapsed) = sample.duration() else { continue };
+            let index = sample.tag.batch_id & !PASS;
+            let kind = if sample.tag.stage == GpuTimestampStage::Raster && sample.tag.batch_id & PASS != 0 {
+                let pass = &owned[index as usize];
+                if pass.color_attachments.len() == 3 {
+                    "geometry"
+                } else if matches!(pass.commands.first(), Some(RenderCommand::DrawIndirect(_) | RenderCommand::DrawIndexedIndirect(_))) {
+                    "shadow"
+                } else {
+                    "post"
+                }
+            } else {
+                "native"
+            };
+            eprintln!(
+                "world3d gpu stage={:?} kind={kind} id={index} ticks={} hz={} us={:.3}",
+                sample.tag.stage, sample.duration_ticks, sample.frequency_hz,
+                elapsed.as_secs_f64() * 1e6,
+            );
+        }
+        eprintln!("world3d gpu_end");
+    }
+    // Outside the timing interval. With a combined G-buffer the only
+    // remaining indirect geometry passes in this fixture are shadow maps.
+    let combined = owned.iter().filter(|p| p.color_attachments.len() == 3).count();
+    let shadows = if combined == 0 { 0 } else {
+        owned.iter().filter(|p| p.color_attachments.len() < 2
+            && matches!(p.commands.first(), Some(RenderCommand::DrawIndirect(_) | RenderCommand::DrawIndexedIndirect(_)))).count()
+    };
+    (encode, record, wait, combined, shadows)
 }
 
 pub(super) fn inspect_passes<D: Device>(

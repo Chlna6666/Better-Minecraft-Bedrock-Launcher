@@ -47,7 +47,7 @@ flowchart TB
 
 ```text
 BMCBL app (src/)
-  -> egpui, gpui_platform, gpui, gpui_3d, bedrock-*, bmcbl-plugin-runtime
+  -> egpui, gpui_platform, gpui, gpui_3d, gfx-core, bedrock-*, bmcbl-plugin-runtime
 egpui -> gpui_platform + gpui
 gpui_3d -> gpui + gfx-core
 gpui -> gfx-core + selected gfx-<backend>
@@ -164,6 +164,12 @@ The map's 3D preview selects the latest available complete game installation's v
 installations do not contribute cross-version overlays. The application owns image decoding and mip
 generation: color images filter alpha coverage, while normal and MER/MERS maps filter linear data
 channels. MERS alpha represents subsurface scattering, not opacity, and must not erase roughness.
+
+Product-specific environment, fog and tone-mapping shaders belong to the application. BMCBL supplies
+precompiled backend shaders through `gpui_3d::ScreenShader` and selects an effect with `ScreenProgram`;
+artifacts for each provider type remain immutable. `gpui_3d` owns the generic screen pass, frame
+parameter layout, resource and cache lifecycles, with built-in environment and tone curves when no
+provider is specified.
 
 ### UI animation paths
 

@@ -127,6 +127,7 @@ mod tests {
                     generation: draw.mesh.generation(),
                 },
                 visible_instances: None,
+                layers: None,
                 albedo_id: None,
                 normal_id: None,
                 occlusion_id: None,

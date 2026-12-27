@@ -1,10 +1,21 @@
 use gfx_core::*;
 use gpui::ExtensionDevice;
 
+// Keep the original depth partition. Each cluster gets 16 inline IDs,
+// two header words and a share of a pool of eight two-word nodes.
+const WORDS_PER_CLUSTER: u64 = 18 + 8 * 2;
+
+// Cover 32-block shells up to a 64-chunk horizon. At high resolutions
+// bound storage by widening the final (unbounded) shell, never dropping lights.
+fn slice_count(tile_count: u64) -> u32 {
+    ((32 * 1024 * 1024 / (65 * 4)) / tile_count).clamp(4, 32) as u32
+}
+
 pub(super) struct LightTiles {
     pub buffer: BufferId,
     pub bytes: u64,
     pub size: [u32; 2],
+    pub slices: u32,
     pub(super) shaders: [ShaderModuleId; 2],
 }
 impl LightTiles {
@@ -14,7 +25,9 @@ impl LightTiles {
         extent: Extent2d,
     ) -> gpui::Result<Self> {
         let size = [extent.width().div_ceil(16), extent.height().div_ceil(16)];
-        let bytes = u64::from(size[0]) * u64::from(size[1]) * 65 * 4;
+        let tiles = u64::from(size[0]) * u64::from(size[1]);
+        let slices = slice_count(tiles);
+        let bytes = (1 + tiles * u64::from(slices) * WORDS_PER_CLUSTER) * 4;
         let buffer = device.create_buffer(&BufferDescriptor {
             label: Some("gpui_3d tiled light lists".into()),
             size: bytes,
@@ -39,6 +52,7 @@ impl LightTiles {
                 buffer,
                 bytes,
                 size,
+                slices,
                 shaders: [shaders[0], shaders[1]],
             })
         })();
@@ -85,7 +99,7 @@ impl LightTiles {
         device.dispatch_compute(&ComputeDispatch {
             shader: self.shaders[0],
             bindings: &[bindings[0], bindings[2]],
-            workgroups: [(self.size[0] * self.size[1]).div_ceil(64), 1, 1],
+            workgroups: [(self.size[0] * self.size[1] * self.slices).div_ceil(64), 1, 1],
         })?;
         if lights.2 > 0 {
             device.dispatch_compute(&ComputeDispatch {

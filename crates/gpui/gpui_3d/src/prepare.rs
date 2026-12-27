@@ -181,8 +181,9 @@ pub struct PreparedScene {
     /// (native quads, culling mode) reset the proof.
     resident_prefix_order: bool,
     /// Dirty logical draws from the most recent fixed-layout Section Delta.
-    /// Empty means no changed GPU record; None means a full update is needed.
+    /// Empty means no changed geometry records. Lights are independent.
     resident_delta_draws: Option<Vec<usize>>,
+    pub(crate) resident_lights_changed: bool,
     /// Previous and next logical draw ranges modified by structural Section
     /// changes. Only opaque GPU singleton scenes can directly use these
     /// ranges; alpha sorting and CPU culling require the full slot planner.
@@ -660,6 +661,13 @@ impl PreparedScene {
             // accidentally replay an already-committed structural delta.
             // Fixed-layout dirty Draw rows remain available to this frame.
             self.structural_delta = None;
+            self.refresh_blend_order(camera, view_direction, false);
+            self.view_projection = view_projection;
+            self.camera = Some(camera);
+            self.aspect = Some(aspect);
+            return Ok(());
+        }
+        if self.gpu_culling && self.apply_draw_splices() {
             self.refresh_blend_order(camera, view_direction, false);
             self.view_projection = view_projection;
             self.camera = Some(camera);

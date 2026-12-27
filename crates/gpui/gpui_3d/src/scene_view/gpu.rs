@@ -434,12 +434,23 @@ impl MeshArena {
         if let Some(reserved) = self.reserve_page(aligned)? {
             return Ok(reserved);
         }
-        let capacity = VOXEL_ARENA_PAGE_BYTES.max(
+        // A generated draw binds both its template and face page. Grow the
+        // page size only after the small initial page has actually filled.
+        let target = if self.generated_output && !self.generated_arguments {
+            let limit = if self.generated_templates { 32 } else { 64 } * 1024 * 1024;
+            (VOXEL_ARENA_PAGE_BYTES << self.pages.len().min(3)).min(limit)
+        } else if self.generated_arguments {
+            // Each material needs a single indirect record. Keep this pool
+            // independent of the much larger face and template pages.
+            2 * 1024 * 1024
+        } else {
+            VOXEL_ARENA_PAGE_BYTES
+        };
+        let capacity = target.max(
             aligned
                 .checked_next_power_of_two()
                 .ok_or_else(|| anyhow!("voxel arena page size overflow"))?,
         );
-        // The 8 MiB page is an allocation-policy target, not a GPU limit.
         // Cap generated pages to the device's reported maximum storage range.
         let capacity = if self.generated_output {
             capacity.min(self.generated_limits.max_storage_binding_bytes)
@@ -2176,18 +2187,15 @@ pub(super) fn destroy_mesh(
     Ok(())
 }
 
-/// Reserve one future growth band on DX11 after entering a large streamed
-/// voxel scene. At 32K and 64K draws, rebuilding every native SRV bind group
-/// caused 357ms and 644ms stalls in captured traces. A bounded 128K physical
-/// capacity moves that unavoidable rebind to the 16K threshold instead.
-///
-/// This is deliberately not applied to small scenes or other backends, and
-/// never grows past 128K unless the actual draw count requires it.
-pub(super) fn dx11_streaming_headroom(backend: BackendKind, draws: usize) -> usize {
-    if backend == BackendKind::Dx11 && draws > 16_384 && draws <= 131_072 {
-        131_072
-    } else {
-        draws
+/// Reserve matching growth space for resident draw, instance and indirect
+/// tables. DX11 has a high SRV rebuild cost. DX12 keeps ordinary power-of-two
+/// sizing except near a boundary, where quarantined physical slots can force
+/// one rebind just before the logical batches force another.
+pub(super) fn streaming_draw_headroom(backend: BackendKind, draws: usize) -> usize {
+    match (backend, draws) {
+        (BackendKind::Dx11, 16_385..=131_072) => 131_072,
+        (BackendKind::Dx12, 16_385..=65_536) => draws + draws / 8,
+        _ => draws,
     }
 }
 
@@ -2753,33 +2761,46 @@ mod tests {
     #[test]
     fn dx11_streaming_buffers_avoid_rebinding_again_at_32k_and_64k() {
         assert_eq!(
-            super::dx11_streaming_headroom(gfx_core::BackendKind::Dx11, 8192),
+            super::streaming_draw_headroom(gfx_core::BackendKind::Dx11, 8192),
             8192
         );
         assert_eq!(
-            super::dx11_streaming_headroom(gfx_core::BackendKind::Dx11, 16384),
+            super::streaming_draw_headroom(gfx_core::BackendKind::Dx11, 16384),
             16384
         );
         assert_eq!(
-            super::dx11_streaming_headroom(gfx_core::BackendKind::Dx11, 16385),
+            super::streaming_draw_headroom(gfx_core::BackendKind::Dx11, 16385),
             131072
         );
         assert_eq!(
-            super::dx11_streaming_headroom(gfx_core::BackendKind::Dx11, 65993),
+            super::streaming_draw_headroom(gfx_core::BackendKind::Dx11, 65993),
             131072
         );
         assert_eq!(
-            super::dx11_streaming_headroom(gfx_core::BackendKind::Dx11, 131073),
+            super::streaming_draw_headroom(gfx_core::BackendKind::Dx11, 131073),
             131073
         );
         assert_eq!(
-            super::dx11_streaming_headroom(gfx_core::BackendKind::Vulkan, 65993),
+            super::streaming_draw_headroom(gfx_core::BackendKind::Vulkan, 65993),
             65993
         );
         assert_eq!(
-            super::dx11_streaming_headroom(gfx_core::BackendKind::Dx12, 65993),
+            super::streaming_draw_headroom(gfx_core::BackendKind::Dx12, 65993),
             65993
         );
+    }
+
+    #[test]
+    fn dx12_streaming_slot_and_batch_tables_grow_together_before_crossing_32k() {
+        let capacity = |count| {
+            super::streaming_draw_headroom(gfx_core::BackendKind::Dx12, count)
+                .next_power_of_two()
+        };
+        assert_eq!(capacity(16_384), 16_384);
+        assert_eq!(capacity(20_000), 32_768);
+        assert_eq!(capacity(31_937), 65_536);
+        assert_eq!(capacity(32_792), 65_536);
+        assert_eq!(capacity(100_600), 131_072);
     }
 
     #[test]
@@ -3186,6 +3207,8 @@ mod tests {
     fn arena_index_skips_full_pages_and_waits_for_retirement() {
         let mut arena = MeshArena::default();
         for index in 0..4096 {
+            // Mirror release(): the sparse retirement index owns the pending pages.
+            arena.retired_pages.insert(index);
             arena.pages.push(Some(ArenaPage {
                 buffer: gfx_core::BufferId::from_parts(index as u32 + 1, 1),
                 capacity: 72,
@@ -3198,6 +3221,7 @@ mod tests {
         }
         assert!(arena.reserve_page(24).unwrap().is_none());
         arena.reclaim_after_gpu_idle();
+        assert!(!arena.has_retired_ranges());
         assert_eq!(arena.available_pages.len(), 4096);
         for index in 0..4096 {
             let (allocation, _, offset, _) = arena.reserve_page(24).unwrap().unwrap();
@@ -3268,13 +3292,19 @@ mod tests {
         arena.release(&mut device, third).unwrap();
         arena.release(&mut device, fourth).unwrap();
         assert!(arena.available_pages.is_empty());
-        assert_eq!(arena.free_pages, [0]);
-        let (next, _, _, _) = arena
+        // The final release cannot destroy a page with pending retirements.
+        assert!(arena.free_pages.is_empty());
+        assert!(arena.has_retired_ranges());
+        device.wait_queue_idle().unwrap();
+        arena.reclaim_after_gpu_idle();
+        let (next, next_buffer, _, _) = arena
             .allocate(&mut device, gfx_core::BackendKind::Dx11, 24)
             .unwrap();
         assert_eq!(next.page, 0);
+        assert_eq!(next_buffer, buffer);
         assert_eq!(arena.pages.len(), 1);
         arena.release(&mut device, next).unwrap();
+        assert_eq!(arena.free_pages, [0]);
         device.destroy_command_encoder(encoder).unwrap();
     }
 

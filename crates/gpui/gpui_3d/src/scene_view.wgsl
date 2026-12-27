@@ -467,6 +467,31 @@ fn scene_attributes(input:VertexOutput,draw:DrawParams,color:vec4<f32>)->SceneAt
     let draw=draws[input.draw_index];
     return scene_attributes(input,draw,scene_attribute_color(input,draw));
 }
+// Opaque depth and ordered color share the same rasterization. The blend
+// pipeline masks both attribute targets and keeps opaque depth read-only.
+struct SceneDeferred {
+    @location(0) hdr:vec4<f32>,
+    @location(1) surface:vec4<f32>,
+    @location(2) albedo:vec4<f32>,
+};
+fn scene_deferred(input:VertexOutput,draw:DrawParams,color:vec4<f32>)->SceneDeferred {
+    let hdr=shade_scene(input,draw,color,true);
+    if(draw.alpha_mode==ALPHA_MODE_BLEND){
+        return SceneDeferred(hdr,vec4<f32>(0.0),vec4<f32>(0.0));
+    }
+    let attributes=scene_attributes(input,draw,scene_attribute_color(input,draw));
+    return SceneDeferred(hdr,attributes.surface,attributes.albedo);
+}
+@fragment fn fs_scene_deferred(input:VertexOutput)->SceneDeferred {
+    let draw=draws[input.draw_index];
+    let color=scene_color(input,draw);
+    if(clamp(color.a,0.0,1.0)<draw.alpha_cutoff){discard;}
+    return scene_deferred(input,draw,color);
+}
+@fragment fn fs_scene_deferred_opaque(input:VertexOutput)->SceneDeferred {
+    let draw=draws[input.draw_index];
+    return scene_deferred(input,draw,scene_color(input,draw));
+}
 @fragment fn fs_scene_shadow(input:VertexOutput)->@location(0) vec4<f32>{
     let draw=draws[input.draw_index];
     if(draw.alpha_mode==ALPHA_MODE_BLEND){discard;}

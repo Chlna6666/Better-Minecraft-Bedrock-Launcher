@@ -3,17 +3,84 @@ use super::*;
 use std::collections::HashSet;
 
 impl PreparedScene {
+    /// The resident draw list is a stable partition, even while the camera
+    /// moves. Move unchanged rows instead of cloning and dropping both Arcs
+    /// of every draw for each small Section publication.
+    pub(super) fn apply_draw_splices(&mut self) -> bool {
+        let Some(delta) = &self.structural_delta else { return false };
+        debug_assert_eq!(delta.previous_count, self.draws.len());
+        let count = self.candidates.len();
+        let blends = self.candidate_groups.iter().map(|g| g.blends as usize).sum::<usize>();
+        let indices = &mut self.next_visible_candidates;
+        // The edit ranges are already partitioned into opaque and blended
+        // runs. Only changed roots need the candidate -> draw translation.
+        let mut groups = self.changed_asset_draws.iter()
+            .map(|draw| self.candidate_group_index[&draw.node])
+            .collect::<Vec<_>>();
+        groups.sort_unstable();
+        groups.dedup();
+        indices.clear();
+        for blend in [false, true] {
+            for &group in &groups {
+                let group = &self.candidate_groups[group];
+                indices.extend((group.start..group.end).filter(|&i| {
+                    (self.candidates[i].material.alpha_mode == AlphaMode::Blend) == blend
+                }));
+            }
+        }
+        // A diagnostic whole-tail edit includes unchanged transparent roots.
+        // Fall back to the full partition when the splice is not sparse.
+        if indices.len() != delta.edits.iter().map(|edit| edit.new.len()).sum::<usize>() {
+            indices.clear();
+            for blend in [false, true] {
+                indices.extend((0..count).filter(|&i| {
+                    (self.candidates[i].material.alpha_mode == AlphaMode::Blend) == blend
+                }));
+            }
+            let mut cursor = 0;
+            for edit in &delta.edits {
+                indices.copy_within(edit.new.clone(), cursor);
+                cursor += edit.new.len();
+            }
+        }
+        let mut inserted = indices.iter();
+        let next = &mut self.candidate_scratch;
+        next.clear();
+        next.reserve(count);
+        let mut previous = self.draws.drain(..);
+        let mut cursor = 0;
+        for edit in &delta.edits {
+            next.extend(previous.by_ref().take(edit.old.start - cursor));
+            debug_assert_eq!(next.len(), edit.new.start);
+            previous.by_ref().take(edit.old.len()).for_each(drop);
+            next.extend(inserted.by_ref().take(edit.new.len()).map(|&i| self.candidates[i].clone()));
+            cursor = edit.old.end;
+        }
+        next.extend(previous);
+        debug_assert_eq!(next.len(), count);
+        std::mem::swap(&mut self.draws, next);
+        self.visible_candidates.clear();
+        self.visible_candidates.extend(0..count);
+        self.gpu_candidates_dirty = false;
+        self.resident_prefix_order = true;
+        self.opaque_resident_order = blends == 0;
+        self.resident_delta_draws = None;
+        true
+    }
+
     pub(crate) fn update_nodes(
         &mut self,
+        previous: &Scene,
         scene: &Scene,
         nodes: &[NodeId],
         transform: Mat4,
     ) -> Option<usize> {
         let camera = self.camera?;
+        self.resident_lights_changed = false;
         if nodes.is_empty() {
             self.changed_asset_draws.clear();
             self.structural_delta = None;
-            self.resident_delta_draws = self.opaque_resident_order.then(Vec::new);
+            self.resident_delta_draws = self.resident_prefix_order.then(Vec::new);
             return Some(0);
         }
         // Until all delta preconditions are established, an early-return
@@ -24,11 +91,28 @@ impl PreparedScene {
             scene.node(id).is_some_and(|node| {
                 scene.parent(id).is_some()
                     || scene.children(id).is_some_and(|c| !c.is_empty())
-                    || node.light.is_some()
                     || !node.lod.is_empty()
             })
         }) {
             return None;
+        }
+        // A removed light only exists in the previous snapshot. Preserve
+        // full-walk order for the light buffer without rebuilding geometry
+        // for every torch that arrives with a streamed section.
+        let lights_changed = nodes.iter().any(|&id| {
+            previous.node(id).is_some_and(|node| node.light.is_some())
+                || scene.node(id).is_some_and(|node| node.light.is_some())
+        });
+        if lights_changed {
+            if scene.roots().len() != scene.len() {
+                return None;
+            }
+            self.lights.clear();
+            self.lights.extend(scene.roots().iter().rev().filter_map(|&id| {
+                let node = scene.node(id)?;
+                let light = node.light?;
+                node.visible.then(|| transform_light(light, transform * node.transform.matrix()))
+            }));
         }
         let changed = nodes.iter().copied().collect::<HashSet<_>>();
         let mut partial = Self::default();
@@ -80,10 +164,23 @@ impl PreparedScene {
         let structural_ready = self.gpu_culling
             && self.resident_prefix_order
             && self.draws.len() == self.candidates.len();
+        // Empty/hidden roots have no GPU rows. Preserve the blended tail's
+        // resident order too. Camera updates still refresh its permutation.
+        if structural_ready && groups.is_empty() && inserted.is_empty() {
+            self.resident_lights_changed = lights_changed;
+            self.changed_asset_draws.clear();
+            for id in &changed {
+                self.occluders.remove(id);
+            }
+            self.occluders.extend(partial.occluders);
+            self.resident_delta_draws = Some(Vec::new());
+            return Some(changed.len());
+        }
         // The direct dirty-slot path requires identical opaque draw identities.
         // Other resident replacements still have a proven opaque prefix and
         // can publish the same draw-space edits as insertions and removals.
         let stable_gpu_layout = fixed_layout
+            && !lights_changed
             && structural_ready
             && self.opaque_resident_order
             && groups.iter().all(|(_, range, id)| {
@@ -165,6 +262,7 @@ impl PreparedScene {
             .iter()
             .rev()
             .filter(|id| inserted.contains(id))
+            .take(inserted.len())
             .copied()
             .collect::<Vec<_>>();
         for id in inserted_roots {
@@ -351,6 +449,43 @@ mod tests {
     use crate::Transform;
 
     #[test]
+    fn streamed_root_lights_match_full_walk_after_slot_reuse() {
+        let camera = Camera::perspective(
+            Vec3::new(0., 0., 30.), Vec3::ZERO, Vec3::Y, 1., 0.1, 100.,
+        );
+        let emitter = |intensity| Node::new().with_light(Light::Point {
+            position: Vec3::X, color: [1.; 3], intensity, range: 12.,
+        });
+        let mut scene = Scene::new();
+        let old = scene.insert(None, emitter(1.)).unwrap();
+        let retained = scene.insert(None, emitter(2.)).unwrap();
+        let mesh = Arc::new(Mesh::cube());
+        scene.insert(None, Node::new().with_mesh(mesh.clone())).unwrap();
+        let mut prepared = PreparedScene::new(&scene, camera, 1.).unwrap();
+        prepared.set_gpu_culling(true);
+        prepared.update_camera(camera, 1.).unwrap();
+        let mut next = scene.fork();
+        next.remove(old).unwrap();
+        next.node_mut(retained).unwrap().transform.translation.x = 3.;
+        next.insert(None, emitter(4.)).unwrap();
+        next.insert(None, Node::new().with_mesh(mesh)).unwrap();
+        let changes = next.changed_nodes(&scene).unwrap();
+        assert!(prepared.update_nodes(&scene, &next, &changes, Mat4::IDENTITY).is_some());
+        prepared.update_camera(camera, 1.).unwrap();
+        assert_eq!(prepared.lights, PreparedScene::new(&next, camera, 1.).unwrap().lights);
+        assert!(prepared.structural_draw_delta().is_some());
+
+        let mut hidden = next.fork();
+        hidden.set_visible(retained, false);
+        let changes = hidden.changed_nodes(&next).unwrap();
+        assert!(prepared.update_nodes(&next, &hidden, &changes, Mat4::IDENTITY).is_some());
+        prepared.update_camera(camera, 1.).unwrap();
+        assert_eq!(prepared.lights, PreparedScene::new(&hidden, camera, 1.).unwrap().lights);
+        assert!(prepared.resident_lights_changed);
+        assert_eq!(prepared.resident_delta_draws(), Some([].as_slice()));
+    }
+
+    #[test]
     fn exact_opaque_section_delta_keeps_gpu_logical_slot_indices() {
         let camera =
             Camera::perspective(Vec3::new(0., 0., 30.), Vec3::ZERO, Vec3::Y, 1., 0.1, 100.);
@@ -372,7 +507,7 @@ mod tests {
         next.node_mut(ids[38]).unwrap().transform.translation.z = -1.;
         let changed = next.changed_nodes(&scene).unwrap();
         assert_eq!(
-            prepared.update_nodes(&next, changed.as_ref(), Mat4::IDENTITY),
+            prepared.update_nodes(&scene, &next, changed.as_ref(), Mat4::IDENTITY),
             Some(2)
         );
         let dirty = prepared.resident_delta_draws().unwrap().to_vec();
@@ -418,7 +553,7 @@ mod tests {
         edited.node_mut(ids[88]).unwrap().transform.translation.x = 3.5;
         let changed = edited.changed_nodes(&scene).unwrap();
         assert_eq!(
-            prepared.update_nodes(&edited, changed.as_ref(), Mat4::IDENTITY),
+            prepared.update_nodes(&scene, &edited, changed.as_ref(), Mat4::IDENTITY),
             Some(1)
         );
         assert_eq!(
@@ -485,7 +620,7 @@ mod tests {
             let changes = next.changed_nodes(&scene).unwrap();
             assert!(changes.len() > 50);
             assert_eq!(
-                prepared.update_nodes(&next, changes.as_ref(), Mat4::IDENTITY),
+                prepared.update_nodes(&scene, &next, changes.as_ref(), Mat4::IDENTITY),
                 Some(changes.len())
             );
             prepared.update_camera(camera, 1.).unwrap();
@@ -547,7 +682,7 @@ mod tests {
             .unwrap();
         let delta = inserted.changed_nodes(&scene).unwrap();
         assert_eq!(
-            prepared.update_nodes(&inserted, delta.as_ref(), Mat4::IDENTITY),
+            prepared.update_nodes(&scene, &inserted, delta.as_ref(), Mat4::IDENTITY),
             Some(delta.len())
         );
         prepared.update_camera(camera, 1.).unwrap();
@@ -570,7 +705,7 @@ mod tests {
         edited.node_mut(ids[11]).unwrap().transform.translation.y = 1.;
         let delta = edited.changed_nodes(&inserted).unwrap();
         assert_eq!(
-            prepared.update_nodes(&edited, delta.as_ref(), Mat4::IDENTITY),
+            prepared.update_nodes(&inserted, &edited, delta.as_ref(), Mat4::IDENTITY),
             Some(delta.len())
         );
         assert_eq!(
@@ -624,7 +759,7 @@ mod tests {
         next.insert(None, Node::new().with_mesh(mesh)).unwrap();
         let changed = next.changed_nodes(&scene).unwrap();
         assert_eq!(
-            prepared.update_nodes(&next, changed.as_ref(), Mat4::IDENTITY),
+            prepared.update_nodes(&scene, &next, changed.as_ref(), Mat4::IDENTITY),
             Some(3)
         );
         prepared.update_camera(camera, 1.).unwrap();
@@ -717,6 +852,12 @@ mod tests {
         );
         let previous_draws = prepared.draws.clone();
         assert!(previous_draws.len() > prepared.candidates.len() / 2);
+        let mut empty = scene.fork();
+        let marker = empty.insert(None, Node::new()).unwrap();
+        assert_eq!(prepared.update_nodes(&scene, &empty, &[marker], Mat4::IDENTITY), Some(1));
+        prepared.update_camera(moved_camera, 1.).unwrap();
+        assert_eq!(prepared.resident_delta_draws(), Some([].as_slice()));
+        assert_eq!(prepared.draws.len(), previous_draws.len());
 
         let mut next = scene.fork();
         // A new ocean Section (blended) plus a moved land Section and one
@@ -732,7 +873,7 @@ mod tests {
         next.remove(ids[9]).unwrap();
         let changed = next.changed_nodes(&scene).unwrap();
         assert_eq!(
-            prepared.update_nodes(&next, changed.as_ref(), Mat4::IDENTITY),
+            prepared.update_nodes(&scene, &next, changed.as_ref(), Mat4::IDENTITY),
             Some(changed.len())
         );
         let delta = prepared
@@ -783,7 +924,7 @@ mod tests {
         let mut replaced = next.fork();
         replaced.node_mut(ids[5]).unwrap().materials = vec![transparent];
         assert_eq!(
-            prepared.update_nodes(&replaced, &[ids[5]], Mat4::IDENTITY),
+            prepared.update_nodes(&next, &replaced, &[ids[5]], Mat4::IDENTITY),
             Some(1)
         );
         let delta = prepared.structural_draw_delta().unwrap();

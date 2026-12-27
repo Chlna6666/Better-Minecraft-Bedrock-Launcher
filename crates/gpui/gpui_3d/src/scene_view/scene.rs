@@ -5,7 +5,7 @@ use super::{
         DrawBindingResources, DrawRecordCache, MeshArena, MeshResources, PendingMeshUpload,
         TextureResources, buffer_memory_location, can_encode_voxel_mesh, create_draw_resource_set,
         create_mesh, create_storage_buffer, create_texture, destroy_mesh, destroy_texture,
-        dx11_streaming_headroom, encode_frame_params, encode_lights_into, grow_capacity,
+        streaming_draw_headroom, encode_frame_params, encode_lights_into, grow_capacity,
     },
     projection::FrameProjection,
     renderer::trace_timings,
@@ -92,6 +92,7 @@ pub(super) struct SceneResources {
     // grouping bind state. Keep its submission mask separate from the
     // canonical commands and their structural deltas.
     generated_command_visibility: Vec<bool>,
+    generated_runs: generated_runs::GeneratedRuns,
     generated_command_frustum: Option<CommandFrustum>,
     generated_visibility_revision: u64,
     batches: Vec<DrawBatchRange>,
@@ -142,10 +143,11 @@ pub(super) struct SceneResources {
     retired_meshes: Vec<(MeshId, MeshResources)>,
     voxel_shader: bool,
     textures: HashMap<TextureAssetId, TextureResources>,
+    texture_layers: texture_layers::TextureLayers,
     sampled_textures: Option<sampled_textures::SceneSampledTextures>,
     committed_sampled_snapshot: Option<BindGroupId>,
     sampled_bindings: bool,
-    seen_materials: HashSet<usize>,
+    seen_materials: HashSet<(usize, bool)>,
     draw_resources: Vec<BindGroupId>,
     /// Layout stamp captured by the last full sync_draw_resources pass. The
     /// O(1) early-out above reuses the resident tables when every stamp input
@@ -185,16 +187,15 @@ pub(super) struct SceneResources {
 
 const MESH_UPLOAD_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
-/// Only value changes with the exact same light count and resident storage
-/// allocation are independently patchable. A change in light count must
-/// regenerate DrawParams.light_count for EVERY surviving draw.
+/// Light count is a frame uniform. Existing draw rows and bindings remain
+/// valid across insertions and removals until the light buffer must grow.
 fn structural_light_patchable(
     previous: &[u8],
     next: &[u8],
     resident_light_capacity: usize,
 ) -> bool {
     !previous.is_empty()
-        && previous.len() == next.len()
+        && !next.is_empty()
         && next.len() <= resident_light_capacity.saturating_mul(LIGHT_STRIDE as usize)
         && next.len().is_multiple_of(LIGHT_STRIDE as usize)
 }
@@ -240,14 +241,16 @@ mod structural_light_delta_tests {
     }
 
     #[test]
-    fn unchanged_light_count_preserves_independent_light_patch() {
+    fn light_insertions_and_removals_reuse_resident_capacity() {
         let previous = vec![0u8; LIGHT_STRIDE as usize * 2];
         let mut changed = previous.clone();
         changed[0] = 1;
         assert!(structural_light_patchable(&previous, &changed, 2));
         assert!(!structural_light_patchable(&previous, &changed, 1));
         changed.extend_from_slice(&[0u8; LIGHT_STRIDE as usize]);
-        assert!(!structural_light_patchable(&previous, &changed, 4));
+        assert!(structural_light_patchable(&previous, &changed, 4));
+        assert!(structural_light_patchable(&changed, &previous, 4));
+        assert!(!structural_light_patchable(&previous, &changed, 2));
     }
 }
 
@@ -368,7 +371,12 @@ fn sparse_upload_range_budget(
 /// Amortize light-buffer growth so a streaming Section's next light does not
 /// invalidate every draw BindGroup at each power-of-two threshold. Bound the
 /// reservation by the active device's reported storage-binding limit.
-fn streaming_light_headroom(required: usize, max_binding_bytes: u64) -> usize {
+fn streaming_light_headroom(current: usize, required: usize, max_binding_bytes: u64) -> usize {
+    // Reserve growth slack only on allocation. Reapplying the multiplier
+    // to live counts would rebuild every binding at 25% occupancy.
+    if required <= current {
+        return current;
+    }
     let max_rows =
         usize::try_from(max_binding_bytes / u64::from(LIGHT_STRIDE)).unwrap_or(usize::MAX);
     if max_rows == 0 {
@@ -386,6 +394,7 @@ fn streaming_light_headroom(required: usize, max_binding_bytes: u64) -> usize {
 mod assets;
 mod binding_index;
 mod generated;
+mod generated_runs;
 mod instance_cache;
 mod light_pass;
 mod page_refs;
@@ -393,6 +402,7 @@ mod page_refs;
 mod reorder;
 pub(in crate::scene_view) mod stable_slots;
 mod sampled_textures;
+mod texture_layers;
 
 /// Values that only affect the frame-wide uniform buffer, not the prepared draw list.
 #[derive(Clone, Copy, PartialEq)]
@@ -419,14 +429,20 @@ struct DrawAddress {
 /// and world winding changes alter raster front-face orientation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct NativeCommandSource {
+    max_indices: u32,
     material_snapshot: usize,
     mirrored: bool,
+    mode: AlphaMode,
+    face: Option<gfx_core::FrontFace>,
 }
 impl NativeCommandSource {
     fn for_draw(draw: &PreparedDraw) -> Self {
         Self {
             material_snapshot: Arc::as_ptr(&draw.material) as usize,
+            max_indices: draw.part.index_count(),
             mirrored: draw.is_mirrored(),
+            mode: draw.material.alpha_mode,
+            face: draw.raster_front_face(),
         }
     }
 }
@@ -437,17 +453,8 @@ enum DrawMeshKey {
         id: MeshId,
         generation: u64,
     },
-    // Each generated draw selects its own header via the Instance table.
-    // BindGroups can now be reused by Sections sharing BOTH resident pages.
-    //
-    // ADR 0002 §3 (single bind group + global face-template table) cannot
-    // simply drop these two BufferIds: generated_template/face data is
-    // suballocated into 8 MiB MeshArena pages (185 pages / 1.4 GB in the r64
-    // streaming benchmark), and voxel.wgsl addresses them with *page-local*
-    // base indices. A single bind group would need one buffer covering all
-    // pages (D3D11 storage binding caps ~16 MiB) or a shader-side page-table
-    // lookup. Keep the page identity in the key until cells meshing shrinks
-    // the data enough for a global table.
+    // Generated headers use page-local offsets. Only the two resident
+    // page identities participate in binding reuse, not individual sections.
     GeneratedPage {
         faces: BufferId,
         templates: BufferId,
@@ -460,6 +467,7 @@ struct DrawResourceKey {
     shadow: Option<BufferId>,
     mesh: DrawMeshKey,
     visible_instances: Option<BufferId>,
+    layers: Option<[gfx_core::TextureViewId; 3]>,
     albedo_id: Option<TextureAssetId>,
     normal_id: Option<TextureAssetId>,
     occlusion_id: Option<TextureAssetId>,
@@ -475,6 +483,7 @@ mod resident_binding_key_tests {
             shadow: None,
             mesh: DrawMeshKey::VoxelPage(BufferId::new(1)),
             visible_instances: None,
+            layers: None,
             albedo_id: Some(TextureAssetId(7)),
             normal_id: None,
             occlusion_id: None,
@@ -629,6 +638,7 @@ impl SceneResources {
     }
     pub(super) fn has_retired_arena_ranges(&self) -> bool {
         self.arena.has_retired_ranges() || self.stable_slots.has_retired_slots()
+            || self.texture_layers.has_retired()
             || self.sampled_textures.as_ref().is_some_and(|table| table.has_retired())
             || self.culling.as_ref().is_some_and(CullResources::has_retired_slots)
     }
@@ -688,6 +698,7 @@ impl SceneResources {
 
     pub(super) fn reclaim_arena_after_gpu_idle(&mut self) {
         self.arena.reclaim_after_gpu_idle();
+        self.texture_layers.idle();
         if let Some(table) = self.sampled_textures.as_mut() { table.idle(); }
         self.stable_slots.gpu_work_completed();
         if let Some(culling) = self.culling.as_mut() {
@@ -819,6 +830,7 @@ impl SceneResources {
             structural_bindings_spliced: false,
             command_visibility: Vec::new(),
             generated_command_visibility: Vec::new(),
+            generated_runs: Default::default(),
             generated_command_frustum: None,
             generated_visibility_revision: 0,
             batches: Vec::new(),
@@ -863,6 +875,7 @@ impl SceneResources {
             retired_meshes: Vec::new(),
             voxel_shader: false,
             textures: HashMap::new(),
+            texture_layers: Default::default(),
             sampled_textures: None,
             committed_sampled_snapshot: None,
             sampled_bindings: false,
@@ -1020,6 +1033,7 @@ impl SceneResources {
         let mut resident_commands_stable = false;
         let mut native_structural_updated = false;
         let mut nodes_updated = false;
+        let mut occluders_changed = draw_state_changed;
         if draw_state_changed {
             let stage_started = trace_timings().then(Instant::now);
             let camera_phase =
@@ -1033,13 +1047,18 @@ impl SceneResources {
                         && self.scene_transform == Some(scene_view.scene_transform)
                         && !(camera_changed && self.prepared.uses_lod())
                 })
-                .and_then(|previous| scene_view.scene.changed_nodes(previous));
-            let updated = local_changes.and_then(|nodes| {
-                self.prepared.update_nodes(
+                .and_then(|previous| scene_view.scene.changed_nodes(previous).map(|nodes| (previous, nodes)));
+            let updated = local_changes.and_then(|(previous, nodes)| {
+                let hiz = self.culling.as_ref().map(|culling| &culling.hiz);
+                let removed = hiz.is_none_or(|hiz| hiz.affected(&self.prepared, &nodes));
+                let updated = self.prepared.update_nodes(
+                    previous,
                     &scene_view.scene,
                     nodes.as_ref(),
                     scene_view.scene_transform,
-                )
+                )?;
+                occluders_changed = removed || hiz.is_none_or(|hiz| hiz.affected(&self.prepared, &nodes));
+                Some(updated)
             });
             nodes_updated = updated.is_some();
             // A successful local update contains the complete new visible leaf set.
@@ -1054,6 +1073,9 @@ impl SceneResources {
             if updated.is_some() {
                 self.prepared
                     .update_camera(scene_view.camera, projection.aspect())?;
+                if gpu_culling && self.prepared.resident_delta_draws() == Some(&[]) {
+                    blend_order_changed = self.prepared.blend_order_changed();
+                }
             } else if scene_view.animation.is_empty()
                 && let Some(prepared) = super::sidecar::try_take(
                     scene_view, projection.aspect(), gpu_culling,
@@ -1098,13 +1120,15 @@ impl SceneResources {
                 } else {
                     validate_textures(&self.prepared, scene_view)?;
                 }
-                self.ensure_textures(device, scene_view, incremental_asset_sync)?;
+                // Submit mesh generation first. The CPU can stage independent
+                // material pages while the GPU consumes the geometry upload.
                 self.ensure_meshes_for_draws(
                     device,
                     context.backend_kind(),
                     scene_view.voxel_shader,
                     incremental_asset_sync,
                 )?;
+                self.ensure_textures(device, scene_view, incremental_asset_sync)?;
             }
             if let Some(started) = stage_started {
                 assets_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1164,8 +1188,8 @@ impl SceneResources {
                 // CPU re-culling can reveal assets not uploaded by earlier frames.
                 let _phase =
                     gpu_owner::extension_phase(gpu_owner::GpuOwnerExtensionPhase::ResourceSync);
-                self.ensure_textures(device, scene_view, false)?;
                 self.ensure_meshes(device, context.backend_kind(), scene_view.voxel_shader)?;
+                self.ensure_textures(device, scene_view, false)?;
             }
             if let Some(started) = camera_started {
                 camera_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1175,6 +1199,7 @@ impl SceneResources {
             let _phase =
                 gpu_owner::extension_phase(gpu_owner::GpuOwnerExtensionPhase::ResourceSync);
             self.ensure_meshes(device, context.backend_kind(), scene_view.voxel_shader)?;
+            self.ensure_textures(device, scene_view, false)?;
         }
         // A capacity fallback can recover without reallocating resident
         // geometry. Any previously zero texture indices must be re-encoded
@@ -1487,12 +1512,18 @@ impl SceneResources {
                 // The normal Section Delta path contains exact final-reference
                 // removals. Do not walk every resident mesh and BindGroup when
                 // only a handful of Sections were unloaded.
-                if references_removed
-                    && !mesh_replaced
-                    && !visible_instances_changed
+                // Generated bindings depend on page IDs. A replacement
+                // removes the previous generation from PageRefs before
+                // publication, even when the MeshId itself survives.
+                if !visible_instances_changed
                     && !self.active_assets.full_rescan_required()
+                    && self.retired_meshes.iter().all(|(_, mesh)| mesh.generated.is_some())
                 {
-                    let (removed_meshes, removed_textures) = self.active_assets.removed_ids();
+                    let (removed_meshes, removed_textures) = if references_removed {
+                        self.active_assets.removed_ids()
+                    } else {
+                        (&[][..], &[][..])
+                    };
                     let removed_meshes = removed_meshes.to_vec();
                     let removed_textures = removed_textures.to_vec();
                     self.retire_binding_delta(device, &removed_meshes, &removed_textures)?;
@@ -1553,7 +1584,7 @@ impl SceneResources {
                     ),
                     scene_view.camera.eye,
                     scene_view.camera.target - scene_view.camera.eye,
-                    draw_state_changed || culling_bounds_changed || wire_changed || node_mask_changed,
+                    occluders_changed || culling_bounds_changed || wire_changed || node_mask_changed,
                 )?;
                 if let Some(started) = hiz_started {
                     hiz_update_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1584,15 +1615,15 @@ impl SceneResources {
             }
         }
         drop(resource_phase);
-        // Keep the canonical command list and slot layout intact. DX11's
-        // offscreen path also needs a compact submission mask, since a zero
-        // instance count still costs one native DrawIndirect call.
+        // GPU run compaction consumes the current culler output directly.
+        // Keep the CPU frustum mask only for the uncompressed DX11 fallback.
         let singleton_only = self.generated_singleton_count(scene_view.voxel_shader).is_some();
         if singleton_only
             && (self.tracked_native_queue || renderer.is_hdr_capture())
             && self.backend == BackendKind::Dx11
             && self.batches.len() >= 4096
             && native_command_pruning_enabled()
+            && self.gpu_run_base(renderer).is_none()
         {
             let translating = self.camera.is_some_and(|old| old.eye != scene_view.camera.eye);
             let frustum = self.prepared.command_frustum(translating);
@@ -1898,12 +1929,14 @@ impl SceneResources {
             };
             key.shadow == shadow
                 && key.visible_instances == visible
-                && (self.sampled_bindings || key.has_texture_ids(
+                && (self.sampled_bindings || if key.layers.is_some() {
+                    key.layers == self.texture_layers.views(draw)
+                } else { key.has_texture_ids(
                     draw.material.albedo_texture,
                     draw.material.normal_texture,
                     draw.material.occlusion_texture,
                     draw.material.metallic_roughness_texture,
-                ))
+                ) })
                 && self
                     .generated_batch_sources
                     .get(index)
@@ -1922,6 +1955,24 @@ impl SceneResources {
                         == Some(&NativeCommandSource::for_draw(draw))
                 })
             })
+    }
+
+    fn light_delta(&self) -> Option<(Vec<u8>, Vec<std::ops::Range<usize>>)> {
+        let mut light_bytes = Vec::new();
+        encode_lights_into(&self.prepared.lights, &mut light_bytes);
+        if !structural_light_patchable(
+            &self.uploaded_tables[2], &light_bytes, self.light_capacity,
+        ) {
+            return None;
+        }
+        let light_ranges = uploads::changed_ranges(
+            &self.uploaded_tables[2],
+            &light_bytes,
+            LIGHT_STRIDE as usize,
+            sparse_upload_range_budget(self.backend, self.prepared.draws.len(), crate::gpu_upload_cost_estimate()),
+            4,
+        );
+        Some((light_bytes, light_ranges))
     }
 
     /// Section Delta -> retained GPU Draw Slot update. The Culler has
@@ -1974,12 +2025,14 @@ impl SceneResources {
             bindings_unchanged && self.resident_command_pipelines_unchanged(&dirty);
         let trace_started = trace_timings().then(Instant::now);
         let mut scratch = std::mem::take(&mut self.scratch_packed_draws);
-        let draw_result = if let Some(table) = self.sampled_textures.as_ref() {
+        let draw_result = if self.sampled_textures.is_some() || matches!(self.backend, BackendKind::Dx11 | BackendKind::Dx12) {
             let textures = &self.textures;
             self.draw_record_cache.encode_resident_delta_with_textures(
                 &self.prepared.draws, mapping, &dirty, &self.draw_slot_keys,
                 &self.uploaded_tables[0], &mut scratch,
-                |draw| Ok(table.draw_indices(textures, draw)),
+                |draw| Ok(self.sampled_textures.as_ref().map_or_else(
+                    || self.texture_layers.indices(draw), |table| table.draw_indices(textures, draw),
+                )),
             )
         } else {
             self.draw_record_cache.encode_resident_delta(
@@ -2000,7 +2053,28 @@ impl SceneResources {
         self.dirty_instance_run = scratch;
         let instance_patches = instance_result?;
 
+        // Light-only publications preserve every resident geometry row.
+        // Fall back to full synchronization only when the light SRV must grow.
         let mut writes = Vec::with_capacity(draw_patches.len() + instance_patches.len());
+        let light_bytes = if self.prepared.resident_lights_changed {
+            let Some((bytes, ranges)) = self.light_delta() else {
+                return Ok(None);
+            };
+            Some((bytes, ranges))
+        } else {
+            None
+        };
+        if let Some((bytes, ranges)) = &light_bytes {
+            for range in ranges {
+                writes.push(BufferWrite {
+                    descriptor: BufferWriteDescriptor {
+                        buffer: self.light_buffer,
+                        offset: range.start as u64,
+                    },
+                    data: &bytes[range.clone()],
+                });
+            }
+        }
         for (slot, _, bytes) in &draw_patches {
             writes.push(BufferWrite {
                 descriptor: BufferWriteDescriptor {
@@ -2070,6 +2144,9 @@ impl SceneResources {
         // Commit exact CPU mirrors only after the GPU updates and resource
         // bindings have succeeded. A failed operation must be retried against
         // the previous committed snapshot, not silently skipped.
+        if let Some((bytes, _)) = light_bytes {
+            self.uploaded_tables[2] = bytes;
+        }
         for (slot, key, bytes) in draw_patches {
             self.draw_slot_keys[slot] = key;
             let start = slot * DRAW_PARAMS_STRIDE as usize;
@@ -2160,34 +2237,22 @@ impl SceneResources {
         // cannot stale them. The draw-ratio guard is likewise gone: the
         // whole-tail structural edit legitimately dirties every blend row
         // and patch bytes stay bounded by the table size.
-        // A changed light *count* changes every DrawParams.light_count and
-        // must use full sync. When the count and buffer allocation are stable,
-        // changed light values are an independent sparse storage-buffer patch:
-        // survivor DrawParams, instances, BindGroups and logical slot indices
-        // are unchanged. This is common while torches or sky lighting update.
-        let mut light_bytes = Vec::new();
-        encode_lights_into(&self.prepared.lights, &mut light_bytes);
-        if !structural_light_patchable(
-            &self.uploaded_tables[2], &light_bytes, self.light_capacity,
-        ) {
+        // The current frame already carries the live light count. Diff the
+        // light rows separately, even when their live prefix has changed.
+        let Some((light_bytes, light_ranges)) = self.light_delta() else {
             return Ok(false);
-        }
-        let light_ranges = uploads::changed_ranges(
-            &self.uploaded_tables[2],
-            &light_bytes,
-            LIGHT_STRIDE as usize,
-            sparse_upload_range_budget(self.backend, count, crate::gpu_upload_cost_estimate()),
-            4,
-        );
+        };
 
         let trace_started = trace_timings().then(Instant::now);
         let mut scratch = std::mem::take(&mut self.scratch_packed_draws);
-        let draw_result = if let Some(table) = self.sampled_textures.as_ref() {
+        let draw_result = if self.sampled_textures.is_some() || matches!(self.backend, BackendKind::Dx11 | BackendKind::Dx12) {
             let textures = &self.textures;
             self.draw_record_cache.encode_resident_delta_with_textures(
                 &self.prepared.draws, mapping, &dirty, &self.draw_slot_keys,
                 &self.uploaded_tables[0], &mut scratch,
-                |draw| Ok(table.draw_indices(textures, draw)),
+                |draw| Ok(self.sampled_textures.as_ref().map_or_else(
+                    || self.texture_layers.indices(draw), |table| table.draw_indices(textures, draw),
+                )),
             )
         } else {
             self.draw_record_cache.encode_resident_delta(
@@ -2364,7 +2429,7 @@ impl SceneResources {
         }
         // Commit the new light snapshot only after all native writes,
         // bindings and generated mappings succeeded.
-        if !light_ranges.is_empty() {
+        if !light_ranges.is_empty() || self.uploaded_tables[2].len() != light_bytes.len() {
             self.uploaded_tables[2] = light_bytes;
             self.light_revision = self.light_revision.wrapping_add(1);
         }
@@ -2403,9 +2468,11 @@ impl SceneResources {
     }
 
     fn culling_draw_slot_binding(&self, voxel_shader: bool) -> Option<(BufferId, usize)> {
-        // DX11 reads this raw storage buffer identically in graphics and
-        // compute. Keep independently verified paths on other backends.
-        if !voxel_shader || self.backend != BackendKind::Dx11 || self.prepared.draws.is_empty() {
+        // Both consumers read the same u32 storage layout. Only the culler
+        // updates this map, before either compute or graphics reads it.
+        if !voxel_shader || !matches!(self.backend, BackendKind::Dx11 | BackendKind::Dx12)
+            || self.prepared.draws.is_empty()
+        {
             return None;
         }
         self.culling.as_ref()
@@ -2458,19 +2525,19 @@ impl SceneResources {
         let draw_count = physical_count;
         let light_count = self.prepared.lights.len().max(1);
         // A culling resize can run ahead of the live draw count when
-        // in-flight physical slots are quarantined. On DX11 the visible
+        // in-flight physical slots are quarantined. The visible
         // instance SRV already invalidates draw bindings in this frame:
         // grow the resident draw tables with it, not on the next publish.
-        let culling_headroom = if self.backend == BackendKind::Dx11 {
+        let culling_headroom = if matches!(self.backend, BackendKind::Dx11 | BackendKind::Dx12) {
             self.culling.as_ref().map_or(0, |culling| culling.instance_capacity)
         } else {
             0
         };
-        let draw_headroom = dx11_streaming_headroom(self.backend, draw_count).max(culling_headroom);
+        let draw_headroom = streaming_draw_headroom(self.backend, draw_count).max(culling_headroom);
         let next_draw_capacity = grow_capacity(self.draw_capacity, draw_headroom)?;
         let next_instance_capacity = grow_capacity(self.instance_capacity, draw_headroom)?;
         let light_headroom = streaming_light_headroom(
-            light_count,
+            self.light_capacity, light_count,
             device.buffer_binding_limits().max_storage_binding_bytes,
         );
         let next_light_capacity = grow_capacity(self.light_capacity, light_headroom)?;
@@ -2496,13 +2563,15 @@ impl SceneResources {
             // Encode material snapshots directly into physical GPU slots. No
             // intermediate dense logical 80-byte table and no second reorder
             // copy are needed for the common streaming Section update.
-            if let Some(table) = self.sampled_textures.as_ref() {
+            if self.sampled_textures.is_some() || matches!(self.backend, BackendKind::Dx11 | BackendKind::Dx12) {
                 let textures = &self.textures;
                 self.draw_record_cache.encode_stable_with_textures(
                     &self.prepared.draws, mapping, high_water, &self.draw_slot_keys,
                     &self.uploaded_tables[0], &mut next_draw_keys, &mut draw_bytes,
                     &mut self.scratch_packed_draws,
-                    |draw| Ok(table.draw_indices(textures, draw)),
+                    |draw| Ok(self.sampled_textures.as_ref().map_or_else(
+                        || self.texture_layers.indices(draw), |table| table.draw_indices(textures, draw),
+                    )),
                 )?;
             } else {
                 self.draw_record_cache.encode_stable(
@@ -2521,11 +2590,13 @@ impl SceneResources {
                 &mut dirty_instance_run,
             )?
         } else {
-            if let Some(table) = self.sampled_textures.as_ref() {
+            if self.sampled_textures.is_some() || matches!(self.backend, BackendKind::Dx11 | BackendKind::Dx12) {
                 let textures = &self.textures;
                 self.draw_record_cache.encode_with_textures(
                     &self.prepared.draws, &mut draw_bytes, &mut next_draw_keys,
-                    |draw| Ok(table.draw_indices(textures, draw)),
+                    |draw| Ok(self.sampled_textures.as_ref().map_or_else(
+                        || self.texture_layers.indices(draw), |table| table.draw_indices(textures, draw),
+                    )),
                 )?;
             } else {
                 self.draw_record_cache.encode(
@@ -3012,10 +3083,17 @@ impl SceneResources {
         } else {
             &self.prepared.draws
         };
+        let layered = scene_view.voxel_shader
+            && matches!(self.backend, BackendKind::Dx11 | BackendKind::Dx12)
+            && device.compute_capabilities().voxel_execution_path() == gfx_core::VoxelExecutionPath::GpuDriven;
+        let mut needs_array = false;
+        let mut pending = HashMap::default();
         for draw in draws {
+            let generated = layered && draw.mesh.gpu_voxels().is_some() && mesh_key(draw, true).1;
+            needs_array |= generated;
             if !self
                 .seen_materials
-                .insert(Arc::as_ptr(&draw.material) as usize)
+                .insert((Arc::as_ptr(&draw.material) as usize, generated))
             {
                 continue;
             }
@@ -3028,7 +3106,11 @@ impl SceneResources {
             .into_iter()
             .flatten()
             {
-                if self.textures.contains_key(&id) {
+                if generated && !self.texture_layers.contains(id) {
+                    let asset = scene_view.texture(id).context("missing generated material texture")?;
+                    pending.insert(id, asset.as_ref());
+                }
+                if generated || self.textures.contains_key(&id) {
                     continue;
                 }
                 let asset = scene_view
@@ -3039,6 +3121,10 @@ impl SceneResources {
                 self.textures.insert(id, resources);
             }
         }
+        if needs_array {
+            self.texture_layers.upload(device, pending)?;
+            self.texture_layers.ensure_binding(device)?;
+        }
         Ok(())
     }
 
@@ -3047,6 +3133,7 @@ impl SceneResources {
         device: &mut dyn ExtensionDevice,
         active: &HashSet<TextureAssetId>,
     ) -> gpui::Result<()> {
+        self.texture_layers.retain(active);
         let stale = self
             .textures
             .keys()
@@ -3067,6 +3154,7 @@ impl SceneResources {
         removed: &[TextureAssetId],
     ) -> gpui::Result<()> {
         for id in removed {
+            self.texture_layers.retire(*id);
             if let Some(texture) = self.textures.remove(id) {
                 self.retire_scene_texture(device, texture)?;
             }
@@ -3307,7 +3395,10 @@ impl SceneResources {
     ) -> gpui::Result<()> {
         // Only the changed Section IDs and their physical GPU pages need
         // inspection. No full resident MeshResources walk on ordinary unloads.
-        let pages = self.page_refs.orphaned(removed_meshes, &self.meshes);
+        let mut pages = self.page_refs.orphaned(removed_meshes, &self.meshes);
+        for (_, replaced) in &self.retired_meshes {
+            self.page_refs.collect_unreferenced(replaced, &mut pages);
+        }
         let stale = self
             .binding_index
             .affected(removed_meshes, &pages, removed_textures);
@@ -3383,7 +3474,9 @@ impl SceneResources {
             .ok_or_else(|| anyhow!("new Section binding references an unuploaded Mesh"))?;
         let source = (mesh_key, draw.mesh.generation());
         let generated_source = generated::BatchMappingSource::for_draw(draw, mesh)?;
+        let layers = mesh.generated.as_ref().and_then(|_| self.texture_layers.views(draw));
         let key = DrawResourceKey {
+            layers,
             shadow: self.shadow.as_ref().map(|shadow| shadow.raster.depths),
             visible_instances: self
                 .culling
@@ -3402,10 +3495,10 @@ impl SceneResources {
                     generation: draw.mesh.generation(),
                 }
             },
-            albedo_id: if self.sampled_bindings { None } else { draw.material.albedo_texture },
-            normal_id: if self.sampled_bindings { None } else { draw.material.normal_texture },
-            occlusion_id: if self.sampled_bindings { None } else { draw.material.occlusion_texture },
-            metallic_roughness_id: if self.sampled_bindings { None } else { draw.material.metallic_roughness_texture },
+            albedo_id: if self.sampled_bindings || layers.is_some() { None } else { draw.material.albedo_texture },
+            normal_id: if self.sampled_bindings || layers.is_some() { None } else { draw.material.normal_texture },
+            occlusion_id: if self.sampled_bindings || layers.is_some() { None } else { draw.material.occlusion_texture },
+            metallic_roughness_id: if self.sampled_bindings || layers.is_some() { None } else { draw.material.metallic_roughness_texture },
         };
         let native = NativeCommandSource::for_draw(draw);
         if let Some(&binding) = created.get(&key).or_else(|| self.binding_cache.get(&key)) {
@@ -3442,16 +3535,16 @@ impl SceneResources {
                 instance_count: self.instance_capacity,
                 light_buffer: self.light_buffer,
                 light_capacity: self.light_capacity,
-                albedo_view: texture_view(key.albedo_id)?,
-                normal_texture_view: texture_view(key.normal_id)?,
+                albedo_view: layers.map_or(texture_view(key.albedo_id)?, |v| v[0]),
+                normal_texture_view: layers.map_or(texture_view(key.normal_id)?, |v| v[1]),
                 occlusion_view: texture_view(key.occlusion_id)?,
-                metallic_roughness_view: texture_view(key.metallic_roughness_id)?,
+                metallic_roughness_view: layers.map_or(texture_view(key.metallic_roughness_id)?, |v| v[2]),
                 material_sampler: sampler,
                 frame_buffer: self.frame_buffer,
                 visible_instances: self.culling.as_ref().map(|culling| {
                     (
                         culling.visible_instances,
-                        culling.instance_capacity as u64 * 4,
+                        culling.visible_bytes(),
                     )
                 }),
             },
@@ -3720,10 +3813,11 @@ impl SceneResources {
             let mesh_id = draw.mesh.id();
             let compact_voxel = mesh_key(draw, voxel_shader).1;
             let generation = draw.mesh.generation();
-            let albedo_id = if self.sampled_bindings { None } else { draw.material.albedo_texture };
-            let normal_id = if self.sampled_bindings { None } else { draw.material.normal_texture };
-            let occlusion_id = if self.sampled_bindings { None } else { draw.material.occlusion_texture };
-            let metallic_roughness_id = if self.sampled_bindings { None } else { draw.material.metallic_roughness_texture };
+            let layers = if compact_voxel { self.texture_layers.views(draw) } else { None };
+            let albedo_id = if self.sampled_bindings || layers.is_some() { None } else { draw.material.albedo_texture };
+            let normal_id = if self.sampled_bindings || layers.is_some() { None } else { draw.material.normal_texture };
+            let occlusion_id = if self.sampled_bindings || layers.is_some() { None } else { draw.material.occlusion_texture };
+            let metallic_roughness_id = if self.sampled_bindings || layers.is_some() { None } else { draw.material.metallic_roughness_texture };
             let source = ((mesh_id, compact_voxel), generation);
             // Most Section deltas retain the same binding at a given batch
             // position. Match immutable source IDs and the resource-bearing
@@ -3733,6 +3827,7 @@ impl SceneResources {
                 && let Some(&previous_key) = self.draw_resource_keys.get(batch_index)
                 && previous_key.shadow == shadow_buffer
                 && previous_key.visible_instances == visible_instances
+                && previous_key.layers == layers
                 && previous_key.albedo_id == albedo_id
                 && previous_key.normal_id == normal_id
                 && previous_key.occlusion_id == occlusion_id
@@ -3809,6 +3904,7 @@ impl SceneResources {
                         generation,
                     }
                 },
+                layers,
                 albedo_id,
                 normal_id,
                 occlusion_id,
@@ -3885,16 +3981,16 @@ impl SceneResources {
                     instance_count,
                     light_buffer: self.light_buffer,
                     light_capacity: self.light_capacity,
-                    albedo_view,
-                    normal_texture_view,
+                    albedo_view: layers.map_or(albedo_view, |v| v[0]),
+                    normal_texture_view: layers.map_or(normal_texture_view, |v| v[1]),
                     occlusion_view,
-                    metallic_roughness_view,
+                    metallic_roughness_view: layers.map_or(metallic_roughness_view, |v| v[2]),
                     material_sampler: sampler,
                     frame_buffer: self.frame_buffer,
                     visible_instances: self.culling.as_ref().map(|culling| {
                         (
                             culling.visible_instances,
-                            culling.instance_capacity as u64 * 4,
+                            culling.visible_bytes(),
                         )
                     }),
                 },
@@ -4032,6 +4128,10 @@ impl SceneResources {
             .then_some(count)
     }
 
+    pub(super) fn blended_order(&self) -> &[usize] {
+        self.prepared.blended_order()
+    }
+
     pub(super) fn generated_order_slots(&self) -> Option<(usize, &[u32])> {
         self.generated_singleton_command_count()?;
         Some(self.culling.as_ref()?.committed_slot_layout())
@@ -4138,7 +4238,7 @@ impl SceneResources {
         renderer: &RendererResources,
         voxel_shader: bool,
         steps: &mut Vec<RenderCommand>,
-        shadow: Option<(&[BindGroupId], BufferId)>,
+        shadow: Option<(&[Option<BindGroupId>], BufferId)>,
         pass_sampled: bool,
         transparency: crate::ScreenTransparency,
     ) -> gpui::Result<()> {
@@ -4220,14 +4320,17 @@ impl SceneResources {
                 // Generated Section batches are normally singletons. Reject offscreen
                 // instances before probing the resident mesh map or choosing a
                 // pipeline; the native command list is already CPU-frustum-pruned.
+                let draw_resources = if let Some((groups, _)) = shadow {
+                    let Some(binding) = &groups[batch_index] else { continue };
+                    binding
+                } else {
+                    self.draw_resources.get(batch_index)
+                        .ok_or_else(|| anyhow!("GPUI 3D draw resources were not initialized"))?
+                };
                 let mesh = self
                     .meshes
                     .get(&mesh_key(draw, voxel_shader))
                     .ok_or_else(|| anyhow!("GPUI 3D mesh was not uploaded"))?;
-                let draw_resources = shadow
-                    .map_or(self.draw_resources.as_slice(), |value| value.0)
-                    .get(batch_index)
-                    .ok_or_else(|| anyhow!("GPUI 3D draw resources were not initialized"))?;
                 let voxel = mesh_key(draw, voxel_shader).1;
                 // Banked materials carry set one in the draw itself; only
                 // the single-table path may elide it at pass scope.
@@ -4430,6 +4533,9 @@ impl SceneResources {
     }
 
     pub(super) fn destroy(&mut self, device: &mut dyn ExtensionDevice) -> gpui::Result<()> {
+        if let Some(indices) = self.generated_runs.indices_buffer.take() {
+            device.destroy_buffer(indices.buffer)?;
+        }
         if let Some((buffer, _)) = self.generated_arguments.take() {
             device.destroy_buffer(buffer)?;
         }
@@ -4493,6 +4599,7 @@ impl SceneResources {
             )?;
         }
         if let Some(mut table) = self.sampled_textures.take() { table.destroy(device)?; }
+        self.texture_layers.destroy(device)?;
         for (_, texture) in self.textures.drain() {
             destroy_texture(device, texture)?;
         }
@@ -4702,6 +4809,7 @@ mod tests {
                 id: mesh,
                 generation: 2,
             },
+            layers: None,
             albedo_id: Some(texture),
             normal_id: None,
             occlusion_id: None,
@@ -4751,6 +4859,7 @@ mod tests {
                 faces,
                 templates: shared_templates,
             },
+            layers: None,
             albedo_id: Some(TextureAssetId(9)),
             normal_id: None,
             occlusion_id: None,
@@ -5467,18 +5576,19 @@ mod streaming_light_headroom_tests {
     #[test]
     fn light_growth_keeps_headroom_without_rebinding_each_threshold() {
         let limit = 512 * 1024 * 1024;
-        let headroom = streaming_light_headroom(1_955, limit);
+        let headroom = streaming_light_headroom(1, 1_955, limit);
         assert_eq!(headroom, 7_820);
         assert_eq!(grow_capacity(1, headroom).unwrap(), 8_192);
-        assert_eq!(streaming_light_headroom(2_048, limit), 8_192);
+        assert_eq!(streaming_light_headroom(1, 2_048, limit), 8_192);
+        assert_eq!(streaming_light_headroom(131_072, 33_356, limit), 131_072);
     }
 
     #[test]
     fn light_growth_respects_storage_binding_limits() {
         let limit = u64::from(LIGHT_STRIDE) * 256;
-        assert_eq!(streaming_light_headroom(128, limit), 256);
-        assert_eq!(streaming_light_headroom(256, limit), 256);
-        assert_eq!(streaming_light_headroom(300, limit), 300);
+        assert_eq!(streaming_light_headroom(1, 128, limit), 256);
+        assert_eq!(streaming_light_headroom(1, 256, limit), 256);
+        assert_eq!(streaming_light_headroom(1, 300, limit), 300);
     }
 }
 

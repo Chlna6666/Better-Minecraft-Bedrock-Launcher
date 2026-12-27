@@ -136,11 +136,29 @@ fn raster_box(group:vec3<u32>,lane:u32,shadow:bool,lane_count:u32) {
     }
 }
 
+var<workgroup> tail:array<u32,64>;
 @compute @workgroup_size(64)
 fn cs_hiz_reduce(@builtin(global_invocation_id) id:vec3<u32>) {
-    let l=level.value.x;let size=128u>>l;if(id.x>=size*size){return;}
+    let l=level.value.x;let size=128u>>l;// Levels 1..4 each contain an exact multiple of 64 texels.
     let p=vec2<u32>(id.x%size,id.x/size)*2u;let previous=size*2u;let base=offset(l-1u)+p.y*previous+p.x;
     let depth=max(max(atomicLoad(&depths[base]),atomicLoad(&depths[base+1u])),
         max(atomicLoad(&depths[base+previous]),atomicLoad(&depths[base+previous+1u])));
     atomicStore(&depths[offset(l)+id.x],depth);
+    if(l==4u){
+        // Keep each parent at its top-left child. Disjoint 2x2 footprints
+        // allow in-place reduction without racing reads in other lanes.
+        tail[id.x]=depth;
+        for(var step=1u;step<=4u;step*=2u){
+            workgroupBarrier();
+            let x=id.x%8u;let y=id.x/8u;
+            let width=step*2u;
+            if(x%width==0u && y%width==0u){
+                let j=id.x+8u*step;
+                let parent=max(max(tail[id.x],tail[id.x+step]),max(tail[j],tail[j+step]));
+                tail[id.x]=parent;
+                let level_id=5u+firstTrailingBit(step);
+                atomicStore(&depths[offset(level_id)+(y/width)*(8u/width)+x/width],parent);
+            }
+        }
+    }
 }

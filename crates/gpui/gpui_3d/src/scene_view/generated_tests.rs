@@ -633,6 +633,18 @@ fn verify<D: Device + TextureTransferDevice>(mut device: D) {
             .with_greedy_visible_faces(true)
             .with_ambient_occlusion(16)
     };
+    // A dark solid surrounded by sky has a nonuniform field, but every
+    // exposed plane is uniform. Exercise the cached row path with AO on.
+    let row_lit = {
+        let cells = row_dense.cells.to_vec();
+        let levels = cells.iter().map(|&cell| if cell == 0 { 0xf0 } else { 0 }).collect();
+        crate::VoxelMeshSource::new(row_dense.size, row_dense.origin, cells, row_dense.templates.to_vec())
+            .unwrap()
+            .with_greedy_visible_faces(true)
+            .with_ambient_occlusion(16)
+            .with_lighting(levels, 0.05)
+            .unwrap()
+    };
     // 16^3 interior with every other Y layer occupied. This has enough
     // exposed faces to exercise cs_mesh_rows_grouped, but still reduces to
     // exactly six rectangles per layer (48 quads / 288 vertices).
@@ -665,7 +677,7 @@ fn verify<D: Device + TextureTransferDevice>(mut device: D) {
         .unwrap()
         .with_greedy_visible_faces(true);
     let mut gradient = vec![0x77; 36];
-    gradient[17] = 0x87;
+    gradient[21] = 0x87;
     let gradient_light = crate::voxel_mesh::tests::source()
         .with_lighting(gradient, 0.2)
         .unwrap()
@@ -677,10 +689,11 @@ fn verify<D: Device + TextureTransferDevice>(mut device: D) {
         (row_dense, 36u16, 0),
         (row_layers, 288u16, 0),
         (row_dense_ao, 36u16, 0),
-        // Lit merge is safe only when all light samples are equivalent;
-        // a single differing sample preserves the exact original ten quads.
+        (row_lit, 36u16, 0),
+        // Only the +Y front plane contains the changed sample. Its two
+        // quads must stay separate; the other five planes still compact.
         (uniform_light, 36, 0),
-        (gradient_light, 60, 0),
+        (gradient_light, 42, 0),
         // Two touching cubes have ten visible faces and merge to six.
         (
             crate::voxel_mesh::tests::source().with_greedy_visible_faces(true),
@@ -883,9 +896,8 @@ fn generated_faces_share_a_page_with_independent_section_offsets() {
             None,
         );
     }
-    SubmissionDevice::wait_queue_idle(&mut device).unwrap();
     let mut ordinary = MeshArena::default();
-    for resource in resources.drain(..) {
+    for (index, resource) in resources.drain(..).enumerate() {
         super::super::gpu::destroy_mesh(
             &mut device,
             resource,
@@ -895,6 +907,24 @@ fn generated_faces_share_a_page_with_independent_section_offsets() {
             &mut arguments,
         )
         .unwrap();
+        if index == 0 {
+            // The first suballocation must stay quarantined until the
+            // owner publishes completion, even on a shared DX11 page.
+            let fence = SubmissionDevice::checkpoint_gpu_queue(
+                &mut device,
+                gfx_core::GpuQueueId::PRIMARY,
+            ).unwrap();
+            for pool in [&mut arena, &mut templates, &mut arguments] {
+                pool.gpu_submission_accepted(fence);
+                assert!(pool.has_retired_ranges());
+            }
+            SubmissionDevice::wait_submission(&mut device, fence).unwrap();
+            for pool in [&mut arena, &mut templates, &mut arguments] {
+                pool.gpu_submission_completed(fence);
+                assert!(!pool.has_retired_ranges());
+                assert_eq!(pool.stats().0, 1);
+            }
+        }
     }
     assert_eq!(arena.stats().0, 0);
     assert_eq!(templates.stats().0, 0);

@@ -25,6 +25,7 @@ pub(super) struct RendererResources {
     owns_layout: bool,
     pub(super) cull_shader: Option<ShaderModuleId>,
     pub(super) singleton_cull_shader: Option<ShaderModuleId>,
+    pub(super) generated_runs_shader: Option<ShaderModuleId>,
     bind_group_layout: Option<BindGroupLayoutId>,
     pipeline_layout: Option<PipelineLayoutId>,
     vertex_shader: Option<ShaderModuleId>,
@@ -442,7 +443,11 @@ impl RendererResources {
     }
 
     pub(super) fn is_hdr_capture(&self) -> bool {
-        self.pass == PassKind::Hdr
+        matches!(self.pass, PassKind::Hdr | PassKind::Deferred)
+    }
+
+    pub(super) fn deferred(&self) -> bool {
+        self.pass == PassKind::Deferred
     }
 
     pub(super) fn draws_blends(&self, transparency: ScreenTransparency) -> bool {
@@ -473,6 +478,7 @@ impl RendererResources {
             owns_layout: false,
             cull_shader: None,
             singleton_cull_shader: None,
+            generated_runs_shader: None,
             bind_group_layout: Some(layout),
             pipeline_layout: None,
             vertex_shader: None,
@@ -658,6 +664,9 @@ impl RendererResources {
         if let Some(shader) = self.cull_shader.take() {
             device.destroy_shader_module(shader)?;
         }
+        if let Some(shader) = self.generated_runs_shader.take() {
+            device.destroy_shader_module(shader)?;
+        }
         if let Some(shader) = self.singleton_cull_shader.take() {
             device.destroy_shader_module(shader)?;
         }
@@ -772,8 +781,8 @@ type PipelineSet = [Option<RenderPipelineId>; PIPELINE_COUNT];
 
 #[derive(Default)]
 struct FragmentShaders {
-    shared: [Option<ShaderModuleId>; 2],
-    opaque: [Option<ShaderModuleId>; 2],
+    shared: [Option<ShaderModuleId>; 3],
+    opaque: [Option<ShaderModuleId>; 3],
 }
 
 impl FragmentShaders {
@@ -787,6 +796,15 @@ impl FragmentShaders {
         let entries = [Some(pass.entries()), pass.opaque_entries()];
         for (slots, entries) in [&mut self.shared, &mut self.opaque].into_iter().zip(entries) {
             if let Some(entries) = entries {
+                if capacity.is_none()
+                    && matches!(context.backend_kind(), BackendKind::Dx11 | BackendKind::Dx12)
+                {
+                    let entry = format!("{}_layers", entries[1]);
+                    slots[2] = Some(device.create_shader_module(&ShaderModuleDescriptor {
+                        label: Some(entry.clone()),
+                        binary: embedded_shader(context, ShaderStage::Fragment, &entry)?,
+                    })?);
+                }
                 for (slot, entry) in slots.iter_mut().zip(entries) {
                     let entry = fragment_entry(entry, capacity);
                     *slot = Some(device.create_shader_module(&ShaderModuleDescriptor {
@@ -818,6 +836,7 @@ fn fragment_entry(entry: &str, capacity: Option<u32>) -> String {
 pub(super) enum PassKind {
     Color,
     Hdr,
+    Deferred,
     AttributesMrt,
     Shadow,
     // Offline MRT-vs-single-target regression references. Shader entries
@@ -831,6 +850,7 @@ impl PassKind {
     fn entries(self) -> [&'static str; 2] {
         match self {
             Self::Color => ["fs_main", "fs_voxel"],
+            Self::Deferred => ["fs_scene_deferred", "fs_voxel_deferred"],
             Self::Hdr => ["fs_hdr", "fs_voxel_capture"],
             Self::AttributesMrt => ["fs_scene_attributes_mrt", "fs_voxel_attributes_mrt"],
             Self::Shadow => ["fs_scene_shadow", "fs_voxel_shadow"],
@@ -843,6 +863,7 @@ impl PassKind {
     fn opaque_entries(self) -> Option<[&'static str; 2]> {
         match self {
             Self::Color => Some(["fs_main_unmasked", "fs_voxel_unmasked"]),
+            Self::Deferred => Some(["fs_scene_deferred_opaque", "fs_voxel_deferred_opaque"]),
             Self::Hdr => Some(["fs_hdr_unmasked", "fs_voxel_unmasked"]),
             Self::AttributesMrt => Some(["fs_scene_attributes_opaque", "fs_voxel_attributes_opaque"]),
             _ => None,
@@ -872,7 +893,7 @@ fn create_pipeline(
     let fragments = sampled.map_or(&resources.fragments, |sampled| &sampled.fragments);
     let shader_index = usize::from(voxel);
     let no_cutout = mode == AlphaMode::Opaque
-        || (mode == AlphaMode::Blend && matches!(resources.pass, PassKind::Color | PassKind::Hdr));
+        || (mode == AlphaMode::Blend && matches!(resources.pass, PassKind::Color | PassKind::Hdr | PassKind::Deferred));
     let opaque_entries = no_cutout
         .then(|| resources.pass.opaque_entries())
         .flatten();
@@ -880,8 +901,13 @@ fn create_pipeline(
         (resources.pass.entries(), &fragments.shared),
         |entries| (entries, &fragments.opaque),
     );
-    let fragment = modules[shader_index];
-    let fragment_entry = fragment_entry(entries[shader_index], sampled.map(|table| table.capacity));
+    let layered = variant == 2 && modules[2].is_some();
+    let fragment = modules[if layered { 2 } else { shader_index }];
+    let fragment_entry = if layered {
+        format!("{}_layers", entries[1])
+    } else {
+        fragment_entry(entries[shader_index], sampled.map(|table| table.capacity))
+    };
     let blend = mode == AlphaMode::Blend;
     let label = match mode {
         AlphaMode::Opaque => "gpui_3d opaque pipeline",
@@ -900,7 +926,11 @@ fn create_pipeline(
             }
             .ok_or_else(|| anyhow!("GPUI 3D vertex shader is unavailable"))?,
             vertex_entry_point: if variant == 2 {
-                "vs_generated_voxel"
+                if context.backend_kind() == BackendKind::Dx11 && resources.generated_runs_shader.is_some() {
+                    "vs_generated_runs"
+                } else {
+                    "vs_generated_voxel"
+                }
             } else if voxel {
                 if resources.cull_shader.is_some() {
                     "vs_voxel_gpu"
@@ -916,7 +946,14 @@ fn create_pipeline(
             vertex_buffers: Vec::new(),
             render_pass: context.render_pass(),
             pipeline_layout: sampled.map_or(resources.pipeline_layout, |sampled| sampled.pipeline_layout),
-            color_targets: if resources.pass == PassKind::AttributesMrt {
+            color_targets: if resources.deferred() {
+                let mut attribute = gfx_core::ColorTargetState::new(context.color_format(), BlendMode::Replace);
+                if blend {
+                    attribute.write_mask = gfx_core::ColorWrites::empty();
+                }
+                let mode = if blend { BlendMode::PremultipliedAlpha } else { BlendMode::Replace };
+                vec![gfx_core::ColorTargetState::new(context.color_format(), mode), attribute.clone(), attribute]
+            } else if resources.pass == PassKind::AttributesMrt {
                 vec![
                     gfx_core::ColorTargetState::new(context.color_format(), BlendMode::Replace),
                     gfx_core::ColorTargetState::new(context.color_format(), BlendMode::Replace),

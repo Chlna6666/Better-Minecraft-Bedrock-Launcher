@@ -1235,6 +1235,7 @@ dependencies = [
  "gfx-dx11",
  "gfx-dx12",
  "gfx-opengl",
+ "gfx-shader-build",
  "gfx-vulkan",
  "gpui",
  "gpui-router",

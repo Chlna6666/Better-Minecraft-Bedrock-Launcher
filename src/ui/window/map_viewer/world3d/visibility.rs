@@ -197,7 +197,7 @@ impl SectionVisibility {
         test_bit(&self.solid, index)
     }
 
-    #[inline]
+    #[cfg(test)]
     pub(super) fn exits(&self, entry_face: usize) -> u8 {
         self.portals[entry_face]
     }
@@ -326,33 +326,27 @@ fn cell_neighbours(index: usize) -> [Option<usize>; SIDE_COUNT] {
 
 type CellSection = (ChunkPos, i32);
 
-/// A visited Section can receive several entry faces, but only newly reached
-/// exit faces need to propagate. In open terrain six entries usually reach the
-/// same six exits; avoid visiting the same six neighbours six times.
-#[derive(Default)]
+/// Resolve the entry mask once, when reaching the section. Solid walls are
+/// visible too, but only newly reachable exits need a position in the queue.
+#[derive(Clone, Copy)]
 struct PortalVisit {
-    incoming: u8,
-    propagated: u8,
-    queued: bool,
+    portals: [u8; SIDE_COUNT],
+    reached: bool,
+    exits: u8,
+    pending: u8,
 }
 
-/// A solid Section is still considered visible when reached from one side:
-/// its exterior wall may be visible even if no portal continues through it.
-fn enqueue(
-    queue: &mut VecDeque<CellSection>,
-    entries: &mut HashMap<CellSection, PortalVisit>,
-    section: CellSection,
-    entry: usize,
-) {
-    let bit = 1u8 << entry;
-    let visit = entries.entry(section).or_default();
-    if visit.incoming & bit != 0 {
-        return;
-    }
-    visit.incoming |= bit;
-    if !visit.queued {
-        visit.queued = true;
-        queue.push_back(section);
+impl PortalVisit {
+    fn enter(&mut self, index: usize, face: usize, queue: &mut VecDeque<usize>) {
+        self.reached = true;
+        let new = self.portals[face] & !self.exits;
+        if new != 0 {
+            if self.pending == 0 {
+                queue.push_back(index);
+            }
+            self.pending |= new;
+            self.exits |= new;
+        }
     }
 }
 
@@ -476,104 +470,85 @@ pub(super) fn hidden_render_band_keys(
             && (i64::from(pos.x) - i64::from(camera_section.0.x)).abs() <= i64::from(radius)
             && (i64::from(pos.z) - i64::from(camera_section.0.z)).abs() <= i64::from(radius)
     };
-    // Build one compact column index per background solve. The border
-    // flood-fill uses repeated adjacency probes; hashing avoids ordered-tree
-    // traversal for each Section face.
-    let columns = probes.iter()
-        .filter(|(pos, _)| inside(**pos))
-        .map(|(pos, probe)| (*pos, probe.as_ref()))
-        .collect::<HashMap<_, _>>();
-    // Cache hysteresis retains old columns outside the active view. Only
-    // graph nodes in this camera's radius consume the traversal budget.
-    if columns.len() > MAX_COLUMNS {
+    // Resolve horizontal neighbours once per column. The flood itself
+    // touches only dense entries and never hashes a (column, height) pair.
+    let height = (max_y - min_y + 1) as usize;
+    let mut columns = HashMap::with_capacity(probes.len().min(MAX_COLUMNS));
+    for &pos in probes.keys().filter(|pos| inside(**pos)) {
+        if columns.len() == MAX_COLUMNS {
+            return empty;
+        }
+        columns.insert(pos, columns.len());
+    }
+    let mut entries = vec![PortalVisit {
+        portals: SectionVisibility::OPEN.portals,
+        reached: false,
+        exits: 0,
+        pending: 0,
+    }; columns.len() * height];
+    let mut neighbors = vec![[None; SIDE_COUNT]; columns.len()];
+    let mut queue = VecDeque::new();
+    let start = columns[&camera_pos] * height + (camera_y - min_y) as usize;
+    entries[start].reached = true;
+    entries[start].pending = camera_exits;
+    entries[start].exits = camera_exits;
+    queue.push_back(start);
+    for (&pos, &column) in &columns {
+        let base = column * height;
+        for (&y, graph) in &probes[&pos].visibility {
+            if (min_y..=max_y).contains(&i32::from(y)) {
+                entries[base + (i32::from(y) - min_y) as usize].portals = graph.portals;
+            }
+        }
+        entries[base].enter(base, 2, &mut queue);
+        let top = base + height - 1;
+        entries[top].enter(top, 3, &mut queue);
+        for face in [0, 1, 4, 5] {
+            if let Some((neighbor, _)) = adjacent((pos, min_y), face)
+                && let Some(&other) = columns.get(&neighbor)
+            {
+                neighbors[column][face] = Some(other * height);
+            } else {
+                // An unknown neighbour is an exterior opening at every height.
+                for i in base..=top {
+                    entries[i].enter(i, face, &mut queue);
+                }
+            }
+        }
+    }
+    while let Some(index) = queue.pop_front() {
+        let column = index / height;
+        let row = index % height;
+        let mut exits = std::mem::take(&mut entries[index].pending);
+        while exits != 0 {
+            let face = exits.trailing_zeros() as usize;
+            exits &= exits - 1;
+            let next = match face {
+                2 if row > 0 => index - 1,
+                3 if row + 1 < height => index + 1,
+                2 | 3 => continue,
+                _ => match neighbors[column][face] {
+                    Some(base) => base + row,
+                    None => continue,
+                },
+            };
+            entries[next].enter(next, face ^ 1, &mut queue);
+        }
+    }
+    if entries.len() > MAX_VISITED_SECTIONS
+        && entries.iter().filter(|entry| entry.reached).count() > MAX_VISITED_SECTIONS
+    {
         return empty;
     }
-    let is_known = |section: CellSection| {
-        (min_y..=max_y).contains(&section.1)
-            && columns.contains_key(&section.0)
-    };
-
-    let mut queue = VecDeque::new();
-    let mut entries = HashMap::<CellSection, PortalVisit>::new();
-    // Begin with the actual camera air component, not all components in the
-    // current Section. A camera teleported between disconnected pockets must
-    // change the visible set even without crossing a Section boundary.
-    entries.insert(camera_section, PortalVisit::default());
-    for face in 0..SIDE_COUNT {
-        if camera_exits & (1 << face) != 0
-            && let Some(neighbor) = adjacent(camera_section, face)
-            && is_known(neighbor)
-        {
-            enqueue(&mut queue, &mut entries, neighbor, face ^ 1);
-        }
-    }
-
-    // Only the top and bottom planes are exterior for an interior column.
-    // Precompute side gaps once per column, instead of probing six neighbours
-    // for every height slice (including all the fully surrounded Sections).
-    // Missing columns remain external *openings*, never solid occluders.
-    for &pos in columns.keys() {
-        enqueue(&mut queue, &mut entries, (pos, min_y), 2);
-        enqueue(&mut queue, &mut entries, (pos, max_y), 3);
-        let side_entries = [0usize, 1, 4, 5].into_iter()
-            .filter(|&face| {
-                adjacent((pos, min_y), face)
-                    .is_none_or(|next| !columns.contains_key(&next.0))
-            })
-            .collect::<Vec<_>>();
-        if side_entries.is_empty() {
-            continue;
-        }
-        for y in min_y..=max_y {
-            for &face in &side_entries {
-                enqueue(&mut queue, &mut entries, (pos, y), face);
-            }
-        }
-    }
-    while let Some(section) = queue.pop_front() {
-        if entries.len() > MAX_VISITED_SECTIONS {
-            return empty;
-        }
-        let Some(probe) = columns.get(&section.0) else {
-            return empty;
-        };
-        let graph = i8::try_from(section.1)
-            .ok()
-            .and_then(|y| probe.visibility.get(&y))
-            .map(Arc::as_ref)
-            .unwrap_or(&SectionVisibility::OPEN);
-        let Some(visit) = entries.get_mut(&section) else {
-            continue;
-        };
-        visit.queued = false;
-        let mut exits = 0u8;
-        for face in 0..SIDE_COUNT {
-            if visit.incoming & (1 << face) != 0 {
-                exits |= graph.exits(face);
-            }
-        }
-        let newly_reachable = exits & !visit.propagated;
-        visit.propagated |= newly_reachable;
-        for face in 0..SIDE_COUNT {
-            if newly_reachable & (1 << face) == 0 {
-                continue;
-            }
-            if let Some(neighbor) = adjacent(section, face)
-                && is_known(neighbor)
-            {
-                enqueue(&mut queue, &mut entries, neighbor, face ^ 1);
-            }
-        }
-    }
-    keys
-        .iter()
+    keys.iter()
         .filter(|(pos, band)| {
-            pos.dimension == dimension
-                && inside(*pos)
-                && probes.contains_key(pos)
-                && *band >= min_y.div_euclid(4)
-                && *band <= max_y.div_euclid(4)
-                && !(0..4).any(|offset| entries.contains_key(&(*pos, *band * 4 + offset)))
+            let Some(column) = columns.get(pos) else { return false };
+            let row = i64::from(*band) * 4 - i64::from(min_y);
+            if row < 0 || row + 4 > height as i64 {
+                return false;
+            }
+            let base = column * height + row as usize;
+            !entries[base..base + 4].iter().any(|entry| entry.reached)
         })
         .copied()
         .collect()

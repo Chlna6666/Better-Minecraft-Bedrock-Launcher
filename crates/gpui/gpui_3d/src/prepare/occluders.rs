@@ -31,6 +31,10 @@ fn origin_in_range(origin: Option<Vec3>, range: Option<Aabb>) -> bool {
 }
 
 impl PreparedScene {
+    pub(crate) fn occluder_envelope(&self, id: NodeId) -> Option<(Aabb, f32)> {
+        self.occluders.get(&id).map(|group| (group.bounds, group.max_face_area))
+    }
+
     #[cfg(test)]
     pub(crate) fn occluder_bounds(
         &self,

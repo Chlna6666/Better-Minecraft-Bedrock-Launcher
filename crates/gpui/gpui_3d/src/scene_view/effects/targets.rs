@@ -16,7 +16,8 @@ pub(super) struct Targets {
     pub color: Target,
     pub depth: Target,
     pub surface: Target,
-    pub surface_depth: Target,
+    /// Only transmission needs a second depth attachment.
+    pub surface_depth: Option<Target>,
     pub albedo: Target,
     pub resolved: Target,
     pub msaa: Option<MsaaTargets>,
@@ -90,6 +91,7 @@ impl Targets {
         extent: Extent2d,
         msaa_sample_count: u32,
         backend: BackendKind,
+        deferred: bool,
     ) -> gpui::Result<Self> {
         let mut cleanup = super::construction::Construction::default();
         let result = (|| {
@@ -113,7 +115,9 @@ impl Targets {
                 color: create(Format::Rgba16Float, 1, TextureUsage::empty())?,
                 depth: create(Format::Depth32Float, msaa_sample_count, TextureUsage::empty())?,
                 surface: create(Format::Rgba16Float, 1, TextureUsage::empty())?,
-                surface_depth: create(Format::Depth32Float, msaa_sample_count, TextureUsage::empty())?,
+                surface_depth: if deferred { None } else {
+                    Some(create(Format::Depth32Float, msaa_sample_count, TextureUsage::empty())?)
+                },
                 albedo: create(Format::Rgba16Float, msaa_sample_count, TextureUsage::empty())?,
                 resolved: create(Format::Rgba8Unorm, 1, TextureUsage::empty())?,
                 msaa: if msaa_sample_count > 1 {
@@ -121,7 +125,8 @@ impl Targets {
                         // Only these two sources are resolved and never sampled.
                         // Depth and albedo remain live at their original sample count.
                         color: create(Format::Rgba16Float, msaa_sample_count, msaa_hint)?,
-                        surface: create(Format::Rgba16Float, msaa_sample_count, msaa_hint)?,
+                        surface: create(Format::Rgba16Float, msaa_sample_count,
+                            if deferred { TextureUsage::empty() } else { msaa_hint })?,
                     })
                 } else {
                     None
@@ -135,11 +140,13 @@ impl Targets {
             &self.color,
             &self.depth,
             &self.surface,
-            &self.surface_depth,
             &self.albedo,
             &self.resolved,
         ] {
             target.record(cleanup);
+        }
+        if let Some(depth) = &self.surface_depth {
+            depth.record(cleanup);
         }
         if let Some(msaa) = &self.msaa {
             msaa.color.record(cleanup);
@@ -147,6 +154,9 @@ impl Targets {
         }
     }
     pub(super) fn destroy(self, device: &mut dyn ExtensionDevice) -> gpui::Result<()> {
+        if let Some(depth) = self.surface_depth {
+            depth.destroy(device)?;
+        }
         if let Some(msaa) = self.msaa {
             for target in [msaa.color, msaa.surface] {
                 target.destroy(device)?;
@@ -156,7 +166,6 @@ impl Targets {
             self.color,
             self.depth,
             self.surface,
-            self.surface_depth,
             self.albedo,
             self.resolved,
         ] {

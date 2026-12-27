@@ -85,16 +85,48 @@ fn instance_visible(face:Face,job:u32)->bool {
     else{kind=cells[class_base+neighbour];}
     return (kind&cells[job+7u])==0u;
 }
-// The high cell bit identifies a merged, canonical cube rectangle. The third
-// descriptor word stores two u8 spans as an exactly represented integer f32; ordinary
+// Light gradients and row boundaries may split a planar surface. Suppress a
+// wire edge only when the entire adjacent strip is the same exposed model.
+fn internal_edges(face:Face,cell:u32,extent:vec2<u32>)->u32 {
+    if(params.origin.w==0.0 || (face.info.z&0x80000000u)==0u){return 0u;}
+    let delta=bitcast<i32>(face.info.y);
+    let sx=params.size.x;
+    let sz=sx*params.size.y;
+    let u=select(1u,sz,abs(delta)==1);
+    let v=select(sx,sz,abs(delta)==i32(sx));
+    let kind=cells[cell];
+    var mask=0u;
+    for(var edge=0u;edge<4u;edge++){
+        let across_u=edge<2u;
+        let stride=select(v,u,across_u);
+        let span=select(extent.y,extent.x,across_u);
+        let start=select(cell-stride,cell+span*stride,(edge&1u)!=0u);
+        if(stride==sx){
+            let y=params.origin.y+f32(start/sx%params.size.y)+bitcast<f32>(face.info.w);
+            if(y<params.clip.x || y>=params.clip.y){continue;}
+        }
+        let length=select(extent.x,extent.y,across_u);
+        var i=0u;
+        for(;i<length;i++){
+            let at=start+i*select(u,v,across_u);
+            if(cells[at]!=kind || cells[u32(i32(at)+delta)]!=0u){break;}
+        }
+        if(i==length){mask|=1u<<edge;}
+    }
+    return mask;
+}
+// The high cell bit identifies a canonical cube rectangle. The third
+// descriptor word stores two u8 spans and four edge bits as an exact f32; ordinary
 // quads and arbitrary-model instance heights retain their original layout.
 // Halo cells, static-face sentinel and instance descriptors are never tagged.
 // Keep identical AO and rectangle bit packing in both native emit paths.
 fn face_descriptor(face:Face,model_face:u32,cell:u32,extent:vec2<u32>)->GeneratedFace{
     let merged=extent.x>1u || extent.y>1u;
-    let tagged=select(cell,cell|0x80000000u,merged);
-    let packed=extent.x | (extent.y<<8u);
-    let scale=select(1.0,f32(packed),merged);
+    let edges=internal_edges(face,cell,extent);
+    let rectangle=merged || edges!=0u;
+    let tagged=select(cell,cell|0x80000000u,rectangle);
+    let packed=extent.x | (extent.y<<8u) | (edges<<16u);
+    let scale=select(1.0,f32(packed),rectangle);
     var ao=0u;
     if(merged && bitcast<u32>(params.clip.w)!=0u){ao=0xffffffffu;}
     else{ao=face_ao(face,cell,false);}
@@ -132,6 +164,31 @@ fn emit_row_face(face:Face,model_face:u32,position:vec3<f32>,cell:u32,
     );
     *count=(*count)+1u;
 }
+fn packed_light(base:u32,cell:u32)->u32 {
+    return (cells[base+cell/4u]>>((cell%4u)*8u))&255u;
+}
+// The four vertex stencils cover exactly this 3x3 front plane. Adjacent
+// certified faces overlap, so equality extends to the entire rectangle.
+// Only canonical cube faces reach this path; the one-cell halo covers it.
+fn flat_face(front:u32,delta:i32)->bool {
+    let base=templates.origin_padding[0].x;
+    let ao=bitcast<u32>(params.clip.w)!=0u;
+    if(base==0u && !ao){return true;}
+    var level=0u;
+    if(base!=0u){level=packed_light(base,front);}
+    let sx=i32(params.size.x);
+    let sz=sx*i32(params.size.y);
+    let u=select(1,sz,abs(delta)==1);
+    let v=select(sx,sz,abs(delta)==sx);
+    for(var y=-1;y<=1;y++){
+        for(var x=-1;x<=1;x++){
+            let at=u32(i32(front)+u*x+v*y);
+            if(ao && cells[at]!=0u){return false;}
+            if(base!=0u && packed_light(base,at)!=level){return false;}
+        }
+    }
+    return true;
+}
 // Face repeatability is certified once while encoding immutable templates.
 // face.info.z stores its bit 31, with the 31 low bits still the part base.
 // Shader no longer checks four vertices for every potentially visible face.
@@ -152,7 +209,7 @@ fn build_greedy_mask(index:u32){
         if((face.info.z&0x80000000u)==0u){continue;}
         let face_y=y+bitcast<f32>(face.info.w);
         if(face_y<params.clip.x || face_y>=params.clip.y){continue;}
-        if(bitcast<u32>(params.clip.w)!=0u && face_ao(face,index,false)!=0xffffffffu){continue;}
+        if(!flat_face(neighbour,bitcast<i32>(face.info.y))){continue;}
         mask|=1u<<(direction+6u);
     }
     scratch[max(params.extra.x,1u)+index]=mask;
@@ -162,14 +219,12 @@ fn exposed_cube(cell:u32,kind:u32,direction:u32)->bool {
     if(params.origin.w==2.0 || params.origin.w==4.0){
         return (scratch[max(params.extra.x,1u)+cell]&(1u<<(direction+6u)))!=0u;
     }
-    // Direct mode avoids a full-grid mask pass on cheap/dense sections. AO
-    // requires the same exact per-corner rule as the cached mask builder.
+    // Direct runs have no AO and no light gradient.
     let face=templates.faces[(kind-1u)*6u+direction];
     let neighbour=u32(i32(cell)+bitcast<i32>(face.info.y));
     if(cells[neighbour]!=0u){return false;}
     let y=params.origin.y+f32(cell/params.size.x%params.size.y)+bitcast<f32>(face.info.w);
-    if(y<params.clip.x || y>=params.clip.y){return false;}
-    return bitcast<u32>(params.clip.w)==0u || face_ao(face,cell,false)==0xffffffffu;
+    return y>=params.clip.x && y<params.clip.y;
 }
 fn face_row_width(cell:u32,kind:u32,direction:u32,stride:u32,coordinate:u32,dimension:u32)->u32 {
     let within=(coordinate-1u)%16u;

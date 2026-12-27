@@ -27,11 +27,13 @@ struct ShadowCascadeSpec {
     footprint: f32,
     caster_depth: f32,
     receiver_far: f32,
+    // Whole texels per cache tile, reserving two for PCF at the end of the fade.
+    scroll_texels: f32,
 }
 const SHADOW_CASCADES: [ShadowCascadeSpec; SHADOW_CASCADE_COUNT] = [
-    ShadowCascadeSpec { footprint: 128.0, caster_depth: 384.0, receiver_far: 52.0 },
-    ShadowCascadeSpec { footprint: 320.0, caster_depth: 768.0, receiver_far: 140.0 },
-    ShadowCascadeSpec { footprint: 640.0, caster_depth: 1280.0, receiver_far: 296.0 },
+    ShadowCascadeSpec { footprint: 128.0, caster_depth: 384.0, receiver_far: 52.0, scroll_texels: 48.0 },
+    ShadowCascadeSpec { footprint: 320.0, caster_depth: 768.0, receiver_far: 140.0, scroll_texels: 64.0 },
+    ShadowCascadeSpec { footprint: 640.0, caster_depth: 1280.0, receiver_far: 296.0, scroll_texels: 40.0 },
 ];
 const SHADOW_CASCADE_BLEND: f32 = 8.0;
 fn shadow_split_uniform() -> [f32; 4] {
@@ -42,7 +44,6 @@ fn shadow_split_uniform() -> [f32; 4] {
         SHADOW_CASCADE_BLEND,
     ]
 }
-const SHADOW_SCROLL_TEXELS: f32 = 32.0;
 const SHADOW_DEPTH_SCROLL_WORLD: f32 = 16.0;
 
 /// Conservatively include casters upstream along sunlight, even when outside
@@ -52,8 +53,9 @@ fn shadow_caster_bounds(center: Vec3, sun: Vec3, cascade: usize) -> crate::Aabb 
     // the live eye. Otherwise its contents could change while the cascade key
     // stays cached. Inflate for any main-eye motion inside the projection tile.
     let texel = SHADOW_CASCADES[cascade].footprint / SHADOW_MAP_SIZE as f32;
-    let hysteresis = texel * SHADOW_SCROLL_TEXELS * 0.5
-        + SHADOW_DEPTH_SCROLL_WORLD * 0.5 + 1.0;
+    let lateral = texel * SHADOW_CASCADES[cascade].scroll_texels * 0.5;
+    let depth = SHADOW_DEPTH_SCROLL_WORLD * 0.5;
+    let hysteresis = (2.0 * lateral * lateral + depth * depth).sqrt() + 1.0;
     let radius = SHADOW_CASCADES[cascade].receiver_far
         + SHADOW_CASCADE_BLEND + hysteresis;
     let padding = Vec3::new(radius, radius, radius);
@@ -74,7 +76,7 @@ fn stable_shadow_camera(
 ) -> gpui::Result<([i32; 6], Camera)> {
     let sun = sun.normalized().ok_or_else(|| anyhow::anyhow!("invalid sun"))?;
     let width = SHADOW_CASCADES[cascade].footprint;
-    let scroll_world = width / SHADOW_MAP_SIZE as f32 * SHADOW_SCROLL_TEXELS;
+    let scroll_world = width / SHADOW_MAP_SIZE as f32 * SHADOW_CASCADES[cascade].scroll_texels;
     let quant = [
         (sun.x * 4096.0).round() as i32,
         (sun.y * 4096.0).round() as i32,
@@ -215,6 +217,7 @@ struct CaptureCommands {
     visible: Option<((CaptureCommandKey, u64), [Arc<[RenderCommand]>; 2])>,
     run_pipelines: Option<([u64; 2], ScreenTransparency)>,
     runs: [super::super::command_runs::GeneratedRunCache; 2],
+    generated: [super::super::renderer::CachedCommands; 2],
 }
 
 impl CaptureCommands {
@@ -363,18 +366,24 @@ impl EffectScene {
                 pipelines: [resources[0].pipeline_revision, resources[1].pipeline_revision],
                 transparency,
             };
+            let deferred = resources[0].deferred();
             let compact_limit = super::super::command_runs::compact_limit(device);
             let pipelines = (key.pipelines, transparency);
             if self.capture_commands.run_pipelines != Some(pipelines) {
                 self.capture_commands.runs = Default::default();
+                self.capture_commands.generated = Default::default();
                 self.capture_commands.run_pipelines = Some(pipelines);
             }
-            let compact = if compact_limit > 1 && self.scene.generated_command_visibility().is_none()
+            let generated = if deferred {
+                self.scene.generated_submission(device, resources[0], compact_limit)?
+            } else { None };
+            let compact = if generated.is_none() && compact_limit > 1 && self.scene.generated_command_visibility().is_none()
                 && let Some(count) = self.scene.generated_singleton_command_count()
             {
                 let first = self.scene.first_blended_batch_index();
-                let mut published = Vec::with_capacity(2);
-                for (index, renderer) in resources.iter().enumerate() {
+                let pass_count = if deferred { 1 } else { 2 };
+                let mut published = Vec::with_capacity(pass_count);
+                for (index, renderer) in resources.iter().take(pass_count).enumerate() {
                     let phases = if index == 1 && transparency == ScreenTransparency::AlphaBlend {
                         DrawPhases::DepthWriting
                     } else {
@@ -388,16 +397,37 @@ impl EffectScene {
                         published.push(stream);
                     } else { break; }
                 }
-                <Vec<_> as TryInto<[_; 2]>>::try_into(published).ok()
+                (published.len() == pass_count).then_some(published)
             } else { None };
-            let (commands, run_plans) = if let Some([opaque, attributes]) = compact {
-                ([opaque.commands, attributes.commands], [Some(opaque.plan), Some(attributes.plan)])
+            let (commands, run_plans) = if let Some((commands, plan)) = generated {
+                ([commands, Arc::default()], [plan, None])
+            } else if let Some(streams) = compact {
+                let mut commands = [Arc::default(), Arc::default()];
+                let mut plans = [None, None];
+                for (i, stream) in streams.into_iter().enumerate() {
+                    commands[i] = stream.commands;
+                    plans[i] = Some(stream.plan);
+                }
+                (commands, plans)
+            } else if let (Some(visibility), Some(count)) = (
+                self.scene.generated_command_visibility(),
+                self.scene.generated_singleton_command_count(),
+            ) {
+                let [color, attributes] = &mut self.capture_commands.generated;
+                ([
+                    color.visible_capture(&self.scene, resources[0], transparency, count, visibility)?,
+                    if deferred { Arc::default() } else {
+                        attributes.visible_capture(&self.scene, resources[1], transparency, count, visibility)?
+                    },
+                ], [None, None])
             } else {
             let commands = self.capture_commands.get_or_build(key, || {
                 let mut opaque = Vec::new();
                 self.scene.append_offscreen_steps(resources[0], true, &mut opaque, transparency)?;
                 let mut attributes = Vec::new();
-                self.scene.append_offscreen_steps(resources[1], true, &mut attributes, transparency)?;
+                if !deferred {
+                    self.scene.append_offscreen_steps(resources[1], true, &mut attributes, transparency)?;
+                }
                 // Group once per immutable topology, never on a camera-only
                 // capture. Keep the existing indirect blend suffix contract.
                 let first_blend = self.scene.first_blended_batch_index();
@@ -441,20 +471,28 @@ impl EffectScene {
             });
             opaque_plan.sampled_table = sampled_table;
             opaque_plan.run_plan = opaque_runs;
-            passes.push(opaque_plan);
             let surface = msaa.map_or(self.targets.surface.view, |m| m.surface.view);
-            let mut attributes_plan = pass(
-                attributes_pass,
-                surface,
-                self.targets.surface_depth.view,
-                msaa.map(|_| self.targets.surface.view),
-                attributes,
-                true,
-            );
-            attributes_plan.color_attachments = Arc::from([surface, self.targets.albedo.view]);
-            attributes_plan.sampled_table = sampled_table;
-            attributes_plan.run_plan = attributes_runs;
-            passes.push(attributes_plan);
+            if deferred {
+                opaque_plan.color_attachments = Arc::from([opaque_plan.target, surface, self.targets.albedo.view]);
+            }
+            passes.push(opaque_plan);
+            if !deferred || msaa.is_some() {
+                // Native resolve operates on slot zero. In the combined path
+                // load the existing surface as slot zero with no draws or clears.
+                let mut plan = pass(
+                    attributes_pass, surface,
+                    self.targets.surface_depth.as_ref().unwrap_or(&self.targets.depth).view,
+                    msaa.map(|_| self.targets.surface.view), attributes, !deferred,
+                );
+                plan.color_attachments = Arc::from([surface, self.targets.albedo.view]);
+                if deferred {
+                    plan.color_load_op = LoadOp::Load;
+                } else {
+                    plan.sampled_table = sampled_table;
+                    plan.run_plan = attributes_runs;
+                }
+                passes.push(plan);
+            }
             self.scene.queue_sampled_capture(sampled_table);
             self.capture = Some(capture);
             self.queued_capture = true;
@@ -555,7 +593,7 @@ impl EffectScene {
         let msaa = self.targets.msaa.as_ref();
         let hdr_depth = self.targets.depth.texture;
         let hdr_color = self.targets.color.texture;
-        let surface_depth = self.targets.surface_depth.texture;
+        let surface_depth = self.targets.surface_depth.as_ref().map(|depth| depth.texture);
         let albedo = self.targets.albedo.texture;
 
         // The light-tile Compute dispatch has no geometry/shadow dependency.
@@ -577,20 +615,33 @@ impl EffectScene {
             if let Some(msaa) = msaa {
                 outputs.push(texture(msaa.color.texture, GpuAccess::ColorAttachment));
             }
-            graph.push("HDR geometry", GpuWorkStage::Graphics, outputs)?;
-            let mut attributes = vec![
-                texture(surface_depth, GpuAccess::DepthAttachment),
-                texture(albedo, GpuAccess::ColorAttachment),
-                texture(self.targets.surface.texture, GpuAccess::ColorAttachment),
-            ];
-            if let Some(msaa) = msaa {
-                attributes.push(texture(msaa.surface.texture, GpuAccess::ColorAttachment));
+            let surface = self.targets.surface.texture;
+            if let Some(depth) = surface_depth {
+                graph.push("HDR geometry", GpuWorkStage::Graphics, outputs)?;
+                let mut attributes = vec![
+                    texture(depth, GpuAccess::DepthAttachment),
+                    texture(albedo, GpuAccess::ColorAttachment),
+                    texture(surface, GpuAccess::ColorAttachment),
+                ];
+                if let Some(msaa) = msaa {
+                    attributes.push(texture(msaa.surface.texture, GpuAccess::ColorAttachment));
+                }
+                graph.push("MRT surface/albedo geometry", GpuWorkStage::Graphics, attributes)?;
+            } else {
+                outputs.push(texture(albedo, GpuAccess::ColorAttachment));
+                outputs.push(texture(msaa.map_or(surface, |m| m.surface.texture), GpuAccess::ColorAttachment));
+                graph.push("HDR and material MRT", GpuWorkStage::Graphics, outputs)?;
+                if let Some(msaa) = msaa {
+                    graph.push("surface resolve", GpuWorkStage::Transfer, [
+                        texture(msaa.surface.texture, GpuAccess::CopyRead),
+                        texture(surface, GpuAccess::CopyWrite),
+                    ])?;
+                }
             }
-            graph.push("MRT surface/albedo geometry", GpuWorkStage::Graphics, attributes)?;
         } else if self.targets_valid {
             for target in [
-                hdr_color, hdr_depth, self.targets.surface.texture, surface_depth, albedo
-            ] {
+                hdr_color, hdr_depth, self.targets.surface.texture, albedo
+            ].into_iter().chain(surface_depth) {
                 graph.import(GpuResource::Texture(target));
             }
         } else {
@@ -677,11 +728,13 @@ impl EffectScene {
             texture(hdr_color, GpuAccess::Sampled),
             texture(hdr_depth, GpuAccess::Sampled),
             texture(self.targets.surface.texture, GpuAccess::Sampled),
-            texture(surface_depth, GpuAccess::Sampled),
             texture(albedo, GpuAccess::Sampled),
             buffer(self.tiles.buffer, GpuAccess::ReadBuffer),
             texture(self.targets.resolved.texture, GpuAccess::ColorAttachment),
         ];
+        if let Some(depth) = surface_depth {
+            composite_reads.push(texture(depth, GpuAccess::Sampled));
+        }
         if reflection_enabled && let Some(hiz) = &self.ssr_hiz {
             composite_reads.extend(
                 hiz.level_textures().map(|id| texture(id, GpuAccess::Sampled))
@@ -715,10 +768,11 @@ impl EffectScene {
         backend: BackendKind,
         extent: Extent2d,
         msaa_sample_count: u32,
+        deferred: bool,
     ) -> gpui::Result<Self> {
         let mut cleanup = super::construction::Construction::default();
         let result = (|| {
-            let targets = Targets::create(device, extent, msaa_sample_count, backend)?;
+            let targets = Targets::create(device, extent, msaa_sample_count, backend, deferred)?;
             targets.record(&mut cleanup);
             let frame = cleanup.record(uniform(device, backend)?, |d, id| {
                 let _ = d.destroy_buffer(id);
@@ -810,7 +864,7 @@ impl EffectScene {
             return Ok(());
         }
         self.targets_valid = false;
-        let targets = Targets::create(device, extent, self.msaa_sample_count, backend)?;
+        let targets = Targets::create(device, extent, self.msaa_sample_count, backend, self.targets.surface_depth.is_none())?;
         let tiles = match LightTiles::new(device, backend, extent) {
             Ok(tiles) => tiles,
             Err(error) => {
@@ -854,6 +908,8 @@ impl EffectScene {
             self.shadow_valid.fill(false);
             return Err(anyhow::anyhow!("invalid sun"));
         };
+        // Portal visibility is a main-camera property. The shadow dispatch
+        // explicitly ignores that mask, including for off-screen casters.
         let caster_state_dirty =
             self.shadow_transform != view.scene_transform
             || self.shadow_input.as_ref().is_none_or(|old| {
@@ -861,9 +917,7 @@ impl EffectScene {
                     || old.sampling != view.sampling
                     || old.anisotropy_enabled != view.anisotropy_enabled
                     || old.blend_edge_feather != view.blend_edge_feather
-                    || !Arc::ptr_eq(&old.animation, &view.animation)
-                    || (!view.animation.is_empty()
-                        && old.animation_time != view.animation_time)
+                    || !super::renderer::same_animation(old, view)
             });
         // Persistent CSM: rebuild only a cascade whose texel-snapped camera
         // crossed an integer tile, or whose actual caster geometry changed.
@@ -896,10 +950,12 @@ impl EffectScene {
                 shadow_pass, Format::R8Unorm,
                 Extent2d::new(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE)?,
             );
-            let commands = self.scene.shadow_steps(
+            let (commands, packed_plan) = self.scene.shadow_steps(
                 device, renderer, camera, cascade, caster_bounds, &context,
             )?;
-            let (commands, run_plan) = if let Some(published) = self.shadow_run_cache[cascade]
+            let (commands, run_plan) = if packed_plan.is_some() {
+                (commands, packed_plan)
+            } else if let Some(published) = self.shadow_run_cache[cascade]
                 .refresh(&commands, super::super::command_runs::compact_limit(device))?
             {
                 (published.commands, Some(published.plan))
@@ -992,7 +1048,8 @@ impl EffectScene {
                     settings.world_origin.x,
                     settings.world_origin.y,
                     settings.world_origin.z,
-                    f32::from(settings.transparency == ScreenTransparency::AlphaBlend),
+                    if self.targets.surface_depth.is_none() { 2.0 }
+                    else { f32::from(settings.transparency == ScreenTransparency::AlphaBlend) },
                 ],
                 [
                     f64::from(bounds.origin.x) as f32,
@@ -1011,7 +1068,12 @@ impl EffectScene {
                     bytes.extend(value.to_le_bytes());
                 }
             }
-            for value in [light_count, self.tiles.size[0], self.tiles.size[1], 64] {
+            for value in [
+                light_count,
+                self.tiles.size[0],
+                self.tiles.size[1],
+                self.tiles.slices,
+            ] {
                 bytes.extend(value.to_le_bytes());
             }
             for values in [
@@ -1211,7 +1273,7 @@ mod stable_shadow_tests {
                 .normalized().unwrap();
             let texel = SHADOW_CASCADES[cascade].footprint / SHADOW_MAP_SIZE as f32;
             let (next_key, next) = stable_shadow_camera(
-                eye + right * (texel * SHADOW_SCROLL_TEXELS * 1.5), sun, cascade,
+                eye + right * (texel * SHADOW_CASCADES[cascade].scroll_texels * 1.5), sun, cascade,
             ).unwrap();
             assert_ne!(key, next_key);
             let displacement = (next.target - camera.target).dot(right) / texel;
@@ -1233,8 +1295,10 @@ mod stable_shadow_tests {
     #[test]
     fn cascade_splits_fit_inside_their_projection_widths() {
         for cascade in 0..SHADOW_CASCADE_COUNT {
+            let texel = SHADOW_CASCADES[cascade].footprint / SHADOW_MAP_SIZE as f32;
+            let guard = (0.5 * SHADOW_CASCADES[cascade].scroll_texels + 2.0) * texel;
             assert!(
-                SHADOW_CASCADES[cascade].receiver_far + SHADOW_CASCADE_BLEND
+                SHADOW_CASCADES[cascade].receiver_far + SHADOW_CASCADE_BLEND + guard
                     < SHADOW_CASCADES[cascade].footprint * 0.5,
                 "cascade {cascade} must fit its receiver radius and fade margin",
             );

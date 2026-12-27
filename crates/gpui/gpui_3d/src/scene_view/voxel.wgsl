@@ -59,7 +59,8 @@ struct VoxelOutput {
     @location(6) world_position:vec3<f32>,
     @location(7) surface_normal:vec3<f32>,
     @location(8) quad_uv:vec2<f32>,
-    @location(9) @interpolate(flat) merged_run:u32,
+    @location(9) @interpolate(flat) quad_flags:u32,
+    @location(10) illumination:f32,
 };
 
 const ALPHA_MODE_MASK: u32 = 1u;
@@ -108,15 +109,30 @@ fn normal_from_delta(delta:i32,size:vec4<u32>)->vec3<i32> {
     else if(delta==dims.x*dims.y){n.z=1;}else if(delta==-dims.x*dims.y){n.z=-1;}
     return n;
 }
-fn corner_cell_light(cell:u32,delta:i32,local:vec3<f32>,size:vec4<u32>)->vec2<f32> {
+fn corner_cell_light(cell:u32,delta:i32,local:vec3<f32>,size:vec4<u32>,ao:u32)->vec2<f32> {
     let n=normal_from_delta(delta,size);
     if(all(n==vec3<i32>(0))){return cell_levels(cell,size);}
+    if(ao==102u){return cell_levels(u32(i32(cell)+delta),size);}
     let dims=vec3<i32>(size.xyz);
     let c=vec3<i32>(i32(cell%size.x),i32(cell/size.x%size.y),i32(cell/(size.x*size.y)));
     var steps=array<vec3<i32>,2>(vec3<i32>(0),vec3<i32>(0));
     if(n.x!=0){steps[0]=vec3<i32>(0,select(-1,1,local.y>=0.5),0);steps[1]=vec3<i32>(0,0,select(-1,1,local.z>=0.5));}
     else if(n.y!=0){steps[0]=vec3<i32>(select(-1,1,local.x>=0.5),0,0);steps[1]=vec3<i32>(0,0,select(-1,1,local.z>=0.5));}
     else{steps[0]=vec3<i32>(select(-1,1,local.x>=0.5),0,0);steps[1]=vec3<i32>(0,select(-1,1,local.y>=0.5),0);}
+    // Interior cells have all four neighbours. Use the same summation
+    // order as the boundary path without four vector bounds checks.
+    if(all(c>vec3<i32>(0)) && all(c+vec3<i32>(1)<dims)){
+        let front=u32(i32(cell)+delta);
+        let stride=vec3<i32>(1,dims.x,dims.x*dims.y);
+        let u=steps[0].x+steps[0].y*stride.y;
+        let v=steps[1].y*stride.y+steps[1].z*stride.z;
+        let a=cell_levels(front,size);
+        let b=cell_levels(u32(i32(front)+u),size);
+        let d=cell_levels(u32(i32(front)+v),size);
+        let e=cell_levels(u32(i32(front)+u+v),size);
+        let dark=u32(all(b==vec2<f32>(0.0)))+u32(all(d==vec2<f32>(0.0)))+u32(all(e==vec2<f32>(0.0)));
+        return (a+b+d+e)/vec2<f32>(f32(select(4u,4u-dark,ao<255u)));
+    }
     var sum=vec2<f32>(0.0);var count=0.0;
     for(var i=0u;i<4u;i++){
         var offset=n;
@@ -125,7 +141,11 @@ fn corner_cell_light(cell:u32,delta:i32,local:vec3<f32>,size:vec4<u32>)->vec2<f3
         if(i==3u){offset+=steps[0]+steps[1];}
         let p=c+offset;
         if(any(p<vec3<i32>(0))||any(p>=dims)){continue;}
-        sum+=cell_levels(u32((p.z*dims.y+p.y)*dims.x+p.x),size);count+=1.0;
+        let levels=cell_levels(u32((p.z*dims.y+p.y)*dims.x+p.x),size);
+        // Unlit occluders already contribute AO. Counting them again in
+        // the light average squares the darkness at otherwise lit corners.
+        if(i!=0u && ao<255u && all(levels==vec2<f32>(0.0))){continue;}
+        sum+=levels;count+=1.0;
     }
     if(count==0.0){return cell_levels(cell,size);}
     return sum/vec2<f32>(count);
@@ -143,7 +163,39 @@ fn template_position(v:VoxelVertex,height:f32)->vec3<f32> {return vec3<f32>(v.po
 
 @vertex
 fn vs_generated_voxel(@builtin(vertex_index) index:u32, @builtin(instance_index) instance_index:u32)->VoxelOutput {
-    let physical_slot = draw_slot_indices[instance_index];
+    return generated_vertex(index, draw_slot_indices[instance_index]);
+}
+
+@vertex
+fn vs_generated_runs(@builtin(vertex_index) index:u32, @builtin(instance_index) instance_index:u32)->VoxelOutput {
+    let base = arrayLength(&draw_slot_indices);
+    if (instance_index < base) {
+        return generated_vertex(index, draw_slot_indices[instance_index]);
+    }
+    let start = (instance_index - base) * 8u;
+    var lo = 0u;
+    var hi = visible_instances[start + 4u] >> 24u;
+    // Only populated prefix blocks participate. The final block can be
+    // partial, with unused lanes initialized to u32::MAX by the compactor.
+    while (lo < hi) {
+        let mid = (lo + hi) / 2u;
+        if (index < visible_instances[start + mid * 8u + 3u]) {
+            hi = mid;
+        } else {
+            lo = mid + 1u;
+        }
+    }
+    let span = start + lo * 8u;
+    var first = 0u;
+    if (lo != 0u) { first = visible_instances[span - 5u]; }
+    let lane = u32(index >= visible_instances[span])
+             + u32(index >= visible_instances[span + 1u])
+             + u32(index >= visible_instances[span + 2u]);
+    if (lane != 0u) { first = visible_instances[span + lane - 1u]; }
+    return generated_vertex(index - first, visible_instances[span + 4u + lane] & 0x00ffffffu);
+}
+
+fn generated_vertex(index:u32, physical_slot:u32)->VoxelOutput {
     let instance = instances[physical_slot];
     // The normal matrix is unused by unlit voxel expansion. Two exact
     // numeric halves preserve a u32 page index across DX11/GL f32 loads.
@@ -156,14 +208,15 @@ fn vs_generated_voxel(@builtin(vertex_index) index:u32, @builtin(instance_index)
     let corners=array<u32,6>(0u,1u,2u,0u,2u,3u);
     let face=generated_templates[template_base+2u+descriptor.model_face];
     var vertex=face.vertices[corners[index%6u]];
-    let merged=descriptor.cell!=0xffffffffu && (descriptor.cell&0x80000000u)!=0u;
+    let rectangle=descriptor.cell!=0xffffffffu && (descriptor.cell&0x80000000u)!=0u;
     let cell=descriptor.cell&0x7fffffffu;
     // Only tagged rectangles interpret the third descriptor word as two
     // packed u8 extents. Regular instance height is still a true f32.
-    let packed=u32(descriptor.height);
-    let span_u=select(1u,packed&255u,merged);
-    let span_v=select(1u,(packed>>8u)&255u,merged);
-    let model_height=select(descriptor.height,1.0,merged);
+    let packed=select(257u,u32(descriptor.height),rectangle);
+    let span_u=packed&255u;
+    let span_v=(packed>>8u)&255u;
+    let merged=span_u>1u || span_v>1u;
+    let model_height=select(descriptor.height,1.0,rectangle);
     var position=vec3<f32>(0.0);
     if(descriptor.cell!=0xffffffffu){
         position=origin.xyz+vec3<f32>(f32(cell%size.x),f32(cell/size.x%size.y),f32(cell/size.x/size.y));
@@ -198,31 +251,42 @@ fn vs_generated_voxel(@builtin(vertex_index) index:u32, @builtin(instance_index)
     vertex.position_y=vertex.position_y*model_height+position.y;
     vertex.position_z+=position.z;
     var shaded=shade_voxel_value(vertex,instance,physical_slot);
-    shaded.merged_run=select(1u,2u,merged);
+    shaded.quad_flags=(packed>>16u) | select(0u,16u,merged);
+    // Shadow alpha still needs tiled UVs, tint and the material slot.
+    if(frame.shadow_settings.w==2.0){return shaded;}
     let a=template_position(face.vertices[0],model_height);
     let b=template_position(face.vertices[1],model_height);
     let c=template_position(face.vertices[2],model_height);
     if(frame.voxel_settings.y==2.0){shaded.surface_normal=quad_normal(a,b,c,instance.model);}
     shaded.quad_uv=quad_coordinates(corners[index%6u]);
+    if(rectangle && frame.voxel_settings.x==2.0){
+        let unit=face.vertices[corners[index%6u]];
+        let axis=abs(bitcast<i32>(face.info.y));
+        shaded.quad_uv=vec2<f32>(select(unit.position_x,unit.position_z,axis==1),
+            select(unit.position_y,unit.position_z,axis==i32(size.x)));
+    }
+    let ao=select(255u,(descriptor.padding>>(corners[index%6u]*8u))&255u,descriptor.padding!=0u);
     if(frame.voxel_settings.y!=1.0 && size.w!=0u){
         var light=vec2<f32>(0.0);
         if(descriptor.cell==0xffffffffu){
             let center=(a+b+c+template_position(face.vertices[3],model_height))*0.25;
             let normal=cross(b-a,c-a);let n=normal/max(length(normal),0.00001)*0.001;
             light=max(static_levels(center-n,origin,size),static_levels(center+n,origin,size));
+        }else if(merged){
+            // The mesher proved every sample on the front plane identical.
+            light=cell_levels(cell+face.info.y,size);
         }else{
             let delta=bitcast<i32>(face.info.y);
             let local=template_position(face.vertices[corners[index%6u]],model_height);
-            light=corner_cell_light(cell,delta,local,size);
+            light=corner_cell_light(cell,delta,local,size,ao);
         }
         let sky=select(1.0,frame.voxel_settings.z,frame.voxel_settings.w!=0.0);
         let brightness=max(light.x,light.y*sky);
         let factor=origin.w+(1.0-origin.w)*brightness*brightness;
-        shaded.vertex_color=vec4<f32>(shaded.vertex_color.rgb*factor,shaded.vertex_color.a);
+        shaded.illumination=factor;
     }
     if(frame.voxel_settings.y!=1.0 && descriptor.padding!=0u){
-        let ao=f32((descriptor.padding>>(corners[index%6u]*8u))&255u)/255.0;
-        shaded.vertex_color=vec4<f32>(shaded.vertex_color.rgb*ao,shaded.vertex_color.a);
+        shaded.illumination*=f32(ao)/255.0;
     }
     return shaded;
 }
@@ -337,7 +401,8 @@ fn shade_voxel_value(vertex:VoxelVertex,instance:Instance,instance_index:u32)->V
         output.fog_distance = distance(world_position.xyz, frame.camera_position);
     }
     output.world_position=world_position.xyz;output.surface_normal=vec3<f32>(0.0);output.quad_uv=vec2<f32>(0.0);
-    output.merged_run=1u;
+    output.quad_flags=0u;
+    output.illumination=1.0;
     return output;
 }
 
@@ -360,7 +425,7 @@ fn element_bounds_coverage(screen_position: vec2<f32>) -> f32 {
 // Repeat only merged full-cube UVs. Keep pre-fracture derivatives to avoid
 // discontinuous mip selection at individual Minecraft texture cell seams.
 fn voxel_tiled_uv(input:VoxelOutput)->vec2<f32> {
-    return select(input.uv,fract(input.uv),input.merged_run>1u);
+    return select(input.uv,fract(input.uv),(input.quad_flags&16u)!=0u);
 }
 fn voxel_color(input:VoxelOutput,draw:DrawParams)->vec4<f32> {
     var color = draw.base_color * input.vertex_color;
@@ -384,13 +449,20 @@ fn shade_voxel_fragment(input:VoxelOutput,draw:DrawParams,color:vec4<f32>)->vec4
             / max(frame.fog_range.y - frame.fog_range.x, 0.0001), 0.0, 1.0)
             * frame.fog_color.a;
     }
-    var lit=color.rgb+draw.emissive.rgb*draw.emissive.a;
+    var lit=color.rgb*input.illumination+draw.emissive.rgb*draw.emissive.a;
     if(frame.voxel_settings.y==2.0){lit=shade_surface(input,draw,color.rgb);}
     var rgb = mix(lit, frame.fog_color.rgb, fog);
     if(frame.voxel_settings.x==2.0){
-        let edge=min(input.quad_uv,vec2<f32>(1.0)-input.quad_uv)/max(fwidth(input.quad_uv),vec2<f32>(0.00001));
+        let span=1.0/max(fwidth(input.quad_uv),vec2<f32>(0.00001));
+        let low=select(input.quad_uv,vec2<f32>(2.0),(vec2<u32>(input.quad_flags)&vec2<u32>(1u,4u))!=vec2<u32>(0u));
+        let high=select(1.0-input.quad_uv,vec2<f32>(2.0),(vec2<u32>(input.quad_flags)&vec2<u32>(2u,8u))!=vec2<u32>(0u));
+        let edge=min(low,high)*span;
         // Retain full face depth: discarding interiors exposes every deeper layer's edges.
-        let line=1.0-smoothstep(0.7,1.2,min(edge.x,edge.y));
+        // Filter each pair of opposing edges by their projected separation.
+        // A thin distant strip keeps its end caps without filling solid white.
+        let lines=(1.0-smoothstep(vec2<f32>(0.35),vec2<f32>(1.05),edge))
+            *smoothstep(vec2<f32>(1.5),vec2<f32>(7.0),span);
+        let line=max(lines.x,lines.y);
         rgb=mix(frame.fog_color.rgb,rgb,line);
     }
     if (draw.alpha_mode == ALPHA_MODE_BLEND) {
@@ -441,7 +513,7 @@ fn encode_normal(n:vec3<f32>)->vec2<f32>{
 @fragment fn fs_voxel_albedo(input:VoxelOutput)->@location(0) vec4<f32>{
     let draw=draws[input.draw_index];
     let color=test_voxel_alpha(input,draw);
-    let base=select(color.rgb,srgb_linear(color.rgb),frame.sun_color.w>0.5);
+    let base=voxel_linear_base(input,color.rgb);
     return vec4<f32>(base,clamp(color.a,0.0,1.0));
 }
 struct VoxelAttributeTargets {
@@ -460,7 +532,7 @@ fn voxel_attributes(input:VoxelOutput,draw:DrawParams,color:vec4<f32>)->VoxelAtt
     if(blended && (draw.texture_flags&128u)!=0u){kind=4.0+metallic;}
     if(blended && (draw.texture_flags&64u)!=0u){kind=2.0+metallic;}
     let surface=vec4<f32>(encode_normal(surface_normal(input,draw)),clamp(roughness,0.06,1.0),kind);
-    let base=select(color.rgb,srgb_linear(color.rgb),frame.sun_color.w>0.5);
+    let base=voxel_linear_base(input,color.rgb);
     return VoxelAttributeTargets(surface,vec4<f32>(base,clamp(color.a,0.0,1.0)));
 }
 @fragment fn fs_voxel_attributes_mrt(input:VoxelOutput)->VoxelAttributeTargets {
@@ -470,6 +542,31 @@ fn voxel_attributes(input:VoxelOutput,draw:DrawParams,color:vec4<f32>)->VoxelAtt
 @fragment fn fs_voxel_attributes_opaque(input:VoxelOutput)->VoxelAttributeTargets {
     let draw=draws[input.draw_index];
     return voxel_attributes(input,draw,voxel_color(input,draw));
+}
+// Opaque depth and ordered color share the same rasterization. The blend
+// pipeline masks both attribute targets and keeps opaque depth read-only.
+struct VoxelDeferred {
+    @location(0) hdr:vec4<f32>,
+    @location(1) surface:vec4<f32>,
+    @location(2) albedo:vec4<f32>,
+};
+fn voxel_deferred(input:VoxelOutput,draw:DrawParams,color:vec4<f32>)->VoxelDeferred {
+    let hdr=shade_voxel_fragment(input,draw,color);
+    if(draw.alpha_mode==ALPHA_MODE_BLEND){
+        return VoxelDeferred(hdr,vec4<f32>(0.0),vec4<f32>(0.0));
+    }
+    let attributes=voxel_attributes(input,draw,color);
+    return VoxelDeferred(hdr,attributes.surface,attributes.albedo);
+}
+@fragment fn fs_voxel_deferred(input:VoxelOutput)->VoxelDeferred {
+    let draw=draws[input.draw_index];
+    let color=voxel_color(input,draw);
+    if(clamp(color.a,0.0,1.0)<draw.alpha_cutoff){discard;}
+    return voxel_deferred(input,draw,color);
+}
+@fragment fn fs_voxel_deferred_opaque(input:VoxelOutput)->VoxelDeferred {
+    let draw=draws[input.draw_index];
+    return voxel_deferred(input,draw,voxel_color(input,draw));
 }
 @fragment fn fs_voxel_shadow(input:VoxelOutput)->@location(0) vec4<f32>{
     let draw=draws[input.draw_index];

@@ -243,6 +243,7 @@ impl FroxelProgram {
     pub fn new(
         device: &mut dyn ExtensionDevice,
         context: &gpui::RendererExtensionContext,
+        program: Option<super::ScreenProgram>,
     ) -> gpui::Result<Self> {
         let mut cleanup = super::construction::Construction::default();
         let result = (|| {
@@ -295,11 +296,12 @@ impl FroxelProgram {
             let inject_shader = cleanup.record(
                 device.create_shader_module(&ShaderModuleDescriptor {
                     label: Some("cs_froxel_inject".into()),
-                    binary: super::super::resources::embedded_shader(
-                        context,
-                        ShaderStage::Compute,
-                        "cs_froxel_inject",
-                    )?,
+                    binary: match program {
+                        Some(program) => program.binary(context, ShaderStage::Compute, "cs_froxel_inject")?,
+                        None => super::super::resources::embedded_shader(
+                            context, ShaderStage::Compute, "cs_froxel_inject",
+                        )?,
+                    },
                 })?,
                 |d, id| {
                     let _ = d.destroy_shader_module(id);

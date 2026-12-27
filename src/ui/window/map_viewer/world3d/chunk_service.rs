@@ -3522,6 +3522,8 @@ impl Worker {
             .count();
         let target_columns = super::chunk_range::column_count(radius);
         ChunkServiceStatus {
+            #[cfg(test)]
+            stream_idle: false,
             generation: self.view.generation,
             dimension: self.view.dimension,
             radius: self.view.radius,
@@ -7183,6 +7185,12 @@ fn run_worker(
         if resume {
             pending = worker.stream(&events, &commands, &mut pending_batch);
             stream_idle = pending.is_none();
+            #[cfg(test)]
+            if stream_idle && std::env::var_os("BMCBL_WORLD3D_TEST_SETTLE").is_some() {
+                let mut status = worker.status();
+                status.stream_idle = true;
+                let _ = events.send(ChunkServiceEvent::Status(status));
+            }
         }
     }
     worker.resolver.flush_material_index();

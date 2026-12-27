@@ -120,6 +120,7 @@ mod tests {
             shadow: None,
             mesh: DrawMeshKey::Mesh { id, generation: 1 },
             visible_instances: None,
+            layers: None,
             albedo_id: texture,
             normal_id: None,
             occlusion_id: None,

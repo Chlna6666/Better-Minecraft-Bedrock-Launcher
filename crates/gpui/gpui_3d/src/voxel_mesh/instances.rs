@@ -358,7 +358,7 @@ impl VoxelMeshSource {
                 } else {
                     [1.0; 4]
                 };
-                let illumination = self.face_light(face, job.position, job.height);
+                let illumination = self.face_light(face, job.position, job.height, light);
                 emit(
                     job.material,
                     std::array::from_fn(|corner| {

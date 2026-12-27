@@ -73,16 +73,21 @@ fn shadow_visibility(p:vec3<f32>, distance:f32)->f32 {
 fn local_scattering(p:vec3<f32>, screen_uv:vec2<f32>)->vec3<f32> {
     if (frame.light_meta.x == 0u) { return vec3<f32>(0.0); }
     let tile_xy = light_tile(screen_uv,frame.display_target.xy,frame.light_meta.yz);
-    let base = (tile_xy.y * frame.light_meta.y + tile_xy.x) * 65u;
+    let slice = light_slice(length(p-frame.eye.xyz),frame.light_meta);
+    let base = light_list(tile_xy,slice,frame.light_meta);
     let tile_count = tiles[base];
-    let overflow = tile_count > 64u;
+    let overflow = (tile_count & LIGHT_FALLBACK) != 0u;
+    var node = tiles[base+1u];
     // The stored list is incomplete on overflow. Test the full light set
     // against the froxel so relevant lights beyond the prefix still contribute.
     let count = select(tile_count, frame.light_meta.x, overflow);
     var radiance = vec3<f32>(0.0);
     for(var i=0u; i<count; i++){
         var light_id = i;
-        if (!overflow) { light_id = tiles[base+1u+i]; }
+        if (!overflow) {
+            if (i < LIGHT_PREFIX) { light_id = tiles[base+2u+i]; }
+            else { light_id = tiles[node]; node = tiles[node+1u]; }
+        }
         let light = lights[light_id];
         if(light.kind != 2u && light.kind != 3u && light.kind != 4u && light.kind != 5u){continue;}
         let delta = light.position - p;
@@ -101,8 +106,7 @@ fn local_scattering(p:vec3<f32>, screen_uv:vec2<f32>)->vec3<f32> {
     }
     return radiance;
 }
-@compute @workgroup_size(8,8,4)
-fn cs_froxel_inject(@builtin(global_invocation_id) id:vec3<u32>){
+fn inject_medium(id:vec3<u32>){
     let dimensions = textureDimensions(injected);
     if (any(id >= dimensions)){return;}
     if(frame.flags.z < 0.5 || frame.options.y <= 0.0){
@@ -117,19 +121,10 @@ fn cs_froxel_inject(@builtin(global_invocation_id) id:vec3<u32>){
     let t = (f32(id.z)+0.5)/f32(dimensions.z);
     let distance = exp(mix(log(FROXEL_NEAR),log(FROXEL_FAR),t));
     let p = frame.eye.xyz + ray * distance;
-    let density = frame.options.y * exp(-max(p.y+frame.origin.y-64.0,0.0)/80.0);
-    let g = 0.55;
-    let mu = dot(ray,frame.sun.xyz);
-    let phase_denom = max(1.0+g*g-2.0*g*mu,0.0001);
-    let phase = (1.0-g*g)/(4.0*PI*phase_denom*sqrt(phase_denom));
-    let environment = select(
-        vec3<f32>(0.08,0.13,0.22)*frame.sun.w,
-        frame.sky.yzw*0.5,frame.sky.x < 0.0
-    );
-    var illumination = environment;
+    let density = medium_density(p);
+    var illumination = medium_ambient();
     if(frame.sun_color.w > 0.0){
-        illumination += frame.sun_color.rgb * frame.sun_color.w * phase
-            * shadow_visibility(p,distance);
+        illumination += medium_sun(ray) * shadow_visibility(p,distance);
     }
     illumination += local_scattering(p,screen_uv);
     textureStore(injected,vec3<i32>(id),vec4<f32>(illumination,density));

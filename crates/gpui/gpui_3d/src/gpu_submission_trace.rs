@@ -53,7 +53,7 @@ pub(crate) fn report_gpu_samples(
     }
 }
 
-const GPU_PHASES: usize = 6;
+const GPU_PHASES: usize = 9;
 const HARDWARE_WINDOW_SIZE: usize = 256;
 
 struct HardwareWindow {
@@ -89,6 +89,9 @@ fn record_hardware_quantile(
         GpuTimestampStage::FroxelInjection => 3,
         GpuTimestampStage::FroxelIntegration => 4,
         GpuTimestampStage::DrawCompaction => 5,
+        GpuTimestampStage::Raster => 6,
+        GpuTimestampStage::Occlusion => 7,
+        GpuTimestampStage::Visibility => 8,
     };
     let windows = HARDWARE_WINDOWS.get_or_init(|| Mutex::new(
         (0..BACKENDS * GPU_PHASES).map(|_| HardwareWindow::new()).collect()
@@ -165,6 +168,11 @@ const fn phase_name(index: usize) -> &'static str {
 }
 
 /// Keep host timers and atomic counters off until explicitly requested.
+pub(crate) fn profile_visibility() -> bool {
+    static PROFILE: OnceLock<bool> = OnceLock::new();
+    *PROFILE.get_or_init(|| std::env::var("GPUI_3D_GPU_TIMESTAMPS").as_deref() == Ok("1"))
+}
+
 pub(crate) fn enabled() -> bool {
     #[cfg(debug_assertions)]
     {

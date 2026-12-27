@@ -50,6 +50,31 @@ mod tests {
             .with_lighting(gradient, 0.2).unwrap().lighting.as_ref().unwrap().uniform);
         assert!(!mesh(7).same_voxel_quad_geometry(&mesh(0)));
     }
+
+    #[test]
+    fn blocked_corner_applies_ao_once_and_rejects_light_behind_both_sides() {
+        let source = crate::voxel_mesh::tests::source();
+        let top = source
+            .templates
+            .iter()
+            .find(|f| f.neighbour == [0, 1, 0])
+            .unwrap();
+        let corner = top
+            .vertices
+            .iter()
+            .position(|v| v.position.x == 0. && v.position.z == 0.)
+            .unwrap();
+        let mut levels = vec![0; 36];
+        levels[21] = 0xf0; // Front cell of the first cube.
+        let lit = crate::voxel_mesh::tests::source()
+            .with_lighting(levels.clone(), 0.)
+            .unwrap();
+        assert_eq!(lit.face_light(top, [1; 3], 1., [0.6; 4])[corner], 1.);
+        levels[21] = 0;
+        levels[8] = 0x0f; // Diagonal is hidden when both sides are opaque.
+        let dark = lit.with_lighting(levels, 0.).unwrap();
+        assert_eq!(dark.face_light(top, [1; 3], 1., [0.4; 4])[corner], 0.);
+    }
 }
 
 impl VoxelMeshSource {
@@ -117,6 +142,7 @@ impl VoxelMeshSource {
         face: &VoxelFaceTemplate,
         position: [u32; 3],
         height: f32,
+        ao: [f32; 4],
     ) -> [f32; 4] {
         let Some(light) = &self.lighting else {
             return [1.; 4];
@@ -160,7 +186,12 @@ impl VoxelMeshSource {
             let mut block = 0.;
             let mut sky = 0.;
             let mut count = 0.;
-            for offset in offsets {
+            for (i, offset) in offsets.into_iter().enumerate() {
+                // Both sides occlude the diagonal. Only the face's own front
+                // cell can illuminate this corner.
+                if i != 0 && ao[corner] <= 0.4 {
+                    break;
+                }
                 let p = [
                     cell[0] + i64::from(offset[0]),
                     cell[1] + i64::from(offset[1]),
@@ -172,6 +203,9 @@ impl VoxelMeshSource {
                 let packed = light.levels[((p[2] * i64::from(self.size[1]) + p[1])
                     * i64::from(self.size[0])
                     + p[0]) as usize];
+                if i != 0 && ao[corner] < 1. && packed == 0 {
+                    continue;
+                }
                 block += f32::from(packed & 15);
                 sky += f32::from(packed >> 4);
                 count += 1.;

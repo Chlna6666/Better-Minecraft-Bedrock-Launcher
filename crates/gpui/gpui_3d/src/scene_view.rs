@@ -50,7 +50,7 @@ mod sidecar_surface;
 mod resources;
 mod scene;
 mod shadow;
-pub use effects::{FlipbookTexture, ScreenEffects, ScreenTransparency};
+pub use effects::{FlipbookTexture, ScreenEffects, ScreenProgram, ScreenShader, ScreenTransparency};
 mod uploads;
 mod volume_texture;
 /// A prepared scene and camera snapshot rendered as a GPUI layout element through Nova.
@@ -883,8 +883,17 @@ impl RendererExtension for SceneView {
             })
     }
     fn renderer_type(&self) -> std::any::TypeId {
-        if self.screen_effects.is_some() {
-            std::any::TypeId::of::<effects::EffectsRenderer>()
+        if let Some(settings) = self.screen_effects {
+            // Transmission needs a separate nearest-surface depth pass. A layered
+            // pipeline has a different attachment layout and cannot share its PSOs.
+            if settings.transparency == crate::ScreenTransparency::AlphaBlend {
+                settings.shader.map_or(
+                    std::any::TypeId::of::<(effects::EffectsRenderer, crate::ScreenTransparency)>(),
+                    |s| s.layered_id,
+                )
+            } else {
+                settings.shader.map_or(std::any::TypeId::of::<effects::EffectsRenderer>(), |s| s.id)
+            }
         } else {
             std::any::TypeId::of::<Self>()
         }
